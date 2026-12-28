@@ -1,27 +1,60 @@
-# M2.0 first feasibility record
+# M2.0 feasibility decision
 
-**Decision on 2026-12-28 · M2.2 remains blocked.** These probes justify further isolated experiments only. No provider, automatic installation or project execution is enabled. See the [required evidence](README.md#feasibility-record).
+**2026-12-28 · Proceed to implementation with fakes.** Use a credential-free confined harness with a scoped inference broker, and one disposable Linux VM per active job with preallocated disk. These are provisional choices for M2.2–M2.4. No live account, automatic installer, real project execution or paid route is approved by this result. Repeat the relevant tests with the actual adapter at [M2.6b](README.md#m2-work-packages).
 
-## Provider routes
+## Account and tool boundary
 
-[Codex authentication](https://developers.openai.com/codex/auth/) distinguishes subscription and API access. [Codex pricing](https://developers.openai.com/codex/pricing/) describes continuation with credits. Neither reference established a request-bound guarantee against paid overage for these candidate layouts. For every layout the issuer, validity, scope and enforcement of such a grant remain unverified. Block zero-cap subscription inference. No sign-in, remote calls, account data or model identity checks were used in the experiment.
+The [Codex authentication guide](https://developers.openai.com/codex/auth/) distinguishes subscription and API access. [Codex pricing](https://developers.openai.com/codex/pricing/) describes continued usage with credits. As of this review neither reference established a request-bound guarantee against paid overage. Across all layouts, issuer, scope, validity through settlement and enforcement remain unknown for a live zero-overage grant. Refuse zero-cap subscription use until all four are proven. Reject a metered route without an enforceable ceiling covering every call. Never substitute an API account for a subscription. No T3 execution, automatic selection import or account state was tested.
 
-| Candidate | Result and limitation | Next falsification test |
+| Layout | Decision and observations | Required next evidence |
 | --- | --- | --- |
-| Trusted harness and remote tools | Provisional first experiment. A wrapper around an opaque turn failed the synthetic one-call limit. Host tool reach, isolation and automatic retries remain unknown. | Verify the actual harness build can redirect or disable file writes, shell, plugins and children. Require a provider-enforced turn cap or per-request mediation. |
-| Confined harness and separate worker | Untested as a pair. The isolated worker probe below neither transfers auth nor proves separation from a live harness. | Place a synthetic account marker in the harness only. Check every tool route, cancellation and teardown across both boundaries. |
-| Scoped inference proxy | Synthetic allowlist, lease expiry, revocation, account changes, missing overage proof, request count and usage response passed in process. No transport was tested. | Establish supported delegation without changing the selected account or tool loop. Test opaque retries and late responses after cancellation. |
+| Trusted harness with remote tools | Reject direct CLI wrapping. The tested build executed a local read in its own namespace. A read-only sandbox returned the planted account marker to the mock provider. The opaque-turn counterexample made two calls on one authorization. | Reconsider only after verifying a remote executor for every local file, shell, plugin, child and hook path. |
+| Confined authenticated harness with separate worker | Reject as the default. A separately started worker had clean settings, but the harness still offered local command execution. Worker isolation alone cannot force delegation. | Demonstrate exclusive routing to the worker and reliable cancellation across both processes. |
+| Credential-free harness with scoped proxy | Provisional. A fresh namespace per trial plus a loopback fake endpoint exercised a real CLI tool turn twice. The endpoint saw no Authorization header, received the requested effort and reconciled both calls. A cancelled turn admitted one request, then refused a late request. | Build a trusted broker outside the job with typed operations, authenticated leases, atomic reservations and durable reconciliation. Prove production delegation and rerun with reliable model, release and account evidence. |
 
-Reproduce the policy counterexamples with `python3 -I scripts/check-routes.py`. This models a single serial lease. All three layouts still need session reset, release and effort evidence, metering reconciliation, cancellation and overhead measurements. T3 selection import is distinct from T3 execution. No launcher handshake is assumed.
+Run `python3 -I scripts/check-routes.py` for the serial fake policy tests. Run [the optional CLI experiment](../../scripts/lab/probe-codex.py) on an isolated trusted Linux lab host with Bubblewrap, unprivileged user namespaces, system Python and a reviewed standalone Codex binary. Use `python3 -I scripts/lab/probe-codex.py /absolute/path/to/codex`. It mounts system tools read-only, creates private settings, uses a new network namespace with loopback and runs only synthetic commands. Closing each namespace discards its files. No account, installed settings, project or remote endpoint is needed.
 
-## Storage routes
+Tested with Bubblewrap 0.13.1 and Codex CLI 0.180.0 (SHA-256 `046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b`). Each completed trial took 10.18 s including CLI startup and shutdown. The separate worker check took 0.06 s and the interruption trial 0.11 s. The mock returned 8 input and 4 output tokens twice. The CLI reported 16 and 8. Its fallback metadata warning excludes a verified identity claim. The fake endpoint shares the namespace and carries no credential. The test establishes transport feasibility, not production credential protection or a speed comparison.
 
-On one Linux amd64 ext4 host with Docker 29.10.2, overlayfs and cgroup v2, the [opt-in lab script](../../scripts/probe-m2.sh) twice demonstrated a read-only root, no default network interface, a 4 MiB scratch limit and a 64-inode ceiling (62 extra files). The worker used 64 MiB RAM, half a CPU and 16 PIDs as **configured limits**. No project, socket or credential mounts were requested. The script checks for a leftover container. It deliberately disables runtime logging.
+## Storage and recovery
 
-Run only on a trusted disposable local Docker engine with an already reviewed Alpine image. Docker daemon access is privileged. The script pulls nothing, removes its own temporary files and requests automatic container removal. The tested local image ID was as follows.
+**Single-job VM · provisional.** The physical host used ext4. The isolated Docker hosts inside KVM used real ext4 and XFS filesystems on separate fresh virtual disks. Results cover these guest filesystems. Physical XFS backing, shared storage, sustained contention, nested Android acceleration and long simulations require independent measurements.
+
+| Probe on both Docker hosts | Acceptance observation |
+| --- | --- |
+| Writable root, named volume and BuildKit cache mount, each in its own VM | A 900 MiB write exhausted the 768 MiB disk in each case. |
+| Runtime log and temporary directory | 8 MiB of output rotated into two bounded files totaling 1,025–2,099 KiB. A 4 MiB tmpfs refused the oversized write. |
+| Inodes | Empty file creation failed with zero available inodes before the 60,000-file guard. |
+| Forced interruption and fresh run | Kill QEMU during repeated writes, reap it, check fixed disk length and host reserve, remove the disk, then successfully repeat the root trial. |
+
+**Root-only quota · reject.** In an additional XFS project-quota trial, a 16 MiB container limit stopped a 32 MiB root write while a 32 MiB volume write succeeded under the same settings. See [Docker storage options](https://docs.docker.com/reference/cli/dockerd/#overlay2size). The [earlier tmpfs test](../../scripts/probe-m2.sh) bounded 4 MiB and 64 inodes but consumes RAM. A pre-provisioned quota runner remains possible only with coverage of every writable location.
+
+The 17 trials passed with two vCPUs, 1,536 MiB guest RAM, one non-sparse 768 MiB raw disk, no network adapter, no host share and a separate RAM-backed guest system. Time from disk allocation to daemon readiness and fixture import ranged from 0.92 to 1.10 s. Total trial times ranged from 1.38 to 2.17 s. Child high-water RSS reached 1,654,344 KiB. The host required over 2 GiB spare beyond disk allocation. Setup and image construction were outside these timings. These are engineering measurements, not release budgets. The production supervisor still needs independent lease expiry, host reservations, log caps and recovery when the supervisor itself dies.
+
+### Reproduce on a dedicated lab machine
+
+Use a non-root Arch Linux x86-64 host with KVM access, a trusted absolute scratch location with at least 4 GiB free, matching kernel and modules, Docker engine binaries, buildx, QEMU, SeaBIOS, cpio, zstd, e2fsprogs and xfsprogs. No host mounts, package installation or host Docker daemon are required by the scripts. Obtain a reviewed Alpine root filesystem export separately. Treat the archive and binaries as executable trusted inputs. Do not supply an audited project's image.
 
 ```sh
-./scripts/probe-m2.sh sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+export TMPDIR=/var/tmp
+lab=$(mktemp -d)
+bash scripts/lab/build-guest.sh "$ALPINE_EXPORT" "$BUILDX" "$lab/guest"
+python3 -I scripts/lab/storage.py "$KERNEL" "$lab/guest" "$FIRMWARE_DIRECTORY"
+rm "$lab/guest"
+rmdir "$lab"
 ```
 
-This bounded tmpfs consumes memory. Reject it as the general simulation backend. It proves nothing about persistent volumes, build caches, logs, crash cleanup or physical allocation. No VM or host quota changes were made. A preallocated disposable VM and an administrator-provisioned quota filesystem remain candidates. The VM executable was absent on this host. Before choosing a default, run the [full storage matrix](resources.md#storage-feasibility) on dedicated ext4 and XFS machines, including time, peak backing storage and teardown after forced interruption. Keep Android acceleration a separate decision.
+The [builder](../../scripts/lab/build-guest.sh) packages the [guest init](../../scripts/lab/storage-init) with local runtime dependencies. The [driver](../../scripts/lab/storage.py) formats only a new raw file per trial, monitors serial output and removes its own temporary directory. The lab used Arch kernel 7.3.11, Docker 29.10.2 with overlay2, buildx 0.39.1, xfsprogs 7.3.0 and QEMU 11.2.0. Tested SHA-256 inputs follow. Archive metadata can change rebuilt hashes.
+
+| Input | Digest |
+| --- | --- |
+| Alpine local image ID | `deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e` |
+| Export | `50e88624b5738da59c8a36db2701e8ac6245b6627732653d5ba41fe8d1fbd3ad` |
+| Guest archive | `fcd661f5a09e3ac1f52ab400474b19730722b577cd876a70e1dd7b79843e7452` |
+| Kernel | `9a11541559fae300004c654b53be8e4ce95555870b36f5068267eb94cad45d19` |
+| QEMU binary | `8cc3545d26692ed42549f6dec529d717d0af91c0dbbf7da78f720bf18ddc3f5f` |
+| Docker daemon | `ed8fe38a6ec287eb9a90a24ff106c2a7299f140308ed84fe2f97d6685ad1b131` |
+
+## Planning impact
+
+Budget an initial 2–4 engineering weeks for the broker, ledger and adapter contracts (M2.2–M2.3), 3–5 for supervision and environment construction (M2.4–M2.5), and 4–7 for locked cases, execution, grading, recovery, concurrency and review through M2.9. These are planning estimates for one engineer and exclude live access, device support and external review delays. Re-estimate after the first complete project. If no live billing path qualifies, keep the runner offline and withhold the real pilot gate.

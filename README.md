@@ -7,7 +7,7 @@
 
 ModernFlowBench is an open-source project building a local Rust CLI for comparing AI coding workflows on your own repository. We want developers to measure what changes when they add instructions, memory, skills, planning, reviewers or parallel agents.
 
-**M2.4 in progress.** The [synthetic supervisor](docs/supervisor.md) tests single-job limits, cache isolation and crash recovery. The [adapter tests](docs/adapters.md) cover simulated T3 selection import, a generic executable and a pinned Codex build. The Rust CLI can inspect a repository, record a private inventory and run the M1.1 synthetic demo. The [Rust broker](docs/broker.md) tests consent and spending limits with a synthetic provider. The CLI cannot execute your project, call a provider or publish results yet. Those capabilities have separate [roadmap gates](docs/roadmap/README.md).
+**M2.4 in progress.** The [synthetic supervisor](docs/supervisor.md) tests single-job limits, cache isolation and crash recovery. An optional [VM lab](docs/vm-lab.md) checks shutdown after coordinator loss. The [adapter tests](docs/adapters.md) cover simulated T3 selection import, a generic executable and a pinned Codex build. The Rust CLI can inspect a repository, record a private inventory and run the M1.1 synthetic demo. The [Rust broker](docs/broker.md) tests consent and spending limits with a synthetic provider. The CLI cannot execute your project, call a provider or publish results yet. Those capabilities have separate [roadmap gates](docs/roadmap/README.md).
 
 [Start with the specification](plan/m0/README.md) · [Roadmap](docs/roadmap/README.md) · [Contributing](CONTRIBUTING.md)
 

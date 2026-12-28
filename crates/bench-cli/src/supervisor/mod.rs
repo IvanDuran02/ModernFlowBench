@@ -24,6 +24,8 @@ type Result<T> = std::result::Result<T, Error>;
 
 mod image;
 mod journal;
+#[cfg(any(test, feature = "vm-lab"))]
+pub mod vm;
 
 use crate::broker::{Id, boot_ms, storage::DirectoryLock};
 use rusqlite::{Connection, params};
@@ -134,14 +136,26 @@ impl Supervisor {
         execute: bool,
         provision: bool,
     ) -> Result<Grant> {
+        self.approve_class(job, capacity, execute, provision, Limits::FIXTURE, 300_000)
+    }
+
+    fn approve_class(
+        &self,
+        job: Job,
+        capacity: Capacity,
+        execute: bool,
+        provision: bool,
+        limits: Limits,
+        max_ms: i64,
+    ) -> Result<Grant> {
         if !execute {
             return Err(Error::Approval);
         }
-        if job.limits != Limits::FIXTURE {
+        if job.limits != limits {
             return Err(Error::Unsupported);
         }
         let remaining = job.deadline_boot_ms.saturating_sub(self.clock.now());
-        if remaining <= 0 || remaining > 300_000 {
+        if remaining <= 0 || remaining > max_ms {
             return Err(Error::Expired);
         }
         capacity.admit(job.limits)?;
@@ -169,6 +183,27 @@ impl Supervisor {
         result
     }
 
+    fn dispatch(
+        &self,
+        lease: &Lease,
+        limits: Limits,
+        live: &mut impl FnMut() -> Capacity,
+    ) -> Result<File> {
+        live().admit(limits)?;
+        self.state_headroom()?;
+        self.fence(lease)?;
+        self.allocate(lease)?;
+        let held = self
+            .claim_image(&lease.attempt, false)?
+            .ok_or(Error::Ownership)?;
+        self.fence(lease)?;
+        self.db
+            .execute("INSERT INTO dispatch VALUES(?)", [&lease.attempt])?;
+        self.point("dispatch");
+        self.fence(lease)?;
+        Ok(held)
+    }
+
     fn execute(
         &self,
         lease: &Lease,
@@ -176,17 +211,7 @@ impl Supervisor {
         live: &mut impl FnMut() -> Capacity,
         load: Load,
     ) -> Result<Receipt> {
-        live().admit(limits)?;
-        self.state_headroom()?;
-        self.fence(lease)?;
-        self.allocate(lease)?;
-        self.verify_image(&lease.attempt, false)?
-            .ok_or(Error::Ownership)?;
-        self.fence(lease)?;
-        self.db
-            .execute("INSERT INTO dispatch VALUES(?)", [&lease.attempt])?;
-        self.point("dispatch");
-        self.fence(lease)?;
+        let _held = self.dispatch(lease, limits, live)?;
         let measured = load.peak;
         self.db.execute(
             "INSERT INTO usage VALUES(?,?,?,?,?,?,?,?)",

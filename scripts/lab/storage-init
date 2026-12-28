@@ -1,0 +1,86 @@
+#!/bin/busybox sh
+# PID 1 in a disposable, networkless lab VM only.
+[ "$$" = 1 ] && [ "$mfb_guest" = yes ] || exit 2
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t cgroup2 none /sys/fs/cgroup
+mkdir /dev/pts
+mount -t devpts none /dev/pts
+exec >/dev/console 2>&1
+trap 'poweroff -f' EXIT
+set -eu
+insmod /overlay.ko
+if [ "$fs" = xfs ]; then insmod /xfs.ko; fi
+if [ "$probe" = quota ]; then
+    mount -t xfs -o pquota /dev/vda /job
+else
+    mount -t "$fs" /dev/vda /job
+fi
+mkdir /var
+ln -s /run /var/run
+touch /etc/resolv.conf
+echo '127.0.0.1 localhost' >/etc/hosts
+dockerd --data-root=/job/docker --storage-driver=overlay2 --iptables=false \
+    --ip6tables=false --bridge=none --ip-masq=false --ip-forward=false \
+    --userland-proxy=false >/daemon 2>&1 &
+for i in $(seq 1 100); do test -S /run/docker.sock && break; sleep .1; done
+docker import /fixture.tar fixture:local >/dev/null
+echo "MFB ready $fs $probe"
+worker() {
+    docker run --pull never --network none --pids-limit 32 --memory 128m --cap-drop ALL "$@"
+}
+case "$probe" in
+    root|volume|tmp)
+        set --
+        case "$probe" in
+            volume) set -- -v data:/work ;;
+            tmp) set -- --tmpfs /work:size=4m ;;
+        esac
+        worker "$@" fixture:local sh -c '
+            mkdir -p /work &&
+            dd if=/dev/zero of=/work/big bs=1M count=900' >/result 2>&1 && exit 1
+        grep -Ei 'dd: .*no space left' /result || { tail /result; exit 1; }
+        ;;
+    inodes)
+        worker fixture:local sh -c '
+            mkdir /files && cd /files || exit 1
+            i=0
+            while [ "$i" -lt 60000 ]; do : > "$i"; i=$((i+1)); done' >/result 2>&1 && exit 1
+        grep -i 'no space left' /result || { tail /result; exit 1; }
+        df -i /job
+        test "$(df -i /job | tail -1 | awk '{print $4}')" -eq 0
+        ;;
+    cache)
+        mkdir /context
+        cd /context
+        printf '%s\n' 'FROM fixture:local' 'RUN --mount=type=cache,target=/cache dd if=/dev/zero of=/cache/big bs=1M count=900' >Dockerfile
+        docker build --progress=plain --network=none . >/result 2>&1 && exit 1
+        grep -Ei 'dd: .*no space left' /result || { tail /result; exit 1; }
+        ;;
+    logs)
+        worker --name noisy --log-driver json-file --log-opt max-size=1m --log-opt max-file=2 \
+            fixture:local sh -c 'yes abcdefghijklmnopqrstuvwxyz | head -c 8388608' >/dev/null
+        size=$(du -ck /job/docker/containers/*/*-json.log* | tail -1 | cut -f1)
+        echo "rotated KiB $size"
+        test "$size" -gt 1024 && test "$size" -lt 2100 || exit 1
+        ;;
+    quota)
+        worker --storage-opt size=16m fixture:local dd if=/dev/zero of=/root-fill bs=1M count=32 >/result 2>&1 && exit 1
+        grep -Ei 'quota exceeded|no space left' /result || { tail /result; exit 1; }
+        # The very same limit does not constrain a separate volume.
+        worker --storage-opt size=16m -v data:/work fixture:local dd if=/dev/zero of=/work/fill bs=1M count=32
+        ;;
+    kill)
+        worker fixture:local sh -c 'set -e
+            dd if=/dev/zero of=/big bs=1M count=128
+            echo "MFB writing"
+            while :; do dd if=/dev/zero of=/big bs=1M count=128 2>/dev/null; done'
+        exit 1 ;;
+    *) exit 1 ;;
+esac
+df -k /job
+sync
+echo "MFB passed $fs $probe"

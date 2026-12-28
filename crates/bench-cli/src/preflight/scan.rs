@@ -1,53 +1,80 @@
 use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::{Duration, Instant},
+    time::Instant,
 };
+pub(super) const CONTENT: Problem = Problem(
+    "unsupported",
+    "File or total content byte limit exceeded. Select a smaller root.",
+);
 pub const FILE_MAX: u64 = 16 << 20;
 pub const TOTAL: u64 = 512 << 20;
 pub const COUNT: usize = 120_000;
 
-struct Limits {
-    entries: usize,
-    bytes: u64,
-    seconds: u64,
-}
+use policy::{Finding, Limits, Policy};
 
 pub struct Scan {
+    policy: Policy,
+    scope: String,
+    matches: BTreeSet<Finding>,
     limits: Limits,
     start: Instant,
     seen: usize,
     path_bytes: usize,
+    subdirectory: Option<String>,
     bytes: u64,
     files: BTreeMap<String, String>,
     context: BTreeSet<String>,
     excluded: BTreeSet<String>,
     stack: BTreeSet<&'static str>,
     signals: BTreeMap<&'static str, usize>,
+    examples: BTreeMap<&'static str, String>,
     roots: BTreeMap<String, BTreeSet<&'static str>>,
 }
-impl Default for Scan {
-    fn default() -> Self {
+impl Scan {
+    pub fn new(policy: Policy, scope: String) -> Self {
         Self {
-            limits: Limits {
-                entries: COUNT,
-                bytes: TOTAL,
-                seconds: 120,
-            },
+            limits: policy.limits,
+            policy,
+            scope,
+            matches: BTreeSet::new(),
             start: Instant::now(),
             seen: 0,
             path_bytes: 0,
+            subdirectory: None,
             bytes: 0,
             files: BTreeMap::new(),
             context: BTreeSet::new(),
             excluded: BTreeSet::new(),
             stack: BTreeSet::new(),
             signals: BTreeMap::new(),
+            examples: BTreeMap::new(),
             roots: BTreeMap::new(),
         }
     }
 }
 type Blobs = Vec<(&'static str, String)>;
+
+// Keys can be embedded in JSON or source code. Bound the label search
+// independently of line length, and never retain the matched text.
+fn private_key_header(data: &[u8]) -> bool {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    data.windows(BEGIN.len()).enumerate().any(|(i, marker)| {
+        if marker != BEGIN {
+            return false;
+        }
+        let tail = &data[i + BEGIN.len()..];
+        let Some(end) = tail.iter().take(65).position(|b| *b == b'-') else {
+            return false;
+        };
+        let label = &tail[..end];
+        tail[end..].starts_with(b"-----")
+            && (label.ends_with(b"PRIVATE KEY") || label.ends_with(b"PRIVATE KEY BLOCK"))
+            && label
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b' ')
+    })
+}
 
 fn stack(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -77,30 +104,77 @@ impl Scan {
             .seconds
             .checked_sub(self.start.elapsed().as_secs())
             .filter(|n| *n > 0)
-            .ok_or(LIMIT)
+            .ok_or(Problem(
+                "unsupported",
+                "Scan time limit exceeded. Select a smaller root.",
+            ))
     }
     pub fn step(&mut self) -> Result<()> {
-        checkpoint()?;
         self.seen += 1;
-        if self.seen > self.limits.entries
-            || self.start.elapsed() >= Duration::from_secs(self.limits.seconds)
-        {
-            return Err(LIMIT);
+        if self.seen > self.limits.entries {
+            return Err(Problem(
+                "unsupported",
+                "Scan entry limit exceeded. Select a smaller root.",
+            ));
         }
-        Ok(())
+        self.remaining().map(|_| ())
     }
     pub fn account_path(&mut self, path: &str) -> Result<()> {
+        if self.subdirectory.is_none()
+            && let Some((first, _)) = path.split_once('/')
+        {
+            self.subdirectory = Some(first.to_owned());
+        }
         self.path_bytes += path.len();
         if path.len() > 2048 || path.matches('/').count() > 64 || self.path_bytes > 24 << 20 {
             return Err(LIMIT);
         }
         Ok(())
     }
-    fn signal(&mut self, key: &'static str) {
+    fn signal(&mut self, id: &str, key: &'static str) {
+        // Keep one deterministic source per hint, regardless of scan order.
+        let sample = self.examples.entry(key).or_insert_with(|| id.into());
+        if id < sample.as_str() {
+            id.clone_into(sample);
+        }
         *self.signals.entry(key).or_default() += 1
     }
-    pub fn counts(&self) -> (usize, u64) {
-        (self.files.len(), self.bytes)
+    pub fn report_stop(&self, cause: &Problem) {
+        let l = self.limits;
+        let _ = writeln!(
+            io::stderr(),
+            "Incomplete inventory. Scanned {} files, {} bytes, {} entries visited, {} exclusions. Remaining scope unverified. No inventory saved.",
+            self.files.len(),
+            self.bytes,
+            self.seen,
+            self.excluded.len()
+        );
+        let _ = writeln!(
+            io::stderr(),
+            "Limits {} entries, {} bytes, {} seconds.",
+            l.entries,
+            l.bytes,
+            l.seconds
+        );
+        if cause.0 == "unsupported"
+            && let Some(first) = &self.subdirectory
+        {
+            if SHOW_PATHS.load(Ordering::Relaxed) {
+                let _ = writeln!(
+                    io::stderr(),
+                    "For a narrower scope, review subdirectory {first:?} and use --working-tree."
+                );
+            } else {
+                let _ = writeln!(
+                    io::stderr(),
+                    "Example narrower root (relative path SHA-256) {}. Review scope before using --working-tree.",
+                    hash(first.as_bytes())
+                );
+            }
+        }
+    }
+    pub fn available_bytes(&self) -> u64 {
+        self.limits.bytes.saturating_sub(self.bytes)
     }
     pub fn add(&mut self, path: &str, exec: bool, data: &[u8]) -> Result<()> {
         self.bytes += data.len() as u64;
@@ -108,9 +182,10 @@ impl Scan {
             return Err(LIMIT);
         }
         let id = hash(path.as_bytes());
+        let content = hash(data);
         if self
             .files
-            .insert(id.clone(), format!("{} {}", u8::from(exec), hash(data)))
+            .insert(id.clone(), format!("{} {}", u8::from(exec), content))
             .is_some()
         {
             return Err(SCOPE);
@@ -127,6 +202,7 @@ impl Scan {
                     .split(|b| *b == b'\n')
                     .any(|l| l.trim_ascii() == b"sdk: flutter")
             {
+                self.signal(&id, "flutter_sdk");
                 self.stack.insert("flutter");
             }
         }
@@ -140,42 +216,103 @@ impl Scan {
                 | "copilot-instructions.md"
                 | "README.md"
                 | ".cursorrules"
+                | ".mcp.json"
+                | "mcp.json"
         ) || path
             .split('/')
             .any(|p| matches!(p, ".cursor" | ".claude" | ".codex" | ".agents"))
         {
-            self.context.insert(id);
+            self.context.insert(id.clone());
+        }
+        // Inspect literal markers only. Never expand build or service files.
+        let has_line = |marker: &[u8]| {
+            data.split(|b| *b == b'\n')
+                .any(|l| l.trim_ascii() == marker)
+        };
+        if matches!(name, "go.work" | "pnpm-workspace.yaml" | "lerna.json")
+            || name == "Cargo.toml" && has_line(b"[workspace]")
+        {
+            self.signal(&id, "workspaces");
+        }
+        if matches!(
+            name,
+            "rust-toolchain"
+                | "rust-toolchain.toml"
+                | ".nvmrc"
+                | ".tool-versions"
+                | ".python-version"
+                | ".fvmrc"
+        ) {
+            self.signal(&id, "runtime_pins");
+        }
+        if name == "Makefile"
+            && data.split(|b| *b == b'\n').any(|line| {
+                let Some(end) = line.iter().position(|b| *b == b':') else {
+                    return false;
+                };
+                end > 0
+                    && line.get(end + 1) != Some(&b'=')
+                    && line[..end]
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(b))
+            })
+        {
+            self.signal(&id, "make_targets");
+        }
+        if stack(name) == Some("compose") && has_line(b"services:") {
+            self.signal(&id, "service_declarations");
+        }
+        if path.split('/').any(|p| p == "migrations") {
+            self.signal(&id, "migrations");
         }
         if name.ends_with(".lock")
             || matches!(name, "package-lock.json" | "go.sum" | "pnpm-lock.yaml")
         {
-            self.signal("locks")
+            self.signal(&id, "locks")
         }
         if path.contains(".github/workflows/") || name == ".gitlab-ci.yml" {
-            self.signal("ci")
+            self.signal(&id, "ci")
         }
         if path
             .split('/')
             .any(|p| matches!(p, "tests" | "test" | "test_driver" | "integration_test"))
             || name.ends_with("_test.go")
         {
-            self.signal("tests")
+            self.signal(&id, "tests")
         }
         if data.starts_with(b"version https://git-lfs.github.com/spec/") {
-            self.signal("lfs_pointers")
+            self.signal(&id, "lfs_pointers")
         }
         if name == ".gitmodules" {
-            self.signal("submodules")
+            self.signal(&id, "submodules")
         }
-        if name == ".env"
+        let sensitive_name = name == ".env"
             || name.starts_with(".env.")
             || name.ends_with(".pem")
-            || name.ends_with(".key")
-            || data
-                .split(|b| *b == b'\n')
-                .any(|line| line.starts_with(b"-----BEGIN ") && line.ends_with(b"PRIVATE KEY-----"))
-        {
-            self.signal("sensitive_candidates");
+            || name.ends_with(".key");
+        let private_key = private_key_header(data);
+        if sensitive_name || private_key {
+            self.signal(&id, "sensitive_candidates");
+        }
+        for (rule, found) in [
+            ("sensitive_name", sensitive_name),
+            ("private_key", private_key),
+        ] {
+            if !found {
+                continue;
+            }
+            if self.matches.len() >= 4096 {
+                return Err(Problem(
+                    "unsupported",
+                    "Sensitive finding limit exceeded (4096). Review a smaller root with --working-tree.",
+                ));
+            }
+            self.matches.insert(Finding {
+                scope: self.scope.clone(),
+                path: id.clone(),
+                content: content.clone(),
+                rule: rule.to_owned(),
+            });
         }
         Ok(())
     }
@@ -206,7 +343,10 @@ impl Scan {
             }
             stamps.insert(p.to_owned(), (m.ino(), m.ctime(), m.ctime_nsec()));
             if !dir {
-                let bytes = root.read(p, FILE_MAX.min(self.limits.bytes - self.bytes))?;
+                if m.len() > self.available_bytes() || m.len() > FILE_MAX {
+                    return Err(CONTENT);
+                }
+                let bytes = root.read(p, FILE_MAX.min(self.available_bytes()))?;
                 self.add(p, m.mode() & 0o111 != 0, &bytes)?;
             }
             Ok(true)
@@ -228,15 +368,35 @@ impl Scan {
         let inv = json!({"schema_version":"1.0","kind":"inventory","source":meta["source"],"history":meta["history"],
             "vcs":if git{"git"}else{"plain"},"stack":self.stack,"snapshot_digest":hash(snapshot.as_bytes()),
             "context_index_digest":hash(context.as_bytes()),"exclusions_digest":hash(excluded.as_bytes())});
-        let detail = json!({"version":1,"selection":meta,"files":self.files.len(),"bytes":self.bytes,
-            "indicators":self.signals,"manifest_roots":self.roots,"eligible_for_execution":false});
+        let (reviewed, open): (Vec<_>, Vec<_>) = self
+            .matches
+            .iter()
+            .partition(|m| self.policy.false_positives.contains(m));
+        let detail = json!({"version":2,"policy_digest":self.policy.digest,"limits":self.limits,"scope":self.scope,
+            "sensitive_review":{"open":open,"false_positives":reviewed},"selection":meta,"files":self.files.len(),"bytes":self.bytes,
+            "indicators":self.signals,"indicator_examples":self.examples,"confidence":"heuristic","manifest_roots":self.roots,"eligible_for_execution":false});
         let source = if meta["source"] == "commit" {
             "Git commit only. Local edits and untracked files excluded."
         } else {
             "Working tree including ignored files except documented exclusions."
         };
+        let mut guidance = String::new();
+        if self.roots.len() > 1 {
+            guidance.push_str(
+                "\nMultiple manifest roots. Review entry points and shared dependencies.",
+            );
+        }
+        if !open.is_empty() {
+            guidance.push_str(
+                "\nReview sensitive matches in private discovery.json before sharing any input.",
+            );
+        }
+        if self.signals.contains_key("lfs_pointers") || self.signals.contains_key("submodules") {
+            guidance
+                .push_str("\nExternal inputs may be missing. Check assets and submodule scope.");
+        }
         let summary = format!(
-            "{source}\n{} files   {} bytes   {} excluded entries   {} context candidates\nStack   {}\nManifest roots   {}   Indicators   {}\nHeuristics only. No execution or disclosure authorized.",
+            "{source}\n{} files   {} bytes   {} excluded entries   {} context candidates\nStack   {}\nManifest roots   {}   Indicators   {}\nSensitive matches   {} open   {} reviewed as false positives.{guidance}\nHeuristics only. No execution or disclosure authorized.",
             self.files.len(),
             self.bytes,
             self.excluded.len(),
@@ -244,10 +404,12 @@ impl Scan {
             if self.stack.is_empty() {
                 "unknown".into()
             } else {
-                self.stack.into_iter().collect::<Vec<_>>().join(", ")
+                self.stack.iter().copied().collect::<Vec<_>>().join(", ")
             },
             self.roots.len(),
-            detail["indicators"]
+            detail["indicators"],
+            open.len(),
+            reviewed.len()
         );
         let blobs = vec![
             ("snapshot.json", snapshot),
@@ -255,6 +417,7 @@ impl Scan {
             ("context.json", context),
             ("discovery.json", detail.to_string()),
         ];
+        self.remaining()?;
         if blobs.iter().any(|(_, b)| b.len() > 32 << 20) {
             return Err(LIMIT);
         }
@@ -268,19 +431,19 @@ mod tests {
 
     #[test]
     fn independent_limits_stop_before_publication() {
-        let mut count = Scan::default();
+        let mut count = Scan::new(Policy::load(None).unwrap(), "test".into());
         count.limits.entries = 10_000;
         for _ in 0..10_000 {
             count.step().unwrap();
         }
         assert!(count.step().is_err());
-        let mut bytes = Scan::default();
+        let mut bytes = Scan::new(Policy::load(None).unwrap(), "test".into());
         bytes.limits.bytes = 8 << 20;
         bytes.add("first", false, &vec![0; 8 << 20]).unwrap();
         assert!(bytes.add("next", false, b"x").is_err());
-        let mut clock = Scan::default();
+        let mut clock = Scan::new(Policy::load(None).unwrap(), "test".into());
         clock.limits.seconds = 1;
-        clock.start -= Duration::from_secs(2);
+        clock.start -= std::time::Duration::from_secs(2);
         assert!(clock.remaining().is_err());
         assert!(clock.step().is_err());
     }

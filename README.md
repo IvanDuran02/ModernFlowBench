@@ -7,7 +7,7 @@
 
 ModernFlowBench is an open-source project building a local Rust CLI for comparing AI coding workflows on your own repository. We want developers to measure what changes when they add instructions, memory, skills, planning, reviewers or parallel agents.
 
-**M2 preview · Offline discovery.** The Rust CLI can inspect a repository, record a private inventory and run the M1.1 synthetic demo. It cannot execute your project, call a provider or publish results yet. Those capabilities have separate [roadmap gates](docs/roadmap/README.md).
+**M2.0 and M2.1 · Offline discovery.** The Rust CLI can inspect a repository, record a private inventory and run the M1.1 synthetic demo. It cannot execute your project, call a provider or publish results yet. Those capabilities have separate [roadmap gates](docs/roadmap/README.md).
 
 [Start with the specification](plan/m0/README.md) · [Roadmap](docs/roadmap/README.md) · [Contributing](CONTRIBUTING.md)
 
@@ -40,7 +40,7 @@ target/release/bench discover --repo .
 
 Doctor reports local capabilities without starting project tools or checking accounts. Discover reads Git HEAD by default and saves a private inventory. Use `--working-tree` for a plain folder or local edits. This includes ignored files except [explicit exclusions](docs/preflight.md). The scan never runs the project's builds or tests. It cannot establish whether your workflow helps yet.
 
-Read the [scope, storage and limits](docs/preflight.md) before using private projects. See the [first feasibility results](docs/roadmap/feasibility.md) for the provider and storage experiments.
+Read the [scope, storage and limits](docs/preflight.md) before using private projects. [Optional private settings](docs/preflight.md#optional-private-settings) can lower scan limits, preview declared model settings and record reviewed false positives. See the [feasibility results](docs/roadmap/feasibility.md) for the provider and storage experiments.
 
 ### Run in CI
 

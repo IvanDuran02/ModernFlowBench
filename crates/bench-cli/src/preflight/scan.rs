@@ -1,4 +1,5 @@
 use super::*;
+use modernflowbench_core::context;
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Instant,
@@ -54,27 +55,6 @@ impl Scan {
     }
 }
 type Blobs = Vec<(&'static str, String)>;
-
-// Keys can be embedded in JSON or source code. Bound the label search
-// independently of line length, and never retain the matched text.
-fn private_key_header(data: &[u8]) -> bool {
-    const BEGIN: &[u8] = b"-----BEGIN ";
-    data.windows(BEGIN.len()).enumerate().any(|(i, marker)| {
-        if marker != BEGIN {
-            return false;
-        }
-        let tail = &data[i + BEGIN.len()..];
-        let Some(end) = tail.iter().take(65).position(|b| *b == b'-') else {
-            return false;
-        };
-        let label = &tail[..end];
-        tail[end..].starts_with(b"-----")
-            && (label.ends_with(b"PRIVATE KEY") || label.ends_with(b"PRIVATE KEY BLOCK"))
-            && label
-                .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b' ')
-    })
-}
 
 fn stack(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -206,22 +186,7 @@ impl Scan {
                 self.stack.insert("flutter");
             }
         }
-        if matches!(
-            name,
-            "AGENTS.md"
-                | "CLAUDE.md"
-                | "GEMINI.md"
-                | "SKILL.md"
-                | "MEMORY.md"
-                | "copilot-instructions.md"
-                | "README.md"
-                | ".cursorrules"
-                | ".mcp.json"
-                | "mcp.json"
-        ) || path
-            .split('/')
-            .any(|p| matches!(p, ".cursor" | ".claude" | ".codex" | ".agents"))
-        {
+        if context::classify(path).is_some() {
             self.context.insert(id.clone());
         }
         // Inspect literal markers only. Never expand build or service files.
@@ -286,11 +251,8 @@ impl Scan {
         if name == ".gitmodules" {
             self.signal(&id, "submodules")
         }
-        let sensitive_name = name == ".env"
-            || name.starts_with(".env.")
-            || name.ends_with(".pem")
-            || name.ends_with(".key");
-        let private_key = private_key_header(data);
+        let sensitive_name = context::sensitive_name(name);
+        let private_key = context::private_key_header(data);
         if sensitive_name || private_key {
             self.signal(&id, "sensitive_candidates");
         }

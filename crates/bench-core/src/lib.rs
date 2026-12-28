@@ -1,5 +1,6 @@
 //! Domain types for ModernFlowBench. See the M0 data contract for scoring rules.
 
+pub mod context;
 pub mod inventory;
 pub mod score;
 

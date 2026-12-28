@@ -14,11 +14,10 @@ use rustix::{
     path::Arg,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, Read, Write},
-    marker::PhantomData,
     os::{
         fd::{AsFd, AsRawFd},
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -30,6 +29,8 @@ const NAME: &str = "suites.sqlite3";
 /// Shows that a folder and all files in it belong to a store.
 const MARK: &str = "store";
 const MARKED: &[u8] = b"ModernFlowBench suite store\n";
+/// Working space for trials.
+const COPIES: &str = "copies";
 const V1: &str = include_str!("v1.sql");
 
 #[derive(Debug, PartialEq, Eq)]
@@ -106,8 +107,8 @@ fn read(root: impl AsFd, path: &str, max: usize) -> Option<Vec<u8>> {
 pub struct Store {
     db: Connection,
     dir: PathBuf,
-    /// Nothing from an earlier process is left in `copies`.
-    clean: Cell<bool>,
+    /// Folders with old trial files that still have to be deleted.
+    left: RefCell<Vec<String>>,
     next: Cell<u64>,
     // Drop after SQLite has closed.
     lock: DirectoryLock,
@@ -157,7 +158,7 @@ impl Store {
         let store = Self {
             db,
             dir: dir.into(),
-            clean: Cell::new(false),
+            left: RefCell::new(vec![COPIES.into()]),
             next: Cell::new(0),
             lock,
         };
@@ -166,18 +167,21 @@ impl Store {
         Ok(store)
     }
 
-    /// Working space in the locked folder, wherever that is by now.
-    fn copies(&self) -> PathBuf {
-        self.lock.path().join("copies")
+    /// A path in the locked folder, wherever that is by now.
+    fn inside(&self, name: &str) -> PathBuf {
+        self.lock.path().join(name)
     }
+    /// Delete what earlier trials left. Current ones are not affected.
     fn tidy(&self) -> Result<()> {
-        if !self.clean.get() {
-            let copies = self.copies();
-            clear(&copies).map_err(|_| Error::Leftovers(self.dir.join("copies")))?;
-            folder(&copies)?;
-            self.clean.set(true);
+        let mut left = self.left.borrow_mut();
+        while let Some(name) = left.last() {
+            clear(&self.inside(name)).map_err(|_| Error::Leftovers(self.dir.join(name)))?;
+            left.pop();
         }
-        Ok(())
+        match folder(&self.inside(COPIES)) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            made => Ok(made?),
+        }
     }
     /// SQLite looks for its journal at the old path. Another store may be there
     /// by now, so nothing works until this one is opened again.
@@ -245,13 +249,10 @@ impl Store {
         self.stayed()?;
         self.tidy()?;
         let n = self.next.replace(self.next.get() + 1);
-        let path = self.copies().join(n.to_string());
-        folder(&path)?;
+        let name = format!("{COPIES}/{n}");
+        folder(&self.inside(&name))?;
         // Dropping `copy` on an error deletes whatever was written.
-        let copy = TrialFiles {
-            path,
-            store: PhantomData,
-        };
+        let copy = TrialFiles { name, store: self };
         write(&copy.source(), &start.source)?;
         write(&copy.home(), &start.home)?;
         Ok(copy)
@@ -369,25 +370,31 @@ fn write(root: &Path, tree: &Tree) -> io::Result<()> {
 /// even if the store was renamed and another one took its place. Resolve them
 /// with [`fs::canonicalize`] before another program gets them.
 pub struct TrialFiles<'a> {
-    path: PathBuf,
+    name: String,
     // The lock of the store has to outlive its copies.
-    store: PhantomData<&'a Store>,
+    store: &'a Store,
 }
 
 impl TrialFiles<'_> {
     #[must_use]
     pub fn source(&self) -> PathBuf {
-        self.path.join("source")
+        self.path().join("source")
     }
     #[must_use]
     pub fn home(&self) -> PathBuf {
-        self.path.join("home")
+        self.path().join("home")
+    }
+    fn path(&self) -> PathBuf {
+        self.store.inside(&self.name)
     }
 }
 impl Drop for TrialFiles<'_> {
     fn drop(&mut self) {
-        // The next owner of the store deletes anything that remains.
-        let _ = clear(&self.path);
+        // The next copy tries again, and reports it if that fails as well.
+        if clear(&self.path()).is_err() {
+            let name = std::mem::take(&mut self.name);
+            self.store.left.borrow_mut().push(name);
+        }
     }
 }
 

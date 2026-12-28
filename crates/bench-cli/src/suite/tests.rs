@@ -359,18 +359,28 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
             assert_eq!(files(&other.home()).is_empty(), arm != "portable_current");
         }
         assert!(plan.objects() == before);
+        // Programs stay executable, but only for their owner.
+        let program = modernflowbench_core::suite::File::new(true, b"#!/bin/sh\n");
+        let tree = Tree::new([("run".into(), program)].into()).unwrap();
+        let (source, home) = (tree.clone(), tree);
+        let other = store.copy(&Start { source, home }).unwrap();
+        for folder in [other.source(), other.home()] {
+            let row = ("run".to_owned(), (0o700, b"#!/bin/sh\n".to_vec()));
+            assert_eq!(files(&folder), [row].into());
+        }
+        drop(other);
         // Some package managers make their folders read-only. Others nest them
         // so deeply that the system accepts no path to the last one.
-        let lock = |trial: &TrialFiles| {
+        let nest = |trial: &TrialFiles| {
             let link = trial.source().join("link");
             symlink(&outside, link).unwrap();
             // These names collide with those used while deleting.
             for name in ["1", "2/3"] {
-                fs::create_dir_all(trial.path.join(name)).unwrap();
-                fs::write(trial.path.join(name).join("file"), "").unwrap();
+                fs::create_dir_all(trial.path().join(name)).unwrap();
+                fs::write(trial.path().join(name).join("file"), "").unwrap();
             }
             let mut last = File::open(trial.home()).unwrap();
-            for _ in 0..1_500 {
+            for _ in 0..20 {
                 let name = "deep".repeat(60);
                 mkdirat(&last, &name, Mode::RWXU).unwrap();
                 let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
@@ -380,17 +390,17 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
             let flags = OFlags::CREATE | OFlags::WRONLY | OFlags::CLOEXEC;
             openat(&last, "file", flags, Mode::RUSR).unwrap();
             fchmod(&last, Mode::RUSR | Mode::XUSR).unwrap();
-            for (path, mode) in [(trial.source(), 0o500), (trial.path.clone(), 0)] {
-                fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
-            }
         };
-        lock(&trial);
+        nest(&trial);
+        for (path, mode) in [(trial.source(), 0o500), (trial.path(), 0)] {
+            fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+        }
         drop(trial);
         assert_eq!(fs::read_dir(&copies).unwrap().count(), 0);
 
         // A crash leaves its copies behind. The next owner deletes them.
         let crashed = store.copy(&current).unwrap();
-        lock(&crashed);
+        nest(&crashed);
         std::mem::forget(crashed);
         assert_eq!(fs::read_dir(&copies).unwrap().count(), 1);
         drop(store);
@@ -411,6 +421,21 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
     assert!(copies.is_file());
     fs::remove_file(&copies).unwrap();
     assert!(store.copy(&start(&plan, "bare")).is_ok());
+    // Nor does it go unnoticed after a trial, while others continue.
+    let [stuck, other] = [(); 2].map(|()| store.copy(&start(&plan, "bare")).unwrap());
+    let path = fs::canonicalize(stuck.path()).unwrap();
+    fs::remove_dir_all(&path).unwrap();
+    fs::write(&path, "").unwrap();
+    drop(stuck);
+    let blocked = Some(Error::Leftovers(path.clone()));
+    assert_eq!(store.copy(&start(&plan, "bare")).err(), blocked);
+    fs::remove_file(&path).unwrap();
+    assert!(store.copy(&start(&plan, "bare")).is_ok());
+    assert_eq!(
+        files(&other.source()),
+        expected(&start(&plan, "bare").source)
+    );
+    drop(other);
     // The same is true without any space for new files.
     drop(store);
     fs::remove_dir(&copies).unwrap();

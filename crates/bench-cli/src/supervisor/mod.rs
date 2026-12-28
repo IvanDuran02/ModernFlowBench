@@ -97,7 +97,24 @@ impl Receipt {
     }
 }
 
+#[derive(Default)]
+struct Clock {
+    #[cfg(test)]
+    override_ms: std::cell::Cell<Option<i64>>,
+}
+
+impl Clock {
+    fn now(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(now) = self.override_ms.get() {
+            return now;
+        }
+        boot_ms()
+    }
+}
+
 pub struct Supervisor {
+    clock: Clock,
     db: Connection,
     root: File,
     runner: Id,
@@ -106,7 +123,7 @@ pub struct Supervisor {
     boot: Id,
     _lock: DirectoryLock,
     #[cfg(test)]
-    hook: Option<fn(&str)>,
+    hook: Option<fn(&str, &Clock)>,
 }
 
 impl Supervisor {
@@ -123,7 +140,7 @@ impl Supervisor {
         if job.limits != Limits::FIXTURE {
             return Err(Error::Unsupported);
         }
-        let remaining = job.deadline_boot_ms.saturating_sub(boot_ms());
+        let remaining = job.deadline_boot_ms.saturating_sub(self.clock.now());
         if remaining <= 0 || remaining > 300_000 {
             return Err(Error::Expired);
         }
@@ -234,7 +251,18 @@ impl Supervisor {
             std::os::fd::AsRawFd::as_raw_fd(&self.root)
         ))
         .map_err(|_| Error::Storage)?;
-        if stat.f_bavail.saturating_mul(stat.f_frsize) < (16 << 20) || stat.f_favail < 16 {
+        Self::check_space(
+            stat.f_bavail.saturating_mul(stat.f_frsize),
+            stat.f_files,
+            stat.f_favail,
+        )
+    }
+
+    fn check_space(bytes: u64, total_inodes: u64, free_inodes: u64) -> Result<()> {
+        if total_inodes == 0 {
+            return Err(Error::Unsupported);
+        }
+        if bytes < (16 << 20) || free_inodes < 16 {
             return Err(Error::Storage);
         }
         Ok(())
@@ -243,7 +271,7 @@ impl Supervisor {
     fn point(&self, _name: &str) {
         #[cfg(test)]
         if let Some(hook) = self.hook {
-            hook(_name);
+            hook(_name, &self.clock);
         }
     }
 }

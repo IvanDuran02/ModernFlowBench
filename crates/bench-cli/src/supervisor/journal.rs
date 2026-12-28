@@ -119,6 +119,7 @@ impl Supervisor {
         )?;
         tx.commit()?;
         let mut runner = Self {
+            clock: Clock::default(),
             db,
             root,
             runner,
@@ -178,7 +179,7 @@ impl Supervisor {
                 params![key, snapshot.dependency()],
             )?;
         }
-        if boot_ms() >= j.deadline_boot_ms {
+        if self.clock.now() >= j.deadline_boot_ms {
             return Err(Error::Expired);
         }
         let l = j.limits;
@@ -224,7 +225,7 @@ impl Supervisor {
             ],
             |r| r.get(0),
         )?;
-        if boot_ms() >= deadline {
+        if self.clock.now() >= deadline {
             return Err(Error::Expired);
         }
         Ok(())
@@ -270,7 +271,7 @@ impl Supervisor {
                 .query_row("SELECT deadline FROM job WHERE attempt=?", [attempt], |r| {
                     r.get(0)
                 })?;
-        let expired = receipt.is_some() && boot_ms() >= deadline;
+        let expired = receipt.is_some() && self.clock.now() >= deadline;
         let receipt = receipt.filter(|_| !expired);
         let reason = if receipt.is_some() {
             "finished"

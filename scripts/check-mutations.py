@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection.
 CASES = [
+    ("cli", "supervisor/journal.rs", "if self.clock.now() >= deadline {", "if false {",
+     "expiry_never_issues_a_receipt_or_strands_a_slot"),
     ("cli", "supervisor/mod.rs", "live().admit(limits)?;", "",
      "shrinking_capacity_abandons_before_allocation"),
     ("cli", "supervisor/capacity.rs", "if used > bound", "if false",

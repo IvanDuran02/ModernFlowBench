@@ -240,7 +240,7 @@ fn replacement_files_are_quarantined_without_deletion() {
 fn abrupt_exit_reconciles_each_transition_twice() {
     if let Some(path) = std::env::var_os("MFB_SUPERVISOR_TEST_DIR") {
         let mut s = Supervisor::create(Path::new(&path), id(0)).unwrap();
-        s.hook = Some(|stage| {
+        s.hook = Some(|stage, _| {
             if std::env::var("MFB_SUPERVISOR_STOP").unwrap() == stage {
                 std::process::exit(73);
             }
@@ -377,4 +377,147 @@ fn isolated_cold_warm_build() {
     assert_eq!(artifacts[0], artifacts[1]);
     assert_ne!(artifacts[0], artifacts[2]);
     assert_eq!(count(&s, "cache"), 1);
+}
+
+#[test]
+fn expiry_never_issues_a_receipt_or_strands_a_slot() {
+    for when in ["before", "dispatch", "removed"] {
+        let (d, mut s) = setup();
+        s.clock.override_ms.set(Some(1));
+        let j = Job {
+            deadline_boot_ms: 10,
+            ..job(1)
+        };
+        let grant = s.approve(j, live(), true, true).unwrap();
+        match when {
+            "before" => s.clock.override_ms.set(Some(10)),
+            "dispatch" => {
+                s.hook = Some(|stage, clock| {
+                    if stage == "dispatch" {
+                        clock.override_ms.set(Some(10))
+                    }
+                })
+            }
+            "removed" => {
+                s.hook = Some(|stage, clock| {
+                    if stage == "removed" {
+                        clock.override_ms.set(Some(10))
+                    }
+                })
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            s.run(grant, live, Load::default()).err(),
+            Some(Error::Expired),
+            "{when}"
+        );
+        assert_eq!(count(&s, "dispatch"), i64::from(when != "before"));
+        assert_eq!(count(&s, "capture"), i64::from(when == "removed"));
+        assert_eq!(
+            s.status(j.attempt).unwrap(),
+            (when != "before").then_some(Status::Abandoned)
+        );
+        assert_eq!(count(&s, "active"), 0);
+        assert!(!d.0.join("snapshot.img").exists());
+    }
+}
+
+#[test]
+fn admission_is_checked_before_and_after_approval() {
+    let (_d, mut s) = setup();
+    s.clock.override_ms.set(Some(1));
+    let j = Job {
+        deadline_boot_ms: 300_001,
+        ..job(1)
+    };
+    let mut small = live();
+    small.available.ram_bytes -= 1;
+    let denied = Some(Error::Insufficient(Pool::RamBytes, 1));
+    assert_eq!(s.approve(j, small, true, true).err(), denied);
+    assert_eq!(
+        s.approve(
+            Job {
+                deadline_boot_ms: 300_002,
+                ..j
+            },
+            live(),
+            true,
+            true
+        )
+        .err(),
+        Some(Error::Expired)
+    );
+    let mut custom = j;
+    custom.limits.cpu_millis -= 1;
+    assert_eq!(
+        s.approve(custom, live(), true, true).err(),
+        Some(Error::Unsupported)
+    );
+    let grant = s.approve(j, live(), true, true).unwrap();
+    assert_eq!(s.run(grant, || small, Load::default()).err(), denied);
+    assert_eq!(count(&s, "job"), 0);
+    assert_eq!(count(&s, "cache"), 0);
+}
+
+#[test]
+fn storage_floor_and_unknown_inode_count() {
+    let check = Supervisor::check_space;
+    assert_eq!(check(16 << 20, 100, 16), Ok(()));
+    assert_eq!(check((16 << 20) - 1, 100, 16), Err(Error::Storage));
+    assert_eq!(check(16 << 20, 100, 15), Err(Error::Storage));
+    assert_eq!(check(16 << 20, 0, 0), Err(Error::Unsupported));
+}
+
+#[test]
+fn changed_seal_is_rejected_and_full_cache_allows_only_hits() {
+    let (_d, mut s) = setup();
+    let first = job(1);
+    let mut receipt = run(&mut s, first, true).unwrap();
+    receipt.seal = id(98);
+    assert!(!s.verify(first, &receipt).unwrap());
+    let tx = s.db.transaction().unwrap();
+    for n in 1..64 {
+        tx.execute(
+            "INSERT INTO cache VALUES(?,?)",
+            params![id(n).hex(), first.fixture.snapshot().dependency()],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let mut miss = job(2);
+    miss.cache.trust = id(88);
+    assert_eq!(run(&mut s, miss, true).err(), Some(Error::Storage));
+    assert!(run(&mut s, job(3), false).unwrap().warm);
+}
+
+#[test]
+fn full_job_history_refuses_before_dispatch() {
+    let (_d, mut s) = setup();
+    let first = job(1);
+    run(&mut s, first, true).unwrap();
+    // Populate closed jobs in one transaction without allocating thousands of files.
+    let tx = s.db.transaction().unwrap();
+    {
+        let mut job = tx
+            .prepare(
+                "INSERT INTO job SELECT ?,?,binding,epoch,boot,deadline,cpu_millis,
+            ram_bytes,processes,scratch_bytes,files,cache_key,warm FROM job WHERE attempt=?",
+            )
+            .unwrap();
+        let mut stop = tx.prepare("INSERT INTO stopping VALUES(?)").unwrap();
+        let mut release = tx
+            .prepare("INSERT INTO released VALUES(?,NULL,'abandoned')")
+            .unwrap();
+        let original = first.attempt.hex();
+        for n in 1..4096 {
+            let key = format!("{n:064x}");
+            job.execute(params![key, key, original]).unwrap();
+            stop.execute([&key]).unwrap();
+            release.execute([&key]).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    assert_eq!(run(&mut s, job(2), false).err(), Some(Error::Storage));
+    assert_eq!(count(&s, "dispatch"), 1);
 }

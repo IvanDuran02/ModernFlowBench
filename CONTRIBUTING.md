@@ -24,6 +24,7 @@ After setup, run the following checks from the checkout root. For a manual setup
 ```sh
 ./scripts/check-rust.sh
 PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
+.venv/bin/python -I scripts/check-types.py
 .venv/bin/python -I scripts/check-demo.py
 ```
 
@@ -36,6 +37,12 @@ The demo check runs the release binary in a temporary home with an empty tool pa
 ```sh
 BENCH_TEST_BROWSER=google-chrome cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
 ```
+
+The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. CI also runs `.venv/bin/python -I scripts/check-mutations.py`. This offline check builds temporary copies and introduces six known bugs one at a time. Each one must compile and fail its designated test. When changing those expressions, update the corresponding mutation in the same PR.
+
+### Journal compatibility
+
+M1.1 writes SQLite schema version 1. Replay checks every stored artifact, manifest, revision and dispatch against the pinned demo. For a version 0 M1 journal, use the Rust library function `modernflowbench::migrate_legacy` on a private copy with its original namespace (the suffix of the run ID). It verifies the old journal before adding a migration receipt and version stamp in one transaction. Preserve the original and reject unknown versions. This is a library operation. The CLI still accepts only the bundled demo.
 
 ## Where changes belong
 

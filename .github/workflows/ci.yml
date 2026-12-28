@@ -33,6 +33,10 @@ jobs:
           RUSTUP_TOOLCHAIN: stable
           BENCH_TEST_BROWSER: google-chrome
         run: cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
+      - name: Verify the audit regressions are detected
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: .venv/bin/python -I scripts/check-mutations.py
       - name: Check that piped setup refuses an existing checkout
         working-directory: ${{ runner.temp }}
         run: |

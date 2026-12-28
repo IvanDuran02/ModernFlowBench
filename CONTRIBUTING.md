@@ -1,6 +1,6 @@
 # Contributing to ModernFlowBench
 
-M1 implements the trusted offline demo. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](plan/README.md) for later work. Only the demo, help and version are available in M1.
+M1.1 implements the trusted offline demo. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](docs/roadmap/README.md) for later work. Only the demo, help and version are available in M1.1.
 
 ## Development setup
 
@@ -48,6 +48,7 @@ M1.1 writes SQLite schema version 1. Replay checks every stored artifact, manife
 
 - `crates/bench-core/` contains domain types. Keep scoring independent of the clock, network, filesystem and CLI.
 - `crates/bench-cli/` contains the controller, SQLite journal, fake worker entry point and local reports. Keep the demo independent of the surrounding checkout and caller credentials.
+- [docs/roadmap/](docs/roadmap/README.md) tracks the current delivery sequence, integration decisions and evidence required for each milestone.
 - `plan/` contains the frozen design and audits. Propose subsequent versions in a separate directory with the changes, compatibility policy, independently computed examples and tests for earlier readers. Preserve the M0 files and checksums.
 - `scripts/` contains the same checks used in CI. Keep ordinary PR checks deterministic, free of provider credentials and suitable for forks.
 - `.github/workflows/` contains read-only CI and the version-tag delivery job. Pin external actions to reviewed full commit hashes.

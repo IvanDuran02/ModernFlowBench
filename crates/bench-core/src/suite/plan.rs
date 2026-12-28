@@ -331,7 +331,7 @@ impl Suite {
             "index_digest":objects.keep(&json!(index))});
         let preflight = json!({"format":"preflight-1","driver_digest":self.env.identity,
             "seed":self.seed,"excluded":excluded,"coverage":coverage(&self.entries, &lost)});
-        let workflow = objects.keep(&json!("solo"));
+        let workflow = objects.keep(&json!({"format":"workflow-1","workflow":"solo"}));
         let [policy_digest, preflight_digest] = [&policy, &preflight].map(|d| objects.keep(d));
         let mut inputs = vec![
             policy_digest.clone(),

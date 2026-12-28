@@ -11,6 +11,7 @@
     { "$ref": "#/$defs/evidence" },
     { "$ref": "#/$defs/rejections" },
     { "$ref": "#/$defs/suite" },
+    { "$ref": "#/$defs/workflow" },
     { "$ref": "#/$defs/profile" },
     { "$ref": "#/$defs/preflight" },
     { "$ref": "#/$defs/policy" },
@@ -197,6 +198,12 @@
       }
     },
     "kind": { "enum": ["documentation", "instructions", "skill", "memory", "plugin", "hook", "mcp", "defaults", "permissions"] },
+    "workflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "workflow"],
+      "properties": { "format": { "const": "workflow-1" }, "workflow": { "const": "solo" } }
+    },
     "health": {
       "type": "object",
       "additionalProperties": false,

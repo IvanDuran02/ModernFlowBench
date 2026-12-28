@@ -232,7 +232,8 @@ def derive(fixture, request):
         index_digest=index)
     preflight = dict(format="preflight-1", driver_digest=driver, seed=seed, excluded=excluded,
                      coverage=[dict(stratum=stratum, **coverage[stratum]) for stratum in sorted(coverage)])
-    workflow, policy_digest, preflight_digest = map(objects.keep, ("solo", policy, preflight))
+    workflow, policy_digest, preflight_digest = map(
+        objects.keep, (dict(format="workflow-1", workflow="solo"), policy, preflight))
     profiles = [dict(
         format="profile-1", arm_id=arm, source_digest=digest(tree(starts[arm])),
         home_digest=digest(tree({path: home[path] for path in expected["home"][p]})),
@@ -343,6 +344,7 @@ invalid = {
     "observation-1": [
         lambda d: d.update(seen="fine"), lambda d: d.update(seen={"answers": [["a"]]}),
         lambda d: d.update(seen={"answers": [["a", 1]]}), lambda d: d.update(seen={"answers": [["a", "", ""]]})],
+    "workflow-1": [lambda d: d.update(workflow="factory")],
     "health-1": [lambda d: d.update(runs=["broken", "broken"])],
     "control-evidence-1": [
         lambda d: d.update(control_id="other"), lambda d: d["runs"].pop(), lambda d: d.update(runs=["lost", "lost"])],

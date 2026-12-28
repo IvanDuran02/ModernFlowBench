@@ -189,7 +189,7 @@
                 "else": { "properties": { "files": { "maxProperties": 0 } } }
               },
               {
-                "if": { "properties": { "state": { "const": "unknown" } } },
+                "if": { "properties": { "state": { "enum": ["replaced", "unknown"] } } },
                 "then": { "properties": { "paths": { "maxItems": 0 } } }
               }
             ]

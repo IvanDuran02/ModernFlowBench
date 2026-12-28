@@ -105,11 +105,12 @@ impl Component {
             State::Essential => documentation,
             // Plugins, hooks and services stay out until they can be mediated.
             State::Available => documentation || self.custom(),
-            State::Replaced => matches!(self.kind, Kind::Defaults | Kind::Permissions),
             State::BlockedCredential | State::BlockedHost => !documentation,
-            // Files of the project are there to be looked at. Leaving them out
+            // No arm would get files of the project that belong to these. That
             // needs the same confirmation as any other blocked part.
-            State::Unknown => !documentation && self.paths.is_empty(),
+            _ if !self.paths.is_empty() => false,
+            State::Replaced => matches!(self.kind, Kind::Defaults | Kind::Permissions),
+            State::Unknown => !documentation,
         };
         if !state {
             return Err("state");

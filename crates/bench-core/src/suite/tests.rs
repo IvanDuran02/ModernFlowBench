@@ -724,9 +724,24 @@ fn component_documents_cannot_hide_or_smuggle_files() {
     }
     type Row<'a> = (&'a str, &'a str, Value);
     let home = |path: &str, data: &str| json!({"files":{path:text(data)}});
-    let table: [Row; 29] = [
-        // Files in the project can be looked at, so they are never unknown.
+    let table: [Row; 32] = [
+        // Neither of these states may hide that files of the project are gone.
         ("project_rules", "state", json!({"state":"unknown"})),
+        (
+            "project_rules",
+            "state",
+            json!({"kind":"defaults","state":"replaced"}),
+        ),
+        (
+            "ticket_service",
+            "state",
+            json!({"kind":"permissions","state":"replaced"}),
+        ),
+        (
+            "host_permissions",
+            "state",
+            json!({"paths":[".agents/skills/rates"]}),
+        ),
         (
             "ticket_service",
             "state",

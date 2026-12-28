@@ -340,6 +340,7 @@ invalid = {
         lambda d: d["components"][0].update(files={"a": plain}),
         lambda d: d["components"][4].update(files={"a": dict(plain, exec=True)}),
         lambda d: d["components"][2].update(state="unknown"),
+        lambda d: d["components"][2].update(kind="defaults", state="replaced"),
         lambda d: d["components"][0].pop("material")],
     "observation-1": [
         lambda d: d.update(seen="fine"), lambda d: d.update(seen={"answers": [["a"]]}),

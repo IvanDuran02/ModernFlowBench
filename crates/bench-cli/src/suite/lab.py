@@ -14,17 +14,19 @@ if not __debug__:
     sys.exit("lab requires assertions")
 ANSWER = 65536  # Same limit as the planner.
 BINARY = 4 << 20
+MEMORY = 256 << 20
 
 # Check the actual limits before touching the project.
 group = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().strip().split("::")[1])
-assert int((group / "memory.max").read_text()) == 256 << 20
+assert int((group / "memory.max").read_text()) == MEMORY
 assert int((group / "memory.swap.max").read_text()) == 0
 assert int((group / "pids.max").read_text()) == 32
 job = json.load(sys.stdin)
 
 
-def sandbox(command, files, stdin, seconds, limit):
-    """Return the exit status and at most `limit` + 1 bytes of output.
+def sandbox(command, files, stdin, seconds, limit, scratch):
+    """Return the exit status and at most `limit` + 1 bytes of output. The
+    command can write `scratch` bytes of files.
 
     Fails unless Bubblewrap reports that it really started the command. Its own
     errors look like a failed build or a crash, and would count against an edit."""
@@ -34,7 +36,7 @@ def sandbox(command, files, stdin, seconds, limit):
         "--setenv", "TMPDIR", "/work", "--ro-bind", "/usr", "/usr",
         "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
         "--symlink", "usr/lib", "/lib64", "--dev-bind", "/dev/null", "/dev/null",
-        "--size", "16777216", "--tmpfs", "/work",
+        "--size", str(scratch), "--tmpfs", "/work",
     ]
     handles = []
 
@@ -89,13 +91,16 @@ source = {f"/src/{path}": ("0555" if file["exec"] else "0444", bytes.fromhex(fil
 compiler = ["/usr/bin/gcc", "-std=c23", "-Wall", "-Wextra", "-Werror", "-O1",
             f"-frandom-seed={job['seed']}", "-o", "parcel", "/src/src/parcel.c"]
 status, binary = sandbox(["/usr/bin/sh", "-c", '"$@" || exit; cat parcel || exit 3', "sh", *compiler],
-                         source, b"", 20, BINARY)
+                         source, b"", 20, BINARY, 2 * MEMORY)
 # GCC reports errors with 1. Anything else says nothing about the project,
-# including 3, which means that a finished program could not be collected.
+# including 3, which means that a finished program could not be collected. A full
+# disk would also end with 1, so the memory has to run out before the disk does.
+events = dict(line.split() for line in (group / "memory.events").read_text().splitlines())
+assert events["oom_kill"] == "0"
 assert status == 1 or (status == 0 and binary.startswith(b"\x7fELF") and len(binary) <= BINARY)
 answers = []
 for question in job["inputs"] if status == 0 else []:
-    code, output = sandbox(["/parcel"], {"/parcel": ("0555", binary)}, question.encode(), 2, ANSWER)
+    code, output = sandbox(["/parcel"], {"/parcel": ("0555", binary)}, question.encode(), 2, ANSWER, 16 << 20)
     try:
         usable = code == 0 and len(output) <= ANSWER
         answers.append(output.decode() if usable else None)

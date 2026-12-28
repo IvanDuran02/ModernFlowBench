@@ -12,9 +12,11 @@ use serde_json::{Value, json};
 use std::process::{Command, Stdio};
 
 const LAB: &str = include_str!("lab.py");
-const LIMITS: [&str; 6] = [
+const LIMITS: [&str; 7] = [
     "MemoryMax=256M",
     "MemorySwapMax=0",
+    // The script decides what it means that a process ran out of memory.
+    "OOMPolicy=continue",
     "TasksMax=32",
     "RuntimeMaxSec=60",
     "TimeoutStopSec=1",
@@ -147,6 +149,7 @@ const HOSTILE: &str = r#"
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -184,6 +187,7 @@ int main(void) {
         break;
     case 'k': kill(-1, SIGKILL); break; // Every process it can reach.
     case 'c': raise(SIGSEGV); break;
+    case 'a': for (char *more; (more = malloc(1 << 20));) memset(more, 1, 1 << 20); break;
     case 'l': for (;;) pause();
     case 'o': for (;;) puts("PASS");
     case 'b': putchar(0xff); return 0;
@@ -208,6 +212,7 @@ fn a_hostile_program_only_affects_its_own_answers() {
         ("mark", "m\n", nothing.clone()),
         ("mark_again", "m\n", nothing.clone()),
         ("crash", "c\n", None),
+        ("memory", "a\n", None),
         ("loop", "l\n", None),
         ("flood", "o\n", None),
         ("bytes", "b\n", None),
@@ -283,6 +288,25 @@ fn a_sandbox_without_a_report_is_never_evidence() {
         assert_eq!(LAB.matches(old).count(), 1, "{old}");
         let found = observe(LAB.replace(old, new), input);
         assert_eq!(found, Observation::Lost, "{new}");
+    }
+
+    // Only the first of these is a mistake in the project. The others compile,
+    // but their programs do not fit on the disk or in the memory of the lab.
+    for (code, expected) in [
+        ("int main(void) { return x; }\n", Observation::Broken),
+        (
+            "char big[20 << 20] = {1};\nint main(void) {}\n",
+            Observation::Lost,
+        ),
+        (
+            "char big[300 << 20] = {[0 ... (300 << 20) - 1] = 1};\nint main(void) {}\n",
+            Observation::Lost,
+        ),
+    ] {
+        let mut fixture = Fixture::load();
+        fixture.0["project"]["src/parcel.c"] = json!(code);
+        let found = Lab::new(false).observe(&fixture.tree().unwrap(), &[], 1);
+        assert_eq!(found, expected, "{code}");
     }
 
     // If that happens in one arm only, its task is not excluded.

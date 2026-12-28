@@ -122,7 +122,7 @@ A suite or plan needs only its confirmed digest to reopen. The library reads the
 
 The private store is a folder of its own that only its owner can use. `Store::create` makes this folder and refuses a path that exists. It holds an append-only SQLite file for suites and plans, a small file named `store` that marks the folder, and `copies`. Do not keep other files there, and do not move the folder or anything in it while the store is open. A moved store refuses to work until it is opened at its new path. If `copies` was moved, only new trials are refused. Links, FIFOs and files that others can use are refused in place of the database and the files that SQLite keeps next to it. `Store::open` changes nothing in a folder without that mark. If a crash interrupts `Store::create`, the mark is missing. Delete the folder and create it again. Saving fails if a record is already there with other contents.
 
-Each trial gets its own writable copy of the project and home files in `copies`. It is deleted afterwards, or when the store opens again after a crash. If that fails, for example because the files belong to another user, saved suites and plans stay readable and current trials continue. New copies are refused until the old files are gone. Call `Store::tidy` after the last trial, because nothing else would report its leftovers. Every running trial locks its folder, so no store deletes it, wherever it was moved. The paths of a trial work in this process only, and only while the trial exists. Later they can lead to another one. Resolve them before you pass them to another program.
+Each trial gets its own writable copy of the project and home files in `copies`. It is deleted afterwards, or when the store opens again after a crash. If that fails, for example because the files belong to another user, saved suites and plans stay readable and current trials continue. New copies are refused until the old files are gone. Call `Store::tidy` after the last trial, because nothing else would report its leftovers. Every running trial locks its folder, so no store deletes it, wherever it was moved. A deletion also stops at a mounted file system, and when a program keeps adding files. Both count as leftovers. The paths of a trial work in this process only, and only while the trial exists. Later they can lead to another one. Resolve them before you pass them to another program.
 
 ## When something is refused
 
@@ -221,10 +221,10 @@ cargo test --locked -p modernflowbench-core --lib suite
 cargo test --locked -p modernflowbench --lib suite
 ```
 
-The lab needs user systemd with cgroup limits, Bubblewrap and GCC 15 or newer. It compiles the synthetic project in one sandbox and starts another for every question. They have no network access and see nothing of the host except a read-only `/usr`. A result counts only if Bubblewrap reports that it started the program. A compiler that runs out of memory or a program above 4 MiB is a failure of the lab, not of the project. Each observation is compared with the in-process driver. A hostile program then looks for grader files, inherited variables, handles, network access, earlier output and other processes.
+The lab needs user systemd with cgroup limits, Bubblewrap, user namespaces and GCC 15 or newer. It compiles the synthetic project in one sandbox and starts another for every question. They have no network access and see nothing of the host except a read-only `/usr`. A result counts only if Bubblewrap reports that it started the program. A compiler that runs out of memory or a program above 4 MiB is a failure of the lab, not of the project. Each observation is compared with the in-process driver. A hostile program then looks for grader files, inherited variables, handles, network access, earlier output and other processes. Another test mounts a folder inside a trial and checks that its files survive the deletion.
 
 ```sh
 cargo test --locked -p modernflowbench --lib suite::lab -- --ignored
 ```
 
-All three lab tests passed on Arch Linux with GCC 16.2.1, Bubblewrap 0.13.1 and systemd 263.
+All four lab tests passed on Arch Linux with GCC 16.2.1, Bubblewrap 0.13.1 and systemd 263.

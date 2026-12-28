@@ -19,7 +19,25 @@ const BIND: Problem = Problem(
 );
 const PACK_LIMIT: u64 = 256 << 20;
 
-struct Repository {
+pub const MISSING: Problem = Problem(
+    "missing_dependency",
+    "Provision executable Git, timeout and prlimit under /usr/bin or select --working-tree.",
+);
+const TOOLS: [&str; 3] = ["/usr/bin/git", "/usr/bin/timeout", "/usr/bin/prlimit"];
+pub fn dependencies() -> Result<()> {
+    check_tools(&TOOLS)
+}
+fn check_tools(paths: &[&str]) -> Result<()> {
+    for path in paths {
+        let meta = fs::metadata(path).map_err(|_| MISSING)?;
+        if !meta.is_file() || meta.mode() & 0o111 == 0 {
+            return Err(MISSING);
+        }
+    }
+    Ok(())
+}
+
+pub struct Repository {
     common: Root,
     local: Root,
     pointer: Option<String>,
@@ -35,7 +53,7 @@ fn pointer(root: &Root) -> Result<String> {
 }
 
 impl Repository {
-    fn locate(root: &Root, req: &Request, dir: &Path) -> Result<Self> {
+    pub fn locate(root: &Root, req: &Request, state: &Path) -> Result<Self> {
         if root.meta(".git")?.is_dir() {
             let path = root.path.join(".git");
             return Ok(Self {
@@ -58,12 +76,16 @@ impl Repository {
         let local = Root::open(path)?;
         let proof=json!({"version":1,"root":root.identity()?,"common":common.identity()?,"local":local.identity()?,
             "path_digest":hash(raw.as_bytes())}).to_string();
-        let state = dir.parent().ok_or(STATE)?;
+
         let file = state.join(format!("binding_{}", hash(proof.as_bytes())));
-        let binding = if file.try_exists()? {
-            if !fs::symlink_metadata(&file)?.is_file() || fs::read_to_string(&file)? != proof {
-                return Err(BIND);
+        let valid = match fs::symlink_metadata(&file) {
+            Ok(meta) if meta.is_file() => {
+                meta.len() == proof.len() as u64 && fs::read(&file)? == proof.as_bytes()
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            _ => return Err(BIND),
+        };
+        let binding = if valid {
             None
         } else {
             if !req.interactive {
@@ -123,7 +145,7 @@ impl Repository {
         {
             return Err(GIT);
         }
-        let value = if self.common.exists(&name)? {
+        let value = if self.common.exists(&name)? && !self.common.meta(&name)?.is_dir() {
             self.common.text(&name, 256)?.trim().to_owned()
         } else {
             self.common
@@ -212,7 +234,7 @@ impl Drop for Job {
 }
 fn run(store: &Path, scan: &scan::Scan, args: &[&str]) -> Result<Job> {
     let seconds = scan.remaining()?.to_string();
-    let mut command = Command::new("/usr/bin/timeout");
+    let mut command = Command::new(TOOLS[1]);
     command
         .process_group(0)
         .env_clear()
@@ -227,11 +249,11 @@ fn run(store: &Path, scan: &scan::Scan, args: &[&str]) -> Result<Job> {
             "-s",
             "KILL",
             &seconds,
-            "/usr/bin/prlimit",
+            TOOLS[2],
             "--as=536870912",
             "--core=0",
             "--",
-            "/usr/bin/git",
+            TOOLS[0],
             "-c",
             "core.packedGitWindowSize=16m",
             "-c",
@@ -241,92 +263,141 @@ fn run(store: &Path, scan: &scan::Scan, args: &[&str]) -> Result<Job> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let child = command.spawn().map_err(|_| {
-        Problem(
-            "missing_dependency",
-            "Provision system Git, timeout and prlimit under /usr/bin or select --working-tree.",
-        )
-    })?;
+    let child = command.spawn().map_err(|_| MISSING)?;
     Ok(Job(child))
 }
-fn tree(store: &Path, id: &str, scan: &mut scan::Scan) -> Result<()> {
-    let mut check = run(store, scan, &["cat-file", "-t", id])?;
-    let mut kind = String::new();
-    check
-        .0
-        .stdout
-        .take()
-        .ok_or(GIT)?
-        .take(16)
-        .read_to_string(&mut kind)?;
-    if !check.0.wait()?.success() || kind != "commit\n" {
-        return Err(GIT);
-    }
-    let mut list = run(store, scan, &["ls-tree", "-rz", "--full-tree", id])?;
-    let mut entries = Vec::new();
-    list.0
-        .stdout
-        .take()
-        .ok_or(GIT)?
-        .take((24 << 20) + 1)
-        .read_to_end(&mut entries)?;
-    if entries.len() > 24 << 20 {
-        return Err(LIMIT);
-    }
-    if !list.0.wait()?.success() {
-        return Err(GIT);
-    }
-    let mut cat = run(store, scan, &["cat-file", "--batch"])?;
-    let mut input = cat.0.stdin.take().ok_or(GIT)?;
-    let mut output = BufReader::new(cat.0.stdout.take().ok_or(GIT)?);
-    for entry in entries.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        scan.step()?;
-        let (head, path) = std::str::from_utf8(entry)
-            .map_err(|_| GIT)?
-            .split_once('\t')
-            .ok_or(GIT)?;
-        let (mode, object) = head.split_once(" blob ").ok_or(GIT)?;
-        if !matches!(mode, "100644" | "100755")
-            || !oid(object)
-            || path.len() > 2048
-            || path.matches('/').count() > 64
-            || path
-                .split('/')
-                .any(|p| matches!(p, "" | "." | ".." | ".git"))
-        {
+// Git supplies untrusted, decompressed bytes. Check the Git object identity
+// before using even the first commit header or tree entry. SHA-256 remains
+// the inventory digest. SHA-1 here is solely for Git format interoperability.
+struct Reader {
+    input: std::process::ChildStdin,
+    output: BufReader<std::process::ChildStdout>,
+}
+impl Reader {
+    fn read(&mut self, id: &str, kind: &str, limit: u64) -> Result<Vec<u8>> {
+        if !oid(id) {
             return Err(GIT);
         }
-        writeln!(input, "{object}").map_err(|_| GIT)?;
+        writeln!(self.input, "{id}").map_err(|_| GIT)?;
         let mut header = String::new();
-        (&mut output)
+        (&mut self.output)
             .take(128)
             .read_line(&mut header)
             .map_err(|_| GIT)?;
         let size = header
-            .strip_prefix(&format!("{object} blob "))
+            .strip_prefix(&format!("{id} {kind} "))
             .and_then(|s| s.trim().parse::<u64>().ok())
             .ok_or(GIT)?;
-        if size > scan::FILE_MAX || size > scan::TOTAL - scan.counts().1 {
+        if size > limit {
             return Err(LIMIT);
         }
         let mut data = vec![0; size as usize + 1];
-        output.read_exact(&mut data).map_err(|_| GIT)?;
+        self.output.read_exact(&mut data).map_err(|_| GIT)?;
+        let mut hash = sha1::Sha1::new();
+        hash.update(format!("{kind} {size}\0"));
         if data.pop() != Some(b'\n') {
             return Err(GIT);
         }
-        scan.add(path, mode == "100755", &data)?;
+        hash.update(&data);
+        if format!("{:x}", hash.finalize()) != id {
+            return Err(GIT);
+        }
+        Ok(data)
     }
-    drop(input);
-    if !cat.0.wait()?.success() {
-        return Err(GIT);
+
+    fn snapshot(&mut self, id: &str, scan: &mut scan::Scan) -> Result<()> {
+        let commit = self.read(id, "commit", scan::FILE_MAX)?;
+        let root = commit
+            .split(|b| *b == b'\n')
+            .next()
+            .and_then(|s| s.strip_prefix(b"tree "))
+            .ok_or(GIT)?;
+        let root = std::str::from_utf8(root).map_err(|_| GIT)?;
+        let mut pending = vec![(String::new(), root.to_owned())];
+        let mut left = 24 << 20;
+        while let Some((base, tree)) = pending.pop() {
+            scan.remaining()?;
+            let data = self.read(&tree, "tree", left)?;
+            left -= data.len() as u64;
+            let mut entries = data.as_slice();
+            let mut names = std::collections::BTreeSet::new();
+            while !entries.is_empty() {
+                scan.step()?;
+                // Binary tree record: octal mode, space, name, NUL, 20-byte object ID.
+                let end = entries.iter().position(|b| *b == 0).ok_or(GIT)?;
+                let (mode, name) = std::str::from_utf8(&entries[..end])
+                    .map_err(|_| GIT)?
+                    .split_once(' ')
+                    .ok_or(GIT)?;
+                if matches!(name, "" | "." | ".." | ".git")
+                    || name.contains('/')
+                    || !names.insert(name)
+                {
+                    return Err(GIT);
+                }
+                let path = format!("{base}{name}");
+                scan.account_path(&path)?;
+                let raw = entries.get(end + 1..end + 21).ok_or(GIT)?;
+                let object = raw.iter().fold(String::with_capacity(40), |mut s, b| {
+                    use std::fmt::Write;
+                    write!(&mut s, "{b:02x}").expect("writing to String");
+                    s
+                });
+                entries = &entries[end + 21..];
+                match mode {
+                    "40000" => pending.push((format!("{path}/"), object)),
+                    "100644" | "100755" => {
+                        let max = scan::FILE_MAX.min(scan::TOTAL - scan.counts().1);
+                        let blob = self.read(&object, "blob", max)?;
+                        scan.add(&path, mode == "100755", &blob)?;
+                    }
+                    "120000" => return Err(link_error(&path)),
+                    "160000" => {
+                        return Err(Problem(
+                            "unsupported",
+                            "Submodule in selected commit. Choose a root without submodules.",
+                        ));
+                    }
+                    _ => return Err(GIT),
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
-pub fn capture(root: &Root, req: &Request, scan: &mut scan::Scan, dir: &Path) -> Result<Value> {
-    let repo = Repository::locate(root, req, dir)?;
+fn tree(store: &Path, id: &str, scan: &mut scan::Scan) -> Result<()> {
+    let mut cat = run(store, scan, &["cat-file", "--batch"])?;
+    let mut reader = Reader {
+        input: cat.0.stdin.take().ok_or(GIT)?,
+        output: BufReader::new(cat.0.stdout.take().ok_or(GIT)?),
+    };
+    let result = reader.snapshot(id, scan);
+    drop(reader);
+    if result.is_err() {
+        // A failed launch may surface as a broken pipe or an empty header.
+        // Only wait for the wrapper when the reader reached a protocol error.
+        if !matches!(result, Err(Problem("invalid_artifact", _))) {
+            return result;
+        }
+    }
+    let status = cat.0.wait()?;
+    match status.code() {
+        Some(125..=127) => Err(MISSING),
+        Some(0) => result,
+        _ => Err(GIT),
+    }
+}
+
+pub fn capture(
+    repo: Repository,
+    root: &Root,
+    req: &Request,
+    scan: &mut scan::Scan,
+    dir: &Path,
+) -> Result<Value> {
     let selector = req.revision.as_deref().unwrap_or("HEAD");
-    let revision = repo.revision(selector)?;
+    let revision = repo.revision(selector)?.to_ascii_lowercase();
     let store = dir.join("objects.tmp");
     fs::create_dir(&store).map_err(|_| STATE)?;
     stage_objects(&repo.common, &store, scan)?;
@@ -338,14 +409,32 @@ pub fn capture(root: &Root, req: &Request, scan: &mut scan::Scan, dir: &Path) ->
         "full"
     };
     repo.check(root)?;
-    if repo.revision(selector)? != revision {
+    if !repo.revision(selector)?.eq_ignore_ascii_case(&revision) {
         return Err(GIT);
     }
     if let Some((file, proof)) = repo.binding {
-        let mut f = output::new_file(&file).map_err(|_| STATE)?;
+        let tmp = dir.join("binding.tmp");
+        let mut f = output::new_file(&tmp).map_err(|_| STATE)?;
         f.write_all(proof.as_bytes())
             .and_then(|_| f.sync_all())
+            .and_then(|_| fs::rename(tmp, file))
             .map_err(|_| STATE)?;
     }
     Ok(json!({"source":"commit","history":history,"revision":revision}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_tools_are_dependencies() {
+        for index in 0..TOOLS.len() {
+            let mut paths = TOOLS;
+            paths[index] = "/nonexistent/bench-tool";
+            assert!(matches!(
+                check_tools(&paths),
+                Err(Problem("missing_dependency", _))
+            ));
+        }
+    }
 }

@@ -7,6 +7,8 @@ import os
 import pty
 import resource
 import select
+import signal
+import zlib
 import subprocess
 import sys
 import tempfile
@@ -123,30 +125,96 @@ def check(base):
     assert sha(repo / ".git/index") == before
     assert not (base / "executed").exists()
     git("config", "--unset", "core.fsmonitor")
+    # The wrong bytes under a valid object name must never be recorded
+    # as coming from the selected revision, even if Git returns success.
+    for oid in (head, git("rev-parse", "HEAD^{tree}"), git("rev-parse", "HEAD:AGENTS.md")):
+        path = repo / ".git/objects" / oid[:2] / oid[2:]
+        original = path.read_bytes()
+        path.chmod(0o600)
+        raw = zlib.decompress(original)
+        before = set(state.iterdir())
+        path.write_bytes(zlib.compress(raw[:-1] + bytes([raw[-1] ^ 1])))
+        invoke("discover", reason="invalid_artifact")
+        assert set(state.iterdir()) == before
+        path.write_bytes(original)
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org",
+        "tag", "-a", "annotated", "-m", "test")
+    invoke("discover", "--revision", "refs/tags/annotated", reason="invalid_artifact")
     git("gc", "--quiet")
+    pack, = (repo / ".git/objects/pack").glob("*.pack")
+    original = pack.read_bytes()
+    pack.chmod(0o600)
+    # Make the pack unreadable while leaving its index and refs intact.
+    before = set(state.iterdir())
+    pack.write_bytes(original[:12])
+    invoke("discover", reason="invalid_artifact")
+    assert set(state.iterdir()) == before
+    pack.write_bytes(original)
+    loose_dir = repo / ".git/refs/heads/main"
+    loose_dir.mkdir()
+    assert invoke("discover")[0]["snapshot_digest"] == first["snapshot_digest"]
+    loose_dir.rmdir()
+    shallow = base / "shallow"
+    git("clone", "-q", "--depth=1", repo.as_uri(), str(shallow))
+    assert invoke("discover", root=shallow)[0]["history"] == "shallow"
+    os.link(pack, base / "another-name")
+    invoke("discover", reason="scope_denied")
+    (base / "another-name").unlink()
     assert invoke("discover", "--revision", head)[0]["snapshot_digest"] == first["snapshot_digest"]
     assert invoke("discover", "--revision", "refs/heads/main")[0]["source"] == "commit"
     invoke("discover", "--revision", "--help", reason="usage")
     invoke("discover", root=linked, reason="approval_required")
     # A real terminal must confirm the first external worktree binding.
-    master, slave = pty.openpty()
-    try:
-        with subprocess.Popen([BENCH, "discover", "--repo", linked], stdin=slave, stderr=slave,
-                              stdout=subprocess.PIPE, env={"HOME": str(home)}) as p:
-            assert select.select([master], [], [], 5)[0]
-            assert b"Trust" in os.read(master, 4096)
-            os.write(master, b"y\n")
-            p.communicate(timeout=10)
-            assert p.returncode == 0
-    finally:
-        os.close(master)
-        os.close(slave)
+    def confirm(action):
+        master, slave = pty.openpty()
+        pointer = linked / ".git"
+        saved = pointer.read_bytes()
+        try:
+            with subprocess.Popen([BENCH, "discover", "--repo", linked], stdin=slave, stderr=slave,
+                                  stdout=subprocess.PIPE, env={"HOME": str(home)}) as p:
+                assert select.select([master], [], [], 5)[0]
+                assert b"Trust" in os.read(master, 4096)
+                assert not list(state.glob(".inventory_*"))
+                if action == "interrupt":
+                    p.send_signal(signal.SIGINT)
+                else:
+                    if action == "swap":
+                        pointer.write_bytes(b"gitdir: /invalid\n")
+                    os.write(master, b"y\n")
+                try:
+                    p.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                    raise
+                assert (p.returncode == 0) == (action == "approve")
+        finally:
+            os.close(master)
+            os.close(slave)
+            if pointer.read_bytes() != saved:
+                pointer.write_bytes(saved)
+
+    confirm("interrupt")
+    confirm("swap")
+    confirm("approve")
+    binding, = state.glob("binding_*")
+    binding.write_bytes(b"")
+    invoke("discover", root=linked, reason="approval_required")
+    confirm("approve")
     (linked / "AGENTS.md").unlink()
     assert invoke("discover", root=linked)[0]["snapshot_digest"] == first["snapshot_digest"]
     forged = base / "forged"
     forged.mkdir()
     (forged / ".git").write_bytes((linked / ".git").read_bytes())
     invoke("discover", root=forged, reason="approval_required")
+    git("update-index", "--add", "--cacheinfo", "160000," + head + ",external")
+    git("-c", "user.email=test@example.org", "-c", "user.name=Test", "commit", "-qm", "gitlink")
+    invoke("discover", reason="unsupported")
+    git("update-index", "--force-remove", "external")
+    (repo / "context-link").symlink_to("AGENTS.md")
+    git("add", "context-link")
+    git("-c", "user.email=test@example.org", "-c", "user.name=Test", "commit", "-qm", "link")
+    invoke("discover", reason="scope_denied")
     (repo / ".git/objects/info/alternates").write_text("/invalid")
     invoke("discover", reason="invalid_artifact")
     (repo / ".git/objects/info/alternates").unlink()
@@ -165,6 +233,17 @@ def check(base):
             d.mkdir(parents=True)
             for i in range(1000):
                 (d / str(i)).write_bytes(payload)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            before = set(state.iterdir())
+            with subprocess.Popen([BENCH, "--format", "json", "discover", "--repo", large, working],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+                until = time.monotonic() + 10
+                while not list(state.glob(".inventory_*")) and time.monotonic() < until:
+                    time.sleep(0.002)
+                p.send_signal(sig)
+                out, _ = p.communicate(timeout=10)
+                assert p.returncode == 3 and json.loads(out)["reason"] == "cancelled"
+            assert set(state.iterdir()) == before
         start = time.monotonic()
         _, detail = invoke("discover", working, root=large)
         elapsed = time.monotonic() - start

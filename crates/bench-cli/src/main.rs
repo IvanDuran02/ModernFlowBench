@@ -249,7 +249,15 @@ fn main() -> ExitCode {
                     "missing_dependency" => json!(["review_dependencies"]),
                     _ => json!(["check_config"]),
                 };
-                (if reason == "internal" { 4 } else { 2 }, reason, message)
+                (
+                    match reason {
+                        "internal" => 4,
+                        "cancelled" => 3,
+                        _ => 2,
+                    },
+                    reason,
+                    message,
+                )
             }
         },
         Ok(Action::Demo(out)) => {

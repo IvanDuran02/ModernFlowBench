@@ -72,6 +72,7 @@ fn stack(name: &str) -> Option<&'static str> {
 
 impl Scan {
     pub fn remaining(&self) -> Result<u64> {
+        checkpoint()?;
         self.limits
             .seconds
             .checked_sub(self.start.elapsed().as_secs())
@@ -79,10 +80,18 @@ impl Scan {
             .ok_or(LIMIT)
     }
     pub fn step(&mut self) -> Result<()> {
+        checkpoint()?;
         self.seen += 1;
         if self.seen > self.limits.entries
             || self.start.elapsed() >= Duration::from_secs(self.limits.seconds)
         {
+            return Err(LIMIT);
+        }
+        Ok(())
+    }
+    pub fn account_path(&mut self, path: &str) -> Result<()> {
+        self.path_bytes += path.len();
+        if path.len() > 2048 || path.matches('/').count() > 64 || self.path_bytes > 24 << 20 {
             return Err(LIMIT);
         }
         Ok(())
@@ -174,10 +183,7 @@ impl Scan {
         let mut stamps = BTreeMap::new();
         root.walk("", &mut |p, dir| {
             self.step()?;
-            self.path_bytes += p.len();
-            if self.path_bytes > 24 << 20 {
-                return Err(LIMIT);
-            }
+            self.account_path(p)?;
             let name = p.rsplit('/').next().ok_or(SCOPE)?;
             if name == ".git"
                 || dir

@@ -71,6 +71,12 @@ impl Root {
         Ok(File::open(format!("/proc/self/fd/{}", guard.as_raw_fd()))?)
     }
     pub fn copy_object(&self, path: &str, dest: &Path, max: u64) -> Result<u64> {
+        if self.meta(path)?.nlink() != 1 {
+            return Err(Problem(
+                "scope_denied",
+                "Hardlinked Git object. Use git clone --no-hardlinks or select --working-tree.",
+            ));
+        }
         let file = self.reader(path, false)?;
         let before = file.metadata()?;
         if before.len() > max {
@@ -120,7 +126,12 @@ impl Root {
             if path.len() > 2048 || path.matches('/').count() > 64 {
                 return Err(LIMIT);
             }
-            let m = self.meta(&path)?;
+            let m = match self.handle(&path) {
+                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+                    return Err(link_error(&path));
+                }
+                other => other?.metadata()?,
+            };
             if !(m.is_dir() || m.is_file()) {
                 return Err(SCOPE);
             }

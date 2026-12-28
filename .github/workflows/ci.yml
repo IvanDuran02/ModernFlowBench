@@ -28,6 +28,8 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
         run: ./setup
+      - name: Check bounded discovery and cancellation on 100,000 files
+        run: .venv/bin/python -I scripts/check-preflight.py --large
       - name: Check hostile reports in headless Chrome
         env:
           RUSTUP_TOOLCHAIN: stable

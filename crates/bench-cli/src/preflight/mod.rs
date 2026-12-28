@@ -17,6 +17,40 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+static CANCELLED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static SHOW_PATHS: AtomicBool = AtomicBool::new(false);
+fn link_error(path: &str) -> Problem {
+    if SHOW_PATHS.load(Ordering::Relaxed) {
+        eprintln!("Unsupported symbolic link: {path:?}");
+    }
+    Problem(
+        "scope_denied",
+        "Symbolic links are unsupported. Select a directory or commit without links.",
+    )
+}
+fn checkpoint() -> Result<()> {
+    if CANCELLED
+        .get()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        return Err(Problem(
+            "cancelled",
+            "Discovery cancelled. No inventory published.",
+        ));
+    }
+    Ok(())
+}
+fn watch_signals() -> Result<()> {
+    let flag = CANCELLED.get_or_init(|| Arc::new(AtomicBool::new(false)));
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        signal_hook::flag::register(signal, flag.clone()).map_err(|_| STATE)?;
+    }
+    Ok(())
+}
 type Result<T> = std::result::Result<T, Problem>;
 #[derive(Debug)]
 pub struct Problem(pub &'static str, pub &'static str);
@@ -121,9 +155,7 @@ fn doctor(root: &Path, git: bool) -> Result<String> {
             "not detected"
         }
     };
-    let git_tools = ["/usr/bin/git", "/usr/bin/timeout", "/usr/bin/prlimit"]
-        .iter()
-        .all(|p| Path::new(p).is_file());
+    let git_tools = git::dependencies().is_ok();
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(0);
@@ -233,7 +265,17 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
             "Plain directory. Use discover --repo DIR --working-tree to include local files.",
         ));
     }
+    if !req.working {
+        git::dependencies()?;
+    }
     let state = state_root(&root.path)?;
+    let repo = if req.working {
+        None
+    } else {
+        Some(git::Repository::locate(&root, &req, &state)?)
+    };
+    SHOW_PATHS.store(req.interactive, Ordering::Relaxed);
+    watch_signals()?;
     let mut random = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
     let id = format!("inventory_{:032x}", u128::from_be_bytes(random));
@@ -245,11 +287,11 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
     let stage = Stage(tmp);
     let dir = &stage.0;
     let mut scan = scan::Scan::default();
-    let capture = if req.working {
+    let capture = if let Some(repo) = repo {
+        git::capture(repo, &root, &req, &mut scan, dir)
+    } else {
         scan.working(&root)
             .map(|()| json!({"history":"none","source":"working_tree"}))
-    } else {
-        git::capture(&root, &req, &mut scan, dir)
     };
     let meta=capture.inspect_err(|_|{
         let (files,bytes)=scan.counts();
@@ -271,6 +313,7 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
     for (name, value) in [("inventory.json", inv), ("manifest.json", manifest)] {
         output::export(dir, name, &value.to_string()).map_err(|_| STATE)?;
     }
+    checkpoint()?;
     fs::rename(dir, state.join(&id)).map_err(|_| STATE)?;
     File::open(&state)
         .and_then(|f| f.sync_all())

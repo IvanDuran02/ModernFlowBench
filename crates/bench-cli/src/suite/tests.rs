@@ -241,14 +241,15 @@ fn a_changed_store_is_refused() {
         let huge = format!("UPDATE object SET bytes=zeroblob({size}) WHERE id='{id}'");
         damage("object", &huge);
         let store = Store::open(&folder).unwrap();
-        assert_eq!(store.object(&id).is_some(), found);
+        let db = store.database().unwrap();
+        assert_eq!(object(&db, &id).is_some(), found);
         let same = "SELECT bytes=x'' FROM object WHERE id=?";
-        let same = store.db.query_row(same, [&id], |r| r.get::<_, bool>(0));
+        let same = db.query_row(same, [&id], |r| r.get::<_, bool>(0));
         assert_eq!(same.is_ok(), found);
         if found {
             // The store itself can write documents of this size.
             let insert = "INSERT INTO object VALUES(?,zeroblob(?))";
-            let added = store.db.execute(insert, params!["0".repeat(64), size]);
+            let added = db.execute(insert, params!["0".repeat(64), size]);
             assert_eq!(added, Ok(1));
         }
     }
@@ -701,16 +702,38 @@ fn nothing_else_can_pose_as_a_file_of_the_database() {
     let mut store = Store::open(&folder).unwrap();
     assert_eq!(store.save_plan(&plan), Ok(()));
     assert!(store.plan(&digest).is_ok());
-    // An open store would still find the plan in a file that is gone.
-    let other = scratch.0.join("other");
-    drop(Store::create(&other).unwrap());
-    fs::rename(other.join(NAME), folder.join(NAME)).unwrap();
-    assert_eq!(store.save_plan(&plan), Err(Error::Storage));
-    assert_eq!(store.plan(&digest).err(), Some(Error::Storage));
-    drop(store);
-    let mut store = Store::open(&folder).unwrap();
-    assert_eq!(store.plan(&digest).err(), Some(Error::Unknown));
-    assert_eq!(store.save_plan(&plan), Ok(()));
+}
+
+#[test]
+fn an_open_store_notices_when_its_database_is_replaced() {
+    let scratch = Scratch::new();
+    let [here, there] = ["first", "second"].map(|name| scratch.0.join(name));
+    let mut request = request();
+    request.seed += 1;
+    let other = lock(Fixture::load().propose(request, &mut Parcel).unwrap());
+    let plan = plan();
+    let [digest, theirs] = [&plan, &other].map(|plan| plan.draft().digest());
+    // Someone restores another database, which has the same size and has seen
+    // as many changes. The second one keeps the file and only changes contents.
+    let rename = |from: &Path, to: &Path| assert!(fs::rename(from, to).is_ok());
+    let copy = |from: &Path, to: &Path| assert!(fs::copy(from, to).is_ok());
+    for replace in [&rename as &dyn Fn(&Path, &Path), &copy] {
+        let mut store = Store::create(&here).unwrap();
+        store.save_plan(&plan).unwrap();
+        assert!(store.plan(digest).is_ok());
+        Store::create(&there).unwrap().save_plan(&other).unwrap();
+        replace(&there.join(NAME), &here.join(NAME));
+        assert!(store.plan(theirs).is_ok());
+        assert_eq!(store.plan(digest).err(), Some(Error::Unknown));
+        assert_eq!(store.save_plan(&plan), Ok(()));
+        drop(store);
+        let store = Store::open(&here).unwrap();
+        assert!(store.plan(digest).is_ok() && store.plan(theirs).is_ok());
+        drop(store);
+        for folder in [&here, &there] {
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
 }
 
 #[test]

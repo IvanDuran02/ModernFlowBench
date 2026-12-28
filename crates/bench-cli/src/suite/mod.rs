@@ -2,7 +2,7 @@
 //! Library only: no command can run a suite or plan yet.
 use crate::broker::{
     self,
-    storage::{self, DirectoryLock, Identity, connect, is_at, schema},
+    storage::{self, DirectoryLock, connect, is_at, schema},
 };
 use modernflowbench_core::suite::{
     Cases, Environment, Locked, MAX_BLOB, MAX_JSON, Objects, Refusal, Start, Suite, Tree,
@@ -114,16 +114,12 @@ fn read(root: impl AsFd, path: &str, max: usize) -> Option<Vec<u8>> {
 
 /// Frozen suites and locked plans in a private folder with one owner.
 pub struct Store {
-    db: Connection,
-    /// The file that `db` has open.
-    file: Identity,
     dir: PathBuf,
     /// Locked like the store, so that another one never takes it for its own.
     copies: OnceCell<DirectoryLock>,
     /// Trials whose files still have to be deleted.
     left: RefCell<Vec<Trial>>,
     next: Cell<u64>,
-    // Drop after SQLite has closed.
     lock: DirectoryLock,
 }
 
@@ -161,23 +157,14 @@ impl Store {
     }
 
     fn load(dir: &Path, lock: DirectoryLock) -> Result<Self> {
-        let file = storage::private(lock.folder(), NAME)?;
-        let db = connect(&dir.join(NAME))?;
-        let reference = Connection::open_in_memory()?;
-        reference.execute_batch(V1)?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version != 1 || schema(&db)? != schema(&reference)? {
-            return Err(Error::Version);
-        }
         let store = Self {
-            db,
-            file,
             dir: dir.into(),
             copies: OnceCell::new(),
             left: RefCell::default(),
             next: Cell::new(0),
             lock,
         };
+        store.database()?;
         // Saved suites and plans need no working space. `copy` tries again.
         let _ = store.copies();
         Ok(store)
@@ -186,7 +173,7 @@ impl Store {
     /// Try again to delete what earlier trials left, and report what remains.
     /// Dropping a trial cannot report a failure, so call this after the last.
     pub fn tidy(&self) -> Result<()> {
-        self.ready()?;
+        self.stayed()?;
         self.copies().map(drop)
     }
     /// Working space without anything that earlier trials left. Current ones
@@ -216,14 +203,24 @@ impl Store {
         }
         Ok(copies)
     }
-    /// SQLite looks for its journal at the old path. Another store may be there
-    /// by now, so nothing works until this one is opened again. Something else
-    /// may also have taken the place of the database or its journal.
-    fn ready(&self) -> Result<()> {
+    /// Another store may be at the old path by now, so nothing works until this
+    /// one is opened again.
+    fn stayed(&self) -> Result<()> {
         let stayed = is_at(self.lock.folder(), &self.dir);
-        stayed.then_some(()).ok_or(Error::Storage)?;
-        let same = storage::private(self.lock.folder(), NAME)? == self.file;
-        same.then_some(()).ok_or(Error::Storage)
+        stayed.then_some(()).ok_or(Error::Storage)
+    }
+    /// Every operation opens the database again. An older connection could still
+    /// show what was there before someone replaced or restored the file.
+    fn database(&self) -> Result<Connection> {
+        self.stayed()?;
+        let db = connect(&self.dir.join(NAME))?;
+        let reference = Connection::open_in_memory()?;
+        reference.execute_batch(V1)?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != 1 || schema(&db)? != schema(&reference)? {
+            return Err(Error::Version);
+        }
+        Ok(db)
     }
 
     pub fn save_suite(&mut self, suite: &Suite) -> Result<()> {
@@ -233,10 +230,8 @@ impl Store {
         self.save("plan", plan.draft().digest(), &plan.objects())
     }
     fn save(&mut self, kind: &str, id: &str, objects: &Objects) -> Result<()> {
-        self.ready()?;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut db = self.database()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Existing rows are never replaced. Saving is only complete if they are
         // right, so damage is reported now and not when someone needs the plan.
         {
@@ -258,30 +253,25 @@ impl Store {
 
     /// Rebuild a saved suite. Every byte is checked against `digest`.
     pub fn suite(&self, digest: &str) -> Result<Suite> {
-        self.ready()?;
-        if !known(&self.db, "suite", digest)? {
+        let db = self.database()?;
+        if !known(&db, "suite", digest)? {
             return Err(Error::Unknown);
         }
-        Ok(Suite::reopen(digest, |id| self.object(id))?)
+        Ok(Suite::reopen(digest, |id| object(&db, id))?)
     }
     /// Rebuild a saved plan. Every byte is checked against `digest`.
     pub fn plan(&self, digest: &str) -> Result<Locked> {
-        self.ready()?;
-        if !known(&self.db, "plan", digest)? {
+        let db = self.database()?;
+        if !known(&db, "plan", digest)? {
             return Err(Error::Unknown);
         }
-        Ok(Locked::reopen(digest, |id| self.object(id))?)
-    }
-    fn object(&self, id: &str) -> Option<Vec<u8>> {
-        let sql = "SELECT bytes FROM object WHERE id=?";
-        let row = self.db.query_row(sql, [id], |r| r.get(0));
-        row.optional().ok().flatten()
+        Ok(Locked::reopen(digest, |id| object(&db, id))?)
     }
 
     /// Write a separate, writable copy of what an arm starts with. Nothing in
     /// it is shared with the store or with another copy.
     pub fn copy(&self, start: &Start) -> Result<TrialFiles<'_>> {
-        self.ready()?;
+        self.stayed()?;
         let copies = self.copies()?;
         let name = self.next.replace(self.next.get() + 1).to_string();
         let path = copies.path().join(&name);
@@ -310,6 +300,11 @@ impl Store {
 fn known(db: &Connection, kind: &str, digest: &str) -> Result<bool> {
     let sql = "SELECT 1 FROM root WHERE id=? AND kind=?";
     Ok(db.prepare(sql)?.exists([digest, kind])?)
+}
+fn object(db: &Connection, id: &str) -> Option<Vec<u8>> {
+    let sql = "SELECT bytes FROM object WHERE id=?";
+    let row = db.query_row(sql, [id], |r| r.get(0));
+    row.optional().ok().flatten()
 }
 
 /// Fill a new folder. The mark comes last, so that `open` refuses a folder

@@ -128,11 +128,12 @@ pub struct Consent {
     login: Id,
 }
 
-/// Synthetic issuer assertion covering settlement, not an observed balance.
+/// The issuer promises to enforce the exact cap on each request through
+/// settlement. The maxima below are the largest caps it can accept.
 #[derive(Clone, Copy)]
 pub enum Enforcement {
-    IncludedOnly,
-    Metered { per_request_micros: i64 },
+    IncludedOnly { max_enforceable_request_units: i64 },
+    Metered { max_enforceable_request_micros: i64 },
 }
 #[derive(Clone, Copy)]
 pub struct Session {
@@ -165,15 +166,25 @@ pub struct Receipt {
     pub charge: Charge,
 }
 pub enum Simulated {
-    Reply { provider_key: Id, charge: Charge },
-    Lost,
-    Throttled { retry_at_boot_ms: i64 },
+    /// Synthetic demand before the issuer applies the request cap.
+    Demand {
+        provider_key: Id,
+        units: u64,
+    },
+    /// Apply the same capped demand, then drop the reply.
+    Lost {
+        units: u64,
+    },
+    Throttled {
+        retry_at_boot_ms: i64,
+    },
 }
 #[derive(Clone, Copy)]
 pub struct Request {
     pub scope: Scope,
     pub request: Id,
-    pub worst_case: i64,
+    /// Positive request-specific hard limit in the route's native units.
+    pub request_cap: i64,
 }
 impl Request {
     pub fn operation(&self) -> Id {
@@ -181,11 +192,53 @@ impl Request {
     }
 }
 
+#[derive(Default)]
+struct FakeProvider {
+    calls: u64,
+    #[cfg(test)]
+    consumed: u128,
+}
+
+impl FakeProvider {
+    fn send(&mut self, request: Request, simulation: Simulated) -> Result<Receipt> {
+        self.calls += 1;
+        let (key, demand) = match simulation {
+            Simulated::Demand {
+                provider_key,
+                units,
+            } => (Some(provider_key), units),
+            Simulated::Lost { units } => (None, units),
+            Simulated::Throttled { retry_at_boot_ms } => {
+                return Err(Error::Throttled(retry_at_boot_ms));
+            }
+        };
+        let units = i64::try_from(demand)
+            .unwrap_or(i64::MAX)
+            .min(request.request_cap);
+        #[cfg(test)]
+        {
+            self.consumed += units as u128;
+        }
+        let charge = match request.scope.route.billing {
+            Billing::Api => Charge::Billed(units),
+            Billing::Subscription => Charge::Included(units),
+        };
+        Ok(Receipt {
+            operation: request.operation(),
+            route: request.scope.route,
+            provider_key: key.ok_or(Error::Uncertain)?,
+            charge,
+        })
+    }
+}
+
 struct State {
     store: Store,
     session: Option<Session>,
     login: Option<Id>,
-    calls: u64,
+    provider: FakeProvider,
+    #[cfg(test)]
+    after_commit: Option<i64>,
     #[cfg(test)]
     time: Option<i64>,
 }
@@ -214,12 +267,18 @@ impl State {
             return Err(Error::Unenforceable);
         }
         match (session.route.billing, session.proof) {
-            (Billing::Subscription, Some(Enforcement::IncludedOnly)) => Ok(()),
-            (Billing::Api, Some(Enforcement::Metered { per_request_micros }))
-                if bound <= per_request_micros =>
-            {
-                Ok(())
-            }
+            (
+                Billing::Subscription,
+                Some(Enforcement::IncludedOnly {
+                    max_enforceable_request_units,
+                }),
+            ) if bound <= max_enforceable_request_units => Ok(()),
+            (
+                Billing::Api,
+                Some(Enforcement::Metered {
+                    max_enforceable_request_micros,
+                }),
+            ) if bound <= max_enforceable_request_micros => Ok(()),
             _ => Err(Error::Unenforceable),
         }
     }
@@ -249,7 +308,9 @@ impl Broker {
             store: Store::start(dir, runner, access)?,
             session: None,
             login: None,
-            calls: 0,
+            provider: FakeProvider::default(),
+            #[cfg(test)]
+            after_commit: None,
             #[cfg(test)]
             time: None,
         })))
@@ -321,11 +382,15 @@ impl Broker {
         if request.scope != lease.terms.scope {
             return Err(Error::Denied);
         }
-        s.check(lease.terms, request.worst_case)?;
+        s.check(lease.terms, request.request_cap)?;
         let op = request.operation();
         let now = s.now();
         s.store.dispatch(lease, request, now)?;
-        if let Err(error) = s.check(lease.terms, request.worst_case) {
+        #[cfg(test)]
+        if let Some(now) = s.after_commit.take() {
+            s.time = Some(now);
+        }
+        if let Err(error) = s.check(lease.terms, request.request_cap) {
             s.store.record(Receipt {
                 operation: op,
                 route: request.scope.route,
@@ -334,31 +399,15 @@ impl Broker {
             })?;
             return Err(error);
         }
-        // The synchronous fake has no network, retries or hidden calls.
-        s.calls += 1;
-        let (provider_key, charge) = match response {
-            Simulated::Lost => return Err(Error::Uncertain),
-            // A completed transport cannot attest that it was never sent.
-            Simulated::Reply {
-                charge: Charge::ProvenUnsent | Charge::Included(..0) | Charge::Billed(..0),
-                ..
-            } => return Err(Error::Uncertain),
-            Simulated::Reply {
-                provider_key,
-                charge,
-            } => (provider_key, charge),
-            Simulated::Throttled { retry_at_boot_ms } => {
-                s.store.pause(lease.terms, retry_at_boot_ms)?;
-                return Err(Error::Throttled(retry_at_boot_ms));
+        let receipt = match s.provider.send(request, response) {
+            Err(Error::Throttled(until)) => {
+                s.store.pause(lease.terms, until)?;
+                return Err(Error::Throttled(until));
             }
+            other => other?,
         };
-        s.store.record(Receipt {
-            operation: op,
-            route: request.scope.route,
-            provider_key,
-            charge,
-        })?;
-        Ok(charge)
+        s.store.record(receipt)?;
+        Ok(receipt.charge)
     }
     pub fn reconcile(&self, receipt: Receipt) -> Result<()> {
         self.state()?.store.record(receipt)
@@ -372,7 +421,7 @@ impl Broker {
         self.state()?.store.journal(after)
     }
     pub fn calls(&self) -> Result<u64> {
-        Ok(self.state()?.calls)
+        Ok(self.state()?.provider.calls)
     }
 }
 

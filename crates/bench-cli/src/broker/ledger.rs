@@ -20,7 +20,7 @@ impl Entry {
     pub fn cost_usd_micros(&self) -> Option<i64> {
         match self.status {
             Status::Settled(Charge::Billed(n)) => Some(n),
-            Status::Settled(Charge::ProvenUnsent) => Some(0),
+            Status::Settled(Charge::ProvenUnsent) if self.billing == Billing::Api => Some(0),
             _ => None,
         }
     }
@@ -201,12 +201,12 @@ impl Store {
             [&key],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        if calls >= t.max_calls || used > t.allowance || request.worst_case > t.allowance - used {
+        if calls >= t.max_calls || used > t.allowance || request.request_cap > t.allowance - used {
             return Err(Error::Exhausted);
         }
         let pools = t.pools();
         let cap = if billing == Billing::Api {
-            request.worst_case
+            request.request_cap
         } else {
             0
         };
@@ -220,7 +220,7 @@ impl Store {
                 cap,
                 pools[0].0,
                 billing.mode(),
-                request.worst_case
+                request.request_cap
             ],
         )?;
         for (pool, limit) in pools {

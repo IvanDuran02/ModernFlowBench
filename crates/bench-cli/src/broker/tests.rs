@@ -64,9 +64,11 @@ fn session(t: Terms) -> Session {
         guaranteed_through_ms: 210,
         proof: Some(match t.scope.route.billing {
             Billing::Api => Enforcement::Metered {
-                per_request_micros: 500_000,
+                max_enforceable_request_micros: 500_000,
             },
-            Billing::Subscription => Enforcement::IncludedOnly,
+            Billing::Subscription => Enforcement::IncludedOnly {
+                max_enforceable_request_units: 500_000,
+            },
         }),
     }
 }
@@ -74,13 +76,14 @@ fn request(t: Terms, n: u8, bound: i64) -> Request {
     Request {
         scope: t.scope,
         request: id(n),
-        worst_case: bound,
+        request_cap: bound,
     }
 }
-fn reply(n: u8, charge: Charge) -> Simulated {
-    Simulated::Reply {
+const LOST: Simulated = Simulated::Lost { units: u64::MAX };
+fn demand(n: u8, units: u64) -> Simulated {
+    Simulated::Demand {
         provider_key: id(n),
-        charge,
+        units,
     }
 }
 fn evidence(req: Request, n: u8, charge: Charge) -> Receipt {
@@ -113,25 +116,15 @@ fn capped_dispatch_reconciles_once() {
     let second = request(t, 2, 200_000);
     let third = request(t, 3, 150_000);
     assert_eq!(
-        b.infer(
-            &lease,
-            request(t, 1, 180_000),
-            reply(1, Charge::Billed(180_000))
-        ),
+        b.infer(&lease, request(t, 1, 180_000), demand(1, 180_000)),
         Ok(Charge::Billed(180_000))
     );
     assert_eq!(
-        b.infer(&lease, second, Simulated::Lost),
+        b.infer(&lease, second, Simulated::Lost { units: 130_000 }),
         Err(Error::Uncertain)
     );
-    assert_eq!(
-        b.infer(&lease, second, Simulated::Lost),
-        Err(Error::Duplicate)
-    );
-    assert_eq!(
-        b.infer(&lease, third, Simulated::Lost),
-        Err(Error::Exhausted)
-    );
+    assert_eq!(b.infer(&lease, second, LOST), Err(Error::Duplicate));
+    assert_eq!(b.infer(&lease, third, LOST), Err(Error::Exhausted));
     assert_eq!(b.entry(second.operation()).unwrap().cost_usd_micros(), None);
     assert_eq!(b.calls(), Ok(2));
     let receipt = evidence(second, 2, Charge::Billed(130_000));
@@ -141,8 +134,7 @@ fn capped_dispatch_reconciles_once() {
         b.entry(second.operation()).unwrap().cost_usd_micros(),
         Some(130_000)
     );
-    b.infer(&lease, third, reply(3, Charge::Billed(150_000)))
-        .unwrap();
+    b.infer(&lease, third, demand(3, 150_000)).unwrap();
     b.revoke(&lease).unwrap();
     let mut next = t;
     next.scope.attempt = id(11);
@@ -241,13 +233,10 @@ fn untrusted_policy_is_not_consent() {
             scope: altered,
             ..request(t, 1, 1)
         };
-        assert_eq!(b.infer(&lease, req, Simulated::Lost), Err(Error::Denied));
+        assert_eq!(b.infer(&lease, req, LOST), Err(Error::Denied));
     }
     b.revoke(&lease).unwrap();
-    assert_eq!(
-        b.infer(&lease, request(t, 1, 1), Simulated::Lost),
-        Err(Error::Revoked)
-    );
+    assert_eq!(b.infer(&lease, request(t, 1, 1), LOST), Err(Error::Revoked));
     assert_eq!(reserve(&b, t).err(), Some(Error::Duplicate));
     assert_eq!(b.calls(), Ok(0));
     assert!(b.journal(None).unwrap().is_empty());
@@ -264,36 +253,32 @@ fn subscription_never_falls_back_to_credits() {
     for proof in [
         None,
         Some(Enforcement::Metered {
-            per_request_micros: 100,
+            max_enforceable_request_micros: 100,
         }),
     ] {
         auth.proof = proof;
         b.refresh(auth).unwrap();
-        assert_eq!(
-            b.infer(&lease, req, Simulated::Lost),
-            Err(Error::Unenforceable)
-        );
+        assert_eq!(b.infer(&lease, req, LOST), Err(Error::Unenforceable));
     }
     auth = session(t);
     auth.guaranteed_through_ms = 209;
     b.refresh(auth).unwrap();
-    assert_eq!(
-        b.infer(&lease, req, Simulated::Lost),
-        Err(Error::Unenforceable)
-    );
+    assert_eq!(b.infer(&lease, req, LOST), Err(Error::Unenforceable));
     assert_eq!(b.calls(), Ok(0));
     b.refresh(session(t)).unwrap();
-    b.infer(&lease, req, reply(1, Charge::Included(4))).unwrap();
+    b.infer(&lease, req, demand(1, 4)).unwrap();
     let e = b.entry(req.operation()).unwrap();
     assert_eq!(e.cost_usd_micros(), None);
     assert_eq!(e.status, Status::Settled(Charge::Included(4)));
     // No account balance, reset or unrelated traffic enters this receipt.
+    let lost = request(t, 2, 7);
+    assert_eq!(b.infer(&lease, lost, LOST), Err(Error::Uncertain));
     assert_eq!(
-        b.infer(&lease, request(t, 2, 7), reply(2, Charge::Billed(1))),
+        b.reconcile(evidence(lost, 2, Charge::Billed(1))),
         Err(Error::Quarantined)
     );
     assert_eq!(
-        b.infer(&lease, request(t, 3, 1), Simulated::Lost),
+        b.infer(&lease, request(t, 3, 1), LOST),
         Err(Error::Quarantined)
     );
     assert_eq!(b.calls(), Ok(2));
@@ -306,23 +291,17 @@ fn expiry_renewal_drift_and_throttle() {
     let lease = reserve(&b, t).unwrap();
     let req = request(t, 1, 2);
     b.state().unwrap().time = Some(150);
-    assert_eq!(b.infer(&lease, req, Simulated::Lost), Err(Error::Expired));
+    assert_eq!(b.infer(&lease, req, LOST), Err(Error::Expired));
     let mut fresh = session(t);
     fresh.expires_boot_ms = 250;
     fresh.proof = None;
     b.refresh(fresh).unwrap();
-    assert_eq!(
-        b.infer(&lease, req, Simulated::Lost),
-        Err(Error::Unenforceable)
-    );
+    assert_eq!(b.infer(&lease, req, LOST), Err(Error::Unenforceable));
     fresh.proof = Some(Enforcement::Metered {
-        per_request_micros: 1,
+        max_enforceable_request_micros: 1,
     });
     b.refresh(fresh).unwrap();
-    assert_eq!(
-        b.infer(&lease, req, Simulated::Lost),
-        Err(Error::Unenforceable)
-    );
+    assert_eq!(b.infer(&lease, req, LOST), Err(Error::Unenforceable));
     assert_eq!(b.calls(), Ok(0));
     fresh.proof = session(t).proof;
     b.refresh(fresh).unwrap();
@@ -337,19 +316,12 @@ fn expiry_renewal_drift_and_throttle() {
         Err(Error::Throttled(180))
     );
     let second = request(t, 2, 2);
-    assert_eq!(
-        b.infer(&lease, second, Simulated::Lost),
-        Err(Error::Throttled(180))
-    );
+    assert_eq!(b.infer(&lease, second, LOST), Err(Error::Throttled(180)));
     assert_eq!(b.calls(), Ok(1));
     b.state().unwrap().time = Some(180);
-    b.infer(&lease, second, reply(2, Charge::Billed(2)))
-        .unwrap();
+    b.infer(&lease, second, demand(2, 2)).unwrap();
     b.state().unwrap().time = Some(200);
-    assert_eq!(
-        b.infer(&lease, request(t, 3, 1), Simulated::Lost),
-        Err(Error::Expired)
-    );
+    assert_eq!(b.infer(&lease, request(t, 3, 1), LOST), Err(Error::Expired));
     assert_eq!(b.calls(), Ok(2));
     // Provider refusal alone is not evidence of a zero charge.
     assert_eq!(b.entry(req.operation()).unwrap().status, Status::Uncertain);
@@ -365,10 +337,7 @@ fn account_substitution_stops_dispatch_and_requires_new_plan() {
     changed.scope.attempt = id(22);
     assert_eq!(b.refresh(session(changed)), Err(Error::Denied));
     login(&b, changed);
-    assert_eq!(
-        b.infer(&lease, request(t, 1, 1), Simulated::Lost),
-        Err(Error::Revoked)
-    );
+    assert_eq!(b.infer(&lease, request(t, 1, 1), LOST), Err(Error::Revoked));
     assert_eq!(reserve(&b, changed).err(), Some(Error::Denied));
     assert_eq!(b.calls(), Ok(0));
     changed.scope.plan = id(33);
@@ -411,11 +380,7 @@ fn race_for_last_reservation_and_last_call() {
             let b = &b;
             s.spawn(move || {
                 barrier.wait();
-                b.infer(
-                    lease,
-                    request(lease.terms, n, 1),
-                    reply(n, Charge::Billed(1)),
-                )
+                b.infer(lease, request(lease.terms, n, 1), demand(n, 1))
             })
         };
         let a = launch(1);
@@ -434,8 +399,7 @@ fn receipts_are_immutable_and_late_conflicts_freeze_released_pools() {
     let (dir, b) = start(t);
     let lease = reserve(&b, t).unwrap();
     let first = request(t, 1, 50);
-    b.infer(&lease, first, reply(1, Charge::Billed(20)))
-        .unwrap();
+    b.infer(&lease, first, demand(1, 20)).unwrap();
     b.revoke(&lease).unwrap();
     let mut next = t;
     next.scope.attempt = id(12);
@@ -448,7 +412,7 @@ fn receipts_are_immutable_and_late_conflicts_freeze_released_pools() {
         Err(Error::Quarantined)
     );
     assert_eq!(
-        b.infer(&active, request(next, 2, 5), Simulated::Lost),
+        b.infer(&active, request(next, 2, 5), LOST),
         Err(Error::Quarantined)
     );
     assert_eq!(b.calls(), Ok(1));
@@ -492,11 +456,11 @@ fn overcharge_and_cross_request_reuse_stay_visible() {
         let t = terms();
         let (_dir, b) = start(t);
         let lease = reserve(&b, t).unwrap();
-        b.infer(&lease, request(t, 1, 50), reply(1, Charge::Billed(40)))
-            .unwrap();
+        b.infer(&lease, request(t, 1, 50), demand(1, 40)).unwrap();
         let second = request(t, 2, 50);
+        assert_eq!(b.infer(&lease, second, LOST), Err(Error::Uncertain));
         assert_eq!(
-            b.infer(&lease, second, reply(key, charge)),
+            b.reconcile(evidence(second, key, charge)),
             Err(Error::Quarantined)
         );
         assert_eq!(
@@ -527,9 +491,12 @@ fn abrupt_exit_reconciles_twice_without_replay() {
         match std::env::var("MFB_TEST_STAGE").unwrap().as_str() {
             "reserved" => (),
             "intent" => b.state().unwrap().store.dispatch(&lease, req, 100).unwrap(),
-            "sent" => assert_eq!(b.infer(&lease, req, Simulated::Lost), Err(Error::Uncertain)),
+            "sent" => assert_eq!(
+                b.infer(&lease, req, Simulated::Lost { units: 25 }),
+                Err(Error::Uncertain)
+            ),
             "settled" => {
-                b.infer(&lease, req, reply(1, Charge::Billed(25))).unwrap();
+                b.infer(&lease, req, demand(1, 25)).unwrap();
             }
             _ => panic!(),
         }
@@ -674,17 +641,15 @@ fn zero_budget_overflow_and_malformed_evidence_fail_closed() {
     let lease = reserve(&b, t).unwrap();
     for bound in [-1, 0, i64::MAX] {
         assert_eq!(
-            b.infer(&lease, request(t, 1, bound), Simulated::Lost),
+            b.infer(&lease, request(t, 1, bound), LOST),
             Err(Error::Unenforceable)
         );
     }
     assert_eq!(b.calls(), Ok(0));
-    for (n, charge) in [(1, Charge::Billed(-1)), (2, Charge::ProvenUnsent)] {
-        let req = request(t, n, 50);
-        assert_eq!(
-            b.infer(&lease, req, reply(n, charge)),
-            Err(Error::Uncertain)
-        );
+    let req = request(t, 1, 50);
+    assert_eq!(b.infer(&lease, req, LOST), Err(Error::Uncertain));
+    for charge in [Charge::Billed(-1), Charge::Included(-1)] {
+        assert_eq!(b.reconcile(evidence(req, 1, charge)), Err(Error::Denied));
         assert_eq!(b.entry(req.operation()).unwrap().status, Status::Uncertain);
     }
     b.revoke(&lease).unwrap();
@@ -706,8 +671,7 @@ fn replay_is_paginated_and_has_no_transport_side_effects() {
     let (_dir, b) = start(t);
     let lease = reserve(&b, t).unwrap();
     for n in 0..130 {
-        b.infer(&lease, request(t, n, 1), reply(n, Charge::Billed(1)))
-            .unwrap();
+        b.infer(&lease, request(t, n, 1), demand(n, 1)).unwrap();
     }
     let first = b.journal(None).unwrap();
     assert_eq!(first.len(), 128);
@@ -727,7 +691,7 @@ fn handle_frame(b: &Broker, lease: &Lease, req: Request, frame: &[u8]) -> Result
     if frame != b"infer" {
         return Err(Error::Denied);
     }
-    b.infer(lease, req, reply(1, Charge::Billed(1)))
+    b.infer(lease, req, demand(1, 1))
 }
 
 #[test]
@@ -864,7 +828,10 @@ fn expired_lease_releases_only_after_settlement() {
     let (_dir, b) = start(t);
     let lease = reserve(&b, t).unwrap();
     let req = request(t, 1, 50);
-    assert_eq!(b.infer(&lease, req, Simulated::Lost), Err(Error::Uncertain));
+    assert_eq!(
+        b.infer(&lease, req, Simulated::Lost { units: 20 }),
+        Err(Error::Uncertain)
+    );
     b.state().unwrap().time = Some(201);
     let mut fresh = session(t);
     fresh.expires_boot_ms = 400;
@@ -890,7 +857,7 @@ fn duplicate_receipt_checks_fields_even_if_digest_matches() {
     let lease = reserve(&b, t).unwrap();
     let req = request(t, 1, 50);
     let receipt = evidence(req, 1, Charge::Billed(25));
-    b.infer(&lease, req, reply(1, receipt.charge)).unwrap();
+    b.infer(&lease, req, demand(1, 25)).unwrap();
     // Simulate a broken earlier writer that reused the digest for other fields.
     b.state()
         .unwrap()
@@ -902,4 +869,208 @@ fn duplicate_receipt_checks_fields_even_if_digest_matches() {
         .unwrap();
     assert_eq!(b.reconcile(receipt), Err(Error::Storage));
     assert_eq!(b.calls(), Ok(1));
+}
+
+#[test]
+fn issuer_caps_each_call_even_when_all_replies_are_lost() {
+    for billing in [Billing::Subscription, Billing::Api] {
+        let mut t = Terms {
+            account_limit: 8,
+            plan_limit: 8,
+            allowance: 8,
+            max_calls: 10,
+            ..terms()
+        };
+        t.scope.route.billing = billing;
+        let (_dir, b) = start(t);
+        let lease = reserve(&b, t).unwrap();
+        for n in 1..=8 {
+            assert_eq!(
+                b.infer(&lease, request(t, n, 1), LOST),
+                Err(Error::Uncertain)
+            );
+        }
+        assert_eq!(
+            b.infer(&lease, request(t, 9, 1), LOST),
+            Err(Error::Exhausted)
+        );
+        assert_eq!(b.calls(), Ok(8));
+        assert_eq!(b.state().unwrap().provider.consumed, 8);
+        let entries = b.journal(None).unwrap();
+        assert_eq!(entries.len(), 8);
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.reserved_units == 1 && e.status == Status::Uncertain)
+        );
+        // A contradictory receipt is evidence to preserve, never a way to
+        // make the synthetic issuer actually consume more than its cap.
+        let disputed = match billing {
+            Billing::Api => Charge::Billed(500_000),
+            Billing::Subscription => Charge::Included(500_000),
+        };
+        assert_eq!(
+            b.reconcile(evidence(request(t, 1, 1), 1, disputed)),
+            Err(Error::Quarantined)
+        );
+        assert_eq!(b.state().unwrap().provider.consumed, 8);
+    }
+}
+
+#[test]
+fn issuer_returns_capped_usage_in_the_authorized_basis() {
+    for (billing, expected) in [
+        (Billing::Api, Charge::Billed(1)),
+        (Billing::Subscription, Charge::Included(1)),
+    ] {
+        let mut t = terms();
+        t.scope.route.billing = billing;
+        let (_dir, b) = start(t);
+        let lease = reserve(&b, t).unwrap();
+        assert_eq!(
+            b.infer(&lease, request(t, 1, 1), demand(1, 500_000)),
+            Ok(expected)
+        );
+        assert_eq!(
+            b.infer(&lease, request(t, 2, 500_001), LOST),
+            Err(Error::Unenforceable)
+        );
+        assert_eq!(b.calls(), Ok(1));
+    }
+}
+
+#[test]
+fn expiry_during_commit_records_unsent_before_any_call() {
+    for billing in [Billing::Api, Billing::Subscription] {
+        let mut t = terms();
+        t.scope.route.billing = billing;
+        let (_dir, b) = start(t);
+        let lease = reserve(&b, t).unwrap();
+        let req = request(t, 1, 10);
+        b.state().unwrap().after_commit = Some(session(t).expires_boot_ms);
+        assert_eq!(b.infer(&lease, req, LOST), Err(Error::Expired));
+        assert_eq!(b.calls(), Ok(0));
+        let entry = b.entry(req.operation()).unwrap();
+        assert_eq!(entry.status, Status::Settled(Charge::ProvenUnsent));
+        assert_eq!(
+            entry.cost_usd_micros(),
+            (billing == Billing::Api).then_some(0)
+        );
+    }
+}
+
+#[test]
+fn settlement_cannot_precede_dispatch_deadline() {
+    let t = terms();
+    let (_dir, b) = start(t);
+    let invalid = Terms {
+        settle_by_boot_ms: t.deadline_boot_ms - 1,
+        ..t
+    };
+    assert_eq!(reserve(&b, invalid).err(), Some(Error::Unenforceable));
+    assert_eq!(b.calls(), Ok(0));
+}
+
+#[test]
+fn changed_window_on_refresh_fences_existing_lease() {
+    let t = terms();
+    let (_dir, b) = start(t);
+    let lease = reserve(&b, t).unwrap();
+    let other = Session {
+        window: id(33),
+        ..session(t)
+    };
+    assert_eq!(b.refresh(other), Err(Error::Denied));
+    assert_eq!(b.infer(&lease, request(t, 1, 5), LOST), Err(Error::Revoked));
+    assert_eq!(b.calls(), Ok(0));
+}
+
+#[test]
+fn drift_is_durable_before_another_login() {
+    let t = terms();
+    let (_dir, b) = start(t);
+    let lease = reserve(&b, t).unwrap();
+    let mut other = session(t);
+    other.route.account = id(44);
+    assert_eq!(b.refresh(other), Err(Error::Denied));
+    let db = rusqlite::Connection::open_with_flags(
+        _dir.file(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert!(
+        db.query_row(
+            "SELECT revoked FROM lease WHERE id=?",
+            [lease.id.hex()],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    assert_eq!(b.calls(), Ok(0));
+}
+
+#[test]
+fn changing_either_pool_ceiling_is_denied() {
+    let t = terms();
+    let (_dir, b) = start(t);
+    let lease = reserve(&b, t).unwrap();
+    b.revoke(&lease).unwrap();
+    let scope = Scope {
+        attempt: id(77),
+        ..t.scope
+    };
+    for changed in [
+        Terms {
+            scope,
+            plan_limit: t.plan_limit + 1,
+            ..t
+        },
+        Terms {
+            scope,
+            account_limit: t.account_limit + 1,
+            ..t
+        },
+    ] {
+        assert_eq!(reserve(&b, changed).err(), Some(Error::Denied));
+    }
+    reserve(&b, Terms { scope, ..t }).unwrap();
+    assert_eq!(b.calls(), Ok(0));
+}
+
+#[test]
+fn throttle_from_another_boot_is_permanent_for_that_window() {
+    let t = terms();
+    let (dir, b) = start(t);
+    let lease = reserve(&b, t).unwrap();
+    let req = request(t, 1, 2);
+    assert_eq!(
+        b.infer(
+            &lease,
+            req,
+            Simulated::Throttled {
+                retry_at_boot_ms: 110
+            }
+        ),
+        Err(Error::Throttled(110))
+    );
+    b.state()
+        .unwrap()
+        .store
+        .db
+        .execute("UPDATE pause SET boot_id='earlier'", [])
+        .unwrap();
+    drop(b);
+    let b = Broker::resume(&dir.0, id(0)).unwrap();
+    login(&b, t);
+    b.reconcile(evidence(req, 1, Charge::Billed(0))).unwrap();
+    b.state().unwrap().time = Some(120);
+    let next = Terms {
+        scope: Scope {
+            attempt: id(35),
+            ..t.scope
+        },
+        ..t
+    };
+    assert_eq!(reserve(&b, next).err(), Some(Error::Denied));
+    assert_eq!(b.calls(), Ok(0));
 }

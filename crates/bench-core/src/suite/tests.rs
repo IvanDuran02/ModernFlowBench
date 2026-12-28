@@ -1557,6 +1557,35 @@ fn another_driver_has_to_reach_the_same_decisions() {
     assert_eq!(found, Some(Refusal::Disagreement(changed.clone())));
     let found = suite.recheck(&mut Second(Some(30))).err();
     assert_eq!(found, Some(Refusal::Disagreement(changed)));
+
+    // This one excludes the same task for the same reason, but blames another
+    // arm. Only the ordinary arm has a README without the project rules.
+    struct Swapped;
+    impl Driver for Swapped {
+        fn identity(&self) -> String {
+            hash(b"swapped")
+        }
+        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+            let has = |path| tree.files().contains_key(path);
+            let title = match (has("README.md"), has("AGENTS.md")) {
+                (true, false) => Some("changed\n"),
+                (false, _) => Some("# Parcel rates\n"),
+                _ => None,
+            };
+            let mut seen = Parcel.observe(tree, queries, seed);
+            if let (Observation::Answers(answers), Some(title)) = (&mut seen, title) {
+                let titles = answers.iter_mut().zip(queries);
+                for ((_, answer), _) in titles.filter(|(_, q)| q.input == "help\n") {
+                    *answer = Some(title.into());
+                }
+            }
+            seen
+        }
+    }
+    let changed = BTreeSet::from(["bulk".to_owned()]);
+    let found = plan.recheck(&mut Swapped).err();
+    assert_eq!(found, Some(Refusal::Disagreement(changed)));
+
     let mut lost = Faulty(0, |_, _| Observation::Lost);
     assert_eq!(plan.recheck(&mut lost).err(), Some(Refusal::Unhealthy));
 }

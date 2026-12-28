@@ -489,7 +489,8 @@ impl Locked {
         let again = self.draft.index.propose(&suite, driver)?;
         let decisions = |draft: &Draft| {
             let excluded = draft.excluded.iter();
-            excluded.map(|e| (e.task_id.clone(), e.reason)).collect()
+            let why = |e: &Exclusion| (e.arm_id.clone(), e.reason);
+            excluded.map(|e| (e.task_id.clone(), why(e))).collect()
         };
         agree(&decisions(&self.draft), &decisions(&again))?;
         Ok(again)

@@ -397,9 +397,9 @@ impl Suite {
 }
 
 /// Compare the reasons that two drivers gave for leaving something out.
-pub(super) fn agree(
-    old: &BTreeSet<(String, &'static str)>,
-    new: &BTreeSet<(String, &'static str)>,
+pub(super) fn agree<T: Ord>(
+    old: &BTreeSet<(String, T)>,
+    new: &BTreeSet<(String, T)>,
 ) -> Result<()> {
     let changed: BTreeSet<_> = old.symmetric_difference(new).map(|d| d.0.clone()).collect();
     if changed.is_empty() {

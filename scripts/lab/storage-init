@@ -42,7 +42,7 @@ case "$probe" in
         worker "$@" fixture:local sh -c '
             mkdir -p /work &&
             dd if=/dev/zero of=/work/big bs=1M count=900' >/result 2>&1 && exit 1
-        grep -i 'no space left' /result || { tail /result; exit 1; }
+        grep -Ei 'dd: .*no space left' /result || { tail /result; exit 1; }
         ;;
     inodes)
         worker fixture:local sh -c '
@@ -58,7 +58,7 @@ case "$probe" in
         cd /context
         printf '%s\n' 'FROM fixture:local' 'RUN --mount=type=cache,target=/cache dd if=/dev/zero of=/cache/big bs=1M count=900' >Dockerfile
         docker build --progress=plain --network=none . >/result 2>&1 && exit 1
-        grep -i 'no space left' /result || { tail /result; exit 1; }
+        grep -Ei 'dd: .*no space left' /result || { tail /result; exit 1; }
         ;;
     logs)
         worker --name noisy --log-driver json-file --log-opt max-size=1m --log-opt max-file=2 \
@@ -74,7 +74,10 @@ case "$probe" in
         worker --storage-opt size=16m -v data:/work fixture:local dd if=/dev/zero of=/work/fill bs=1M count=32
         ;;
     kill)
-        worker fixture:local sh -c 'echo "MFB writing"; while :; do dd if=/dev/zero of=/big bs=1M count=128 2>/dev/null; done'
+        worker fixture:local sh -c 'set -e
+            dd if=/dev/zero of=/big bs=1M count=128
+            echo "MFB writing"
+            while :; do dd if=/dev/zero of=/big bs=1M count=128 2>/dev/null; done'
         exit 1 ;;
     *) exit 1 ;;
 esac

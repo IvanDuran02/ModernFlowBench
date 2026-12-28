@@ -54,11 +54,15 @@ const RUNTIME: [&str; 7] = [
 pub fn classify(path: &str) -> Option<Context> {
     let parts: Vec<_> = path.split('/').collect();
     let name = parts.last()?;
-    if matches!(*name, ".mcp.json" | "opencode.json" | ".aider.conf.yml") {
+    // Editors use `.vscode/mcp.json` and similar places.
+    let editor = matches!(parts[..], [.., folder, "mcp.json"] if folder.starts_with('.'));
+    if editor || matches!(*name, ".mcp.json" | "opencode.json" | ".aider.conf.yml") {
         return Some(Context::Runtime);
     }
     if let Some(at) = parts.iter().position(|p| AGENT_DIRS.contains(p)) {
-        let runtime = parts[at + 1..].iter().any(|p| RUNTIME.contains(p));
+        // A skill may be named like a setting, as in `skills/hooks/SKILL.md`.
+        let skill = |n: usize| parts[n - 1] == "skills" && n + 1 < parts.len();
+        let runtime = (at + 1..parts.len()).any(|n| RUNTIME.contains(&parts[n]) && !skill(n));
         return Some(if runtime {
             Context::Runtime
         } else {
@@ -124,11 +128,16 @@ mod tests {
             ("api/CLAUDE.md", Some(Agent)),
             (".agents/skills/rates/SKILL.md", Some(Agent)),
             (".claude/README.md", Some(Agent)),
+            (".agents/skills/hooks/SKILL.md", Some(Agent)),
+            (".agents/skills/a/hooks/b.sh", Some(Runtime)),
+            (".agents/skills/hooks.json", Some(Runtime)),
             (".clinerules", Some(Agent)),
             (".clinerules/style.md", Some(Agent)),
             (".github/instructions/go.instructions.md", Some(Agent)),
             (".mcp.json", Some(Runtime)),
             (".cursor/mcp.json", Some(Runtime)),
+            (".vscode/mcp.json", Some(Runtime)),
+            ("web/.vs/mcp.json", Some(Runtime)),
             (".claude/settings.local.json", Some(Runtime)),
             ("web/.claude/hooks/format.sh", Some(Runtime)),
             (".codex/config.toml", Some(Runtime)),

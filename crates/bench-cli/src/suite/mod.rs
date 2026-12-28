@@ -24,6 +24,7 @@ use std::{
     },
     path::{Path, PathBuf},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 const NAME: &str = "suites.sqlite3";
@@ -32,9 +33,9 @@ const MARK: &str = "store";
 const MARKED: &[u8] = b"ModernFlowBench suite store\n";
 /// Working space for trials.
 const COPIES: &str = "copies";
-/// How often `empty` accepts files that it did not move there itself. One scan
-/// finds all that exist. More only help if a file system skips some of them.
-const MAX_SCANS: u32 = 3;
+/// How long one deletion may take. Only a program that keeps adding files needs
+/// more, or a huge folder on a slow disk. The next attempt continues there.
+const MAX_DELETION: Duration = Duration::from_secs(300);
 const V1: &str = include_str!("v1.sql");
 
 #[derive(Debug, PartialEq, Eq)]
@@ -193,7 +194,7 @@ impl Store {
             let stuck = || Error::Leftovers(shown.clone());
             let copies = unlock(self.lock.folder(), COPIES).ok().flatten();
             let copies = copies.ok_or_else(stuck)?;
-            empty(copies.folder()).map_err(|_| stuck())?;
+            empty(copies.folder(), MAX_DELETION).map_err(|_| stuck())?;
             let _ = self.copies.set(copies);
         }
         let copies = self.copies.get().ok_or(Error::Storage)?;
@@ -333,23 +334,22 @@ fn folder(path: &Path) -> io::Result<()> {
 /// stay short, nothing recurses and only a few descriptors are open at a time.
 /// Running trials and open stores have locked their folders. If one of them was
 /// moved in here, this fails and leaves it alone. The same goes for a mounted
-/// file system. It also fails if someone keeps adding files.
-fn empty(root: &File) -> io::Result<()> {
+/// file system. It also fails when the time is over.
+fn empty(root: &File, time: Duration) -> io::Result<()> {
+    let end = Instant::now() + time;
     root.set_permissions(Permissions::from_mode(0o700))?;
-    let (mut next, mut scans) = (0_u64, 0);
+    let mut next = 0_u64;
     loop {
-        let (mut done, mut others) = (true, false);
-        for name in names(root)? {
+        let mut done = true;
+        for name in names(root, end)? {
             let name = name?;
             done = false;
-            let number = name.to_str().ok().and_then(|name| name.parse().ok());
-            others |= !number.is_some_and(|number: u64| number <= next);
             let Some(folder) = unlock(root, &name)? else {
                 unlinkat(root, &name, AtFlags::empty())?;
                 continue;
             };
             let folder = folder.folder();
-            for name in names(folder)? {
+            for name in names(folder, end)? {
                 let name = name?;
                 if unlock(folder, &name)?.is_none() {
                     unlinkat(folder, &name, AtFlags::empty())?;
@@ -369,16 +369,16 @@ fn empty(root: &File) -> io::Result<()> {
         if done {
             return Ok(());
         }
-        // Deep folders take many scans, but then only find what was moved.
-        scans += u32::from(others);
-        if scans > MAX_SCANS {
-            return Err(io::ErrorKind::ResourceBusy.into());
-        }
     }
 }
 
-fn names(folder: &File) -> io::Result<impl Iterator<Item = io::Result<CString>>> {
-    let names = Dir::read_from(folder)?.map(|entry| Ok(entry?.file_name().to_owned()));
+fn names(folder: &File, end: Instant) -> io::Result<impl Iterator<Item = io::Result<CString>>> {
+    let names = Dir::read_from(folder)?.map(move |entry| {
+        if Instant::now() > end {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(entry?.file_name().to_owned())
+    });
     Ok(names.filter(|name| !matches!(name, Ok(name) if [c".", c".."].contains(&&**name))))
 }
 
@@ -429,7 +429,7 @@ struct Trial {
 
 impl Trial {
     fn delete(&self, copies: &DirectoryLock) -> io::Result<()> {
-        empty(self.folder.folder())?;
+        empty(self.folder.folder(), MAX_DELETION)?;
         let path = copies.path().join(&self.name);
         if is_at(self.folder.folder(), &path) {
             return fs::remove_dir(path);

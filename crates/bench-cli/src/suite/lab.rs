@@ -269,6 +269,9 @@ fn a_mounted_folder_is_never_emptied() {
         assert!(output.status.success(), "{output:?}");
         return;
     }
+    let run = |command: &mut Command| assert!(command.status().unwrap().success());
+    let mount = |from: &Path, to: &Path| run(Command::new("mount").arg("--bind").args([from, to]));
+    let unmount = |path: &Path| run(Command::new("umount").arg(path));
     let scratch = Scratch::new();
     let [outside, trial] = ["outside", "trial"].map(|name| scratch.0.join(name));
     let kept = outside.join("inner/kept");
@@ -279,26 +282,16 @@ fn a_mounted_folder_is_never_emptied() {
     for place in ["mounted", "home/deep/mounted"] {
         let place = trial.join(place);
         fs::create_dir_all(&place).unwrap();
-        let mount = Command::new("mount")
-            .arg("--bind")
-            .args([&outside, &place])
-            .status();
-        assert!(mount.unwrap().success());
-        assert!(empty(&fs::File::open(&trial).unwrap()).is_err());
+        mount(&outside, &place);
+        assert!(empty(&fs::File::open(&trial).unwrap(), MAX_DELETION).is_err());
         assert!(kept.exists() && outside.join("kept").exists());
         // It can be somewhere else by now.
         let place = fs::read_to_string("/proc/self/mountinfo").unwrap();
         let place = place.lines().filter_map(|line| line.split(' ').nth(4));
         let mut place = place.filter(|path| path.starts_with(trial.to_str().unwrap()));
         let place = place.next_back().unwrap();
-        assert!(
-            Command::new("umount")
-                .arg(place)
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(empty(&fs::File::open(&trial).unwrap()).is_ok());
+        unmount(place.as_ref());
+        assert!(empty(&fs::File::open(&trial).unwrap(), MAX_DELETION).is_ok());
         assert_eq!(fs::read_dir(&trial).unwrap().count(), 0);
     }
 
@@ -307,11 +300,7 @@ fn a_mounted_folder_is_never_emptied() {
     let dir = scratch.0.join("store");
     let copies = dir.join(COPIES);
     fs::create_dir_all(&copies).unwrap();
-    let mount = Command::new("mount")
-        .arg("--bind")
-        .args([&outside, &copies])
-        .status();
-    assert!(mount.unwrap().success());
+    mount(&outside, &copies);
     let store = Store {
         db: Connection::open_in_memory().unwrap(),
         lock: DirectoryLock::new(fs::File::open(&dir).unwrap()).unwrap(),
@@ -323,13 +312,7 @@ fn a_mounted_folder_is_never_emptied() {
     let blocked = Some(Error::Leftovers(copies.clone()));
     assert_eq!(store.copies().err(), blocked);
     assert!(kept.exists() && outside.join("kept").exists());
-    assert!(
-        Command::new("umount")
-            .arg(&copies)
-            .status()
-            .unwrap()
-            .success()
-    );
+    unmount(&copies);
     assert!(store.copies().is_ok());
 }
 

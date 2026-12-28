@@ -501,7 +501,7 @@ fn deep_folders_are_deleted_with_a_small_stack() {
     // are enough to show that, and harmless if this test leaves them behind.
     let thread = std::thread::Builder::new().stack_size(128 << 10);
     let root = File::open(&top).unwrap();
-    let deletion = thread.spawn(move || empty(&root)).unwrap();
+    let deletion = thread.spawn(move || empty(&root, MAX_DELETION)).unwrap();
     deletion.join().unwrap().unwrap();
     assert_eq!(fs::read_dir(top).unwrap().count(), 0);
 }
@@ -509,25 +509,26 @@ fn deep_folders_are_deleted_with_a_small_stack() {
 #[test]
 fn a_deletion_ends_while_someone_keeps_adding_files() {
     let scratch = Scratch::new();
-    let store = Store::create(&scratch.0.join("suites")).unwrap();
-    let plan = plan();
-    let trial = store.copy(plan.start("bare").unwrap()).unwrap();
-    let folder = fs::canonicalize(top(&trial)).unwrap();
+    let root = File::open(&scratch.0).unwrap();
     let stop = AtomicBool::new(false);
     let end = Instant::now() + Duration::from_secs(20);
-    let write = || {
-        let names = (0..).take_while(|_| !stop.load(Relaxed) && Instant::now() < end);
-        names.for_each(|n| drop(fs::write(folder.join(format!("new{n}")), "")));
-    };
     std::thread::scope(|scope| {
-        let writers = [(); 4].map(|()| scope.spawn(write));
-        while !folder.join("new9").exists() {}
-        drop(trial);
+        let writers = ["a", "b", "c", "d"].map(|writer| {
+            let folder = &scratch.0;
+            let running = || !stop.load(Relaxed) && Instant::now() < end;
+            scope.spawn(move || {
+                let names = (0..).take_while(|_| running());
+                names.for_each(|n| drop(fs::write(folder.join(format!("{writer}{n}")), "")));
+            })
+        });
+        while fs::read_dir(&scratch.0).unwrap().count() < 100 {}
+        let found = empty(&root, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(found.kind(), io::ErrorKind::TimedOut);
         assert!(!writers.iter().any(|writer| writer.is_finished()));
         stop.store(true, Relaxed);
     });
-    assert_eq!(store.tidy(), Ok(()));
-    assert!(!folder.exists());
+    empty(&root, MAX_DELETION).unwrap();
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
 }
 
 #[test]

@@ -388,6 +388,9 @@ impl Suite {
     /// Returns a suite with the new evidence, whose records are named by
     /// `stamp`. A different decision about any case is refused.
     pub fn recheck(&self, stamp: Stamp, driver: &mut dyn Driver) -> Result<Self> {
+        if stamp.namespace == self.env.stamp.namespace {
+            return Err(Refusal::Config("namespace"));
+        }
         let mut object = |id: &str| self.objects().get(id).map(<[u8]>::to_vec);
         let mut index = Index::find(&self.digest, &mut object)?;
         // The new environment gets its own records, and each case names them.

@@ -487,6 +487,9 @@ impl Locked {
     /// names its records. A different decision about any case or task is
     /// refused.
     pub fn recheck(&self, stamp: Stamp, driver: &mut dyn Driver) -> Result<Draft> {
+        if stamp.namespace == self.draft.index.request.stamp.namespace {
+            return Err(Refusal::Config("namespace"));
+        }
         let suite = self.draft.suite.recheck(stamp.clone(), driver)?;
         let again = self.draft.index.propose(&suite, stamp, driver);
         let excluded = match &again {

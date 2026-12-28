@@ -1634,6 +1634,12 @@ fn another_driver_has_to_reach_the_same_decisions() {
         Some(Refusal::Mismatch)
     );
 
+    // A name for new evidence cannot be one that is already taken.
+    for old in [&suite.env.stamp, &request().stamp] {
+        let found = plan.recheck(old.clone(), &mut Second(None)).err();
+        assert_eq!(found, Some(Refusal::Config("namespace")));
+    }
+
     // This one crashes at 30 kg, where the heavy reference must succeed.
     let found = plan.recheck(stamp(), &mut Second(Some(30))).err();
     let changed = BTreeSet::from(["candidate_heavy".to_owned()]);

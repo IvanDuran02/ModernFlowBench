@@ -1,0 +1,243 @@
+//! Linux/WSL entry point. The private worker mode has no CLI, filesystem
+//! inputs, inherited environment, provider adapter or command interpreter.
+mod output;
+mod render;
+
+use modernflowbench::{Result, replay, run};
+use modernflowbench_core::inventory::worker;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+use std::{
+    env,
+    fs::File,
+    io::{self, Read, Write},
+    os::unix::process::CommandExt,
+    path::PathBuf,
+    process::{Command, ExitCode, Stdio},
+};
+
+const WORKER: &str = "modernflowbench-inventory-worker";
+const HELP: &str = "ModernFlowBench — synthetic offline benchmark
+
+Usage: bench [--ci] [--format text|json] demo --fixture inventory-v1 [--out DIR]
+
+  --ci           Run without prompts (the demo is always noninteractive)
+  --format       Print a human summary or one JSON result (default text)
+  --out DIR      Create a private directory under an existing trusted parent
+  --help         Show usage
+  --version      Show the CLI version
+
+No repository, model, network access or provider account is needed.";
+
+fn launch(request: &[u8]) -> Result<Vec<u8>> {
+    let mut child = Command::new(env::current_exe()?)
+        .arg0(WORKER)
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let write = child.stdin.take().ok_or("missing pipe")?.write_all(request);
+    let stopped = child.wait_with_output()?;
+    write?;
+    if !stopped.status.success() {
+        return Err("worker failed".into());
+    }
+    Ok(stopped.stdout)
+}
+
+fn fake_worker() -> Result<()> {
+    let mut bytes = Vec::new();
+    io::stdin().take(65537).read_to_end(&mut bytes)?;
+    if bytes.len() > 65536 {
+        return Err("oversize job".into());
+    }
+    let result = worker(&bytes).map_err(|_| "invalid job")?;
+    io::stdout().write_all(&result)?;
+    Ok(())
+}
+
+enum Action {
+    Help,
+    Version,
+    Demo(Option<PathBuf>),
+}
+
+fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Action, &'static str> {
+    let mut ci = false;
+    let mut format = false;
+    while let Some(flag) = args.first() {
+        match flag.as_str() {
+            "--ci" if !ci => {
+                ci = true;
+                args = &args[1..];
+            }
+            "--format"
+                if !format && matches!(args.get(1).map(String::as_str), Some("text" | "json")) =>
+            {
+                format = true;
+                args = &args[2..];
+            }
+            "--help" if args.len() == 1 => return Ok(Action::Help),
+            "--version" if args.len() == 1 => return Ok(Action::Version),
+            other if other.starts_with('-') => return Err("usage"),
+            _ => break,
+        }
+    }
+    let (first, rest) = args.split_first().ok_or("usage")?;
+    let name = match first.as_str() {
+        "suite" | "sharing" => format!("{} {}", first, rest.first().ok_or("usage")?),
+        _ => first.clone(),
+    };
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../plan/m0/schemas/cli-result.schema.json"
+    ))
+    .unwrap();
+    if name == "unknown"
+        || !schema["properties"]["command"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == &name)
+    {
+        return Err("usage");
+    }
+    *command = name;
+    args = if matches!(first.as_str(), "suite" | "sharing") {
+        &rest[1..]
+    } else {
+        rest
+    };
+    if args.len() == 1 && args[0] == "--help" {
+        return Ok(Action::Help);
+    }
+    if first != "demo" {
+        return Err("unsupported");
+    }
+    let mut fixture = false;
+    let mut out = None;
+    for pair in args.chunks(2) {
+        let [flag, value] = pair else {
+            return Err("usage");
+        };
+        match flag.as_str() {
+            "--fixture" if !fixture && value == "inventory-v1" => fixture = true,
+            "--out" if out.is_none() && !value.is_empty() && !value.starts_with('-') => {
+                out = Some(PathBuf::from(value))
+            }
+            _ => return Err("usage"),
+        }
+    }
+    if !fixture {
+        return Err("usage");
+    }
+    Ok(Action::Demo(out))
+}
+
+fn complete(namespace: &str, directory: &std::path::Path, result: &mut Value) -> Result<String> {
+    let path = directory.join("state.sqlite3");
+    output::new_file(&path)?;
+    let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let demo = run(&mut db, namespace, launch)?;
+    drop(db);
+    let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let checked = replay(&mut db, namespace)?;
+    if demo.report != checked.report || demo.cells != checked.cells {
+        return Err("cold replay mismatch".into());
+    }
+    let report = &checked.report;
+    result["refs"] = json!({"run_id":report["run_id"],"report_id":report["report_id"]});
+    for (name, body) in [
+        (
+            "report.json",
+            format!("{}\n", serde_json::to_string_pretty(report)?),
+        ),
+        ("report.html", render::html(&checked)),
+        ("junit.xml", render::junit(&checked)),
+    ] {
+        output::export(directory, name, &body)?;
+        result["files"].as_array_mut().unwrap().push(json!(name));
+    }
+    result["next"] = json!(["inspect_report"]);
+    Ok(render::summary(&checked))
+}
+
+fn main() -> ExitCode {
+    let mut args = env::args_os();
+    if args.next().is_some_and(|name| name == WORKER) {
+        return if fake_worker().is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    let args: Vec<_> = args.map(|v| v.into_string().unwrap_or_default()).collect();
+    let machine = args.windows(2).any(|pair| pair == ["--format", "json"]);
+    let mut command = "unknown".to_owned();
+    let mut result =
+        json!({"kind":"cli_result","schema_version":"1.0","refs":{},"files":[],"next":[]});
+    let mut summary = None;
+    let (code, reason, message) = match parse(&args, &mut command) {
+        Ok(Action::Help) => {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Action::Version) => {
+            println!("bench {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Err("unsupported") => (
+            2,
+            "unsupported",
+            "This command is unavailable in M1. Use bench --help.",
+        ),
+        Err(_) => (2, "usage", "Invalid arguments. Use bench --help."),
+        Ok(Action::Demo(out)) => {
+            let mut random = [0; 16];
+            match File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)) {
+                Err(_) => (4, "internal", "Could not allocate a private run ID."),
+                Ok(()) => {
+                    let namespace = format!("{:032x}", u128::from_be_bytes(random));
+                    match output::prepare(out, &namespace) {
+                        Err(_) => (
+                            2,
+                            "scope_denied",
+                            "Choose a new output directory under an existing trusted parent without symlinks.",
+                        ),
+                        Ok(dir) => match complete(&namespace, &dir, &mut result) {
+                            Ok(text) => {
+                                summary = Some(format!(
+                                    "{text}\nOutput   {}",
+                                    render::plain(&dir.to_string_lossy())
+                                ));
+                                (
+                                    0,
+                                    "ok",
+                                    "Synthetic fixture complete. Descriptive results only.",
+                                )
+                            }
+                            Err(_) => (
+                                4,
+                                "internal",
+                                "Demo verification or private storage failed.",
+                            ),
+                        },
+                    }
+                }
+            }
+        }
+    };
+    if machine {
+        result["command"] = json!(command);
+        result["exit_code"] = json!(code);
+        result["reason"] = json!(reason);
+        result["message"] = json!(message);
+        println!("{result}");
+    } else if let Some(text) = summary {
+        println!("{text}");
+    } else {
+        eprintln!("{reason}: {message}");
+    }
+    ExitCode::from(code)
+}

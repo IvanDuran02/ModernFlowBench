@@ -3,6 +3,7 @@
 pub mod context;
 pub mod inventory;
 pub mod score;
+pub mod suite;
 
 /// Terminal state of one scheduled cell, regardless of infrastructure retries.
 ///

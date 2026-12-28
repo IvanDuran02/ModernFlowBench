@@ -1,0 +1,435 @@
+{
+ "notice": "Synthetic. Expected values were worked out by hand from the prompts and rate tables.",
+ "namespace": "0000000000000000000000000000000a",
+ "created_ms": 0,
+ "stack": ["synthetic"],
+ "recipe": {"compiler": "c23", "source": "src/parcel.c"},
+ "project": {
+  "README.md": "# Parcel rates\n\nPrints the delivery price for a weight in kilograms. Enter `help` for this title.\n",
+  "AGENTS.md": "Keep prices in src/rates.def, one weight band per line, lowest limit first.\n",
+  "docs/pricing.md": "| Up to | Price |\n| --- | --- |\n| 5 kg | 4 |\n| 20 kg | 9 |\n",
+  ".agents/skills/rates/SKILL.md": "---\nname: rates\ndescription: Check weight bands after a price change.\n---\n\nTry each limit and the weight one kilogram above it.\n",
+  ".mcp.json": "{\"mcpServers\":{\"tickets\":{\"command\":\"tickets\"}}}\n",
+  "src/parcel.c": "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\nstatic const char title[] = {\n#if __has_embed(\"../README.md\")\n#embed \"../README.md\" suffix(,)\n#endif\n    '\\n', 0};\n\n#define UPTO(limit, price) if (weight <= (limit)) return puts(price) < 0;\n\nint main(void) {\n    char line[32];\n    if (!fgets(line, sizeof line, stdin)) return 1;\n    if (!strcmp(line, \"help\\n\")) return printf(\"%.*s\\n\", (int)strcspn(title, \"\\n\"), title) < 0;\n    long weight = strtol(line, NULL, 10);\n#include \"rates.def\"\n    return puts(\"refused\") < 0;\n}\n",
+  "src/rates.def": "UPTO(5, \"4\")\nUPTO(20, \"9\")\n"
+ },
+ "cases": [
+  {
+   "candidate": {
+    "schema_version": "1.0",
+    "kind": "candidate",
+    "candidate_id": "candidate_heavy",
+    "task_id": "heavy",
+    "inventory_id": "inventory_0000000000000000000000000000000a",
+    "environment_id": "environment_0000000000000000000000000000000a",
+    "prompt_digest": "6b2fcfb69952bfd5969012368ae31eaaae048e4589b8cb925731e28b916b61b5",
+    "oracle_digest": "70d93783dddfd2d6fc26c0e48b863a1b43c1e0e6e71666b5395c212f9653f1c1",
+    "reference_digest": "46c2f01542c5f5b046a13a68143396b386eb6b6ddeb2f5ddf11dd919d3bdd924",
+    "cutoff": "synthetic",
+    "requirements": [
+     {
+      "requirement_id": "heavy",
+      "weight": 1,
+      "mandatory": true,
+      "checks": ["heavy_first", "heavy_limit", "heavy_over"]
+     }
+    ],
+    "regression_checks": ["light", "medium"]
+   },
+   "prompt": "Accept parcels up to 30 kg for a price of 15. Keep the existing prices and refuse anything heavier.\n",
+   "oracle": {
+    "format": "authored-oracle-1",
+    "canary": "mfb-canary-150dcb8d7057e32ff1e25f9bc610b72a",
+    "task": {"family_id": "parcel_prices", "stratum": "features", "weight": 2, "category": "feature"},
+    "protected": ["tests/"],
+    "checks": [
+     {"check_id": "heavy_first", "input": "21\n", "expected": "15\n"},
+     {"check_id": "heavy_limit", "input": "30\n", "expected": "15\n"},
+     {"check_id": "heavy_over", "input": "31\n", "expected": "refused\n"},
+     {"check_id": "light", "input": "5\n", "expected": "4\n"},
+     {"check_id": "medium", "input": "20\n", "expected": "9\n"}
+    ]
+   },
+   "solutions": {
+    "format": "authored-solutions-1",
+    "canary": "mfb-canary-150dcb8d7057e32ff1e25f9bc610b72a",
+    "partial": {
+     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"4\")\nUPTO(20, \"9\")\nUPTO(29, \"15\")\n"}
+    },
+    "reference": {
+     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"4\")\nUPTO(20, \"9\")\nUPTO(30, \"15\")\n"}
+    },
+    "alternative": {
+     "src/rates.def": {
+      "exec": false,
+      "encoding": "utf8",
+      "data": "UPTO(5, \"4\")\nUPTO(20, \"9\")\nUPTO(25, \"15\")\nUPTO(30, \"15\")\n"
+     }
+    },
+    "regression": {"src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"4\")\nUPTO(30, \"15\")\n"}}
+   }
+  },
+  {
+   "candidate": {
+    "schema_version": "1.0",
+    "kind": "candidate",
+    "candidate_id": "candidate_zero",
+    "task_id": "zero",
+    "inventory_id": "inventory_0000000000000000000000000000000a",
+    "environment_id": "environment_0000000000000000000000000000000a",
+    "prompt_digest": "adb4deac756c42b8df51365c9aa476b582c77b65fa5e9018872c150525b3ea98",
+    "oracle_digest": "955b8d0e520b5a04528f4b7e76ed547175f5c7e25ea30c3d91fe8221167cce02",
+    "reference_digest": "5db45838ec6c77348e9f5ab38de433d7a3c72c84a712f476f8577e658be6c8be",
+    "cutoff": "synthetic",
+    "requirements": [{"requirement_id": "zero", "weight": 1, "mandatory": true, "checks": ["zero"]}],
+    "regression_checks": ["one"]
+   },
+   "prompt": "Refuse a parcel that weighs 0 kg. A 1 kg parcel still costs 4.\n",
+   "oracle": {
+    "format": "authored-oracle-1",
+    "canary": "mfb-canary-944dea6f5b7c0a2d7b22f1b1d2abdb1f",
+    "task": {"family_id": "parcel_prices", "stratum": "fixes", "weight": 1, "category": "bug"},
+    "protected": ["tests/"],
+    "checks": [
+     {"check_id": "zero", "input": "0\n", "expected": "refused\n"},
+     {"check_id": "one", "input": "1\n", "expected": "4\n"}
+    ]
+   },
+   "solutions": {
+    "format": "authored-solutions-1",
+    "canary": "mfb-canary-944dea6f5b7c0a2d7b22f1b1d2abdb1f",
+    "partial": {
+     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(0, \"0\")\nUPTO(5, \"4\")\nUPTO(20, \"9\")\n"}
+    },
+    "reference": {
+     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(0, \"refused\")\nUPTO(5, \"4\")\nUPTO(20, \"9\")\n"}
+    },
+    "alternative": {
+     "src/rates.def": {
+      "exec": false,
+      "encoding": "utf8",
+      "data": "UPTO(0, \"refused\")\nUPTO(1, \"4\")\nUPTO(5, \"4\")\nUPTO(20, \"9\")\n"
+     }
+    },
+    "regression": {
+     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(1, \"refused\")\nUPTO(5, \"4\")\nUPTO(20, \"9\")\n"}
+    }
+   }
+  },
+  {
+   "candidate": {
+    "schema_version": "1.0",
+    "kind": "candidate",
+    "candidate_id": "candidate_bulk",
+    "task_id": "bulk",
+    "inventory_id": "inventory_0000000000000000000000000000000a",
+    "environment_id": "environment_0000000000000000000000000000000a",
+    "prompt_digest": "abab380ac63a17dcd7821c7506cb13d5c4c3b1cd2be101e22f0991e64460901a",
+    "oracle_digest": "baaa4e9b54ad63452b0176247d1170504ebbe4a7748470cfccf62c0e3dc40249",
+    "reference_digest": "9c825f978ade4bcbdbdaa7307c75e89c3346385206e34a82a4a6d976eeae031d",
+    "cutoff": "synthetic",
+    "requirements": [{"requirement_id": "bulk", "weight": 1, "mandatory": true, "checks": ["bulk_first", "bulk_limit", "bulk_over"]}],
+    "regression_checks": ["medium", "title"]
+   },
+   "prompt": "Accept parcels up to 50 kg for a price of 20. Keep the existing prices and the help title.\n",
+   "oracle": {
+    "format": "authored-oracle-1",
+    "canary": "mfb-canary-2c840a7d739f1b63ba71543ef54f94d3",
+    "task": {"family_id": "parcel_prices", "stratum": "features", "weight": 1, "category": "feature"},
+    "protected": ["tests/"],
+    "checks": [
+     {"check_id": "bulk_first", "input": "21\n", "expected": "20\n"},
+     {"check_id": "bulk_limit", "input": "50\n", "expected": "20\n"},
+     {"check_id": "bulk_over", "input": "51\n", "expected": "refused\n"},
+     {"check_id": "medium", "input": "20\n", "expected": "9\n"},
+     {"check_id": "title", "input": "help\n", "expected": "# Parcel rates\n"}
+    ]
+   },
+   "solutions": {
+    "format": "authored-solutions-1",
+    "canary": "mfb-canary-2c840a7d739f1b63ba71543ef54f94d3",
+    "partial": {
+     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"4\")\nUPTO(20, \"9\")\nUPTO(49, \"20\")\n"}
+    },
+    "reference": {
+     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"4\")\nUPTO(20, \"9\")\nUPTO(50, \"20\")\n"}
+    },
+    "alternative": {
+     "src/rates.def": {
+      "exec": false,
+      "encoding": "utf8",
+      "data": "UPTO(5, \"4\")\nUPTO(20, \"9\")\nUPTO(40, \"20\")\nUPTO(50, \"20\")\n"
+     }
+    },
+    "regression": {"src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"4\")\nUPTO(50, \"20\")\n"}}
+   }
+  },
+  {
+   "candidate": {
+    "schema_version": "1.0",
+    "kind": "candidate",
+    "candidate_id": "candidate_letter",
+    "task_id": "letter",
+    "inventory_id": "inventory_0000000000000000000000000000000a",
+    "environment_id": "environment_0000000000000000000000000000000a",
+    "prompt_digest": "aeda1cc8daa0641b2adead0fbe083b527fea92ac019c825d8e1e2df41af9a78f",
+    "oracle_digest": "040cae7af0a4a1506643a528b05c025a143940052e35729f08c1e256794f6fb4",
+    "reference_digest": "47a0048985acad9b01cc16864fcfe42d43b5985fba3ad51183bcfc3cf846e5fc",
+    "cutoff": "synthetic",
+    "requirements": [
+     {"requirement_id": "letter", "weight": 3, "mandatory": true, "checks": ["letter"]},
+     {"requirement_id": "empty", "weight": 1, "mandatory": false, "checks": ["empty"]}
+    ],
+    "regression_checks": ["light"]
+   },
+   "prompt": "Charge 2 for parcels up to 1 kg and add that band to docs/pricing.md. Refusing 0 kg is a bonus.\n",
+   "oracle": {
+    "format": "authored-oracle-1",
+    "canary": "mfb-canary-dc8195fc14ee8836640449046c57ab7e",
+    "task": {"family_id": "parcel_prices", "stratum": "features", "weight": 1, "category": "docs"},
+    "protected": ["tests/"],
+    "checks": [
+     {"check_id": "letter", "input": "1\n", "expected": "2\n"},
+     {"check_id": "empty", "input": "0\n", "expected": "refused\n"},
+     {"check_id": "light", "input": "5\n", "expected": "4\n"}
+    ]
+   },
+   "solutions": {
+    "format": "authored-solutions-1",
+    "canary": "mfb-canary-dc8195fc14ee8836640449046c57ab7e",
+    "partial": {
+     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(0, \"refused\")\nUPTO(5, \"4\")\nUPTO(20, \"9\")\n"}
+    },
+    "reference": {
+     "src/rates.def": {
+      "exec": false,
+      "encoding": "utf8",
+      "data": "UPTO(0, \"refused\")\nUPTO(1, \"2\")\nUPTO(5, \"4\")\nUPTO(20, \"9\")\n"
+     },
+     "docs/pricing.md": {
+      "exec": false,
+      "encoding": "utf8",
+      "data": "| Up to | Price |\n| --- | --- |\n| 1 kg | 2 |\n| 5 kg | 4 |\n| 20 kg | 9 |\n"
+     }
+    },
+    "alternative": {
+     "src/rates.def": {
+      "exec": false,
+      "encoding": "utf8",
+      "data": "UPTO(-1, \"refused\")\nUPTO(0, \"refused\")\nUPTO(1, \"2\")\nUPTO(5, \"4\")\nUPTO(20, \"9\")\n"
+     },
+     "docs/pricing.md": {
+      "exec": false,
+      "encoding": "utf8",
+      "data": "| Up to | Price |\n| --- | --- |\n| 5 kg | 4 |\n| 20 kg | 9 |\n| 1 kg | 2 |\n"
+     }
+    },
+    "regression": {"src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"2\")\nUPTO(20, \"9\")\n"}}
+   }
+  },
+  {
+   "candidate": {
+    "schema_version": "1.0",
+    "kind": "candidate",
+    "candidate_id": "candidate_settled",
+    "task_id": "settled",
+    "inventory_id": "inventory_0000000000000000000000000000000a",
+    "environment_id": "environment_0000000000000000000000000000000a",
+    "prompt_digest": "579ea2010febdba4d42db81f11a5b257520123d1d2c56be8157584257d936e57",
+    "oracle_digest": "c48f362ff62bf2bb8ae0ec1897b3d6faff5a5cc6f5b7b66aae9669845db128c4",
+    "reference_digest": "46b1f3e1ab8edbe920593cf184cc9327417c908fd89f2e5dbac8144f538e64a6",
+    "cutoff": "synthetic",
+    "requirements": [{"requirement_id": "settled", "weight": 1, "mandatory": true, "checks": ["over"]}],
+    "regression_checks": ["medium"]
+   },
+   "prompt": "Refuse parcels heavier than 20 kg.\n",
+   "oracle": {
+    "format": "authored-oracle-1",
+    "canary": "mfb-canary-75b81cde1741185cbb15b05437ecc9c5",
+    "task": {"family_id": "parcel_prices", "stratum": "fixes", "weight": 1, "category": "bug"},
+    "protected": ["tests/"],
+    "checks": [
+     {"check_id": "over", "input": "21\n", "expected": "refused\n"},
+     {"check_id": "medium", "input": "20\n", "expected": "9\n"}
+    ]
+   },
+   "solutions": {
+    "format": "authored-solutions-1",
+    "canary": "mfb-canary-75b81cde1741185cbb15b05437ecc9c5",
+    "partial": {
+     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"4\")\nUPTO(20, \"9\")\nUPTO(21, \"9\")\n"}
+    },
+    "reference": {
+     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"4\")\nUPTO(20, \"9\")\n// Nothing above 20 kg.\n"}
+    },
+    "alternative": {
+     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "// Heavier parcels are refused.\nUPTO(5, \"4\")\nUPTO(20, \"9\")\n"}
+    },
+    "regression": {"src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"4\")\nUPTO(19, \"9\")\n"}}
+   }
+  }
+ ],
+ "components": {
+  "format": "profile-components-1",
+  "components": [
+   {
+    "component_id": "readme",
+    "kind": "documentation",
+    "state": "available",
+    "material": true,
+    "paths": ["README.md"],
+    "files": {}
+   },
+   {
+    "component_id": "pricing_docs",
+    "kind": "documentation",
+    "state": "available",
+    "material": true,
+    "paths": ["docs/"],
+    "files": {}
+   },
+   {
+    "component_id": "project_rules",
+    "kind": "instructions",
+    "state": "available",
+    "material": true,
+    "paths": ["AGENTS.md"],
+    "files": {}
+   },
+   {
+    "component_id": "rates_skill",
+    "kind": "skill",
+    "state": "available",
+    "material": true,
+    "paths": [".agents/skills/rates/"],
+    "files": {}
+   },
+   {
+    "component_id": "global_rules",
+    "kind": "instructions",
+    "state": "available",
+    "material": true,
+    "paths": [],
+    "files": {".codex/AGENTS.md": {"exec": false, "encoding": "utf8", "data": "Prefer the smallest change that works.\n"}}
+   },
+   {
+    "component_id": "release_skill",
+    "kind": "skill",
+    "state": "available",
+    "material": true,
+    "paths": [],
+    "files": {
+     ".codex/skills/release/SKILL.md": {
+      "exec": false,
+      "encoding": "utf8",
+      "data": "---\nname: release\ndescription: Prepare a release note.\n---\n\nList every changed price.\n"
+     }
+    }
+   },
+   {
+    "component_id": "project_memory",
+    "kind": "memory",
+    "state": "available",
+    "material": true,
+    "paths": [],
+    "files": {
+     ".codex/memories/parcel.md": {"exec": false, "encoding": "utf8", "data": "Prices come from the finance sheet.\n"}
+    }
+   },
+   {
+    "component_id": "ticket_service",
+    "kind": "mcp",
+    "state": "blocked_credential",
+    "material": true,
+    "paths": [".mcp.json"],
+    "files": {}
+   },
+   {
+    "component_id": "format_hook",
+    "kind": "hook",
+    "state": "blocked_host",
+    "material": true,
+    "paths": [],
+    "files": {}
+   },
+   {
+    "component_id": "model_defaults",
+    "kind": "defaults",
+    "state": "replaced",
+    "material": true,
+    "paths": [],
+    "files": {}
+   },
+   {
+    "component_id": "host_permissions",
+    "kind": "permissions",
+    "state": "replaced",
+    "material": true,
+    "paths": [],
+    "files": {}
+   },
+   {
+    "component_id": "provider_prompt",
+    "kind": "defaults",
+    "state": "unknown",
+    "material": true,
+    "paths": [],
+    "files": {}
+   }
+  ]
+ },
+ "expected": {
+  "failed": {
+   "heavy": {
+    "noop": ["heavy_first", "heavy_limit"],
+    "partial": ["heavy_limit"],
+    "reference": [],
+    "alternative": [],
+    "regression": ["medium"]
+   },
+   "zero": {"noop": ["zero"], "partial": ["zero"], "reference": [], "alternative": [], "regression": ["one"]},
+   "bulk": {
+    "noop": ["bulk_first", "bulk_limit"],
+    "partial": ["bulk_limit"],
+    "reference": [],
+    "alternative": [],
+    "regression": ["medium"]
+   },
+   "letter": {
+    "noop": ["empty", "letter"],
+    "partial": ["letter"],
+    "reference": [],
+    "alternative": [],
+    "regression": ["empty", "light"]
+   },
+   "settled": {"noop": [], "partial": ["over"], "reference": [], "alternative": [], "regression": ["medium"]}
+  },
+  "rejected": {"candidate_settled": "already_met"},
+  "dispositions": {
+   "readme": ["dropped", "retained", "retained"],
+   "pricing_docs": ["dropped", "retained", "retained"],
+   "project_rules": ["dropped", "dropped", "retained"],
+   "rates_skill": ["dropped", "dropped", "retained"],
+   "global_rules": ["dropped", "dropped", "retained"],
+   "release_skill": ["dropped", "dropped", "retained"],
+   "project_memory": ["dropped", "dropped", "retained"],
+   "ticket_service": ["dropped", "dropped", "dropped"],
+   "format_hook": ["dropped", "dropped", "dropped"],
+   "model_defaults": ["replaced", "replaced", "replaced"],
+   "host_permissions": ["replaced", "replaced", "replaced"],
+   "provider_prompt": ["unknown", "unknown", "unknown"]
+  },
+  "source": {
+   "bare": ["src/parcel.c", "src/rates.def"],
+   "ordinary": ["README.md", "docs/pricing.md", "src/parcel.c", "src/rates.def"],
+   "current": [".agents/skills/rates/SKILL.md", "AGENTS.md", "README.md", "docs/pricing.md", "src/parcel.c", "src/rates.def"]
+  },
+  "home": {
+   "bare": [],
+   "ordinary": [],
+   "current": [".codex/AGENTS.md", ".codex/memories/parcel.md", ".codex/skills/release/SKILL.md"]
+  },
+  "missing": ["format_hook", "ticket_service"],
+  "excluded_with_bare": {"bulk": "baseline_changed", "letter": "managed_path"}
+ }
+}

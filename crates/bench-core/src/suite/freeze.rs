@@ -1,0 +1,446 @@
+//! Pin a project, import its cases, prove their oracles and freeze the result.
+use super::{
+    Refusal, Result,
+    case::{Case, leak},
+    context::classify,
+    driver::{Call, Driver, Observation, Replay, Session},
+    hash,
+    records::{Id, Objects, Sha, Stamp, fetch, field},
+    strict::{self, SAFE},
+    tree::{File, Tree},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Largest prompt, oracle or solution file accepted by an import.
+pub const MAX_BLOB: usize = 4 << 20;
+const MAX_BLOBS: usize = 64 << 20;
+const MAX_CASES: usize = 1_000;
+
+/// A pinned project that builds repeatably with one driver.
+#[derive(Clone)]
+pub struct Environment {
+    pub(super) stamp: Stamp,
+    pub(super) tree: Tree,
+    stack: BTreeSet<Id>,
+    recipe: BTreeMap<Id, String>,
+    pub(super) identity: Sha,
+    calls: Vec<Call>,
+    objects: Objects,
+    parents: [String; 2],
+}
+
+impl Environment {
+    /// Only synthetic projects can be pinned until `prepare` exists.
+    pub fn synthetic(
+        stamp: Stamp,
+        tree: Tree,
+        stack: BTreeSet<Id>,
+        recipe: BTreeMap<Id, String>,
+        driver: &mut dyn Driver,
+    ) -> Result<Self> {
+        stamp.check()?;
+        let identity = Sha::try_from(driver.identity())?;
+        let mut session = Session {
+            driver,
+            calls: Vec::new(),
+        };
+        let runs = [0; 2].map(|seed| session.call(&tree, &[], seed));
+        if runs.iter().any(|run| *run != Observation::Answers(vec![])) {
+            return Err(Refusal::Unhealthy);
+        }
+        let mut objects = Objects::default();
+        for file in tree.files().values() {
+            objects.add(file.shared());
+        }
+        let snapshot = objects.keep(&json!(tree.snapshot()));
+        let exclusions = objects.keep(&json!([]));
+        let paths = tree.files().keys();
+        let context = paths.filter(|path| classify(path).is_some());
+        let context: BTreeSet<_> = context.map(|path| hash(path.as_bytes())).collect();
+        let context = objects.keep(&json!(context));
+        let inventory = objects.record(
+            &stamp,
+            json!({"kind":"inventory","inventory_id":stamp.id("inventory"),
+                "snapshot_digest":snapshot,"vcs":"plain","source":"fixture","stack":stack,
+                "exclusions_digest":exclusions,"history":"none","context_index_digest":context}),
+            &[],
+            &[&snapshot, &exclusions, &context],
+        );
+        let plan = objects.keep(&json!(recipe));
+        let health = objects.keep(&json!({"format":"health-1","driver_digest":identity,
+            "tree_digest":tree.digest(),"runs":runs}));
+        let environment = objects.record(
+            &stamp,
+            json!({"kind":"environment","environment_id":stamp.id("environment"),
+                "inventory_id":stamp.id("inventory"),"recipe_digest":plan,"image_digest":null,
+                "resource":"synthetic","isolation":"synthetic","health_digest":health}),
+            &[&inventory],
+            &[&plan, &health],
+        );
+        Ok(Self {
+            calls: session.calls,
+            stamp,
+            tree,
+            stack,
+            recipe,
+            identity,
+            objects,
+            parents: [inventory, environment],
+        })
+    }
+
+    /// Evidence from two different drivers cannot be combined.
+    pub(super) fn same_driver(&self, driver: &dyn Driver) -> Result<()> {
+        if driver.identity() == *self.identity {
+            Ok(())
+        } else {
+            Err(Refusal::Driver)
+        }
+    }
+
+    /// Read a JSON array of frozen v1.0 candidate records. `blob` supplies the
+    /// bytes behind each digest. They are verified here before use.
+    pub fn import(
+        mut self,
+        manifest: &[u8],
+        mut blob: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Cases> {
+        let Value::Array(candidates) = strict::parse(manifest)? else {
+            return Err(Refusal::Format("cases"));
+        };
+        if !(1..=MAX_CASES).contains(&candidates.len()) {
+            return Err(Refusal::Limit("cases"));
+        }
+        let mut total = 0;
+        let mut load = |id: &Sha| {
+            let bytes = blob(id).filter(|b| b.len() <= MAX_BLOB && hash(b) == **id);
+            let bytes = bytes.ok_or_else(|| Refusal::Blob(id.to_string()))?;
+            total += bytes.len();
+            if total > MAX_BLOBS {
+                return Err(Refusal::Limit("blobs"));
+            }
+            self.objects.add(bytes.as_slice().into());
+            Ok(bytes)
+        };
+        let ids = ["inventory", "environment"].map(|kind| self.stamp.id(kind));
+        let cases = candidates.into_iter();
+        let cases = cases.map(|record| Case::decode(record, &ids, &self.tree, &mut load));
+        let mut cases = cases.collect::<Result<Vec<_>>>()?;
+        cases.sort_by(|a, b| a.task.cmp(&b.task));
+
+        let mut seen = BTreeSet::new();
+        for case in &cases {
+            let names = [&*case.id, &*case.task, &case.canary];
+            for name in names.into_iter().enumerate() {
+                if !seen.insert(name) {
+                    return Err(Refusal::Case(case.id.to_string(), "duplicate"));
+                }
+            }
+        }
+        if cases.iter().map(|case| case.info.weight).sum::<u64>() > SAFE {
+            return Err(Refusal::Limit("weight"));
+        }
+        let markers = cases.iter().map(|case| case.canary.clone()).collect();
+        let prompts = cases.iter().map(|case| ("prompt", case.prompt.as_bytes()));
+        let files = self.tree.files().iter();
+        let visible = files.map(|(path, file)| (path.as_str(), file.bytes()));
+        if let Some(place) = leak(&markers, visible.chain(prompts)) {
+            return Err(Refusal::Leak(place));
+        }
+        for case in &mut cases {
+            let blobs = ["prompt_digest", "oracle_digest", "reference_digest"];
+            let blobs = blobs.map(|name| field(&case.record, name));
+            let parents = [&*self.parents[0], &*self.parents[1]];
+            let record = case.record.clone();
+            case.digest = self.objects.record(&self.stamp, record, &parents, &blobs);
+        }
+        Ok(Cases {
+            env: self,
+            markers,
+            cases,
+        })
+    }
+}
+
+/// Imported cases. Nothing has shown yet that their oracles work.
+pub struct Cases {
+    env: Environment,
+    markers: BTreeSet<String>,
+    cases: Vec<Case>,
+}
+
+/// A case that stayed out of the suite, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Rejection {
+    pub candidate_id: String,
+    pub validation_id: String,
+    pub reason: &'static str,
+}
+
+/// An eligible case and what its controls showed on the unmodified project.
+#[derive(Clone)]
+pub(super) struct Entry {
+    pub(super) case: Case,
+    validation_id: String,
+    validation: String,
+    pub(super) noop: Observation,
+    pub(super) reference: Observation,
+}
+
+impl Cases {
+    /// Run every scripted control twice. The seed is part of the evidence.
+    pub fn validate(self, driver: &mut dyn Driver, seed: u64) -> Result<Validated> {
+        let mut env = self.env;
+        env.same_driver(driver)?;
+        if seed > SAFE {
+            return Err(Refusal::Limit("seed"));
+        }
+        let mut session = Session {
+            driver,
+            calls: env.calls,
+        };
+        let candidates = self.cases.iter().map(|case| case.record.clone()).collect();
+        let mut entries = Vec::new();
+        let mut rejected = Vec::new();
+        for (n, case) in (1..).zip(self.cases) {
+            let proof = case.prove(&env.tree, &mut session, seed, &mut env.objects)?;
+            let (quality, disposition) = match proof.reason {
+                None => (json!("B"), "eligible"),
+                // Without evidence there is nothing to rate.
+                Some("unverified") => (Value::Null, "quarantine"),
+                Some(_) => (json!("C"), "quarantine"),
+            };
+            let validation_id = env.stamp.id(&format!("validation{n}"));
+            let evidence = proof.rows.iter().map(|row| field(row, "evidence_digest"));
+            let evidence: Vec<_> = evidence.collect();
+            let validation = env.objects.record(
+                &env.stamp,
+                json!({"kind":"validation","validation_id":validation_id,"candidate_id":case.id,
+                    "controls":proof.rows,"quality":quality,"disposition":disposition,
+                    "independent_review":false}),
+                &[&case.digest],
+                &evidence,
+            );
+            match proof.reason {
+                Some(reason) => rejected.push(Rejection {
+                    candidate_id: case.id.into(),
+                    validation_id,
+                    reason,
+                }),
+                None => entries.push(Entry {
+                    case,
+                    validation_id,
+                    validation,
+                    noop: proof.noop,
+                    reference: proof.reference,
+                }),
+            }
+        }
+        env.calls = session.calls;
+        Ok(Validated {
+            env,
+            markers: self.markers,
+            seed,
+            candidates,
+            entries,
+            rejected,
+        })
+    }
+}
+
+/// Every case has a recorded result. Some may have been rejected.
+pub struct Validated {
+    env: Environment,
+    markers: BTreeSet<String>,
+    seed: u64,
+    candidates: Vec<Value>,
+    entries: Vec<Entry>,
+    rejected: Vec<Rejection>,
+}
+
+/// `frozen-suite-1`. The inputs of a suite and everything its driver saw.
+/// Conclusions are left out because they have to be derived again.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Index {
+    format: String,
+    stamp: Stamp,
+    stack: BTreeSet<Id>,
+    recipe: BTreeMap<Id, String>,
+    files: BTreeMap<String, Stored>,
+    driver_digest: Sha,
+    candidates: Vec<Value>,
+    seed: u64,
+    calls: Vec<Call>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    exec: bool,
+    digest: String,
+}
+
+impl Validated {
+    #[must_use]
+    pub fn rejected(&self) -> &[Rejection] {
+        &self.rejected
+    }
+    /// Keep the eligible cases, and a visible reason for each of the others.
+    pub fn freeze(self) -> Result<Suite> {
+        let mut env = self.env;
+        if self.entries.is_empty() {
+            return Err(Refusal::NoEligibleCase(self.rejected));
+        }
+        let stored = |(path, file): (&String, &File)| {
+            let (exec, digest) = (file.exec(), file.digest().into());
+            (path.clone(), Stored { exec, digest })
+        };
+        let index = env.objects.keep(&json!(Index {
+            format: "frozen-suite-1".into(),
+            stamp: env.stamp.clone(),
+            stack: env.stack.clone(),
+            recipe: env.recipe.clone(),
+            files: env.tree.files().iter().map(stored).collect(),
+            driver_digest: env.identity.clone(),
+            candidates: self.candidates,
+            seed: self.seed,
+            calls: std::mem::take(&mut env.calls),
+        }));
+        let rejections = env
+            .objects
+            .keep(&json!({"format":"rejections-1","index_digest":index,
+            "rejected":self.rejected}));
+        let entries: Vec<_> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                json!({"task_id":entry.case.task,"candidate_id":entry.case.id,
+                    "validation_id":entry.validation_id})
+            })
+            .collect();
+        let parents: Vec<_> = self.entries.iter().map(|e| &*e.validation).collect();
+        let digest = env.objects.record(
+            &env.stamp,
+            json!({"kind":"suite","suite_id":env.stamp.id("suite"),"entries":entries,
+                "rejections_digest":rejections}),
+            &parents,
+            &[&rejections, &index],
+        );
+        env.objects.readable()?;
+        Ok(Suite {
+            env,
+            markers: self.markers,
+            seed: self.seed,
+            entries: self.entries,
+            rejected: self.rejected,
+            digest,
+        })
+    }
+}
+
+/// A frozen, nonempty set of eligible cases. Several plans can share it.
+#[derive(Clone)]
+pub struct Suite {
+    pub(super) env: Environment,
+    /// Canaries of every imported case, including rejected ones.
+    pub(super) markers: BTreeSet<String>,
+    /// Used again by each preflight, so that answers stay comparable.
+    pub(super) seed: u64,
+    pub(super) entries: Vec<Entry>,
+    rejected: Vec<Rejection>,
+    digest: String,
+}
+
+impl Suite {
+    #[must_use]
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    #[must_use]
+    pub fn rejected(&self) -> &[Rejection] {
+        &self.rejected
+    }
+    pub fn tasks(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|entry| &*entry.case.task)
+    }
+    /// Every record behind the suite and everything `reopen` needs.
+    #[must_use]
+    pub fn objects(&self) -> &Objects {
+        &self.env.objects
+    }
+
+    /// Build a suite again from stored objects. `digest` is trusted. The
+    /// objects are not, and neither is any conclusion recorded in them.
+    pub fn reopen(digest: &str, mut object: impl FnMut(&str) -> Option<Vec<u8>>) -> Result<Self> {
+        let index = Index::find(digest, &mut object)?;
+        let mut replay = Replay::new(&index.driver_digest, &index.calls);
+        let suite = index.build(&mut object, &mut replay)?;
+        if suite.digest == digest {
+            Ok(suite)
+        } else {
+            Err(Refusal::Mismatch)
+        }
+    }
+
+    /// Repeat every control with another driver, such as the final verifier.
+    /// Returns a suite with the new evidence. A different decision about any
+    /// case is refused.
+    pub fn recheck(&self, driver: &mut dyn Driver) -> Result<Self> {
+        let mut object = |id: &str| self.objects().get(id).map(<[u8]>::to_vec);
+        let again = Index::find(&self.digest, &mut object)?.build(&mut object, driver)?;
+        let decisions = |suite: &Self| {
+            let rejected = suite.rejected.iter();
+            rejected
+                .map(|r| (r.candidate_id.clone(), r.reason))
+                .collect()
+        };
+        agree(&decisions(self), &decisions(&again))?;
+        Ok(again)
+    }
+}
+
+/// Compare the reasons that two drivers gave for leaving something out.
+pub(super) fn agree(
+    old: &BTreeSet<(String, &'static str)>,
+    new: &BTreeSet<(String, &'static str)>,
+) -> Result<()> {
+    let changed: BTreeSet<_> = old.symmetric_difference(new).map(|d| d.0.clone()).collect();
+    if changed.is_empty() {
+        Ok(())
+    } else {
+        Err(Refusal::Disagreement(changed))
+    }
+}
+
+impl Index {
+    fn find(digest: &str, object: &mut impl FnMut(&str) -> Option<Vec<u8>>) -> Result<Self> {
+        let suite = fetch(digest, object)?;
+        let rejections = fetch(field(&suite, "rejections_digest"), object)?;
+        let index = fetch(field(&rejections, "index_digest"), object)?;
+        let index: Self = strict::typed(&index, "suite")?;
+        if index.format != "frozen-suite-1" {
+            return Err(Refusal::Format("suite"));
+        }
+        Ok(index)
+    }
+
+    fn build(
+        &self,
+        object: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+        driver: &mut dyn Driver,
+    ) -> Result<Suite> {
+        let mut files = BTreeMap::new();
+        for (path, stored) in &self.files {
+            let bytes = object(&stored.digest).filter(|bytes| hash(bytes) == stored.digest);
+            let bytes = bytes.ok_or_else(|| Refusal::Blob(stored.digest.clone()))?;
+            files.insert(path.clone(), File::new(stored.exec, &bytes));
+        }
+        let (stack, recipe) = (self.stack.clone(), self.recipe.clone());
+        Environment::synthetic(self.stamp.clone(), Tree::new(files)?, stack, recipe, driver)?
+            .import(json!(self.candidates).to_string().as_bytes(), object)?
+            .validate(driver, self.seed)?
+            .freeze()
+    }
+}

@@ -20,9 +20,16 @@ library, = [
     if (item := json.loads(line)).get("target", {}).get("name") == "modernflowbench_core"
     for path in item.get("filenames", []) if path.endswith(".rlib")
 ]
-docs = (root / "crates/bench-core/src/inventory.rs").read_text().replace("//! ", "")
-examples = re.findall(r"```(?:compile_fail,(E\d+))?\n(.*?)```", docs, re.S)
-assert [code for code, _ in examples] == ["E0599", "", "E0599", "E0451"]
+examples = []
+for module, codes in {
+    "inventory.rs": ["E0599", "", "E0599", "E0451"],
+    "suite/mod.rs": ["E0599", "", "E0599", "", "E0451"],
+}.items():
+    docs = (root / "crates/bench-core/src" / module).read_text()
+    docs = docs.replace("//! ", "").replace("//!\n", "\n")
+    found = re.findall(r"```(?:compile_fail,(E\d+))?\n(.*?)```", docs, re.S)
+    assert [code for code, _ in found] == codes, module
+    examples += found
 with tempfile.TemporaryDirectory() as directory:
     for expected, source in examples:
         rustc = subprocess.run(

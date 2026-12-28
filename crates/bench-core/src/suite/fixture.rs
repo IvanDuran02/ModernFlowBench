@@ -1,0 +1,141 @@
+//! The synthetic parcel project from `fixture.json`, with an in-process driver
+//! that imitates its C build. Nothing here runs project code.
+use super::{
+    Cases, Driver, Environment, File, Id, Observation, Query, Result, Suite, Tree, hash,
+    tree::Content,
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// Shared by the environment, the controls and the preflight.
+pub const SEED: u64 = 7;
+
+/// Tests change this document first. Blob digests are computed when it is used.
+#[derive(Clone)]
+pub struct Fixture(pub Value);
+
+impl Fixture {
+    #[must_use]
+    pub fn load() -> Self {
+        Self(serde_json::from_str(include_str!("fixture.json")).expect("fixture"))
+    }
+    fn get<T: DeserializeOwned>(&self, field: &str) -> T {
+        T::deserialize(&self.0[field]).expect("fixture field")
+    }
+    /// The part of the case for `task` named `candidate`, `prompt`, `oracle`
+    /// or `solutions`.
+    pub fn case(&mut self, task: &str, part: &str) -> &mut Value {
+        let cases = self.0["cases"].as_array_mut().expect("cases");
+        let case = cases
+            .iter_mut()
+            .find(|case| case["candidate"]["task_id"] == task);
+        &mut case.expect("task")[part]
+    }
+    pub fn tree(&self) -> Result<Tree> {
+        let files: BTreeMap<String, String> = self.get("project");
+        let file = |(path, text): (String, String)| (path, File::new(false, text.as_bytes()));
+        Tree::new(files.into_iter().map(file).collect())
+    }
+    /// The case manifest and the blobs it refers to.
+    #[must_use]
+    pub fn manifest(&self) -> (Value, BTreeMap<String, Vec<u8>>) {
+        let mut blobs = BTreeMap::new();
+        let mut records = Vec::new();
+        for case in self.0["cases"].as_array().expect("cases") {
+            let mut record = case["candidate"].clone();
+            for (field, bytes) in [
+                (
+                    "prompt_digest",
+                    case["prompt"].as_str().unwrap_or_default().into(),
+                ),
+                ("oracle_digest", case["oracle"].to_string()),
+                ("reference_digest", case["solutions"].to_string()),
+            ] {
+                record[field] = json!(hash(bytes.as_bytes()));
+                blobs.insert(hash(bytes.as_bytes()), bytes.into_bytes());
+            }
+            records.push(record);
+        }
+        (records.into(), blobs)
+    }
+    pub fn environment(&self, driver: &mut dyn Driver) -> Result<Environment> {
+        let stamp = json!({"namespace":self.0["namespace"],"created_ms":self.0["created_ms"]});
+        Environment::synthetic(
+            serde_json::from_value(stamp).expect("stamp"),
+            self.tree()?,
+            self.get::<Vec<Id>>("stack").into_iter().collect(),
+            self.get("recipe"),
+            driver,
+        )
+    }
+    pub fn import(&self, driver: &mut dyn Driver) -> Result<Cases> {
+        let (manifest, blobs) = self.manifest();
+        let environment = self.environment(driver)?;
+        environment.import(manifest.to_string().as_bytes(), |id| blobs.get(id).cloned())
+    }
+    pub fn suite(&self, driver: &mut dyn Driver) -> Result<Suite> {
+        self.import(driver)?.validate(driver, SEED)?.freeze()
+    }
+}
+
+/// Gives the answers that the compiled project would print.
+pub struct Parcel;
+
+impl Driver for Parcel {
+    fn identity(&self) -> String {
+        hash(b"parcel-in-process-1")
+    }
+    fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], _seed: u64) -> Observation {
+        let Some((title, bands)) = build(tree) else {
+            return Observation::Broken;
+        };
+        let answer = |query: &Query<'_>| {
+            let weight = query.input.trim().parse::<i64>().unwrap_or(0);
+            let band = bands.iter().find(|(limit, _)| weight <= *limit);
+            let line = match band {
+                _ if query.input == "help\n" => &title,
+                Some((_, price)) => price,
+                None => "refused",
+            };
+            (query.check_id.to_owned(), Some(format!("{line}\n")))
+        };
+        Observation::Answers(queries.iter().map(answer).collect())
+    }
+}
+
+/// The help title and the weight bands, or `None` when C would not compile.
+fn build(tree: &Tree) -> Option<(String, Vec<(i64, String)>)> {
+    let text = |path| std::str::from_utf8(tree.files().get(path)?.bytes()).ok();
+    let source = text("src/parcel.c")?;
+    let readme = text("README.md");
+    if readme.is_none() && !source.contains("__has_embed") {
+        return None;
+    }
+    let title = readme.and_then(|text| text.lines().next());
+    let band = |line: &str| {
+        let line = line.strip_prefix("UPTO(")?.strip_suffix("\")")?;
+        let (limit, price) = line.split_once(", \"")?;
+        (!price.contains('"')).then_some((limit.parse().ok()?, price.to_owned()))
+    };
+    let code = |line: &&str| !line.is_empty() && !line.starts_with("//");
+    let bands = text("src/rates.def")?.lines().filter(code).map(band);
+    Some((
+        title.unwrap_or_default().to_owned(),
+        bands.collect::<Option<_>>()?,
+    ))
+}
+
+/// Authored file contents.
+#[must_use]
+pub fn text(data: &str) -> Value {
+    json!({"exec":false,"encoding":"utf8","data":data})
+}
+
+/// Decode a map of authored files.
+#[must_use]
+pub fn files(value: &Value) -> BTreeMap<String, File> {
+    let files = BTreeMap::<String, Content>::deserialize(value).expect("files");
+    let file = |(path, content): (String, Content)| (path, content.decode().expect("file"));
+    files.into_iter().map(file).collect()
+}

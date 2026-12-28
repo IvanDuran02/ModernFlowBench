@@ -1,0 +1,372 @@
+//! Authored cases: what a task asks for, how it is graded, and the scripted
+//! edits that show whether its oracle can tell good work from bad.
+use super::{
+    Refusal, Result,
+    driver::{MAX_TEXT, Observation, Query, Session},
+    records::{Id, Objects, Sha, hex},
+    strict,
+    tree::{Content, Patch, Tree, covers, valid_rule},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_CHECKS: usize = 1_000;
+const CANARY: &str = "mfb-canary-";
+const CANARY_LEN: usize = CANARY.len() + 32;
+
+/// Grader files carry a unique marker, so an exact copy is easy to find in
+/// anything a worker could read. Encoded or paraphrased copies are not found.
+pub(super) fn leak<'a>(
+    markers: &BTreeSet<String>,
+    mut visible: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Option<String> {
+    let marked = |bytes: &[u8]| {
+        bytes
+            .windows(CANARY_LEN)
+            .any(|w| w.starts_with(CANARY.as_bytes()) && markers.iter().any(|m| m.as_bytes() == w))
+    };
+    visible
+        .find(|(_, bytes)| marked(bytes))
+        .map(|(place, _)| place.to_owned())
+}
+
+/// The frozen v1.0 candidate record.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Candidate {
+    schema_version: String,
+    kind: String,
+    candidate_id: Id,
+    task_id: Id,
+    inventory_id: Id,
+    environment_id: Id,
+    prompt_digest: Sha,
+    oracle_digest: Sha,
+    reference_digest: Sha,
+    cutoff: String,
+    requirements: Vec<Requirement>,
+    regression_checks: Vec<Id>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Requirement {
+    requirement_id: Id,
+    weight: u64,
+    mandatory: bool,
+    checks: Vec<Id>,
+}
+
+/// `authored-oracle-1`. How a task is classified, protected and graded.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Oracle {
+    format: String,
+    canary: String,
+    task: Task,
+    protected: Vec<String>,
+    checks: Vec<Check>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Task {
+    pub(super) family_id: Id,
+    pub(super) stratum: Id,
+    pub(super) weight: u64,
+    pub(super) category: Category,
+}
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Category {
+    Bug,
+    Feature,
+    Refactor,
+    Ui,
+    Perf,
+    Integration,
+    Tests,
+    Docs,
+    Other,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Check {
+    check_id: Id,
+    input: String,
+    expected: String,
+}
+
+type Files = BTreeMap<String, Option<Content>>;
+
+/// `authored-solutions-1`. Scripted edits with known outcomes.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Solutions {
+    format: String,
+    canary: String,
+    partial: Files,
+    reference: Files,
+    alternative: Files,
+    regression: Option<Files>,
+}
+
+/// A scripted edit. Trees are built when needed, because large projects times
+/// many cases would not fit in memory.
+#[derive(Clone)]
+struct Control {
+    id: &'static str,
+    /// Whether the oracle has to accept it.
+    good: bool,
+    patch: Patch,
+}
+
+#[derive(Clone)]
+pub(super) struct Case {
+    pub(super) record: Value,
+    /// Digest of the kept candidate record.
+    pub(super) digest: String,
+    pub(super) id: Id,
+    pub(super) task: Id,
+    pub(super) info: Task,
+    pub(super) prompt: String,
+    pub(super) canary: String,
+    requirements: Vec<Requirement>,
+    regression: Vec<Id>,
+    checks: Vec<Check>,
+    controls: Vec<Control>,
+}
+
+impl Case {
+    /// `parents` names the inventory and environment that the case was
+    /// written for. `load` returns verified bytes.
+    pub(super) fn decode(
+        record: Value,
+        parents: &[String; 2],
+        base: &Tree,
+        load: &mut impl FnMut(&Sha) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let candidate: Candidate = strict::typed(&record, "candidate")?;
+        let id = candidate.candidate_id;
+        let require = |ok: bool, reason| {
+            let refusal = || Refusal::Case(id.to_string(), reason);
+            ok.then_some(()).ok_or_else(refusal)
+        };
+        let version = candidate.schema_version == "1.0" && candidate.kind == "candidate";
+        require(version, "version")?;
+        let environment = [&*candidate.inventory_id, &*candidate.environment_id];
+        require(environment == *parents, "environment")?;
+        // Claims about project history need the evidence planned for M4.
+        require(candidate.cutoff == "synthetic", "cutoff")?;
+
+        let prompt = String::from_utf8(load(&candidate.prompt_digest)?).unwrap_or_default();
+        let readable = (1..=MAX_TEXT).contains(&prompt.len()) && !prompt.contains('\0');
+        require(readable, "prompt")?;
+        let oracle = strict::parse(&load(&candidate.oracle_digest)?)?;
+        let oracle: Oracle = strict::typed(&oracle, "oracle")?;
+        let solutions = strict::parse(&load(&candidate.reference_digest)?)?;
+        let solutions: Solutions = strict::typed(&solutions, "solutions")?;
+        let version = [&*oracle.format, &*solutions.format];
+        require(
+            version == ["authored-oracle-1", "authored-solutions-1"],
+            "version",
+        )?;
+        let suffix = oracle.canary.strip_prefix(CANARY).unwrap_or_default();
+        let canary = oracle.canary == solutions.canary && suffix.len() == 32 && hex(suffix);
+        require(canary, "canary")?;
+
+        // Each check belongs to one requirement or guards existing behavior.
+        let requirements = candidate.requirements;
+        let regression = candidate.regression_checks;
+        let names: BTreeSet<_> = requirements.iter().map(|r| &r.requirement_id).collect();
+        require(
+            names.len() == requirements.len()
+                && requirements.iter().any(|r| r.mandatory)
+                && requirements
+                    .iter()
+                    .all(|r| r.weight > 0 && !r.checks.is_empty())
+                && oracle.task.weight > 0,
+            "requirements",
+        )?;
+        let assigned = requirements.iter().flat_map(|r| &r.checks);
+        let mut assigned: Vec<_> = assigned.chain(&regression).collect();
+        let mut defined: Vec<_> = oracle.checks.iter().map(|c| &c.check_id).collect();
+        assigned.sort();
+        defined.sort();
+        let unique: BTreeSet<_> = defined.iter().collect();
+        let short = |c: &Check| c.input.len() <= MAX_TEXT && c.expected.len() <= MAX_TEXT;
+        require(
+            assigned == defined
+                && unique.len() == defined.len()
+                && defined.len() <= MAX_CHECKS
+                && oracle.checks.iter().all(short),
+            "checks",
+        )?;
+
+        let protected = &oracle.protected;
+        require(protected.iter().all(|rule| valid_rule(rule)), "protected")?;
+        let guarded = solutions.regression.is_some() != regression.is_empty();
+        require(guarded, "regression_control")?;
+        let mut controls = Vec::<Control>::new();
+        for (id, good, files) in [
+            ("noop", false, Some(Files::new())),
+            ("partial", false, Some(solutions.partial)),
+            ("reference", true, Some(solutions.reference)),
+            ("alternative", true, Some(solutions.alternative)),
+            ("regression", false, solutions.regression),
+        ] {
+            let Some(files) = files else { continue };
+            let patch = Patch::decode(&files)?;
+            // Two controls with the same result would prove only one thing.
+            let minimal = Patch::between(base, &patch.apply(base)?) == patch;
+            let distinct = controls.iter().all(|c| c.patch != patch);
+            require(minimal && distinct, "redundant_edit")?;
+            let allowed = |path| !protected.iter().any(|rule| covers(rule, path));
+            require(patch.paths().all(allowed), "protected_path")?;
+            controls.push(Control { id, good, patch });
+        }
+        Ok(Self {
+            digest: String::new(),
+            task: candidate.task_id,
+            canary: oracle.canary,
+            info: oracle.task,
+            checks: oracle.checks,
+            record,
+            id,
+            prompt,
+            requirements,
+            regression,
+            controls,
+        })
+    }
+
+    pub(super) fn queries(&self) -> Vec<Query<'_>> {
+        let checks = self.checks.iter();
+        let query = checks.map(|check| Query {
+            check_id: &check.check_id,
+            input: &check.input,
+        });
+        query.collect()
+    }
+    /// Every path that a scripted edit adds, changes or deletes.
+    pub(super) fn edited(&self) -> impl Iterator<Item = &str> {
+        self.controls.iter().flat_map(|c| c.patch.paths())
+    }
+    pub(super) fn reference(&self) -> &Patch {
+        let mut controls = self.controls.iter();
+        &controls
+            .find(|c| c.id == "reference")
+            .expect("control")
+            .patch
+    }
+
+    /// Checks with a wrong answer, or `None` without a complete set.
+    fn failed(&self, seen: &Observation) -> Option<BTreeSet<&str>> {
+        let Observation::Answers(answers) = seen else {
+            return None;
+        };
+        let checks = self.checks.iter().zip(answers);
+        let wrong = checks.filter(|(check, (_, answer))| answer.as_ref() != Some(&check.expected));
+        Some(wrong.map(|(check, _)| &*check.check_id).collect())
+    }
+    /// Every check of a requirement has to pass. Optional ones never decide.
+    fn complete(&self, failed: &BTreeSet<&str>) -> bool {
+        let met = |r: &Requirement| !r.checks.iter().any(|c| failed.contains(&**c));
+        self.requirements.iter().filter(|r| r.mandatory).all(met)
+    }
+    fn preserved(&self, failed: &BTreeSet<&str>) -> bool {
+        !self.regression.iter().any(|c| failed.contains(&**c))
+    }
+    fn status(&self, runs: &Runs) -> &'static str {
+        if runs[0] != runs[1] || runs[0] == Observation::Lost {
+            return "invalid";
+        }
+        match self.failed(&runs[0]) {
+            Some(failed) if self.complete(&failed) && self.preserved(&failed) => "pass",
+            _ => "fail",
+        }
+    }
+
+    /// Run each control twice and decide whether the oracle can be trusted.
+    pub(super) fn prove(
+        &self,
+        base: &Tree,
+        session: &mut Session<'_>,
+        seed: u64,
+        objects: &mut Objects,
+    ) -> Result<Proof> {
+        let queries = self.queries();
+        let mut runs = BTreeMap::new();
+        let mut rows = Vec::new();
+        for control in &self.controls {
+            let tree = control.patch.apply(base)?;
+            let seen: Runs = [(); 2].map(|()| session.observe(base, &tree, &queries, seed));
+            let evidence = objects.keep(&json!({"format":"control-evidence-1",
+                "candidate_id":self.id,"control_id":control.id,"seed":seed,
+                "driver_digest":session.driver.identity(),"tree_digest":tree.digest(),"runs":seen}));
+            rows.push(
+                json!({"control_id":control.id,"observed":self.status(&seen),
+                "expected":if control.good { "pass" } else { "fail" },"evidence_digest":evidence}),
+            );
+            runs.insert(control.id, seen);
+        }
+        Ok(Proof {
+            reason: self.rejection(&runs),
+            noop: runs["noop"][0].clone(),
+            reference: runs["reference"][0].clone(),
+            rows,
+        })
+    }
+
+    fn rejection(&self, runs: &BTreeMap<&str, Runs>) -> Option<&'static str> {
+        if runs.values().flatten().any(|run| *run == Observation::Lost) {
+            return Some("unverified");
+        }
+        if runs.values().any(|run| run[0] != run[1]) {
+            return Some("unstable");
+        }
+        let failed = |id: &str| self.failed(&runs[id][0]);
+        let Some(noop) = failed("noop") else {
+            return Some("unverified");
+        };
+        if !self.preserved(&noop) {
+            return Some("base_regression");
+        }
+        // A requirement that already holds gives credit for doing nothing.
+        let open = |r: &Requirement| r.checks.iter().any(|c| noop.contains(&**c));
+        if !self.requirements.iter().all(open) {
+            return Some("already_met");
+        }
+        for (id, reason) in [
+            ("reference", "reference_rejected"),
+            ("alternative", "alternative_rejected"),
+        ] {
+            if failed(id).is_none_or(|failed| !failed.is_empty()) {
+                return Some(reason);
+            }
+        }
+        // An incomplete edit builds and changes something, but not enough.
+        match failed("partial") {
+            Some(failed) if self.complete(&failed) => return Some("partial_accepted"),
+            Some(_) if runs["partial"] != runs["noop"] => (),
+            _ => return Some("partial_unchanged"),
+        }
+        // The regression edit fails only because of what it breaks.
+        let caught = |failed: BTreeSet<&str>| self.complete(&failed) && !self.preserved(&failed);
+        if !self.regression.is_empty() && !failed("regression").is_some_and(caught) {
+            return Some("regression_missed");
+        }
+        None
+    }
+}
+
+/// Two runs of one control with the same seed.
+type Runs = [Observation; 2];
+
+pub(super) struct Proof {
+    /// `controls` of the validation record.
+    pub(super) rows: Vec<Value>,
+    /// Why the case has to stay out. `None` makes it eligible.
+    pub(super) reason: Option<&'static str>,
+    pub(super) noop: Observation,
+    pub(super) reference: Observation,
+}

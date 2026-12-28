@@ -30,7 +30,7 @@ PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
 .venv/bin/python -I scripts/check-preflight.py
 ```
 
-The preflight test uses synthetic repositories and a pseudo-terminal. Add `--large` for an optional 100,000-file test on disposable storage. The [Docker probe](docs/roadmap/feasibility.md) is separate and never runs in setup or ordinary PR checks.
+The preflight test uses synthetic repositories and a pseudo-terminal. Add `--large` for an optional 100,000-file test on disposable storage. It builds a Git index as well as a working tree. If your temporary directory has a small quota, select a larger trusted volume with `TMPDIR=/var/tmp .venv/bin/python -I scripts/check-preflight.py --large`. The [Docker probe](docs/roadmap/feasibility.md) is separate and never runs in setup or ordinary PR checks.
 
 The Rust script checks formatting, runs Clippy with warnings denied, runs workspace tests and builds the release binary and libraries. Use `cargo fmt --all` to fix formatting and `cargo test --locked --workspace` for a quick test cycle. Commit Cargo.lock changes with dependency updates.
 

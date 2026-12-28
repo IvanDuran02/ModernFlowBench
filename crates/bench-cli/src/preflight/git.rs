@@ -168,12 +168,15 @@ fn stage_objects(repo: &Root, store: &Path, scan: &scan::Scan) -> Result<()> {
     for unsupported in [
         "objects/info/alternates",
         "objects/info/http-alternates",
-        "refs/replace",
         "info/grafts",
     ] {
         if repo.exists(unsupported)? {
             return Err(GIT);
         }
+    }
+    // Git can leave this directory behind when the last replacement is deleted.
+    if repo.exists("refs/replace")? {
+        repo.walk("refs/replace", &mut |_, _| Err(GIT))?;
     }
     let space = statvfs(store)?;
     let mut left = PACK_LIMIT.min(
@@ -200,6 +203,7 @@ fn stage_objects(repo: &Root, store: &Path, scan: &scan::Scan) -> Result<()> {
             [_, "pack", name] if name.ends_with(".promisor") => return Err(GIT),
             [_, "pack", name] => name
                 .strip_prefix("pack-")
+                .or_else(|| name.strip_prefix("loose-"))
                 .and_then(|s| s.split_once('.'))
                 .is_some_and(|(id, ext)| oid(id) && matches!(ext, "idx" | "pack")),
             [_, prefix, suffix] => prefix.len() == 2 && oid(&format!("{prefix}{suffix}")),
@@ -345,8 +349,8 @@ impl Reader {
                 });
                 entries = &entries[end + 21..];
                 match mode {
-                    "40000" => pending.push((format!("{path}/"), object)),
-                    "100644" | "100755" => {
+                    "40000" | "040000" => pending.push((format!("{path}/"), object)),
+                    "100644" | "100664" | "100755" => {
                         let max = scan::FILE_MAX.min(scan::TOTAL - scan.counts().1);
                         let blob = self.read(&object, "blob", max)?;
                         scan.add(&path, mode == "100755", &blob)?;
@@ -382,9 +386,15 @@ fn tree(store: &Path, id: &str, scan: &mut scan::Scan) -> Result<()> {
         }
     }
     let status = cat.0.wait()?;
-    match status.code() {
+    scan.remaining()?;
+    wrapper_status(status.code())?;
+    result
+}
+
+fn wrapper_status(code: Option<i32>) -> Result<()> {
+    match code {
         Some(125..=127) => Err(MISSING),
-        Some(0) => result,
+        Some(0) => Ok(()),
         _ => Err(GIT),
     }
 }
@@ -426,6 +436,20 @@ pub fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wrapper_failures_are_not_corrupt_repositories() {
+        for code in 125..=127 {
+            assert!(matches!(
+                wrapper_status(Some(code)),
+                Err(Problem("missing_dependency", _))
+            ));
+        }
+        assert!(matches!(
+            wrapper_status(Some(128)),
+            Err(Problem("invalid_artifact", _))
+        ));
+        assert!(wrapper_status(Some(0)).is_ok());
+    }
     #[test]
     fn missing_tools_are_dependencies() {
         for index in 0..TOOLS.len() {

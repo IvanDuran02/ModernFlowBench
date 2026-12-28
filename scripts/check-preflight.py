@@ -150,6 +150,36 @@ def check(base):
     invoke("discover", reason="invalid_artifact")
     assert set(state.iterdir()) == before
     pack.write_bytes(original)
+    # In a v2 index, redirect a selected blob to another real blob of the
+    # same type. The Git reader must verify bytes even when Git succeeds.
+    idx = pack.with_suffix(".idx")
+    idx.chmod(0o600)
+    index = idx.read_bytes()
+    assert index[:8] == bytes.fromhex("ff744f6300000002")
+    count = int.from_bytes(index[1028:1032], "big")
+    names = [index[1032 + i*20:1052 + i*20].hex() for i in range(count)]
+    offsets = 1032 + count * 24
+    a, b = [offsets + 4 * names.index(git("rev-parse", "HEAD:" + name))
+            for name in ("AGENTS.md", "Cargo.toml")]
+    wrong = bytearray(index)
+    wrong[a:a+4], wrong[b:b+4] = index[b:b+4], index[a:a+4]
+    wrong[-20:] = hashlib.sha1(wrong[:-20]).digest()
+    idx.write_bytes(wrong)
+    invoke("discover", reason="invalid_artifact")
+    assert set(state.iterdir()) == before
+    idx.write_bytes(index)
+    # Exercise the pack naming convention used by Git maintenance.
+    for part in (pack, idx):
+        part.rename(part.with_name(part.name.replace("pack-", "loose-")))
+    assert invoke("discover")[0]["snapshot_digest"] == first["snapshot_digest"]
+    for part in (pack, idx):
+        part.with_name(part.name.replace("pack-", "loose-")).rename(part)
+    replace = repo / ".git/refs/replace"
+    replace.mkdir(exist_ok=True)
+    assert invoke("discover")[0]["snapshot_digest"] == first["snapshot_digest"]
+    (replace / head).write_text(head)
+    invoke("discover", reason="invalid_artifact")
+    (replace / head).unlink()
     loose_dir = repo / ".git/refs/heads/main"
     loose_dir.mkdir()
     assert invoke("discover")[0]["snapshot_digest"] == first["snapshot_digest"]
@@ -233,9 +263,9 @@ def check(base):
             d.mkdir(parents=True)
             for i in range(1000):
                 (d / str(i)).write_bytes(payload)
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        def interrupt(sig, *flags):
             before = set(state.iterdir())
-            with subprocess.Popen([BENCH, "--format", "json", "discover", "--repo", large, working],
+            with subprocess.Popen([BENCH, "--format", "json", "discover", "--repo", large, *flags],
                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
                 until = time.monotonic() + 10
                 while not list(state.glob(".inventory_*")) and time.monotonic() < until:
@@ -244,12 +274,21 @@ def check(base):
                 out, _ = p.communicate(timeout=10)
                 assert p.returncode == 3 and json.loads(out)["reason"] == "cancelled"
             assert set(state.iterdir()) == before
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            interrupt(sig, working)
         start = time.monotonic()
         _, detail = invoke("discover", working, root=large)
         elapsed = time.monotonic() - start
         rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
         print(f"100k files including inventory checks: {elapsed:.2f}s, child high water {rss} KiB")
         assert detail["files"] == 100000 and elapsed <= 120 and rss < 256 * 1024
+        git("-C", str(large), "init", "-q", "-b", "main")
+        git("-C", str(large), "add", ".")
+        git("-C", str(large), "-c", "user.email=test@example.org", "-c", "user.name=Test",
+            "commit", "-qm", "large")
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            interrupt(sig)
+        assert invoke("discover", root=large)[1]["files"] == 100000
 
 
 with tempfile.TemporaryDirectory() as tmp:

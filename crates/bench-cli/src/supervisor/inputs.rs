@@ -61,6 +61,31 @@ impl Snapshot {
     }
 }
 
+impl Snapshot {
+    pub(super) fn with_cached_header(mut self, header: Vec<u8>) -> Self {
+        self.dependency = header;
+        self
+    }
+
+    pub(super) fn build(&self) -> Id {
+        let body = self
+            .source
+            .splitn(2, |byte| *byte == b'\n')
+            .nth(1)
+            .expect("fixed fixture");
+        let value = self
+            .dependency
+            .strip_prefix(b"#define ADDEND ")
+            .expect("pinned header");
+        let source = std::str::from_utf8(body).expect("fixed fixture");
+        Id::of(
+            source
+                .replace("ADDEND", std::str::from_utf8(value).expect("header").trim())
+                .as_bytes(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

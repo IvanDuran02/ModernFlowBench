@@ -3,7 +3,7 @@
 use super::{Error, Result};
 use serde::Serialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Pool {
     CpuMillis,
     RamBytes,
@@ -100,7 +100,7 @@ pub struct Load {
     pub output_bytes: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Pressure {
     Normal,
     SuppressDiagnostics,

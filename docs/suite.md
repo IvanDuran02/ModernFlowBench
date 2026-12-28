@@ -56,7 +56,7 @@ A case that cannot prove itself is quarantined with one of these reasons.
 | `unstable` | Two runs of the same edit differed. | Remove time, randomness or unordered output. |
 | `base_regression` | The unchanged project fails a regression check. | Correct the expected output or choose another check. |
 | `already_met` | The unchanged project already meets a requirement. | Remove the requirement or write a check that fails first. |
-| `reference_rejected`, `alternative_rejected` | A correct solution fails a check. | Compare the solution with the checks. One of them is wrong. |
+| `reference_rejected`, `alternative_rejected` | A correct solution does not build or fails a check. | Build the solution, then compare it with the checks. One of them is wrong. |
 | `partial_accepted` | The partial edit meets every mandatory requirement. | Add a check for what it lacks, or leave one mandatory requirement open in the edit. |
 | `partial_unchanged` | The partial edit does not build or changes no answer. | Write an edit that solves one part of the task. |
 | `regression_missed` | The harmful edit passes, or fails for another reason. | Strengthen the regression checks, or let the edit break only existing behavior. |
@@ -96,7 +96,7 @@ Before a plan exists, the driver tries each eligible task in one selected arm af
 | `managed_path` | A scripted edit touches a file or folder that some selected arm lacks. Nothing had to run. |
 | `build_break` | The project does not build in this arm. |
 | `baseline_changed` | The unchanged project gives other answers in this arm. |
-| `reference_rejected` | The reference solution gives other answers in this arm. |
+| `reference_rejected` | The reference solution does not build or gives other answers in this arm. |
 
 An excluded task leaves every arm. The plan names the first arm that failed and compares tasks and weight before and after, per stratum. Excluding a task also takes evidence. The driver has to see the same different result twice, and a build failure counts only if the complete project still builds. Anything else refuses the plan.
 
@@ -120,7 +120,9 @@ A suite or plan needs only its confirmed digest to reopen. The library reads the
 
 `recheck` repeats every control and preflight with another driver. M2.7 will use it with the final verifier. It returns new evidence with identifiers from a new namespace, which needs its own confirmation. It refuses if any case or task is decided differently, or if another arm is the first to fail. A driver without a usable result decides nothing, so two such drivers do not agree either. Remove a case that no driver can check before you freeze the suite.
 
-The private store is a folder of its own that only its owner can use. `Store::create` makes this folder and refuses a path that exists. It holds an append-only SQLite file for suites and plans, a small file named `store` that marks the folder, and `copies`. Do not keep other files there, and do not move the folder or anything in it while the store is open. A moved store refuses to work until it is opened at its new path. Every operation opens the database again, so an open store never answers from a file that was replaced or restored. If `copies` was moved, only new trials are refused. Links, FIFOs, mounted files and files that others can use are refused in place of the database and the files that SQLite keeps next to it. `Store::open` changes nothing in a folder without that mark. If a crash interrupts `Store::create`, the mark is missing or incomplete. Make sure that you have the right folder and that it holds nothing but these files. Then delete it and create it again. Saving fails if a record is already there with other contents.
+The private store is a folder of its own that only its owner can use. `Store::create` makes this folder and refuses a path that exists. It holds an append-only SQLite file for suites and plans, a small file named `store` that marks the folder, and `copies`. Do not keep other files there, and do not move the folder or anything in it while the store is open. A moved store refuses to work until it is opened at its new path. Every operation opens the database again, so an open store always answers from the file that is there now. If `copies` was moved, only new trials are refused. Links, FIFOs, mounted files and files that others can use are refused in place of the database and the files that SQLite keeps next to it. `Store::open` changes nothing in a folder without that mark. If a crash interrupts `Store::create`, the mark is missing or incomplete. Make sure that you have the right folder and that it holds nothing but these files. Then delete it and create it again. Saving fails if a record is already there with other contents.
+
+To back up a store, close it and copy the whole folder. Restore the whole copy to a new path, not single files into an old folder. A crash can leave a `suites.sqlite3-journal` there, and SQLite would apply it to the restored database and damage it.
 
 Each trial gets its own writable copy of the project and home files in `copies`. The name of its folder is `trial-`, its inode number and its time of birth. The copy is deleted afterwards, or when the store opens again after a crash. If that fails, for example because the files belong to another user, saved suites and plans stay readable and current trials continue. New copies are refused until the old files are gone. Call `Store::tidy` after the last trial, because nothing else would report its leftovers.
 

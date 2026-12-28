@@ -11,6 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection.
 CASES = [
+    ("environment", "device.rs", "now < self.last_ms || deadline <= now", "false",
+     "device_reservations_and_checks_reject_expiry_and_clock_rollback"),
+    ("environment", "device.rs", "self.last_ms = self.last_ms.max(now);", "",
+     "device_reservations_and_checks_reject_expiry_and_clock_rollback"),
+    ("environment", "device.rs", "self.fenced = true;", "",
+     "incomplete_cleanup_fences_a_healthy_device"),
     ("environment", "lib.rs", "if observed != Some(expected)", "if false",
      "only_a_completed_migration_unlocks_the_api"),
     ("environment", "lib.rs", "dep.role.condition() != condition", "false",

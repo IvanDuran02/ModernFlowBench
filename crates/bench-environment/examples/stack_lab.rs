@@ -52,15 +52,18 @@ fn read(stream: &UnixStream) -> io::Result<String> {
     Ok(text)
 }
 
-fn bounded(stream: &UnixStream) -> io::Result<()> {
-    let limit = Some(Duration::from_millis(300));
+const DB_WAIT: Duration = Duration::from_millis(300);
+const CLIENT_WAIT: Duration = Duration::from_millis(900);
+
+fn bounded(stream: &UnixStream, timeout: Duration) -> io::Result<()> {
+    let limit = Some(timeout);
     stream.set_read_timeout(limit)?;
     stream.set_write_timeout(limit)
 }
 
-fn call(socket: impl AsRef<Path>, request: &str) -> io::Result<String> {
+fn call(socket: impl AsRef<Path>, request: &str, timeout: Duration) -> io::Result<String> {
     let mut stream = UnixStream::connect(socket)?;
-    bounded(&stream)?;
+    bounded(&stream, timeout)?;
     stream.write_all(request.as_bytes())?;
     stream.shutdown(Shutdown::Write)?;
     read(&stream)
@@ -70,7 +73,7 @@ fn serve(socket: &str, mut handle: impl FnMut(&str) -> String) {
     let listener = UnixListener::bind(socket).unwrap();
     for incoming in listener.incoming() {
         let mut stream = incoming.unwrap();
-        bounded(&stream).unwrap();
+        bounded(&stream, CLIENT_WAIT).unwrap();
         if let Ok(msg) = read(&stream) {
             let _ = stream.write_all(handle(&msg).as_bytes());
         }
@@ -154,7 +157,7 @@ fn api() {
         } else {
             return DENIED.into();
         };
-        match call("db.sock", op) {
+        match call("db.sock", op, DB_WAIT) {
             Ok(body) if body.parse::<u32>().is_ok() => response(&body),
             _ => DOWN.into(),
         }
@@ -207,15 +210,30 @@ impl Stack {
             .unwrap()
     }
 
-    fn wait_for(&self, socket: &str, msg: &str, expected: &str, timeout_ms: u32) {
-        let until = Instant::now() + Duration::from_millis(timeout_ms.into());
-        while Instant::now() < until {
-            if call(self.dir.join(socket), msg).is_ok_and(|reply| reply == expected) {
-                return;
+    // Retry socket startup, but require every application reply in order.
+    // A successful probe without the deliberate warm-up failure is invalid.
+    fn wait_for(&self, socket: &str, msg: &str, expected: &[&str], until: Instant) {
+        for &reply in expected {
+            loop {
+                let remaining = until.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "service readiness timed out");
+                match call(self.dir.join(socket), msg, remaining.min(CLIENT_WAIT)) {
+                    Ok(actual) => {
+                        assert_eq!(actual, reply);
+                        break;
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => panic!("service probe failed"),
+                }
             }
-            sleep(Duration::from_millis(10));
         }
-        panic!("service readiness timed out");
     }
 
     fn start(&mut self, fail_migration: bool) {
@@ -223,15 +241,17 @@ impl Stack {
         let start = Instant::now();
         let mut run = plan.begin(0);
         while let Some(step) = run.next_step() {
+            let budget = Duration::from_millis(step.timeout_ms.into());
+            let until = Instant::now() + budget;
             let evidence = match step.id {
                 DATABASE => {
                     self.database = Some(self.spawn("db"));
-                    self.wait_for("db.sock", "ping", "alive", step.timeout_ms);
+                    self.wait_for("db.sock", "ping", &["alive"], until);
                     Some(Ready)
                 }
                 MIGRATE => {
                     let op = if fail_migration { "rollback" } else { "seed" };
-                    let reply = call(self.dir.join("db.sock"), op).unwrap();
+                    let reply = call(self.dir.join("db.sock"), op, budget).unwrap();
                     if fail_migration {
                         assert_eq!(reply, "rolled-back");
                         None
@@ -245,8 +265,8 @@ impl Stack {
                     self.wait_for(
                         "api.sock",
                         &request(&self.token, "GET"),
-                        &response("10"),
-                        step.timeout_ms,
+                        &[DOWN, &response("10")],
+                        until,
                     );
                     Some(Ready)
                 }
@@ -269,7 +289,12 @@ impl Stack {
 
     fn check(&self, method: &str, expected: &str) {
         assert_eq!(
-            call(self.dir.join("api.sock"), &request(&self.token, method)).unwrap(),
+            call(
+                self.dir.join("api.sock"),
+                &request(&self.token, method),
+                CLIENT_WAIT
+            )
+            .unwrap(),
             expected
         );
     }
@@ -293,7 +318,12 @@ fn exercise() {
     assert!(UnixListener::bind(a.dir.join("api.sock")).is_err());
     assert!(a.spawn("cross").wait().unwrap().success());
     assert_eq!(
-        call(b.dir.join("api.sock"), &request(&a.token, "POST")).unwrap(),
+        call(
+            b.dir.join("api.sock"),
+            &request(&a.token, "POST"),
+            CLIENT_WAIT
+        )
+        .unwrap(),
         DENIED
     );
     a.check("POST", &response("11"));
@@ -312,11 +342,21 @@ fn exercise() {
     let mut fresh = Stack::create("left", 1001).unwrap();
     fresh.start(false);
     assert_eq!(
-        call(fresh.dir.join("api.sock"), &request(&b.token, "GET")).unwrap(),
+        call(
+            fresh.dir.join("api.sock"),
+            &request(&b.token, "GET"),
+            CLIENT_WAIT
+        )
+        .unwrap(),
         DENIED
     );
     assert_eq!(
-        call(fresh.dir.join("api.sock"), &request(&old_token, "POST")).unwrap(),
+        call(
+            fresh.dir.join("api.sock"),
+            &request(&old_token, "POST"),
+            CLIENT_WAIT
+        )
+        .unwrap(),
         DENIED
     );
     fresh.check("GET", &response("10"));

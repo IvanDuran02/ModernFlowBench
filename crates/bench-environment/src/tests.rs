@@ -129,3 +129,32 @@ fn device_loss_fences_and_never_releases_another_session() {
         assert_eq!(slot.check(&next, 20, true), Err(Expired));
     }
 }
+
+#[test]
+fn device_reservations_and_checks_reject_expiry_and_clock_rollback() {
+    use device::{Error::*, Slot};
+    let mut slot = Slot::default();
+    assert_eq!(slot.reserve(1, 2, 2).unwrap_err(), Expired);
+    assert_eq!(slot.reserve(1, 2, 1).unwrap_err(), Expired);
+    let lease = slot.reserve(1, 2, 10).unwrap();
+    slot.check(&lease, 5, true).unwrap();
+    assert_eq!(slot.check(&lease, 4, true), Err(Expired));
+    assert_eq!(slot.check(&lease, 6, true), Err(Expired));
+    slot.reconcile(&lease, true, true).unwrap();
+    assert_eq!(slot.reserve(2, 4, 10).unwrap_err(), Expired);
+}
+
+#[test]
+fn incomplete_cleanup_fences_a_healthy_device() {
+    use device::{Error::*, Slot};
+    for (detached, reset) in [(false, true), (true, false)] {
+        let mut slot = Slot::default();
+        let lease = slot.reserve(1, 2, 10).unwrap();
+        slot.check(&lease, 3, true).unwrap();
+        assert_eq!(slot.reconcile(&lease, detached, reset), Err(Unclean));
+        assert_eq!(slot.check(&lease, 4, true), Err(Expired));
+        assert_eq!(slot.reserve(2, 5, 10).unwrap_err(), Busy);
+        slot.reconcile(&lease, true, true).unwrap();
+        slot.reserve(2, 6, 10).unwrap();
+    }
+}

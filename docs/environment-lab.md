@@ -14,9 +14,9 @@ A startup accepts observations only for the next step. A missing or wrong observ
 | --- | --- |
 | Database | A separate process opens a fresh SQLite file and answers a query on its private Unix socket. |
 | Migration | A transaction creates the account and commits the seed balance of 10. A deliberately conflicting insert must roll back the schema and prevent API launch. |
-| API | The first request returns HTTP 503 even though the socket is listening. Readiness requires an authenticated HTTP response with the exact seeded balance. |
+| API | The probe requires HTTP 503 on the first authenticated request and then HTTP 200 with the exact seeded balance. A missing warm-up failure also fails the fixture. |
 
-Each step has a 1,500 ms startup budget. The outer deadline is 14 seconds for the whole guest probe. Both stacks run in one supervised job and share its CPU, memory and disk limits. Each has its own guest UID, 0700 directory, synthetic bearer token, database and socket paths. HTTP travels over Unix sockets. No TCP port, host daemon or nested Docker is needed.
+Each step has a 1,500 ms startup budget. The migration receives that full socket timeout and is never retried. The client allows 900 ms per API call, including a 300 ms database call inside the API. The planner rejects late results. The outer deadline is 14 seconds for the whole guest probe. Both stacks run in one supervised job and share its CPU, memory and disk limits. Each has its own guest UID, 0700 directory, synthetic bearer token, database and socket paths. HTTP travels over Unix sockets. No TCP port, host daemon or nested Docker is needed.
 
 ## What the probe checks
 
@@ -44,6 +44,6 @@ cargo test --locked -p modernflowbench --lib --features vm-lab \
   supervisor::tests::stack_isolation_cold_and_warm -- --ignored --exact
 ```
 
-Build once per fresh lab directory. The script builds offline in a temporary target directory, checks the binary against the [monitor pin](../crates/bench-cli/src/supervisor/vm/monitor.py) and refuses to overwrite a previous build. The monitor hashes the same bytes it embeds in the initramfs, capped at 4 MiB. A changed guest or toolchain can invalidate the pin. Review and reproduce any new binary on the trusted runner before changing the pin. Remove the private lab tree only after verifying the services stopped.
+Build once per fresh lab directory. The script builds offline in a temporary target directory, checks the binary against the [monitor pin](../crates/bench-cli/src/supervisor/vm/monitor.py) and refuses to overwrite a previous build. The monitor hashes the same bytes it embeds in the initramfs, capped at 4 MiB. A changed guest or toolchain can invalidate the pin. Rerun the pinned build after changes to the environment crate or its dependencies. Ordinary CI does not rebuild the static guest. Review and reproduce any new binary on the trusted runner before changing the pin. Remove the private lab tree only after verifying the services stopped.
 
 Two separate build paths produced byte-identical binaries on the tested runner. A modified guest was refused at the installation check. The lab covers trusted fixtures sharing one VM. It does not establish isolation for hostile tenants, independent machine failure, TCP networks, production PostgreSQL, Flutter, Android, or arbitrary repository builds. Keep those [release gates](roadmap/README.md#what-counts-as-done) open.

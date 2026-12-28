@@ -4,14 +4,24 @@ The first implementation goal is a trusted, offline synthetic benchmark. See the
 
 ## Development setup
 
-1. Fork the repository, clone your fork and create a branch from the latest `main`.
-2. Install stable Rust through [rustup](https://rustup.rs/) or your distribution. Use Python 3.14 with venv and pip, Bash and GNU coreutils. Linux or WSL matches the CI environment.
-3. From the checkout root, run the following commands. Dependency installation requires network access. The fixture checks do not contact an agent provider.
+Use Linux or WSL with Git, Bash, GNU coreutils, Python 3.10+ with venv and pip, and [rustup](https://rustup.rs/) or a current stable Rust toolchain. We test with Python 3.14 in CI. For contributions, clone your fork instead and branch from the latest `main`.
 
 ```sh
-rustup component add rustfmt clippy
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-dev.txt
+git clone https://github.com/IvanDuran02/ModernFlowBench.git
+cd ModernFlowBench
+cat setup
+./setup
+```
+
+The same script runs on a fresh checkout and on subsequent visits. It checks prerequisites, asks before adding a missing toolchain or components through rustup, creates or reuses the ignored `.venv`, installs the checker dependencies there and runs both check scripts. It does not use sudo or edit your shell profile. Declining a required tool stops setup. Install it yourself and rerun `./setup`. Without an interactive terminal, provision Rust, rustfmt and Clippy beforehand.
+
+If `python3 -m venv` fails on Ubuntu, check that `python3-venv` is installed. Setup leaves incomplete environments in place for inspection. If the fresh-checkout command fails after cloning, switch to the new checkout and rerun `./setup`.
+
+### Run checks separately
+
+After setup, either check can run independently. For a manual setup, provision Rust with rustfmt and Clippy, run `python3 -m venv .venv` and then `.venv/bin/python -m pip install -r requirements-dev.txt`.
+
+```sh
 ./scripts/check-rust.sh
 PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
 ```

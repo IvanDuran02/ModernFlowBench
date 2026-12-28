@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Local checkout: ./setup. Piped into Bash: clone a fresh checkout first.
+set -euo pipefail
+
+die() {
+    printf 'setup: %s\n' "$*" >&2
+    exit 1
+}
+
+confirm() {
+    local answer
+    [[ -t 0 ]] || return 1
+    printf '%s [y/N] ' "$1" >&2
+    read -r answer && [[ $answer =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+prepare_rust() {
+    local missing=()
+    if ! cargo --version &>/dev/null || ! rustc --version &>/dev/null; then
+        command -v rustup >/dev/null || die 'Install stable Rust from https://rustup.rs/ and rerun ./setup.'
+        confirm 'Install stable Rust, rustfmt and Clippy with rustup for this user?' ||
+            die 'Rust is required. No toolchain installed.'
+        rustup toolchain install stable --profile minimal --component rustfmt,clippy
+        export RUSTUP_TOOLCHAIN=stable
+    fi
+
+    cargo fmt --version &>/dev/null || missing+=(rustfmt)
+    cargo clippy --version &>/dev/null || missing+=(clippy)
+    if (( ${#missing[@]} )); then
+        command -v rustup >/dev/null || die "Install ${missing[*]} with your Rust package manager and rerun ./setup."
+        confirm "Add ${missing[*]} to your active Rust toolchain with rustup?" ||
+            die "Run 'rustup component add ${missing[*]}' before retrying."
+        rustup component add "${missing[@]}"
+    fi
+}
+
+prepare_python() {
+    if [[ ! -e .venv && ! -L .venv ]]; then
+        python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null ||
+            die 'Install Python 3.10 or newer with venv support and rerun ./setup.'
+        echo 'Creating a local Python environment in .venv …'
+        python3 -m venv .venv ||
+            die 'Check Python venv support (python3-venv on Ubuntu). Inspect the partial .venv before retrying.'
+    fi
+    if [[ -L .venv || ! -f .venv/pyvenv.cfg || ! -x .venv/bin/python3 ]] ||
+        ! .venv/bin/python3 -I -c 'import sys; sys.exit(sys.prefix == sys.base_prefix or sys.version_info < (3, 10))'; then
+        die 'Cannot use .venv. Move it aside or supply a Python 3.10+ virtual environment in this checkout.'
+    fi
+    echo 'Checking local specification dependencies …'
+    .venv/bin/python3 -I -m pip --require-virtualenv --disable-pip-version-check install --quiet -r requirements-dev.txt
+}
+
+main() {
+    # Bash sets the s flag when it reads commands from standard input.
+    if [[ $- == *s* ]]; then
+        command -v git >/dev/null || die 'Git is required to clone ModernFlowBench.'
+        [[ ! -e ModernFlowBench && ! -L ModernFlowBench ]] ||
+            die 'ModernFlowBench already exists. Run ./setup inside your trusted checkout or use a different directory.'
+        git clone --branch main https://github.com/IvanDuran02/ModernFlowBench.git ModernFlowBench
+        cd ModernFlowBench
+        # A pipe carries the script. Reconnect prompts to the terminal if available.
+        if ( : </dev/tty ) 2>/dev/null; then
+            exec ./setup </dev/tty
+        fi
+        exec ./setup </dev/null
+    fi
+
+    cd "$(dirname "${BASH_SOURCE[0]}")"
+    [[ -x scripts/check-rust.sh && -x scripts/check-spec.sh && -f requirements-dev.txt ]] ||
+        die 'Run ./setup from a complete ModernFlowBench checkout.'
+    command -v sha256sum >/dev/null || die 'Install GNU coreutils for sha256sum and rerun ./setup.'
+    prepare_rust
+    prepare_python
+    ./scripts/check-rust.sh
+    PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
+    printf '\nAll Rust and specification checks passed in %s\n' "$PWD"
+}
+
+main

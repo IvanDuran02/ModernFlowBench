@@ -11,6 +11,24 @@ ModernFlowBench is an open-source project building a local Rust CLI for comparin
 
 [Start with the specification](plan/m0/README.md) · [Roadmap](plan/README.md) · [Contributing](CONTRIBUTING.md)
 
+## Quick start
+
+From an existing checkout, run the setup command at the project root.
+
+```bash
+./setup
+```
+
+For a fresh checkout, run this in the directory where you want the `ModernFlowBench` folder.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/IvanDuran02/ModernFlowBench/main/setup | bash
+```
+
+This executes the [setup script](setup) from `main`. It clones the repo, prepares a local `.venv`, and runs the Rust and specification checks. It asks before adding Rust components and never overwrites an existing checkout. To review the code first, [clone manually](CONTRIBUTING.md#development-setup).
+
+Use Linux or WSL with Git, Bash, GNU coreutils, Python 3.10+ with venv, and [rustup](https://rustup.rs/) or a current Rust toolchain. No provider login or model credits needed.
+
 ## What a comparison should tell you
 
 Imagine adding a second agent to review every patch. It catches regressions but doubles the number of model calls. Is that worth it for routine fixes? What about a feature spanning several packages?
@@ -32,24 +50,7 @@ ModernFlowBench will compare the same tasks under matched conditions and show th
 4. **Grade the delivered changes.** Run independent checks, account for every scheduled attempt, and keep a local report. Missing evidence stays visible.
 5. **Share only by choice.** The proposed public site will separate fixed-suite scores from improvements on private projects. The [publication design](plan/publication.md) describes account-free consent, controlled exports and withdrawal.
 
-## Try the checks today
-
-Use Linux or WSL with Bash, Git, GNU coreutils, stable Rust with Clippy and rustfmt, and Python 3.14 with venv support. Python checks the design files. The Rust library has no external dependencies.
-
-```sh
-git clone https://github.com/IvanDuran02/ModernFlowBench.git
-cd ModernFlowBench
-rustup component add rustfmt clippy
-./scripts/check-rust.sh
-
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-dev.txt
-PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
-```
-
-If you installed Rust without rustup, use your package manager for Clippy and rustfmt. See [the contributor guide](CONTRIBUTING.md) for setup, CI and release instructions.
-
-### Read a sample result
+## Read a sample result
 
 The [inventory fixture](plan/m0/03-fixtures.md) tests an exact rarity filter. A patch can implement the filter correctly and still fail because it changes the original item order. The fixture includes a second valid implementation to ensure the grader accepts different solutions.
 

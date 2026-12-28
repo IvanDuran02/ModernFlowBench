@@ -11,25 +11,10 @@ permissions:
   contents: read
 
 jobs:
-  rust:
-    name: Rust checks
+  setup:
+    name: Setup, Rust and M0 checks
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Prepare stable Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - name: Format, lint, test and build
-        env:
-          RUSTUP_TOOLCHAIN: stable
-        run: ./scripts/check-rust.sh
-
-  spec:
-    name: M0 specifications
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,7 +22,17 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
-      - name: Install specification checker dependencies
-        run: python3 -m pip install -r requirements-dev.txt
-      - name: Verify frozen artifacts, schemas and answer keys
-        run: ./scripts/check-spec.sh
+      - name: Prepare stable Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Run the contributor setup
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: ./setup
+      - name: Check that piped setup refuses an existing checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir ModernFlowBench
+          if bash < "$GITHUB_WORKSPACE/setup" 2>setup-error; then
+            exit 1
+          fi
+          grep -F 'ModernFlowBench already exists' setup-error

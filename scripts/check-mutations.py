@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the demo, broker and adapter audit regressions in a throwaway workspace."""
+"""Replay the demo, broker, adapter and supervisor audit regressions in a throwaway workspace."""
 
 import os
 import shutil
@@ -11,6 +11,18 @@ ROOT = Path(__file__).resolve().parents[1]
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection.
 CASES = [
+    ("cli", "supervisor/journal.rs", "if self.clock.now() >= deadline {", "if false {",
+     "expiry_never_issues_a_receipt_or_strands_a_slot"),
+    ("cli", "supervisor/mod.rs", "live().admit(limits)?;", "",
+     "shrinking_capacity_abandons_before_allocation"),
+    ("cli", "supervisor/capacity.rs", "if used > bound", "if false",
+     "every_hard_limit_stops_capture_and_reclaims"),
+    ("cli", "supervisor/image.rs", "published.is_some() && !removing", "false",
+     "replacement_files_are_quarantined_without_deletion"),
+    ("cli", "supervisor/journal.rs", "header != snapshot.dependency()", "false",
+     "poison_is_refused_before_reservation"),
+    ("cli", "supervisor/journal.rs", "runner.recover()?;", "",
+     "abrupt_exit_reconciles_each_transition_twice"),
     ("cli", "adapters/mod.rs", "self.blocked || self.awaiting_trace", "self.blocked",
      "missing_or_malformed_codex_trace_prevents_next_launch"),
     ("cli", "adapters/mod.rs", "!self.plan.threads.insert(thread.hex())", "false",

@@ -22,7 +22,7 @@ pub(super) struct Store {
     _lock: DirectoryLock,
 }
 
-struct DirectoryLock {
+pub(crate) struct DirectoryLock {
     handle: File,
     owner: u32,
 }
@@ -38,7 +38,7 @@ impl Drop for DirectoryLock {
     }
 }
 
-fn lock(dir: &Path) -> Result<DirectoryLock> {
+pub(crate) fn lock(dir: &Path) -> Result<DirectoryLock> {
     let uid = rustix::process::geteuid().as_raw();
     if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
         return Err(Error::Storage);
@@ -64,7 +64,7 @@ fn lock(dir: &Path) -> Result<DirectoryLock> {
     })
 }
 
-fn connect(path: &Path) -> Result<Connection> {
+pub(crate) fn connect(path: &Path) -> Result<Connection> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file()
         || meta.nlink() != 1
@@ -79,11 +79,11 @@ fn connect(path: &Path) -> Result<Connection> {
     )?;
     db.execute_batch(
         "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;
-        PRAGMA recursive_triggers=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;",
+        PRAGMA recursive_triggers=ON; PRAGMA synchronous=EXTRA; PRAGMA temp_store=MEMORY;",
     )?;
     let valid: bool = db.query_row(
         "SELECT (SELECT * FROM pragma_foreign_keys)=1
-        AND (SELECT * FROM pragma_recursive_triggers)=1 AND (SELECT * FROM pragma_synchronous)=2
+        AND (SELECT * FROM pragma_recursive_triggers)=1 AND (SELECT * FROM pragma_synchronous)=3
         AND (SELECT * FROM pragma_journal_mode)='delete'",
         [],
         |r| r.get(0),
@@ -94,7 +94,7 @@ fn connect(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-fn schema(db: &Connection) -> Result<String> {
+pub(crate) fn schema(db: &Connection) -> Result<String> {
     Ok(db.query_row(
         "SELECT coalesce(group_concat(sql,char(10)),'') FROM
         (SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name)",

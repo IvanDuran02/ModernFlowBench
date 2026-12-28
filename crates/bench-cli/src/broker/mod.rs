@@ -3,7 +3,7 @@
 //! The supervisor owns the broker, the account observations and the consent UI.
 //! A worker may request only a scoped inference through its supervisor.
 mod ledger;
-mod storage;
+pub(crate) mod storage;
 
 pub use ledger::{Dispute, DisputeReason, Entry, Status};
 use serde::Serialize;
@@ -443,4 +443,4 @@ impl Broker {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

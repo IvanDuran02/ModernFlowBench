@@ -1,5 +1,5 @@
 use super::*;
-use modernflowbench_core::{Outcome, inventory::worker};
+use modernflowbench_core::inventory::worker;
 
 fn mock(input: &[u8]) -> Result<Vec<u8>> {
     Ok(worker(input).unwrap())
@@ -37,39 +37,23 @@ fn matrix_hole() -> Result<()> {
         &frozen,
         &Namespace::checked("demo")?,
     )?;
-    let mut obs: Vec<_> = demo
-        .cells
-        .iter()
-        .map(|row| {
-            (
-                row["cell"].clone(),
-                Observation {
-                    outcome: if row["outcome"]["strict_pass"] == true {
-                        Outcome::Pass
-                    } else {
-                        Outcome::Fail
-                    },
-                    matched: true,
-                    cost: Some(0),
-                    elapsed_ms: row["usage"]["duration_ms"]["value"].as_u64(),
-                },
-            )
-        })
-        .collect();
-    obs.reverse();
+    let id = Namespace::checked("demo")?;
     let mut cells = demo.cells;
     cells.reverse();
-    assert_eq!(
-        analyze(&design, &Namespace::checked("demo")?, &cells, obs.clone())?,
-        demo.report
-    );
-    obs.push(obs[0].clone());
-    assert!(analyze(&design, &Namespace::checked("demo")?, &cells, obs.clone()).is_err());
-    obs.pop();
-    obs[0].0["repetition"] = json!(3);
-    assert!(analyze(&design, &Namespace::checked("demo")?, &cells, obs.clone()).is_err());
-    obs.pop();
-    assert!(analyze(&design, &Namespace::checked("demo")?, &cells, obs).is_err());
+    assert_eq!(analyze(&design, &id, &cells)?, demo.report);
+    cells[0]["outcome"] = json!({"status":"invalid","strict_pass":null,"reason":"grader","drift":"matched","regression":"unknown"});
+    let partial = analyze(&design, &id, &cells)?;
+    assert_eq!(partial["classification"], "incomplete");
+    assert_eq!(partial["arms"][0]["scheduled"], 2);
+    assert!(partial["delta_ppm"].is_null());
+    assert!(partial["arms"][0]["observed_per_delivery_usd_micros"].is_null());
+    cells.push(cells[0].clone());
+    assert!(analyze(&design, &id, &cells).is_err());
+    cells.pop();
+    cells[0]["cell"]["repetition"] = json!(3);
+    assert!(analyze(&design, &id, &cells).is_err());
+    cells.remove(0);
+    assert!(analyze(&design, &id, &cells).is_err());
     Ok(())
 }
 

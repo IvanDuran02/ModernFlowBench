@@ -46,7 +46,7 @@ impl<'a> Journal<'a> {
 
     pub fn finish(self) -> Result<()> {
         let counts: (usize, usize) = self.db.query_row(
-            "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM dispatch)",
+            "SELECT (SELECT count(*) FROM events WHERE slot NOT GLOB 'revision/*'), (SELECT count(*) FROM dispatch)",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -168,6 +168,77 @@ fn object(db: &Connection, value: &Value, replay: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // L08 probe only. A second adjudicator vetoes all policy changes to
+    // exercise a rule change without adding a user-facing verify command.
+    #[test]
+    fn revised_verdict_preserves_original() -> Result<()> {
+        use crate::{analyze, ids::Namespace, records::Design, replay, run};
+        use modernflowbench_core::inventory::{Candidate, worker};
+        let mut db = Connection::open_in_memory()?;
+        let mut launches = 0;
+        let original = run(&mut db, "demo", |input| {
+            launches += 1;
+            Ok(worker(input).unwrap())
+        })?;
+        let mut review = replay(&mut db, "demo")?;
+        let id = Namespace::checked("demo")?;
+        let frozen = Candidate::load().unwrap().validate().unwrap().freeze();
+        let design = Design::lock(&mut Journal::reopen(&mut db)?, &frozen, &id)?;
+        let policy = json!("veto_policy_edits");
+        let mut log = Journal {
+            db: &mut db,
+            replay: false,
+            seen: BTreeSet::new(),
+        };
+        for cell in &mut review.cells {
+            let attempt = cell["attempt_ids"][0].as_str().unwrap().to_owned();
+            let read = |kind: &str| -> Result<Value> {
+                let bytes: Vec<u8> = log.db.query_row(
+                    "SELECT body FROM events JOIN objects ON record=digest WHERE slot=?",
+                    [format!("{kind}/{attempt}")],
+                    |r| r.get(0),
+                )?;
+                Ok(serde_json::from_slice(&bytes)?)
+            };
+            let prior = read("grade")?;
+            let capture = read("capture")?;
+            let mut grade = prior.clone();
+            grade["grade_id"] = json!(format!("review_{attempt}"));
+            grade["adjudication_digest"] = json!(digest(&policy));
+            if capture["patch_digest"] != digest(&json!({})) {
+                grade["outcome"]["status"] = json!("fail");
+                grade["outcome"]["strict_pass"] = json!(false);
+                grade["outcome"]["reason"] = json!("veto");
+            }
+            log.record(
+                &format!("revision/grade/{attempt}"),
+                &grade,
+                &[&prior, &capture],
+                &[&policy],
+                101,
+            )?;
+            let before = cell.clone();
+            cell["grade_id"] = grade["grade_id"].clone();
+            cell["outcome"] = grade["outcome"].clone();
+            log.record(
+                &format!("revision/cell/{attempt}"),
+                cell,
+                &[&before, &grade],
+                &[&policy],
+                101,
+            )?;
+        }
+        let mut report = analyze(&design, &id, &review.cells)?;
+        report["report_id"] = json!("report_review");
+        report["classification"] = json!("exploratory");
+        let parents: Vec<_> = std::iter::once(&design.plan).chain(&review.cells).collect();
+        log.record("revision/report", &report, &parents, &[&policy], 101)?;
+        assert_eq!(report["delta_ppm"], 0);
+        assert_eq!(replay(&mut db, "demo")?.report, original.report);
+        assert_eq!(launches, 4);
+        Ok(())
+    }
+
     #[test]
     fn duplicate_event() {
         let mut db = Connection::open_in_memory().unwrap();

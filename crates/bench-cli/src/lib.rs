@@ -5,6 +5,7 @@ mod records;
 mod store;
 
 use modernflowbench_core::{
+    Outcome,
     inventory::{ARMS, Candidate, digest},
     score::{self, Observation, Task},
 };
@@ -55,7 +56,6 @@ fn execute(
     let design = Design::lock(&mut log, &frozen, &namespace)?;
     let mut ms = 0;
     let mut cells = Vec::new();
-    let mut observations = Vec::new();
     for cell in frozen.schedule() {
         let key = cell.key();
         let arm = key["arm_id"].as_str().unwrap();
@@ -82,17 +82,8 @@ fn execute(
         let patch = collected.patch().map_err(|_| "invalid delta")?;
         ms += duration;
         cells.push(trial.record(&mut log, &patch, &grade, ms)?);
-        observations.push((
-            trial.key,
-            Observation {
-                outcome: grade.outcome,
-                matched: true,
-                cost: Some(0),
-                elapsed_ms: Some(duration),
-            },
-        ));
     }
-    let report = analyze(&design, &namespace, &cells, observations)?;
+    let report = analyze(&design, &namespace, &cells)?;
     let expected = &pack["demo"]["expected"];
     for (i, field) in ["baseline_successes", "current_successes"]
         .iter()
@@ -115,14 +106,33 @@ fn execute(
     Ok(Demo { report, cells })
 }
 
-fn analyze(
-    design: &Design,
-    namespace: &Namespace<'_>,
-    cells: &[Value],
-    observations: Vec<(Value, Observation)>,
-) -> Result<Value> {
+fn analyze(design: &Design, namespace: &Namespace<'_>, cells: &[Value]) -> Result<Value> {
+    // Hash and reduce the same selected records. A second parallel list of
+    // measurements could disagree with the lineage in the report.
     let mut matrix = BTreeMap::new();
-    for (key, observation) in observations {
+    let mut incomplete = false;
+    let mut unmatched = false;
+    for row in cells {
+        require(row["run_id"] == design.run["run_id"])?;
+        let key = &row["cell"];
+        let verdict = &row["outcome"];
+        let outcome = match verdict["status"].as_str() {
+            Some("pass") => Outcome::Pass,
+            Some("fail") => Outcome::Fail,
+            Some("invalid") => Outcome::Invalid,
+            Some("unrun") => Outcome::Unrun,
+            _ => return Err("invalid status".into()),
+        };
+        require(json!(outcome.strict_pass()) == verdict["strict_pass"])?;
+        let matched = verdict["drift"] == "matched";
+        incomplete |= outcome.strict_pass().is_none();
+        unmatched |= !matched;
+        let observation = Observation {
+            outcome,
+            matched,
+            cost: row["usage"]["cost_usd_micros"]["value"].as_u64(),
+            elapsed_ms: row["usage"]["duration_ms"]["value"].as_u64(),
+        };
         require(key["task_id"] == design.plan["tasks"][0]["task_id"])?;
         let arm = key["arm_id"].as_str().ok_or("missing arm")?.to_owned();
         let rep = key["repetition"].as_u64().ok_or("missing repetition")?;
@@ -157,12 +167,26 @@ fn analyze(
             key["repetition"].as_u64(),
         )
     });
+    let mut reasons = vec!["synthetic", "one_family"];
+    if incomplete {
+        reasons.push("missing_grade");
+    }
+    if unmatched {
+        reasons.push("drift");
+    }
+    let classification = if unmatched {
+        "unmatched"
+    } else if incomplete {
+        "incomplete"
+    } else {
+        "descriptive"
+    };
     Ok(
-        json!({"schema_version":"1.0","kind":"report","evaluation_exit_code":0,
+        json!({"schema_version":"1.0","kind":"report","evaluation_exit_code":if incomplete {3}else{0},
         "report_id":namespace.report(),"run_id":design.run["run_id"],"plan_digest":design.run["plan_digest"],
         "cell_set_digest":digest(&json!(sorted)),"reducer":"paired-1","baseline":ARMS[0],"treatment":ARMS[1],
         "arms":arms,"delta_ppm":comparison.delta_ppm,"lower_ppm":comparison.lower_ppm,"upper_ppm":comparison.upper_ppm,
-        "classification":"descriptive","reason_codes":["synthetic","one_family"]}),
+        "classification":classification,"reason_codes":reasons}),
     )
 }
 

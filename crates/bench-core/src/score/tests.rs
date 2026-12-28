@@ -161,3 +161,19 @@ proptest! {
         prop_assert!((original.arms[0].scheduled_rate_ppm..=1_000_000).contains(&improved));
     }
 }
+
+// Every generated plan balances successes within tasks. A last-only reducer
+// instead reports a full-scale advantage in the direction of the last pair.
+proptest! {
+    #[test]
+    fn reject_last_only(weights in prop::collection::vec(1_u64..=100, 1..=20), reverse in any::<bool>()) {
+        let mut rows = vec![[cell(b'P', None), cell(b'F', None)], [cell(b'F', None), cell(b'P', None)]];
+        if reverse { rows.reverse(); }
+        let mut tasks: Vec<_> = weights.into_iter().map(|weight| Task {
+            weight, repetitions: rows.clone()
+        }).collect();
+        prop_assert_eq!(compare(&tasks).unwrap().delta_ppm, Some(0));
+        for task in &mut tasks { task.repetitions.remove(0); }
+        prop_assert_ne!(compare(&tasks).unwrap().delta_ppm, Some(0));
+    }
+}

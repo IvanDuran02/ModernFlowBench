@@ -403,17 +403,17 @@ impl Suite {
             Err(Refusal::NoEligibleCase(rejected)) => rejected,
             Err(_) => return again,
         };
-        let decisions = |rejected: &[Rejection]| -> BTreeSet<_> {
+        let decisions = |rejected: &[Rejection]| {
             let rows = rejected.iter();
             rows.map(|r| (r.candidate_id.clone(), r.reason)).collect()
         };
-        let (old, new) = (decisions(&self.rejected), decisions(rejected));
-        // A driver without a usable result did not decide anything.
-        let mut added = new.difference(&old);
-        if let Some((id, _)) = added.find(|(_, reason)| *reason == "unverified") {
-            return Err(Refusal::Unverified(id.clone(), "controls"));
+        // A driver without a usable result decided nothing. Two of them do not
+        // agree either.
+        if let Some(row) = rejected.iter().find(|r| r.reason == "unverified") {
+            let id = row.candidate_id.clone();
+            return Err(Refusal::Unverified(id, "controls"));
         }
-        agree(&old, &new)?;
+        agree(&decisions(&self.rejected), &decisions(rejected))?;
         again
     }
 }

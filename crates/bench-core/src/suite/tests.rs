@@ -1692,6 +1692,12 @@ fn another_driver_has_to_reach_the_same_decisions() {
     let found = plan.recheck(stamp(), &mut Faulty(0, lost(1))).err();
     assert_eq!(found, Some(Refusal::Unhealthy));
     let found = plan.recheck(stamp(), &mut Faulty(0, lost(3))).err();
-    let expected = Refusal::Unverified("candidate_bulk".into(), "controls");
-    assert_eq!(found, Some(expected));
+    let expected = Some(Refusal::Unverified("candidate_bulk".into(), "controls"));
+    assert_eq!(found, expected);
+    // The first driver may have failed for the same case.
+    let broken = Fixture::load().propose(request(), &mut Faulty(0, lost(4)));
+    let broken = lock(broken.unwrap());
+    assert_eq!(broken.draft().suite.rejected()[0].reason, "unverified");
+    let found = broken.recheck(stamp(), &mut Faulty(0, lost(3))).err();
+    assert_eq!(found, expected);
 }

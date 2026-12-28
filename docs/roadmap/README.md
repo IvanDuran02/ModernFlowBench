@@ -1,6 +1,6 @@
 # ModernFlowBench roadmap
 
-**Current release scope · M1.1 offline demo.** M2 is planned. None of the integrations, commands beyond the demo, resource guarantees or example measurements below are available yet.
+**Current scope · M2.0 and M2.1 in progress.** The [offline preflight preview](../preflight.md) and M1.1 demo are available. The [initial feasibility record](feasibility.md) leaves M2.2 blocked. Later packages, performance targets and integration gates below are planned work.
 
 The goal is to answer a practical question on a developer's own project. Does their usual coding setup deliver more correct changes for the time, money, quota and hardware it consumes? Start with one selected setup and a small, reproducible comparison. Show any missing evidence before suggesting a workflow change.
 

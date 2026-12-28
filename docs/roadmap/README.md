@@ -53,6 +53,10 @@ Each row is a reviewable outcome, divisible into smaller PRs. Develop adapters a
 | M2.8 | Concurrent admission, pressure handling, bounded reporting and restart reconciliation | Race two controllers, stream gigabytes, exhaust each resource separately and repeat the crash matrix at concurrency. Demonstrate retained bytes and actual reclamation. |
 | M2.9 | End-to-end pilot, compatibility report and independent audit | Reproduce the exit evidence below and resolve core blocking findings before M3. Track independent capability gates separately. |
 
+### M2.1 command output
+
+Keep the [v1.0 machine interface](../../plan/m0/04-cli.md#machine-interface). Text mode shows detailed findings and installation proposals. JSON mode writes one bounded result to stdout with the existing reason, references and next actions. Send additional redacted diagnostics to stderr. Doctor saves no file. Test declared selection internally in M2.1. The `--agent` selector belongs to `plan`. Structured findings or new selectors require a separately versioned interface.
+
 ### Feasibility record
 
 M2.0 should leave one decision record per tested route and backend. Include the versioned setup, required privileges, reversible setup steps, measured overhead, failed and passed probes, evidence source and exact next test. Classify results as rejected, provisional for implementation or verified for a named capability. Fakes alone cannot establish live support. Use the record to pick the first supported environment and price the remaining work.

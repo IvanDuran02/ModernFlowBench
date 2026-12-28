@@ -6,6 +6,8 @@
 
 ## Feasibility tests
 
+Begin M2.0 by reviewing each provider's current authentication and billing documentation. For each layout record the issuer, scope, validity and enforcement of [proof against paid overage](#metering-and-limits), or mark the zero-cap route blocked. Record the source and review date. A fake provider can test the refusal path but cannot qualify a real subscription.
+
 M2.0 should try the following layouts with synthetic credentials, a fake service and planted markers. Start with a trusted harness and a remote tool executor. Accept a layout only after demonstrating confinement. Keep the enhanced adapter closed if all fail.
 
 | Layout | Test that can rule it out |
@@ -35,13 +37,17 @@ For each layout record build, auth modes, enforcement granularity, reachable too
 | Generic noninteractive executable | Trusted preset pins executable, argument array, working directory, prompt via stdin, timeout and output protocol. No shell interpolation. | Run untrusted executables inside the worker with no credentials. Self-reported identity stays declared. Require mediated inference or provably free offline operation. |
 | API, enterprise proxy or local inference | Bind a selected endpoint and credential reference in trusted settings. Allow a local service on a scoped channel. | Verify routing, charge policy and shared state. Reserve local inference RAM and accelerator capacity. No automatic switch between subscription, credits, API and local models. |
 
-Automatic import depends on a launcher-owned bridge and an authenticated local protocol. No such API is assumed. Require a single-use reference bound to user, project, nonce and expiry. Reject forgery, replay, expiry and cross-project substitution. Neither this bridge nor full T3 execution blocks a confirmed standalone preset.\n\nThese are integration targets. An adapter can support only part of the table. Publish a tested matrix by launcher, harness build, provider route, auth mode and platform. Repeat probes when any dependency or permission changes. A new model on a supported route should need a capability check and evidence, without changes to the scoring engine.
+Automatic import depends on a launcher-owned bridge and an authenticated local protocol. No such API is assumed. Require a single-use reference bound to user, project, nonce and expiry. Reject forgery, replay, expiry and cross-project substitution. Neither this bridge nor full T3 execution blocks a confirmed standalone preset.
+
+These are integration targets. An adapter can support only part of the table. Publish a tested matrix by launcher, harness build, provider route, auth mode and platform. Repeat probes when any dependency or permission changes. A new model on a supported route should need a capability check and evidence, without changes to the scoring engine.
 
 ## Keep authentication outside the experiment
 
 The controller owns policy and the budget ledger. A trusted adapter outside the checkout holds the supported provider connection. A supervisor runs project tools in [disposable environments](environments.md). Permit only typed, bounded requests tied to the active lease, selected endpoint and remaining allowance. Block arbitrary proxying, ambient host tools, uncontrolled child calls and direct worker egress. Treat model-generated actions as untrusted even inside an authenticated harness.
 
-Keep raw credentials, cookies, sign-in files and refresh tokens out of workers, project volumes, argv, telemetry, reports and SQLite. Use opaque private references. Never copy a home directory or scrape a session. Disable host shell, filesystem, plugin and remote-tool access unless independently confined and declared. If a harness combines unrestricted host tools with credentials and cannot separate them, block that integration. Offer the supported preset picker or offline checks. No silent fallback.\n\nThis deliberately narrows the [earlier reduced-isolation option](../../plan/engine.md) for M2. Generic support covers conforming adapters only. Explicit trust cannot waive credential separation or host confinement. Any future restricted mode needs separate review and cannot establish a clean comparison.
+Keep raw credentials, cookies, sign-in files and refresh tokens out of workers, project volumes, argv, telemetry, reports and SQLite. Use opaque private references. Never copy a home directory or scrape a session. Disable host shell, filesystem, plugin and remote-tool access unless independently confined and declared. If a harness combines unrestricted host tools with credentials and cannot separate them, block that integration. Offer the supported preset picker or offline checks. No silent fallback.
+
+This deliberately narrows the [earlier reduced-isolation option](../../plan/engine.md) for M2. Generic support covers conforming adapters only. Explicit trust cannot waive credential separation or host confinement. Any future restricted mode needs separate review and cannot establish a clean comparison.
 
 On expiry, pause launches. Only the trusted account owner or supported auth service may renew. On revocation, cancel outstanding work, reject late tool use and reconcile any outstanding charge. Avoid account names and raw provider IDs in diagnostics. Untrusted CI runs only the offline path. A future protected CI job needs its own grants and a supported unattended login method.
 

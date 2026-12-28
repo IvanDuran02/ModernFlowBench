@@ -385,19 +385,36 @@ impl Suite {
     }
 
     /// Repeat every control with another driver, such as the final verifier.
-    /// Returns a suite with the new evidence. A different decision about any
-    /// case is refused.
-    pub fn recheck(&self, driver: &mut dyn Driver) -> Result<Self> {
+    /// Returns a suite with the new evidence, whose records are named by
+    /// `stamp`. A different decision about any case is refused.
+    pub fn recheck(&self, stamp: Stamp, driver: &mut dyn Driver) -> Result<Self> {
         let mut object = |id: &str| self.objects().get(id).map(<[u8]>::to_vec);
-        let again = Index::find(&self.digest, &mut object)?.build(&mut object, driver)?;
-        let decisions = |suite: &Self| {
-            let rejected = suite.rejected.iter();
-            rejected
-                .map(|r| (r.candidate_id.clone(), r.reason))
-                .collect()
+        let mut index = Index::find(&self.digest, &mut object)?;
+        // The new environment gets its own records, and each case names them.
+        for candidate in &mut index.candidates {
+            for kind in ["inventory", "environment"] {
+                candidate[format!("{kind}_id")] = json!(stamp.id(kind));
+            }
+        }
+        index.stamp = stamp;
+        let again = index.build(&mut object, driver);
+        let rejected = match &again {
+            Ok(suite) => &suite.rejected,
+            Err(Refusal::NoEligibleCase(rejected)) => rejected,
+            Err(_) => return again,
         };
-        agree(&decisions(self), &decisions(&again))?;
-        Ok(again)
+        let decisions = |rejected: &[Rejection]| -> BTreeSet<_> {
+            let rows = rejected.iter();
+            rows.map(|r| (r.candidate_id.clone(), r.reason)).collect()
+        };
+        let (old, new) = (decisions(&self.rejected), decisions(rejected));
+        // A driver without a usable result did not decide anything.
+        let mut added = new.difference(&old);
+        if let Some((id, _)) = added.find(|(_, reason)| *reason == "unverified") {
+            return Err(Refusal::Unverified(id.clone(), "controls"));
+        }
+        agree(&old, &new)?;
+        again
     }
 }
 

@@ -1598,13 +1598,29 @@ impl Driver for Second {
 #[test]
 fn another_driver_has_to_reach_the_same_decisions() {
     let plan = lock(propose(&Fixture::load(), request()).unwrap());
-    let again = plan.recheck(&mut Second(None)).unwrap();
+    let stamp = || Stamp {
+        namespace: "c".repeat(32).try_into().unwrap(),
+        created_ms: 2,
+    };
+    let again = plan.recheck(stamp(), &mut Second(None)).unwrap();
     assert_eq!(again.excluded(), plan.draft().excluded());
     let suite = &plan.draft().suite;
-    assert_ne!(
-        suite.recheck(&mut Second(None)).unwrap().digest(),
-        suite.digest()
+    assert_ne!(again.suite_digest(), suite.digest());
+    // No identifier or date of the first evidence is used again.
+    assert_eq!(
+        record(&again)["plan_id"],
+        format!("plan_{}", "c".repeat(32))
     );
+    for objects in [again.suite.objects(), &again.objects] {
+        for (_, bytes) in objects.iter() {
+            let text = str::from_utf8(bytes).unwrap();
+            let old = [suite.env.stamp.namespace.to_string(), "b".repeat(32)];
+            assert!(!old.iter().any(|name| text.contains(name)), "{text}");
+        }
+        for manifest in documents(objects, "manifest") {
+            assert_eq!(manifest["created_ms"], 2);
+        }
+    }
     assert_eq!(record(&again)["schedule"], json!(plan.schedule()));
     // It is new evidence, so it needs another confirmation.
     assert_ne!(again.digest(), plan.draft().digest());
@@ -1614,11 +1630,16 @@ fn another_driver_has_to_reach_the_same_decisions() {
     );
 
     // This one crashes at 30 kg, where the heavy reference must succeed.
-    let found = plan.recheck(&mut Second(Some(30))).err();
+    let found = plan.recheck(stamp(), &mut Second(Some(30))).err();
     let changed = BTreeSet::from(["candidate_heavy".to_owned()]);
-    assert_eq!(found, Some(Refusal::Disagreement(changed.clone())));
-    let found = suite.recheck(&mut Second(Some(30))).err();
-    assert_eq!(found, Some(Refusal::Disagreement(changed)));
+    let changed = Some(Refusal::Disagreement(changed));
+    assert_eq!(found, changed);
+    let found = suite.recheck(stamp(), &mut Second(Some(30))).err();
+    assert_eq!(found, changed);
+    // The reason is the same when no other case is left.
+    let one = lock(propose(&alone("heavy"), request()).unwrap());
+    let found = one.recheck(stamp(), &mut Second(Some(30))).err();
+    assert_eq!(found, changed);
 
     // This one excludes the same task for the same reason, but blames another
     // arm. Only the ordinary arm has a README without the project rules.
@@ -1644,10 +1665,33 @@ fn another_driver_has_to_reach_the_same_decisions() {
             seen
         }
     }
-    let changed = BTreeSet::from(["bulk".to_owned()]);
-    let found = plan.recheck(&mut Swapped).err();
-    assert_eq!(found, Some(Refusal::Disagreement(changed)));
+    let changed = |task: &str| Some(Refusal::Disagreement(BTreeSet::from([task.to_owned()])));
+    let found = plan.recheck(stamp(), &mut Swapped).err();
+    assert_eq!(found, changed("bulk"));
 
-    let mut lost = Faulty(0, |_, _| Observation::Lost);
-    assert_eq!(plan.recheck(&mut lost).err(), Some(Refusal::Unhealthy));
+    // This one needs the README, so the only task fails in the bare arm.
+    struct Strict;
+    impl Driver for Strict {
+        fn identity(&self) -> String {
+            hash(b"strict")
+        }
+        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+            if tree.files().contains_key("README.md") {
+                Parcel.observe(tree, queries, seed)
+            } else {
+                Observation::Broken
+            }
+        }
+    }
+    let found = one.recheck(stamp(), &mut Strict).err();
+    assert_eq!(found, changed("heavy"));
+
+    // A driver that fails did not decide anything. The first two calls check
+    // the project, and the first case in order is `bulk`.
+    let lost = |call| move |n, seen| if n == call { Observation::Lost } else { seen };
+    let found = plan.recheck(stamp(), &mut Faulty(0, lost(1))).err();
+    assert_eq!(found, Some(Refusal::Unhealthy));
+    let found = plan.recheck(stamp(), &mut Faulty(0, lost(3))).err();
+    let expected = Refusal::Unverified("candidate_bulk".into(), "controls");
+    assert_eq!(found, Some(expected));
 }

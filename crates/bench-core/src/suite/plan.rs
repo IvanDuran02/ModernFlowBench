@@ -476,30 +476,41 @@ impl Locked {
         }
         let suite = Suite::reopen(&index.suite_digest, &mut object)?;
         let mut replay = Replay::load(&suite.env.identity, &index.calls, &mut object)?;
-        let plan = index.propose(&suite, &mut replay)?.lock(confirmed)?;
+        let stamp = index.request.stamp.clone();
+        let plan = index.propose(&suite, stamp, &mut replay)?.lock(confirmed)?;
         plan.draft.objects.stored(&mut object)?;
         Ok(plan)
     }
 
     /// Repeat every control and every preflight with another driver. Returns
-    /// a draft with the new evidence, which needs its own confirmation. A
-    /// different decision about any case or task is refused.
-    pub fn recheck(&self, driver: &mut dyn Driver) -> Result<Draft> {
-        let suite = self.draft.suite.recheck(driver)?;
-        let again = self.draft.index.propose(&suite, driver)?;
-        let decisions = |draft: &Draft| {
-            let excluded = draft.excluded.iter();
-            let why = |e: &Exclusion| (e.arm_id.clone(), e.reason);
-            excluded.map(|e| (e.task_id.clone(), why(e))).collect()
+    /// a draft with the new evidence, which needs its own confirmation. `stamp`
+    /// names its records. A different decision about any case or task is
+    /// refused.
+    pub fn recheck(&self, stamp: Stamp, driver: &mut dyn Driver) -> Result<Draft> {
+        let suite = self.draft.suite.recheck(stamp.clone(), driver)?;
+        let again = self.draft.index.propose(&suite, stamp, driver);
+        let excluded = match &again {
+            Ok(draft) => &draft.excluded,
+            Err(Refusal::NoContrast(excluded)) => excluded,
+            Err(_) => return again,
         };
-        agree(&decisions(&self.draft), &decisions(&again))?;
-        Ok(again)
+        let decisions = |excluded: &[Exclusion]| {
+            let why = |e: &Exclusion| (e.arm_id.clone(), e.reason);
+            let rows = excluded.iter();
+            rows.map(|e| (e.task_id.clone(), why(e))).collect()
+        };
+        agree(&decisions(&self.draft.excluded), &decisions(excluded))?;
+        again
     }
 }
 
 impl Index {
-    fn propose(&self, suite: &Suite, driver: &mut dyn Driver) -> Result<Draft> {
+    fn propose(&self, suite: &Suite, stamp: Stamp, driver: &mut dyn Driver) -> Result<Draft> {
         let components = self.components.to_string();
-        suite.propose(components.as_bytes(), self.request.clone(), driver)
+        let request = Request {
+            stamp,
+            ..self.request.clone()
+        };
+        suite.propose(components.as_bytes(), request, driver)
     }
 }

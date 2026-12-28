@@ -3,7 +3,7 @@ use super::*;
 use modernflowbench_core::{
     inventory::digest,
     suite::{
-        Driver, Observation, Query,
+        Driver, Observation, Query, Stamp,
         fixture::{Fixture, Parcel, request, text},
     },
 };
@@ -113,7 +113,11 @@ fn a_real_build_reaches_the_frozen_decisions() {
     let digest = draft.digest().to_owned();
     let plan = draft.lock(&digest).unwrap();
     let mut lab = Lab::new(true);
-    let again = plan.recheck(&mut lab).unwrap();
+    let stamp = Stamp {
+        namespace: "c".repeat(32).try_into().unwrap(),
+        created_ms: 2,
+    };
+    let again = plan.recheck(stamp, &mut lab).unwrap();
     assert_ne!(again.digest(), digest);
     let digest = again.digest().to_owned();
     let objects = again.lock(&digest).unwrap().objects();

@@ -95,7 +95,8 @@ pub enum Refusal {
     Config(&'static str),
     /// A spending limit was set that nothing can enforce.
     Unenforceable,
-    /// The driver gave no repeatable result for this task and arm.
+    /// The driver gave no repeatable result for this task and arm, or for the
+    /// `controls` of this case.
     Unverified(String, &'static str),
     /// Every eligible task was excluded.
     NoContrast(Vec<Exclusion>),

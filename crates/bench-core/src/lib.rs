@@ -1,5 +1,6 @@
 //! Domain types for ModernFlowBench. See the M0 data contract for scoring rules.
 
+pub mod inventory;
 pub mod score;
 
 /// Terminal state of one scheduled cell, regardless of infrastructure retries.

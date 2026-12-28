@@ -1,4 +1,4 @@
-//! Preflight every task in every arm, drop incompatible tasks from all arms,
+//! Preflight tasks in the selected arms, drop incompatible ones from all arms,
 //! then lock the complete matrix.
 use super::{
     Refusal, Result,
@@ -263,7 +263,7 @@ struct Index {
 }
 
 impl Suite {
-    /// Apply the profiles and try every task in every arm. A person reviews
+    /// Apply the profiles and keep the tasks that work in every arm. A person reviews
     /// the draft and confirms its digest before anything can be scheduled.
     pub fn propose(
         &self,

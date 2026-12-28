@@ -16,7 +16,7 @@ Each step consumes the proof from the one before it. Skipping a step does not co
 | `Cases` | Every imported byte, identifier and path is valid. No prompt, project file or file name contains a grader marker. |
 | `Validated` | Every scripted edit ran twice with one driver and one seed. |
 | `Suite` | At least one case is eligible. Rejected cases stay listed. |
-| `Draft` | Every eligible task was tried in every selected arm. A task that fails in one arm leaves all arms. |
+| `Draft` | Every kept task works in every selected arm. A task that fails in one arm leaves all arms. |
 | `Locked` | A person confirmed the digest of this exact draft. Only now does a schedule exist. |
 
 Show `Draft::review` before asking for confirmation. It shows what is compared, the requested agent, the settings, the tasks, open questions, rejected cases, lost coverage and what happens to each component in each arm.
@@ -89,7 +89,7 @@ The [filename rules](../crates/bench-core/src/context.rs) shared with discovery 
 
 ## Exclude symmetrically
 
-Before a plan exists, the driver builds every task in every selected arm. The unchanged files and the reference solution must give the same answers as in the complete project.
+Before a plan exists, the driver tries each eligible task in one selected arm after the other. The unchanged files and the reference solution must give the same answers as in the complete project. The first arm that fails decides, so the driver does not try the others for that task.
 
 | Reason | What happened |
 | --- | --- |
@@ -120,7 +120,7 @@ A suite or plan needs only its confirmed digest to reopen. The library reads the
 
 `recheck` repeats every control and preflight with another driver. M2.7 will use it with the final verifier. It returns new evidence with identifiers from a new namespace, which needs its own confirmation. It refuses if any case or task is decided differently, or if another arm is the first to fail. A driver without a usable result decides nothing, so two such drivers do not agree either. Remove a case that no driver can check before you freeze the suite.
 
-The private store is a folder of its own that only its owner can use. `Store::create` makes this folder and refuses a path that exists. It holds an append-only SQLite file for suites and plans, a small file named `store` that marks the folder, and `copies`. Do not keep other files there, and do not move the folder while the store is open. A moved store refuses to work until it is opened at its new path. `Store::open` changes nothing in a folder without that mark. If a crash interrupts `Store::create`, the mark is missing. Delete the folder and create it again. Saving fails if a record is already there with other contents.
+The private store is a folder of its own that only its owner can use. `Store::create` makes this folder and refuses a path that exists. It holds an append-only SQLite file for suites and plans, a small file named `store` that marks the folder, and `copies`. Do not keep other files there, and do not move the folder or anything in it while the store is open. A moved store refuses to work until it is opened at its new path. If `copies` was moved, only new trials are refused. `Store::open` changes nothing in a folder without that mark. If a crash interrupts `Store::create`, the mark is missing. Delete the folder and create it again. Saving fails if a record is already there with other contents.
 
 Each trial gets its own writable copy of the project and home files in `copies`. It is deleted afterwards, or when the store opens again after a crash. If that fails, for example because the files belong to another user, saved suites and plans stay readable and current trials continue. New copies are refused until the old files are gone. The paths of a trial work in this process only. Resolve them before you pass them to another program.
 
@@ -129,7 +129,7 @@ Each trial gets its own writable copy of the project and home files in `copies`.
 | Refusal | Next step |
 | --- | --- |
 | `Format` | Compare the named document with the [schema](../crates/bench-core/src/suite/schema.json). Missing, repeated and extra fields are refused. |
-| `Limit` | Reduce the named input. See the [limits](#limits). `blob` is one file of a case, and `blobs` all of them. |
+| `Limit` | Reduce the named input. See the [limits](#limits). `blob` is one file of a case, and `blobs` all of them. `values` counts every object, list, text, number and constant in one document. |
 | `Path` | Use a relative path without `.`, `..`, `.git` or control characters. A path cannot be both a file and a folder. |
 | `Blob` | Supply the exact bytes for this SHA-256 as a regular file with one link. If this happens while reopening, restore the stored objects from a trusted copy. |
 | `Case` | Fix the named part of the candidate. See the next table. |
@@ -203,7 +203,7 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 
 ## Limits
 
-- **Size.** 10,000 project files, 16 MiB per file and 64 MiB together. 1,000 cases with 4 MiB per file and 64 MiB together, 1,000 checks per case, 1,000 stack identifiers and 32 MiB per document. 32 MiB of different observations per suite and per plan. 50,000 cells, counted before exclusions. Trees stay in memory, so larger repositories are refused for now. The planner's own work grows with files times cases. With 10,000 files and 100 cases, reopening a plan took 6 seconds in a release build.
+- **Size.** 10,000 project files, 16 MiB per file and 64 MiB together. 1,000 cases with 4 MiB per file and 64 MiB together, 1,000 checks per case, 1,000 stack identifiers and 32 MiB per document. 250,000 values in each imported document, because small values need far more memory than text. 32 MiB of different observations per suite and per plan. 50,000 cells, counted before exclusions. Trees stay in memory, so larger repositories are refused for now. The planner's own work grows with files times cases. With 10,000 files and 100 cases, reopening a plan took 6 seconds in a release build.
 - **Declarations.** Only project files are compared with the component list, and only by name. Forgotten documentation that is not named like a README, a missing global skill or a wrong `material` flag goes unnoticed.
 - **Contents.** Names and places decide what counts as text for an agent. Markdown can still contain settings, such as hooks in the front matter of a skill. M2.6 has to keep those from starting programs.
 - **Leaks.** The marker finds exact copies of grader files. It misses encoded, partial or paraphrased copies.

@@ -27,6 +27,26 @@ fn schema(db: &Connection) -> Result<String> {
     )?)
 }
 
+/// Only the trusted synthetic worker uses this format. Never persist OS
+/// error text or let rejected bytes enter a capture, grade or export.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "cause", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkerFailure {
+    Spawn,
+    Exit,
+    Transport,
+    Rejected { prefix: Vec<u8>, truncated: bool },
+}
+
+const PREFIX: usize = 1024;
+
+impl std::fmt::Display for WorkerFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("synthetic worker failure")
+    }
+}
+impl std::error::Error for WorkerFailure {}
+
 pub struct Journal<'a> {
     db: &'a mut Connection,
     replay: bool,
@@ -165,6 +185,16 @@ impl<'a> Journal<'a> {
         Ok(())
     }
 
+    pub fn dispatch_digest(&self, lease: &crate::ids::LeaseId) -> Result<String> {
+        let hash: String = self.db.query_row(
+            "SELECT output FROM dispatch WHERE lease=?",
+            [lease.key()],
+            |r| r.get(0),
+        )?;
+        require(self.objects.contains(&hash))?;
+        Ok(hash)
+    }
+
     /// Persist the intent before calling the worker. A missing receipt on
     /// reopening is uncertain. Never call the worker to repair it on replay.
     pub fn dispatch(
@@ -172,8 +202,8 @@ impl<'a> Journal<'a> {
         lease: &crate::ids::LeaseId,
         request: &[u8],
         worker: &mut impl FnMut(&[u8]) -> Result<Vec<u8>>,
+        accepts: impl FnOnce(&[u8]) -> bool,
     ) -> Result<Option<Vec<u8>>> {
-        let lost = json!({"worker":"uncertain"});
         let lease = lease.key();
         require(self.dispatches.insert(lease.to_owned()))?;
         let job: Value = serde_json::from_slice(request)?;
@@ -190,20 +220,40 @@ impl<'a> Journal<'a> {
             let result: Value = serde_json::from_slice(&bytes)?;
             require(stored == digest(&result) && bytes == result.to_string().as_bytes())?;
             self.objects.insert(stored);
-            return Ok((result != lost).then_some(bytes));
+            if result.get("worker").is_some() {
+                let failure: WorkerFailure = serde_json::from_value(result["worker"].clone())?;
+                if let WorkerFailure::Rejected { prefix, truncated } = &failure {
+                    require(prefix.len() <= PREFIX && (!truncated || prefix.len() == PREFIX))?;
+                    require(*truncated || !accepts(prefix))?;
+                }
+                require(result == json!({"worker":failure}))?;
+                return Ok(None);
+            }
+            require(accepts(&bytes))?;
+            return Ok(Some(bytes));
         }
         let tx = self.db.transaction()?;
         object(&tx, &job, false)?;
         tx.execute("INSERT INTO dispatch VALUES(?,?,NULL)", params![lease, id])?;
         tx.commit()?;
-        let output = worker(request).ok();
-        let snapshot = match &output {
-            Some(bytes) => {
-                let value: Value = serde_json::from_slice(bytes)?;
-                require(value != lost && bytes == value.to_string().as_bytes())?;
-                value
+        let outcome = match worker(request) {
+            Ok(bytes) if accepts(&bytes) => Ok(bytes),
+            Ok(mut bytes) => {
+                let truncated = bytes.len() > PREFIX;
+                bytes.truncate(PREFIX);
+                Err(WorkerFailure::Rejected {
+                    prefix: bytes,
+                    truncated,
+                })
             }
-            None => lost,
+            Err(err) => Err(match err.downcast::<WorkerFailure>() {
+                Ok(e) if matches!(*e, WorkerFailure::Spawn | WorkerFailure::Exit) => *e,
+                _ => WorkerFailure::Transport,
+            }),
+        };
+        let snapshot = match &outcome {
+            Ok(bytes) => serde_json::from_slice(bytes)?,
+            Err(cause) => json!({"worker":cause}),
         };
         let tx = self.db.transaction()?;
         object(&tx, &snapshot, false)?;
@@ -215,7 +265,7 @@ impl<'a> Journal<'a> {
             )? == 1,
         )?;
         tx.commit()?;
-        Ok(output)
+        Ok(outcome.ok())
     }
 }
 
@@ -280,11 +330,41 @@ impl Journal<'_> {
         &mut self,
         design: &Design,
         id: &Namespace<'_>,
+        cells: Vec<Value>,
+    ) -> Result<Value> {
+        if self.replay {
+            return self.revision_records(design, id, cells);
+        }
+        // Every individual record uses a savepoint. Publish the revision
+        // only after its report and all eight parent records are durable.
+        require(self.db.is_autocommit())?;
+        let previous = (self.seen.clone(), self.objects.clone());
+        self.db.execute_batch("BEGIN IMMEDIATE")?;
+        let result = self.revision_records(design, id, cells).and_then(|report| {
+            self.db.execute_batch("COMMIT")?;
+            Ok(report)
+        });
+        if result.is_err() {
+            (self.seen, self.objects) = previous;
+            if !self.db.is_autocommit() {
+                self.db.execute_batch("ROLLBACK")?;
+            }
+        }
+        result
+    }
+
+    fn revision_records(
+        &mut self,
+        design: &Design,
+        id: &Namespace<'_>,
         mut cells: Vec<Value>,
     ) -> Result<Value> {
         let policy = json!("veto_policy_edits");
         for cell in &mut cells {
-            let attempt = cell["attempt_ids"][0].as_str().unwrap().to_owned();
+            let attempt = cell["attempt_ids"][0]
+                .as_str()
+                .ok_or("revision needs an attempt")?
+                .to_owned();
             let read = |kind: &str| -> Result<Value> {
                 let bytes: Vec<u8> = self.db.query_row(
                     "SELECT body FROM events JOIN objects ON record=digest WHERE slot=?",
@@ -358,6 +438,13 @@ mod tests {
             dispatches: BTreeSet::new(),
             migrated: false,
         };
+        log.db.execute_batch(
+            "CREATE TEMP TRIGGER stop_revision BEFORE INSERT ON events
+            WHEN new.slot='revision/cell/baseline1' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        )?;
+        assert!(log.revision(&design, &id, review.cells.clone()).is_err());
+        log.db.execute_batch("DROP TRIGGER stop_revision")?;
+        assert_eq!(replay(log.db, "demo")?.report, original.report);
         let report = log.revision(&design, &id, review.cells)?;
         assert_eq!(report["delta_ppm"], 0);
         assert_eq!(replay(&mut db, "demo")?.report, original.report);

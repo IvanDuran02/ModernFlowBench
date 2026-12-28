@@ -15,7 +15,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use store::Journal;
-pub use store::migrate_legacy;
+pub use store::{WorkerFailure, migrate_legacy};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -88,13 +88,8 @@ fn execute_fixture(
             cell.cancelled()
         } else {
             let request = cell.request();
-            let returned = log.dispatch(&lease, &request, &mut |bytes| {
-                let output = worker(bytes)?;
-                if !cell.accepts(&output) {
-                    return Err("unexpected worker snapshot".into());
-                }
-                Ok(output)
-            })?;
+            let returned =
+                log.dispatch(&lease, &request, &mut worker, |bytes| cell.accepts(bytes))?;
             match returned {
                 Some(bytes) => {
                     let verified = cell

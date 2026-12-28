@@ -159,11 +159,24 @@ impl Design {
         let context = json!({"supplied_tokens":zero,"loaded_tokens":zero,"skills_available":zero,
             "skills_activated":zero,"memory_reads":zero,"tool_calls":zero,"child_count":zero});
         let script = &pack["cases"][case];
+        let receipt;
+        let evidence_source = if uncertain {
+            receipt = json!({"script":script,"dispatch_digest":log.dispatch_digest(&lease)?});
+            &receipt
+        } else {
+            script
+        };
         let attempt = json!({"schema_version":"1.0","kind":"attempt","run_id":run["run_id"],"cell":key,
             "attempt_id":id,"retry_of":null,"lease_id":lease,"phase":phase,"observed":agent(),
             "provenance":if uncertain{"unknown"}else{"verified"},"observed_controls_digest":if uncertain{None}else{Some(&profile)},"usage":usage,"context":context,
-            "evidence_digest":digest(script)});
-        log.record(&id.slot("attempt"), &attempt, &[run], &[script], ms)?;
+            "evidence_digest":digest(evidence_source)});
+        log.record(
+            &id.slot("attempt"),
+            &attempt,
+            &[run],
+            &[evidence_source],
+            ms,
+        )?;
         let capture = if let Some(patch) = verified.patch() {
             let stopped = json!([lease, "stopped"]);
             let snapshot = digest(&self.source);

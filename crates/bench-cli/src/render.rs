@@ -280,14 +280,18 @@ mod tests {
         };
         demo.report["arms"][0]["total_usd_micros"] = Value::Null;
         demo.report["classification"] = json!("incomplete");
+        demo.report["lower_ppm"] = json!(-250000);
+        demo.report["upper_ppm"] = json!(500000);
         demo.report["delta_ppm"] = Value::Null;
         for text in [html(&demo), summary(&demo)] {
             assert!(
                 text.contains("Unknown spend")
                     && text.contains("Incomplete run")
                     && text.contains("Missing-data bounds")
+                    && text.contains("-25 pp to +50 pp")
             );
         }
+        assert_eq!(plain("\u{2066}\u{2067}\u{2068}\u{2069}"), "    ");
         assert!(!plain("###vso[task]::::test").contains("##"));
         assert_eq!(plain("##vso[task]\u{202e}x"), "# #vso[task] x");
     }

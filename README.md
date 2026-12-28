@@ -38,7 +38,7 @@ target/release/bench --ci --format json demo --fixture inventory-v1 --out report
 
 Choose a **new** directory under an existing trusted parent without symlinks. The CLI writes one [status object](plan/m0/examples/cli-result.json) to stdout. Gate on the command exit code. The demo returns 0 when it reproduces the frozen answers. JUnit intentionally records the first baseline attempt as a failure. Import it as informational if your CI normally fails on any unsuccessful test.
 
-If a worker fails to return a usable snapshot, the CLI exits with code 3 and reason `uncertain_dispatch`. When storage is healthy, the partial report preserves earlier results, marks the interrupted attempt invalid and lists later attempts as unrun. JUnit marks missing outcomes as errors. The bounds show how much missing evidence could change the result. They are not confidence intervals.
+If a worker fails to return a usable snapshot, the CLI exits with code 3 and reason `uncertain_dispatch`. When storage is healthy, the partial report preserves earlier results, marks the interrupted attempt invalid and lists later attempts as unrun. JUnit marks missing outcomes as errors. The private journal distinguishes launch, process, transport and invalid-output failures. For rejected synthetic snapshots it keeps up to 1 KiB of the response locally for diagnosis. The bounds show how much missing evidence could change the result. They are not confidence intervals.
 
 ### Set up for development
 

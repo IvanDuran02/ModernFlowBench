@@ -3,7 +3,7 @@
 mod output;
 use modernflowbench::render;
 
-use modernflowbench::{Result, replay, run};
+use modernflowbench::{Result, WorkerFailure, replay, run};
 use modernflowbench_core::inventory::worker;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -37,13 +37,14 @@ fn launch(request: &[u8]) -> Result<Vec<u8>> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .map_err(|_| WorkerFailure::Spawn)?;
     let write = child.stdin.take().ok_or("missing pipe")?.write_all(request);
     let stopped = child.wait_with_output()?;
-    write?;
     if !stopped.status.success() {
-        return Err("worker failed".into());
+        return Err(WorkerFailure::Exit.into());
     }
+    write?;
     Ok(stopped.stdout)
 }
 

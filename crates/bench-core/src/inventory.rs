@@ -605,6 +605,8 @@ mod tests {
             vec![],
             vec![pass],
             vec![pass, pass],
+            vec![pass, (ids[1], Some(true)), pass],
+            vec![pass, (ids[1], Some(true)), ("extra", Some(true))],
             vec![pass, (ids[1], None)],
             vec![pass, (&suffix, Some(true))],
         ] {

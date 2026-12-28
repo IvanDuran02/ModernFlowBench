@@ -124,6 +124,12 @@ def check_failure(home):
         suite = ElementTree.parse(out / "junit.xml").getroot()
         assert len(suite.findall("testcase/error")) == 4
         check_journal(out, report, 1, 14)
+        db = sqlite3.connect((out / "state.sqlite3").as_uri() + "?mode=ro", uri=True)
+        try:
+            body, = db.execute("SELECT body FROM dispatch JOIN objects ON output=digest").fetchone()
+            assert json.loads(body) == {"worker": {"cause": "spawn"}}
+        finally:
+            db.close()
     with open("/dev/full", "wb") as full:
         result = subprocess.run([BENCH, "--help"], stdout=full, stderr=subprocess.PIPE)
         assert result.returncode == 4 and not result.stderr

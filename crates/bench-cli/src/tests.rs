@@ -46,6 +46,16 @@ fn matrix_hole() -> Result<()> {
     let unmatched = analyze(&design, &id, &drift)?;
     assert_eq!(unmatched["classification"], "unmatched");
     assert!(unmatched["delta_ppm"].is_null());
+    assert_eq!(
+        unmatched["reason_codes"],
+        json!(["synthetic", "one_family", "drift"])
+    );
+    let mismatch = Demo {
+        report: unmatched,
+        cells: drift,
+    };
+    assert!(render::html(&mismatch).contains("Unmatched workflows"));
+    assert!(render::summary(&mismatch).contains("Unmatched workflows"));
     let mut missing = cells.clone();
     missing[0]["usage"]["cost_usd_micros"] = json!({"value":null,"reason":"missing"});
     assert!(analyze(&design, &id, &missing)?["arms"][0]["total_usd_micros"].is_null());
@@ -109,9 +119,52 @@ fn interrupted_after_dispatch() -> Result<()> {
         assert_eq!(calls, failure);
         assert_eq!(demo.cells.len(), 4);
         assert_eq!(demo.report["evaluation_exit_code"], 3);
-        assert_eq!(demo.cells[failure - 1]["outcome"]["reason"], "uncertain");
+        assert_eq!(
+            demo.report["reason_codes"],
+            json!(["synthetic", "one_family", "missing_grade"])
+        );
+        let interrupted = &demo.cells[failure - 1];
+        assert_eq!(
+            interrupted["outcome"],
+            json!({"reason":"uncertain","status":"invalid","drift":"unknown","strict_pass":null,"regression":"unknown"})
+        );
+        assert_eq!(
+            interrupted["usage"]["duration_ms"],
+            json!({"value":null,"reason":"missing"})
+        );
+        let id = interrupted["attempt_ids"][0].as_str().unwrap();
+        let record = |kind: &str| -> Result<Value> {
+            let bytes: Vec<u8> = db.query_row(
+                "SELECT body FROM events JOIN objects ON record=digest WHERE slot=?",
+                [format!("{kind}/{id}")],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_slice(&bytes)?)
+        };
+        let attempt = record("attempt")?;
+        assert_eq!(attempt["phase"], "uncertain");
+        assert_eq!(attempt["provenance"], "unknown");
+        assert!(attempt["observed_controls_digest"].is_null());
+        assert_eq!(attempt["usage"], interrupted["usage"]);
+        let grade = record("grade")?;
+        assert_eq!(grade["outcome"], interrupted["outcome"]);
+        assert_eq!(grade["grade_id"], interrupted["grade_id"]);
+        assert_eq!(grade["checks"], json!([]));
+        assert!(
+            grade["capture_digest"].is_null()
+                && grade["build"].is_null()
+                && grade["completion_ppm"].is_null()
+        );
+        assert!(grade["adjudication_digest"].is_string());
         for cell in &demo.cells[failure..] {
-            assert_eq!(cell["outcome"]["status"], "unrun");
+            assert_eq!(
+                cell["outcome"],
+                json!({"reason":"cancelled","status":"unrun","drift":"unknown","strict_pass":null,"regression":"unknown"})
+            );
+            assert_eq!(
+                cell["usage"]["duration_ms"],
+                json!({"value":null,"reason":"not_applicable"})
+            );
             assert_eq!(cell["attempt_ids"], json!([]));
             assert!(cell["grade_id"].is_null());
         }
@@ -184,6 +237,34 @@ fn malformed_transport_is_not_a_pass() -> Result<()> {
     assert_eq!(result.report["evaluation_exit_code"], 3);
     assert_eq!(result.cells[0]["outcome"]["status"], "invalid");
     assert_eq!(result.report, replay(&mut db, "demo")?.report);
+    Ok(())
+}
+
+#[test]
+fn quarantine_keeps_only_a_bounded_private_prefix() -> Result<()> {
+    for cause in ["spawn", "exit", "transport", "rejected"] {
+        let mut db = Connection::open_in_memory()?;
+        let demo = run(&mut db, "demo", |_| match cause {
+            "spawn" => Err(WorkerFailure::Spawn.into()),
+            "exit" => Err(WorkerFailure::Exit.into()),
+            "rejected" => Ok(b"FORGED-OUTPUT".repeat(200)),
+            _ => Err("private diagnostic".into()),
+        })?;
+        let bytes: Vec<u8> = db.query_row(
+            "SELECT body FROM dispatch JOIN objects ON output=digest",
+            [],
+            |r| r.get(0),
+        )?;
+        let receipt: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(receipt["worker"]["cause"], cause);
+        if cause == "rejected" {
+            let prefix: Vec<u8> = serde_json::from_value(receipt["worker"]["prefix"].clone())?;
+            assert_eq!(prefix, &b"FORGED-OUTPUT".repeat(200)[..1024]);
+            assert_eq!(receipt["worker"]["truncated"], true);
+        }
+        assert_eq!(demo.report, replay(&mut db, "demo")?.report);
+        assert!(!render::html(&demo).contains("FORGED-OUTPUT"));
+    }
     Ok(())
 }
 

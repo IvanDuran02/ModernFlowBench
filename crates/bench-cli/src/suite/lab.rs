@@ -301,6 +301,36 @@ fn a_mounted_folder_is_never_emptied() {
         assert!(empty(&fs::File::open(&trial).unwrap()).is_ok());
         assert_eq!(fs::read_dir(&trial).unwrap().count(), 0);
     }
+
+    // The same goes for the folder of all trials. `Store::open` refuses the
+    // unknown owner that the system folders have in here.
+    let dir = scratch.0.join("store");
+    let copies = dir.join(COPIES);
+    fs::create_dir_all(&copies).unwrap();
+    let mount = Command::new("mount")
+        .arg("--bind")
+        .args([&outside, &copies])
+        .status();
+    assert!(mount.unwrap().success());
+    let store = Store {
+        db: Connection::open_in_memory().unwrap(),
+        lock: DirectoryLock::new(fs::File::open(&dir).unwrap()).unwrap(),
+        dir,
+        copies: OnceCell::new(),
+        left: RefCell::default(),
+        next: Cell::new(0),
+    };
+    let blocked = Some(Error::Leftovers(copies.clone()));
+    assert_eq!(store.copies().err(), blocked);
+    assert!(kept.exists() && outside.join("kept").exists());
+    assert!(
+        Command::new("umount")
+            .arg(&copies)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(store.copies().is_ok());
 }
 
 #[test]

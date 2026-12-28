@@ -185,23 +185,20 @@ impl Store {
     fn copies(&self) -> Result<&DirectoryLock> {
         // The first path always leads into this store, the second is for people.
         let (place, shown) = (self.lock.path().join(COPIES), self.dir.join(COPIES));
-        let stayed = |copies: &DirectoryLock| {
-            let stayed = is_at(copies.folder(), &place);
-            stayed.then_some(()).ok_or(Error::Storage)
-        };
         if self.copies.get().is_none() {
             match folder(&place) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
                 made => made?,
             }
             let stuck = || Error::Leftovers(shown.clone());
-            let copies = storage::lock(&shown).map_err(|_| stuck())?;
-            stayed(&copies)?;
+            let copies = unlock(self.lock.folder(), COPIES).ok().flatten();
+            let copies = copies.ok_or_else(stuck)?;
             empty(copies.folder()).map_err(|_| stuck())?;
             let _ = self.copies.set(copies);
         }
         let copies = self.copies.get().ok_or(Error::Storage)?;
-        stayed(copies)?;
+        let stayed = is_at(copies.folder(), &place);
+        stayed.then_some(()).ok_or(Error::Storage)?;
         let mut left = self.left.borrow_mut();
         while let Some(trial) = left.last() {
             let stuck = |_| Error::Leftovers(shown.join(&trial.name));

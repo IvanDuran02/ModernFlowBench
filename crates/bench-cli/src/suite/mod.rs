@@ -9,7 +9,10 @@ use modernflowbench_core::suite::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustix::{
-    fs::{AtFlags, CWD, Dir, Mode, OFlags, ResolveFlags, openat2, renameat, unlinkat},
+    fs::{
+        AtFlags, CWD, Dir, Mode, OFlags, RenameFlags, ResolveFlags, openat2, renameat_with,
+        unlinkat,
+    },
     io::Errno,
     path::Arg,
 };
@@ -357,9 +360,11 @@ fn empty(root: &File, time: Duration) -> io::Result<()> {
                 }
                 loop {
                     next += 1;
-                    match renameat(folder, &name, root, next.to_string()) {
-                        // Something else has this name already.
-                        Err(Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR) => (),
+                    let to = next.to_string();
+                    // Without this flag, it would replace an empty folder, even
+                    // the one of a running trial.
+                    match renameat_with(folder, &name, root, to, RenameFlags::NOREPLACE) {
+                        Err(Errno::EXIST) => (),
                         result => break result?,
                     }
                 }
@@ -383,23 +388,26 @@ fn names(folder: &File, end: Instant) -> io::Result<impl Iterator<Item = io::Res
 }
 
 /// Lock a folder and allow its owner to change it. Links are not followed.
-/// Returns `None` for anything that is not a folder.
+/// Returns `None` for anything that is not a folder. A folder that someone else
+/// has locked keeps its permissions.
 fn unlock(at: impl AsFd, name: impl Arg) -> io::Result<Option<DirectoryLock>> {
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let handle = match openat2(at, name, flags, Mode::empty(), ResolveFlags::NO_XDEV) {
         Err(Errno::NOTDIR | Errno::LOOP) => return Ok(None),
-        handle => handle?,
+        handle => File::from(handle?),
     };
     let path = format!("/proc/self/fd/{}", handle.as_raw_fd());
     let open = Permissions::from_mode(0o700);
-    let folder = match File::open(&path) {
+    let lock = || File::open(&path).and_then(DirectoryLock::new);
+    let folder = match lock() {
+        // Only a folder that can be opened can be locked.
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let old = handle.metadata()?.permissions();
             fs::set_permissions(&path, open.clone())?;
-            File::open(path)?
+            lock().inspect_err(|_| drop(fs::set_permissions(&path, old)))?
         }
         folder => folder?,
     };
-    let folder = DirectoryLock::new(folder)?;
     folder.folder().set_permissions(open)?;
     Ok(Some(folder))
 }

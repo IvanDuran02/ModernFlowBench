@@ -532,6 +532,27 @@ fn a_deletion_ends_while_someone_keeps_adding_files() {
 }
 
 #[test]
+fn a_deletion_never_replaces_a_locked_folder() {
+    let scratch = Scratch::new();
+    // A deletion moves nested folders to these names.
+    for name in ["1", "2"] {
+        fs::create_dir(scratch.0.join(name)).unwrap();
+    }
+    let places = fs::read_dir(&scratch.0).unwrap();
+    let places: Vec<_> = places.map(|entry| entry.unwrap().path()).collect();
+    // It finds the nested folder before the locked one, which is empty.
+    fs::create_dir(places[0].join("nested")).unwrap();
+    let locked = DirectoryLock::new(File::open(&places[1]).unwrap()).unwrap();
+    let root = File::open(&scratch.0).unwrap();
+    let found = empty(&root, MAX_DELETION).unwrap_err();
+    assert_eq!(found.kind(), io::ErrorKind::WouldBlock);
+    assert!(is_at(locked.folder(), &places[1]));
+    drop(locked);
+    empty(&root, MAX_DELETION).unwrap();
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+}
+
+#[test]
 fn a_store_only_deletes_its_own_trials() {
     let scratch = Scratch::new();
     let [here, there] = ["first", "second"].map(|name| scratch.0.join(name));
@@ -596,10 +617,17 @@ fn a_store_only_deletes_its_own_trials() {
     fs::set_permissions(&mine, Permissions::from_mode(0o700)).unwrap();
     for place in [nested.join("0"), mine.join("0")] {
         fs::rename(theirs.join("0"), &place).unwrap();
-        let first = Store::open(&here).unwrap();
-        assert_eq!(first.tidy().err(), blocked);
+        for mode in [0o700, 0o500, 0] {
+            fs::set_permissions(top(&others[0]), Permissions::from_mode(mode)).unwrap();
+            let first = Store::open(&here).unwrap();
+            assert_eq!(first.tidy().err(), blocked);
+            assert_eq!(fs::metadata(top(&others[0])).unwrap().mode() & 0o777, mode);
+        }
+        fs::set_permissions(top(&others[0]), Permissions::from_mode(0o700)).unwrap();
         untouched();
+        // The folder around it can have moved.
         let now = fs::canonicalize(top(&others[0])).unwrap();
+        assert!(now.ends_with("0"));
         fs::rename(now, theirs.join("0")).unwrap();
     }
     // It does as soon as the trial is over.

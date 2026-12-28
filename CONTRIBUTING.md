@@ -44,9 +44,9 @@ The demo check runs the release binary in a temporary home with an empty tool pa
 BENCH_TEST_BROWSER=google-chrome cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
 ```
 
-The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. The suite check derives the example suite and plans in Python and compares every record.
+The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. The suite check derives every record of the example suite and plans in Python and compares them.
 
-CI also runs `.venv/bin/python -I scripts/check-mutations.py`. This offline check puts known mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once and needs up to 2 GB in `/var/tmp`. Set `TMPDIR` to use another disk.
+CI also runs `.venv/bin/python -I scripts/check-mutations.py`. This offline check puts known mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test or check. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once and needs up to 2 GB in `/var/tmp`. Set `TMPDIR` to use another disk.
 
 ### Journal compatibility
 

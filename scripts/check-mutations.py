@@ -6,6 +6,7 @@ Works on throwaway copies of the sources. Every worker has its own copy."""
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -13,7 +14,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
 # Replace exactly one expression. Compilation failures and unrelated test
-# failures never count as a successful detection.
+# failures never count as a successful detection. The last field names a test
+# or a script in this folder.
 CASES = [
     ("environment", "device.rs", "now < self.last_ms || deadline <= now", "false",
      "device_reservations_and_checks_reject_expiry_and_clock_rollback"),
@@ -87,16 +89,22 @@ CASES = [
      "oracles_that_cannot_tell_edits_apart_are_rejected"),
     ("core", "suite/case.rs", '!failed("regression").is_some_and(caught)', "false",
      "oracles_that_cannot_tell_edits_apart_are_rejected"),
+    ("core", "suite/case.rs", "&& failed.is_subset(&guards)", "",
+     "oracles_that_cannot_tell_edits_apart_are_rejected"),
     ("core", "suite/case.rs", "runs.values().any(|run| run[0] != run[1])", "false",
      "driver_faults_never_become_evidence"),
     ("core", "suite/driver.rs", "if !complete {", "if false {",
      "driver_faults_never_become_evidence"),
-    ("core", "suite/driver.rs", "|| !matches!(self.call(base, queries, seed)?, Observation::Answers(_))", "",
+    ("core", "suite/driver.rs", "|| !alive(self.call(base, queries, seed)?)", "",
      "driver_faults_never_become_evidence"),
     ("core", "suite/driver.rs", "if self.size > MAX_JSON {", "if false {",
      "a_flood_of_answers_stops_before_it_fills_the_memory"),
     ("core", "suite/freeze.rs", "if driver.identity() == *self.identity {", "if true {",
      "evidence_from_another_driver_is_refused"),
+    ("core", "suite/case.rs", 'require(files.iter().all(marked), "canary")?;', "",
+     "imports_bind_every_byte_and_identifier"),
+    ("core", "suite/freeze.rs", "if stack.len() > MAX_STACK {", "if false {",
+     "an_oversized_stack_is_refused"),
     ("core", "suite/case.rs", 'require(patch.paths().all(allowed), "protected_path")?;', "",
      "imports_bind_every_byte_and_identifier"),
     ("core", "suite/case.rs", 'require(minimal && distinct, "redundant_edit")?;', "",
@@ -117,13 +125,25 @@ CASES = [
      "fields.insert(key, value); if false {", "only_strict_json_is_accepted"),
     ("core", "suite/strict.rs", "Ok(again) if again == *value =>", "Ok(_) =>",
      "typed_documents_have_exactly_one_shape"),
+    # Records have to name what they are about, even though the plan would still
+    # reopen without that. Only the independent derivation notices.
+    ("core", "suite/case.rs", '"control_id":control.id,"seed":seed', '"control_id":"noop","seed":seed',
+     "check-suite.py"),
+    ("core", "suite/freeze.rs", "&[&case.digest],", "&[],", "check-suite.py"),
+    ("core", "suite/freeze.rs", "&[&rejections, &index],", "&[&rejections],", "check-suite.py"),
+    ("core", "suite/plan.rs", "        for entry in &self.entries {",
+     "        for entry in self.entries.iter().rev() {", "check-suite.py"),
     # Profiles, exclusions and locked plans.
     ("core", "suite/profile.rs", "return Err(Refusal::Unreviewed(path.clone()));", "continue;",
      "component_documents_cannot_hide_or_smuggle_files"),
     ("core", "suite/profile.rs", 'Context::Runtime if documentation || owner.custom() => "runtime_file",', "",
      "component_documents_cannot_hide_or_smuggle_files"),
-    ("core", "suite/profile.rs", "if !matches!(classify(path), Some(Context::Agent | Context::Review)) {",
-     "if false {", "component_documents_cannot_hide_or_smuggle_files"),
+    ("core", "suite/profile.rs", "let known = matches!(classify(path), Some(Context::Agent | Context::Review));",
+     "let known = true;", "component_documents_cannot_hide_or_smuggle_files"),
+    ("core", "suite/profile.rs", "|| !text ||", "||", "component_documents_cannot_hide_or_smuggle_files"),
+    ("core", "suite/profile.rs", "|| file.exec()", "", "component_documents_cannot_hide_or_smuggle_files"),
+    ("core", "suite/profile.rs", "Tree::new(files.collect())?;", "drop(files);",
+     "component_documents_cannot_hide_or_smuggle_files"),
     ("core", "suite/profile.rs", "|| CREDENTIALS.contains(&name)", "",
      "component_documents_cannot_hide_or_smuggle_files"),
     ("core", "suite/plan.rs", "leak(&self.markers, components.home())", "None::<String>",
@@ -142,7 +162,13 @@ CASES = [
      "schedules_are_complete_and_balanced"),
     ("core", "suite/plan.rs", "if confirmed == self.digest {", "if true {",
      "a_consistent_forgery_does_not_survive_the_rebuild"),
-    ("core", "suite/freeze.rs", "if suite.digest == digest {", "if true {",
+    ("core", "suite/plan.rs", '"expected":request.expected,"primary":primary,', '"primary":primary,',
+     "a_plan_digest_covers_every_input"),
+    ("core", "suite/plan.rs", "plan.draft.objects.stored(&mut object)?;", "",
+     "a_locked_plan_reopens_from_its_digest_alone"),
+    ("core", "suite/freeze.rs", "suite.objects().stored(&mut object)?;", "",
+     "a_locked_plan_reopens_from_its_digest_alone"),
+    ("core", "suite/freeze.rs", "if suite.digest != digest {", "if false {",
      "a_consistent_forgery_does_not_survive_the_rebuild"),
     ("core", "suite/driver.rs", "call.request_digest == request(tree, queries, seed)", "true",
      "a_consistent_forgery_does_not_survive_the_rebuild"),
@@ -153,19 +179,36 @@ CASES = [
      "authored_folders_are_read_without_following_or_waiting_for_anything"),
     ("cli", "suite/mod.rs", "|| schema(&db)? != schema(&reference)?", "",
      "a_changed_store_is_refused"),
+    ("cli", "suite/mod.rs", "&& !same.exists(params![id, bytes])?", "&& false",
+     "a_changed_store_is_refused"),
+    ("cli", "suite/mod.rs", "if !known(&tx, kind, id)? {", "if false {",
+     "a_changed_store_is_refused"),
+    ("cli", "suite/mod.rs", "let token = Namespace::try_from(token).map_err(|_| Error::Storage)?;", "",
+     "a_changed_store_is_refused"),
+    ("cli", "suite/mod.rs", "if dir.join(NAME).symlink_metadata().is_ok() {", "if false {",
+     "a_store_deletes_nothing_that_it_did_not_create"),
+    ("cli", "suite/mod.rs", 'dir.join(format!("copies-{}", &*token))', 'dir.join("copies")',
+     "a_store_deletes_nothing_that_it_did_not_create"),
     ("cli", "suite/mod.rs", "clear(&copies)?;\n        folder(&copies)?;", "let _ = folder(&copies);",
      "trials_share_no_files_with_each_other_or_the_plan"),
-    ("cli", "suite/mod.rs", "let _ = fs::remove_dir_all(&self.path);", "",
+    ("cli", "suite/mod.rs", "let _ = clear(&self.path);", "",
+     "trials_share_no_files_with_each_other_or_the_plan"),
+    ("cli", "suite/mod.rs", "unlock(path)?;", "",
      "trials_share_no_files_with_each_other_or_the_plan"),
 ]
 
 
 def run(work, crate, test):
     package = "modernflowbench" if crate == "cli" else f"modernflowbench-{crate}"
+    command = ["cargo", "test", "--offline", "--locked", "-p", package, "--lib", test]
+    if test.endswith(".py"):
+        command = [sys.executable, "-I", f"scripts/{test}"]
     return subprocess.run(
-        ["cargo", "test", "--offline", "--locked", "-p", package, "--lib", test], cwd=work,
-        # Copies stay small without debug information.
-        env={**os.environ, "CARGO_TARGET_DIR": str(work / "target"), "CARGO_PROFILE_DEV_DEBUG": "0"},
+        command, cwd=work,
+        # Copies stay small without debug information. A test that fails can
+        # leave files behind, so its temporary folder is deleted with the copy.
+        env={**os.environ, "CARGO_TARGET_DIR": str(work / "target"), "CARGO_PROFILE_DEV_DEBUG": "0",
+             "TMPDIR": str(work / "tmp")},
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
     )
 
@@ -173,12 +216,13 @@ def run(work, crate, test):
 def prepare(base):
     """Copy the sources and require that every test passes without a mistake."""
     base.mkdir()
+    (base / "tmp").mkdir(mode=0o700)
     for filename in ["Cargo.toml", "Cargo.lock"]:
         shutil.copy(ROOT / filename, base)
-    for folder in ["crates", "plan"]:
+    for folder in ["crates", "plan", "scripts"]:
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)
-    for crate in ("cli", "core", "environment"):
-        baseline = run(base, crate, "")
+    for crate, test in [("cli", ""), ("core", ""), ("environment", ""), ("core", "check-suite.py")]:
+        baseline = run(base, crate, test)
         if baseline.returncode:
             raise RuntimeError(baseline.stdout)
 
@@ -194,7 +238,8 @@ def replay(work, cases):
         try:
             path.write_text(original.replace(old, new))
             result = run(work, crate, test)
-            if not result.returncode or f"::{test} ... FAILED" not in result.stdout:
+            sign = "\nAssertionError: " if test.endswith(".py") else f"::{test} ... FAILED"
+            if not result.returncode or sign not in result.stdout:
                 raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}")
             print(f"{test} caught the regression in {filename}")
         finally:

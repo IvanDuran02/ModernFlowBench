@@ -204,8 +204,7 @@ impl Store {
         stayed.then_some(()).ok_or(Error::Storage)?;
         let mut left = self.left.borrow_mut();
         while let Some(trial) = left.last() {
-            let stuck = |_| Error::Leftovers(shown.join(&trial.name));
-            trial.delete(copies).map_err(stuck)?;
+            trial.delete(copies)?;
             left.pop();
         }
         Ok(copies)
@@ -480,17 +479,22 @@ struct Trial {
 }
 
 impl Trial {
-    fn delete(&self, copies: &DirectoryLock) -> io::Result<()> {
-        empty(self.folder.folder(), &limit(MAX_DELETION))?;
+    fn delete(&self, copies: &DirectoryLock) -> Result<()> {
+        // People need the real path. A trial can be somewhere else by now.
+        let real = |folder: &DirectoryLock| fs::read_link(folder.path()).unwrap_or_default();
+        let stuck = |_| Error::Leftovers(real(&self.folder));
+        empty(self.folder.folder(), &limit(MAX_DELETION)).map_err(stuck)?;
         let path = copies.path().join(&self.name);
-        if is_at(self.folder.folder(), &path) {
-            return fs::remove_dir(path);
-        }
-        // Something else in its place does not belong to this trial.
-        match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            found => found.and(Err(io::ErrorKind::AlreadyExists.into())),
-        }
+        let deleted = if is_at(self.folder.folder(), &path) {
+            fs::remove_dir(path)
+        } else {
+            // Something else in its place does not belong to this trial.
+            match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                found => found.and(Err(io::ErrorKind::AlreadyExists.into())),
+            }
+        };
+        deleted.map_err(|_| Error::Leftovers(real(copies).join(&self.name)))
     }
 }
 

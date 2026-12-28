@@ -665,6 +665,17 @@ fn a_store_only_deletes_its_own_trials() {
     drop(others);
     assert_eq!(first.tidy(), Ok(()));
     assert!(empty(&mine));
+
+    // Leftovers are reported where they are now.
+    let trial = first.copy(start).unwrap();
+    let used = DirectoryLock::new(File::open(trial.source()).unwrap()).unwrap();
+    let away = scratch.0.join("moved");
+    fs::rename(fs::canonicalize(top(&trial)).unwrap(), &away).unwrap();
+    drop(trial);
+    assert_eq!(first.tidy(), Err(Error::Leftovers(away.clone())));
+    drop(used);
+    assert_eq!(first.tidy(), Ok(()));
+    assert!(empty(&away));
 }
 
 #[test]

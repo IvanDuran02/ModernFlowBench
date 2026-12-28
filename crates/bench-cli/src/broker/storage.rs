@@ -18,10 +18,27 @@ pub(super) struct Store {
     pub db: Connection,
     pub epoch: i64,
     pub boot: String,
-    _lock: File,
+    // Drop after SQLite has closed.
+    _lock: DirectoryLock,
 }
 
-fn lock(dir: &Path) -> Result<File> {
+struct DirectoryLock {
+    handle: File,
+    owner: u32,
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // Concurrent process creation can duplicate the descriptor until exec.
+        // Release the flock explicitly on every owner exit path, including
+        // failed migration. An inherited copy must never unlock its parent.
+        if self.owner == std::process::id() {
+            let _ = flock(&self.handle, FlockOperation::Unlock);
+        }
+    }
+}
+
+fn lock(dir: &Path) -> Result<DirectoryLock> {
     let uid = rustix::process::geteuid().as_raw();
     if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
         return Err(Error::Storage);
@@ -37,8 +54,14 @@ fn lock(dir: &Path) -> Result<File> {
         }
     }
     let handle = File::open(dir)?;
-    flock(&handle, FlockOperation::NonBlockingLockExclusive).map_err(|_| Error::Busy)?;
-    Ok(handle)
+    flock(&handle, FlockOperation::NonBlockingLockExclusive).map_err(|e| match e {
+        rustix::io::Errno::AGAIN => Error::Busy,
+        _ => Error::Storage,
+    })?;
+    Ok(DirectoryLock {
+        handle,
+        owner: std::process::id(),
+    })
 }
 
 fn connect(path: &Path) -> Result<Connection> {
@@ -198,4 +221,18 @@ impl Store {
             _lock: handle,
         })
     }
+}
+
+#[test]
+fn lock_ends_with_guard_even_if_a_child_still_holds_a_descriptor() {
+    let dir = super::tests::Scratch::new();
+    let owner = lock(&dir.0).unwrap();
+    // Model an unrelated concurrent spawn between fork and close-on-exec.
+    let inherited = owner.handle.try_clone().unwrap();
+    assert!(matches!(lock(&dir.0), Err(Error::Busy)));
+    drop(owner);
+    let successor = lock(&dir.0).unwrap();
+    drop(inherited);
+    assert!(matches!(lock(&dir.0), Err(Error::Busy)));
+    drop(successor);
 }

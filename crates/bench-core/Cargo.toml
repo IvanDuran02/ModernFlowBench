@@ -1,11 +1,11 @@
 [package]
-name = "modusbench-core"
+name = "modernflowbench-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Domain types for the ModusBench workflow benchmark"
+description = "Domain types for the ModernFlowBench workflow benchmark"
 
 [lints]
 workspace = true

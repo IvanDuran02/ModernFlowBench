@@ -1,4 +1,4 @@
-//! Domain types for ModusBench. See the M0 data contract for scoring rules.
+//! Domain types for ModernFlowBench. See the M0 data contract for scoring rules.
 
 /// Terminal state of one scheduled cell, regardless of infrastructure retries.
 ///

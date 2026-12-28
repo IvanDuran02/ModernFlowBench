@@ -1094,6 +1094,41 @@ fn throttle_from_another_boot_is_permanent_for_that_window() {
         },
         ..t
     };
-    assert_eq!(reserve(&b, next).err(), Some(Error::Denied));
+    assert_eq!(reserve(&b, next).err(), Some(Error::NewWindowRequired));
     assert_eq!(b.calls(), Ok(0));
+}
+
+#[test]
+fn only_like_units_can_exceed_a_request_cap() {
+    use DisputeReason::{OverCap, WrongBasisOrUnits};
+    for (billing, observed, reason) in [
+        (Billing::Subscription, Charge::Included(999), OverCap),
+        (Billing::Api, Charge::Billed(999), OverCap),
+        (Billing::Subscription, Charge::Billed(1), WrongBasisOrUnits),
+        (
+            Billing::Subscription,
+            Charge::Billed(999),
+            WrongBasisOrUnits,
+        ),
+        (Billing::Api, Charge::Included(999), WrongBasisOrUnits),
+    ] {
+        let mut t = terms();
+        t.scope.route.billing = billing;
+        let (_dir, b) = start(t);
+        let lease = reserve(&b, t).unwrap();
+        let req = request(t, 1, 50);
+        assert_eq!(b.infer(&lease, req, LOST), Err(Error::Uncertain));
+        assert_eq!(
+            b.reconcile(evidence(req, 1, observed)),
+            Err(Error::Quarantined)
+        );
+        let dispute = b.dispute(req.operation(), 0).unwrap().unwrap();
+        assert_eq!(dispute.reasons, [reason]);
+        assert_eq!(dispute.observations, [observed]);
+        assert_eq!(
+            b.infer(&lease, request(t, 2, 1), LOST),
+            Err(Error::Quarantined)
+        );
+        assert_eq!(b.calls(), Ok(1));
+    }
 }

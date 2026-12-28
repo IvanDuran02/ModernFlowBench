@@ -29,6 +29,7 @@ pub enum Error {
     Uncertain,
     Quarantined,
     Throttled(i64),
+    NewWindowRequired,
 }
 impl From<rusqlite::Error> for Error {
     fn from(_: rusqlite::Error) -> Self {

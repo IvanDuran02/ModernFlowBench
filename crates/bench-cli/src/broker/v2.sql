@@ -6,13 +6,22 @@ ALTER TABLE receipt ADD COLUMN units INTEGER NOT NULL CHECK (units >= 0);
 
 DROP VIEW unresolved;
 DROP VIEW settlement;
+DROP VIEW quarantine;
 ALTER TABLE lease ADD COLUMN max_calls INTEGER NOT NULL CHECK (max_calls > 0);
 CREATE VIEW blocked AS
-    SELECT * FROM quarantine
+    -- Only compare amounts in the same unit. The v1 USD-only comparison
+    -- could not describe included usage and treated any bill as an overrun.
+    SELECT operation, 'over_cap' AS reason FROM receipt JOIN dispatch USING (operation)
+    WHERE units > max_units AND ((basis = 'subscription' AND mode = 'subscription')
+        OR (basis = 'billed' AND mode = 'api'))
+    UNION ALL
+    SELECT operation, 'conflict' FROM receipt GROUP BY operation HAVING count(*) > 1
+    UNION ALL
+    SELECT DISTINCT operation, 'reused_receipt' FROM receipt WHERE receipt_key IN
+        (SELECT receipt_key FROM receipt GROUP BY receipt_key HAVING count(DISTINCT operation) > 1)
     UNION ALL
     SELECT operation, 'wrong_basis_or_units' FROM receipt JOIN dispatch USING (operation)
-    WHERE units > max_units OR
-          (basis = 'subscription' AND mode <> 'subscription') OR
+    WHERE (basis = 'subscription' AND mode <> 'subscription') OR
           (basis = 'billed' AND (mode <> 'api' OR usd_micros <> units)) OR
           (basis = 'unsent' AND units <> 0);
 CREATE VIEW settlement AS

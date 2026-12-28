@@ -85,7 +85,7 @@ fn check_pool(
         .optional()?
     {
         if prior != boot {
-            return Err(Error::Denied);
+            return Err(Error::NewWindowRequired);
         }
         if now < until {
             return Err(Error::Throttled(until));

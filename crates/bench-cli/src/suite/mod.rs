@@ -192,7 +192,7 @@ impl Store {
             let stuck = || Error::Leftovers(shown.clone());
             let copies = unlock(self.lock.folder(), COPIES).ok().flatten();
             let copies = copies.ok_or_else(stuck)?;
-            recover(&copies)?;
+            recover(&copies, &limit(MAX_DELETION))?;
             let _ = self.copies.set(copies);
         }
         let copies = self.copies.get().ok_or(Error::Storage)?;
@@ -333,18 +333,17 @@ fn folder(path: &Path) -> io::Result<()> {
 
 /// Delete the trials that a crash left. Anything else stays as it is, such as a
 /// store that someone moved in here. This fails and names one of these.
-fn recover(copies: &DirectoryLock) -> Result<()> {
+fn recover(copies: &DirectoryLock, in_time: &impl Fn() -> io::Result<()>) -> Result<()> {
     let place = real(copies);
     let stuck = |_| Error::Leftovers(place.clone());
     // This only works if the folder is empty.
     let _ = fs::remove_dir(copies.path().join(NEW));
-    let in_time = limit(MAX_DELETION);
     loop {
         let (mut other, mut deleted) = (None, false);
-        for name in names(copies.folder(), &in_time).map_err(stuck)? {
+        for name in names(copies.folder(), in_time).map_err(stuck)? {
             let name = name.map_err(stuck)?;
             if let Some(trial) = Trial::find(copies, &name) {
-                trial.delete(copies, &in_time)?;
+                trial.delete(copies, in_time)?;
                 deleted = true;
             } else {
                 other = Some(place.join(OsStr::from_bytes(name.to_bytes())));

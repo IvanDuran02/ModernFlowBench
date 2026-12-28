@@ -559,6 +559,13 @@ fn a_deletion_ends_while_someone_keeps_adding_files() {
     empty(&root, &limit(MAX_DELETION)).unwrap();
     assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
 
+    // Looking for old trials ends too. It names the folder, because it could not
+    // read what is in there.
+    fs::write(scratch.0.join("other"), "").unwrap();
+    let copies = storage::lock(&scratch.0).unwrap();
+    let found = recover(&copies, &limit(Duration::ZERO)).unwrap_err();
+    assert_eq!(found, Error::Leftovers(real(&copies)));
+
     // Someone can also take all the names that a deletion wants to use.
     for name in ["1", "2", "nested"] {
         fs::create_dir(scratch.0.join(name)).unwrap();

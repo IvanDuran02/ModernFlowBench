@@ -438,8 +438,10 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
     fs::create_dir(&path).unwrap();
     drop(stuck);
     let blocked = Some(Error::Leftovers(path.clone()));
+    assert_eq!(store.tidy().err(), blocked);
     assert_eq!(store.copy(&start(&plan, "bare")).err(), blocked);
     fs::remove_dir(&path).unwrap();
+    assert_eq!(store.tidy(), Ok(()));
     assert!(store.copy(&start(&plan, "bare")).is_ok());
     assert_eq!(
         files(other.source()),

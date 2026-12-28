@@ -175,6 +175,12 @@ impl Store {
         Ok(store)
     }
 
+    /// Try again to delete what earlier trials left, and report what remains.
+    /// Dropping a trial cannot report a failure, so call this after the last.
+    pub fn tidy(&self) -> Result<()> {
+        self.stayed()?;
+        self.copies().map(drop)
+    }
     /// Working space without anything that earlier trials left. Current ones
     /// are not affected.
     fn copies(&self) -> Result<&DirectoryLock> {
@@ -438,7 +444,7 @@ impl TrialFiles<'_> {
 }
 impl Drop for TrialFiles<'_> {
     fn drop(&mut self) {
-        // The next copy tries again, and reports it if that fails as well.
+        // `tidy` and the next copy try again, and report it if that fails.
         let copies = self.store.copies.get();
         if !copies.is_some_and(|copies| self.trial.delete(copies).is_ok()) {
             self.store.left.borrow_mut().push(self.trial.clone());

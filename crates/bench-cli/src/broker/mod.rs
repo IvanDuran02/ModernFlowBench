@@ -50,10 +50,10 @@ impl Id {
     pub fn of(input: &[u8]) -> Self {
         Self(Sha256::digest(input).into())
     }
-    fn bind(value: impl Serialize) -> Self {
+    pub(crate) fn bind(value: impl Serialize) -> Self {
         Self::of(&serde_json::to_vec(&value).expect("fixed broker record"))
     }
-    fn hex(self) -> String {
+    pub(crate) fn hex(self) -> String {
         use std::fmt::Write;
         self.0.iter().fold(String::with_capacity(64), |mut s, b| {
             write!(&mut s, "{b:02x}").unwrap();
@@ -370,6 +370,17 @@ impl Broker {
         let now = s.now();
         s.store.reserve(terms, now, consent.login)
     }
+    /// For the controller that exclusively holds the lease. Login changes
+    /// revoke all leases even when no further inference request is made.
+    pub(crate) fn validate_lease(&self, lease: &Lease) -> Result<()> {
+        let s = self.state()?;
+        if Some(lease.login) != s.login {
+            return Err(Error::Revoked);
+        }
+        s.check(lease.terms, 1)?;
+        s.store.validate_lease(lease, s.now())
+    }
+
     pub fn revoke(&self, lease: &Lease) -> Result<()> {
         self.state()?.store.revoke(Some(lease.id))
     }

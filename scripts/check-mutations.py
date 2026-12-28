@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the demo and broker audit regressions in a throwaway workspace."""
+"""Replay the demo, broker and adapter audit regressions in a throwaway workspace."""
 
 import os
 import shutil
@@ -11,6 +11,18 @@ ROOT = Path(__file__).resolve().parents[1]
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection.
 CASES = [
+    ("cli", "adapters/mod.rs", "self.blocked || self.awaiting_trace", "self.blocked",
+     "missing_or_malformed_codex_trace_prevents_next_launch"),
+    ("cli", "adapters/mod.rs", "!self.plan.threads.insert(thread.hex())", "false",
+     "failed_attempts_consume_their_thread"),
+    ("cli", "adapters/mod.rs", "if observation.is_err()", "if false",
+     "release_drift_blocks_plan_even_on_signout"),
+    ("cli", "adapters/selection.rs", "self.challenge != challenge", "false",
+     "precedence_binding_expiry_and_replay"),
+    ("cli", "adapters/mod.rs", "evidence.fresh != Support::Supported", "false",
+     "capability_and_binding_refusals_precede_dispatch"),
+    ("cli", "adapters/mod.rs", "if !output.metadata_warning", "if true",
+     "terminal_warning_and_reuse_block_identity"),
     ("cli", "lib.rs", 'verdict["drift"] == "matched"', "true", "matrix_hole"),
     ("cli", "lib.rs", 'if incomplete {3}else{0}', "0", "matrix_hole"),
     ("cli", "lib.rs", 'row["usage"]["cost_usd_micros"]["value"].as_u64()',

@@ -1,6 +1,6 @@
 # ModernFlowBench roadmap
 
-**M2.2 · Offline broker.** The [feasibility record](feasibility.md) selects a provisional broker and dedicated VM. The [preflight CLI](../preflight.md) and M1.1 demo run offline. The [synthetic broker](../broker.md) implements consent, provider reservations, dispatch and reconciliation in a private runner ledger. Live accounts, installation, project execution and verified T3 selection remain closed.
+**M2.3 · Offline adapters.** The [adapter contracts](../adapters.md) exercise simulated launcher imports, generic executable v1 and Codex with synthetic provider evidence. The [feasibility record](feasibility.md) selects a provisional broker and dedicated VM. The [preflight CLI](../preflight.md) and M1.1 demo run offline. The [synthetic broker](../broker.md) implements consent, provider reservations, dispatch and reconciliation in a private runner ledger. Live accounts, installation, project execution and verified T3 selection remain closed.
 
 The goal is to answer a practical question on a developer's own project. Does their usual coding setup deliver more correct changes for the time, money, quota and hardware it consumes? Start with one selected setup and a small, reproducible comparison. Show any missing evidence before suggesting a workflow change.
 

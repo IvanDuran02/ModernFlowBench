@@ -1,6 +1,6 @@
 # Contributing to ModernFlowBench
 
-M2 adds local preflight and a [synthetic provider broker](docs/broker.md) to the trusted offline demo. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](docs/roadmap/README.md) for later work. See [preflight](docs/preflight.md) for current capabilities.
+M2 adds local preflight, a [synthetic provider broker](docs/broker.md) and [offline adapters](docs/adapters.md) to the trusted offline demo. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](docs/roadmap/README.md) for later work. See [preflight](docs/preflight.md) for current capabilities.
 
 ## Development setup
 
@@ -43,7 +43,7 @@ The demo check runs the release binary in a temporary home with an empty tool pa
 BENCH_TEST_BROWSER=google-chrome cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
 ```
 
-The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. CI also runs `.venv/bin/python -I scripts/check-mutations.py`. This offline check builds temporary copies and introduces six demo bugs and seven broker bugs one at a time. Each one must compile and fail its designated test. When changing those expressions, update the corresponding mutation in the same PR.
+The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. CI also runs `.venv/bin/python -I scripts/check-mutations.py`. This offline check builds temporary copies and introduces six demo bugs, seven broker bugs and six adapter bugs one at a time. Each one must compile and fail its designated test. When changing those expressions, update the corresponding mutation in the same PR.
 
 ### Journal compatibility
 

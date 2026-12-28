@@ -94,7 +94,42 @@ fn check_pool(
     Ok(())
 }
 
+fn check_active(db: &Connection, lease: &Lease, now: i64, boot: &str, epoch: i64) -> Result<()> {
+    let active = db
+        .prepare(
+            "SELECT 1 FROM lease JOIN coordinator USING(epoch)
+            WHERE id=? AND revoked=0 AND boot_id=? AND deadline_boot_ms>?
+            AND grant_digest=? AND epoch=?",
+        )?
+        .exists(params![
+            lease.id.hex(),
+            boot,
+            now,
+            Id::bind(lease.terms).hex(),
+            epoch
+        ])?;
+    if !active {
+        return Err(Error::Revoked);
+    }
+    Ok(())
+}
+
 impl Store {
+    pub(super) fn validate_lease(&self, lease: &Lease, now: i64) -> Result<()> {
+        check_active(&self.db, lease, now, &self.boot, self.epoch)?;
+        for (pool, limit) in lease.terms.pools() {
+            check_pool(
+                &self.db,
+                &pool,
+                lease.terms.scope.route.billing.unit(),
+                limit,
+                now,
+                &self.boot,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn reserve(&mut self, t: Terms, now: i64, login: Id) -> Result<Lease> {
         if t.allowance <= 0 || t.max_calls <= 0 || t.plan_limit <= 0 || t.account_limit <= 0 {
             return Err(Error::Unenforceable);
@@ -194,16 +229,7 @@ impl Store {
         let key = lease.id.hex();
         let op = request.operation().hex();
         let billing = t.scope.route.billing;
-        let active = tx
-            .prepare(
-                "SELECT 1 FROM lease JOIN coordinator USING(epoch)
-            WHERE id=? AND revoked=0 AND boot_id=? AND deadline_boot_ms>?
-            AND grant_digest=? AND epoch=?",
-            )?
-            .exists(params![key, self.boot, now, Id::bind(t).hex(), self.epoch])?;
-        if !active {
-            return Err(Error::Revoked);
-        }
+        check_active(&tx, lease, now, &self.boot, self.epoch)?;
         if tx
             .prepare("SELECT 1 FROM dispatch WHERE operation=?")?
             .exists([&op])?

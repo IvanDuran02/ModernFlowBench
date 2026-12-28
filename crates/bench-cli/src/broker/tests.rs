@@ -1132,3 +1132,5 @@ fn only_like_units_can_exceed_a_request_cap() {
         assert_eq!(b.calls(), Ok(1));
     }
 }
+
+mod adapters;

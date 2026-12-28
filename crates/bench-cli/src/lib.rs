@@ -1,4 +1,5 @@
 //! Single-worker offline controller for the pinned inventory benchmark.
+pub mod adapters;
 pub mod broker;
 mod ids;
 use ids::Namespace;

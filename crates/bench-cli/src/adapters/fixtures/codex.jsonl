@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"fixture-1"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Fallback metadata","severity":"warning"}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"fixture complete"}}
+{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":2,"cache_write_input_tokens":1,"output_tokens":4,"reasoning_output_tokens":1}}

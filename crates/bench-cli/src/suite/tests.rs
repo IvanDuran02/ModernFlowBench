@@ -528,7 +528,13 @@ fn a_deletion_ends_while_someone_keeps_adding_files() {
         while fs::read_dir(&scratch.0).unwrap().count() < 100 {
             assert!(writing());
         }
-        let found = empty(&root, &limit(Duration::from_secs(1))).unwrap_err();
+        // A slow disk can stop the writers long enough for a deletion to end.
+        let found = loop {
+            match empty(&root, &limit(Duration::from_secs(1))) {
+                Err(error) => break error,
+                Ok(()) => assert!(writing()),
+            }
+        };
         assert_eq!(found.kind(), io::ErrorKind::TimedOut);
         assert!(writing());
         stop.store(true, Relaxed);

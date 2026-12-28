@@ -280,7 +280,11 @@ impl Store {
         let name = self.next.replace(self.next.get() + 1).to_string();
         let path = copies.path().join(&name);
         folder(&path)?;
-        let folder = unlock(copies.folder(), &name)?.ok_or(Error::Storage)?;
+        let Ok(Some(folder)) = unlock(copies.folder(), &name) else {
+            // Nothing else knows about this folder yet.
+            let _ = fs::remove_dir(path);
+            return Err(Error::Storage);
+        };
         let path = folder.path();
         let folder = Rc::new(folder);
         let trial = Trial { name, folder };

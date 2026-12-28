@@ -4,7 +4,10 @@ use modernflowbench_core::suite::{
     Draft,
     fixture::{Fixture, Parcel, SEED, request},
 };
-use rustix::fs::{FlockOperation, fchmod, flock, mkdirat};
+use rustix::{
+    fs::{FlockOperation, fchmod, flock, mkdirat},
+    process::{Resource, Rlimit, setrlimit},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::symlink,
@@ -611,6 +614,39 @@ fn nothing_else_can_pose_as_a_file_of_the_database() {
     let mut store = Store::open(&folder).unwrap();
     assert_eq!(store.save_plan(&plan), Ok(()));
     assert!(store.plan(&digest).is_ok());
+}
+
+#[test]
+fn a_copy_that_runs_out_of_handles_leaves_nothing_behind() {
+    // The limit belongs to a process, so this needs one of its own.
+    const CHILD: &str = "MFB_TEST_HANDLES";
+    if std::env::var_os(CHILD).is_none() {
+        let name = "suite::tests::a_copy_that_runs_out_of_handles_leaves_nothing_behind";
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        let output = child.args(["--exact", name]).env(CHILD, "1").output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    let scratch = Scratch::new();
+    let folder = scratch.0.join("suites");
+    let store = Store::create(&folder).unwrap();
+    let plan = plan();
+    let start = plan.start("portable_current").unwrap();
+    let (current, maximum) = (Some(64), Some(64));
+    setrlimit(Resource::Nofile, Rlimit { current, maximum }).unwrap();
+    let copied = |free: usize| {
+        let more = || File::open("/dev/null").ok();
+        let mut taken: Vec<_> = std::iter::from_fn(more).collect();
+        taken.truncate(taken.len() - free);
+        let copied = store.copy(start).is_ok();
+        drop(taken);
+        assert_eq!(store.tidy(), Ok(()), "{free}");
+        assert_eq!(fs::read_dir(folder.join("copies")).unwrap().count(), 0);
+        copied
+    };
+    assert!(!copied(0));
+    assert!((1..20).any(copied));
 }
 
 #[test]

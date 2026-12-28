@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the M1 audit's regressions in a throwaway workspace."""
+"""Replay the demo and broker audit regressions in a throwaway workspace."""
 
 import os
 import shutil
@@ -20,6 +20,20 @@ CASES = [
      "true", "forged_frozen"),
     ("core", "inventory.rs", 'if run(&original, driver.unchanged).is_some() {',
      "if false {", "same_missing_report"),
+    ("cli", "broker/mod.rs", ".min(request.request_cap)", "",
+     "issuer_caps_each_call_even_when_all_replies_are_lost"),
+    ("cli", "broker/mod.rs", "if let Err(error) = s.check(lease.terms, request.request_cap)",
+     "if let Err(error) = Ok::<(),Error>(())", "expiry_during_commit_records_unsent_before_any_call"),
+    ("cli", "broker/ledger.rs", "if prior != boot", "if false",
+     "throttle_from_another_boot_is_permanent_for_that_window"),
+    ("cli", "broker/ledger.rs", "AND ceiling=?", "AND ?>0",
+     "changing_either_pool_ceiling_is_denied"),
+    ("cli", "broker/mod.rs", "|| old.window != next.window", "",
+     "changed_window_on_refresh_fences_existing_lease"),
+    ("cli", "broker/mod.rs", "s.store.revoke(None)?;", "",
+     "drift_is_durable_before_another_login"),
+    ("cli", "broker/mod.rs", "|| t.settle_by_boot_ms < t.deadline_boot_ms", "",
+     "settlement_cannot_precede_dispatch_deadline"),
 ]
 
 

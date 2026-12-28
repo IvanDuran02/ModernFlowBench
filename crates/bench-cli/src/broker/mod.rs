@@ -1,0 +1,435 @@
+//! M2.2 trusted controller API, limited to a synthetic provider. No credentials,
+//! executable paths, arbitrary messages, network calls or CLI authority.
+//! The supervisor owns the broker, the account observations and the consent UI.
+//! A worker may request only a scoped inference through its supervisor.
+mod ledger;
+mod storage;
+
+pub use ledger::{Dispute, DisputeReason, Entry, Status};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    io::Read,
+    path::Path,
+    sync::{Mutex, MutexGuard},
+};
+use storage::{Access, Store};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Storage,
+    Version,
+    Busy,
+    Denied,
+    Expired,
+    Revoked,
+    Unenforceable,
+    Exhausted,
+    Duplicate,
+    Uncertain,
+    Quarantined,
+    Throttled(i64),
+    NewWindowRequired,
+}
+impl From<rusqlite::Error> for Error {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Storage
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(_: std::io::Error) -> Self {
+        Self::Storage
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Opaque reference to non-secret metadata. Never derive one from an access token.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Debug)]
+pub struct Id([u8; 32]);
+impl Id {
+    pub fn of(input: &[u8]) -> Self {
+        Self(Sha256::digest(input).into())
+    }
+    fn bind(value: impl Serialize) -> Self {
+        Self::of(&serde_json::to_vec(&value).expect("fixed broker record"))
+    }
+    fn hex(self) -> String {
+        use std::fmt::Write;
+        self.0.iter().fold(String::with_capacity(64), |mut s, b| {
+            write!(&mut s, "{b:02x}").unwrap();
+            s
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Debug)]
+pub enum Billing {
+    Api,
+    Subscription,
+}
+impl Billing {
+    fn mode(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::Subscription => "subscription",
+        }
+    }
+    fn unit(self) -> &'static str {
+        match self {
+            Self::Api => "usd_micros",
+            Self::Subscription => "allowance",
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Route {
+    pub provider: Id,
+    pub account: Id,
+    pub destination: Id,
+    pub harness_build: Id,
+    pub model_controls: Id,
+    pub billing: Billing,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Purpose {
+    Authoring,
+    Pilot,
+    Evaluation,
+}
+
+/// All fields are pinned by the trusted planner, outside the checkout.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Scope {
+    pub principal: Id,
+    pub plan: Id,
+    pub attempt: Id,
+    pub data: Id,
+    pub purpose: Purpose,
+    pub route: Route,
+}
+
+/// Limits are integer USD millionths for API routes, quota units otherwise.
+/// Account windows come from the simulated issuer, never from a worker.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Terms {
+    pub scope: Scope,
+    pub window: Id,
+    pub plan_limit: i64,
+    pub account_limit: i64,
+    pub allowance: i64,
+    pub max_calls: i64,
+    pub deadline_boot_ms: i64,
+    /// Last possible settlement under the simulated issuer contract.
+    pub settle_by_boot_ms: i64,
+}
+
+/// Separate decisions, with no grant for installing tools or publishing.
+pub struct Consent {
+    terms: Terms,
+    login: Id,
+}
+
+/// The issuer promises to enforce the exact cap on each request through
+/// settlement. The maxima below are the largest caps it can accept.
+#[derive(Clone, Copy)]
+pub enum Enforcement {
+    IncludedOnly { max_enforceable_request_units: i64 },
+    Metered { max_enforceable_request_micros: i64 },
+}
+#[derive(Clone, Copy)]
+pub struct Session {
+    pub route: Route,
+    pub window: Id,
+    pub expires_boot_ms: i64,
+    pub proof: Option<Enforcement>,
+    pub guaranteed_through_ms: i64,
+}
+
+pub struct Lease {
+    login: Id,
+    id: Id,
+    terms: Terms,
+}
+
+/// Trusted synthetic provider outcomes. Only the trusted simulator can
+/// supply evidence. The worker channel has no receipt or auth operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Charge {
+    Billed(i64),
+    Included(i64),
+    ProvenUnsent,
+}
+#[derive(Clone, Copy)]
+pub struct Receipt {
+    pub operation: Id,
+    pub route: Route,
+    pub provider_key: Id,
+    pub charge: Charge,
+}
+pub enum Simulated {
+    /// Synthetic demand before the issuer applies the request cap.
+    Demand {
+        provider_key: Id,
+        units: u64,
+    },
+    /// Apply the same capped demand, then drop the reply.
+    Lost {
+        units: u64,
+    },
+    Throttled {
+        retry_at_boot_ms: i64,
+    },
+}
+#[derive(Clone, Copy)]
+pub struct Request {
+    pub scope: Scope,
+    pub request: Id,
+    /// Positive request-specific hard limit in the route's native units.
+    pub request_cap: i64,
+}
+impl Request {
+    pub fn operation(&self) -> Id {
+        Id::bind(("infer", self.scope.attempt, self.request))
+    }
+}
+
+#[derive(Default)]
+struct FakeProvider {
+    calls: u64,
+    #[cfg(test)]
+    consumed: u128,
+}
+
+impl FakeProvider {
+    fn send(&mut self, request: Request, simulation: Simulated) -> Result<Receipt> {
+        self.calls += 1;
+        let (key, demand) = match simulation {
+            Simulated::Demand {
+                provider_key,
+                units,
+            } => (Some(provider_key), units),
+            Simulated::Lost { units } => (None, units),
+            Simulated::Throttled { retry_at_boot_ms } => {
+                return Err(Error::Throttled(retry_at_boot_ms));
+            }
+        };
+        let units = i64::try_from(demand)
+            .unwrap_or(i64::MAX)
+            .min(request.request_cap);
+        #[cfg(test)]
+        {
+            self.consumed += units as u128;
+        }
+        let charge = match request.scope.route.billing {
+            Billing::Api => Charge::Billed(units),
+            Billing::Subscription => Charge::Included(units),
+        };
+        Ok(Receipt {
+            operation: request.operation(),
+            route: request.scope.route,
+            provider_key: key.ok_or(Error::Uncertain)?,
+            charge,
+        })
+    }
+}
+
+struct State {
+    store: Store,
+    session: Option<Session>,
+    login: Option<Id>,
+    provider: FakeProvider,
+    #[cfg(test)]
+    after_commit: Option<i64>,
+    #[cfg(test)]
+    time: Option<i64>,
+}
+impl State {
+    fn now(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(now) = self.time {
+            return now;
+        }
+        boot_ms()
+    }
+
+    fn check(&self, t: Terms, bound: i64) -> Result<()> {
+        let now = self.now();
+        let session = self.session.ok_or(Error::Denied)?;
+        if t.scope.route != session.route || t.window != session.window {
+            return Err(Error::Denied);
+        }
+        if now >= t.deadline_boot_ms || now >= session.expires_boot_ms {
+            return Err(Error::Expired);
+        }
+        if bound <= 0
+            || t.settle_by_boot_ms < t.deadline_boot_ms
+            || session.guaranteed_through_ms < t.settle_by_boot_ms
+        {
+            return Err(Error::Unenforceable);
+        }
+        match (session.route.billing, session.proof) {
+            (
+                Billing::Subscription,
+                Some(Enforcement::IncludedOnly {
+                    max_enforceable_request_units,
+                }),
+            ) if bound <= max_enforceable_request_units => Ok(()),
+            (
+                Billing::Api,
+                Some(Enforcement::Metered {
+                    max_enforceable_request_micros,
+                }),
+            ) if bound <= max_enforceable_request_micros => Ok(()),
+            _ => Err(Error::Unenforceable),
+        }
+    }
+}
+
+/// Linux suspend-aware clock. Never supplied by the worker.
+pub fn boot_ms() -> i64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    t.tv_sec * 1000 + t.tv_nsec / 1_000_000
+}
+
+/// Share one broker across controllers. The private local directory is
+/// provisioned by the trusted coordinator and never mounted into a job.
+pub struct Broker(Mutex<State>);
+impl Broker {
+    pub fn create(dir: &Path, runner: Id) -> Result<Self> {
+        Self::start(dir, runner, Access::New)
+    }
+    pub fn resume(dir: &Path, runner: Id) -> Result<Self> {
+        Self::start(dir, runner, Access::Resume)
+    }
+    pub fn migrate_empty_v1(dir: &Path, runner: Id) -> Result<Self> {
+        Self::start(dir, runner, Access::Migrate)
+    }
+    fn start(dir: &Path, runner: Id, access: Access) -> Result<Self> {
+        Ok(Self(Mutex::new(State {
+            store: Store::start(dir, runner, access)?,
+            session: None,
+            login: None,
+            provider: FakeProvider::default(),
+            #[cfg(test)]
+            after_commit: None,
+            #[cfg(test)]
+            time: None,
+        })))
+    }
+    fn state(&self) -> Result<MutexGuard<'_, State>> {
+        self.0.lock().map_err(|_| Error::Storage)
+    }
+
+    /// Only the trusted synthetic account owner may establish this binding.
+    pub fn sign_in(&self, session: Session) -> Result<()> {
+        let mut s = self.state()?;
+        if s.session.is_some() {
+            return Err(Error::Denied);
+        }
+        let mut nonce = [0; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        s.login = Some(Id(nonce));
+        s.session = Some(session);
+        Ok(())
+    }
+    pub fn refresh(&self, next: Session) -> Result<()> {
+        let mut s = self.state()?;
+        let old = s.session.ok_or(Error::Denied)?;
+        if old.route != next.route || old.window != next.window {
+            s.login = None;
+            s.session = None;
+            s.store.revoke(None)?;
+            return Err(Error::Denied);
+        }
+        s.session = Some(next);
+        Ok(())
+    }
+    pub fn sign_out(&self) -> Result<()> {
+        let mut s = self.state()?;
+        s.login = None;
+        s.session = None;
+        s.store.revoke(None)
+    }
+    pub fn approve(&self, terms: Terms, disclose: bool, consume: bool) -> Result<Consent> {
+        if !disclose || !consume {
+            return Err(Error::Denied);
+        }
+        let s = self.state()?;
+        s.check(terms, 1)?;
+        Ok(Consent {
+            terms,
+            login: s.login.ok_or(Error::Denied)?,
+        })
+    }
+    pub fn reserve(&self, terms: Terms, consent: Consent) -> Result<Lease> {
+        let mut s = self.state()?;
+        if terms != consent.terms || Some(consent.login) != s.login {
+            return Err(Error::Denied);
+        }
+        s.check(terms, 1)?;
+        let now = s.now();
+        s.store.reserve(terms, now, consent.login)
+    }
+    pub fn revoke(&self, lease: &Lease) -> Result<()> {
+        self.state()?.store.revoke(Some(lease.id))
+    }
+    /// The only send path. Commit the full intent before the fake service
+    /// observes a request. Never retry the send from a receipt or on resume.
+    pub fn infer(&self, lease: &Lease, request: Request, response: Simulated) -> Result<Charge> {
+        let mut s = self.state()?;
+        if Some(lease.login) != s.login {
+            return Err(Error::Revoked);
+        }
+        if request.scope != lease.terms.scope {
+            return Err(Error::Denied);
+        }
+        s.check(lease.terms, request.request_cap)?;
+        let op = request.operation();
+        let now = s.now();
+        s.store.dispatch(lease, request, now)?;
+        #[cfg(test)]
+        if let Some(now) = s.after_commit.take() {
+            s.time = Some(now);
+        }
+        if let Err(error) = s.check(lease.terms, request.request_cap) {
+            s.store.record(Receipt {
+                operation: op,
+                route: request.scope.route,
+                provider_key: Id::bind(("unsent", op)),
+                charge: Charge::ProvenUnsent,
+            })?;
+            return Err(error);
+        }
+        let receipt = match s.provider.send(request, response) {
+            Err(Error::Throttled(until)) => {
+                s.store.pause(lease.terms, until)?;
+                return Err(Error::Throttled(until));
+            }
+            other => other?,
+        };
+        s.store.record(receipt)?;
+        Ok(receipt.charge)
+    }
+    pub fn reconcile(&self, receipt: Receipt) -> Result<()> {
+        self.state()?.store.record(receipt)
+    }
+    pub fn entry(&self, operation: Id) -> Result<Entry> {
+        self.state()?.store.entry(operation)
+    }
+    /// Read quarantined evidence in append order. The offset counts receipts.
+    /// No provider identifiers, prompts or raw receipts are exposed.
+    pub fn dispute(&self, operation: Id, offset: u32) -> Result<Option<Dispute>> {
+        self.state()?.store.dispute(operation, offset)
+    }
+    /// Replay a stable, quiescent ledger in pages, using the previous last
+    /// operation as a cursor. This has no provider or admission side effects.
+    pub fn journal(&self, after: Option<Id>) -> Result<Vec<Entry>> {
+        self.state()?.store.journal(after)
+    }
+    pub fn calls(&self) -> Result<u64> {
+        Ok(self.state()?.provider.calls)
+    }
+}
+
+#[cfg(test)]
+mod tests;

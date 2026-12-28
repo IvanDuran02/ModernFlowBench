@@ -1,0 +1,238 @@
+//! One coordinator owns a protected local directory. The directory lock
+//! spans external calls, but a SQLite write transaction never does.
+use super::{Error, Id, Result};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rustix::fs::{FlockOperation, flock};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Component, Path},
+};
+
+pub(super) const V1: &str = include_str!("v1.sql");
+const V2: &str = include_str!("v2.sql");
+const NAME: &str = "runner.sqlite3";
+
+pub(super) struct Store {
+    pub db: Connection,
+    pub epoch: i64,
+    pub boot: String,
+    // Drop after SQLite has closed.
+    _lock: DirectoryLock,
+}
+
+struct DirectoryLock {
+    handle: File,
+    owner: u32,
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // Concurrent process creation can duplicate the descriptor until exec.
+        // Release the flock explicitly on every owner exit path, including
+        // failed migration. An inherited copy must never unlock its parent.
+        if self.owner == std::process::id() {
+            let _ = flock(&self.handle, FlockOperation::Unlock);
+        }
+    }
+}
+
+fn lock(dir: &Path) -> Result<DirectoryLock> {
+    let uid = rustix::process::geteuid().as_raw();
+    if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
+        return Err(Error::Storage);
+    }
+    for path in dir.ancestors() {
+        let m = fs::symlink_metadata(path)?;
+        if !m.is_dir()
+            || (m.uid() != 0 && m.uid() != uid)
+            || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0)
+            || (path == dir && (m.uid() != uid || m.mode() & 0o077 != 0))
+        {
+            return Err(Error::Storage);
+        }
+    }
+    let handle = File::open(dir)?;
+    flock(&handle, FlockOperation::NonBlockingLockExclusive).map_err(|e| match e {
+        rustix::io::Errno::AGAIN => Error::Busy,
+        _ => Error::Storage,
+    })?;
+    Ok(DirectoryLock {
+        handle,
+        owner: std::process::id(),
+    })
+}
+
+fn connect(path: &Path) -> Result<Connection> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.mode() & 0o077 != 0
+        || meta.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err(Error::Storage);
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;
+        PRAGMA recursive_triggers=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;",
+    )?;
+    let valid: bool = db.query_row(
+        "SELECT (SELECT * FROM pragma_foreign_keys)=1
+        AND (SELECT * FROM pragma_recursive_triggers)=1 AND (SELECT * FROM pragma_synchronous)=2
+        AND (SELECT * FROM pragma_journal_mode)='delete'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !valid {
+        return Err(Error::Storage);
+    }
+    Ok(db)
+}
+
+fn schema(db: &Connection) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT coalesce(group_concat(sql,char(10)),'') FROM
+        (SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn verify(db: &Connection, version: i64) -> Result<()> {
+    let actual: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if actual != version {
+        return Err(Error::Version);
+    }
+    let reference = Connection::open_in_memory()?;
+    reference.execute_batch(V1)?;
+    if version == 2 {
+        reference.execute_batch(V2)?;
+    }
+    if schema(&reference)? != schema(db)? {
+        return Err(Error::Version);
+    }
+    let ok: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if ok != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(Error::Storage);
+    }
+    Ok(())
+}
+
+// v1 was an unpublished design. Only an empty, intact bootstrap can migrate.
+// Never rewrite an existing ledger in place or silently initialize on resume.
+fn install(dir: &Path, runner: Id, migration: bool) -> Result<()> {
+    let path = dir.join(NAME);
+    let tmp = dir.join("runner.new");
+    let source = if migration {
+        let db = connect(&path)?;
+        verify(&db, 1)?;
+        let empty: bool = db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM coordinator)
+            AND NOT EXISTS(SELECT 1 FROM lease) AND NOT EXISTS(SELECT 1 FROM pool)",
+            [],
+            |r| r.get(0),
+        )?;
+        if !empty {
+            return Err(Error::Version);
+        }
+        drop(db);
+        if path.metadata()?.len() > 1 << 20 {
+            return Err(Error::Storage);
+        }
+        Some(fs::read(&path)?)
+    } else {
+        if path.try_exists()? {
+            return Err(Error::Storage);
+        }
+        None
+    };
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| {
+        if let Some(bytes) = source.as_deref() {
+            file.write_all(bytes)?;
+        }
+        let mut db = connect(&tmp)?;
+        if !migration {
+            db.execute_batch(V1)?;
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        tx.execute_batch(V2)?;
+        tx.execute(
+            "INSERT INTO coordinator VALUES (1,?,1,?)",
+            (runner.hex(), source.as_deref().map(|v| Id::of(v).hex())),
+        )?;
+        tx.commit()?;
+        verify(&db, 2)?;
+        drop(db);
+        file.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+pub(super) enum Access {
+    New,
+    Resume,
+    Migrate,
+}
+
+impl Store {
+    pub(super) fn start(dir: &Path, runner: Id, access: Access) -> Result<Self> {
+        let handle = lock(dir)?;
+        match access {
+            Access::New => install(dir, runner, false)?,
+            Access::Migrate => install(dir, runner, true)?,
+            Access::Resume => (),
+        }
+        let mut db = connect(&dir.join(NAME))?;
+        verify(&db, 2)?;
+        let boot = Id::of(&fs::read("/proc/sys/kernel/random/boot_id")?).hex();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let epoch: i64 = tx.query_row(
+            "UPDATE coordinator SET epoch=epoch+1 WHERE runner=? RETURNING epoch",
+            [runner.hex()],
+            |r| r.get(0),
+        )?;
+        tx.execute("UPDATE lease SET revoked=1 WHERE revoked=0", [])?;
+        tx.execute(
+            "UPDATE claim SET release_proof='recovered' WHERE release_proof IS NULL
+            AND NOT EXISTS(SELECT 1 FROM unresolved WHERE lease_id=claim.lease_id)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(Self {
+            db,
+            epoch,
+            boot,
+            _lock: handle,
+        })
+    }
+}
+
+#[test]
+fn lock_ends_with_guard_even_if_a_child_still_holds_a_descriptor() {
+    let dir = super::tests::Scratch::new();
+    let owner = lock(&dir.0).unwrap();
+    // Model an unrelated concurrent spawn between fork and close-on-exec.
+    let inherited = owner.handle.try_clone().unwrap();
+    assert!(matches!(lock(&dir.0), Err(Error::Busy)));
+    drop(owner);
+    let successor = lock(&dir.0).unwrap();
+    drop(inherited);
+    assert!(matches!(lock(&dir.0), Err(Error::Busy)));
+    drop(successor);
+}

@@ -747,7 +747,7 @@ fn component_documents_cannot_hide_or_smuggle_files() {
         (
             "release_skill",
             "claimed_twice",
-            home(".codex/AGENTS.md", ""),
+            json!({"kind":"instructions","files":{".codex/AGENTS.md":text("")}}),
         ),
         (
             "pricing_docs",
@@ -804,6 +804,33 @@ fn component_documents_cannot_hide_or_smuggle_files() {
             "{id} {change}"
         );
     }
+    // Only Markdown in the right place of a known agent folder is accepted.
+    for (id, path, accepted) in [
+        ("global_rules", ".claude/CLAUDE.md", true),
+        ("global_rules", ".cursor/rules/style.mdc", true),
+        ("release_skill", ".agents/skills/a/notes/b.md", true),
+        ("project_memory", ".claude/projects/a/memory/b.md", true),
+        ("global_rules", "AGENTS.md", false),
+        ("global_rules", ".codex/random-file", false),
+        ("global_rules", ".codex/.bashrc", false),
+        ("global_rules", ".codex/rules/default.rules", false),
+        ("global_rules", ".codex/history.jsonl", false),
+        ("global_rules", ".claude/plugins/a/README.md", false),
+        ("global_rules", "mcp.json", false),
+        ("global_rules", ".config/autostart/README.desktop", false),
+        ("global_rules", ".config/README.md", false),
+        ("global_rules", ".codex/skills/a/SKILL.md", false),
+        ("global_rules", ".codex/memories/a.md", false),
+        ("release_skill", ".codex/skills/a/script.py", false),
+        ("release_skill", ".codex/skills/README.md", false),
+        ("release_skill", ".codex/README.md", false),
+        ("project_memory", ".codex/README.md", false),
+        ("project_memory", ".codex/skills/a/memory/b.md", false),
+    ] {
+        let found = refused(&|f| f.component(id)["files"] = json!({path:text("")}));
+        let expected = Refusal::Component(id.into(), "home_file");
+        assert_eq!(found, (!accepted).then_some(expected), "{id} {path}");
+    }
     let hex = |data: &str| json!({"exec":false,"encoding":"hex","data":data});
     for content in [
         json!({"exec":true,"encoding":"utf8","data":"Prefer small changes.\n"}),
@@ -823,9 +850,9 @@ fn component_documents_cannot_hide_or_smuggle_files() {
     two.config.profiles = vec![Profile::Bare, Profile::Ordinary];
     assert!(propose(&Fixture::load(), two.clone()).is_ok());
     for path in [
-        "../.codex/AGENTS.md",
-        ".codex/AGENTS.md/AGENTS.md",
-        ".codex/a\n/AGENTS.md",
+        "../.codex/memories/a.md",
+        ".codex/AGENTS.md/memories/a.md",
+        ".codex/memories/a\nb.md",
     ] {
         for request in [request(), two.clone()] {
             let mut fixture = Fixture::load();

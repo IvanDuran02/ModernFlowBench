@@ -1,10 +1,10 @@
 //! Decide what each profile keeps, then build the files an arm starts with.
 use super::{
     File, Refusal, Result,
-    context::{Context, classify, private_key_header, sensitive_name},
+    context::{AGENT_DIRS, Context, classify, private_key_header, sensitive_name},
     records::Id,
     strict,
-    tree::{Content, Tree, covers, valid_rule},
+    tree::{Content, Tree, covers, valid_path, valid_rule},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -142,6 +142,25 @@ impl Component {
     }
 }
 
+/// The kind of component that a file for the home directory belongs to. Only
+/// Markdown in the folder of a known agent is accepted. Discovery reports more
+/// names, because a person decides about those.
+fn home_kind(path: &str) -> Option<Kind> {
+    let parts: Vec<_> = path.split('/').collect();
+    let (name, folders) = parts.split_last()?;
+    let text = name.ends_with(".md") || name.ends_with(".mdc");
+    if !text || !AGENT_DIRS.contains(folders.first()?) || classify(path) != Some(Context::Agent) {
+        return None;
+    }
+    let memory = |part: &&str| matches!(*part, "memory" | "memories");
+    match folders[1..] {
+        ["skills"] => None,
+        ["skills", ..] => Some(Kind::Skill),
+        ref rest if rest.iter().any(memory) => Some(Kind::Memory),
+        _ => Some(Kind::Instructions),
+    }
+}
+
 /// Reviewed components and the project files that each of them owns.
 pub(super) struct Components {
     pub(super) document: Value,
@@ -180,19 +199,22 @@ impl Components {
                 }
             }
             for (path, content) in &component.files {
-                let file = content.decode()?;
-                // Settings, hooks and shell profiles could start programs.
-                let known = matches!(classify(path), Some(Context::Agent | Context::Review));
-                let text = std::str::from_utf8(file.bytes()).is_ok_and(|t| !t.contains('\0'));
-                if !known || !text || file.exec() {
-                    return Err(refuse("home_file"));
+                if !valid_path(path) {
+                    return Err(Refusal::Path(path.clone()));
                 }
+                let file = content.decode()?;
                 let name = path.rsplit('/').next().unwrap_or_default();
                 if sensitive_name(name)
                     || CREDENTIALS.contains(&name)
                     || private_key_header(file.bytes())
                 {
                     return Err(refuse("credential"));
+                }
+                // Settings, hooks and shell profiles could start programs.
+                let known = home_kind(path) == Some(component.kind);
+                let text = std::str::from_utf8(file.bytes()).is_ok_and(|t| !t.contains('\0'));
+                if !known || !text || file.exec() {
+                    return Err(refuse("home_file"));
                 }
                 if home.insert(path.clone(), (row, file)).is_some() {
                     return Err(refuse("claimed_twice"));

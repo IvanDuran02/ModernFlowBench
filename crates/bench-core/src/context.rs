@@ -25,7 +25,7 @@ const AGENT_FILES: [&str; 10] = [
     ".roorules",
     ".goosehints",
 ];
-const AGENT_DIRS: [&str; 11] = [
+pub(crate) const AGENT_DIRS: [&str; 11] = [
     ".agents",
     ".claude",
     ".codex",

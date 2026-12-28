@@ -36,6 +36,8 @@ const MARK: &str = "store";
 const MARKED: &[u8] = b"ModernFlowBench suite store\n";
 /// Working space for trials.
 const COPIES: &str = "copies";
+/// Every folder in there has this name and a number.
+const TRIAL: &str = "trial-";
 /// How long one deletion may take. Only a program that keeps adding files needs
 /// more, or a huge folder on a slow disk. The next attempt continues there.
 const MAX_DELETION: Duration = Duration::from_secs(300);
@@ -190,6 +192,10 @@ impl Store {
             let copies = unlock(self.lock.folder(), COPIES).ok().flatten();
             let copies = copies.ok_or_else(stuck)?;
             let in_time = limit(MAX_DELETION);
+            // Someone may have moved something else in here, even a store.
+            if !only_trials(copies.folder(), &in_time).unwrap_or(false) {
+                return Err(stuck());
+            }
             empty(copies.folder(), &in_time).map_err(|_| stuck())?;
             let _ = self.copies.set(copies);
         }
@@ -274,7 +280,7 @@ impl Store {
     pub fn copy(&self, start: &Start) -> Result<TrialFiles<'_>> {
         self.stayed()?;
         let copies = self.copies()?;
-        let name = self.next.replace(self.next.get() + 1).to_string();
+        let name = format!("{TRIAL}{}", self.next.replace(self.next.get() + 1));
         let path = copies.path().join(&name);
         folder(&path)?;
         let Ok(Some(folder)) = unlock(copies.folder(), &name) else {
@@ -333,6 +339,18 @@ fn folder(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).create(path)
 }
 
+/// Whether every name in a folder is one that a store gives its trials.
+fn only_trials(copies: &File, in_time: &impl Fn() -> io::Result<()>) -> io::Result<bool> {
+    for name in names(copies, in_time)? {
+        let name = name?;
+        let number = name.to_str().ok().and_then(|name| name.strip_prefix(TRIAL));
+        if !number.is_some_and(|number| number.parse::<u64>().is_ok()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Delete everything in a folder, however a trial left it. A folder may be
 /// read-only, or nested so deeply that `fs::remove_dir_all` would run out of
 /// stack. Move every nested folder to the top before emptying it. Then paths
@@ -369,7 +387,7 @@ fn empty(root: &File, in_time: &impl Fn() -> io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// Move a nested folder to the top. Its new name is the next free number.
+/// Move a nested folder to the top. It gets the next free name of a trial.
 fn lift(
     from: &File,
     name: &CStr,
@@ -380,7 +398,7 @@ fn lift(
     loop {
         in_time()?;
         *next += 1;
-        let to = next.to_string();
+        let to = format!("{TRIAL}{next}");
         // Without this flag, it would replace an empty folder, even the one of
         // a running trial.
         let flags = RenameFlags::NOREPLACE;

@@ -410,12 +410,12 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
             let link = trial.source().join("link");
             symlink(&outside, link).unwrap();
             // These names collide with those used while deleting.
-            for name in ["1", "2/3"] {
+            for name in ["trial-1", "trial-2/3"] {
                 fs::create_dir_all(top(trial).join(name)).unwrap();
                 fs::write(top(trial).join(name).join("file"), "").unwrap();
             }
             // Not even its owner can look into this one.
-            fs::set_permissions(top(trial).join("1"), Permissions::from_mode(0o000)).unwrap();
+            fs::set_permissions(top(trial).join("trial-1"), Permissions::from_mode(0o000)).unwrap();
             let mut last = File::open(trial.home()).unwrap();
             for _ in 0..20 {
                 let name = "deep".repeat(60);
@@ -537,7 +537,7 @@ fn a_deletion_ends_while_someone_keeps_adding_files() {
     assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
 
     // Someone can also take all the names that a deletion wants to use.
-    for name in ["1", "2", "nested"] {
+    for name in ["trial-1", "trial-2", "nested"] {
         fs::create_dir(scratch.0.join(name)).unwrap();
     }
     // The time is over after the first of them.
@@ -550,14 +550,14 @@ fn a_deletion_ends_while_someone_keeps_adding_files() {
     assert_eq!(found.kind(), io::ErrorKind::TimedOut);
     assert!(scratch.0.join("nested").exists());
     lift(&root, c"nested", &root, &mut 0, &limit(MAX_DELETION)).unwrap();
-    assert!(!scratch.0.join("nested").exists() && scratch.0.join("3").exists());
+    assert!(!scratch.0.join("nested").exists() && scratch.0.join("trial-3").exists());
 }
 
 #[test]
 fn a_deletion_never_replaces_a_locked_folder() {
     let scratch = Scratch::new();
     // A deletion moves nested folders to these names.
-    for name in ["1", "2"] {
+    for name in ["trial-1", "trial-2"] {
         fs::create_dir(scratch.0.join(name)).unwrap();
     }
     let places = fs::read_dir(&scratch.0).unwrap();
@@ -597,15 +597,15 @@ fn a_store_only_deletes_its_own_trials() {
 
     // A trial of the second store takes the place of one of the first.
     let away = scratch.0.join("away");
-    fs::rename(mine.join("0"), &away).unwrap();
-    fs::rename(theirs.join("0"), mine.join("0")).unwrap();
+    fs::rename(mine.join("trial-0"), &away).unwrap();
+    fs::rename(theirs.join("trial-0"), mine.join("trial-0")).unwrap();
     drop(lost);
     untouched();
     assert!(empty(&away));
-    let blocked = Some(Error::Leftovers(mine.join("0")));
+    let blocked = Some(Error::Leftovers(mine.join("trial-0")));
     assert_eq!(first.copy(start).err(), blocked);
     untouched();
-    fs::rename(mine.join("0"), theirs.join("0")).unwrap();
+    fs::rename(mine.join("trial-0"), theirs.join("trial-0")).unwrap();
     assert!(first.copy(start).is_ok());
 
     // A link to the second store takes the place of all of them.
@@ -634,11 +634,11 @@ fn a_store_only_deletes_its_own_trials() {
 
     // Nor does opening a store again delete a running trial, at any depth.
     fs::rename(&mine, &theirs).unwrap();
-    let nested = mine.join("1/2");
+    let nested = mine.join("trial-1/2");
     fs::create_dir_all(&nested).unwrap();
     fs::set_permissions(&mine, Permissions::from_mode(0o700)).unwrap();
-    for place in [nested.join("0"), mine.join("0")] {
-        fs::rename(theirs.join("0"), &place).unwrap();
+    for place in [nested.join("trial-0"), mine.join("trial-0")] {
+        fs::rename(theirs.join("trial-0"), &place).unwrap();
         for mode in [0o700, 0o500, 0] {
             fs::set_permissions(top(&others[0]), Permissions::from_mode(mode)).unwrap();
             let first = Store::open(&here).unwrap();
@@ -649,11 +649,11 @@ fn a_store_only_deletes_its_own_trials() {
         untouched();
         // The folder around it can have moved.
         let now = fs::canonicalize(top(&others[0])).unwrap();
-        assert!(now.ends_with("0"));
-        fs::rename(now, theirs.join("0")).unwrap();
+        assert!(now.ends_with("trial-0"));
+        fs::rename(now, theirs.join("trial-0")).unwrap();
     }
     // It does as soon as the trial is over.
-    fs::rename(theirs.join("0"), mine.join("0")).unwrap();
+    fs::rename(theirs.join("trial-0"), mine.join("trial-0")).unwrap();
     let first = Store::open(&here).unwrap();
     assert_eq!(first.tidy().err(), blocked);
     drop(others);
@@ -744,6 +744,33 @@ fn an_open_store_notices_when_its_database_is_replaced() {
 }
 
 #[test]
+fn a_store_keeps_what_someone_moved_between_its_trials() {
+    let scratch = Scratch::new();
+    let [here, there] = ["first", "second"].map(|name| scratch.0.join(name));
+    let plan = plan();
+    let digest = plan.draft().digest();
+    drop(Store::create(&here).unwrap());
+    Store::create(&there).unwrap().save_plan(&plan).unwrap();
+    let copies = here.join("copies");
+    // This one is left from a crash.
+    fs::create_dir_all(copies.join("trial-0/source")).unwrap();
+    for name in ["another", "trial-", "trial-old", "0"] {
+        let moved = copies.join(name);
+        fs::rename(&there, &moved).unwrap();
+        let store = Store::open(&here).unwrap();
+        for _ in 0..2 {
+            assert_eq!(store.tidy(), Err(Error::Leftovers(copies.clone())));
+        }
+        drop(store);
+        assert!(Store::open(&moved).unwrap().plan(digest).is_ok());
+        fs::rename(&moved, &there).unwrap();
+    }
+    let store = Store::open(&here).unwrap();
+    assert_eq!(store.tidy(), Ok(()));
+    assert_eq!(fs::read_dir(&copies).unwrap().count(), 0);
+}
+
+#[test]
 fn a_copy_that_runs_out_of_handles_leaves_nothing_behind() {
     // The limit belongs to a process, so this needs one of its own.
     const CHILD: &str = "MFB_TEST_HANDLES";
@@ -794,7 +821,7 @@ fn a_renamed_store_never_touches_the_one_that_took_its_place() {
     assert_eq!(files(old.source()), expected(&bare.source));
     assert_eq!(files(new.source()), expected(&current.source));
     let real = fs::canonicalize(old.source()).unwrap();
-    assert_eq!(real, moved.join("copies/0/source"));
+    assert_eq!(real, moved.join("copies/trial-0/source"));
     drop(old);
     assert_eq!(fs::read_dir(moved.join("copies")).unwrap().count(), 0);
     assert_eq!(files(new.source()), expected(&current.source));

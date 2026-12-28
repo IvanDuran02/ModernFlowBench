@@ -104,7 +104,7 @@ impl Environment {
         manifest: &[u8],
         mut blob: impl FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<Cases> {
-        let Value::Array(candidates) = strict::parse(manifest)? else {
+        let Value::Array(candidates) = strict::import(manifest)? else {
             return Err(Refusal::Format("cases"));
         };
         if !(1..=MAX_CASES).contains(&candidates.len()) {

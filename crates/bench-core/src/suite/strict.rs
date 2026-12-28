@@ -6,34 +6,46 @@ use serde::{
     de::{DeserializeOwned, DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Map, Value};
-use std::fmt;
+use std::{cell::Cell, fmt};
 
 const DEPTH: usize = 32;
 /// Largest integer that every JSON reader represents exactly.
 pub(super) const SAFE: u64 = (1 << 53) - 1;
 /// Largest document that can be read.
 pub const MAX_JSON: usize = 32 << 20;
+/// Most values in an imported document. An object with one field needs eight
+/// bytes of JSON, but about 700 in memory.
+const MAX_VALUES: usize = 250_000;
 
-/// Remaining levels of nesting.
 #[derive(Clone, Copy)]
-struct Strict(usize);
+struct Strict<'a> {
+    /// Remaining levels of nesting.
+    depth: usize,
+    /// Values so far, and how many are allowed.
+    seen: &'a Cell<usize>,
+    max: usize,
+}
 
-impl Strict {
+impl Strict<'_> {
     fn nested<E: Error>(self) -> std::result::Result<Self, E> {
-        let depth = self.0.checked_sub(1).ok_or(E::custom("nesting"))?;
-        Ok(Self(depth))
+        let depth = self.depth.checked_sub(1).ok_or(E::custom("nesting"))?;
+        Ok(Self { depth, ..self })
     }
 }
 
-impl<'de> DeserializeSeed<'de> for Strict {
+impl<'de> DeserializeSeed<'de> for Strict<'_> {
     type Value = Value;
     fn deserialize<D: Deserializer<'de>>(self, input: D) -> std::result::Result<Value, D::Error> {
+        self.seen.set(self.seen.get() + 1);
+        if self.seen.get() > self.max {
+            return Err(D::Error::custom("values"));
+        }
         input.deserialize_any(self)
     }
 }
 
 // Fractions and exponents arrive as floats. No visitor accepts them.
-impl<'de> Visitor<'de> for Strict {
+impl<'de> Visitor<'de> for Strict<'_> {
     type Value = Value;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("JSON with unique keys and safe integers")
@@ -80,14 +92,28 @@ impl<'de> Visitor<'de> for Strict {
     }
 }
 
+/// Read a document that this library wrote. Its digest is known already.
 pub(super) fn parse(bytes: &[u8]) -> Result<Value> {
+    read(bytes, usize::MAX)
+}
+
+/// Read a document from someone else.
+pub(super) fn import(bytes: &[u8]) -> Result<Value> {
+    read(bytes, MAX_VALUES)
+}
+
+fn read(bytes: &[u8], max: usize) -> Result<Value> {
     if bytes.len() > MAX_JSON {
         return Err(Refusal::Limit("json"));
     }
     let mut input = serde_json::Deserializer::from_slice(bytes);
-    let value = Strict(DEPTH)
+    let (depth, seen) = (DEPTH, &Cell::new(0));
+    let value = Strict { depth, seen, max }
         .deserialize(&mut input)
-        .map_err(|_| Refusal::Format("json"))?;
+        .map_err(|_| match seen.get() > max {
+            true => Refusal::Limit("values"),
+            false => Refusal::Format("json"),
+        })?;
     input.end().map_err(|_| Refusal::Format("json"))?;
     Ok(value)
 }
@@ -145,6 +171,20 @@ mod tests {
             parse(&vec![b' '; MAX_JSON + 1]),
             Err(Refusal::Limit("json"))
         );
+    }
+
+    #[test]
+    fn imported_documents_have_a_limited_number_of_values() {
+        // The list itself is a value too, and so is everything inside others.
+        for (item, count) in [("0", 1), (r#"{"a":[]}"#, 2)] {
+            let list = |n| format!("[{}{item}]", format!("{item},").repeat(n - 1));
+            let fits = (MAX_VALUES - 1) / count;
+            assert!(import(list(fits).as_bytes()).is_ok());
+            let more = list(fits + 1);
+            assert_eq!(import(more.as_bytes()), Err(Refusal::Limit("values")));
+            assert!(parse(more.as_bytes()).is_ok());
+        }
+        assert_eq!(import(b"[0,]"), Err(Refusal::Format("json")));
     }
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]

@@ -175,7 +175,7 @@ pub(super) struct Components {
 
 impl Components {
     pub(super) fn decode(bytes: &[u8], tree: &Tree) -> Result<Self> {
-        let document = strict::parse(bytes)?;
+        let document = strict::import(bytes)?;
         let typed: Document = strict::typed(&document, "components")?;
         if typed.format != "profile-components-1" {
             return Err(Refusal::Format("components"));

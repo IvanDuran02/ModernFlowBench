@@ -163,8 +163,8 @@ impl Case {
         require(readable, "prompt")?;
         let files = [&candidate.oracle_digest, &candidate.reference_digest];
         let files = [load(files[0])?, load(files[1])?];
-        let oracle: Oracle = strict::typed(&strict::parse(&files[0])?, "oracle")?;
-        let solutions: Solutions = strict::typed(&strict::parse(&files[1])?, "solutions")?;
+        let oracle: Oracle = strict::typed(&strict::import(&files[0])?, "oracle")?;
+        let solutions: Solutions = strict::typed(&strict::import(&files[1])?, "solutions")?;
         let version = [&*oracle.format, &*solutions.format];
         require(
             version == ["authored-oracle-1", "authored-solutions-1"],

@@ -557,6 +557,16 @@ fn imports_bind_every_byte_and_identifier() {
     };
     assert_eq!(padded(MAX_BLOB), None);
     assert_eq!(padded(MAX_BLOB + 1), Some(Refusal::Limit("blob")));
+    // Many small values need much more memory than one long text.
+    let small = flood().to_string().into_bytes();
+    let found = Some(Refusal::Limit("values"));
+    assert_eq!(import(flood(), &|_| None), found);
+    for field in ["oracle_digest", "reference_digest"] {
+        let mut manifest = manifest.clone();
+        manifest[0][field] = json!(hash(&small));
+        let blob = |id: &str| Some(blobs.get(id).unwrap_or(&small).clone());
+        assert_eq!(import(manifest, &blob), found, "{field}");
+    }
     // Each file has the largest size, and 16 of them reach the common limit.
     let (mut manifest, mut blobs) = repeated(9).manifest();
     for record in manifest.as_array_mut().unwrap() {
@@ -716,6 +726,11 @@ fn each_arm_holds_exactly_the_declared_parts() {
     );
 }
 
+/// One value more than an imported document may have.
+fn flood() -> Value {
+    json!(vec![0; 250_000])
+}
+
 #[test]
 fn component_documents_cannot_hide_or_smuggle_files() {
     let refused = |change: &dyn Fn(&mut Fixture)| {
@@ -724,6 +739,8 @@ fn component_documents_cannot_hide_or_smuggle_files() {
         propose(&fixture, request()).err()
     };
     assert_eq!(refused(&|_| ()), None);
+    let found = refused(&|f| f.0["components"] = flood());
+    assert_eq!(found, Some(Refusal::Limit("values")));
 
     // Every file that an agent might load needs an owner of the right kind.
     for (id, path) in [

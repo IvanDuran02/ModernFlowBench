@@ -224,8 +224,8 @@ fn a_changed_store_is_refused() {
     }
     assert_eq!(rows(), before);
     drop(store);
-    // A huge object is not even read.
-    for (size, found) in [(MAX_JSON, true), (MAX_JSON + 1, false)] {
+    // A huge object is not even read, neither to load it nor to compare it.
+    for (size, found) in [(MAX_JSON, true), (MAX_ROW as usize + 1, false)] {
         let huge = format!("UPDATE object SET bytes=zeroblob({size}) WHERE id='{id}'");
         damage("object", &huge);
         let store = Store::open(&folder).unwrap();

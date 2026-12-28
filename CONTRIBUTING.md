@@ -1,6 +1,6 @@
 # Contributing to ModernFlowBench
 
-M2 adds local preflight, a [synthetic provider broker](docs/broker.md) and [offline adapters](docs/adapters.md) to the trusted offline demo. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](docs/roadmap/README.md) for later work. See [preflight](docs/preflight.md) for current capabilities.
+M2 adds local preflight, a [synthetic provider broker](docs/broker.md), [offline adapters](docs/adapters.md) and a [synthetic supervisor](docs/supervisor.md) to the trusted offline demo. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](docs/roadmap/README.md) for later work. See [preflight](docs/preflight.md) for current capabilities.
 
 ## Development setup
 
@@ -31,7 +31,7 @@ PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
 .venv/bin/python -I scripts/check-preflight.py
 ```
 
-The preflight test uses synthetic repositories and a pseudo-terminal. Add `--large` for an optional 100,000-file test on disposable storage. It builds a Git index as well as a working tree. If your temporary directory has a small quota, select a larger trusted volume with `TMPDIR=/var/tmp .venv/bin/python -I scripts/check-preflight.py --large`. The Python ledger check uses the v1 design fixture with SQLite 3.37 or later. Workspace tests exercise the v2 Rust writer in private temporary directories. The [separate worker test](docs/broker.md#evidence-and-limits) needs an isolated Linux lab and is opt-in. The optional [provider and VM lab](docs/roadmap/feasibility.md) is separate and never runs in setup or ordinary PR checks.
+The preflight test uses synthetic repositories and a pseudo-terminal. Add `--large` for an optional 100,000-file test on disposable storage. It builds a Git index as well as a working tree. If your temporary directory has a small quota, select a larger trusted volume with `TMPDIR=/var/tmp .venv/bin/python -I scripts/check-preflight.py --large`. The Python ledger check uses the v1 design fixture with SQLite 3.37 or later. Workspace tests exercise the v2 Rust writer in private temporary directories. The [separate worker test](docs/broker.md#evidence-and-limits) needs an isolated Linux lab and is opt-in. The [supervisor tests](docs/supervisor.md#reproduce) require Linux procfs and a temporary filesystem supporting anonymous inodes and hard links. The isolated GCC build is opt-in. The optional [provider and VM lab](docs/roadmap/feasibility.md) is separate and never runs in setup or ordinary PR checks.
 
 The Rust script checks formatting, runs Clippy with warnings denied, runs workspace tests and builds the release binary and libraries. Use `cargo fmt --all` to fix formatting and `cargo test --locked --workspace` for a quick test cycle. Commit Cargo.lock changes with dependency updates.
 
@@ -43,7 +43,7 @@ The demo check runs the release binary in a temporary home with an empty tool pa
 BENCH_TEST_BROWSER=google-chrome cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
 ```
 
-The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. CI also runs `.venv/bin/python -I scripts/check-mutations.py`. This offline check builds temporary copies and introduces six demo bugs, seven broker bugs and six adapter bugs one at a time. Each one must compile and fail its designated test. When changing those expressions, update the corresponding mutation in the same PR.
+The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. CI also runs `.venv/bin/python -I scripts/check-mutations.py`. This offline check builds temporary copies and introduces six demo bugs, seven broker bugs, six adapter bugs and five supervisor bugs one at a time. Each one must compile and fail its designated test. When changing those expressions, update the corresponding mutation in the same PR.
 
 ### Journal compatibility
 

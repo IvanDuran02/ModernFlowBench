@@ -105,7 +105,7 @@ fn poison_is_refused_before_reservation() {
     let j = job(1);
     s.db.execute(
         "INSERT INTO cache VALUES(?,?)",
-        params![j.cache.digest().hex(), b"poison"],
+        params![j.cache.digest().hex(), b"#define ADDEND 8\n"],
     )
     .unwrap();
     assert_eq!(run(&mut s, j, true).err(), Some(Error::Ownership));
@@ -289,4 +289,92 @@ fn abrupt_exit_reconciles_each_transition_twice() {
             assert!(!d.0.join("snapshot.img").exists());
         }
     }
+}
+
+fn isolated_build(snapshot: &Snapshot) -> Id {
+    use std::{io::Write, process::Stdio};
+    let mut child = Command::new("/usr/bin/systemd-run")
+        .args([
+            "--user",
+            "--pipe",
+            "--wait",
+            "--collect",
+            "--quiet",
+            "--expand-environment=no",
+            "--working-directory=/",
+            "-p",
+            "CPUQuota=50%",
+            "-p",
+            "MemoryMax=128M",
+            "-p",
+            "MemorySwapMax=0",
+            "-p",
+            "TasksMax=16",
+            "-p",
+            "RuntimeMaxSec=10",
+            "-p",
+            "TimeoutStopSec=1",
+            "-p",
+            "KillMode=control-group",
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/bin",
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-c",
+            include_str!("lab.py"),
+        ])
+        .env_clear()
+        .env(
+            "XDG_RUNTIME_DIR",
+            std::env::var_os("XDG_RUNTIME_DIR").unwrap(),
+        )
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(snapshot.dependency()).unwrap();
+    input.write_all(snapshot.source()).unwrap();
+    drop(input);
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout.len(), 64);
+    let digest: String = result.stdout[..32]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(digest, snapshot.build().hex());
+    Id::of(&result.stdout[32..])
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and GCC"]
+fn isolated_cold_warm_build() {
+    let (_d, mut s) = setup();
+    let mut artifacts = Vec::new();
+    for n in 1..=3 {
+        let mut j = job(n);
+        if n == 3 {
+            j.fixture = Fixture::Changed;
+        }
+        let grant = s.approve(j, live(), true, n == 1).unwrap();
+        let lease = s.reserve(&grant, live()).unwrap();
+        assert_eq!(lease.warm, n != 1);
+        s.allocate(&lease).unwrap();
+        s.verify_image(&lease.attempt, false).unwrap().unwrap();
+        s.fence(&lease).unwrap();
+        s.db.execute("INSERT INTO dispatch VALUES(?)", [&lease.attempt])
+            .unwrap();
+        artifacts.push(isolated_build(&lease.snapshot));
+        s.fence(&lease).unwrap();
+        // Lab-only evidence. Never grant a worker receipt from this probe.
+        s.release(&lease.attempt, None).unwrap();
+        assert_eq!(count(&s, "active"), 0);
+    }
+    assert_eq!(artifacts[0], artifacts[1]);
+    assert_ne!(artifacts[0], artifacts[2]);
+    assert_eq!(count(&s, "cache"), 1);
 }

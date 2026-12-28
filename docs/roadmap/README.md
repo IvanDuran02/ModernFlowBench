@@ -1,6 +1,6 @@
 # ModernFlowBench roadmap
 
-**Current scope · M2.0 and M2.1 in progress.** The [offline preflight preview](../preflight.md) and M1.1 demo are available. The [initial feasibility record](feasibility.md) leaves M2.2 blocked. Later packages, performance targets and integration gates below are planned work.
+**M2.0 and M2.1 · Offline gates complete.** The [feasibility record](feasibility.md) selects a provisional broker and dedicated VM. The [preflight CLI](../preflight.md) and M1.1 demo run offline. M2.2 can implement the [ledger design](resources.md#runner-state) and broker with fakes. Live accounts, installation, project execution and verified T3 selection remain closed.
 
 The goal is to answer a practical question on a developer's own project. Does their usual coding setup deliver more correct changes for the time, money, quota and hardware it consumes? Start with one selected setup and a small, reproducible comparison. Show any missing evidence before suggesting a workflow change.
 

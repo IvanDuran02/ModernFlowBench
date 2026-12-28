@@ -23,7 +23,7 @@ pub const MISSING: Problem = Problem(
     "missing_dependency",
     "Provision executable Git, timeout and prlimit under /usr/bin or select --working-tree.",
 );
-const TOOLS: [&str; 3] = ["/usr/bin/git", "/usr/bin/timeout", "/usr/bin/prlimit"];
+pub(super) const TOOLS: [&str; 3] = ["/usr/bin/git", "/usr/bin/timeout", "/usr/bin/prlimit"];
 pub fn dependencies() -> Result<()> {
     check_tools(&TOOLS)
 }
@@ -293,7 +293,7 @@ impl Reader {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .ok_or(GIT)?;
         if size > limit {
-            return Err(LIMIT);
+            return Err(if kind == "blob" { scan::CONTENT } else { LIMIT });
         }
         let mut data = vec![0; size as usize + 1];
         self.output.read_exact(&mut data).map_err(|_| GIT)?;
@@ -351,7 +351,7 @@ impl Reader {
                 match mode {
                     "40000" | "040000" => pending.push((format!("{path}/"), object)),
                     "100644" | "100664" | "100755" => {
-                        let max = scan::FILE_MAX.min(scan::TOTAL - scan.counts().1);
+                        let max = scan::FILE_MAX.min(scan.available_bytes());
                         let blob = self.read(&object, "blob", max)?;
                         scan.add(&path, mode == "100755", &blob)?;
                     }

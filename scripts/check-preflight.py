@@ -52,7 +52,7 @@ def check(base):
         assert b"TEST_SENTINEL" not in proc.stdout + proc.stderr
         if reason != "ok" or cmd == "doctor":
             assert result["refs"] == {}
-            return
+            return proc.stderr + proc.stdout
         path = state / result["refs"]["inventory_id"]
         assert path.stat().st_mode & 0o777 == 0o700
         assert all(p.stat().st_mode & 0o777 == 0o600 for p in path.iterdir())
@@ -73,12 +73,13 @@ def check(base):
         script.write_text(f'#!/bin/sh\n/usr/bin/touch "{base}/executed"\n')
         script.chmod(0o755)
     (repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel="missing"')
-    (repo / "Cargo.toml").touch()
+    (repo / "Cargo.toml").write_text("[workspace]\n")
+    (repo / "Makefile").write_text("run: TEST_SENTINEL\n")
     (repo / "AGENTS.md").write_text("TEST_SENTINEL")
     (repo / ".env").write_text("TEST_SENTINEL")
     (repo / "backend").mkdir()
     (repo / "backend/go.mod").touch()
-    (repo / "backend/compose.yml").touch()
+    (repo / "backend/compose.yml").write_text("services:\n  api: {}\n")
     (repo / "pubspec.yaml").write_text("dependencies:\n  flutter:\n    sdk: flutter\n")
     invoke("doctor")
     invoke("doctor", "--install", reason="unsupported")
@@ -89,8 +90,72 @@ def check(base):
     working = "--working-tree"
     invoke("discover", working, overrides={"XDG_STATE_HOME": str(repo)}, reason="scope_denied")
     inv, detail = invoke("discover", working)
-    assert inv["stack"] == ["compose", "dart", "flutter", "go", "rust"]
+    assert inv["stack"] == ["compose", "dart", "flutter", "go", "make", "rust"]
     assert inv["vcs"] == "plain" and detail["indicators"]["sensitive_candidates"] == 1
+    assert detail["version"] == 2 and not detail["eligible_for_execution"]
+    for key in ("service_declarations", "make_targets", "runtime_pins", "workspaces", "flutter_sdk"):
+        assert detail["indicators"][key] == 1
+    assert detail["indicator_examples"]["make_targets"] == hashlib.sha256(b"Makefile").hexdigest()
+    finding, = detail["sensitive_review"]["open"]
+    assert finding["content"] == sha(repo / ".env") and finding["scope"] == detail["scope"]
+    policy = state / "preflight.json"
+
+    def configure(**fields):
+        policy.write_text(json.dumps(dict(version=1) | fields))
+        policy.chmod(0o600)
+
+    def interactive_doctor():
+        master, slave = pty.openpty()
+        try:
+            subprocess.run([BENCH, "doctor", "--repo", repo], env={"HOME": str(home)},
+                           stdin=slave, stdout=slave, stderr=slave, timeout=5, check=True)
+            assert select.select([master], [], [], 2)[0]
+            return os.read(master, 4096)
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    assert b"selection   unknown" in invoke("doctor")
+    declaration = dict(provider="fixture", harness="example", model="TEST_SENTINEL")
+    configure(selections=[declaration])
+    before = set(state.iterdir())
+    assert b"declared only" in invoke("doctor")
+    assert b"TEST_SENTINEL   effort unknown   tier unknown" in interactive_doctor()
+    configure(selections=[declaration, declaration | dict(model="other")])
+    assert b"ambiguous" in invoke("doctor")
+    assert b"TEST_SENTINEL" not in interactive_doctor()
+    assert set(state.iterdir()) == before
+    limits = dict(entries=120000, bytes=512 << 20, seconds=120)
+    for fields in (dict(version=2), dict(grant=True), dict(limits=[2, 3, 4]),
+                   dict(limits=limits | dict(entries=120001)), dict(limits=limits | dict(seconds=0)),
+                   dict(selections=[declaration | dict(model="../other")]), dict(selections=[declaration]*17),
+                   dict(false_positives=[finding, finding]), dict(packages=[{"tool": "git"}])):
+        configure(**fields)
+        invoke("doctor", reason="config")
+    for data in ('{"version":1,"version":1}', ' '*65537, '[1]'):
+        policy.write_text(data)
+        invoke("discover", working, reason="config")
+    configure()
+    policy.chmod(0o644)
+    invoke("doctor", reason="config")
+    policy.unlink()
+    policy.symlink_to(repo / ".env")
+    invoke("doctor", reason="config")
+    policy.unlink()
+    assert set(state.iterdir()) == before - {policy}
+    for key, value in (("path", "0"*64), ("scope", "0"*64), ("rule", "private_key")):
+        configure(false_positives=[finding | {key: value}])
+        assert invoke("discover", working)[1]["sensitive_review"]["open"] == [finding]
+    configure(false_positives=[finding])
+    reviewed = invoke("discover", working)[1]
+    assert reviewed["sensitive_review"] == dict(open=[], false_positives=[finding])
+    assert reviewed["policy_digest"] == sha(policy) and not reviewed["eligible_for_execution"]
+    (repo / ".env").write_bytes(b"-----BEGIN PRIVATE KEY-----\r\nTEST_SENTINEL")
+    changed = invoke("discover", working)[1]["sensitive_review"]
+    assert not changed["false_positives"]
+    assert {m["rule"] for m in changed["open"]} == {"sensitive_name", "private_key"}
+    (repo / ".env").write_text("TEST_SENTINEL")
+    policy.unlink()
     bad = repo / "bad"
     bad.symlink_to(home)
     invoke("discover", working, reason="scope_denied")
@@ -118,7 +183,10 @@ def check(base):
     before = sha(repo / ".git/index")
     (repo / "AGENTS.md").write_text("changed")
     invoke("doctor")
+    configure(false_positives=[finding])
     first, fields = invoke("discover")
+    assert fields["sensitive_review"]["open"][0]["scope"] != finding["scope"]
+    policy.unlink()
     assert fields["selection"]["revision"] == head
     assert first["snapshot_digest"] == inv["snapshot_digest"]
     assert invoke("discover", working)[0]["snapshot_digest"] != first["snapshot_digest"]
@@ -288,7 +356,36 @@ def check(base):
             "commit", "-qm", "large")
         for sig in (signal.SIGINT, signal.SIGTERM):
             interrupt(sig)
+        start = time.monotonic()
         assert invoke("discover", root=large)[1]["files"] == 100000
+        elapsed = time.monotonic() - start
+        rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        print(f"100k Git files including inventory checks: {elapsed:.2f}s, child high water {rss} KiB")
+        assert elapsed <= 120 and rss < 256 * 1024
+        for cap, message in ((dict(entries=10000), b"entry limit"), (dict(bytes=8 << 20), b"byte limit")):
+            configure(limits=limits | cap)
+            before = set(state.iterdir())
+            for flags in ([], [working]):
+                diagnostics = invoke("discover", *flags, root=large, reason="unsupported")
+                assert message in diagnostics and b"Remaining scope unverified" in diagnostics
+                assert set(state.iterdir()) == before
+        # Pause a real scan after staging so the clock case works even on fast machines.
+        configure(limits=limits | dict(seconds=1))
+        with subprocess.Popen([BENCH, "--format", "json", "discover", "--repo", large, working],
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            until = time.monotonic() + 5
+            while not list(state.glob(".inventory_*")) and time.monotonic() < until:
+                time.sleep(0.002)
+            time.sleep(0.02)
+            p.send_signal(signal.SIGSTOP)
+            try:
+                time.sleep(1.1)
+            finally:
+                p.send_signal(signal.SIGCONT)
+            out, _ = p.communicate(timeout=10)
+            assert p.returncode == 2 and b"time limit" in out
+        assert set(state.iterdir()) == before
+        print("Independent entry, byte and elapsed-time refusals left no partial inventory.")
 
 
 with tempfile.TemporaryDirectory() as tmp:

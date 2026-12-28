@@ -1,5 +1,6 @@
 //! M2.1 metadata only. This module has no execution or provider authority.
 mod git;
+mod policy;
 mod scan;
 mod source;
 
@@ -130,35 +131,17 @@ pub fn parse(
     })
 }
 
-// No inference from the shell, repository, PATH or account files.
-#[derive(Debug, Default, PartialEq)]
-struct DeclaredSelection<'a> {
-    model: Option<&'a str>,
-    effort: Option<&'a str>,
-    tier: Option<&'a str>,
-}
-impl DeclaredSelection<'_> {
-    fn status(&self) -> &'static str {
-        if self.model.is_some() {
-            "declared only"
-        } else {
-            "unknown"
-        }
-    }
-}
-fn doctor(root: &Path, git: bool) -> Result<String> {
+fn doctor(
+    root: &Path,
+    state: Option<&Path>,
+    git: bool,
+    policy: &policy::Policy,
+    private: bool,
+) -> Result<String> {
     let disk = statvfs(root)?;
-    let present = |p: &str| {
-        if Path::new(p).is_file() {
-            "present (version unverified)"
-        } else {
-            "not detected"
-        }
-    };
-    let git_tools = git::dependencies().is_ok();
     let cpus = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(0);
+        .map(|n| n.get().to_string())
+        .unwrap_or_else(|_| "unknown".into());
     let memory = fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|s| {
@@ -171,37 +154,50 @@ fn doctor(root: &Path, git: bool) -> Result<String> {
             })
         })
         .map_or_else(|| "unknown".to_owned(), |k| format!("{} MiB", k / 1024));
-    let mut text = format!(
-        "Offline preflight   Linux/{}   {} available CPUs\nHost RAM available   {memory} (before cgroup limits)\nRepository   {}\nFilesystem   {} MiB available   {} free inodes\nGit commit reader   {}\nOptional Docker CLI   {}\nDevice acceleration   {}\nProvider selection   {}   Sign-in unknown\nIsolation, RAM and disk ceilings unverified. Execution disabled.",
-        env::consts::ARCH,
-        cpus,
-        if git {
-            "Git (default HEAD)"
-        } else {
-            "plain (use --working-tree)"
+    let source = if git {
+        "Git (default HEAD)"
+    } else {
+        "plain (use --working-tree)"
+    };
+    let available = disk.f_bavail.saturating_mul(disk.f_frsize) >> 20;
+    let storage = state.and_then(|path| statvfs(path).ok()).map_or_else(
+        || "unknown until private storage exists".to_owned(),
+        |disk| {
+            format!(
+                "{} MiB available   {} free inodes",
+                disk.f_bavail.saturating_mul(disk.f_frsize) >> 20,
+                disk.f_favail
+            )
         },
-        disk.f_bavail.saturating_mul(disk.f_frsize) >> 20,
-        disk.f_favail,
-        if git_tools {
-            "tools detected, versions unverified"
-        } else {
-            "requires Git, coreutils and util-linux under /usr/bin"
-        },
-        present("/usr/bin/docker"),
-        if Path::new("/dev/kvm").exists() {
-            "KVM device detected, access unverified"
-        } else {
-            "unknown"
-        },
-        DeclaredSelection::default().status()
     );
-    if !git_tools {
-        text.push_str("\nProvision missing packages from your trusted distribution or use --working-tree. Automatic installation unavailable.")
-    }
-    Ok(text)
+    let acceleration = if Path::new("/dev/kvm").exists() {
+        "KVM device detected, access unverified"
+    } else {
+        "KVM unavailable. Use a provisioned VM runner."
+    };
+    let limits = policy.limits;
+    Ok(format!(
+        "Offline preflight   Linux/{}   {cpus} available CPUs
+Host RAM available   {memory} (before cgroup limits)
+Repository   {source}
+Source filesystem   {available} MiB available   {} free inodes
+State filesystem   {storage}\nDiscovery limits   {} entries   {} bytes   {} seconds
+{}Device acceleration   {acceleration}
+Provider selection   {}
+Sign-in unknown. No account probe.
+Isolation and disk quotas unverified. Use the dedicated storage probe before enabling a runner.
+No installs, project execution or inference.",
+        env::consts::ARCH,
+        disk.f_favail,
+        limits.entries,
+        limits.bytes,
+        limits.seconds,
+        policy.tools(private),
+        policy.selection(private)
+    ))
 }
 
-fn state_root(root: &Path) -> Result<PathBuf> {
+fn state_root(root: &Path, create: bool) -> Result<Option<PathBuf>> {
     let base = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -210,8 +206,10 @@ fn state_root(root: &Path) -> Result<PathBuf> {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
                 .map(|p| p.join(".local/state"))
-        })
-        .ok_or(SCOPE)?;
+        });
+    let Some(base) = base else {
+        return if create { Err(SCOPE) } else { Ok(None) };
+    };
     let path = base.join("modernflowbench");
     if path.starts_with(root) || root.starts_with(&path) {
         return Err(SCOPE);
@@ -224,6 +222,9 @@ fn state_root(root: &Path) -> Result<PathBuf> {
         }
         current.push(c);
         if !current.try_exists()? {
+            if !create {
+                return Ok(None);
+            }
             match DirBuilder::new().mode(0o700).create(&current) {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
@@ -239,7 +240,7 @@ fn state_root(root: &Path) -> Result<PathBuf> {
             return Err(SCOPE);
         }
     }
-    Ok(path)
+    Ok(Some(path))
 }
 
 struct Stage(PathBuf);
@@ -257,7 +258,20 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
     let root = source::Root::open(&req.root)?;
     let has_git = root.exists(".git")?;
     if req.doctor {
-        return doctor(&root.path, has_git);
+        let state = state_root(&root.path, false)?;
+        let policy = policy::Policy::load(state.as_deref())?;
+        let report = doctor(
+            &root.path,
+            state.as_deref(),
+            has_git,
+            &policy,
+            req.interactive && io::stdout().is_terminal(),
+        )?;
+        if has_git && git::dependencies().is_err() {
+            eprintln!("{report}");
+            return Err(git::MISSING);
+        }
+        return Ok(report);
     }
     if !has_git && !req.working {
         return Err(Problem(
@@ -268,7 +282,8 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
     if !req.working {
         git::dependencies()?;
     }
-    let state = state_root(&root.path)?;
+    let state = state_root(&root.path, true)?.ok_or(STATE)?;
+    let policy = policy::Policy::load(Some(&state))?;
     let repo = if req.working {
         None
     } else {
@@ -286,17 +301,23 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
         .map_err(|_| STATE)?;
     let stage = Stage(tmp);
     let dir = &stage.0;
-    let mut scan = scan::Scan::default();
+    let scope = digest(&json!([
+        root.identity()?,
+        hash(root.path.as_os_str().as_encoded_bytes()),
+        if req.working {
+            "working_tree"
+        } else {
+            "commit"
+        }
+    ]));
+    let mut scan = scan::Scan::new(policy, scope);
     let capture = if let Some(repo) = repo {
         git::capture(repo, &root, &req, &mut scan, dir)
     } else {
         scan.working(&root)
             .map(|()| json!({"history":"none","source":"working_tree"}))
     };
-    let meta=capture.inspect_err(|_|{
-        let (files,bytes)=scan.counts();
-        eprintln!("Incomplete inventory. Scanned {files} files, {bytes} bytes. Remaining scope unverified. No inventory saved.");
-    })?;
+    let meta = capture.inspect_err(|cause| scan.report_stop(cause))?;
     root.check()?;
     let (mut inv, blobs, summary) = scan.finish(&meta, has_git)?;
     inv["inventory_id"] = json!(id);
@@ -307,7 +328,7 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
     }
     hashes.sort();
     hashes.dedup();
-    let manifest = json!({"schema_version":"1.0","kind":"manifest","producer":"preflight_1",
+    let manifest = json!({"schema_version":"1.0","kind":"manifest","producer":"preflight_2",
         "created_ms":SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|STATE)?.as_millis(),
         "artifact_kind":"inventory","artifact_digest":digest(&inv),"inputs":[],"blobs":hashes});
     for (name, value) in [("inventory.json", inv), ("manifest.json", manifest)] {
@@ -320,18 +341,4 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
         .map_err(|_| STATE)?;
     result["refs"] = json!({"inventory_id":id});
     Ok(format!("{summary}\nInventory   {id}   Local only"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn relayed_values_are_only_declared() {
-        let selection = DeclaredSelection {
-            model: Some("example"),
-            ..Default::default()
-        };
-        assert_eq!(selection.status(), "declared only");
-        assert_eq!((selection.effort, selection.tier), (None, None));
-    }
 }

@@ -1,10 +1,10 @@
 # Contributing to ModernFlowBench
 
-M1.1 implements the trusted offline demo. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](docs/roadmap/README.md) for later work. Only the demo, help and version are available in M1.1.
+The M2 preview adds local preflight to the trusted offline demo. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](docs/roadmap/README.md) for later work. See [preflight](docs/preflight.md) for current capabilities.
 
 ## Development setup
 
-Use Linux or WSL with Git, Bash, GNU coreutils, a C toolchain for bundled SQLite, Python 3.10+ with venv and pip, and [rustup](https://rustup.rs/) or a current stable Rust toolchain. We test with Python 3.14 in CI. For contributions, clone your fork instead and branch from the latest `main`.
+Use Linux or WSL2 with procfs, openat2, Git, Bash, GNU coreutils, util-linux, a C toolchain for bundled SQLite, Python 3.10+ with venv and pip, and [rustup](https://rustup.rs/) or a current stable Rust toolchain. We test with Python 3.14 in CI. For contributions, clone your fork instead and branch from the latest `main`.
 
 ```sh
 git clone https://github.com/IvanDuran02/ModernFlowBench.git
@@ -26,7 +26,11 @@ After setup, run the following checks from the checkout root. For a manual setup
 PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
 .venv/bin/python -I scripts/check-types.py
 .venv/bin/python -I scripts/check-demo.py
+.venv/bin/python -I scripts/check-routes.py
+.venv/bin/python -I scripts/check-preflight.py
 ```
+
+The preflight test uses synthetic repositories and a pseudo-terminal. Add `--large` for an optional 100,000-file test on disposable storage. It builds a Git index as well as a working tree. If your temporary directory has a small quota, select a larger trusted volume with `TMPDIR=/var/tmp .venv/bin/python -I scripts/check-preflight.py --large`. The [Docker probe](docs/roadmap/feasibility.md) is separate and never runs in setup or ordinary PR checks.
 
 The Rust script checks formatting, runs Clippy with warnings denied, runs workspace tests and builds the release binary and libraries. Use `cargo fmt --all` to fix formatting and `cargo test --locked --workspace` for a quick test cycle. Commit Cargo.lock changes with dependency updates.
 

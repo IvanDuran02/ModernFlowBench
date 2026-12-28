@@ -7,7 +7,7 @@
 
 ModernFlowBench is an open-source project building a local Rust CLI for comparing AI coding workflows on your own repository. We want developers to measure what changes when they add instructions, memory, skills, planning, reviewers or parallel agents.
 
-**M1.1 · Offline demo.** The Rust CLI runs a built-in inventory task, grades scripted edits, replays the evidence from SQLite and writes local reports. It cannot run your repository, call an AI model or publish results yet. Those capabilities have separate [roadmap gates](docs/roadmap/README.md).
+**M2 preview · Offline discovery.** The Rust CLI can inspect a repository, record a private inventory and run the M1.1 synthetic demo. It cannot execute your project, call a provider or publish results yet. Those capabilities have separate [roadmap gates](docs/roadmap/README.md).
 
 [Start with the specification](plan/m0/README.md) · [Roadmap](docs/roadmap/README.md) · [Contributing](CONTRIBUTING.md)
 
@@ -28,6 +28,19 @@ Descriptive only. No winner declared.
 ```
 
 Open `report.html` in the output directory printed by the command. Each run gets a new directory under `$XDG_STATE_HOME/modernflowbench` or `~/.local/state/modernflowbench`. The directory also contains `report.json`, `junit.xml` and the private replay journal `state.sqlite3`. Remove the directory when you no longer need the demo.
+
+### Inspect a project
+
+Run the built executable from a trusted location on Linux or WSL2 with `openat2` and procfs. Point it at the project you want to inspect.
+
+```bash
+target/release/bench doctor --repo .
+target/release/bench discover --repo .
+```
+
+Doctor reports local capabilities without starting project tools or checking accounts. Discover reads Git HEAD by default and saves a private inventory. Use `--working-tree` for a plain folder or local edits. This includes ignored files except [explicit exclusions](docs/preflight.md). The scan never runs the project's builds or tests. It cannot establish whether your workflow helps yet.
+
+Read the [scope, storage and limits](docs/preflight.md) before using private projects. See the [first feasibility results](docs/roadmap/feasibility.md) for the provider and storage experiments.
 
 ### Run in CI
 

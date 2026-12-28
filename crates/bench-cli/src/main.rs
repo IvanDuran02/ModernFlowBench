@@ -1,6 +1,7 @@
 //! Linux/WSL entry point. The private worker mode has no CLI, filesystem
 //! inputs, inherited environment, provider adapter or command interpreter.
 mod output;
+mod preflight;
 use modernflowbench::render;
 
 use modernflowbench::{Result, WorkerFailure, replay, run};
@@ -17,17 +18,22 @@ use std::{
 };
 
 const WORKER: &str = "modernflowbench-inventory-worker";
-const HELP: &str = "ModernFlowBench — synthetic offline benchmark
+const HELP: &str = "ModernFlowBench — offline demo and repository preflight
 
 Usage: bench [--ci] [--format text|json] demo --fixture inventory-v1 [--out DIR]
 
+       bench [--ci] [--format text|json] doctor --repo DIR
+       bench [--ci] [--format text|json] discover --repo DIR [--revision REF | --working-tree]
+
+  Git defaults to HEAD. Plain folders require --working-tree (includes ignored files).
+  --revision     HEAD, full SHA-1, refs/heads/NAME or refs/tags/NAME
   --ci           Run without prompts (the demo is always noninteractive)
   --format       Print a human summary or one JSON result (default text)
   --out DIR      Create a private directory under an existing trusted parent
   --help         Show usage
   --version      Show the CLI version
 
-No repository, model, network access or provider account is needed.";
+No model or provider account is needed. Automatic installs and execution are disabled.";
 
 fn launch(request: &[u8]) -> Result<Vec<u8>> {
     let mut child = Command::new(env::current_exe()?)
@@ -63,11 +69,12 @@ enum Action {
     Help,
     Version,
     Demo(Option<PathBuf>),
+    Preflight(preflight::Request),
 }
 
 fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Action, &'static str> {
     let mut ci = false;
-    let mut format = false;
+    let mut format = None;
     while let Some(flag) = args.first() {
         match flag.as_str() {
             "--ci" if !ci => {
@@ -75,9 +82,10 @@ fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Actio
                 args = &args[1..];
             }
             "--format"
-                if !format && matches!(args.get(1).map(String::as_str), Some("text" | "json")) =>
+                if format.is_none()
+                    && matches!(args.get(1).map(String::as_str), Some("text" | "json")) =>
             {
-                format = true;
+                format = Some(args[1].as_str());
                 args = &args[2..];
             }
             "--help" if args.len() == 1 => return Ok(Action::Help),
@@ -112,6 +120,10 @@ fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Actio
     };
     if args.len() == 1 && args[0] == "--help" {
         return Ok(Action::Help);
+    }
+    if matches!(first.as_str(), "doctor" | "discover") {
+        return preflight::parse(first == "doctor", args, ci || format == Some("json"))
+            .map(Action::Preflight);
     }
     if first != "demo" {
         return Err("unsupported");
@@ -211,9 +223,43 @@ fn main() -> ExitCode {
         Err("unsupported") => (
             2,
             "unsupported",
-            "This command is unavailable in M1. Use bench --help.",
+            "This operation is unavailable. Use bench --help.",
         ),
         Err(_) => (2, "usage", "Invalid arguments. Use bench --help."),
+        Ok(Action::Preflight(request)) => match preflight::execute(request, &mut result) {
+            Ok(text) => {
+                if machine {
+                    eprintln!("{text}");
+                } else {
+                    summary = Some(text);
+                }
+                (
+                    0,
+                    "ok",
+                    if command == "doctor" {
+                        "Offline checks complete. Execution unavailable."
+                    } else {
+                        "Private inventory saved. No execution authorized."
+                    },
+                )
+            }
+            Err(preflight::Problem(reason, message)) => {
+                result["next"] = match reason {
+                    "approval_required" => json!(["authorize"]),
+                    "missing_dependency" => json!(["review_dependencies"]),
+                    _ => json!(["check_config"]),
+                };
+                (
+                    match reason {
+                        "internal" => 4,
+                        "cancelled" => 3,
+                        _ => 2,
+                    },
+                    reason,
+                    message,
+                )
+            }
+        },
         Ok(Action::Demo(out)) => {
             let mut random = [0; 16];
             match File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)) {

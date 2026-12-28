@@ -715,7 +715,14 @@ fn component_documents_cannot_hide_or_smuggle_files() {
     }
     type Row<'a> = (&'a str, &'a str, Value);
     let home = |path: &str, data: &str| json!({"files":{path:text(data)}});
-    let table: [Row; 27] = [
+    let table: [Row; 29] = [
+        // Files in the project can be looked at, so they are never unknown.
+        ("project_rules", "state", json!({"state":"unknown"})),
+        (
+            "ticket_service",
+            "state",
+            json!({"state":"unknown","material":false}),
+        ),
         (
             "project_rules",
             "agent_file",
@@ -907,6 +914,14 @@ fn an_incomplete_setup_is_never_called_current() {
         json!({"baseline":"ordinary","treatment":"portable_current"})
     );
 
+    // Without its rules the arm is not the current setup either.
+    let mut reduced = Fixture::load().without_material_gaps();
+    reduced.component("project_rules")["state"] = json!("blocked_host");
+    assert_eq!(
+        propose(&reduced, full.clone()).err(),
+        Some(Refusal::Incomplete(vec!["project_rules".into()]))
+    );
+
     // The complete setup is another plan with its own confirmation.
     let current = propose(&Fixture::load().without_material_gaps(), full.clone()).unwrap();
     let (rows, primary) = arms(&current);
@@ -964,7 +979,8 @@ fn an_arm_without_any_difference_is_refused() {
         "project_memory",
     ] {
         let row = fixture.component(id);
-        row["state"] = json!("unknown");
+        row["state"] = json!("blocked_host");
+        row["material"] = json!(false);
         row["files"] = json!({});
     }
     let full = Request {

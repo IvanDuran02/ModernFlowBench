@@ -186,6 +186,10 @@
                 "if": { "properties": { "kind": { "enum": ["instructions", "skill", "memory"] }, "state": { "const": "available" } } },
                 "then": { "anyOf": [{ "properties": { "paths": { "minItems": 1 } } }, { "properties": { "files": { "minProperties": 1 } } }] },
                 "else": { "properties": { "files": { "maxProperties": 0 } } }
+              },
+              {
+                "if": { "properties": { "state": { "const": "unknown" } } },
+                "then": { "properties": { "paths": { "maxItems": 0 } } }
               }
             ]
           }

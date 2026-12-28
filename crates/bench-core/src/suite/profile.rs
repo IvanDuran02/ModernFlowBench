@@ -106,7 +106,10 @@ impl Component {
             // Plugins, hooks and services stay out until they can be mediated.
             State::Available => documentation || self.custom(),
             State::Replaced => matches!(self.kind, Kind::Defaults | Kind::Permissions),
-            State::BlockedCredential | State::BlockedHost | State::Unknown => !documentation,
+            State::BlockedCredential | State::BlockedHost => !documentation,
+            // Files of the project are there to be looked at. Leaving them out
+            // needs the same confirmation as any other blocked part.
+            State::Unknown => !documentation && self.paths.is_empty(),
         };
         if !state {
             return Err("state");

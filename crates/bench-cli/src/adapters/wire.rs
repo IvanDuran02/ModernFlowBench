@@ -62,9 +62,9 @@ fn decode<T: serde::de::DeserializeOwned>(frame: &[u8]) -> Result<T> {
     // then decode the original bytes so duplicate keys remain visible.
     let value: serde_json::Value = serde_json::from_slice(frame).map_err(|_| Error::Protocol)?;
     if !value.is_object()
-        || ["item", "usage"]
-            .iter()
-            .any(|key| value.get(key).is_some_and(|x| !x.is_object()))
+        || value.get("usage").is_some_and(|x| !x.is_object())
+        // Buffered enum tags can also deserialize from a numeric variant index.
+        || value.get("item").is_some_and(|item| !item.is_object() || !item["type"].is_string())
     {
         return Err(Error::Protocol);
     }
@@ -233,6 +233,8 @@ mod tests {
                 TRACE.lines().last().unwrap(),
                 r#"{"type":"turn.completed","usage":[8,2,1,4,1]}"#,
             ),
+            TRACE.replace(r#""type":"agent_message""#, r#""type":0"#),
+            TRACE.replace(r#""type":"error""#, r#""type":1"#),
             TRACE.replace("warning", "fatal"),
             TRACE.replace("turn.started", "turn.failed"),
             TRACE.replace("agent_message", "command_execution"),

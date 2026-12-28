@@ -359,7 +359,9 @@ fn stores_need_a_private_folder() {
     folder(&shared).unwrap();
     fs::set_permissions(&shared, Permissions::from_mode(0o777)).unwrap();
     let missing = scratch.0.join("missing/suites");
-    for path in [&shared.join("suites"), &missing, Path::new("relative")] {
+    // No other test process uses this name in the current folder.
+    let relative = Path::new(scratch.0.file_name().unwrap());
+    for path in [&shared.join("suites"), &missing, relative] {
         assert_eq!(Store::create(path).err(), Some(Error::Storage));
         assert_eq!(Store::open(path).err(), Some(Error::Storage));
         assert!(!path.exists());

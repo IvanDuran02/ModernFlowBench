@@ -4,7 +4,7 @@
 
 A comparison is only as good as its tasks. Before any agent runs, this library asks two questions. Can each grader tell a correct change from an incomplete or harmful one? Does every task work in every arm? Tasks that fail either question stay out, with a visible reason.
 
-This is a library for trusted Rust callers and synthetic projects. `bench suite` and `bench plan` still return `2 unsupported`. The planner runs nothing itself. A trusted driver builds the project and reports what it saw. The default tests use an in-process driver. The optional [lab](#reproduce) repeats their decisions with GCC in a sandbox.
+This is a library for trusted Rust callers and synthetic projects. `bench suite build`, `bench suite validate`, `bench suite freeze` and `bench plan` still return `2 unsupported`. The planner runs nothing itself. A trusted driver builds the project and reports what it saw. The default tests use an in-process driver. The optional [lab](#reproduce) repeats their decisions with GCC in a sandbox.
 
 ## From project to locked plan
 
@@ -83,7 +83,7 @@ A case that cannot prove itself is quarantined with one of these reasons.
 | `blocked_credential`, `blocked_host` | All except documentation | Dropped | Dropped | Dropped |
 | `unknown` | All except documentation | Unknown | Unknown | Unknown |
 
-The [filename rules](../crates/bench-core/src/context.rs) shared with discovery report files that an agent might load. Each of them needs an owner before a plan can exist. Files that belong to a blocked, replaced or unknown component are left out of every arm. Known agent files cannot count as documentation. Files that can start programs, such as `.mcp.json` or hook settings, cannot count as documentation, instructions, skills or memory. Home files must be UTF-8 text that an agent reads, without the executable bit. Settings, shell profiles, known credential files and private keys are refused. These rules apply to every listed file, even if no selected arm uses it.
+The [filename rules](../crates/bench-core/src/context.rs) shared with discovery report files that an agent might load. Each of them needs an owner before a plan can exist. Files that belong to a blocked, replaced or unknown component are left out of every arm. Known agent files cannot count as documentation. Files that can start programs, such as `.mcp.json` or hook settings, cannot count as documentation, instructions, skills or memory. Home files have stricter rules, because the benchmark writes them itself. Each must be a Markdown file (`.md` or `.mdc`) in UTF-8 without the executable bit, inside the folder of a known agent such as `.codex` or `.claude`. Its place has to match the kind of the component. Skills are in `skills/<name>/`, memory is below a folder named `memory` or `memories`, and everything else counts as instructions. Known credential files and private keys are refused. These rules apply to every listed file, even if no selected arm uses it. Declare a skill that needs scripts, or a customization in another place, as `blocked_host` for now.
 
 **If a material part is blocked,** a plan with `current` is refused. Setting `portable` accepts an arm without the listed parts. That arm is named `portable_current` and recorded as an ablation, so no report can present it as the full setup. A material part in state `unknown`, or an unknown part of the requested agent, does not stop a plan. It appears in `matched_blockers`, and a later report must not call the arms matched while that list has entries.
 
@@ -118,11 +118,11 @@ The arms of one task therefore run next to each other. For any two arms in one r
 
 A suite or plan needs only its confirmed digest to reopen. The library reads the stored inputs and driver observations, repeats every decision without running anything and requires the same digest. Changing a stored conclusion never works, even if all digests that refer to it are updated. Every record has to be there unchanged, including those that could be derived again.
 
-`recheck` repeats every control and preflight with another driver. M2.7 will use it with the final verifier. It returns new evidence that needs its own confirmation, and refuses if any case or task is decided differently.
+`recheck` repeats every control and preflight with another driver. M2.7 will use it with the final verifier. It returns new evidence that needs its own confirmation. It refuses if any case or task is decided differently, or if another arm is the first to fail.
 
-The private store keeps both in one append-only SQLite file, `suites.sqlite3`, inside a folder that only its owner can use. `Store::create` sets it up once. `Store::open` never turns another folder into a store. Saving fails if a record is already there with other contents.
+The private store is a folder of its own that only its owner can use. `Store::create` makes this folder and refuses a path that exists. It holds an append-only SQLite file for suites and plans, a small file named `store` that marks the folder, and `copies`. Do not keep other files there. `Store::open` changes nothing in a folder without that mark. If a crash interrupts `Store::create`, the mark is missing. Delete the folder and create it again. Saving fails if a record is already there with other contents.
 
-Each trial gets its own writable copy of the project and home files. It is deleted afterwards, or when the store opens again after a crash. These copies are in `copies-<hex>`, with random digits that the store remembers. The store deletes nothing else. A crash during `Store::create` can leave files that start with `suites-<hex>.new`, which you can delete.
+Each trial gets its own writable copy of the project and home files in `copies`. It is deleted afterwards, or when the store opens again after a crash.
 
 ## When something is refused
 
@@ -135,7 +135,7 @@ Each trial gets its own writable copy of the project and home files. It is delet
 | `Case` | Fix the named part of the candidate. See the next table. |
 | `Leak` | Remove the grader marker from the named file or prompt. Check whether other grader contents were copied with it. |
 | `Unhealthy` | Repair the project, recipe or driver until the unchanged project builds twice. |
-| `Driver` | Use the driver that checked the environment, or `recheck` with the new one. |
+| `Driver` | Use the driver that checked the environment, or `recheck` with the new one. Do not update the driver or its toolchain while a suite or plan is built. |
 | `NoEligibleCase` | Fix the listed cases. |
 | `Component` | Fix the named component. See the next table. |
 | `Unreviewed` | Add the file to a component of the right kind. |
@@ -161,9 +161,9 @@ Each trial gets its own writable copy of the project and home files. It is delet
 | `state`, `empty` | The kind does not allow this state, or an available component has no files. |
 | `path`, `claimed_twice`, `duplicate` | A path matches nothing, a file has two owners or an identifier is used twice. |
 | `agent_file`, `runtime_file` | An agent file is declared as documentation, or a file that can start programs as text. |
-| `home_file`, `credential` | A home file is executable or not text for an agent, or it looks like a credential. |
+| `home_file`, `credential` | A home file breaks the [rules above](#describe-the-current-setup), or it looks like a credential. |
 
-Folders and the private store add five more. `Storage` means that a folder or file is missing, damaged, linked or open to other users, or that old trial files cannot be deleted. `Exists` means that the folder already has a store, so open it. `Version` means another database schema, so use the matching build. `Busy` means that another process has the store open. `Unknown` means that no suite or plan with this digest was saved here.
+Folders and the private store add five more. `Storage` means that a folder or file is missing, damaged, linked or open to other users, or that old trial files cannot be deleted. `Exists` means that there is already something at the path of a new store. Open it if it is a store, or choose another path. `Version` means another database schema, so use the matching build. `Busy` means that another process has the store open. `Unknown` means that no suite or plan with this digest was saved here.
 
 ## Private formats
 
@@ -204,6 +204,7 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 
 - **Size.** 10,000 project files, 16 MiB per file and 64 MiB together. 1,000 cases with 4 MiB per file and 64 MiB together, 1,000 checks per case, 1,000 stack identifiers and 32 MiB per document. 32 MiB of different observations per suite and per plan. 50,000 cells, counted before exclusions. Trees stay in memory, so larger repositories are refused for now.
 - **Declarations.** Only project files are compared with the component list, and only by name. Forgotten documentation that is not named like a README, a missing global skill or a wrong `material` flag goes unnoticed.
+- **Contents.** Names and places decide what counts as text for an agent. Markdown can still contain settings, such as hooks in the front matter of a skill. M2.6 has to keep those from starting programs.
 - **Leaks.** The marker finds exact copies of grader files. It misses encoded, partial or paraphrased copies.
 - **Trust.** A digest identifies a plan. It does not show who made it. Someone who can replace both the stored objects and the confirmed digest can invent evidence. Only `recheck` runs the project again.
 - **Drivers.** The in-process driver imitates one small C program. The lab builds that program, not arbitrary projects.

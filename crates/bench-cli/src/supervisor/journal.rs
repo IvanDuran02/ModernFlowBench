@@ -251,19 +251,20 @@ impl Supervisor {
         {
             return Err(Error::Ownership);
         }
-        // A synthetic operation has no descendants or outstanding writers:
-        // it runs synchronously on the sole coordinator thread.
+        // Directory ownership alone cannot prove that an independently
+        // supervised runtime stopped. Never record stop intent while busy.
         let stopping = self
             .db
             .prepare("SELECT 1 FROM stopping WHERE attempt=?")?
             .exists([attempt])?;
+        let locked = self.claim_image(attempt, stopping)?;
         if !stopping {
-            self.verify_image(attempt, false)?;
             self.db
                 .execute("INSERT INTO stopping VALUES(?)", [attempt])?;
             self.point("stopping");
         }
-        self.remove_image(attempt)?;
+        self.remove_image(attempt, locked.as_ref())?;
+        drop(locked);
         self.point("removed");
         // Cleanup is mandatory even when the clock expires during teardown.
         let deadline: i64 =

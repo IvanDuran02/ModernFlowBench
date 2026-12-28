@@ -521,3 +521,32 @@ fn full_job_history_refuses_before_dispatch() {
     assert_eq!(run(&mut s, job(2), false).err(), Some(Error::Storage));
     assert_eq!(count(&s, "dispatch"), 1);
 }
+
+#[test]
+fn surviving_runtime_holds_slot_across_coordinator_loss() {
+    let (dir, mut s) = setup();
+    let j = job(33);
+    let grant = s.approve(j, live(), true, true).unwrap();
+    let lease = s.reserve(&grant, live()).unwrap();
+    s.allocate(&lease).unwrap();
+    let runtime = s.claim_image(&lease.attempt, false).unwrap().unwrap();
+    let inherited = runtime.try_clone().unwrap();
+    s.db.execute("INSERT INTO dispatch VALUES(?)", [&lease.attempt])
+        .unwrap();
+    drop(runtime);
+    assert_eq!(s.recover(), Err(Error::Busy));
+    assert_eq!(count(&s, "stopping"), 0);
+    assert_eq!(s.status(j.attempt).unwrap(), Some(Status::Held));
+    drop(s);
+    assert_eq!(Supervisor::resume(&dir.0, id(0)).err(), Some(Error::Busy));
+    assert!(dir.0.join("snapshot.img").is_file());
+    drop(inherited);
+    for _ in 0..2 {
+        let s = Supervisor::resume(&dir.0, id(0)).unwrap();
+        assert_eq!(s.status(j.attempt).unwrap(), Some(Status::Abandoned));
+        assert_eq!(count(&s, "released"), 1);
+        assert_eq!(count(&s, "dispatch"), 1);
+        assert_eq!(count(&s, "capture"), 0);
+        assert!(!dir.0.join("snapshot.img").exists());
+    }
+}

@@ -18,7 +18,7 @@ use rustix::{
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    ffi::CString,
+    ffi::{CStr, CString},
     fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, Read, Write},
     os::{
@@ -363,16 +363,7 @@ fn empty(root: &File, time: Duration) -> io::Result<()> {
                     unlinkat(folder, &name, AtFlags::empty())?;
                     continue;
                 }
-                loop {
-                    next += 1;
-                    let to = next.to_string();
-                    // Without this flag, it would replace an empty folder, even
-                    // the one of a running trial.
-                    match renameat_with(folder, &name, root, to, RenameFlags::NOREPLACE) {
-                        Err(Errno::EXIST) => (),
-                        result => break result?,
-                    }
-                }
+                lift(folder, &name, root, &mut next, end)?;
             }
             unlinkat(root, &name, AtFlags::REMOVEDIR)?;
         }
@@ -382,11 +373,31 @@ fn empty(root: &File, time: Duration) -> io::Result<()> {
     }
 }
 
+/// Move a nested folder to the top. Its new name is the next free number.
+fn lift(from: &File, name: &CStr, root: &File, next: &mut u64, end: Instant) -> io::Result<()> {
+    loop {
+        in_time(end)?;
+        *next += 1;
+        // Without this flag, it would replace an empty folder, even the one of
+        // a running trial.
+        let flags = RenameFlags::NOREPLACE;
+        match renameat_with(from, name, root, next.to_string(), flags) {
+            Err(Errno::EXIST) => (),
+            result => return Ok(result?),
+        }
+    }
+}
+
+fn in_time(end: Instant) -> io::Result<()> {
+    if Instant::now() >= end {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
 fn names(folder: &File, end: Instant) -> io::Result<impl Iterator<Item = io::Result<CString>>> {
     let names = Dir::read_from(folder)?.map(move |entry| {
-        if Instant::now() > end {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
+        in_time(end)?;
         Ok(entry?.file_name().to_owned())
     });
     Ok(names.filter(|name| !matches!(name, Ok(name) if [c".", c".."].contains(&&**name))))

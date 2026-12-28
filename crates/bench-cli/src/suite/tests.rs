@@ -518,17 +518,31 @@ fn a_deletion_ends_while_someone_keeps_adding_files() {
             let running = || !stop.load(Relaxed) && Instant::now() < end;
             scope.spawn(move || {
                 let names = (0..).take_while(|_| running());
-                names.for_each(|n| drop(fs::write(folder.join(format!("{writer}{n}")), "")));
+                names.for_each(|n| fs::write(folder.join(format!("{writer}{n}")), "").unwrap());
             })
         });
-        while fs::read_dir(&scratch.0).unwrap().count() < 100 {}
+        let writing = || !writers.iter().any(|writer| writer.is_finished());
+        while fs::read_dir(&scratch.0).unwrap().count() < 100 {
+            assert!(writing());
+        }
         let found = empty(&root, Duration::from_secs(1)).unwrap_err();
         assert_eq!(found.kind(), io::ErrorKind::TimedOut);
-        assert!(!writers.iter().any(|writer| writer.is_finished()));
+        assert!(writing());
         stop.store(true, Relaxed);
     });
     empty(&root, MAX_DELETION).unwrap();
     assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+
+    // Someone can also take all the names that a deletion wants to use.
+    for name in ["1", "nested"] {
+        fs::create_dir(scratch.0.join(name)).unwrap();
+    }
+    let lift = |end| lift(&root, c"nested", &root, &mut 0, end);
+    let found = lift(Instant::now()).unwrap_err();
+    assert_eq!(found.kind(), io::ErrorKind::TimedOut);
+    assert!(scratch.0.join("nested").exists());
+    lift(Instant::now() + MAX_DELETION).unwrap();
+    assert!(!scratch.0.join("nested").exists() && scratch.0.join("2").exists());
 }
 
 #[test]

@@ -362,10 +362,9 @@ fn recover(
             if known.iter().any(|t| is_at(t.folder.folder(), &path)) {
                 continue;
             }
-            if let Some(trial) = Trial::find(copies, &name) {
-                trial.delete(copies, in_time)?;
+            if discard(copies, &name, in_time)? {
                 deleted = true;
-            } else if !vacate(copies, &name) {
+            } else {
                 other = Some(place.join(OsStr::from_bytes(name.to_bytes())));
             }
         }
@@ -375,16 +374,31 @@ fn recover(
     }
 }
 
-/// Remove an empty folder that nobody has locked. This is what a crash leaves
-/// before a trial has its mark, or after it has lost it again.
-fn vacate(copies: &DirectoryLock, name: &CStr) -> bool {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let within = ResolveFlags::NO_XDEV;
-    let folder = openat2(copies.folder(), name, flags, Mode::empty(), within);
-    let lock = folder.map_err(io::Error::from);
-    let lock = lock.and_then(|folder| DirectoryLock::new(folder.into()));
+/// Delete a folder if it belongs to a trial that ended, or if it is empty. A
+/// crash leaves an empty one before a trial has its mark, or after it has lost
+/// it again. Returns false for anything else, which stays as it is.
+fn discard(
+    copies: &DirectoryLock,
+    name: &CStr,
+    in_time: &impl Fn() -> io::Result<()>,
+) -> Result<bool> {
+    let path = copies.path().join(OsStr::from_bytes(name.to_bytes()));
+    let old = fs::symlink_metadata(path)?.permissions();
+    let Some(folder) = unlock(copies.folder(), name).ok().flatten() else {
+        return Ok(false);
+    };
+    let mark = folder.path().join(OsStr::from_bytes(TRIAL.to_bytes()));
+    if fs::symlink_metadata(mark).is_ok_and(|mark| mark.is_file()) {
+        let name = name.to_owned();
+        Trial { name, folder }.delete(copies, in_time)?;
+        return Ok(true);
+    }
     // This keeps a folder with anything in it.
-    lock.is_ok_and(|_lock| unlinkat(copies.folder(), name, AtFlags::REMOVEDIR).is_ok())
+    let empty = unlinkat(copies.folder(), name, AtFlags::REMOVEDIR).is_ok();
+    if !empty {
+        folder.folder().set_permissions(old)?;
+    }
+    Ok(empty)
 }
 
 /// Where a folder is now, in a form that people can use.
@@ -406,11 +420,12 @@ fn empty(root: &File, in_time: &impl Fn() -> io::Result<()>) -> io::Result<()> {
         let mut done = true;
         for name in names(root, in_time)? {
             let name = name?;
-            if *name == *TRIAL {
+            let folder = unlock(root, &name)?;
+            if folder.is_none() && *name == *TRIAL {
                 continue;
             }
             done = false;
-            let Some(folder) = unlock(root, &name)? else {
+            let Some(folder) = folder else {
                 unlinkat(root, &name, AtFlags::empty())?;
                 continue;
             };
@@ -558,18 +573,6 @@ impl Trial {
         let (copies, flags) = (copies.folder(), RenameFlags::NOREPLACE);
         renameat_with(copies, NEW, copies, &name, flags)?;
         Ok(Self { name, folder })
-    }
-    /// Take the folder with this name if it belongs to a trial that ended.
-    fn find(copies: &DirectoryLock, name: &CStr) -> Option<Self> {
-        let mark = Path::new(OsStr::from_bytes(name.to_bytes()));
-        let mark = mark.join(OsStr::from_bytes(TRIAL.to_bytes()));
-        let mark = fs::symlink_metadata(copies.path().join(mark)).ok()?;
-        if !mark.is_file() {
-            return None;
-        }
-        let folder = unlock(copies.folder(), name).ok()??;
-        let name = name.to_owned();
-        Some(Self { name, folder })
     }
     fn path(&self, copies: &Path) -> PathBuf {
         copies.join(OsStr::from_bytes(self.name.to_bytes()))

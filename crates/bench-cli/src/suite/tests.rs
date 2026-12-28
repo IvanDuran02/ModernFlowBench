@@ -478,6 +478,8 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
             fchmod(&last, Mode::RUSR | Mode::XUSR).unwrap();
         };
         nest(&trial);
+        fs::remove_file(trial_mark(top(&trial))).unwrap();
+        fs::create_dir_all(trial_mark(top(&trial)).join("deep")).unwrap();
         for (path, mode) in [(trial.source(), 0o500), (top(&trial), 0)] {
             fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
         }
@@ -492,11 +494,21 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
         std::mem::forget(crashed);
         // It can also happen at every step before a folder has its name, and
         // before the last one of a deletion.
-        for name in ["new", "trial-1", "trial-2"] {
-            fs::create_dir(copies.join(name)).unwrap();
+        for (name, marked, mode) in [
+            ("new", false, 0o700),
+            ("trial-1", true, 0o700),
+            ("trial-2", false, 0o300),
+            ("trial-3", true, 0o600),
+            ("trial-4", true, 0),
+        ] {
+            let old = copies.join(name);
+            fs::create_dir(&old).unwrap();
+            if marked {
+                fs::write(trial_mark(&old), "").unwrap();
+            }
+            fs::set_permissions(old, Permissions::from_mode(mode)).unwrap();
         }
-        fs::write(trial_mark(&copies.join("trial-1")), "").unwrap();
-        assert_eq!(fs::read_dir(&copies).unwrap().count(), 4);
+        assert_eq!(fs::read_dir(&copies).unwrap().count(), 6);
         if round == "warm" {
             // For this store, its own trial is still running.
             assert_eq!(store.tidy(), Ok(()));
@@ -915,8 +927,11 @@ fn a_store_keeps_what_someone_moved_between_its_trials() {
         let same = copies.join(format!("trial-{number}"));
         let moved = [old, same, copies.join("new"), copies.join("another")][row].clone();
         fs::write(kept.join("file"), "").unwrap();
-        if row == 0 {
-            fs::create_dir(trial_mark(&kept)).unwrap();
+        // Neither of these is the mark of a trial.
+        match row {
+            0 => fs::create_dir(trial_mark(&kept)).unwrap(),
+            1 => symlink("file", trial_mark(&kept)).unwrap(),
+            _ => (),
         }
         fs::rename(&kept, &moved).unwrap();
         fs::set_permissions(&moved, Permissions::from_mode(0o500)).unwrap();

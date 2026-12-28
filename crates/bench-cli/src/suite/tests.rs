@@ -5,15 +5,18 @@ use modernflowbench_core::suite::{
     fixture::{Fixture, Parcel, SEED, request},
 };
 use rustix::{
-    fs::{FlockOperation, fchmod, flock, mkdirat},
+    fs::{FlockOperation, fchmod, flock, mkdirat, openat},
     process::{Resource, Rlimit, setrlimit},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::symlink,
     process::Command,
-    sync::mpsc,
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 fn lock(draft: Draft) -> Locked {
@@ -501,6 +504,30 @@ fn deep_folders_are_deleted_with_a_small_stack() {
     let deletion = thread.spawn(move || empty(&root)).unwrap();
     deletion.join().unwrap().unwrap();
     assert_eq!(fs::read_dir(top).unwrap().count(), 0);
+}
+
+#[test]
+fn a_deletion_ends_while_someone_keeps_adding_files() {
+    let scratch = Scratch::new();
+    let store = Store::create(&scratch.0.join("suites")).unwrap();
+    let plan = plan();
+    let trial = store.copy(plan.start("bare").unwrap()).unwrap();
+    let folder = fs::canonicalize(top(&trial)).unwrap();
+    let stop = AtomicBool::new(false);
+    let end = Instant::now() + Duration::from_secs(20);
+    let write = || {
+        let names = (0..).take_while(|_| !stop.load(Relaxed) && Instant::now() < end);
+        names.for_each(|n| drop(fs::write(folder.join(format!("new{n}")), "")));
+    };
+    std::thread::scope(|scope| {
+        let writers = [(); 4].map(|()| scope.spawn(write));
+        while !folder.join("new9").exists() {}
+        drop(trial);
+        assert!(!writers.iter().any(|writer| writer.is_finished()));
+        stop.store(true, Relaxed);
+    });
+    assert_eq!(store.tidy(), Ok(()));
+    assert!(!folder.exists());
 }
 
 #[test]

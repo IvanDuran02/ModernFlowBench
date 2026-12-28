@@ -1,5 +1,6 @@
 //! Repeat the frozen decisions with a real compiler inside a sandbox.
 use super::*;
+use crate::broker::tests::Scratch;
 use modernflowbench_core::{
     inventory::digest,
     suite::{
@@ -252,6 +253,54 @@ fn a_hostile_program_only_affects_its_own_answers() {
         panic!("a forged verdict must not count");
     };
     assert_eq!(rejected[0].reason, "reference_rejected");
+}
+
+#[test]
+#[ignore = "requires a Linux lab where users can create mount namespaces"]
+fn a_mounted_folder_is_never_emptied() {
+    const CHILD: &str = "MFB_TEST_MOUNT";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = Command::new("unshare");
+        let child = child.args(["--user", "--map-root-user", "--mount"]);
+        let child = child.arg(std::env::current_exe().unwrap());
+        let name = "suite::lab::a_mounted_folder_is_never_emptied";
+        let output = child.args(["--ignored", "--exact", name]).env(CHILD, "1");
+        let output = output.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    let scratch = Scratch::new();
+    let [outside, trial] = ["outside", "trial"].map(|name| scratch.0.join(name));
+    let kept = outside.join("inner/kept");
+    fs::create_dir_all(outside.join("inner")).unwrap();
+    fs::write(&kept, "").unwrap();
+    fs::write(outside.join("kept"), "").unwrap();
+    // The first is at the top, where trials have nothing of their own.
+    for place in ["mounted", "home/deep/mounted"] {
+        let place = trial.join(place);
+        fs::create_dir_all(&place).unwrap();
+        let mount = Command::new("mount")
+            .arg("--bind")
+            .args([&outside, &place])
+            .status();
+        assert!(mount.unwrap().success());
+        assert!(empty(&fs::File::open(&trial).unwrap()).is_err());
+        assert!(kept.exists() && outside.join("kept").exists());
+        // It can be somewhere else by now.
+        let place = fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let place = place.lines().filter_map(|line| line.split(' ').nth(4));
+        let mut place = place.filter(|path| path.starts_with(trial.to_str().unwrap()));
+        let place = place.next_back().unwrap();
+        assert!(
+            Command::new("umount")
+                .arg(place)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(empty(&fs::File::open(&trial).unwrap()).is_ok());
+        assert_eq!(fs::read_dir(&trial).unwrap().count(), 0);
+    }
 }
 
 #[test]

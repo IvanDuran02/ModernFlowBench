@@ -9,7 +9,7 @@ use modernflowbench_core::suite::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustix::{
-    fs::{AtFlags, CWD, Dir, Mode, OFlags, ResolveFlags, openat, openat2, renameat, unlinkat},
+    fs::{AtFlags, CWD, Dir, Mode, OFlags, ResolveFlags, openat2, renameat, unlinkat},
     io::Errno,
     path::Arg,
 };
@@ -32,6 +32,9 @@ const MARK: &str = "store";
 const MARKED: &[u8] = b"ModernFlowBench suite store\n";
 /// Working space for trials.
 const COPIES: &str = "copies";
+/// How often `empty` accepts files that it did not move there itself. One scan
+/// finds all that exist. More only help if a file system skips some of them.
+const MAX_SCANS: u32 = 3;
 const V1: &str = include_str!("v1.sql");
 
 #[derive(Debug, PartialEq, Eq)]
@@ -332,15 +335,18 @@ fn folder(path: &Path) -> io::Result<()> {
 /// stack. Move every nested folder to the top before emptying it. Then paths
 /// stay short, nothing recurses and only a few descriptors are open at a time.
 /// Running trials and open stores have locked their folders. If one of them was
-/// moved in here, this fails and leaves it alone.
+/// moved in here, this fails and leaves it alone. The same goes for a mounted
+/// file system. It also fails if someone keeps adding files.
 fn empty(root: &File) -> io::Result<()> {
     root.set_permissions(Permissions::from_mode(0o700))?;
-    let mut next = 0_u64;
+    let (mut next, mut scans) = (0_u64, 0);
     loop {
-        let mut done = true;
+        let (mut done, mut others) = (true, false);
         for name in names(root)? {
             let name = name?;
             done = false;
+            let number = name.to_str().ok().and_then(|name| name.parse().ok());
+            others |= !number.is_some_and(|number: u64| number <= next);
             let Some(folder) = unlock(root, &name)? else {
                 unlinkat(root, &name, AtFlags::empty())?;
                 continue;
@@ -366,6 +372,11 @@ fn empty(root: &File) -> io::Result<()> {
         if done {
             return Ok(());
         }
+        // Deep folders take many scans, but then only find what was moved.
+        scans += u32::from(others);
+        if scans > MAX_SCANS {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
     }
 }
 
@@ -378,7 +389,7 @@ fn names(folder: &File) -> io::Result<impl Iterator<Item = io::Result<CString>>>
 /// Returns `None` for anything that is not a folder.
 fn unlock(at: impl AsFd, name: impl Arg) -> io::Result<Option<DirectoryLock>> {
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let handle = match openat(at, name, flags, Mode::empty()) {
+    let handle = match openat2(at, name, flags, Mode::empty(), ResolveFlags::NO_XDEV) {
         Err(Errno::NOTDIR | Errno::LOOP) => return Ok(None),
         handle => handle?,
     };

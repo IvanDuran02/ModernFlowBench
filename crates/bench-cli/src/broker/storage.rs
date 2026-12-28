@@ -79,11 +79,11 @@ pub(crate) fn connect(path: &Path) -> Result<Connection> {
     )?;
     db.execute_batch(
         "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;
-        PRAGMA recursive_triggers=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;",
+        PRAGMA recursive_triggers=ON; PRAGMA synchronous=EXTRA; PRAGMA temp_store=MEMORY;",
     )?;
     let valid: bool = db.query_row(
         "SELECT (SELECT * FROM pragma_foreign_keys)=1
-        AND (SELECT * FROM pragma_recursive_triggers)=1 AND (SELECT * FROM pragma_synchronous)=2
+        AND (SELECT * FROM pragma_recursive_triggers)=1 AND (SELECT * FROM pragma_synchronous)=3
         AND (SELECT * FROM pragma_journal_mode)='delete'",
         [],
         |r| r.get(0),

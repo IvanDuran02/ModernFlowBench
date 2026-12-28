@@ -1,7 +1,10 @@
 use super::*;
 use crate::broker::storage;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+use rustix::fs::{RenameFlags, renameat_with};
 use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+
+const DATABASE: &str = "supervisor.sqlite3";
 
 const SQL: &str = include_str!("v1.sql");
 const TABLES: [&str; 8] = [
@@ -47,6 +50,26 @@ fn install(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Build under a fresh private name. A crash before publication cannot
+// poison the final name. Never adopt or unlink a previous staging file.
+fn stage(dir: &Path, runner: Id) -> Result<String> {
+    let name = format!("bootstrap-{}.new", random_id()?.hex());
+    let path = dir.join(&name);
+    let file = OpenOptions::new()
+        .create_new(true)
+        .mode(0o600)
+        .write(true)
+        .open(&path)?;
+    let mut db = storage::connect(&path)?;
+    let tx = db.transaction_with_behavior(Immediate)?;
+    install(&tx)?;
+    tx.execute("INSERT INTO runner VALUES(1,?,1)", [runner.hex()])?;
+    tx.commit()?;
+    drop(db);
+    file.sync_all()?;
+    Ok(name)
+}
+
 impl Supervisor {
     /// The directory is provisioned by the trusted runner outside checkouts.
     /// A single owner coordinates this capacity. Never use alternate roots.
@@ -60,22 +83,24 @@ impl Supervisor {
     fn open(dir: &Path, runner: Id, new: bool) -> Result<Self> {
         let lock = storage::lock(dir)?;
         let root = File::open(dir)?;
-        let path = dir.join("supervisor.sqlite3");
+        let path = dir.join(DATABASE);
         if new {
-            OpenOptions::new()
-                .create_new(true)
-                .mode(0o600)
-                .write(true)
-                .open(&path)?;
-        }
-        let mut db = storage::connect(&path)?;
-        if new {
-            let tx = db.transaction_with_behavior(Immediate)?;
-            install(&tx)?;
-            tx.execute("INSERT INTO runner VALUES(1,?,1)", [runner.hex()])?;
-            tx.commit()?;
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Err(Error::Storage),
+            }
+            let name = stage(dir, runner)?;
+            renameat_with(
+                &root,
+                name.as_str(),
+                &root,
+                DATABASE,
+                RenameFlags::NOREPLACE,
+            )
+            .map_err(|_| Error::Storage)?;
             root.sync_all()?;
         }
+        let mut db = storage::connect(&path)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let reference = Connection::open_in_memory()?;
         install(&reference)?;
@@ -280,4 +305,27 @@ impl Supervisor {
             )
             .optional()?)
     }
+}
+
+#[test]
+fn interrupted_bootstrap_preserves_staging_and_allows_fresh_create() {
+    let dir = crate::broker::tests::Scratch::new();
+    let runner = Id::of(b"lab");
+    let name = stage(&dir.0, runner).unwrap();
+    assert!(!dir.0.join(DATABASE).exists());
+    let staged = dir.0.join(name);
+    let bytes = std::fs::read(&staged).unwrap();
+    let s = Supervisor::create(&dir.0, runner).unwrap();
+    assert_eq!(
+        s.db.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    drop(s);
+    assert_eq!(
+        Supervisor::create(&dir.0, runner).err(),
+        Some(Error::Storage)
+    );
+    Supervisor::resume(&dir.0, runner).unwrap();
+    assert_eq!(std::fs::read(staged).unwrap(), bytes);
 }

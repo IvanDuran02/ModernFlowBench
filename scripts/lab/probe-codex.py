@@ -11,7 +11,7 @@ import threading
 import time
 
 
-def isolated(binary, mode):
+def isolated(binary, mode, args=()):
     start = time.monotonic()
     subprocess.run([
         "/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all",
@@ -21,9 +21,11 @@ def isolated(binary, mode):
         "--dir", "/work", "--dir", "/home/lab", "--dir", "/settings",
         "--ro-bind", str(binary), "/codex",
         "--ro-bind", str(Path(__file__).resolve()), "/experiment.py",
-        "--chdir", "/work", "/usr/bin/python3", "-I", "/experiment.py", mode,
+        "--chdir", "/work", "/usr/bin/python3", "-I", "/experiment.py", mode, *args,
     ], env={"PATH": "/usr/bin:/bin", "HOME": "/home/lab", "CODEX_HOME": "/settings"},
-        timeout=40, check=True, stdin=subprocess.DEVNULL)
+        timeout=40, check=True, stdin=None if args else subprocess.DEVNULL)
+    if args:
+        return
     print(mode, round(time.monotonic() - start, 2), "seconds", flush=True)
 
 
@@ -37,7 +39,7 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
             self.send_error(400)
             return
         request = json.loads(self.rfile.read(length))
-        if self.server.revoked or len(self.server.calls) >= 2:
+        if self.server.revoked or len(self.server.calls) >= self.server.limit:
             self.send_error(403)
             return
         assert "Authorization" not in self.headers
@@ -50,7 +52,7 @@ class Endpoint(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        if len(self.server.calls) == 1:
+        if len(self.server.calls) == 1 and self.server.limit == 2:
             item = {"type": "function_call", "call_id": "call1", "name": "exec_command",
                     "arguments": json.dumps({"cmd": self.server.check})}
         else:
@@ -81,6 +83,7 @@ def probe(mode):
     server = http.server.HTTPServer(("127.0.0.1", 0), Endpoint)
     server.check = "cat /work/input; if test -r /settings/marker; then cat /settings/marker; fi"
     server.calls = []
+    server.limit = 1 if mode in ("adapter", "cancel") else 2
     server.revoked = False
     server.cancel_test = mode == "cancel"
     server.started = threading.Event()
@@ -100,7 +103,16 @@ stream_max_retries = 0
     cmd = ["/codex", "exec", "--ephemeral", "--skip-git-repo-check", "--no-subagents",
            "--no-read-memories", "--web-search", "disabled", "--sandbox", "read-only",
            "--effort", "medium", "--json", "Read the fixture"]
-    if server.cancel_test:
+    if mode == "adapter":
+        # The Rust adapter supplies the exact argv and synthetic stdin.
+        result = subprocess.run(["/codex", *sys.argv[2:]], capture_output=True,
+                                timeout=30, check=True)
+        assert len(server.calls) == 1 and server.calls[0]["reasoning"]["effort"] == "medium"
+        assert "Read the fixture" in json.dumps(server.calls[0]["input"])
+        assert "synthetic-" not in json.dumps(server.calls[0]["input"])
+        assert len(result.stdout) <= 65536
+        sys.stdout.buffer.write(result.stdout)
+    elif server.cancel_test:
         with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
             try:
                 assert server.started.wait(25)
@@ -130,19 +142,25 @@ stream_max_retries = 0
     conn = http.client.HTTPConnection(*server.server_address, timeout=2)
     conn.request("POST", "/v1/responses", "{}")
     assert conn.getresponse().status == 403
-    assert len(server.calls) == (1 if server.cancel_test else 2)
+    assert len(server.calls) == server.limit
     conn.close()
     server.shutdown()
     server.server_close()
+    if mode == "adapter":
+        return
     print("Accepted", len(server.calls), "synthetic requests. Late request refused.")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or not __debug__:
+    if len(sys.argv) < 2 or not __debug__:
         sys.exit("Supply the standalone Codex path with assertions enabled")
     if Path(__file__) == Path("/experiment.py"):
         probe(sys.argv[1])
-    else:
+    elif len(sys.argv) > 3 and sys.argv[1] == "--adapter":
+        isolated(Path(sys.argv[2]).resolve(strict=True), "adapter", sys.argv[3:])
+    elif len(sys.argv) == 2:
         binary = Path(sys.argv[1]).resolve(strict=True)
         for layout in ["colocated", "worker", "proxy", "fresh", "cancel"]:
             isolated(binary, layout)
+    else:
+        sys.exit("Invalid laboratory arguments")

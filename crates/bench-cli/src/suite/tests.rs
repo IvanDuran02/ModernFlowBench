@@ -687,6 +687,16 @@ fn nothing_else_can_pose_as_a_file_of_the_database() {
     let mut store = Store::open(&folder).unwrap();
     assert_eq!(store.save_plan(&plan), Ok(()));
     assert!(store.plan(&digest).is_ok());
+    // An open store would still find the plan in a file that is gone.
+    let other = scratch.0.join("other");
+    drop(Store::create(&other).unwrap());
+    fs::rename(other.join(NAME), folder.join(NAME)).unwrap();
+    assert_eq!(store.save_plan(&plan), Err(Error::Storage));
+    assert_eq!(store.plan(&digest).err(), Some(Error::Storage));
+    drop(store);
+    let mut store = Store::open(&folder).unwrap();
+    assert_eq!(store.plan(&digest).err(), Some(Error::Unknown));
+    assert_eq!(store.save_plan(&plan), Ok(()));
 }
 
 #[test]

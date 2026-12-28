@@ -303,6 +303,7 @@ fn a_mounted_folder_is_never_emptied() {
     mount(&outside, &copies);
     let store = Store {
         db: Connection::open_in_memory().unwrap(),
+        file: (0, 0),
         lock: DirectoryLock::new(fs::File::open(&dir).unwrap()).unwrap(),
         dir,
         copies: OnceCell::new(),

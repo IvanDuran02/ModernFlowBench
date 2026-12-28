@@ -52,11 +52,16 @@ impl DirectoryLock {
     }
 }
 
+/// No other file has this identity while one is open.
+pub(crate) type Identity = (u64, u64);
+fn id(meta: &fs::Metadata) -> Identity {
+    (meta.dev(), meta.ino())
+}
+
 /// Whether `path` leads to this open file or folder. Links are not followed.
 pub(crate) fn is_at(handle: &File, path: &Path) -> bool {
-    let id = |meta: fs::Metadata| (meta.dev(), meta.ino());
-    let found = fs::symlink_metadata(path).map(id);
-    found.is_ok_and(|found| handle.metadata().map(id).is_ok_and(|id| id == found))
+    let found = fs::symlink_metadata(path);
+    found.is_ok_and(|found| handle.metadata().is_ok_and(|meta| id(&meta) == id(&found)))
 }
 
 impl Drop for DirectoryLock {
@@ -93,10 +98,11 @@ pub(crate) fn lock(dir: &Path) -> Result<DirectoryLock> {
 
 /// SQLite opens the files next to a database without looking at them first. It
 /// would write through a hard link or a mount into another file, and wait for a
-/// FIFO.
-pub(crate) fn private(dir: &File, database: impl AsRef<OsStr>) -> Result<()> {
+/// FIFO. Returns which file the database is.
+pub(crate) fn private(dir: &File, database: impl AsRef<OsStr>) -> Result<Identity> {
     // This looks at a file without opening it.
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut found = None;
     for suffix in ["", "-journal", "-wal", "-shm"] {
         let mut name = database.as_ref().to_owned();
         name.push(suffix);
@@ -112,8 +118,9 @@ pub(crate) fn private(dir: &File, database: impl AsRef<OsStr>) -> Result<()> {
         {
             return Err(Error::Storage);
         }
+        found.get_or_insert(id(&meta));
     }
-    Ok(())
+    found.ok_or(Error::Storage)
 }
 
 pub(crate) fn connect(path: &Path) -> Result<Connection> {

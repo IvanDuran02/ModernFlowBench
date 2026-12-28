@@ -2,7 +2,7 @@
 //! Library only: no command can run a suite or plan yet.
 use crate::broker::{
     self,
-    storage::{self, DirectoryLock, connect, is_at, schema},
+    storage::{self, DirectoryLock, Identity, connect, is_at, schema},
 };
 use modernflowbench_core::suite::{
     Cases, Environment, Locked, MAX_BLOB, MAX_JSON, Objects, Refusal, Start, Suite, Tree,
@@ -114,6 +114,8 @@ fn read(root: impl AsFd, path: &str, max: usize) -> Option<Vec<u8>> {
 /// Frozen suites and locked plans in a private folder with one owner.
 pub struct Store {
     db: Connection,
+    /// The file that `db` has open.
+    file: Identity,
     dir: PathBuf,
     /// Locked like the store, so that another one never takes it for its own.
     copies: OnceCell<DirectoryLock>,
@@ -158,6 +160,7 @@ impl Store {
     }
 
     fn load(dir: &Path, lock: DirectoryLock) -> Result<Self> {
+        let file = storage::private(lock.folder(), NAME)?;
         let db = connect(&dir.join(NAME))?;
         let reference = Connection::open_in_memory()?;
         reference.execute_batch(V1)?;
@@ -167,6 +170,7 @@ impl Store {
         }
         let store = Self {
             db,
+            file,
             dir: dir.into(),
             copies: OnceCell::new(),
             left: RefCell::default(),
@@ -213,11 +217,12 @@ impl Store {
     }
     /// SQLite looks for its journal at the old path. Another store may be there
     /// by now, so nothing works until this one is opened again. Something else
-    /// may also have taken the place of the journal.
+    /// may also have taken the place of the database or its journal.
     fn ready(&self) -> Result<()> {
         let stayed = is_at(self.lock.folder(), &self.dir);
         stayed.then_some(()).ok_or(Error::Storage)?;
-        Ok(storage::private(self.lock.folder(), NAME)?)
+        let same = storage::private(self.lock.folder(), NAME)? == self.file;
+        same.then_some(()).ok_or(Error::Storage)
     }
 
     pub fn save_suite(&mut self, suite: &Suite) -> Result<()> {

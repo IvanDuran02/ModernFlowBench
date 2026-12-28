@@ -4,6 +4,20 @@
 
 **A large simulation must fit even when it fails.** Estimate before launch, enforce limits outside the job and reconcile what remains. Apply this to dependency builds, setup, calibration, agents, services, independent verification, regrades and cleanup. A one-worker setting alone cannot contain a single large job.
 
+## Runner state
+
+M2.1 introduces a private state root outside all checkouts. Default to `$XDG_STATE_HOME/modernflowbench` or `~/.local/state/modernflowbench`. Discover stores immutable inventories there. Keep M1.1 per-run journals intact. Design a separate local SQLite runner ledger, schema v1, for shared reservations, ownership, leases and unresolved charges. M2.2 implements it. Require a protected parent, owner-only access and a stable runner identity. Use one trusted coordinator and ledger for each shared resource pool. For an ephemeral runner, host that coordinator on durable infrastructure outside the guest and access it through a scoped channel. Keep SQLite on the coordinator's local disk. Separate users, alternate state roots and machines cannot independently reserve the same shared capacity.
+
+Use a single writer and short immediate transactions to check and reserve together. Never hold the transaction across an external call. Persist intent, then append the outcome. Use unique operation keys for reconciliation with run journals. Refuse unknown versions. Migrate under exclusive access on a verified copy, retain the original on failure and record the source digest. Test concurrent opens, abrupt termination and migration rollback. A read-only doctor neither creates nor migrates the ledger.
+
+## Storage feasibility
+
+M2.0 should first test a disposable Linux VM with Docker inside and preallocated, fixed-capacity storage. Reserve physical backing on the host, cap host-side logs and snapshots, and isolate the recovery ledger from job storage. Partition writable job capacity from shared runtime and emergency space. Require enforceable per-job limits or dedicate the bounded guest to a single job. Compare with a pre-provisioned runner using quota-backed filesystems. Do not assume a container root-layer limit covers volumes, logs or build caches.
+
+Test both ext4 and XFS hosts. Independently overflow a root layer, volume, build cache, runtime log, temporary directory and inode pool. Verify host reserves survive abrupt termination and repeated runs. Reject any backend with unbounded writable paths. Select a default only after measuring cold setup, peak overhead, enforcement and complete teardown. Record device acceleration separately.
+
+One-time setup must list runtime and image sources, digests, host space, virtualization or filesystem permissions, required administrator steps and undo. Prefer an existing verified backend. Offer isolated provisioning by approval. Leave privileged host changes to explicit administrator provisioning. Undo releases only recorded, inactive guest images and resources owned by this installation. Doctor reports the precise missing capability and a supported alternative.
+
 ## Preview and admission
 
 Read effective limits from the host, parent resource group, trusted runner policy and backing stores. Include the actual Docker storage location, state directory, temporary files and any external device runner. Group paths on the same filesystem into one pool. Treat separate volumes and machines independently. Report available capacity, reserved headroom, prior observations, uncertainty and hard limits separately.
@@ -16,7 +30,7 @@ Read effective limits from the host, parent resource group, trusted runner polic
 
 ### Worked capacity example
 
-Illustrative values for a protected test runner, **not** measured requirements. One attempt occupies a slot until its verifier and scratch cleanup finish. The example assumes a single storage pool and no other jobs.
+Illustrative values for a protected test runner, **not** measured requirements. One attempt occupies a slot until its verifier and scratch cleanup finish. Release agent scratch before starting the verifier. For large trees use a shared immutable base and bounded writable changes per job. The example assumes a single storage pool and no other jobs. For a VM these numbers apply inside a provisioned guest. Check host backing and guest overhead separately.
 
 | Pool | Available now | Reserved outside slots | Per slot | Slots |
 | --- | ---: | ---: | ---: | ---: |
@@ -25,7 +39,16 @@ Illustrative values for a protected test runner, **not** measured requirements. 
 | Disk | 90 GiB | 15 GiB emergency + 12 GiB new layers + 3 GiB evidence | 24 GiB | 2 |
 | Emulators | 1 | 0 | 1 | 1 |
 
-Assume 12 cells, zero retries, at most 192 MiB retained per cell and 768 MiB for controls, indexes and reports. That is 3 GiB total. Each 24 GiB scratch limit includes 6 GiB workspace/build, 4 GiB database and device state, 10 GiB simulation files and 4 GiB temporary capture space. Twelve simulations may write 120 GiB over time. Only one runs here because the emulator limits concurrency. With two emulators and sufficient provider capacity the same plan could fit two slots before lock.
+Assume 12 cells, zero retries, at most 192 MiB retained per cell and 768 MiB for controls, indexes and reports. That is 3 GiB total. Each 24 GiB scratch limit includes 6 GiB workspace/build, 4 GiB database and device state, 10 GiB simulation files and 4 GiB temporary capture space. Assume one task, two arms and six repetitions. The scratch allocation can be reused. Cumulative writes still matter for throughput and storage wear. Only one runs here because the emulator limits concurrency. With two emulators and sufficient provider capacity the same plan could fit two slots before lock.
+
+| Phase | Illustrative cumulative writes |
+| --- | ---: |
+| Setup | 12 GiB of new layers |
+| Calibration | 4 controls × 2 runs × 10 GiB = 80 GiB |
+| Agents | 12 cells × 1 simulation × 10 GiB = 120 GiB |
+| Independent verification | 12 cells × 1 simulation × 10 GiB = 120 GiB |
+
+That is 332 GiB of modeled writes before build churn, exports, other probes and retries. These are example writes, separate from retained capacity. A storage quota alone cannot bound repeated overwrites. Track cumulative I/O independently.
 
 The first slot requires at least 54 GiB free including reserves. With 50 GiB available, show a 4 GiB shortfall. Reducing workers cannot fix it. Offer a different scratch volume, removal of eligible owned caches or a smaller reviewed workload. Recompute coverage and budgets before approval. Never silently shorten a simulation, drop tests, change target or weaken a cap.
 
@@ -40,9 +63,11 @@ The first slot requires at least 54 GiB free including reserves. With 50 GiB ava
 
 Probe actual enforcement on the target backend with a disposable job. An advisory free-space poll cannot replace a quota. If a required control is unavailable, block before work with `2 unsupported` and show the missing capability or suitable runner. Do not run natively as a fallback. Keep journal and emergency capacity outside worker reach.
 
-**Proposed initial pressure policy.** At 80% of an attempt's storage allowance, warn and suppress optional diagnostics. At 90%, pause new admissions on that pool and begin controlled shutdown if the next bounded write cannot fit. Enforce the hard limit even for a sudden burst. When host emergency headroom is breached, stop admissions immediately and cancel affected work if safety cannot be maintained. Resume only after reconciliation and restored headroom. Freeze thresholds and cancellation order in policy. Keep optional capture changes visible. Never discard required checks to save a run.
+**Proposed initial pressure policy.** At 80% of an attempt's storage allowance, warn and suppress optional diagnostics. At 90%, pause new admissions on that pool. Allow active jobs to finish within hard quotas while host reserves remain intact. Enforce the hard limit even for a sudden burst. When host emergency headroom is breached, stop admissions immediately and cancel affected work if safety cannot be maintained. Resume only after reconciliation and restored headroom. Freeze thresholds and cancellation order in policy. Keep optional capture changes visible. Never discard required checks to save a run.
 
 Preserve the [M0 duration and outcome rules](../../plan/m0/01-data.md#outcomes-and-units). Queue time and independent grading stay outside agent duration. A proven task deadline or spend exhaustion counts as failure. Host pressure, lost devices or missing required evidence leave affected dispatched cells invalid unless already conclusively adjudicated. Unlaunched cells remain unrun. Separate setup cost and cleanup overhead from task metrics. Flag changed hardware, contention, cache state and resource classes before comparing speed.
+
+Freeze per-task resource ceilings and any failure policy equally across arms. Use `fail/veto` for a task-caused storage or memory breach only with a predeclared veto, authoritative attribution to the candidate or agent, healthy host headroom and a passing unchanged resource control under identical limits. The control checks resource use independently of the task's expected no-op failure. Otherwise use `invalid/infra` for an unresolved breach. Test the same failure under host contention and under a proven local quota breach. Apply the [provider throttling rule](providers.md#metering-and-limits) before attributing deadline losses.
 
 ## Artifact policy
 
@@ -60,6 +85,10 @@ Set retention and byte budgets together before lock. If required evidence exceed
 
 Use the same lifecycle for setup jobs and verifier resources as for agent attempts. Give every resource an owner, unique operation and generation, immutable runtime or filesystem identity, expected location, lease and release state. A name prefix, PID or expired lease alone cannot authorize deletion.
 
+Use a temporary per-run supervisor independent of the CLI. It exits after cleanup or durable transfer of unresolved ownership. Use a monotonic clock that includes suspend time and bind leases to boot identity. On wake, fence expired work before permitting new actions. On reboot invalidate prior leases and reconcile before admission. If the supervisor dies, runtime-enforced limits must still contain the job. Require independent expiry and shutdown enforcement or reject the backend.
+
+For ephemeral CI, durably record dispatch intent off the disposable machine in protected runner state before sending requests. Persist receipts, unsettled charges and cleanup state there as they occur. Require an external finalizer for abandoned jobs. Block charged CI without this recovery path. Keep records private and exclude checkout-controlled artifacts.
+
 1. **Reserve and record intent.** Persist the job identity, exact resource claims, ownership nonce and deadlines before creation. Register each created handle immediately. Use deterministic labels to rediscover a creation interrupted before registration. Persist dispatch intent before any possible billable request.
 2. **Fence and stop.** On completion, error, timeout, cancellation, lost lease or crash recovery, block new actions, revoke tool access, cancel inference and stop the entire group. Allow bounded graceful exit, then force-stop remaining descendants and services. A runner-side watchdog enforces lease expiry even if the CLI dies. Verify no live writers, open bridges or stale device sessions.
 3. **Capture and release.** Seal the bounded delta and required evidence. Remove forwarding, processes, containers, networks, scratch volumes and ephemeral files in dependency order. Check ownership again before each action. Confirm release and record the stopped-worker receipt bound to the current lease, attempt, suite, snapshot, profile and artifact. Only then allow grading. Clean the independent verifier with the same discipline.
@@ -70,7 +99,7 @@ Resume reconciles input digests, grants, pending charges, resource claims and ex
 
 ## Tests required for release
 
-- **G03.** Kill the controller immediately before and after each durable transition, including resource creation, dispatch, capture, release and receipt commit. Resume twice. Race two controllers for one slot and the last budget reservation. Require at most one dispatch, immutable evidence, exact charge attribution or explicit uncertainty, and no double release.
+- **G03.** Kill the CLI, supervisor and runtime separately. Suspend past expiry, reboot and destroy a disposable CI runner. Kill the controller immediately before and after each durable transition, including resource creation, dispatch, capture, release and receipt commit. Resume twice. Race two controllers for one slot and the last budget reservation. Require at most one dispatch, immutable evidence, exact charge attribution or explicit uncertainty, and no double release.
 - **G04.** On capped disposable storage, generate multi-GiB simulation data, a single huge line, many small files, runaway children, OOM, disk pressure, a busy mount and a lost device. Interrupt the verifier too. Assert bounded usage, no false pass, zero live owned workers after successful cleanup and no change to unrelated sentinel resources. Measure residual bytes after repeated runs against the expected retained set.
 - **Ownership.** Replace a path with a link, reuse a name, leave another run active and swap cleanup receipts. Require refusal without foreign deletion. Simulate runtime loss, restore it and prove repeated recovery converges. Check expired, pinned and shared blobs plus user exports.
 - **Performance.** On a pinned Linux runner drain 1 GiB of synthetic logs across four workers. Measure controller peak RSS separately with an initial target below 100 MiB and warm help below 200 ms. Publish observed methodology and variance before fixing release thresholds. These are engineering targets, not current measurements.

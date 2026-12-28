@@ -264,9 +264,8 @@ fn a_mounted_folder_is_never_emptied() {
         let child = child.args(["--user", "--map-root-user", "--mount"]);
         let child = child.arg(std::env::current_exe().unwrap());
         let name = "suite::lab::a_mounted_folder_is_never_emptied";
-        let output = child.args(["--ignored", "--exact", name]).env(CHILD, "1");
-        let output = output.output().unwrap();
-        assert!(output.status.success(), "{output:?}");
+        let child = child.args(["--ignored", "--exact", name]).env(CHILD, "1");
+        super::tests::ran_one_test(child);
         return;
     }
     let run = |command: &mut Command| assert!(command.status().unwrap().success());

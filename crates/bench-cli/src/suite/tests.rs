@@ -81,9 +81,15 @@ fn has_few_handles(test: &str) -> bool {
     }
     let mut child = Command::new(std::env::current_exe().unwrap());
     let child = child.args(["--exact", &format!("suite::tests::{test}")]);
-    let output = child.env(CHILD, "1").output().unwrap();
-    assert!(output.status.success(), "{output:?}");
+    ran_one_test(child.env(CHILD, "1"));
     false
+}
+/// Without a test of this name, the child would succeed too.
+pub(super) fn ran_one_test(child: &mut Command) {
+    let output = child.output().unwrap();
+    let shown = String::from_utf8_lossy(&output.stdout);
+    let passed = shown.contains("test result: ok. 1 passed;");
+    assert!(output.status.success() && passed, "{output:?}");
 }
 /// Take all handles that this process can still get, except for `free`.
 fn take_handles(free: usize) -> Vec<File> {
@@ -1001,6 +1007,14 @@ fn a_store_survives_a_recovery_that_runs_out_of_handles() {
         assert_eq!(Store::open(&here).unwrap().tidy(), Ok(()));
         found.unwrap_err() == Error::Leftovers(old)
     };
+    // Nobody can tell what a folder is without looking for the mark and into it.
+    let folder = File::open(&there).unwrap();
+    for (free, found) in [(0, None), (1, None), (2, Some(true))] {
+        let taken = take_handles(free);
+        let marked = marked(&folder).ok();
+        drop(taken);
+        assert_eq!(marked, found);
+    }
     // It stops at every step on the way to the other store, and then there.
     assert!(!recovered(0));
     for free in 1..30 {

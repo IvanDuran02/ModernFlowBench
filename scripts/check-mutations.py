@@ -290,6 +290,8 @@ CASES = [
      "a_store_keeps_what_someone_moved_between_its_trials"),
     ("cli", "suite/mod.rs", "marked(folder.folder()).inspect_err(|_| restore())?",
      "marked(folder.folder()).unwrap_or(false)", "a_store_survives_a_recovery_that_runs_out_of_handles"),
+    ("cli", "suite/mod.rs", "Err(Errno::NOENT) => return Ok(false),", "Err(_) => return Ok(false),",
+     "a_store_survives_a_recovery_that_runs_out_of_handles"),
     ("cli", "suite/mod.rs", "if !meta.is_file() || meta.len() != MARKED.len() as u64 {",
      "if meta.len() != MARKED.len() as u64 {",
      "a_store_keeps_what_someone_moved_between_its_trials"),

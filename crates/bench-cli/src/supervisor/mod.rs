@@ -19,6 +19,10 @@ pub enum Error {
     Storage,
     Unsupported,
     Version,
+    #[cfg(any(test, feature = "vm-lab"))]
+    Vm(vm::Failure),
+    #[cfg(any(test, feature = "vm-lab"))]
+    VmBusy(vm::Failure),
 }
 type Result<T> = std::result::Result<T, Error>;
 
@@ -75,6 +79,7 @@ struct Lease {
     binding: Id,
     warm: bool,
     snapshot: Snapshot,
+    held: Option<File>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +131,8 @@ pub struct Supervisor {
     _lock: DirectoryLock,
     #[cfg(test)]
     hook: Option<fn(&str, &Clock)>,
+    #[cfg(test)]
+    vm_ready: Option<fn(&mut std::process::Child)>,
 }
 
 impl Supervisor {
@@ -176,42 +183,46 @@ impl Supervisor {
     ) -> Result<Receipt> {
         self.ensure_empty()?;
         self.state_headroom()?;
-        let lease = self.reserve(&grant, live())?;
+        let mut lease = self.reserve(&grant, live())?;
         self.point("reserved");
-        let result = self.execute(&lease, grant.job.limits, &mut live, load);
-        self.release(&lease.attempt, result.as_ref().ok().map(|r| r.seal))?;
+        let result = self
+            .dispatch(&mut lease, grant.job.limits, &mut live)
+            .and_then(|()| self.execute(&lease, grant.job.limits, load));
+        self.finish_local(lease, result)
+    }
+
+    fn finish_local(&self, lease: Lease, result: Result<Receipt>) -> Result<Receipt> {
+        // Keep the original lock through unlink. A concurrent fork can hold
+        // a copy until exec, even with CLOEXEC set on our descriptor.
+        self.release(
+            &lease.attempt,
+            result.as_ref().ok().map(|r| r.seal),
+            lease.held,
+        )?;
         result
     }
 
     fn dispatch(
         &self,
-        lease: &Lease,
+        lease: &mut Lease,
         limits: Limits,
         live: &mut impl FnMut() -> Capacity,
-    ) -> Result<File> {
+    ) -> Result<()> {
         live().admit(limits)?;
         self.state_headroom()?;
         self.fence(lease)?;
         self.allocate(lease)?;
-        let held = self
-            .claim_image(&lease.attempt, false)?
-            .ok_or(Error::Ownership)?;
+        lease.held = self.claim_image(&lease.attempt, false)?;
+        lease.held.as_ref().ok_or(Error::Ownership)?;
         self.fence(lease)?;
         self.db
             .execute("INSERT INTO dispatch VALUES(?)", [&lease.attempt])?;
         self.point("dispatch");
         self.fence(lease)?;
-        Ok(held)
+        Ok(())
     }
 
-    fn execute(
-        &self,
-        lease: &Lease,
-        limits: Limits,
-        live: &mut impl FnMut() -> Capacity,
-        load: Load,
-    ) -> Result<Receipt> {
-        let _held = self.dispatch(lease, limits, live)?;
+    fn execute(&self, lease: &Lease, limits: Limits, load: Load) -> Result<Receipt> {
         let measured = load.peak;
         self.db.execute(
             "INSERT INTO usage VALUES(?,?,?,?,?,?,?,?)",

@@ -2,9 +2,45 @@
 //! provider connection, installation or grading. See docs/vm-lab.md.
 use super::*;
 use std::{
+    io::ErrorKind,
+    os::unix::process::CommandExt,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    time::Duration,
 };
+
+/// Fixed diagnostics only. Never include guest output or local paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Launcher,
+    Service,
+    Installation,
+    Kvm,
+    Storage,
+    Guest,
+    Timeout,
+}
+
+fn failure(message: &[u8]) -> Failure {
+    match message {
+        b"service\n" => Failure::Service,
+        b"installation\n" => Failure::Installation,
+        b"kvm\n" => Failure::Kvm,
+        b"storage\n" => Failure::Storage,
+        b"guest\n" => Failure::Guest,
+        _ => Failure::Launcher,
+    }
+}
+
+pub(super) fn retry_busy<T>(mut action: impl FnMut() -> Result<T>) -> Result<T> {
+    let until = boot_ms() + 250;
+    loop {
+        match action() {
+            Err(Error::Busy) if boot_ms() < until => std::thread::sleep(Duration::from_millis(10)),
+            result => return result,
+        }
+    }
+}
 
 const MONITOR: &str = include_str!("monitor.py");
 const INIT: &str = include_str!("init");
@@ -113,12 +149,21 @@ impl Supervisor {
     ) -> Result<Observation> {
         self.ensure_empty()?;
         self.state_headroom()?;
-        let lease = self.reserve(&approval.grant, live())?;
+        let mut lease = self.reserve(&approval.grant, live())?;
         self.point("reserved");
-        let result = self
-            .dispatch(&lease, LIMITS, &mut live)
-            .and_then(|image| self.observe_vm(approval, &lease, image));
-        self.release(&lease.attempt, None)?;
+        let result = self.dispatch(&mut lease, LIMITS, &mut live).and_then(|()| {
+            let image = lease.held.take().ok_or(Error::Ownership)?;
+            self.observe_vm(approval, &lease, image)
+        });
+        if result == Err(Error::Vm(Failure::Timeout)) {
+            // The service may still own the image. Require explicit recovery.
+            return result;
+        }
+        let cleanup = retry_busy(|| self.release(&lease.attempt, None, lease.held.take()));
+        if let (Err(Error::Busy), Err(Error::Vm(reason))) = (cleanup, result) {
+            return Err(Error::VmBusy(reason));
+        }
+        cleanup?;
         result
     }
 
@@ -127,7 +172,9 @@ impl Supervisor {
         let uid = rustix::process::geteuid().as_raw();
         // systemd-run passes the same locked open description to the service.
         // The service and VM hold it independently of this coordinator.
+        let until = boot_ms() + 20_000;
         let mut child = Command::new("/usr/bin/timeout")
+            .process_group(0)
             .args(["--kill-after=1s", "20s", "/usr/bin/systemd-run"])
             .args([
                 "--user",
@@ -177,21 +224,23 @@ impl Supervisor {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| Error::Unsupported)?;
-        let mut pipe = child.stdout.take().ok_or(Error::Storage)?;
-        let mut ready = [0; 6];
-        let started = pipe.read_exact(&mut ready).is_ok() && &ready == b"ready\n";
-        if started {
-            self.point("vm_ready");
+            .map_err(|_| Error::Vm(Failure::Launcher))?;
+        let response = collect(&mut child, until, |_child| {
+            #[cfg(test)]
+            if let Some(hook) = self.vm_ready {
+                hook(_child);
+            }
+        });
+        if response.is_err() && matches!(child.try_wait(), Ok(None)) {
+            use rustix::process::{Pid, Signal, kill_process_group};
+            // Only our launch group. The transient service has its own
+            // deadline and retains the lock until the last holder exits.
+            let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = child.wait();
+            });
         }
-        let mut reply = Vec::new();
-        let read = pipe.take(32).read_to_end(&mut reply);
-        let status = child.wait()?;
-        read?;
-        if !started || !status.success() {
-            return Err(Error::Unsupported);
-        }
-        let observation = approval.probe.outcome(&reply)?;
+        let observation = approval.probe.outcome(&response?)?;
         if observation == Observation::DeadlineStopped {
             if self.clock.now() < deadline {
                 return Err(Error::Invalid);
@@ -201,4 +250,65 @@ impl Supervisor {
         }
         Ok(observation)
     }
+}
+
+// The service inherits the pipe too. A launcher exit alone does not imply
+// EOF. Bound both waits by one boot-clock deadline and cap the whole reply.
+fn collect(child: &mut Child, until: i64, mut on_ready: impl FnMut(&mut Child)) -> Result<Vec<u8>> {
+    let mut pipe = child.stdout.take().ok_or(Error::Storage)?;
+    rustix::fs::fcntl_setfl(&pipe, rustix::fs::OFlags::NONBLOCK).map_err(|_| Error::Storage)?;
+    let mut bytes = [0; 40];
+    let mut n = 0;
+    let mut ready = false;
+    while boot_ms() < until {
+        match pipe.read(&mut bytes[n..]) {
+            Ok(0) => {
+                if let Some(status) = child.try_wait()? {
+                    let reply = &bytes[if ready { 6 } else { 0 }..n];
+                    if !status.success() || !ready {
+                        return Err(Error::Vm(failure(reply)));
+                    }
+                    return Ok(reply.to_vec());
+                }
+            }
+            Ok(count) => {
+                n += count;
+                if n == bytes.len() {
+                    return Err(Error::Invalid);
+                }
+                if !ready && bytes[..n].starts_with(b"ready\n") {
+                    ready = true;
+                    on_ready(child);
+                }
+                continue;
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Err(err) => return Err(err.into()),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Err(Error::Vm(Failure::Timeout))
+}
+
+#[test]
+fn inherited_pipe_writer_cannot_extend_client_deadline() {
+    let mut child = Command::new("/usr/bin/true")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Hold a duplicate writer open independently of the exited launcher.
+    use std::os::fd::AsRawFd;
+    let writer = File::options()
+        .write(true)
+        .open(format!(
+            "/proc/self/fd/{}",
+            child.stdout.as_ref().unwrap().as_raw_fd()
+        ))
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        collect(&mut child, boot_ms() + 50, |_| panic!()),
+        Err(Error::Vm(Failure::Timeout))
+    );
+    drop(writer);
 }

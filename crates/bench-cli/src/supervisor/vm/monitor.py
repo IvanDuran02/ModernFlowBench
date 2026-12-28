@@ -122,11 +122,17 @@ def supervise(vm, deadline, probe, digest):
     return "passed"
 
 
+# The controller accepts only these fixed stage names on failure.
+stage = "service"
+
+
 def main():
+    global stage
     root, kernel, probe, deadline, init = sys.argv[1:]
     deadline = int(deadline)
     require(probe in ("disk", "inodes", "noise", "hang") and 0 < deadline - now() <= 15000)
     check_service()
+    stage = "installation"
     root = Path(root)
     # Dedicated lab installation only, including a closed library search path.
     require(root.resolve(strict=True) == root and root.stat().st_uid == os.getuid())
@@ -141,7 +147,12 @@ def main():
     firmware = root / "usr/share/qemu"
     checked(firmware / "bios-256k.bin", "b7dea28b1ab93d43f427232f5f6ab07c828fd97765d9b1daaf1b1712b39946e2")
     checked(firmware / "linuxboot_dma.bin", "9c49e255340c78fc12e54ed043462bca02fb7fca29b7cfab62ff88a5344b6950")
+    checked(firmware / "kvmvapic.bin", "cdf057a71b07e3b52b19cbe210bdefa59250d01a9810b960f7fe1f98eed95a27")
     busybox = checked(root / "usr/bin/busybox", "5b882b9edba7516ecb6f0b15f92c900bbd64230ef255142b96d7dd0d60783406")
+    stage = "kvm"
+    with open("/dev/kvm", "r+b", buffering=0):
+        pass
+    stage = "service"
     # The nonce stays outside the guest.
     image = os.pread(0, 4097, 0)
     require(64 < len(image) <= 4096)
@@ -149,6 +160,7 @@ def main():
     digest = hashlib.sha256(payload).hexdigest()
     archive = initrd(busybox, init, payload)
     lock = os.dup(0)
+    stage = "storage"
     with tempfile.TemporaryFile(dir="/var/tmp") as backing:
         disk = backing.fileno()
         require(os.fstat(disk).st_nlink == 0)
@@ -156,6 +168,7 @@ def main():
         fs = os.fstatvfs(disk)
         require(fs.f_bavail * fs.f_frsize >= RESERVE and fs.f_favail >= 16)
         readonly = os.open(f"/proc/self/fd/{disk}", os.O_RDONLY)
+        stage = "guest"
         command = [
             qemu, "-L", firmware, "-nodefaults", "-nic", "none", "-nographic",
             "-serial", "stdio", "-no-reboot", "-accel", "kvm", "-cpu", "host",
@@ -175,10 +188,15 @@ def main():
                 if vm.poll() is None:
                     vm.kill()
                     vm.wait(timeout=2)
+        stage = "storage"
         require(os.fstat(disk).st_size == DISK and os.fstat(disk).st_blocks * 512 >= DISK)
         os.close(readonly)
     print(result, flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        print(stage, flush=True)
+        sys.exit(1)

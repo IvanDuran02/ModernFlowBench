@@ -129,6 +129,8 @@ impl Supervisor {
             _lock: lock,
             #[cfg(test)]
             hook: None,
+            #[cfg(test)]
+            vm_ready: None,
         };
         runner.recover()?;
         Ok(runner)
@@ -208,6 +210,7 @@ impl Supervisor {
             binding,
             warm,
             snapshot,
+            held: None,
         })
     }
 
@@ -238,12 +241,17 @@ impl Supervisor {
             .query_row("SELECT attempt FROM active", [], |r| r.get(0))
             .optional()?;
         if let Some(attempt) = pending {
-            self.release(&attempt, None)?;
+            self.release(&attempt, None, None)?;
         }
         self.ensure_empty()
     }
 
-    pub(super) fn release(&self, attempt: &str, receipt: Option<Id>) -> Result<()> {
+    pub(super) fn release(
+        &self,
+        attempt: &str,
+        receipt: Option<Id>,
+        held: Option<File>,
+    ) -> Result<()> {
         if !self
             .db
             .prepare("SELECT 1 FROM active WHERE attempt=?")?
@@ -257,7 +265,14 @@ impl Supervisor {
             .db
             .prepare("SELECT 1 FROM stopping WHERE attempt=?")?
             .exists([attempt])?;
-        let locked = self.claim_image(attempt, stopping)?;
+        let locked = if let Some(file) = held {
+            // Local execution never handed this description to a runtime.
+            // Revalidate the published name before committing stop intent.
+            self.verify_image(attempt, false)?.ok_or(Error::Ownership)?;
+            Some(file)
+        } else {
+            self.claim_image(attempt, stopping)?
+        };
         if !stopping {
             self.db
                 .execute("INSERT INTO stopping VALUES(?)", [attempt])?;

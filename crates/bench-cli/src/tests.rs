@@ -41,8 +41,19 @@ fn matrix_hole() -> Result<()> {
     let mut cells = demo.cells;
     cells.reverse();
     assert_eq!(analyze(&design, &id, &cells)?, demo.report);
+    let mut drift = cells.clone();
+    drift[0]["outcome"]["drift"] = json!("mismatch");
+    let unmatched = analyze(&design, &id, &drift)?;
+    assert_eq!(unmatched["classification"], "unmatched");
+    assert!(unmatched["delta_ppm"].is_null());
+    let mut missing = cells.clone();
+    missing[0]["usage"]["cost_usd_micros"] = json!({"value":null,"reason":"missing"});
+    assert!(analyze(&design, &id, &missing)?["arms"][0]["total_usd_micros"].is_null());
+    missing[0]["run_id"] = json!("another_run");
+    assert!(analyze(&design, &id, &missing).is_err());
     cells[0]["outcome"] = json!({"status":"invalid","strict_pass":null,"reason":"grader","drift":"matched","regression":"unknown"});
     let partial = analyze(&design, &id, &cells)?;
+    assert_eq!(partial["evaluation_exit_code"], 3);
     assert_eq!(partial["classification"], "incomplete");
     assert_eq!(partial["arms"][0]["scheduled"], 2);
     assert!(partial["delta_ppm"].is_null());
@@ -62,6 +73,11 @@ fn forged_frozen() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     let expected = run(&mut db, "demo", mock)?.report;
     for mutation in [
+        "PRAGMA user_version=99",
+        "ALTER TABLE events ADD COLUMN extra TEXT",
+        "INSERT INTO objects VALUES('bad',x'7b7d')",
+        "INSERT INTO events SELECT 'revision/report',record,manifest FROM events WHERE slot='run'",
+        "INSERT INTO events SELECT 'extra',record,manifest FROM events WHERE slot='run'",
         "UPDATE events SET record=manifest WHERE slot='suite'",
         "UPDATE events SET manifest=(SELECT manifest FROM events WHERE slot='run') WHERE slot='plan'",
         "DELETE FROM events WHERE slot='validation'",
@@ -99,5 +115,25 @@ fn interrupted_after_dispatch() -> Result<()> {
         )?,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn upgrade_preserves_original() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    let original = run(&mut db, "demo", mock)?;
+    db.execute_batch("PRAGMA user_version=0")?;
+    assert!(replay(&mut db, "demo").is_err());
+    assert!(migrate_legacy(&mut db, "00000000000000000000000000000000").is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
+        0
+    );
+    assert!(db.is_autocommit());
+    migrate_legacy(&mut db, "demo")?;
+    assert_eq!(replay(&mut db, "demo")?.report, original.report);
+    assert!(migrate_legacy(&mut db, "demo").is_err());
+    db.execute("UPDATE migration SET source_digest='wrong'", [])?;
+    assert!(replay(&mut db, "demo").is_err());
     Ok(())
 }

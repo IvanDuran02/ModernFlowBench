@@ -14,6 +14,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use store::Journal;
+pub use store::migrate_legacy;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -102,6 +103,9 @@ fn execute(
     )?;
     let parents: Vec<_> = std::iter::once(&design.plan).chain(&cells).collect();
     log.record("report", &report, &parents, &[], ms)?;
+    if log.has_revision()? {
+        log.revision(&design, &namespace, cells.clone())?;
+    }
     log.finish()?;
     Ok(Demo { report, cells })
 }

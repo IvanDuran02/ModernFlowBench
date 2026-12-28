@@ -8,31 +8,69 @@ use std::collections::BTreeSet;
 
 use crate::{Result, require};
 
-pub struct Journal<'a> {
-    db: &'a mut Connection,
-    replay: bool,
-    seen: BTreeSet<String>,
-}
-
-impl<'a> Journal<'a> {
-    pub fn create(db: &'a mut Connection) -> Result<Self> {
-        db.execute_batch(
-            "PRAGMA foreign_keys=ON;
+const SCHEMA: &str = "PRAGMA foreign_keys=ON;
             CREATE TABLE objects (digest TEXT PRIMARY KEY, body BLOB NOT NULL) STRICT;
             CREATE TABLE events (slot TEXT PRIMARY KEY, record TEXT NOT NULL REFERENCES objects,
                                   manifest TEXT NOT NULL REFERENCES objects) STRICT;
             CREATE TABLE dispatch (lease TEXT PRIMARY KEY, request TEXT NOT NULL REFERENCES objects,
                                   output TEXT REFERENCES objects) STRICT;
-            CREATE TABLE quarantine (slot TEXT NOT NULL, conflicting_digest TEXT NOT NULL) STRICT;",
-        )?;
+            CREATE TABLE quarantine (slot TEXT NOT NULL, conflicting_digest TEXT NOT NULL) STRICT;";
+const MIGRATION: &str =
+    "CREATE TABLE migration (version INTEGER PRIMARY KEY, source_digest TEXT NOT NULL) STRICT;";
+
+fn schema(db: &Connection) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT coalesce(group_concat(sql, char(10)), '') FROM
+         (SELECT sql FROM main.sqlite_schema WHERE sql IS NOT NULL ORDER BY name)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub struct Journal<'a> {
+    db: &'a mut Connection,
+    replay: bool,
+    seen: BTreeSet<String>,
+    objects: BTreeSet<String>,
+    dispatches: BTreeSet<String>,
+    migrated: bool,
+}
+
+impl<'a> Journal<'a> {
+    pub fn create(db: &'a mut Connection) -> Result<Self> {
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch("PRAGMA user_version=1;")?;
         Ok(Self {
             db,
             replay: false,
             seen: BTreeSet::new(),
+            objects: BTreeSet::new(),
+            dispatches: BTreeSet::new(),
+            migrated: false,
         })
     }
 
     pub fn reopen(db: &'a mut Connection) -> Result<Self> {
+        Self::checked(db, 1)
+    }
+
+    pub fn checked(db: &'a mut Connection, version: u32) -> Result<Self> {
+        let actual: u32 = db.query_row("PRAGMA main.user_version", [], |r| r.get(0))?;
+        require(actual == version)?;
+        let empty: bool = db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM temp.sqlite_schema)",
+            [],
+            |r| r.get(0),
+        )?;
+        require(empty)?;
+        let reference = Connection::open_in_memory()?;
+        reference.execute_batch(SCHEMA)?;
+        let layout = schema(db)?;
+        let migrated = layout != schema(&reference)?;
+        if migrated {
+            reference.execute_batch(MIGRATION)?;
+            require(version == 1 && layout == schema(&reference)?)?;
+        }
         let clean: bool = db.query_row("SELECT NOT EXISTS(SELECT 1 FROM quarantine)", [], |r| {
             r.get(0)
         })?;
@@ -41,16 +79,36 @@ impl<'a> Journal<'a> {
             db,
             replay: true,
             seen: BTreeSet::new(),
+            objects: BTreeSet::new(),
+            dispatches: BTreeSet::new(),
+            migrated,
         })
     }
 
     pub fn finish(self) -> Result<()> {
-        let counts: (usize, usize) = self.db.query_row(
-            "SELECT (SELECT count(*) FROM events WHERE slot NOT GLOB 'revision/*'), (SELECT count(*) FROM dispatch)",
+        // Each expected key has already been read and verified. Equal set
+        // sizes rule out extra events, dispatches and unreachable blobs.
+        let counts:(usize,usize,usize)=self.db.query_row(
+            "SELECT (SELECT count(*) FROM events),(SELECT count(*) FROM dispatch),(SELECT count(*) FROM objects)",
+            [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        require(counts == (self.seen.len(), self.dispatches.len(), self.objects.len()))?;
+        if self.migrated {
+            let valid: bool = self.db.query_row(
+                "SELECT count(*)=1 AND min(version)=1 AND min(source_digest)=? FROM migration",
+                [source_digest(self.db)?],
+                |r| r.get(0),
+            )?;
+            require(valid)?;
+        }
+        Ok(())
+    }
+
+    pub fn has_revision(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE slot='revision/report')",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        require(counts == (self.seen.len(), 4))
+            |r| r.get(0),
+        )?)
     }
 
     pub fn record(
@@ -67,7 +125,7 @@ impl<'a> Journal<'a> {
             "created_ms":ms,"artifact_kind":row["kind"],"artifact_digest":id,"inputs":inputs,
             "blobs":blobs.iter().map(|v|digest(v)).collect::<Vec<_>>()});
         let proof = digest(&manifest);
-        let tx = self.db.transaction()?;
+        let tx = self.db.savepoint()?;
         let old: Option<(String, String)> = tx
             .query_row(
                 "SELECT record,manifest FROM events WHERE slot=?",
@@ -78,6 +136,9 @@ impl<'a> Journal<'a> {
         if let Some((record, stored)) = old {
             if record != id || stored != proof {
                 if !self.replay {
+                    for value in blobs.iter().copied().chain([row, &manifest]) {
+                        object(&tx, value, false)?;
+                    }
                     tx.execute("INSERT INTO quarantine VALUES(?,?)", params![slot, proof])?;
                     tx.commit()?;
                 }
@@ -91,6 +152,7 @@ impl<'a> Journal<'a> {
         }
         for value in blobs.iter().copied().chain([row, &manifest]) {
             object(&tx, value, self.replay)?;
+            self.objects.insert(digest(value));
         }
         if !self.replay {
             tx.execute(
@@ -112,8 +174,10 @@ impl<'a> Journal<'a> {
         worker: &mut impl FnMut(&[u8]) -> Result<Vec<u8>>,
     ) -> Result<Vec<u8>> {
         let lease = lease.key();
+        require(self.dispatches.insert(lease.to_owned()))?;
         let job: Value = serde_json::from_slice(request)?;
         let id = digest(&job);
+        self.objects.insert(id.clone());
         if self.replay {
             check(self.db, &job)?;
             let (stored, bytes): (String, Vec<u8>) = self.db.query_row(
@@ -124,6 +188,7 @@ impl<'a> Journal<'a> {
             )?;
             let result: Value = serde_json::from_slice(&bytes)?;
             require(stored == digest(&result) && bytes == result.to_string().as_bytes())?;
+            self.objects.insert(stored);
             return Ok(bytes);
         }
         let tx = self.db.transaction()?;
@@ -135,6 +200,7 @@ impl<'a> Journal<'a> {
         require(output == snapshot.to_string().as_bytes())?;
         let tx = self.db.transaction()?;
         object(&tx, &snapshot, false)?;
+        self.objects.insert(digest(&snapshot));
         require(
             tx.execute(
                 "UPDATE dispatch SET output=? WHERE lease=? AND output IS NULL",
@@ -165,35 +231,55 @@ fn object(db: &Connection, value: &Value, replay: bool) -> Result<()> {
     check(db, value)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    // L08 probe only. A second adjudicator vetoes all policy changes to
-    // exercise a rule change without adding a user-facing verify command.
-    #[test]
-    fn revised_verdict_preserves_original() -> Result<()> {
-        use crate::{analyze, ids::Namespace, records::Design, replay, run};
-        use modernflowbench_core::inventory::{Candidate, worker};
-        let mut db = Connection::open_in_memory()?;
-        let mut launches = 0;
-        let original = run(&mut db, "demo", |input| {
-            launches += 1;
-            Ok(worker(input).unwrap())
+// Hash the complete logical v0 journal, independent of SQLite page layout.
+// All objects and their canonical hashes have already passed replay.
+fn source_digest(db: &Connection) -> Result<String> {
+    let contents:String=db.query_row(
+        "SELECT json_array(
+           (SELECT json_group_array(digest ORDER BY digest) FROM objects),
+           (SELECT json_group_array(json_array(slot,record,manifest) ORDER BY slot) FROM events),
+           (SELECT json_group_array(json_array(lease,request,output) ORDER BY lease) FROM dispatch))",
+        [],|r|r.get(0))?;
+    Ok(digest(&serde_json::from_str(&contents)?))
+}
+
+/// Explicit v0 -> v1 upgrade for a private copy. The only change is an
+/// append-only migration receipt and a version stamp. Never rerun a worker.
+pub fn migrate_legacy(db: &mut Connection, namespace: &str) -> Result<()> {
+    require(db.is_autocommit())?;
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| -> Result<()> {
+        crate::execute(Journal::checked(db, 0)?, namespace, |_| {
+            Err("no worker on migration".into())
         })?;
-        let mut review = replay(&mut db, "demo")?;
-        let id = Namespace::checked("demo")?;
-        let frozen = Candidate::load().unwrap().validate().unwrap().freeze();
-        let design = Design::lock(&mut Journal::reopen(&mut db)?, &frozen, &id)?;
+        let source = source_digest(db)?;
+        db.execute_batch(MIGRATION)?;
+        db.execute("INSERT INTO migration VALUES(1,?)", [source])?;
+        db.execute_batch("PRAGMA user_version=1; COMMIT")?;
+        Ok(())
+    })();
+    if result.is_err() && !db.is_autocommit() {
+        db.execute_batch("ROLLBACK")?;
+    }
+    result
+}
+
+use crate::{analyze, ids::Namespace, records::Design};
+
+impl Journal<'_> {
+    // The sole supported L08 revision. Replay derives all nine records
+    // again from the checked original instead of trusting a slot prefix.
+    pub fn revision(
+        &mut self,
+        design: &Design,
+        id: &Namespace<'_>,
+        mut cells: Vec<Value>,
+    ) -> Result<Value> {
         let policy = json!("veto_policy_edits");
-        let mut log = Journal {
-            db: &mut db,
-            replay: false,
-            seen: BTreeSet::new(),
-        };
-        for cell in &mut review.cells {
+        for cell in &mut cells {
             let attempt = cell["attempt_ids"][0].as_str().unwrap().to_owned();
             let read = |kind: &str| -> Result<Value> {
-                let bytes: Vec<u8> = log.db.query_row(
+                let bytes: Vec<u8> = self.db.query_row(
                     "SELECT body FROM events JOIN objects ON record=digest WHERE slot=?",
                     [format!("{kind}/{attempt}")],
                     |r| r.get(0),
@@ -210,7 +296,7 @@ mod tests {
                 grade["outcome"]["strict_pass"] = json!(false);
                 grade["outcome"]["reason"] = json!("veto");
             }
-            log.record(
+            self.record(
                 &format!("revision/grade/{attempt}"),
                 &grade,
                 &[&prior, &capture],
@@ -220,7 +306,7 @@ mod tests {
             let before = cell.clone();
             cell["grade_id"] = grade["grade_id"].clone();
             cell["outcome"] = grade["outcome"].clone();
-            log.record(
+            self.record(
                 &format!("revision/cell/{attempt}"),
                 cell,
                 &[&before, &grade],
@@ -228,14 +314,52 @@ mod tests {
                 101,
             )?;
         }
-        let mut report = analyze(&design, &id, &review.cells)?;
+        let mut report = analyze(design, id, &cells)?;
         report["report_id"] = json!("report_review");
         report["classification"] = json!("exploratory");
-        let parents: Vec<_> = std::iter::once(&design.plan).chain(&review.cells).collect();
-        log.record("revision/report", &report, &parents, &[&policy], 101)?;
+        let parents: Vec<_> = std::iter::once(&design.plan).chain(&cells).collect();
+        self.record("revision/report", &report, &parents, &[&policy], 101)?;
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // L08 probe only. A second adjudicator vetoes all policy changes to
+    // exercise a rule change without adding a user-facing verify command.
+    #[test]
+    fn revised_verdict_preserves_original() -> Result<()> {
+        use crate::{replay, run};
+        use modernflowbench_core::inventory::{Candidate, worker};
+        let mut db = Connection::open_in_memory()?;
+        let mut launches = 0;
+        let original = run(&mut db, "demo", |input| {
+            launches += 1;
+            Ok(worker(input).unwrap())
+        })?;
+        let review = replay(&mut db, "demo")?;
+        let id = Namespace::checked("demo")?;
+        let frozen = Candidate::load().unwrap().validate().unwrap().freeze();
+        let design = Design::lock(&mut Journal::reopen(&mut db)?, &frozen, &id)?;
+
+        let mut log = Journal {
+            db: &mut db,
+            replay: false,
+            seen: BTreeSet::new(),
+            objects: BTreeSet::new(),
+            dispatches: BTreeSet::new(),
+            migrated: false,
+        };
+        let report = log.revision(&design, &id, review.cells)?;
         assert_eq!(report["delta_ppm"], 0);
         assert_eq!(replay(&mut db, "demo")?.report, original.report);
         assert_eq!(launches, 4);
+        db.execute(
+            "UPDATE events SET record=manifest WHERE slot='revision/report'",
+            [],
+        )?;
+        assert!(replay(&mut db, "demo").is_err());
         Ok(())
     }
 
@@ -253,5 +377,16 @@ mod tests {
                 .is_err()
         );
         assert!(Journal::reopen(&mut db).is_err());
+        let conflict: Vec<u8> = db
+            .query_row(
+                "SELECT body FROM objects WHERE digest=?",
+                [digest(&json!({"kind":"cell","status":"pass"}))],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&conflict).unwrap()["status"],
+            "pass"
+        );
     }
 }

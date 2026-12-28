@@ -261,11 +261,14 @@ fn a_sandbox_without_a_report_is_never_evidence() {
     };
     assert_eq!(observe(LAB.into(), "x\n"), answers(Some("nothing\n")));
     assert_eq!(observe(LAB.into(), "l\n"), answers(None));
+    let uncollected = LAB.replace("cat parcel ||", "cat missing ||");
     for (old, new, input) in [
         // Nothing starts at all, then only the compiler or only the program.
         (r#""/usr/bin/bwrap""#, r#""/usr/bin/false""#, "x\n"),
         (r#"["/usr/bin/sh""#, r#"["/usr/bin/missing""#, "x\n"),
         (r#"("0555", binary)"#, r#"("0444", binary)"#, "x\n"),
+        // The project builds, but its program gets lost.
+        ("cat parcel ||", "cat missing ||", "x\n"),
         // Bubblewrap dies together with an endless program.
         (
             "signal.pidfd_send_signal(pid, signal.SIGKILL)",
@@ -277,4 +280,22 @@ fn a_sandbox_without_a_report_is_never_evidence() {
         let found = observe(LAB.replace(old, new), input);
         assert_eq!(found, Observation::Lost, "{new}");
     }
+
+    // If that happens in one arm only, its task is not excluded.
+    struct Partly(Lab);
+    impl Driver for Partly {
+        fn identity(&self) -> String {
+            Parcel.identity()
+        }
+        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+            if tree.files().contains_key("README.md") {
+                Parcel.observe(tree, queries, seed)
+            } else {
+                self.0.observe(tree, queries, seed)
+            }
+        }
+    }
+    let mut driver = Partly(Lab::with(uncollected, false));
+    let found = Fixture::load().propose(request(), &mut driver).err();
+    assert_eq!(found, Some(Refusal::Unverified("bulk".into(), "bare")));
 }

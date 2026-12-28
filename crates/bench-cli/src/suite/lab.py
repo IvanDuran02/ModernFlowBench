@@ -88,9 +88,10 @@ source = {f"/src/{path}": ("0555" if file["exec"] else "0444", bytes.fromhex(fil
           for path, file in job["files"].items()}
 compiler = ["/usr/bin/gcc", "-std=c23", "-Wall", "-Wextra", "-Werror", "-O1",
             f"-frandom-seed={job['seed']}", "-o", "parcel", "/src/src/parcel.c"]
-status, binary = sandbox(["/usr/bin/sh", "-c", '"$@" && exec cat parcel', "sh", *compiler],
+status, binary = sandbox(["/usr/bin/sh", "-c", '"$@" || exit; cat parcel || exit 3', "sh", *compiler],
                          source, b"", 20, BINARY)
-# GCC reports errors with 1. Anything else says nothing about the project.
+# GCC reports errors with 1. Anything else says nothing about the project,
+# including 3, which means that a finished program could not be collected.
 assert status == 1 or (status == 0 and binary.startswith(b"\x7fELF") and len(binary) <= BINARY)
 answers = []
 for question in job["inputs"] if status == 0 else []:

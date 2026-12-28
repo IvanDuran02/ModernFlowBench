@@ -1,6 +1,6 @@
 # Contributing to ModernFlowBench
 
-M2 adds local preflight, a [synthetic provider broker](docs/broker.md), [offline adapters](docs/adapters.md) and a [synthetic supervisor](docs/supervisor.md) to the trusted offline demo. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](docs/roadmap/README.md) for later work. See [preflight](docs/preflight.md) for current capabilities.
+M2 adds local preflight, a [synthetic provider broker](docs/broker.md), [offline adapters](docs/adapters.md), a [synthetic supervisor](docs/supervisor.md) and a [suite planner](docs/suite.md) to the trusted offline demo. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](docs/roadmap/README.md) for later work. See [preflight](docs/preflight.md) for current capabilities.
 
 ## Development setup
 
@@ -25,6 +25,7 @@ After setup, run the following checks from the checkout root. For a manual setup
 ./scripts/check-rust.sh
 PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
 .venv/bin/python -I scripts/check-types.py
+.venv/bin/python -I scripts/check-suite.py
 .venv/bin/python -I scripts/check-demo.py
 .venv/bin/python -I scripts/check-routes.py
 .venv/bin/python -I scripts/check-ledger.py
@@ -43,7 +44,9 @@ The demo check runs the release binary in a temporary home with an empty tool pa
 BENCH_TEST_BROWSER=google-chrome cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
 ```
 
-The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. CI also runs `.venv/bin/python -I scripts/check-mutations.py`. This offline check builds temporary copies and introduces six demo bugs, seven broker bugs, six adapter bugs and seven supervisor bugs one at a time. Each one must compile and fail its designated test. When changing those expressions, update the corresponding mutation in the same PR.
+The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. The suite check derives the example suite and plans in Python and compares every record.
+
+CI also runs `.venv/bin/python -I scripts/check-mutations.py`. This offline check puts known mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once and needs up to 2 GB in `/var/tmp`. Set `TMPDIR` to use another disk.
 
 ### Journal compatibility
 

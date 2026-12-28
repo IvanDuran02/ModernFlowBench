@@ -557,6 +557,22 @@ fn imports_bind_every_byte_and_identifier() {
     };
     assert_eq!(padded(MAX_BLOB), None);
     assert_eq!(padded(MAX_BLOB + 1), Some(Refusal::Limit("blob")));
+    // Each file has the largest size, and 16 of them reach the common limit.
+    let (mut manifest, mut blobs) = repeated(9).manifest();
+    for record in manifest.as_array_mut().unwrap() {
+        for field in ["oracle_digest", "reference_digest"] {
+            let mut bytes = blobs[record[field].as_str().unwrap()].clone();
+            bytes.resize(MAX_BLOB - 1024, b' ');
+            record[field] = json!(hash(&bytes));
+            blobs.insert(hash(&bytes), bytes);
+        }
+    }
+    let known = |id: &str| blobs.get(id).cloned();
+    let eight = json!(manifest.as_array().unwrap()[..8]);
+    assert_eq!(import(eight, &known), None);
+    assert_eq!(import(manifest, &known), Some(Refusal::Limit("blobs")));
+
+    let (manifest, blobs) = Fixture::load().manifest();
     let known = |id: &str| blobs.get(id).cloned();
     assert_eq!(import(json!({}), &known), Some(Refusal::Format("cases")));
     assert_eq!(import(json!([]), &known), Some(Refusal::Limit("cases")));

@@ -89,6 +89,9 @@ fn authored_folders_are_read_without_following_or_waiting_for_anything() {
     };
     refused(&|| ());
     refused(&|| symlink(&outside, &blob).unwrap());
+    // Not even inside the folder.
+    fs::write(folder.join("inside"), bytes).unwrap();
+    refused(&|| symlink("../inside", &blob).unwrap());
     refused(&|| fs::hard_link(&outside, &blob).unwrap());
     refused(&|| fs::create_dir(&blob).unwrap());
     refused(&|| fs::write(&blob, b"other").unwrap());

@@ -391,6 +391,19 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
         assert_eq!(fs::read_dir(&copies).unwrap().count(), 0);
     }
     assert!(store.plan(digest).unwrap().objects() == before);
+    // A trial can leave something that this user may not delete. That does not
+    // lock anyone out of the saved plans. A file in place of the folder is the
+    // only case that a test can create without other rights.
+    drop(store);
+    fs::remove_dir(&copies).unwrap();
+    fs::write(&copies, "").unwrap();
+    let store = Store::open(&folder).unwrap();
+    let plan = store.plan(digest).unwrap();
+    let blocked = Some(Error::Leftovers(copies.clone()));
+    assert_eq!(store.copy(&start(&plan, "bare")).err(), blocked);
+    assert!(copies.is_file());
+    fs::remove_file(&copies).unwrap();
+    assert!(store.copy(&start(&plan, "bare")).is_ok());
     assert!(outside.join("kept").exists());
     assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o500);
     fs::set_permissions(&outside, Permissions::from_mode(0o700)).unwrap();

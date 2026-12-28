@@ -45,6 +45,8 @@ pub enum Error {
     Busy,
     /// No suite or plan with this digest was saved here.
     Unknown,
+    /// Old trial files in this folder cannot be deleted.
+    Leftovers(PathBuf),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -104,6 +106,8 @@ fn read(root: impl AsFd, path: &str, max: usize) -> Option<Vec<u8>> {
 pub struct Store {
     db: Connection,
     copies: PathBuf,
+    /// Nothing from an earlier process is left in `copies`.
+    clean: Cell<bool>,
     next: Cell<u64>,
     // Drop after SQLite has closed.
     _lock: DirectoryLock,
@@ -130,7 +134,7 @@ impl Store {
     }
 
     /// Open a store that [`Store::create`] set up. Trial files that a crash
-    /// left in it are deleted.
+    /// left in it are deleted. If that fails, only [`Store::copy`] is refused.
     pub fn open(dir: &Path) -> Result<Self> {
         let lock = storage::lock(dir)?;
         // SQLite can change or delete files next to a database as soon as it
@@ -149,15 +153,26 @@ impl Store {
         if version != 1 || schema(&db)? != schema(&reference)? {
             return Err(Error::Version);
         }
-        let copies = dir.join("copies");
-        clear(&copies)?;
-        folder(&copies)?;
-        Ok(Self {
+        let store = Self {
             db,
-            copies,
+            copies: dir.join("copies"),
+            clean: Cell::new(false),
             next: Cell::new(0),
             _lock: lock,
-        })
+        };
+        match store.tidy() {
+            Err(Error::Leftovers(_)) => Ok(store),
+            tidy => tidy.map(|()| store),
+        }
+    }
+
+    fn tidy(&self) -> Result<()> {
+        if !self.clean.get() {
+            clear(&self.copies).map_err(|_| Error::Leftovers(self.copies.clone()))?;
+            folder(&self.copies)?;
+            self.clean.set(true);
+        }
+        Ok(())
     }
 
     pub fn save_suite(&mut self, suite: &Suite) -> Result<()> {
@@ -212,6 +227,7 @@ impl Store {
     /// Write a separate, writable copy of what an arm starts with. Nothing in
     /// it is shared with the store or with another copy.
     pub fn copy(&self, start: &Start) -> Result<TrialFiles<'_>> {
+        self.tidy()?;
         let n = self.next.replace(self.next.get() + 1);
         let path = self.copies.join(n.to_string());
         folder(&path)?;

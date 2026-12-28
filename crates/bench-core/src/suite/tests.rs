@@ -157,10 +157,39 @@ fn oracles_that_cannot_tell_edits_apart_are_rejected() {
         change(&mut fixture);
         assert_eq!(rejection(&fixture, &mut Parcel), expected, "row {row}");
     }
-    // An optional requirement that the reference misses is also a bad oracle.
-    let mut fixture = alone("letter");
-    fixture.case("letter", "oracle")["checks"][1]["expected"] = json!("0\n");
-    assert_eq!(rejection(&fixture, &mut Parcel), Some("reference_rejected"));
+
+    // The letter task also asks for a new title and has an optional part. No
+    // correct solution may leave one of them out.
+    let letter = |change: &dyn Fn(&mut Value)| {
+        let mut fixture = alone("letter");
+        change(fixture.case("letter", "solutions"));
+        rejection(&fixture, &mut Parcel)
+    };
+    let drop_title = |edit: &mut Value| drop(edit.as_object_mut().unwrap().remove("README.md"));
+    assert_eq!(letter(&|_| ()), None);
+    assert_eq!(
+        letter(&|s| drop_title(&mut s["reference"])),
+        Some("reference_rejected")
+    );
+    assert_eq!(
+        letter(&|s| drop_title(&mut s["alternative"])),
+        Some("alternative_rejected")
+    );
+    let price = rates("UPTO(1, \"2\")\nUPTO(5, \"4\")\nUPTO(20, \"9\")\n")["src/rates.def"].clone();
+    assert_eq!(
+        letter(&|s| s["reference"]["src/rates.def"] = price.clone()),
+        Some("reference_rejected")
+    );
+    // The harmful edit may break existing behavior and nothing else.
+    let harmful = rates("UPTO(5, \"2\")\nUPTO(20, \"9\")\n")["src/rates.def"].clone();
+    assert_eq!(
+        letter(&|s| s["regression"]["src/rates.def"] = harmful.clone()),
+        Some("regression_missed")
+    );
+    assert_eq!(
+        letter(&|s| drop_title(&mut s["regression"])),
+        Some("regression_missed")
+    );
 }
 
 #[test]
@@ -251,15 +280,15 @@ fn a_flood_of_answers_stops_before_it_fills_the_memory() {
     let cases = fixture.import(&mut driver).unwrap();
     let found = cases.validate(&mut driver, SEED);
     assert_eq!(found.err(), Some(Refusal::Limit("answers")));
-    // Every call answers five questions, so 32 MiB are full after 102 calls.
-    assert_eq!(driver.0, 2 + 103);
+    // Six answers of 64 KiB per call, so 32 MiB have no room for call 86.
+    assert_eq!(driver.0, 2 + 86);
 
     let suite = fixture.suite(&mut Parcel).unwrap();
     let components = fixture.0["components"].to_string();
     let mut driver = Faulty(0, flood);
     let found = suite.propose(components.as_bytes(), request(), &mut driver);
     assert_eq!(found.err(), Some(Refusal::Limit("answers")));
-    assert_eq!(driver.0, 103);
+    assert_eq!(driver.0, 86);
 }
 
 #[test]
@@ -395,6 +424,22 @@ fn imports_bind_every_byte_and_identifier() {
     let name = format!("docs/{marker}");
     fixture.0["project"][&name] = json!("");
     assert_eq!(import(&fixture), Some(Refusal::Leak(name)));
+
+    // An escaped marker decodes to the same text, but nobody would find it.
+    for field in ["oracle_digest", "reference_digest"] {
+        let (mut manifest, mut blobs) = Fixture::load().manifest();
+        let id = manifest[0][field].as_str().unwrap().to_owned();
+        let bytes = String::from_utf8(blobs[&id].clone()).unwrap();
+        let bytes = bytes.replacen("mfb-canary-", "\\u006dfb-canary-", 1);
+        let id = hash(bytes.as_bytes());
+        manifest[0][field] = json!(id);
+        blobs.insert(id, bytes.into_bytes());
+        let environment = Fixture::load().environment(&mut Parcel).unwrap();
+        let blob = |id: &str| blobs.get(id).cloned();
+        let found = environment.import(manifest.to_string().as_bytes(), blob);
+        let expected = Refusal::Case("candidate_heavy".into(), "canary");
+        assert_eq!(found.err(), Some(expected), "{field}");
+    }
 
     // The bytes behind each digest are checked, and so is their absence.
     let (manifest, blobs) = Fixture::load().manifest();
@@ -665,10 +710,36 @@ fn component_documents_cannot_hide_or_smuggle_files() {
             "{id} {change}"
         );
     }
-    let found = refused(&|f| {
-        f.component("global_rules")["files"] = json!({"../.codex/AGENTS.md":text("")})
-    });
-    assert_eq!(found, Some(Refusal::Path("../.codex/AGENTS.md".into())));
+    let hex = |data: &str| json!({"exec":false,"encoding":"hex","data":data});
+    for content in [
+        json!({"exec":true,"encoding":"utf8","data":"Prefer small changes.\n"}),
+        hex("00ff"),
+        hex("6100"),
+        hex("ff"),
+    ] {
+        let found = refused(&|f| {
+            f.component("global_rules")["files"][".codex/AGENTS.md"] = content.clone()
+        });
+        let expected = Refusal::Component("global_rules".into(), "home_file");
+        assert_eq!(found, Some(expected), "{content}");
+    }
+    // Paths are checked even when no selected arm has a home folder.
+    let mut two = request();
+    two.portable = false;
+    two.config.profiles = vec![Profile::Bare, Profile::Ordinary];
+    assert!(propose(&Fixture::load(), two.clone()).is_ok());
+    for path in [
+        "../.codex/AGENTS.md",
+        ".codex/AGENTS.md/AGENTS.md",
+        ".codex/a\n/AGENTS.md",
+    ] {
+        for request in [request(), two.clone()] {
+            let mut fixture = Fixture::load();
+            fixture.component("project_memory")["files"] = json!({path:text("")});
+            let found = propose(&fixture, request).err();
+            assert_eq!(found, Some(Refusal::Path(path.into())));
+        }
+    }
     let found = refused(&|f| f.0["components"]["format"] = json!("profile-components-2"));
     assert_eq!(found, Some(Refusal::Format("components")));
 
@@ -835,10 +906,10 @@ fn a_task_that_breaks_in_one_arm_leaves_every_arm() {
         ]
     );
 
-    // Declaring it essential keeps it in every arm.
+    // Declaring it essential keeps it, and every task, in every arm.
     fixture.component("readme")["state"] = json!("essential");
     let draft = propose(&fixture, request()).unwrap();
-    assert_eq!(excluded(&draft), json!({"letter":"managed_path"}));
+    assert_eq!(excluded(&draft), json!({}));
     let digest = draft.digest().to_owned();
     let bare = draft.lock(&digest).unwrap();
     assert!(

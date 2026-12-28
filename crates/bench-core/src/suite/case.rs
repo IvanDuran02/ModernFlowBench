@@ -161,10 +161,10 @@ impl Case {
         let prompt = String::from_utf8(load(&candidate.prompt_digest)?).unwrap_or_default();
         let readable = (1..=MAX_TEXT).contains(&prompt.len()) && !prompt.contains('\0');
         require(readable, "prompt")?;
-        let oracle = strict::parse(&load(&candidate.oracle_digest)?)?;
-        let oracle: Oracle = strict::typed(&oracle, "oracle")?;
-        let solutions = strict::parse(&load(&candidate.reference_digest)?)?;
-        let solutions: Solutions = strict::typed(&solutions, "solutions")?;
+        let files = [&candidate.oracle_digest, &candidate.reference_digest];
+        let files = [load(files[0])?, load(files[1])?];
+        let oracle: Oracle = strict::typed(&strict::parse(&files[0])?, "oracle")?;
+        let solutions: Solutions = strict::typed(&strict::parse(&files[1])?, "solutions")?;
         let version = [&*oracle.format, &*solutions.format];
         require(
             version == ["authored-oracle-1", "authored-solutions-1"],
@@ -173,6 +173,10 @@ impl Case {
         let suffix = oracle.canary.strip_prefix(CANARY).unwrap_or_default();
         let canary = oracle.canary == solutions.canary && suffix.len() == 32 && hex(suffix);
         require(canary, "canary")?;
+        // An escaped marker would hide an exact copy of the file from `leak`.
+        let markers = BTreeSet::from([oracle.canary.clone()]);
+        let marked = |file: &Vec<u8>| leak(&markers, [("", &**file)].into_iter()).is_some();
+        require(files.iter().all(marked), "canary")?;
 
         // Each check belongs to one requirement or guards existing behavior.
         let requirements = candidate.requirements;
@@ -351,8 +355,10 @@ impl Case {
             Some(_) if runs["partial"] != runs["noop"] => (),
             _ => return Some("partial_unchanged"),
         }
-        // The regression edit fails only because of what it breaks.
-        let caught = |failed: BTreeSet<&str>| self.complete(&failed) && !self.preserved(&failed);
+        // The harmful edit does everything right, optional parts included. It
+        // fails only because of what it breaks.
+        let guards: BTreeSet<_> = self.regression.iter().map(|id| &**id).collect();
+        let caught = |failed: BTreeSet<&str>| !failed.is_empty() && failed.is_subset(&guards);
         if !self.regression.is_empty() && !failed("regression").is_some_and(caught) {
             return Some("regression_missed");
         }

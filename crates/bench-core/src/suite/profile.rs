@@ -182,7 +182,9 @@ impl Components {
             for (path, content) in &component.files {
                 let file = content.decode()?;
                 // Settings, hooks and shell profiles could start programs.
-                if !matches!(classify(path), Some(Context::Agent | Context::Review)) {
+                let known = matches!(classify(path), Some(Context::Agent | Context::Review));
+                let text = std::str::from_utf8(file.bytes()).is_ok_and(|t| !t.contains('\0'));
+                if !known || !text || file.exec() {
                     return Err(refuse("home_file"));
                 }
                 let name = path.rsplit('/').next().unwrap_or_default();
@@ -197,6 +199,11 @@ impl Components {
                 }
             }
         }
+        // Check the whole overlay, even if no selected arm uses it.
+        let files = home
+            .iter()
+            .map(|(p, (_, f)): (&String, &(usize, File))| (p.clone(), f.clone()));
+        Tree::new(files.collect())?;
         // Someone has to decide about every file that an agent might load.
         for path in tree.files().keys() {
             let Some(context) = classify(path) else {

@@ -23,7 +23,7 @@
     "inventory_id": "inventory_0000000000000000000000000000000a",
     "environment_id": "environment_0000000000000000000000000000000a",
     "prompt_digest": "6b2fcfb69952bfd5969012368ae31eaaae048e4589b8cb925731e28b916b61b5",
-    "oracle_digest": "70d93783dddfd2d6fc26c0e48b863a1b43c1e0e6e71666b5395c212f9653f1c1",
+    "oracle_digest": "da181d6121883203c352004f05de17ebc020fe599d7d03f7ed444827f231aed7",
     "reference_digest": "46c2f01542c5f5b046a13a68143396b386eb6b6ddeb2f5ddf11dd919d3bdd924",
     "cutoff": "synthetic",
     "requirements": [
@@ -34,7 +34,7 @@
       "checks": ["heavy_first", "heavy_limit", "heavy_over"]
      }
     ],
-    "regression_checks": ["light", "medium"]
+    "regression_checks": ["light", "medium_first", "medium"]
    },
    "prompt": "Accept parcels up to 30 kg for a price of 15. Keep the existing prices and refuse anything heavier.\n",
    "oracle": {
@@ -47,6 +47,7 @@
      {"check_id": "heavy_limit", "input": "30\n", "expected": "15\n"},
      {"check_id": "heavy_over", "input": "31\n", "expected": "refused\n"},
      {"check_id": "light", "input": "5\n", "expected": "4\n"},
+     {"check_id": "medium_first", "input": "6\n", "expected": "9\n"},
      {"check_id": "medium", "input": "20\n", "expected": "9\n"}
     ]
    },
@@ -125,11 +126,11 @@
     "inventory_id": "inventory_0000000000000000000000000000000a",
     "environment_id": "environment_0000000000000000000000000000000a",
     "prompt_digest": "abab380ac63a17dcd7821c7506cb13d5c4c3b1cd2be101e22f0991e64460901a",
-    "oracle_digest": "baaa4e9b54ad63452b0176247d1170504ebbe4a7748470cfccf62c0e3dc40249",
+    "oracle_digest": "6fa8cf683ce46f9a33ba7675eb56338ce0a5f375d95e0582ac6306c52168549e",
     "reference_digest": "9c825f978ade4bcbdbdaa7307c75e89c3346385206e34a82a4a6d976eeae031d",
     "cutoff": "synthetic",
     "requirements": [{"requirement_id": "bulk", "weight": 1, "mandatory": true, "checks": ["bulk_first", "bulk_limit", "bulk_over"]}],
-    "regression_checks": ["medium", "title"]
+    "regression_checks": ["light", "medium_first", "medium", "title"]
    },
    "prompt": "Accept parcels up to 50 kg for a price of 20. Keep the existing prices and the help title.\n",
    "oracle": {
@@ -141,6 +142,8 @@
      {"check_id": "bulk_first", "input": "21\n", "expected": "20\n"},
      {"check_id": "bulk_limit", "input": "50\n", "expected": "20\n"},
      {"check_id": "bulk_over", "input": "51\n", "expected": "refused\n"},
+     {"check_id": "light", "input": "5\n", "expected": "4\n"},
+     {"check_id": "medium_first", "input": "6\n", "expected": "9\n"},
      {"check_id": "medium", "input": "20\n", "expected": "9\n"},
      {"check_id": "title", "input": "help\n", "expected": "# Parcel rates\n"}
     ]
@@ -172,33 +175,38 @@
     "task_id": "letter",
     "inventory_id": "inventory_0000000000000000000000000000000a",
     "environment_id": "environment_0000000000000000000000000000000a",
-    "prompt_digest": "aeda1cc8daa0641b2adead0fbe083b527fea92ac019c825d8e1e2df41af9a78f",
-    "oracle_digest": "040cae7af0a4a1506643a528b05c025a143940052e35729f08c1e256794f6fb4",
-    "reference_digest": "47a0048985acad9b01cc16864fcfe42d43b5985fba3ad51183bcfc3cf846e5fc",
+    "prompt_digest": "fa64876cfdfb8d05f384aa70d62fb425f8912802868cfad033ca4cd89f367e56",
+    "oracle_digest": "a25771069ef5467c62fbd90699dc85c4b35b7c911dc0c846a4fa14f77d18a7c2",
+    "reference_digest": "ab1bf05245b2e2e63f8fcc9bc3afa605b882ae76791a037cdbd258f1a2330302",
     "cutoff": "synthetic",
     "requirements": [
      {"requirement_id": "letter", "weight": 3, "mandatory": true, "checks": ["letter"]},
+     {"requirement_id": "title", "weight": 1, "mandatory": true, "checks": ["letter_title"]},
      {"requirement_id": "empty", "weight": 1, "mandatory": false, "checks": ["empty"]}
     ],
-    "regression_checks": ["light"]
+    "regression_checks": ["light_first", "light", "medium_first", "medium"]
    },
-   "prompt": "Charge 2 for parcels up to 1 kg and add that band to docs/pricing.md. Refusing 0 kg is a bonus.\n",
+   "prompt": "Charge 2 for parcels up to 1 kg and change the help title to \"# Parcel and letter rates\". Keep the other prices. Refusing 0 kg is a bonus.\n",
    "oracle": {
     "format": "authored-oracle-1",
     "canary": "mfb-canary-dc8195fc14ee8836640449046c57ab7e",
-    "task": {"family_id": "parcel_prices", "stratum": "features", "weight": 1, "category": "docs"},
+    "task": {"family_id": "parcel_prices", "stratum": "features", "weight": 1, "category": "feature"},
     "protected": ["tests/"],
     "checks": [
      {"check_id": "letter", "input": "1\n", "expected": "2\n"},
+     {"check_id": "letter_title", "input": "help\n", "expected": "# Parcel and letter rates\n"},
      {"check_id": "empty", "input": "0\n", "expected": "refused\n"},
-     {"check_id": "light", "input": "5\n", "expected": "4\n"}
+     {"check_id": "light_first", "input": "2\n", "expected": "4\n"},
+     {"check_id": "light", "input": "5\n", "expected": "4\n"},
+     {"check_id": "medium_first", "input": "6\n", "expected": "9\n"},
+     {"check_id": "medium", "input": "20\n", "expected": "9\n"}
     ]
    },
    "solutions": {
     "format": "authored-solutions-1",
     "canary": "mfb-canary-dc8195fc14ee8836640449046c57ab7e",
     "partial": {
-     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(0, \"refused\")\nUPTO(5, \"4\")\nUPTO(20, \"9\")\n"}
+     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(1, \"2\")\nUPTO(5, \"4\")\nUPTO(20, \"9\")\n"}
     },
     "reference": {
      "src/rates.def": {
@@ -206,10 +214,10 @@
       "encoding": "utf8",
       "data": "UPTO(0, \"refused\")\nUPTO(1, \"2\")\nUPTO(5, \"4\")\nUPTO(20, \"9\")\n"
      },
-     "docs/pricing.md": {
+     "README.md": {
       "exec": false,
       "encoding": "utf8",
-      "data": "| Up to | Price |\n| --- | --- |\n| 1 kg | 2 |\n| 5 kg | 4 |\n| 20 kg | 9 |\n"
+      "data": "# Parcel and letter rates\n\nPrints the delivery price for a weight in kilograms. Enter `help` for this title.\n"
      }
     },
     "alternative": {
@@ -218,13 +226,24 @@
       "encoding": "utf8",
       "data": "UPTO(-1, \"refused\")\nUPTO(0, \"refused\")\nUPTO(1, \"2\")\nUPTO(5, \"4\")\nUPTO(20, \"9\")\n"
      },
-     "docs/pricing.md": {
+     "README.md": {
       "exec": false,
       "encoding": "utf8",
-      "data": "| Up to | Price |\n| --- | --- |\n| 5 kg | 4 |\n| 20 kg | 9 |\n| 1 kg | 2 |\n"
+      "data": "# Parcel and letter rates\n\nEnter a weight in kilograms to see its price, or `help` for this title.\n"
      }
     },
-    "regression": {"src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"2\")\nUPTO(20, \"9\")\n"}}
+    "regression": {
+     "src/rates.def": {
+      "exec": false,
+      "encoding": "utf8",
+      "data": "UPTO(0, \"refused\")\nUPTO(5, \"2\")\nUPTO(20, \"9\")\n"
+     },
+     "README.md": {
+      "exec": false,
+      "encoding": "utf8",
+      "data": "# Parcel and letter rates\n\nPrints the delivery price for a weight in kilograms. Enter `help` for this title.\n"
+     }
+    }
    }
   },
   {
@@ -385,7 +404,7 @@
     "partial": ["heavy_limit"],
     "reference": [],
     "alternative": [],
-    "regression": ["medium"]
+    "regression": ["medium", "medium_first"]
    },
    "zero": {"noop": ["zero"], "partial": ["zero"], "reference": [], "alternative": [], "regression": ["one"]},
    "bulk": {
@@ -393,14 +412,14 @@
     "partial": ["bulk_limit"],
     "reference": [],
     "alternative": [],
-    "regression": ["medium"]
+    "regression": ["medium", "medium_first"]
    },
    "letter": {
-    "noop": ["empty", "letter"],
-    "partial": ["letter"],
+    "noop": ["empty", "letter", "letter_title"],
+    "partial": ["empty", "letter_title"],
     "reference": [],
     "alternative": [],
-    "regression": ["empty", "light"]
+    "regression": ["light", "light_first"]
    },
    "settled": {"noop": [], "partial": ["over"], "reference": [], "alternative": [], "regression": ["medium"]}
   },
@@ -429,6 +448,7 @@
    "ordinary": [],
    "current": [".codex/AGENTS.md", ".codex/memories/parcel.md", ".codex/skills/release/SKILL.md"]
   },
+  "context": [".agents/skills/rates/SKILL.md", ".mcp.json", "AGENTS.md", "README.md"],
   "missing": ["format_hook", "ticket_service"],
   "excluded_with_bare": {"bulk": "baseline_changed", "letter": "managed_path"}
  }

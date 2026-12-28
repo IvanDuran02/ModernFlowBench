@@ -31,6 +31,14 @@ fn documents(objects: &Objects, name: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The observation document behind a digest.
+fn seen(objects: &Objects, id: &Value) -> Value {
+    let bytes = objects.get(id.as_str().unwrap()).unwrap();
+    let document: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(document["format"], "observation-1");
+    document["seen"].clone()
+}
+
 /// Only one case, so that a test can blame it.
 fn alone(task: &str) -> Fixture {
     let mut fixture = Fixture::load();
@@ -52,26 +60,29 @@ fn rejection(fixture: &Fixture, driver: &mut dyn Driver) -> Option<&'static str>
 fn every_control_fails_exactly_the_hand_written_checks() {
     let mut fixture = Fixture::load();
     let suite = fixture.suite(&mut Parcel).unwrap();
-    let mut seen = BTreeMap::<String, BTreeMap<String, Vec<String>>>::new();
+    let mut found = BTreeMap::<String, BTreeMap<String, Vec<String>>>::new();
     for evidence in documents(suite.objects(), "control-evidence-1") {
         let candidate = evidence["candidate_id"].as_str().unwrap();
         let task = candidate.strip_prefix("candidate_").unwrap();
         let checks = fixture.case(task, "oracle")["checks"].clone();
         let checks = checks.as_array().unwrap().iter();
         assert_eq!(evidence["runs"][0], evidence["runs"][1]);
-        let answers = evidence["runs"][0]["answers"].as_array().unwrap();
-        let wrong = checks.zip(answers).filter_map(|(check, answer)| {
-            assert_eq!(check["check_id"], answer[0]);
-            (check["expected"] != answer[1]).then(|| check["check_id"].as_str().unwrap().into())
-        });
+        let answers = seen(suite.objects(), &evidence["runs"][0])["answers"].clone();
+        let wrong = checks
+            .zip(answers.as_array().unwrap())
+            .filter_map(|(check, answer)| {
+                assert_eq!(check["check_id"], answer[0]);
+                (check["expected"] != answer[1]).then(|| check["check_id"].as_str().unwrap().into())
+            });
         let mut wrong: Vec<_> = wrong.collect();
         wrong.sort();
         let control = evidence["control_id"].as_str().unwrap();
-        seen.entry(task.into())
+        found
+            .entry(task.into())
             .or_default()
             .insert(control.into(), wrong);
     }
-    assert_eq!(json!(seen), fixture.0["expected"]["failed"]);
+    assert_eq!(json!(found), fixture.0["expected"]["failed"]);
 
     let rejected = suite.rejected().iter();
     let rejected: BTreeMap<_, _> = rejected.map(|r| (&r.candidate_id, r.reason)).collect();
@@ -269,26 +280,34 @@ fn repeated(count: usize) -> Fixture {
 #[test]
 fn a_flood_of_answers_stops_before_it_fills_the_memory() {
     let fixture = repeated(100);
-    let flood = |_, seen| match seen {
-        Observation::Answers(answers) => {
-            let long = |(id, _)| (id, Some("9".repeat(64 << 10)));
-            Observation::Answers(answers.into_iter().map(long).collect())
-        }
-        seen => seen,
+    let calls = |letter: &'static str| {
+        // Different every time, so that no two answers can share a document.
+        let mut driver = Faulty(0, |n, seen| match seen {
+            Observation::Answers(answers) => {
+                let text = format!("{}{n:04}", letter.repeat((64 << 10) - 4));
+                let long = |(id, _)| (id, Some(text.clone()));
+                Observation::Answers(answers.into_iter().map(long).collect())
+            }
+            seen => seen,
+        });
+        let cases = fixture.import(&mut driver).unwrap();
+        let found = cases.validate(&mut driver, SEED);
+        assert_eq!(found.err(), Some(Refusal::Limit("answers")));
+        driver.0 - 2
     };
-    let mut driver = Faulty(0, flood);
-    let cases = fixture.import(&mut driver).unwrap();
-    let found = cases.validate(&mut driver, SEED);
-    assert_eq!(found.err(), Some(Refusal::Limit("answers")));
     // Six answers of 64 KiB per call, so 32 MiB have no room for call 86.
-    assert_eq!(driver.0, 2 + 86);
+    assert_eq!(calls("9"), 86);
+    // What counts is the size in a document. JSON needs six bytes for this.
+    assert_eq!(calls("\u{1}"), 15);
+}
 
-    let suite = fixture.suite(&mut Parcel).unwrap();
-    let components = fixture.0["components"].to_string();
-    let mut driver = Faulty(0, flood);
-    let found = suite.propose(components.as_bytes(), request(), &mut driver);
-    assert_eq!(found.err(), Some(Refusal::Limit("answers")));
-    assert_eq!(driver.0, 86);
+#[test]
+fn equal_observations_are_stored_once() {
+    let suite = |count| repeated(count).suite(&mut Parcel).unwrap();
+    let observations = |suite: &Suite| documents(suite.objects(), "observation-1").len();
+    // The health check and one per control. Both correct solutions agree.
+    assert_eq!(observations(&suite(1)), 1 + 4);
+    assert_eq!(observations(&suite(20)), 1 + 4);
 }
 
 #[test]
@@ -528,6 +547,17 @@ fn identifiers_are_checked_when_they_are_decoded() {
     let namespace = |text: &str| serde_json::from_value::<Namespace>(json!(text)).is_ok();
     assert!(namespace(&"0f".repeat(16)));
     assert!(!namespace(&"0F".repeat(16)) && !namespace(&"0".repeat(31)));
+}
+
+#[test]
+fn an_oversized_stack_is_refused() {
+    let environment = |count: usize| {
+        let mut fixture = Fixture::load();
+        fixture.0["stack"] = (0..count).map(|n| json!(format!("part_{n}"))).collect();
+        fixture.environment(&mut Parcel).err()
+    };
+    assert_eq!(environment(1_000), None);
+    assert_eq!(environment(1_001), Some(Refusal::Limit("stack")));
 }
 
 fn propose(fixture: &Fixture, request: Request) -> Result<Draft> {
@@ -1177,20 +1207,43 @@ fn a_plan_digest_covers_every_input() {
         !seen.insert(digest(&fixture, request())),
         "not deterministic"
     );
-    let changes: [fn(&mut Request); 7] = [
+    let changes: [fn(&mut Request); 12] = [
         |r| r.seed += 1,
         |r| r.stamp.created_ms += 1,
         |r| r.config.repetitions += 1,
         |r| r.config.timeout_seconds += 1,
         |r| r.config.max_workers += 1,
         |r| r.config.fail_on_new_regression = true,
+        |r| r.config.profiles.reverse(),
         |r| r.expected.model_id = None,
+        |r| r.expected.model_release = None,
+        |r| r.expected.harness_id = None,
+        |r| r.expected.harness_version = None,
+        |r| r.expected.effort = "high".to_owned().try_into().ok(),
     ];
+    // Digests aside, a person has to be able to see each of these changes.
+    let review = |request: Request| {
+        let mut review = propose(&fixture, request).unwrap().review().clone();
+        review["plan_digest"] = json!(null);
+        review["policy"]["index_digest"] = json!(null);
+        review
+    };
     for change in changes {
-        let mut request = request();
-        change(&mut request);
-        assert!(seen.insert(digest(&fixture, request)));
+        let mut changed = request();
+        change(&mut changed);
+        assert_ne!(review(changed.clone()), review(request()));
+        assert!(seen.insert(digest(&fixture, changed)));
     }
+    let shown = review(request());
+    assert_eq!(shown["expected"]["model_id"], "model");
+    assert_eq!(
+        shown["primary"],
+        json!({"baseline":"ordinary","treatment":"portable_current"})
+    );
+    assert_eq!(
+        (&shown["cells"], shown["tasks"].as_array().unwrap().len()),
+        (&json!(6), 2)
+    );
     let changes: [fn(&mut Fixture); 6] = [
         |f| f.0["created_ms"] = json!(1),
         |f| f.0["stack"] = json!(["c", "synthetic"]),
@@ -1223,13 +1276,18 @@ fn a_locked_plan_reopens_from_its_digest_alone() {
     assert_eq!(again.schedule(), plan.schedule());
     assert_eq!(again.draft().review(), plan.draft().review());
     assert!(again.objects() == objects);
+    let all: BTreeSet<_> = objects.iter().map(|(id, _)| id.to_owned()).collect();
+    assert_eq!(used, all);
 
-    // The suite reopens without the plan.
+    // The suite reopens without the plan, but not without its own evidence.
     let suite = &plan.draft().suite;
-    let again = Suite::reopen(suite.digest(), |id| {
-        suite.objects().get(id).map(<[u8]>::to_vec)
-    });
+    let part = |id: &str| suite.objects().get(id).map(<[u8]>::to_vec);
+    let again = Suite::reopen(suite.digest(), part);
     assert!(again.unwrap().objects() == suite.objects());
+    for (id, _) in suite.objects().iter() {
+        let missing = Suite::reopen(suite.digest(), |other| part(other).filter(|_| other != id));
+        assert_eq!(missing.err(), Some(Refusal::Blob(id.into())));
+    }
 
     for id in &used {
         let missing = Locked::reopen(digest, |other| get(other).filter(|_| other != id));
@@ -1244,7 +1302,8 @@ fn a_locked_plan_reopens_from_its_digest_alone() {
 }
 
 /// Change stored documents, then update every digest that refers to them: the
-/// index, the policy or rejections, and the plan or suite record.
+/// index, the policy or rejections, and the plan or suite record. Documents in
+/// the field `new` of the index are stored under their own digests.
 fn forge(kind: &str, change: impl Fn(&mut Value, &mut Value, &mut Value)) -> Option<Refusal> {
     let plan = lock(propose(&alone("heavy"), request()).unwrap());
     let objects = plan.objects();
@@ -1268,6 +1327,9 @@ fn forge(kind: &str, change: impl Fn(&mut Value, &mut Value, &mut Value)) -> Opt
         objects.insert(id.clone(), bytes);
         id
     };
+    for document in index.as_object_mut().unwrap().remove("new").iter() {
+        write(document);
+    }
     middle["index_digest"] = json!(write(&index));
     record[link] = json!(write(&middle));
     let confirmed = write(&record);
@@ -1350,9 +1412,17 @@ fn a_consistent_forgery_does_not_survive_the_rebuild() {
     ));
     // Calls 6 and 7 are the reference. It has to pass every check.
     let answer = |index: &mut Value| {
+        let checks = alone("heavy").case("heavy", "oracle")["checks"].clone();
+        let answers = checks.as_array().unwrap().iter();
+        let mut answers: Vec<_> = answers
+            .map(|c| json!([c["check_id"], c["expected"]]))
+            .collect();
+        answers[0][1] = json!("refused\n");
+        let forged = json!({"format":"observation-1","seen":{"answers":answers}});
         for n in [6, 7] {
-            index["calls"][n]["seen"]["answers"][0][1] = json!("refused\n");
+            index["calls"][n]["seen_digest"] = json!(hash(forged.to_string().as_bytes()));
         }
+        index["new"] = forged;
     };
     assert!(rejected(
         forge("suite", |index, _, _| answer(index)),

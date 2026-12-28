@@ -209,15 +209,16 @@ fn unfit<'a>(
     let queries = entry.case.queries();
     for arm in arms {
         // Excluding a task needs proof as well: the same result twice.
-        let mut differs = |tree: &Tree, expected: &Observation| {
+        let mut differs = |tree: &Tree, expected: &str| {
             let seen = session.observe(base, tree, &queries, seed)?;
-            if seen == *expected {
+            if seen.digest == expected {
                 return Ok(None);
             }
-            if seen == Observation::Lost || session.observe(base, tree, &queries, seed)? != seen {
+            let lost = seen.what == Observation::Lost;
+            if lost || session.observe(base, tree, &queries, seed)? != seen {
                 return Err(Refusal::Unverified(entry.case.task.to_string(), arm.id));
             }
-            Ok(Some(seen))
+            Ok(Some(seen.what))
         };
         let edited = entry.case.reference().apply(&arm.start.source)?;
         let reason = match differs(&arm.start.source, &entry.noop)? {
@@ -282,7 +283,7 @@ impl Suite {
             return Err(Refusal::Limit("cells"));
         }
 
-        let mut session = Session::new(driver);
+        let mut session = Session::new(driver, Objects::default());
         let mut excluded = Vec::new();
         for entry in &self.entries {
             let managed = |path: &str| components.managed(path, &profiles);
@@ -313,13 +314,15 @@ impl Suite {
                 "weight":case.info.weight,"category":case.info.category,"origin":"authored"})
         });
 
-        let mut objects = Objects::default();
+        let Session {
+            calls, mut objects, ..
+        } = session;
         let index = Index {
             format: "locked-plan-1".into(),
             suite_digest: self.digest().into(),
             components: components.document.clone(),
             request: request.clone(),
-            calls: session.calls,
+            calls,
         };
         let policy = json!({"format":"plan-policy-1","approvals":[],"config":config,
             "portable":request.portable,"order":"order-1","seed":request.seed,
@@ -366,10 +369,13 @@ impl Suite {
             "fail_on_new_regression":config.fail_on_new_regression,
             "policy_digest":policy_digest,"preflight_digest":preflight_digest});
         let inputs: Vec<_> = inputs.iter().map(String::as_str).collect();
+        let [primary, tasks] = ["primary", "tasks"].map(|field| plan[field].clone());
         let digest = objects.record(&request.stamp, plan, &[self.digest()], &inputs);
         objects.readable()?;
         Ok(Draft {
-            review: json!({"plan_digest":digest,"policy":policy,"preflight":preflight,
+            review: json!({"plan_digest":digest,"suite_digest":self.digest(),
+                "stamp":request.stamp,"expected":request.expected,"primary":primary,
+                "tasks":tasks,"cells":schedule.len(),"policy":policy,"preflight":preflight,
                 "profiles":profiles,"rejected":self.rejected()}),
             starts: arms.into_iter().map(|arm| (arm.id, arm.start)).collect(),
             suite: self.clone(),
@@ -403,8 +409,9 @@ impl Draft {
     pub fn suite_digest(&self) -> &str {
         self.suite.digest()
     }
-    /// What a person has to see before confirming the digest: settings, open
-    /// questions, lost coverage and the treatment of every component.
+    /// What a person has to see before confirming the digest: the comparison,
+    /// the requested agent, settings, open questions, lost coverage and the
+    /// treatment of every component.
     #[must_use]
     pub fn review(&self) -> &Value {
         &self.review
@@ -468,8 +475,10 @@ impl Locked {
             return Err(Refusal::Format("plan"));
         }
         let suite = Suite::reopen(&index.suite_digest, &mut object)?;
-        let mut replay = Replay::new(&suite.env.identity, &index.calls);
-        index.propose(&suite, &mut replay)?.lock(confirmed)
+        let mut replay = Replay::load(&suite.env.identity, &index.calls, &mut object)?;
+        let plan = index.propose(&suite, &mut replay)?.lock(confirmed)?;
+        plan.draft.objects.stored(&mut object)?;
+        Ok(plan)
     }
 
     /// Repeat every control and every preflight with another driver. Returns

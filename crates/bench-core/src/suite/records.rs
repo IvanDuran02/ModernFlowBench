@@ -123,6 +123,16 @@ impl Objects {
         self.0.extend(other);
         self
     }
+    /// Require that a store still has every record, including those that can
+    /// be derived again.
+    pub(super) fn stored(&self, object: &mut impl FnMut(&str) -> Option<Vec<u8>>) -> Result<()> {
+        for (id, bytes) in self.iter() {
+            if object(id).as_deref() != Some(bytes) {
+                return Err(Refusal::Blob(id.into()));
+            }
+        }
+        Ok(())
+    }
     /// Nothing may be frozen that could not be read back.
     pub(super) fn readable(&self) -> Result<()> {
         if self.0.values().any(|bytes| bytes.len() > MAX_JSON) {

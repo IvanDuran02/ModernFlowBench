@@ -2,8 +2,8 @@
 //! edits that show whether its oracle can tell good work from bad.
 use super::{
     Refusal, Result,
-    driver::{MAX_TEXT, Observation, Query, Session},
-    records::{Id, Objects, Sha, hex},
+    driver::{MAX_TEXT, Observation, Query, Seen, Session},
+    records::{Id, Sha, hex},
     strict,
     tree::{Content, Patch, Tree, covers, valid_rule},
 };
@@ -281,23 +281,17 @@ impl Case {
         !self.regression.iter().any(|c| failed.contains(&**c))
     }
     fn status(&self, runs: &Runs) -> &'static str {
-        if runs[0] != runs[1] || runs[0] == Observation::Lost {
+        if runs[0] != runs[1] || runs[0].what == Observation::Lost {
             return "invalid";
         }
-        match self.failed(&runs[0]) {
+        match self.failed(&runs[0].what) {
             Some(failed) if self.complete(&failed) && self.preserved(&failed) => "pass",
             _ => "fail",
         }
     }
 
     /// Run each control twice and decide whether the oracle can be trusted.
-    pub(super) fn prove(
-        &self,
-        base: &Tree,
-        session: &mut Session<'_>,
-        seed: u64,
-        objects: &mut Objects,
-    ) -> Result<Proof> {
+    pub(super) fn prove(&self, base: &Tree, session: &mut Session<'_>, seed: u64) -> Result<Proof> {
         let queries = self.queries();
         let mut runs = BTreeMap::new();
         let mut rows = Vec::new();
@@ -305,9 +299,10 @@ impl Case {
             let tree = control.patch.apply(base)?;
             let mut run = || session.observe(base, &tree, &queries, seed);
             let seen: Runs = [run()?, run()?];
-            let evidence = objects.keep(&json!({"format":"control-evidence-1",
+            let evidence = session.objects.keep(&json!({"format":"control-evidence-1",
                 "candidate_id":self.id,"control_id":control.id,"seed":seed,
-                "driver_digest":session.driver.identity(),"tree_digest":tree.digest(),"runs":seen}));
+                "driver_digest":session.driver.identity(),"tree_digest":tree.digest(),
+                "runs":[seen[0].digest,seen[1].digest]}));
             rows.push(
                 json!({"control_id":control.id,"observed":self.status(&seen),
                 "expected":if control.good { "pass" } else { "fail" },"evidence_digest":evidence}),
@@ -316,20 +311,21 @@ impl Case {
         }
         Ok(Proof {
             reason: self.rejection(&runs),
-            noop: runs["noop"][0].clone(),
-            reference: runs["reference"][0].clone(),
+            noop: runs["noop"][0].digest.clone(),
+            reference: runs["reference"][0].digest.clone(),
             rows,
         })
     }
 
     fn rejection(&self, runs: &BTreeMap<&str, Runs>) -> Option<&'static str> {
-        if runs.values().flatten().any(|run| *run == Observation::Lost) {
+        let mut all = runs.values().flatten();
+        if all.any(|run| run.what == Observation::Lost) {
             return Some("unverified");
         }
         if runs.values().any(|run| run[0] != run[1]) {
             return Some("unstable");
         }
-        let failed = |id: &str| self.failed(&runs[id][0]);
+        let failed = |id: &str| self.failed(&runs[id][0].what);
         let Some(noop) = failed("noop") else {
             return Some("unverified");
         };
@@ -367,13 +363,14 @@ impl Case {
 }
 
 /// Two runs of one control with the same seed.
-type Runs = [Observation; 2];
+type Runs = [Seen; 2];
 
 pub(super) struct Proof {
     /// `controls` of the validation record.
     pub(super) rows: Vec<Value>,
     /// Why the case has to stay out. `None` makes it eligible.
     pub(super) reason: Option<&'static str>,
-    pub(super) noop: Observation,
-    pub(super) reference: Observation,
+    /// Digests of what the preflight has to see again.
+    pub(super) noop: String,
+    pub(super) reference: String,
 }

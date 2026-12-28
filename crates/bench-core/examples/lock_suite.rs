@@ -9,13 +9,13 @@ use std::collections::BTreeMap;
 
 fn lock(fixture: &Fixture, request: Request) -> Result<Value> {
     let draft = fixture.propose(request, &mut Parcel)?;
-    let digest = draft.digest().to_owned();
+    let (digest, review) = (draft.digest().to_owned(), draft.review().clone());
     let objects = draft.lock(&digest)?.objects();
     // Reopening has to work from the digest and these objects alone.
     let plan = Locked::reopen(&digest, |id| Some(objects.get(id)?.to_vec()))?;
     let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).expect("UTF-8 fixture");
     let objects: BTreeMap<_, _> = objects.iter().map(|(id, b)| (id, text(b))).collect();
-    Ok(json!({"plan_digest":digest,"suite_digest":plan.draft().suite_digest(),"objects":objects}))
+    Ok(json!({"plan_digest":plan.draft().digest(),"review":review,"objects":objects}))
 }
 
 fn main() -> Result<()> {

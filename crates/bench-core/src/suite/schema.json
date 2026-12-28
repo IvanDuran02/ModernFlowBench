@@ -6,6 +6,7 @@
     { "$ref": "#/$defs/oracle" },
     { "$ref": "#/$defs/solutions" },
     { "$ref": "#/$defs/components" },
+    { "$ref": "#/$defs/observation" },
     { "$ref": "#/$defs/health" },
     { "$ref": "#/$defs/evidence" },
     { "$ref": "#/$defs/rejections" },
@@ -51,35 +52,44 @@
         "created_ms": { "$ref": "#/$defs/count" }
       }
     },
-    "seen": {
-      "oneOf": [
-        { "enum": ["broken", "lost"] },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["answers"],
-          "properties": {
-            "answers": {
-              "type": "array",
-              "items": {
-                "type": "array",
-                "prefixItems": [{ "$ref": "#/$defs/id" }, { "anyOf": [{ "$ref": "#/$defs/text" }, { "type": "null" }] }],
-                "items": false,
-                "minItems": 2
+    "observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "seen"],
+      "properties": {
+        "format": { "const": "observation-1" },
+        "seen": {
+          "oneOf": [
+            { "enum": ["broken", "lost"] },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["answers"],
+              "properties": {
+                "answers": {
+                  "type": "array",
+                  "maxItems": 1000,
+                  "items": {
+                    "type": "array",
+                    "prefixItems": [{ "$ref": "#/$defs/id" }, { "anyOf": [{ "$ref": "#/$defs/text" }, { "type": "null" }] }],
+                    "items": false,
+                    "minItems": 2
+                  }
+                }
               }
             }
-          }
+          ]
         }
-      ]
+      }
     },
-    "runs": { "type": "array", "items": { "$ref": "#/$defs/seen" }, "minItems": 2, "maxItems": 2 },
+    "runs": { "type": "array", "items": { "$ref": "#/$defs/sha" }, "minItems": 2, "maxItems": 2 },
     "calls": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["request_digest", "seen"],
-        "properties": { "request_digest": { "$ref": "#/$defs/sha" }, "seen": { "$ref": "#/$defs/seen" } }
+        "required": ["request_digest", "seen_digest"],
+        "properties": { "request_digest": { "$ref": "#/$defs/sha" }, "seen_digest": { "$ref": "#/$defs/sha" } }
       }
     },
     "oracle": {
@@ -152,7 +162,7 @@
               "files": {
                 "type": "object",
                 "propertyNames": { "$ref": "#/$defs/path" },
-                "additionalProperties": { "$ref": "#/$defs/file" }
+                "additionalProperties": { "$ref": "#/$defs/file", "properties": { "exec": { "const": false } } }
               }
             },
             "allOf": [
@@ -191,7 +201,7 @@
         "format": { "const": "health-1" },
         "driver_digest": { "$ref": "#/$defs/sha" },
         "tree_digest": { "$ref": "#/$defs/sha" },
-        "runs": { "const": [{ "answers": [] }, { "answers": [] }] }
+        "runs": { "$ref": "#/$defs/runs" }
       }
     },
     "evidence": {
@@ -242,7 +252,7 @@
       "properties": {
         "format": { "const": "frozen-suite-1" },
         "stamp": { "$ref": "#/$defs/stamp" },
-        "stack": { "type": "array", "items": { "$ref": "#/$defs/id" }, "uniqueItems": true },
+        "stack": { "type": "array", "items": { "$ref": "#/$defs/id" }, "maxItems": 1000, "uniqueItems": true },
         "recipe": { "type": "object", "propertyNames": { "$ref": "#/$defs/id" }, "additionalProperties": { "type": "string" } },
         "files": {
           "type": "object",

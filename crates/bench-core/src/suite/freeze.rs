@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_BLOB: usize = 4 << 20;
 const MAX_BLOBS: usize = 64 << 20;
 const MAX_CASES: usize = 1_000;
+const MAX_STACK: usize = 1_000;
 
 /// A pinned project that builds repeatably with one driver.
 #[derive(Clone)]
@@ -41,13 +42,21 @@ impl Environment {
         driver: &mut dyn Driver,
     ) -> Result<Self> {
         stamp.check()?;
+        if stack.len() > MAX_STACK {
+            return Err(Refusal::Limit("stack"));
+        }
         let identity = Sha::try_from(driver.identity())?;
-        let mut session = Session::new(driver);
+        let mut session = Session::new(driver, Objects::default());
         let runs = [session.call(&tree, &[], 0)?, session.call(&tree, &[], 0)?];
-        if runs.iter().any(|run| *run != Observation::Answers(vec![])) {
+        if runs
+            .iter()
+            .any(|run| run.what != Observation::Answers(vec![]))
+        {
             return Err(Refusal::Unhealthy);
         }
-        let mut objects = Objects::default();
+        let Session {
+            calls, mut objects, ..
+        } = session;
         for file in tree.files().values() {
             objects.add(file.shared());
         }
@@ -67,7 +76,7 @@ impl Environment {
         );
         let plan = objects.keep(&json!(recipe));
         let health = objects.keep(&json!({"format":"health-1","driver_digest":identity,
-            "tree_digest":tree.digest(),"runs":runs}));
+            "tree_digest":tree.digest(),"runs":[runs[0].digest,runs[1].digest]}));
         let environment = objects.record(
             &stamp,
             json!({"kind":"environment","environment_id":stamp.id("environment"),
@@ -77,7 +86,7 @@ impl Environment {
             &[&plan, &health],
         );
         Ok(Self {
-            calls: session.calls,
+            calls,
             stamp,
             tree,
             stack,
@@ -181,8 +190,8 @@ pub struct Rejection {
 pub(super) struct Entry {
     pub(super) case: Case,
     validation_id: String,
-    pub(super) noop: Observation,
-    pub(super) reference: Observation,
+    pub(super) noop: String,
+    pub(super) reference: String,
 }
 
 impl Cases {
@@ -193,14 +202,14 @@ impl Cases {
         if seed > SAFE {
             return Err(Refusal::Limit("seed"));
         }
-        let mut session = Session::new(driver);
+        let mut session = Session::new(driver, env.objects);
         session.calls = env.calls;
         let candidates = self.cases.iter().map(|case| case.record.clone()).collect();
         let mut entries = Vec::new();
         let mut rejected = Vec::new();
         let mut validations = Vec::new();
         for (n, case) in (1..).zip(self.cases) {
-            let proof = case.prove(&env.tree, &mut session, seed, &mut env.objects)?;
+            let proof = case.prove(&env.tree, &mut session, seed)?;
             let (quality, disposition) = match proof.reason {
                 None => (json!("B"), "eligible"),
                 // Without evidence there is nothing to rate.
@@ -210,7 +219,7 @@ impl Cases {
             let validation_id = env.stamp.id(&format!("validation{n}"));
             let evidence = proof.rows.iter().map(|row| field(row, "evidence_digest"));
             let evidence: Vec<_> = evidence.collect();
-            validations.push(env.objects.record(
+            validations.push(session.objects.record(
                 &env.stamp,
                 json!({"kind":"validation","validation_id":validation_id,"candidate_id":case.id,
                     "controls":proof.rows,"quality":quality,"disposition":disposition,
@@ -233,6 +242,7 @@ impl Cases {
             }
         }
         env.calls = session.calls;
+        env.objects = session.objects;
         Ok(Validated {
             env,
             markers: self.markers,
@@ -372,13 +382,13 @@ impl Suite {
     /// objects are not, and neither is any conclusion recorded in them.
     pub fn reopen(digest: &str, mut object: impl FnMut(&str) -> Option<Vec<u8>>) -> Result<Self> {
         let index = Index::find(digest, &mut object)?;
-        let mut replay = Replay::new(&index.driver_digest, &index.calls);
+        let mut replay = Replay::load(&index.driver_digest, &index.calls, &mut object)?;
         let suite = index.build(&mut object, &mut replay)?;
-        if suite.digest == digest {
-            Ok(suite)
-        } else {
-            Err(Refusal::Mismatch)
+        if suite.digest != digest {
+            return Err(Refusal::Mismatch);
         }
+        suite.objects().stored(&mut object)?;
+        Ok(suite)
     }
 
     /// Repeat every control with another driver, such as the final verifier.

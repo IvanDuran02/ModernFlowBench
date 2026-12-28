@@ -118,6 +118,8 @@ pub struct Terms {
     pub allowance: i64,
     pub max_calls: i64,
     pub deadline_boot_ms: i64,
+    /// Last possible settlement under the simulated issuer contract.
+    pub settle_by_boot_ms: i64,
 }
 
 /// Separate decisions, with no grant for installing tools or publishing.
@@ -205,7 +207,10 @@ impl State {
         if now >= t.deadline_boot_ms || now >= session.expires_boot_ms {
             return Err(Error::Expired);
         }
-        if bound <= 0 || session.guaranteed_through_ms < t.deadline_boot_ms {
+        if bound <= 0
+            || t.settle_by_boot_ms < t.deadline_boot_ms
+            || session.guaranteed_through_ms < t.settle_by_boot_ms
+        {
             return Err(Error::Unenforceable);
         }
         match (session.route.billing, session.proof) {

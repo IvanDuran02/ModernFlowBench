@@ -53,6 +53,7 @@ fn terms() -> Terms {
         allowance: 500_000,
         max_calls: 8,
         deadline_boot_ms: 200,
+        settle_by_boot_ms: 210,
     }
 }
 fn session(t: Terms) -> Session {
@@ -274,7 +275,7 @@ fn subscription_never_falls_back_to_credits() {
         );
     }
     auth = session(t);
-    auth.guaranteed_through_ms = 199;
+    auth.guaranteed_through_ms = 209;
     b.refresh(auth).unwrap();
     assert_eq!(
         b.infer(&lease, req, Simulated::Lost),
@@ -718,4 +719,187 @@ fn replay_is_paginated_and_has_no_transport_side_effects() {
             .is_empty()
     );
     assert_eq!(b.calls(), Ok(130));
+}
+
+/// Test-only pipe framing. The worker can request one prebound operation.
+/// Neither the auth session, request identity nor receipt comes from the pipe.
+fn handle_frame(b: &Broker, lease: &Lease, req: Request, frame: &[u8]) -> Result<Charge> {
+    if frame != b"infer" {
+        return Err(Error::Denied);
+    }
+    b.infer(lease, req, reply(1, Charge::Billed(1)))
+}
+
+#[test]
+fn scope_is_bound_by_supervisor() {
+    let t = terms();
+    let (_dir, b) = start(t);
+    let lease = reserve(&b, t).unwrap();
+    for frame in [
+        b"exec".as_slice(),
+        b"refresh",
+        b"infer\0",
+        b"receipt",
+        &[0; 1024],
+    ] {
+        assert_eq!(
+            handle_frame(&b, &lease, request(t, 1, 5), frame),
+            Err(Error::Denied)
+        );
+    }
+    assert_eq!(b.calls(), Ok(0));
+    assert!(b.journal(None).unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "lab only, requires Bubblewrap and unprivileged Linux namespaces"]
+fn separate_worker_namespace() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    let t = terms();
+    let (dir, b) = start(t);
+    let lease = reserve(&b, t).unwrap();
+    let req = request(t, 1, 5);
+    let marker = dir.0.join("marker");
+    const CANARY: &[u8] = b"synthetic-private-marker";
+    fs::write(&marker, CANARY).unwrap();
+    assert!(dir.file().exists() && marker.exists());
+    // Give the worker the exact lab paths, so success doesn't depend on
+    // guessing a name. No HOME, host account files, arbitrary sockets or PATH.
+    let mut child = Command::new("/usr/bin/timeout")
+        .env_clear()
+        .args([
+            "15s",
+            "/usr/bin/bwrap",
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-all",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib",
+            "/lib64",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--clearenv",
+            "/bin/sh",
+            "-eu",
+            "-c",
+            r#"
+                test ! -e "$1" && test ! -e "$2" || exit 4
+                test -z "${HOME-}" && test -z "${CODEX_HOME-}" || exit 5
+                for frame in exec refresh receipt infer infer infer; do
+                    printf '%s\n' "$frame"
+                    read -r answer
+                    case "$answer" in denied|accepted) ;; *) exit 6 ;; esac
+                done
+            "#,
+            "fixture",
+        ])
+        .arg(&marker)
+        .arg(dir.file())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    for (index, expected) in [
+        Err(Error::Denied),
+        Err(Error::Denied),
+        Err(Error::Denied),
+        Ok(Charge::Billed(1)),
+        Err(Error::Duplicate),
+        Err(Error::Revoked),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index == 5 {
+            b.revoke(&lease).unwrap();
+        }
+        let mut frame = Vec::new();
+        (&mut output)
+            .take(32)
+            .read_until(b'\n', &mut frame)
+            .unwrap();
+        assert_eq!(frame.pop(), Some(b'\n'));
+        let result = handle_frame(&b, &lease, req, &frame);
+        assert_eq!(result, expected);
+        writeln!(
+            input,
+            "{}",
+            if result.is_ok() { "accepted" } else { "denied" }
+        )
+        .unwrap();
+    }
+    drop(input);
+    let finished = child.wait_with_output().unwrap();
+    assert!(
+        finished.status.success() && finished.stderr.is_empty(),
+        "{finished:?}"
+    );
+    assert_eq!(b.calls(), Ok(1));
+    assert_eq!(b.journal(None).unwrap().len(), 1);
+    drop(b);
+    let bytes = fs::read(dir.file()).unwrap();
+    assert!(!bytes.windows(CANARY.len()).any(|part| part == CANARY));
+}
+
+#[test]
+fn expired_lease_releases_only_after_settlement() {
+    let t = terms();
+    let (_dir, b) = start(t);
+    let lease = reserve(&b, t).unwrap();
+    let req = request(t, 1, 50);
+    assert_eq!(b.infer(&lease, req, Simulated::Lost), Err(Error::Uncertain));
+    b.state().unwrap().time = Some(201);
+    let mut fresh = session(t);
+    fresh.expires_boot_ms = 400;
+    fresh.guaranteed_through_ms = 400;
+    b.refresh(fresh).unwrap();
+    let mut next = Terms {
+        deadline_boot_ms: 300,
+        settle_by_boot_ms: 310,
+        ..t
+    };
+    next.scope.attempt = id(24);
+    assert_eq!(reserve(&b, next).err(), Some(Error::Exhausted));
+    b.reconcile(evidence(req, 1, Charge::Billed(20))).unwrap();
+    next.allowance -= 20;
+    reserve(&b, next).unwrap();
+    assert_eq!(b.calls(), Ok(1));
+}
+
+#[test]
+fn duplicate_receipt_checks_fields_even_if_digest_matches() {
+    let t = terms();
+    let (_dir, b) = start(t);
+    let lease = reserve(&b, t).unwrap();
+    let req = request(t, 1, 50);
+    let receipt = evidence(req, 1, Charge::Billed(25));
+    b.infer(&lease, req, reply(1, receipt.charge)).unwrap();
+    // Simulate a broken earlier writer that reused the digest for other fields.
+    b.state()
+        .unwrap()
+        .store
+        .db
+        .execute_batch(
+            "DROP TRIGGER immutable_receipt; UPDATE receipt SET usd_micros=24, units=24;",
+        )
+        .unwrap();
+    assert_eq!(b.reconcile(receipt), Err(Error::Storage));
+    assert_eq!(b.calls(), Ok(1));
 }

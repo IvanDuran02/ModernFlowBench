@@ -87,6 +87,14 @@ impl Store {
         let id = Id::bind(("lease", login, self.epoch, &self.boot, t));
         let key = id.hex();
         let tx = self.db.transaction_with_behavior(Immediate)?;
+        // Expiry fences future use, but never settles an unacknowledged call.
+        if tx.execute(
+            "UPDATE lease SET revoked=1 WHERE revoked=0 AND deadline_boot_ms<=?",
+            [now],
+        )? > 0
+        {
+            release(&tx)?;
+        }
         if tx
             .prepare("SELECT 1 FROM lease WHERE attempt=?")?
             .exists([t.scope.attempt.hex()])?

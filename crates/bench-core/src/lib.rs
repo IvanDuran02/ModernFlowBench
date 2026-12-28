@@ -1,5 +1,7 @@
 //! Domain types for ModernFlowBench. See the M0 data contract for scoring rules.
 
+pub mod score;
+
 /// Terminal state of one scheduled cell, regardless of infrastructure retries.
 ///
 /// A delivery failure is evidence. A missing measurement must remain

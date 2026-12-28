@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0",
+  "kind": "aggregate",
+  "snapshot_id": "ffffffffffffffffffffffffffffffff",
+  "protocol": "1.0",
+  "reducer": "paired-1",
+  "catalog_version": 1,
+  "cohort_id": 7,
+  "evidence": "retrospective",
+  "metric": "delta_ppm",
+  "estimate": 32000,
+  "interval_low": null,
+  "interval_high": null,
+  "project_credentials": 25,
+  "tasks": 130,
+  "scheduled": 520,
+  "missing": 0
+}

@@ -1,0 +1,7 @@
+config_version: "1.0"
+profiles: [bare, ordinary, current]
+repetitions: 2
+timeout_seconds: 900
+max_workers: 1
+max_spend_usd_micros: 5000000
+fail_on_new_regression: true

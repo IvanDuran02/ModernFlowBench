@@ -1,0 +1,54 @@
+{
+  "schema_version": "1.0",
+  "kind": "report",
+  "evaluation_exit_code": 0,
+  "report_id": "report_demo",
+  "run_id": "run_demo",
+  "plan_digest": "9f2e66d7ec11944f67e571c0b3a06935eda8854017cf85003f51cfb8eaf67e09",
+  "cell_set_digest": "9332725af4921f4a50c90752d7c3b7ea663cc81a825c269b453aade4d5f71043",
+  "reducer": "paired-1",
+  "baseline": "baseline",
+  "treatment": "current",
+  "arms": [
+    {
+      "arm_id": "baseline",
+      "scheduled": 2,
+      "passed": 1,
+      "failed": 1,
+      "invalid": 0,
+      "unrun": 0,
+      "valid_rate_ppm": 500000,
+      "scheduled_rate_ppm": 500000,
+      "weighted_rate_ppm": 500000,
+      "total_usd_micros": 0,
+      "observed_per_delivery_usd_micros": 0,
+      "weighted_per_delivery_usd_micros": 0,
+      "p50_ms": 10,
+      "p95_ms": 20
+    },
+    {
+      "arm_id": "current",
+      "scheduled": 2,
+      "passed": 2,
+      "failed": 0,
+      "invalid": 0,
+      "unrun": 0,
+      "valid_rate_ppm": 1000000,
+      "scheduled_rate_ppm": 1000000,
+      "weighted_rate_ppm": 1000000,
+      "total_usd_micros": 0,
+      "observed_per_delivery_usd_micros": 0,
+      "weighted_per_delivery_usd_micros": 0,
+      "p50_ms": 30,
+      "p95_ms": 40
+    }
+  ],
+  "delta_ppm": 500000,
+  "lower_ppm": 500000,
+  "upper_ppm": 500000,
+  "classification": "descriptive",
+  "reason_codes": [
+    "synthetic",
+    "one_family"
+  ]
+}

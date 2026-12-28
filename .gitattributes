@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.md whitespace=-blank-at-eol
+# Preserve the bytes of the frozen M0 release across platforms.
+plan/** -text

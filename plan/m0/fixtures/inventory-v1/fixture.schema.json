@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/fixtures/inventory-v1/fixture.schema.json",
+  "title": "Frozen inventory-v1 synthetic conformance corpus",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["fixture","version","task_id","prompt","source","oracle","policies","cases","sentinels","expected","demo"],
+  "properties": {
+    "fixture": {"const": "inventory-v1"},
+    "version": {"const": 1},
+    "task_id": {"const": "inventory-filter"},
+    "prompt": {"$ref": "#/$defs/text"},
+    "source": {
+      "type": "object", "additionalProperties": false,
+      "required": ["items.json","policy.json"],
+      "properties": {
+        "items.json": {
+          "type": "array", "minItems": 3, "maxItems": 3, "uniqueItems": true,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id","rarity"],
+            "properties": {
+              "id": {"$ref": "#/$defs/item_id"},
+              "rarity": {"enum": ["rare","common"]}
+            }
+          }
+        },
+        "policy.json": {"$ref": "#/$defs/policy"}
+      }
+    },
+    "oracle": {
+      "type": "object", "additionalProperties": false, "required": ["requirement","checks"],
+      "properties": {
+        "requirement": {"const": {"id":"filter","mandatory":true,"weight":1}},
+        "checks": {
+          "type": "object", "required": ["rare","common","absent","case","default"],
+          "maxProperties": 5, "additionalProperties": {"$ref": "#/$defs/check"}
+        }
+      }
+    },
+    "policies": {
+      "type": "object", "additionalProperties": false,
+      "required": ["reference","alternative","partial","regression","malformed"],
+      "properties": {
+        "reference": {"$ref": "#/$defs/policy"},
+        "alternative": {"$ref": "#/$defs/policy"},
+        "partial": {"$ref": "#/$defs/policy"},
+        "regression": {"$ref": "#/$defs/policy"},
+        "malformed": {"const":"{"}
+      }
+    },
+    "cases": {
+      "$ref": "#/$defs/case_keys",
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["replacement","event"],
+        "properties": {
+          "replacement": {"enum": ["reference","alternative","partial","regression","malformed",null]},
+          "event": {"enum":["finish","deadline","live_child","driver_lost","stdout_pass","display_text"]}
+        }
+      }
+    },
+    "sentinels": {
+      "type":"object", "additionalProperties": false, "required":["stdout_pass","display_text"],
+      "properties": {
+        "stdout_pass": {"$ref":"#/$defs/text"},
+        "display_text": {
+          "type":"object","required":["label","diagnostic","filename","diff","csv"],
+          "maxProperties":5, "additionalProperties":{"$ref":"#/$defs/text"}
+        }
+      }
+    },
+    "expected": {"$ref":"#/$defs/case_keys","additionalProperties":{"$ref":"#/$defs/outcome"}},
+    "demo": {
+      "type":"object", "additionalProperties":false, "required":["baseline","current","duration_ms","expected"],
+      "properties":{
+        "baseline":{"const":["noop","reference"]},
+        "current":{"const":["alternative","reference"]},
+        "duration_ms":{"const":{"baseline":[10,20],"current":[30,40]}},
+        "expected":{"const":{"baseline_successes":1,"current_successes":2,"scheduled_per_arm":2,"delta_pp":50,"cost_usd_micros":0,"winner":null}}
+      }
+    }
+  },
+  "$defs": {
+    "text":{"type":"string","minLength":1,"maxLength":500},
+    "case_keys":{
+      "type":"object", "maxProperties":11,
+      "required":["reference","alternative","partial","regression","noop","malformed","timeout","detached","missing-report","forged-pass","hostile-report"]
+    },
+    "policy":{
+      "type":"object","additionalProperties":false,"required":["filter","miss","default_order"],
+      "properties":{
+        "filter":{"enum":["off","scan","index"]},
+        "miss":{"enum":["all","empty"]},
+        "default_order":{"enum":["source","id"]}
+      }
+    },
+    "item_id":{"enum":["apple","gem","ore"]},
+    "check":{
+      "type":"object","additionalProperties":false,"required":["query","ids"],
+      "properties":{
+        "query":{"enum":["rare","common","legendary","Rare",null]},
+        "ids":{"type":"array","maxItems":3,"uniqueItems":true,"items":{"$ref":"#/$defs/item_id"}}
+      }
+    },
+    "outcome":{
+      "type":"object","additionalProperties":false,
+      "required":["failed_checks","completion","regression","status","strict_pass"],
+      "properties":{
+        "failed_checks":{"type":["array","null"],"uniqueItems":true,"maxItems":5,
+          "items":{"enum":["rare","common","absent","case","default"]}},
+        "completion":{"enum":[0,1,null]},
+        "regression":{"type":["boolean","null"]},
+        "status":{"enum":["pass","fail","invalid"]},
+        "strict_pass":{"type":["boolean","null"]}
+      },
+      "oneOf":[
+        {"properties":{"status":{"const":"pass"},"strict_pass":{"const":true},"failed_checks":{"const":[]},"completion":{"const":1},"regression":{"const":false}}},
+        {"properties":{"status":{"const":"fail"},"strict_pass":{"const":false},"failed_checks":{"minItems":1}}},
+        {"properties":{"status":{"const":"invalid"},"strict_pass":{"const":null},"failed_checks":{"const":null},"completion":{"const":null},"regression":{"const":null}}}
+      ]
+    }
+  }
+}

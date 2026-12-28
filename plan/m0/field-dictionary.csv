@@ -1,0 +1,423 @@
+schema,definition,field,producer,unit,sensitivity,retention,destination
+inventory-v1,inventory-v1,fixture,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,inventory-v1,version,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,inventory-v1,task_id,fixture author,ID or label,synthetic,spec release,test only
+inventory-v1,inventory-v1,prompt,fixture author,text,synthetic,spec release,test only
+inventory-v1,inventory-v1,source,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,source.items.json,fixture author,list,synthetic,spec release,test only
+inventory-v1,inventory-v1,source.items.json[].id,fixture author,ID or label,synthetic,spec release,test only
+inventory-v1,inventory-v1,source.items.json[].rarity,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,inventory-v1,source.policy.json,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,oracle,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,oracle.requirement,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,inventory-v1,oracle.checks,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,policies,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,policies.reference,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,policies.alternative,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,policies.partial,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,policies.regression,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,policies.malformed,fixture author,text,synthetic,spec release,test only
+inventory-v1,inventory-v1,cases,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,cases.*.replacement,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,inventory-v1,cases.*.event,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,inventory-v1,sentinels,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,sentinels.stdout_pass,fixture author,text,synthetic,spec release,test only
+inventory-v1,inventory-v1,sentinels.display_text,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,expected,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,demo,fixture author,record,synthetic,spec release,test only
+inventory-v1,inventory-v1,demo.baseline,fixture author,ID or label,synthetic,spec release,test only
+inventory-v1,inventory-v1,demo.current,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,inventory-v1,demo.duration_ms,fixture author,ms,synthetic,spec release,test only
+inventory-v1,inventory-v1,demo.expected,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,policy,filter,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,policy,miss,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,policy,default_order,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,check,query,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,check,ids,fixture author,list,synthetic,spec release,test only
+inventory-v1,outcome,failed_checks,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,outcome,completion,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,outcome,regression,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,outcome,status,fixture author,label or code,synthetic,spec release,test only
+inventory-v1,outcome,strict_pass,fixture author,label or code,synthetic,spec release,test only
+cli-result,cli-result,schema_version,CLI,label or code,private,user controlled,local only
+cli-result,cli-result,kind,CLI,label or code,private,user controlled,local only
+cli-result,cli-result,command,CLI,label or code,private,user controlled,local only
+cli-result,cli-result,exit_code,CLI,exit code,private,user controlled,local only
+cli-result,cli-result,reason,CLI,label or code,private,user controlled,local only
+cli-result,cli-result,message,CLI,text,private,user controlled,local only
+cli-result,cli-result,refs,CLI,record,private,user controlled,local only
+cli-result,cli-result,refs.inventory_id,CLI,ID or label,private,user controlled,local only
+cli-result,cli-result,refs.environment_id,CLI,ID or label,private,user controlled,local only
+cli-result,cli-result,refs.candidate_ids,CLI,list,private,user controlled,local only
+cli-result,cli-result,refs.validation_ids,CLI,list,private,user controlled,local only
+cli-result,cli-result,refs.suite_id,CLI,ID or label,private,user controlled,local only
+cli-result,cli-result,refs.plan_id,CLI,ID or label,private,user controlled,local only
+cli-result,cli-result,refs.run_id,CLI,ID or label,private,user controlled,local only
+cli-result,cli-result,refs.report_id,CLI,ID or label,private,user controlled,local only
+cli-result,cli-result,refs.registration_id,CLI,ID or label,private,user controlled,local only
+cli-result,cli-result,refs.submission_id,CLI,ID or label,private,user controlled,local only
+cli-result,cli-result,receipt_state,CLI,label or code,private,user controlled,local only
+cli-result,cli-result,files,CLI,list,private,user controlled,local only
+cli-result,cli-result,next,CLI,list,private,user controlled,local only
+config,config,config_version,project or user,label or code,private,user controlled,local only
+config,config,profiles,project or user,list,private,user controlled,local only
+config,config,repetitions,project or user,count,private,user controlled,local only
+config,config,timeout_seconds,project or user,s,private,user controlled,local only
+config,config,max_workers,project or user,count,private,user controlled,local only
+config,config,max_spend_usd_micros,project or user,microUSD,private,user controlled,local only
+config,config,fail_on_new_regression,project or user,flag,private,user controlled,local only
+local,key,task_id,planner,ID or label,private,30d after closure or pinned,local only
+local,key,arm_id,planner,ID or label,private,30d after closure or pinned,local only
+local,key,repetition,planner,1-based index,private,30d after closure or pinned,local only
+local,identity,model_id,preset or observer,ID or label,private,30d after closure or pinned,local only
+local,identity,model_release,preset or observer,label or code,private,30d after closure or pinned,local only
+local,identity,harness_id,preset or observer,ID or label,private,30d after closure or pinned,local only
+local,identity,harness_version,preset or observer,label or code,private,30d after closure or pinned,local only
+local,identity,effort,preset or observer,label or code,private,30d after closure or pinned,local only
+local,measure,value,enclosing meter,inherited,private,30d after closure or pinned,local only
+local,measure,reason,enclosing meter,label or code,private,30d after closure or pinned,local only
+local,usage,input_tokens,meter,tokens,private,30d after closure or pinned,local only
+local,usage,cached_input_tokens,meter,tokens,private,30d after closure or pinned,local only
+local,usage,output_tokens,meter,tokens,private,30d after closure or pinned,local only
+local,usage,reasoning_tokens,meter,tokens,private,30d after closure or pinned,local only
+local,usage,cost_usd_micros,meter,microUSD,private,30d after closure or pinned,local only
+local,usage,duration_ms,meter,ms,private,30d after closure or pinned,local only
+local,usage,compute_ms,meter,ms,private,30d after closure or pinned,local only
+local,usage,peak_rss_bytes,meter,bytes,private,30d after closure or pinned,local only
+local,usage,basis,meter,label or code,private,30d after closure or pinned,local only
+local,usage,price_version,meter,label or code,private,30d after closure or pinned,local only
+local,context,supplied_tokens,observer,tokens,private,30d after closure or pinned,local only
+local,context,loaded_tokens,observer,tokens,private,30d after closure or pinned,local only
+local,context,skills_available,observer,count,private,30d after closure or pinned,local only
+local,context,skills_activated,observer,count,private,30d after closure or pinned,local only
+local,context,memory_reads,observer,count,private,30d after closure or pinned,local only
+local,context,tool_calls,observer,count,private,30d after closure or pinned,local only
+local,context,child_count,observer,count,private,30d after closure or pinned,local only
+local,status,status,adjudicator,label or code,private,30d after closure or pinned,local only
+local,status,reason,adjudicator,label or code,private,30d after closure or pinned,local only
+local,status,strict_pass,adjudicator,label or code,private,30d after closure or pinned,local only
+local,status,regression,adjudicator,label or code,private,30d after closure or pinned,local only
+local,status,drift,adjudicator,label or code,private,30d after closure or pinned,local only
+local,task,task_id,curator,ID or label,private,30d after closure or pinned,local only
+local,task,family_id,curator,ID or label,private,30d after closure or pinned,local only
+local,task,stratum,curator,ID or label,private,30d after closure or pinned,local only
+local,task,episode_id,curator,ID or label,private,30d after closure or pinned,local only
+local,task,step_index,curator,1-based index,private,30d after closure or pinned,local only
+local,task,weight,curator,relative,private,30d after closure or pinned,local only
+local,task,category,curator,label or code,private,30d after closure or pinned,local only
+local,task,origin,curator,label or code,private,30d after closure or pinned,local only
+local,arm,arm_id,planner,ID or label,private,30d after closure or pinned,local only
+local,arm,profile,planner,label or code,private,30d after closure or pinned,local only
+local,arm,treatment,planner,ID or label,private,30d after closure or pinned,local only
+local,arm,expected,planner,record,private,30d after closure or pinned,local only
+local,arm,profile_digest,planner,SHA-256,private,30d after closure or pinned,local only
+local,arm,workflow_digest,planner,SHA-256,private,30d after closure or pinned,local only
+local,arm,isolation,planner,label or code,private,30d after closure or pinned,local only
+local,inventory,schema_version,discovery,label or code,private,30d after closure or pinned,local only
+local,inventory,kind,discovery,label or code,private,30d after closure or pinned,local only
+local,inventory,inventory_id,discovery,ID or label,private,30d after closure or pinned,local only
+local,inventory,snapshot_digest,discovery,SHA-256,private,30d after closure or pinned,local only
+local,inventory,vcs,discovery,label or code,private,30d after closure or pinned,local only
+local,inventory,source,discovery,label or code,private,30d after closure or pinned,local only
+local,inventory,stack,discovery,list,private,30d after closure or pinned,local only
+local,inventory,exclusions_digest,discovery,SHA-256,private,30d after closure or pinned,local only
+local,inventory,history,discovery,label or code,private,30d after closure or pinned,local only
+local,inventory,context_index_digest,discovery,SHA-256,private,30d after closure or pinned,local only
+local,environment,schema_version,builder,label or code,private,30d after closure or pinned,local only
+local,environment,kind,builder,label or code,private,30d after closure or pinned,local only
+local,environment,environment_id,builder,ID or label,private,30d after closure or pinned,local only
+local,environment,inventory_id,builder,ID or label,private,30d after closure or pinned,local only
+local,environment,recipe_digest,builder,SHA-256,private,30d after closure or pinned,local only
+local,environment,image_digest,builder,SHA-256,private,30d after closure or pinned,local only
+local,environment,resource,builder,label or code,private,30d after closure or pinned,local only
+local,environment,isolation,builder,label or code,private,30d after closure or pinned,local only
+local,environment,health_digest,builder,SHA-256,private,30d after closure or pinned,local only
+local,candidate,schema_version,author,label or code,private,30d after closure or pinned,local only
+local,candidate,kind,author,label or code,private,30d after closure or pinned,local only
+local,candidate,candidate_id,author,ID or label,private,30d after closure or pinned,local only
+local,candidate,task_id,author,ID or label,private,30d after closure or pinned,local only
+local,candidate,inventory_id,author,ID or label,private,30d after closure or pinned,local only
+local,candidate,environment_id,author,ID or label,private,30d after closure or pinned,local only
+local,candidate,prompt_digest,author,SHA-256,private,30d after closure or pinned,local only
+local,candidate,oracle_digest,author,SHA-256,private,30d after closure or pinned,local only
+local,candidate,reference_digest,author,SHA-256,private,30d after closure or pinned,local only
+local,candidate,cutoff,author,label or code,private,30d after closure or pinned,local only
+local,candidate,requirements,author,list,private,30d after closure or pinned,local only
+local,candidate,requirements[].requirement_id,author,ID or label,private,30d after closure or pinned,local only
+local,candidate,requirements[].weight,author,relative,private,30d after closure or pinned,local only
+local,candidate,requirements[].mandatory,author,flag,private,30d after closure or pinned,local only
+local,candidate,requirements[].checks,author,list,private,30d after closure or pinned,local only
+local,candidate,regression_checks,author,list,private,30d after closure or pinned,local only
+local,validation,schema_version,calibrator,label or code,private,30d after closure or pinned,local only
+local,validation,kind,calibrator,label or code,private,30d after closure or pinned,local only
+local,validation,validation_id,calibrator,ID or label,private,30d after closure or pinned,local only
+local,validation,candidate_id,calibrator,ID or label,private,30d after closure or pinned,local only
+local,validation,controls,calibrator,list,private,30d after closure or pinned,local only
+local,validation,controls[].control_id,calibrator,ID or label,private,30d after closure or pinned,local only
+local,validation,controls[].expected,calibrator,label or code,private,30d after closure or pinned,local only
+local,validation,controls[].observed,calibrator,label or code,private,30d after closure or pinned,local only
+local,validation,controls[].evidence_digest,calibrator,SHA-256,private,30d after closure or pinned,local only
+local,validation,quality,calibrator,label or code,private,30d after closure or pinned,local only
+local,validation,disposition,calibrator,label or code,private,30d after closure or pinned,local only
+local,validation,independent_review,calibrator,flag,private,30d after closure or pinned,local only
+local,suite,schema_version,curator,label or code,private,30d after closure or pinned,local only
+local,suite,kind,curator,label or code,private,30d after closure or pinned,local only
+local,suite,suite_id,curator,ID or label,private,30d after closure or pinned,local only
+local,suite,entries,curator,list,private,30d after closure or pinned,local only
+local,suite,entries[].task_id,curator,ID or label,private,30d after closure or pinned,local only
+local,suite,entries[].candidate_id,curator,ID or label,private,30d after closure or pinned,local only
+local,suite,entries[].validation_id,curator,ID or label,private,30d after closure or pinned,local only
+local,suite,rejections_digest,curator,SHA-256,private,30d after closure or pinned,local only
+local,plan,schema_version,planner,label or code,private,30d after closure or pinned,local only
+local,plan,kind,planner,label or code,private,30d after closure or pinned,local only
+local,plan,fail_on_new_regression,planner,flag,private,30d after closure or pinned,local only
+local,plan,plan_id,planner,ID or label,private,30d after closure or pinned,local only
+local,plan,suite_id,planner,ID or label,private,30d after closure or pinned,local only
+local,plan,protocol,planner,label or code,private,30d after closure or pinned,local only
+local,plan,reducer,planner,label or code,private,30d after closure or pinned,local only
+local,plan,design,planner,label or code,private,30d after closure or pinned,local only
+local,plan,purpose,planner,label or code,private,30d after closure or pinned,local only
+local,plan,primary,planner,record,private,30d after closure or pinned,local only
+local,plan,primary.baseline,planner,ID or label,private,30d after closure or pinned,local only
+local,plan,primary.treatment,planner,ID or label,private,30d after closure or pinned,local only
+local,plan,arms,planner,list,private,30d after closure or pinned,local only
+local,plan,tasks,planner,list,private,30d after closure or pinned,local only
+local,plan,repetitions,planner,count,private,30d after closure or pinned,local only
+local,plan,schedule,planner,list,private,30d after closure or pinned,local only
+local,plan,budget,planner,label or code,private,30d after closure or pinned,local only
+local,plan,cell_limit,planner,ms or microUSD by budget,private,30d after closure or pinned,local only
+local,plan,global_usd_micros,planner,microUSD,private,30d after closure or pinned,local only
+local,plan,timeout_seconds,planner,s,private,30d after closure or pinned,local only
+local,plan,max_workers,planner,count,private,30d after closure or pinned,local only
+local,plan,max_retries,planner,count,private,30d after closure or pinned,local only
+local,plan,policy_digest,planner,SHA-256,private,30d after closure or pinned,local only
+local,plan,preflight_digest,planner,SHA-256,private,30d after closure or pinned,local only
+local,run,schema_version,controller,label or code,private,30d after closure or pinned,local only
+local,run,kind,controller,label or code,private,30d after closure or pinned,local only
+local,run,run_id,controller,ID or label,private,30d after closure or pinned,local only
+local,run,plan_id,controller,ID or label,private,30d after closure or pinned,local only
+local,run,plan_digest,controller,SHA-256,private,30d after closure or pinned,local only
+local,run,started_ms,controller,epoch ms,private,30d after closure or pinned,local only
+local,attempt,schema_version,supervisor,label or code,private,30d after closure or pinned,local only
+local,attempt,kind,supervisor,label or code,private,30d after closure or pinned,local only
+local,attempt,run_id,supervisor,ID or label,private,30d after closure or pinned,local only
+local,attempt,cell,supervisor,record,private,30d after closure or pinned,local only
+local,attempt,attempt_id,supervisor,ID or label,private,30d after closure or pinned,local only
+local,attempt,retry_of,supervisor,ID or label,private,30d after closure or pinned,local only
+local,attempt,lease_id,supervisor,ID or label,private,30d after closure or pinned,local only
+local,attempt,phase,supervisor,label or code,private,30d after closure or pinned,local only
+local,attempt,observed,supervisor,record,private,30d after closure or pinned,local only
+local,attempt,provenance,supervisor,label or code,private,30d after closure or pinned,local only
+local,attempt,observed_controls_digest,supervisor,SHA-256,private,30d after closure or pinned,local only
+local,attempt,usage,supervisor,record,private,30d after closure or pinned,local only
+local,attempt,context,supervisor,record,private,30d after closure or pinned,local only
+local,attempt,evidence_digest,supervisor,SHA-256,private,30d after closure or pinned,local only
+local,capture,schema_version,supervisor,label or code,private,30d after closure or pinned,local only
+local,capture,kind,supervisor,label or code,private,30d after closure or pinned,local only
+local,capture,run_id,supervisor,ID or label,private,30d after closure or pinned,local only
+local,capture,attempt_id,supervisor,ID or label,private,30d after closure or pinned,local only
+local,capture,lease_id,supervisor,ID or label,private,30d after closure or pinned,local only
+local,capture,plan_digest,supervisor,SHA-256,private,30d after closure or pinned,local only
+local,capture,suite_digest,supervisor,SHA-256,private,30d after closure or pinned,local only
+local,capture,snapshot_digest,supervisor,SHA-256,private,30d after closure or pinned,local only
+local,capture,profile_digest,supervisor,SHA-256,private,30d after closure or pinned,local only
+local,capture,applied_tree_digest,supervisor,SHA-256,private,30d after closure or pinned,local only
+local,capture,patch_digest,supervisor,SHA-256,private,30d after closure or pinned,local only
+local,capture,cleanup_digest,supervisor,SHA-256,private,30d after closure or pinned,local only
+local,capture,stopped,supervisor,label or code,private,30d after closure or pinned,local only
+local,grade,schema_version,driver,label or code,private,30d after closure or pinned,local only
+local,grade,kind,driver,label or code,private,30d after closure or pinned,local only
+local,grade,grade_id,driver,ID or label,private,30d after closure or pinned,local only
+local,grade,run_id,driver,ID or label,private,30d after closure or pinned,local only
+local,grade,attempt_id,driver,ID or label,private,30d after closure or pinned,local only
+local,grade,capture_digest,driver,SHA-256,private,30d after closure or pinned,local only
+local,grade,verifier_digest,driver,SHA-256,private,30d after closure or pinned,local only
+local,grade,build,driver,label or code,private,30d after closure or pinned,local only
+local,grade,checks,driver,list,private,30d after closure or pinned,local only
+local,grade,checks[].check_id,driver,ID or label,private,30d after closure or pinned,local only
+local,grade,checks[].result,driver,label or code,private,30d after closure or pinned,local only
+local,grade,checks[].assurance,driver,label or code,private,30d after closure or pinned,local only
+local,grade,checks[].evidence_digest,driver,SHA-256,private,30d after closure or pinned,local only
+local,grade,adjudication_digest,driver,SHA-256,private,30d after closure or pinned,local only
+local,grade,outcome,driver,record,private,30d after closure or pinned,local only
+local,grade,completion_ppm,driver,ppm,private,30d after closure or pinned,local only
+local,cell,schema_version,adjudicator,label or code,private,30d after closure or pinned,local only
+local,cell,kind,adjudicator,label or code,private,30d after closure or pinned,local only
+local,cell,run_id,adjudicator,ID or label,private,30d after closure or pinned,local only
+local,cell,cell,adjudicator,record,private,30d after closure or pinned,local only
+local,cell,attempt_ids,adjudicator,list,private,30d after closure or pinned,local only
+local,cell,grade_id,adjudicator,ID or label,private,30d after closure or pinned,local only
+local,cell,outcome,adjudicator,record,private,30d after closure or pinned,local only
+local,cell,usage,adjudicator,record,private,30d after closure or pinned,local only
+local,arm_summary,arm_id,reducer,ID or label,private,30d after closure or pinned,local only
+local,arm_summary,scheduled,reducer,count,private,30d after closure or pinned,local only
+local,arm_summary,passed,reducer,count,private,30d after closure or pinned,local only
+local,arm_summary,failed,reducer,count,private,30d after closure or pinned,local only
+local,arm_summary,invalid,reducer,count,private,30d after closure or pinned,local only
+local,arm_summary,unrun,reducer,count,private,30d after closure or pinned,local only
+local,arm_summary,valid_rate_ppm,reducer,ppm,private,30d after closure or pinned,local only
+local,arm_summary,scheduled_rate_ppm,reducer,ppm,private,30d after closure or pinned,local only
+local,arm_summary,weighted_rate_ppm,reducer,ppm,private,30d after closure or pinned,local only
+local,arm_summary,total_usd_micros,reducer,microUSD,private,30d after closure or pinned,local only
+local,arm_summary,observed_per_delivery_usd_micros,reducer,microUSD,private,30d after closure or pinned,local only
+local,arm_summary,weighted_per_delivery_usd_micros,reducer,microUSD,private,30d after closure or pinned,local only
+local,arm_summary,p50_ms,reducer,ms,private,30d after closure or pinned,local only
+local,arm_summary,p95_ms,reducer,ms,private,30d after closure or pinned,local only
+local,report,schema_version,reducer,label or code,private,30d after closure or pinned,local only
+local,report,kind,reducer,label or code,private,30d after closure or pinned,local only
+local,report,evaluation_exit_code,reducer,exit code,private,30d after closure or pinned,local only
+local,report,report_id,reducer,ID or label,private,30d after closure or pinned,local only
+local,report,run_id,reducer,ID or label,private,30d after closure or pinned,local only
+local,report,plan_digest,reducer,SHA-256,private,30d after closure or pinned,local only
+local,report,cell_set_digest,reducer,SHA-256,private,30d after closure or pinned,local only
+local,report,reducer,reducer,label or code,private,30d after closure or pinned,local only
+local,report,baseline,reducer,ID or label,private,30d after closure or pinned,local only
+local,report,treatment,reducer,ID or label,private,30d after closure or pinned,local only
+local,report,arms,reducer,list,private,30d after closure or pinned,local only
+local,report,delta_ppm,reducer,ppm,private,30d after closure or pinned,local only
+local,report,lower_ppm,reducer,ppm,private,30d after closure or pinned,local only
+local,report,upper_ppm,reducer,ppm,private,30d after closure or pinned,local only
+local,report,classification,reducer,label or code,private,30d after closure or pinned,local only
+local,report,reason_codes,reducer,list,private,30d after closure or pinned,local only
+local,manifest,schema_version,artifact store,label or code,private,30d after closure or pinned,local only
+local,manifest,kind,artifact store,label or code,private,30d after closure or pinned,local only
+local,manifest,producer,artifact store,label or code,private,30d after closure or pinned,local only
+local,manifest,created_ms,artifact store,epoch ms,private,30d after closure or pinned,local only
+local,manifest,artifact_kind,artifact store,label or code,private,30d after closure or pinned,local only
+local,manifest,artifact_digest,artifact store,SHA-256,private,30d after closure or pinned,local only
+local,manifest,inputs,artifact store,SHA-256,private,30d after closure or pinned,local only
+local,manifest,blobs,artifact store,SHA-256,private,30d after closure or pinned,local only
+public,agent,model_release,catalog projection,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,agent,harness_release,catalog projection,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,agent,effort,catalog projection,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,arm,arm_id,publisher from plan,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,arm,profile,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,arm,treatment,publisher from plan,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,arm,expected,publisher from plan,record,pseudonymous,7d queue / 12mo accepted,approved service only
+public,arm,workflow,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,arm,isolation,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,arm,controls,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,unit,task_id,publisher from task,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,unit,family_id,publisher from task,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,unit,stratum,publisher from task,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,unit,episode_id,publisher from task,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,unit,step_index,publisher from task,1-based index,pseudonymous,7d queue / 12mo accepted,approved service only
+public,unit,weight,publisher from task,relative,pseudonymous,7d queue / 12mo accepted,approved service only
+public,unit,category,publisher from task,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,unit,origin,publisher from task,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,unit,quality,publisher from task,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,unit,grader_version,publisher from task,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,unit,assurance,publisher from task,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,unit,suite_task,publisher from task,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,protocol,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,reducer,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,study,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,scope,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,suite_version,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,suite_digest,publisher from plan,SHA-256,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,global_usd_micros,publisher from plan,microUSD,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,max_retries,publisher from plan,count,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,catalog_version,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,stack,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,size,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,test_maturity,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,resource,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,arms,publisher from plan,list,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,baseline,publisher from plan,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,treatment,publisher from plan,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,tasks,publisher from plan,list,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,excluded,publisher from plan,count,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,repetitions,publisher from plan,count,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,budget,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,cell_limit,publisher from plan,ms or microUSD by budget,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,timeout_seconds,publisher from plan,s,pseudonymous,7d queue / 12mo accepted,approved service only
+public,design,stopping,publisher from plan,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,task_id,publisher from cell,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,arm_id,publisher from cell,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,repetition,publisher from cell,1-based index,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,status,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,reason,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,strict_pass,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,regression,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,retry_count,publisher from cell,count,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,observed,publisher from cell,record,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,controls,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,provenance,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,drift,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,resource,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,isolation,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,workers,publisher from cell,count,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,memory,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,skill_activation,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,supplied_tokens_band,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,loaded_tokens_band,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,basis,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,price_version,publisher from cell,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,cost_usd_micros,publisher from cell,microUSD,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,duration_ms,publisher from cell,ms,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,compute_ms,publisher from cell,ms,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,input_tokens,publisher from cell,tokens,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,cached_input_tokens,publisher from cell,tokens,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,output_tokens,publisher from cell,tokens,pseudonymous,7d queue / 12mo accepted,approved service only
+public,observation,reasoning_tokens,publisher from cell,tokens,pseudonymous,7d queue / 12mo accepted,approved service only
+public,measure,value,enclosing meter,inherited,pseudonymous,7d queue / 12mo accepted,approved service only
+public,measure,reason,enclosing meter,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,registration,schema_version,publisher,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,registration,kind,publisher,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,registration,project_id,publisher,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,registration,registration_id,publisher,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,registration,consent_version,publisher,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,registration,design,publisher,record,pseudonymous,7d queue / 12mo accepted,approved service only
+public,submission,schema_version,publisher,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,submission,kind,publisher,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,submission,project_id,publisher,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,submission,submission_id,publisher,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,submission,consent_version,publisher,label or code,pseudonymous,7d queue / 12mo accepted,approved service only
+public,submission,registration_id,publisher,ID or label,pseudonymous,7d queue / 12mo accepted,approved service only
+public,submission,design,publisher,record,pseudonymous,7d queue / 12mo accepted,approved service only
+public,submission,cells,publisher,list,pseudonymous,7d queue / 12mo accepted,approved service only
+public,receipt,schema_version,service,label or code,restricted,submission lifetime,authorized reader
+public,receipt,kind,service,label or code,restricted,submission lifetime,authorized reader
+public,receipt,submission_id,service,ID or label,restricted,submission lifetime,authorized reader
+public,receipt,state,service,label or code,restricted,submission lifetime,authorized reader
+public,receipt,reason_code,service,label or code,restricted,submission lifetime,authorized reader
+public,aggregate,schema_version,release worker,label or code,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,kind,release worker,label or code,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,snapshot_id,release worker,ID or label,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,protocol,release worker,label or code,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,reducer,release worker,label or code,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,catalog_version,release worker,label or code,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,cohort_id,release worker,ID or label,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,evidence,release worker,label or code,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,metric,release worker,label or code,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,estimate,release worker,by metric,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,interval_low,release worker,by metric,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,interval_high,release worker,by metric,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,project_credentials,release worker,count,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,tasks,release worker,count,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,scheduled,release worker,count,suppressed aggregate,until refresh or purge,public snapshot
+public,aggregate,missing,release worker,count,suppressed aggregate,until refresh or purge,public snapshot
+scoring,scoring_vectors,schema_version,fixture author,label or code,synthetic,spec release,test only
+scoring,scoring_vectors,kind,fixture author,label or code,synthetic,spec release,test only
+scoring,scoring_vectors,vectors,fixture author,list,synthetic,spec release,test only
+scoring,scoring_vectors,vectors[].id,fixture author,ID or label,synthetic,spec release,test only
+scoring,scoring_vectors,vectors[].rows,fixture author,tuple per 03-fixtures,synthetic,spec release,test only
+scoring,scoring_vectors,vectors[].expected,fixture author,record,synthetic,spec release,test only
+scoring,scoring_vectors,vectors[].expected.delta_ppm,fixture author,ppm,synthetic,spec release,test only
+scoring,scoring_vectors,vectors[].expected.lower_ppm,fixture author,ppm,synthetic,spec release,test only
+scoring,scoring_vectors,vectors[].expected.upper_ppm,fixture author,ppm,synthetic,spec release,test only
+scoring,scoring_vectors,vectors[].expected.scheduled,fixture author,list,synthetic,spec release,test only
+scoring,scoring_vectors,vectors[].expected.successes,fixture author,list,synthetic,spec release,test only
+scoring,scoring_vectors,vectors[].expected.observed_cost,fixture author,microUSD,synthetic,spec release,test only
+scoring,scoring_vectors,vectors[].expected.weighted_cost,fixture author,microUSD,synthetic,spec release,test only
+scoring,scoring_vectors,vectors[].costs,fixture author,microUSD,synthetic,spec release,test only
+scoring,scoring_vectors,accounting,fixture author,list,synthetic,spec release,test only
+scoring,scoring_vectors,accounting[][0].id,fixture author,ID or label,synthetic,spec release,test only
+scoring,scoring_vectors,accounting[][0].exclusive,fixture author,tokens,synthetic,spec release,test only
+scoring,scoring_vectors,accounting[][0].child_inclusive,fixture author,tokens,synthetic,spec release,test only
+scoring,scoring_vectors,accounting[][0].grandchild,fixture author,tokens,synthetic,spec release,test only
+scoring,scoring_vectors,accounting[][0].expected_total,fixture author,tokens or microUSD per case,synthetic,spec release,test only
+scoring,scoring_vectors,accounting[][1].id,fixture author,ID or label,synthetic,spec release,test only
+scoring,scoring_vectors,accounting[][1].charges,fixture author,microUSD,synthetic,spec release,test only
+scoring,scoring_vectors,accounting[][1].expected_total,fixture author,tokens or microUSD per case,synthetic,spec release,test only
+scoring,scoring_vectors,accounting[][1].expected_cells,fixture author,count,synthetic,spec release,test only

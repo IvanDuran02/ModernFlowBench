@@ -1,0 +1,3 @@
+# Only used to check the frozen design and synthetic fixtures.
+jsonschema==4.26.0
+PyYAML==6.0.5

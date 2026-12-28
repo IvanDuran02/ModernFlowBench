@@ -1,0 +1,88 @@
+{
+  "schema_version": "1.0",
+  "kind": "registration",
+  "project_id": "cccccccccccccccccccccccccccccccc",
+  "registration_id": "dddddddddddddddddddddddddddddddd",
+  "consent_version": 1,
+  "design": {
+    "global_usd_micros": 20,
+    "max_retries": 1,
+    "protocol": "1.0",
+    "reducer": "paired-1",
+    "study": "episodes",
+    "scope": "private",
+    "suite_version": null,
+    "suite_digest": null,
+    "catalog_version": 1,
+    "stack": 4,
+    "size": "medium",
+    "test_maturity": "moderate",
+    "resource": "small",
+    "arms": [
+      {
+        "arm_id": 1,
+        "profile": "ordinary",
+        "treatment": "none",
+        "expected": {
+          "model_release": 1,
+          "harness_release": 2,
+          "effort": 3
+        },
+        "workflow": "single",
+        "isolation": "isolated",
+        "controls": 1
+      },
+      {
+        "arm_id": 2,
+        "profile": "ablation",
+        "treatment": "memory",
+        "expected": {
+          "model_release": 1,
+          "harness_release": 2,
+          "effort": 3
+        },
+        "workflow": "single",
+        "isolation": "isolated",
+        "controls": 2
+      }
+    ],
+    "baseline": 1,
+    "treatment": 2,
+    "tasks": [
+      {
+        "task_id": "11111111111111111111111111111111",
+        "family_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stratum": 1,
+        "episode_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "step_index": 1,
+        "weight": 3,
+        "category": "bug",
+        "origin": "authored",
+        "quality": "B",
+        "grader_version": 5,
+        "assurance": "external",
+        "suite_task": null
+      },
+      {
+        "task_id": "22222222222222222222222222222222",
+        "family_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stratum": 1,
+        "episode_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "step_index": 2,
+        "weight": 1,
+        "category": "bug",
+        "origin": "authored",
+        "quality": "B",
+        "grader_version": 5,
+        "assurance": "external",
+        "suite_task": null
+      }
+    ],
+    "excluded": 1,
+    "repetitions": 1,
+    "budget": "deadline",
+    "cell_limit": 60000,
+    "timeout_seconds": 60,
+    "stopping": "fixed"
+  }
+}

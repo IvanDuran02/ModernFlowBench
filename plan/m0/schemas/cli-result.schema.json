@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Local CLI result, v1.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "kind", "command", "exit_code", "reason", "message", "refs", "files", "next"],
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" }
+  },
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "kind": { "const": "cli_result" },
+    "command": {
+      "enum": ["unknown", "demo", "doctor", "discover", "prepare", "suite build", "suite validate", "suite freeze", "plan", "run", "resume", "verify", "report", "publish", "sharing status", "sharing off", "receipt", "name", "withdraw", "register"]
+    },
+    "exit_code": { "type": "integer", "minimum": 0, "maximum": 4 },
+    "reason": { "type": "string" },
+    "message": { "type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^\\u0000-\\u001f\\u007f]+$" },
+    "refs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "inventory_id": { "$ref": "#/$defs/id" },
+        "environment_id": { "$ref": "#/$defs/id" },
+        "candidate_ids": { "type": "array", "items": {"$ref": "#/$defs/id"}, "minItems": 1, "maxItems": 50000, "uniqueItems": true },
+        "validation_ids": { "type": "array", "items": {"$ref": "#/$defs/id"}, "minItems": 1, "maxItems": 50000, "uniqueItems": true },
+        "suite_id": { "$ref": "#/$defs/id" },
+        "plan_id": { "$ref": "#/$defs/id" },
+        "run_id": { "$ref": "#/$defs/id" },
+        "report_id": { "$ref": "#/$defs/id" },
+        "registration_id": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+        "submission_id": { "type": "string", "pattern": "^[a-f0-9]{32}$" }
+      }
+    },
+    "receipt_state": { "enum": ["queued", "accepted", "held", "rejected", "withdrawn", "published"] },
+    "files": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 4,
+      "items": { "enum": ["report.json", "report.html", "junit.xml", "preview.json"] }
+    },
+    "next": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 8,
+      "items": { "enum": ["check_config", "review_dependencies", "authorize", "replan", "reconcile", "resume", "inspect_report", "verify", "retry_upload", "contact_support"] }
+    }
+  },
+  "oneOf": [
+    { "properties": { "exit_code": { "const": 0 }, "reason": { "enum": ["ok", "preview", "queued", "local_only"] } } },
+    { "properties": { "exit_code": { "const": 1 }, "reason": { "const": "regression" } } },
+    { "properties": { "exit_code": { "const": 2 }, "reason": { "enum": ["usage", "config", "missing_dependency", "unsupported", "approval_required", "scope_denied", "invalid_artifact", "budget_unenforceable"] } } },
+    { "properties": { "exit_code": { "const": 3 }, "reason": { "enum": ["incomplete", "inconclusive", "cancelled", "uncertain_dispatch", "budget_exhausted", "upload_pending"] } } },
+    { "properties": { "exit_code": { "const": 4 }, "reason": { "const": "internal" } } }
+  ]
+}

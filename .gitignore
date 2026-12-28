@@ -1,0 +1,16 @@
+/target/
+**/*.rs.bk
+/.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+.DS_Store
+/.handoff/
+/.bench/
+/reports/
+/artifacts/
+/dist/
+*.sqlite*
+*.log

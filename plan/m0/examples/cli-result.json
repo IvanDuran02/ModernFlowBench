@@ -1,0 +1,11 @@
+{
+  "schema_version": "1.0",
+  "kind": "cli_result",
+  "command": "demo",
+  "exit_code": 0,
+  "reason": "ok",
+  "message": "Synthetic fixture complete. Descriptive results only.",
+  "refs": { "run_id": "run_demo", "report_id": "report_demo" },
+  "files": ["report.json", "report.html", "junit.xml"],
+  "next": ["inspect_report"]
+}

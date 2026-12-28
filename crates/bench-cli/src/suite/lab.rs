@@ -306,7 +306,6 @@ fn a_mounted_folder_is_never_emptied() {
         dir,
         copies: OnceCell::new(),
         left: RefCell::default(),
-        next: Cell::new(0),
     };
     let blocked = Some(Error::Leftovers(copies.clone()));
     assert_eq!(store.copies().err(), blocked);

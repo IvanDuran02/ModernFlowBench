@@ -17,17 +17,20 @@ use rustix::{
     path::Arg,
 };
 use std::{
-    cell::{Cell, OnceCell, RefCell},
-    ffi::{CStr, CString},
+    cell::{OnceCell, RefCell},
+    ffi::{CStr, CString, OsStr},
     fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, Read, Write},
     os::{
         fd::{AsFd, AsRawFd},
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        },
     },
     path::{Path, PathBuf},
     rc::Rc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const NAME: &str = "suites.sqlite3";
@@ -36,8 +39,8 @@ const MARK: &str = "store";
 const MARKED: &[u8] = b"ModernFlowBench suite store\n";
 /// Working space for trials.
 const COPIES: &str = "copies";
-/// Every folder in there has this name and a number.
-const TRIAL: &str = "trial-";
+/// The name of a new folder in there, until the store can give it its own.
+const NEW: &str = "new";
 /// How long one deletion may take. Only a program that keeps adding files needs
 /// more, or a huge folder on a slow disk. The next attempt continues there.
 const MAX_DELETION: Duration = Duration::from_secs(300);
@@ -121,7 +124,6 @@ pub struct Store {
     copies: OnceCell<DirectoryLock>,
     /// Trials whose files still have to be deleted.
     left: RefCell<Vec<Trial>>,
-    next: Cell<u64>,
     lock: DirectoryLock,
 }
 
@@ -163,7 +165,6 @@ impl Store {
             dir: dir.into(),
             copies: OnceCell::new(),
             left: RefCell::default(),
-            next: Cell::new(0),
             lock,
         };
         store.database()?;
@@ -191,12 +192,7 @@ impl Store {
             let stuck = || Error::Leftovers(shown.clone());
             let copies = unlock(self.lock.folder(), COPIES).ok().flatten();
             let copies = copies.ok_or_else(stuck)?;
-            let in_time = limit(MAX_DELETION);
-            // Someone may have moved something else in here, even a store.
-            if !only_trials(copies.folder(), &in_time).unwrap_or(false) {
-                return Err(stuck());
-            }
-            empty(copies.folder(), &in_time).map_err(|_| stuck())?;
+            recover(&copies)?;
             let _ = self.copies.set(copies);
         }
         let copies = self.copies.get().ok_or(Error::Storage)?;
@@ -204,7 +200,7 @@ impl Store {
         stayed.then_some(()).ok_or(Error::Storage)?;
         let mut left = self.left.borrow_mut();
         while let Some(trial) = left.last() {
-            trial.delete(copies)?;
+            trial.delete(copies, &limit(MAX_DELETION))?;
             left.pop();
         }
         Ok(copies)
@@ -279,17 +275,14 @@ impl Store {
     pub fn copy(&self, start: &Start) -> Result<TrialFiles<'_>> {
         self.stayed()?;
         let copies = self.copies()?;
-        let name = format!("{TRIAL}{}", self.next.replace(self.next.get() + 1));
-        let path = copies.path().join(&name);
-        folder(&path)?;
-        let Ok(Some(folder)) = unlock(copies.folder(), &name) else {
+        let new = copies.path().join(NEW);
+        folder(&new)?;
+        let Ok(trial) = Trial::new(copies) else {
             // Nothing else knows about this folder yet.
-            let _ = fs::remove_dir(path);
+            let _ = fs::remove_dir(new);
             return Err(Error::Storage);
         };
-        let path = folder.path();
-        let folder = Rc::new(folder);
-        let trial = Trial { name, folder };
+        let path = trial.folder.path();
         // Dropping `copy` on an error deletes whatever was written.
         let copy = TrialFiles {
             trial,
@@ -338,25 +331,43 @@ fn folder(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).create(path)
 }
 
-/// Whether every name in a folder is one that a store gives its trials.
-fn only_trials(copies: &File, in_time: &impl Fn() -> io::Result<()>) -> io::Result<bool> {
-    for name in names(copies, in_time)? {
-        let name = name?;
-        let number = name.to_str().ok().and_then(|name| name.strip_prefix(TRIAL));
-        if !number.is_some_and(|number| number.parse::<u64>().is_ok()) {
-            return Ok(false);
+/// Delete the trials that a crash left. Anything else stays as it is, such as a
+/// store that someone moved in here. This fails and names one of these.
+fn recover(copies: &DirectoryLock) -> Result<()> {
+    let place = real(copies);
+    let stuck = |_| Error::Leftovers(place.clone());
+    // This only works if the folder is empty.
+    let _ = fs::remove_dir(copies.path().join(NEW));
+    let in_time = limit(MAX_DELETION);
+    loop {
+        let (mut other, mut deleted) = (None, false);
+        for name in names(copies.folder(), &in_time).map_err(stuck)? {
+            let name = name.map_err(stuck)?;
+            if let Some(trial) = Trial::find(copies, &name) {
+                trial.delete(copies, &in_time)?;
+                deleted = true;
+            } else {
+                other = Some(place.join(OsStr::from_bytes(name.to_bytes())));
+            }
+        }
+        if !deleted {
+            return other.map_or(Ok(()), |other| Err(Error::Leftovers(other)));
         }
     }
-    Ok(true)
+}
+
+/// Where a folder is now, in a form that people can use.
+fn real(folder: &DirectoryLock) -> PathBuf {
+    fs::read_link(folder.path()).unwrap_or_default()
 }
 
 /// Delete everything in a folder, however a trial left it. A folder may be
 /// read-only, or nested so deeply that `fs::remove_dir_all` would run out of
 /// stack. Move every nested folder to the top before emptying it. Then paths
 /// stay short, nothing recurses and only a few descriptors are open at a time.
-/// Running trials and open stores have locked their folders. If one of them was
-/// moved in here, this fails and leaves it alone. The same goes for a mounted
-/// file system. It also fails when the time is over.
+/// If someone moved a running trial or a store in here, this fails and leaves it
+/// alone. The same goes for a mounted file system. It also fails when the time
+/// is over.
 fn empty(root: &File, in_time: &impl Fn() -> io::Result<()>) -> io::Result<()> {
     root.set_permissions(Permissions::from_mode(0o700))?;
     let mut next = 0_u64;
@@ -386,7 +397,7 @@ fn empty(root: &File, in_time: &impl Fn() -> io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// Move a nested folder to the top. It gets the next free name of a trial.
+/// Move a nested folder to the top. Its new name is the next free number.
 fn lift(
     from: &File,
     name: &CStr,
@@ -397,7 +408,7 @@ fn lift(
     loop {
         in_time()?;
         *next += 1;
-        let to = format!("{TRIAL}{next}");
+        let to = next.to_string();
         // Without this flag, it would replace an empty folder, even the one of
         // a running trial.
         let flags = RenameFlags::NOREPLACE;
@@ -431,8 +442,8 @@ fn names(
 }
 
 /// Lock a folder and allow its owner to change it. Links are not followed.
-/// Returns `None` for anything that is not a folder. A folder that someone else
-/// has locked keeps its permissions.
+/// Returns `None` for anything that is not a folder. Fails for a store and for a
+/// folder that someone else has locked. Both keep their permissions.
 fn unlock(at: impl AsFd, name: impl Arg) -> io::Result<Option<DirectoryLock>> {
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let handle = match openat2(at, name, flags, Mode::empty(), ResolveFlags::NO_XDEV) {
@@ -441,17 +452,22 @@ fn unlock(at: impl AsFd, name: impl Arg) -> io::Result<Option<DirectoryLock>> {
     };
     let path = format!("/proc/self/fd/{}", handle.as_raw_fd());
     let open = Permissions::from_mode(0o700);
+    let old = handle.metadata()?.permissions();
+    let restore = || drop(fs::set_permissions(&path, old.clone()));
     let lock = || File::open(&path).and_then(DirectoryLock::new);
     let folder = match lock() {
         // Only a folder that can be opened can be locked.
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            let old = handle.metadata()?.permissions();
             fs::set_permissions(&path, open.clone())?;
-            lock().inspect_err(|_| drop(fs::set_permissions(&path, old)))?
+            lock().inspect_err(|_| restore())?
         }
         folder => folder?,
     };
     folder.folder().set_permissions(open)?;
+    if read(folder.folder(), MARK, MARKED.len()).as_deref() == Some(MARKED) {
+        restore();
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     Ok(Some(folder))
 }
 
@@ -479,11 +495,42 @@ struct Trial {
 }
 
 impl Trial {
-    fn delete(&self, copies: &DirectoryLock) -> Result<()> {
-        // People need the real path. A trial can be somewhere else by now.
-        let real = |folder: &DirectoryLock| fs::read_link(folder.path()).unwrap_or_default();
+    /// A folder keeps its inode number and time of birth wherever it is moved.
+    /// After a crash, this name shows that a store has made it. The number alone
+    /// is not enough, because the next new folder can get it after a deletion.
+    fn name(folder: &fs::Metadata) -> String {
+        let born = folder.created().unwrap_or(SystemTime::UNIX_EPOCH);
+        let born = born.duration_since(SystemTime::UNIX_EPOCH);
+        format!(
+            "trial-{}-{}",
+            folder.ino(),
+            born.unwrap_or_default().as_nanos()
+        )
+    }
+    /// Take the folder that was just made.
+    fn new(copies: &DirectoryLock) -> io::Result<Self> {
+        let folder = unlock(copies.folder(), NEW)?.ok_or(io::ErrorKind::NotADirectory)?;
+        let name = Self::name(&folder.folder().metadata()?);
+        let (copies, flags) = (copies.folder(), RenameFlags::NOREPLACE);
+        renameat_with(copies, NEW, copies, &name, flags)?;
+        let folder = Rc::new(folder);
+        Ok(Self { name, folder })
+    }
+    /// Take the folder with this name if a store has made it and nothing uses it.
+    fn find(copies: &DirectoryLock, name: &CStr) -> Option<Self> {
+        let name = name.to_str().ok()?;
+        let found = fs::symlink_metadata(copies.path().join(name)).ok()?;
+        if name != Self::name(&found) {
+            return None;
+        }
+        let folder = Rc::new(unlock(copies.folder(), name).ok()??);
+        let name = name.to_owned();
+        Some(Self { name, folder })
+    }
+    fn delete(&self, copies: &DirectoryLock, in_time: &impl Fn() -> io::Result<()>) -> Result<()> {
+        // It can be somewhere else by now.
         let stuck = |_| Error::Leftovers(real(&self.folder));
-        empty(self.folder.folder(), &limit(MAX_DELETION)).map_err(stuck)?;
+        empty(self.folder.folder(), in_time).map_err(stuck)?;
         let path = copies.path().join(&self.name);
         let deleted = if is_at(self.folder.folder(), &path) {
             fs::remove_dir(path)
@@ -526,7 +573,7 @@ impl Drop for TrialFiles<'_> {
     fn drop(&mut self) {
         // `tidy` and the next copy try again, and report it if that fails.
         let copies = self.store.copies.get();
-        if !copies.is_some_and(|copies| self.trial.delete(copies).is_ok()) {
+        if !copies.is_some_and(|copies| self.trial.delete(copies, &limit(MAX_DELETION)).is_ok()) {
             self.store.left.borrow_mut().push(self.trial.clone());
         }
     }

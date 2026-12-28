@@ -9,6 +9,7 @@ use rustix::{
     process::{Resource, Rlimit, setrlimit},
 };
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::symlink,
     process::Command,
@@ -50,6 +51,18 @@ fn files(root: &Path) -> BTreeMap<String, (u32, Vec<u8>)> {
 /// The folder that holds everything of a trial.
 fn top<'a>(trial: &'a TrialFiles) -> &'a Path {
     trial.source().parent().unwrap()
+}
+/// Its path for everyone else.
+fn place(trial: &TrialFiles) -> PathBuf {
+    fs::canonicalize(top(trial)).unwrap()
+}
+/// A folder that a crash left in `copies`.
+fn leftover(copies: &Path) -> PathBuf {
+    let new = copies.join("made");
+    fs::create_dir(&new).unwrap();
+    let place = copies.join(Trial::name(&fs::metadata(&new).unwrap()));
+    fs::rename(new, &place).unwrap();
+    place
 }
 fn expected(tree: &Tree) -> BTreeMap<String, (u32, Vec<u8>)> {
     let row = |(path, file): (&String, &modernflowbench_core::suite::File)| {
@@ -410,12 +423,12 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
             let link = trial.source().join("link");
             symlink(&outside, link).unwrap();
             // These names collide with those used while deleting.
-            for name in ["trial-1", "trial-2/3"] {
+            for name in ["1", "2/3"] {
                 fs::create_dir_all(top(trial).join(name)).unwrap();
                 fs::write(top(trial).join(name).join("file"), "").unwrap();
             }
             // Not even its owner can look into this one.
-            fs::set_permissions(top(trial).join("trial-1"), Permissions::from_mode(0o000)).unwrap();
+            fs::set_permissions(top(trial).join("1"), Permissions::from_mode(0o000)).unwrap();
             let mut last = File::open(trial.home()).unwrap();
             for _ in 0..20 {
                 let name = "deep".repeat(60);
@@ -441,7 +454,9 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
         // The system releases the locks of a process that is gone.
         flock(crashed.trial.folder.folder(), FlockOperation::Unlock).unwrap();
         std::mem::forget(crashed);
-        assert_eq!(fs::read_dir(&copies).unwrap().count(), 1);
+        // It can also happen before a new folder has its name.
+        fs::create_dir(copies.join("new")).unwrap();
+        assert_eq!(fs::read_dir(&copies).unwrap().count(), 2);
         drop(store);
         store = Store::open(&folder).unwrap();
         assert_eq!(fs::read_dir(&copies).unwrap().count(), 0);
@@ -543,7 +558,7 @@ fn a_deletion_ends_while_someone_keeps_adding_files() {
     assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
 
     // Someone can also take all the names that a deletion wants to use.
-    for name in ["trial-1", "trial-2", "nested"] {
+    for name in ["1", "2", "nested"] {
         fs::create_dir(scratch.0.join(name)).unwrap();
     }
     // The time is over after the first of them.
@@ -556,7 +571,7 @@ fn a_deletion_ends_while_someone_keeps_adding_files() {
     assert_eq!(found.kind(), io::ErrorKind::TimedOut);
     assert!(scratch.0.join("nested").exists());
     lift(&root, c"nested", &root, &mut 0, &limit(MAX_DELETION)).unwrap();
-    assert!(!scratch.0.join("nested").exists() && scratch.0.join("trial-3").exists());
+    assert!(!scratch.0.join("nested").exists() && scratch.0.join("3").exists());
 
     // The same limit applies inside a nested folder.
     empty(&root, &limit(MAX_DELETION)).unwrap();
@@ -579,7 +594,7 @@ fn a_deletion_ends_while_someone_keeps_adding_files() {
 fn a_deletion_never_replaces_a_locked_folder() {
     let scratch = Scratch::new();
     // A deletion moves nested folders to these names.
-    for name in ["trial-1", "trial-2"] {
+    for name in ["1", "2"] {
         fs::create_dir(scratch.0.join(name)).unwrap();
     }
     let places = fs::read_dir(&scratch.0).unwrap();
@@ -607,7 +622,6 @@ fn a_store_only_deletes_its_own_trials() {
         Store::create(&there).unwrap(),
     );
     let [lost, old] = [(); 2].map(|()| first.copy(start).unwrap());
-    // Both stores use the same numbers.
     let others = [(); 2].map(|()| second.copy(start).unwrap());
     let untouched = || {
         for other in &others {
@@ -619,15 +633,18 @@ fn a_store_only_deletes_its_own_trials() {
 
     // A trial of the second store takes the place of one of the first.
     let away = scratch.0.join("away");
-    fs::rename(mine.join("trial-0"), &away).unwrap();
-    fs::rename(theirs.join("trial-0"), mine.join("trial-0")).unwrap();
+    let (used, theirs_0) = (place(&lost), place(&others[0]));
+    fs::rename(&used, &away).unwrap();
+    fs::rename(&theirs_0, &used).unwrap();
     drop(lost);
     untouched();
     assert!(empty(&away));
-    let blocked = Some(Error::Leftovers(mine.join("trial-0")));
-    assert_eq!(first.copy(start).err(), blocked);
+    assert_eq!(
+        first.copy(start).err(),
+        Some(Error::Leftovers(used.clone()))
+    );
     untouched();
-    fs::rename(mine.join("trial-0"), theirs.join("trial-0")).unwrap();
+    fs::rename(used, &theirs_0).unwrap();
     assert!(first.copy(start).is_ok());
 
     // A link to the second store takes the place of all of them.
@@ -656,11 +673,13 @@ fn a_store_only_deletes_its_own_trials() {
 
     // Nor does opening a store again delete a running trial, at any depth.
     fs::rename(&mine, &theirs).unwrap();
-    let nested = mine.join("trial-1/2");
-    fs::create_dir_all(&nested).unwrap();
-    fs::set_permissions(&mine, Permissions::from_mode(0o700)).unwrap();
-    for place in [nested.join("trial-0"), mine.join("trial-0")] {
-        fs::rename(theirs.join("trial-0"), &place).unwrap();
+    folder(&mine).unwrap();
+    let (old, name) = (leftover(&mine), theirs_0.file_name().unwrap());
+    fs::create_dir_all(old.join("1/2")).unwrap();
+    let there = mine.join(name);
+    for (to, shown) in [(old.join("1/2").join(name), &old), (there.clone(), &there)] {
+        fs::rename(&theirs_0, to).unwrap();
+        let blocked = Some(Error::Leftovers(shown.clone()));
         for mode in [0o700, 0o500, 0] {
             fs::set_permissions(top(&others[0]), Permissions::from_mode(mode)).unwrap();
             let first = Store::open(&here).unwrap();
@@ -670,14 +689,14 @@ fn a_store_only_deletes_its_own_trials() {
         fs::set_permissions(top(&others[0]), Permissions::from_mode(0o700)).unwrap();
         untouched();
         // The folder around it can have moved.
-        let now = fs::canonicalize(top(&others[0])).unwrap();
-        assert!(now.ends_with("trial-0"));
-        fs::rename(now, theirs.join("trial-0")).unwrap();
+        let now = place(&others[0]);
+        assert!(now.ends_with(name));
+        fs::rename(now, &theirs_0).unwrap();
     }
     // It does as soon as the trial is over.
-    fs::rename(theirs.join("trial-0"), mine.join("trial-0")).unwrap();
+    fs::rename(theirs_0, &there).unwrap();
     let first = Store::open(&here).unwrap();
-    assert_eq!(first.tidy().err(), blocked);
+    assert_eq!(first.tidy(), Err(Error::Leftovers(there)));
     drop(others);
     assert_eq!(first.tidy(), Ok(()));
     assert!(empty(&mine));
@@ -686,7 +705,7 @@ fn a_store_only_deletes_its_own_trials() {
     let trial = first.copy(start).unwrap();
     let used = DirectoryLock::new(File::open(trial.source()).unwrap()).unwrap();
     let away = scratch.0.join("moved");
-    fs::rename(fs::canonicalize(top(&trial)).unwrap(), &away).unwrap();
+    fs::rename(place(&trial), &away).unwrap();
     drop(trial);
     assert_eq!(first.tidy(), Err(Error::Leftovers(away.clone())));
     drop(used);
@@ -785,22 +804,65 @@ fn a_store_keeps_what_someone_moved_between_its_trials() {
     drop(Store::create(&here).unwrap());
     Store::create(&there).unwrap().save_plan(&plan).unwrap();
     let copies = here.join("copies");
-    // This one is left from a crash.
-    fs::create_dir_all(copies.join("trial-0/source")).unwrap();
-    for name in ["another", "trial-", "trial-old", "0"] {
-        let moved = copies.join(name);
-        fs::rename(&there, &moved).unwrap();
+    let moved = File::open(&there).unwrap();
+    let own = Trial::name(&moved.metadata().unwrap());
+    let set = |mode| moved.set_permissions(Permissions::from_mode(mode)).unwrap();
+    for name in ["another", "new", "trial-1", &own] {
+        // An old trial next to it is deleted.
+        let old = leftover(&copies);
+        fs::rename(&there, copies.join(name)).unwrap();
+        set(0o500);
         let store = Store::open(&here).unwrap();
         for _ in 0..2 {
-            assert_eq!(store.tidy(), Err(Error::Leftovers(copies.clone())));
+            let blocked = Err(Error::Leftovers(copies.join(name)));
+            assert_eq!(store.tidy(), blocked);
         }
-        drop(store);
-        assert!(Store::open(&moved).unwrap().plan(digest).is_ok());
-        fs::rename(&moved, &there).unwrap();
+        assert!(!old.exists());
+        assert_eq!(moved.metadata().unwrap().mode() & 0o777, 0o500);
+        set(0o700);
+        fs::rename(copies.join(name), &there).unwrap();
+        assert_eq!(store.tidy(), Ok(()));
     }
-    let store = Store::open(&here).unwrap();
-    assert_eq!(store.tidy(), Ok(()));
-    assert_eq!(fs::read_dir(&copies).unwrap().count(), 0);
+    // The same goes for other files, even in the place of an old trial.
+    for row in 0..3 {
+        let old = leftover(&copies);
+        fs::remove_dir(&old).unwrap();
+        // This folder often gets the number of the old one.
+        let kept = scratch.0.join("kept");
+        fs::create_dir(&kept).unwrap();
+        let number = fs::metadata(&kept).unwrap().ino();
+        let same = copies.join(format!("trial-{number}-1"));
+        let moved = [old, same, copies.join("another")][row].clone();
+        fs::write(kept.join("file"), "").unwrap();
+        fs::rename(&kept, &moved).unwrap();
+        fs::set_permissions(&moved, Permissions::from_mode(0o500)).unwrap();
+        let store = Store::open(&here).unwrap();
+        assert_eq!(store.tidy(), Err(Error::Leftovers(moved.clone())));
+        assert!(moved.join("file").exists());
+        assert_eq!(fs::metadata(&moved).unwrap().mode() & 0o777, 0o500);
+        fs::set_permissions(&moved, Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&moved).unwrap();
+    }
+    // A store can also be inside an old trial, or in the place of one.
+    for inside in ["another", "source/deep/another", ""] {
+        let old = leftover(&copies);
+        fs::create_dir_all(old.join("source/deep")).unwrap();
+        if inside.is_empty() {
+            fs::remove_dir_all(&old).unwrap();
+        }
+        fs::rename(&there, old.join(inside)).unwrap();
+        let store = Store::open(&here).unwrap();
+        for _ in 0..2 {
+            assert_eq!(store.tidy(), Err(Error::Leftovers(old.clone())));
+        }
+        // The folder around it can have moved.
+        let now = fs::read_link(format!("/proc/self/fd/{}", moved.as_raw_fd())).unwrap();
+        assert!(now.starts_with(&old));
+        fs::rename(now, &there).unwrap();
+        assert_eq!(store.tidy(), Ok(()));
+        assert_eq!(fs::read_dir(&copies).unwrap().count(), 0);
+    }
+    assert!(Store::open(&there).unwrap().plan(digest).is_ok());
 }
 
 #[test]
@@ -850,11 +912,10 @@ fn a_renamed_store_never_touches_the_one_that_took_its_place() {
     second.save_plan(&plan).unwrap();
     let new = second.copy(current).unwrap();
 
-    // Both trials have the same number in their own store.
     assert_eq!(files(old.source()), expected(&bare.source));
     assert_eq!(files(new.source()), expected(&current.source));
     let real = fs::canonicalize(old.source()).unwrap();
-    assert_eq!(real, moved.join("copies/trial-0/source"));
+    assert!(real.starts_with(moved.join("copies")));
     drop(old);
     assert_eq!(fs::read_dir(moved.join("copies")).unwrap().count(), 0);
     assert_eq!(files(new.source()), expected(&current.source));

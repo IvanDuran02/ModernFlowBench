@@ -26,6 +26,21 @@ impl Entry {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DisputeReason {
+    OverCap,
+    ConflictingReceipts,
+    ReusedReceipt,
+    WrongBasisOrUnits,
+}
+
+/// At most 128 observed amounts. These are competing claims, never a total.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Dispute {
+    pub reasons: Vec<DisputeReason>,
+    pub observations: Vec<Charge>,
+}
+
 impl Terms {
     fn pools(&self) -> [(String, i64); 2] {
         let route = self.scope.route;
@@ -302,6 +317,45 @@ impl Store {
         } else {
             Ok(())
         }
+    }
+
+    pub(super) fn dispute(&self, operation: Id, offset: u32) -> Result<Option<Dispute>> {
+        let op = operation.hex();
+        let mut q = self
+            .db
+            .prepare("SELECT DISTINCT reason FROM blocked WHERE operation=? ORDER BY reason")?;
+        let mut rows = q.query([&op])?;
+        let mut reasons = Vec::new();
+        while let Some(row) = rows.next()? {
+            reasons.push(match row.get::<_, String>(0)?.as_str() {
+                "over_cap" => DisputeReason::OverCap,
+                "conflict" => DisputeReason::ConflictingReceipts,
+                "reused_receipt" => DisputeReason::ReusedReceipt,
+                "wrong_basis_or_units" => DisputeReason::WrongBasisOrUnits,
+                _ => return Err(Error::Storage),
+            });
+        }
+        if reasons.is_empty() {
+            return Ok(None);
+        }
+        let mut q = self.db.prepare(
+            "SELECT basis,usd_micros,units FROM receipt
+            WHERE operation=? ORDER BY rowid LIMIT 128 OFFSET ?",
+        )?;
+        let mut rows = q.query((&op, offset))?;
+        let mut observations = Vec::new();
+        while let Some(row) = rows.next()? {
+            observations.push(match row.get::<_, String>(0)?.as_str() {
+                "subscription" => Charge::Included(row.get(2)?),
+                "billed" => Charge::Billed(row.get(1)?),
+                "unsent" => Charge::ProvenUnsent,
+                _ => return Err(Error::Storage),
+            });
+        }
+        Ok(Some(Dispute {
+            reasons,
+            observations,
+        }))
     }
 
     pub(super) fn journal(&self, after: Option<Id>) -> Result<Vec<Entry>> {

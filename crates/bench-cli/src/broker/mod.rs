@@ -5,7 +5,7 @@
 mod ledger;
 mod storage;
 
-pub use ledger::{Entry, Status};
+pub use ledger::{Dispute, DisputeReason, Entry, Status};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -414,6 +414,11 @@ impl Broker {
     }
     pub fn entry(&self, operation: Id) -> Result<Entry> {
         self.state()?.store.entry(operation)
+    }
+    /// Read quarantined evidence in append order. The offset counts receipts.
+    /// No provider identifiers, prompts or raw receipts are exposed.
+    pub fn dispute(&self, operation: Id, offset: u32) -> Result<Option<Dispute>> {
+        self.state()?.store.dispute(operation, offset)
     }
     /// Replay a stable, quiescent ledger in pages, using the previous last
     /// operation as a cursor. This has no provider or admission side effects.

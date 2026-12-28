@@ -426,6 +426,19 @@ fn receipts_are_immutable_and_late_conflicts_freeze_released_pools() {
         b.entry(first.operation()).unwrap().status,
         Status::Quarantined
     );
+    let dispute = b.dispute(first.operation(), 0).unwrap().unwrap();
+    assert_eq!(dispute.reasons, [DisputeReason::ConflictingReceipts]);
+    assert_eq!(
+        dispute.observations,
+        [Charge::Billed(20), Charge::Billed(21)]
+    );
+    assert_eq!(
+        b.dispute(first.operation(), 1)
+            .unwrap()
+            .unwrap()
+            .observations,
+        [Charge::Billed(21)]
+    );
     let s = b.state().unwrap();
     let db = &s.store.db;
     assert_eq!(
@@ -467,6 +480,16 @@ fn overcharge_and_cross_request_reuse_stay_visible() {
             b.entry(second.operation()).unwrap().status,
             Status::Quarantined
         );
+        let dispute = b.dispute(second.operation(), 0).unwrap().unwrap();
+        assert_eq!(dispute.observations, [charge]);
+        let expected = if key == 1 {
+            DisputeReason::ReusedReceipt
+        } else {
+            DisputeReason::OverCap
+        };
+        assert!(dispute.reasons.contains(&expected));
+        assert_eq!(b.entry(second.operation()).unwrap().cost_usd_micros(), None);
+        assert_eq!(b.calls(), Ok(2));
         assert_eq!(
             b.journal(None)
                 .unwrap()

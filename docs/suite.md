@@ -57,7 +57,7 @@ A case that cannot prove itself is quarantined with one of these reasons.
 | `base_regression` | The unchanged project fails a regression check. | Correct the expected output or choose another check. |
 | `already_met` | The unchanged project already meets a requirement. | Remove the requirement or write a check that fails first. |
 | `reference_rejected`, `alternative_rejected` | A correct solution fails a check. | Compare the solution with the checks. One of them is wrong. |
-| `partial_accepted` | An incomplete edit passes. | Add a check for the missing part. |
+| `partial_accepted` | The partial edit meets every requirement. | Add a check for what it lacks, or leave one requirement open in the edit. |
 | `partial_unchanged` | The partial edit does not build or changes no answer. | Write an edit that solves one part of the task. |
 | `regression_missed` | The harmful edit passes, or fails for another reason. | Strengthen the regression checks, or let the edit break only existing behavior. |
 

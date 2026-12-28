@@ -46,7 +46,7 @@ impl Environment {
             return Err(Refusal::Limit("stack"));
         }
         let identity = Sha::try_from(driver.identity())?;
-        let mut session = Session::new(driver, Objects::default());
+        let mut session = Session::new(driver, &identity, vec![], Objects::default())?;
         let runs = [session.call(&tree, &[], 0)?, session.call(&tree, &[], 0)?];
         if runs
             .iter()
@@ -95,15 +95,6 @@ impl Environment {
             objects,
             parents: [inventory, environment],
         })
-    }
-
-    /// Evidence from two different drivers cannot be combined.
-    pub(super) fn same_driver(&self, driver: &dyn Driver) -> Result<()> {
-        if driver.identity() == *self.identity {
-            Ok(())
-        } else {
-            Err(Refusal::Driver)
-        }
     }
 
     /// Read a JSON array of frozen v1.0 candidate records. `blob` supplies the
@@ -198,12 +189,10 @@ impl Cases {
     /// Run every scripted control twice. The seed is part of the evidence.
     pub fn validate(self, driver: &mut dyn Driver, seed: u64) -> Result<Validated> {
         let mut env = self.env;
-        env.same_driver(driver)?;
         if seed > SAFE {
             return Err(Refusal::Limit("seed"));
         }
-        let mut session = Session::new(driver, env.objects);
-        session.calls = env.calls;
+        let mut session = Session::new(driver, &env.identity, env.calls, env.objects)?;
         let candidates = self.cases.iter().map(|case| case.record.clone()).collect();
         let mut entries = Vec::new();
         let mut rejected = Vec::new();
@@ -241,8 +230,7 @@ impl Cases {
                 }),
             }
         }
-        env.calls = session.calls;
-        env.objects = session.objects;
+        (env.calls, env.objects) = (session.calls, session.objects);
         Ok(Validated {
             env,
             markers: self.markers,

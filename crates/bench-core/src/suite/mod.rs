@@ -82,7 +82,7 @@ pub enum Refusal {
     Leak(String),
     /// The project does not build twice in a row without edits.
     Unhealthy,
-    /// Another driver produced the earlier evidence.
+    /// Another driver produced the earlier evidence, or this one changed.
     Driver,
     NoEligibleCase(Vec<Rejection>),
     Component(String, &'static str),

@@ -1,11 +1,15 @@
 use super::{
+    driver::Bounded,
     fixture::{Fixture, Parcel, SEED, request, text},
     plan::order,
     *,
 };
 use proptest::{collection::vec, prelude::*};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+};
 
 /// Passes observations through a change that depends on the call number.
 struct Faulty<F>(usize, F);
@@ -299,6 +303,34 @@ fn a_flood_of_answers_stops_before_it_fills_the_memory() {
     assert_eq!(calls("9"), 86);
     // What counts is the size in a document. JSON needs six bytes for this.
     assert_eq!(calls("\u{1}"), 15);
+
+    // One call can already be too much. It is refused while it is written.
+    let mut document = Bounded(Vec::new());
+    document.write_all(&vec![0; MAX_JSON]).unwrap();
+    assert!(document.write_all(&[0]).is_err());
+    assert_eq!(document.0.len(), MAX_JSON);
+
+    // Bytes that are also stored for another reason still count.
+    let mut fixture = repeated(100);
+    let long = |n: usize, seen| match seen {
+        Observation::Answers(answers) => {
+            let text = format!("{}{n:04}", "9".repeat((64 << 10) - 4));
+            let long = |(id, _)| (id, Some(text.clone()));
+            Observation::Answers(answers.into_iter().map(long).collect())
+        }
+        seen => seen,
+    };
+    let answers = fixture.case("task_0", "oracle")["checks"].clone();
+    let answers = answers.as_array().unwrap().iter();
+    let answers = answers.map(|c| (c["check_id"].as_str().unwrap().into(), None));
+    let first = long(3, Observation::Answers(answers.collect()));
+    let copy = json!({"format":"observation-1","seen":first}).to_string();
+    fixture.0["project"]["docs/copy.json"] = json!(copy);
+    let mut driver = Faulty(0, long);
+    let cases = fixture.import(&mut driver).unwrap();
+    let found = cases.validate(&mut driver, SEED);
+    assert_eq!(found.err(), Some(Refusal::Limit("answers")));
+    assert_eq!(driver.0 - 2, 86);
 }
 
 #[test]
@@ -324,6 +356,38 @@ fn evidence_from_another_driver_is_refused() {
     let cases = Fixture::load().import(&mut Parcel).unwrap();
     let validated = cases.validate(&mut Other, SEED);
     assert_eq!(validated.err(), Some(Refusal::Driver));
+
+    /// The toolchain is replaced during one call, with the same answers.
+    struct Updated(usize);
+    impl Driver for Updated {
+        fn identity(&self) -> String {
+            [hash(b"new"), Parcel.identity()][usize::from(self.0 > 0)].clone()
+        }
+        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+            self.0 = self.0.saturating_sub(1);
+            Parcel.observe(tree, queries, seed)
+        }
+    }
+    let fixture = alone("heavy");
+    let components = fixture.0["components"].to_string();
+    let suite = fixture.suite(&mut Parcel).unwrap();
+    // Two calls for the environment, ten for five controls and six for three
+    // arms. The update can hit any of them.
+    for calls in 1..=2 {
+        let found = fixture.environment(&mut Updated(calls)).err();
+        assert_eq!(found, Some(Refusal::Driver));
+    }
+    for calls in 1..=10 {
+        let cases = fixture.import(&mut Parcel).unwrap();
+        let found = cases.validate(&mut Updated(calls), SEED).err();
+        assert_eq!(found, Some(Refusal::Driver));
+    }
+    for calls in 1..=6 {
+        let found = suite.propose(components.as_bytes(), request(), &mut Updated(calls));
+        assert_eq!(found.err(), Some(Refusal::Driver));
+    }
+    let found = suite.propose(components.as_bytes(), request(), &mut Updated(7));
+    assert!(found.is_ok());
 }
 
 #[test]

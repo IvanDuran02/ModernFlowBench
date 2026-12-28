@@ -8,7 +8,10 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeMap, slice};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io, slice,
+};
 
 /// Longest input, prompt or answer.
 pub(super) const MAX_TEXT: usize = 64 << 10;
@@ -37,7 +40,8 @@ pub enum Observation {
 /// Supplied by the trusted runner. Each call builds a private copy of the tree
 /// from scratch, without network access, credentials or earlier output.
 pub trait Driver {
-    /// SHA-256 that names the driver build, toolchain and limits.
+    /// SHA-256 that names the driver build, toolchain and limits. It is asked
+    /// again after every call, and a different answer refuses the evidence.
     fn identity(&self) -> String;
     fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation;
 }
@@ -69,44 +73,88 @@ fn request(tree: &Tree, queries: &[Query<'_>], seed: u64) -> String {
     digest(&json!([tree.digest(), queries, seed]))
 }
 
-/// Records every call to a driver.
+/// Refuses more bytes than one document may have, before they are stored.
+pub(super) struct Bounded(pub(super) Vec<u8>);
+
+impl io::Write for Bounded {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.0.len() + bytes.len() > MAX_JSON {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Records every call to one driver.
 pub(super) struct Session<'a> {
-    pub(super) driver: &'a mut dyn Driver,
+    driver: &'a mut dyn Driver,
+    pub(super) identity: &'a str,
     pub(super) calls: Vec<Call>,
     /// Receives each distinct observation.
     pub(super) objects: Objects,
-    /// Bytes of the observations added so far.
+    /// Observations so far, and their bytes together.
+    seen: BTreeSet<String>,
     size: usize,
 }
 
 impl<'a> Session<'a> {
-    pub(super) fn new(driver: &'a mut dyn Driver, objects: Objects) -> Self {
-        Self {
+    /// Continue after `calls`, whose observations are in `objects`. Evidence
+    /// from two different drivers cannot be combined.
+    pub(super) fn new(
+        driver: &'a mut dyn Driver,
+        identity: &'a str,
+        calls: Vec<Call>,
+        objects: Objects,
+    ) -> Result<Self> {
+        let seen: BTreeSet<_> = calls.iter().map(|call| call.seen_digest.clone()).collect();
+        let size = seen.iter().filter_map(|id| objects.get(id));
+        let session = Self {
             driver,
-            calls: Vec::new(),
+            identity,
+            size: size.map(<[u8]>::len).sum(),
+            seen,
+            calls,
             objects,
-            size: 0,
+        };
+        session.same_driver()?;
+        Ok(session)
+    }
+
+    fn same_driver(&self) -> Result<()> {
+        if self.driver.identity() == self.identity {
+            Ok(())
+        } else {
+            Err(Refusal::Driver)
         }
     }
 
     /// The project decides how much it prints. Stop before that can fill the
     /// memory, instead of finding out when everything is written down.
-    fn keep(&mut self, what: Observation) -> Result<Seen> {
-        let document = json!({"format":"observation-1","seen":what});
-        let bytes = document.to_string().into_bytes();
-        let digest = hash(&bytes);
-        if self.objects.get(&digest).is_none() {
-            self.size += bytes.len();
+    fn keep(&mut self, seen: Observation) -> Result<Seen> {
+        let format = "observation-1".into();
+        let document = Document { format, seen };
+        let mut bytes = Bounded(Vec::new());
+        let full = |_| Refusal::Limit("answers");
+        serde_json::to_writer(&mut bytes, &document).map_err(full)?;
+        let digest = hash(&bytes.0);
+        if self.seen.insert(digest.clone()) {
+            self.size += bytes.0.len();
             if self.size > MAX_JSON {
                 return Err(Refusal::Limit("answers"));
             }
-            self.objects.add(bytes.into());
+            self.objects.add(bytes.0.into());
         }
+        let what = document.seen;
         Ok(Seen { digest, what })
     }
 
     pub(super) fn call(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Result<Seen> {
         let mut what = self.driver.observe(tree, queries, seed);
+        self.same_driver()?;
         if let Observation::Answers(answers) = &what {
             // A missing, repeated, extra or reordered check is a driver fault.
             let complete = answers.len() == queries.len()

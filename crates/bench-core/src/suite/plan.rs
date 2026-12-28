@@ -271,7 +271,8 @@ impl Suite {
         request: Request,
         driver: &mut dyn Driver,
     ) -> Result<Draft> {
-        self.env.same_driver(driver)?;
+        let identity = &self.env.identity;
+        let mut session = Session::new(driver, identity, vec![], Objects::default())?;
         let profiles = request.check()?;
         let components = Components::decode(components, &self.env.tree)?;
         if let Some(path) = leak(&self.markers, components.home()) {
@@ -283,7 +284,6 @@ impl Suite {
             return Err(Refusal::Limit("cells"));
         }
 
-        let mut session = Session::new(driver, Objects::default());
         let mut excluded = Vec::new();
         for entry in &self.entries {
             let managed = |path: &str| components.managed(path, &profiles);

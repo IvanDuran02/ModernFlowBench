@@ -301,7 +301,7 @@ impl Case {
             let seen: Runs = [run()?, run()?];
             let evidence = session.objects.keep(&json!({"format":"control-evidence-1",
                 "candidate_id":self.id,"control_id":control.id,"seed":seed,
-                "driver_digest":session.driver.identity(),"tree_digest":tree.digest(),
+                "driver_digest":session.identity,"tree_digest":tree.digest(),
                 "runs":[seen[0].digest,seen[1].digest]}));
             rows.push(
                 json!({"control_id":control.id,"observed":self.status(&seen),

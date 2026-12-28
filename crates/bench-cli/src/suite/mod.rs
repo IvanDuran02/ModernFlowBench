@@ -5,18 +5,18 @@ use crate::broker::{
     storage::{self, DirectoryLock, connect, schema},
 };
 use modernflowbench_core::suite::{
-    Cases, Environment, Locked, MAX_BLOB, MAX_JSON, Objects, Refusal, Start, Suite, Tree,
+    Cases, Environment, Locked, MAX_BLOB, MAX_JSON, Namespace, Objects, Refusal, Start, Suite, Tree,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use std::{
     cell::Cell,
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, Read, Write},
     marker::PhantomData,
     os::{
         fd::{AsFd, AsRawFd},
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
 };
@@ -29,6 +29,8 @@ pub enum Error {
     Refused(Refusal),
     /// The folder or database is missing, unsafe or damaged.
     Storage,
+    /// This folder already has a store. Open it instead.
+    Exists,
     /// The database was written by an unsupported version, or changed since.
     Version,
     /// Another process is using this store.
@@ -98,23 +100,44 @@ pub struct Store {
 }
 
 impl Store {
-    /// Use an existing folder that only this user can access. The database is
-    /// created on first use. Copies left behind by a crash are deleted.
-    pub fn open(dir: &Path) -> Result<Self> {
+    /// Set up a store in an existing folder that only this user can access.
+    /// Everything that is already in the folder stays as it is.
+    pub fn create(dir: &Path) -> Result<Self> {
         let lock = storage::lock(dir)?;
-        let path = dir.join(NAME);
-        match path.symlink_metadata() {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => install(dir, &path)?,
-            _ => (),
+        if dir.join(NAME).symlink_metadata().is_ok() {
+            return Err(Error::Exists);
         }
-        let db = connect(&path)?;
+        let mut token = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut token)?;
+        let token: String = token.iter().map(|b| format!("{b:02x}")).collect();
+        let new = dir.join(format!("suites-{token}.new"));
+        let mut options = OpenOptions::new();
+        let options = options.write(true).create_new(true).mode(0o600);
+        let file = options.open(&new)?;
+        if let Err(error) = install(dir, &new, &file, &token) {
+            let _ = fs::remove_file(&new);
+            return Err(error);
+        }
+        Self::load(dir, lock)
+    }
+
+    /// Open a store that [`Store::create`] set up. Only trial files that a
+    /// crash left in it are deleted, and nothing before the store is verified.
+    pub fn open(dir: &Path) -> Result<Self> {
+        Self::load(dir, storage::lock(dir)?)
+    }
+
+    fn load(dir: &Path, lock: DirectoryLock) -> Result<Self> {
+        let db = connect(&dir.join(NAME))?;
         let reference = Connection::open_in_memory()?;
         reference.execute_batch(V1)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version != 1 || schema(&db)? != schema(&reference)? {
             return Err(Error::Version);
         }
-        let copies = dir.join("copies");
+        let token: String = db.query_row("SELECT token FROM store", [], |r| r.get(0))?;
+        let token = Namespace::try_from(token).map_err(|_| Error::Storage)?;
+        let copies = dir.join(format!("copies-{}", &*token));
         clear(&copies)?;
         folder(&copies)?;
         Ok(Self {
@@ -135,33 +158,38 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Existing rows are never replaced. Saving is only complete if they are
+        // right, so damage is reported now and not when someone needs the plan.
         {
             let mut insert = tx.prepare("INSERT INTO object VALUES(?,?) ON CONFLICT DO NOTHING")?;
+            let mut same = tx.prepare("SELECT 1 FROM object WHERE id=? AND bytes=?")?;
             for (id, bytes) in objects.iter() {
-                insert.execute(params![id, bytes])?;
+                if insert.execute(params![id, bytes])? == 0 && !same.exists(params![id, bytes])? {
+                    return Err(Error::Storage);
+                }
             }
-            tx.execute(
-                "INSERT INTO root VALUES(?,?) ON CONFLICT DO NOTHING",
-                [id, kind],
-            )?;
+        }
+        let insert = "INSERT INTO root VALUES(?,?) ON CONFLICT DO NOTHING";
+        tx.execute(insert, [id, kind])?;
+        if !known(&tx, kind, id)? {
+            return Err(Error::Storage);
         }
         Ok(tx.commit()?)
     }
 
     /// Rebuild a saved suite. Every byte is checked against `digest`.
     pub fn suite(&self, digest: &str) -> Result<Suite> {
-        self.known("suite", digest)?;
+        if !known(&self.db, "suite", digest)? {
+            return Err(Error::Unknown);
+        }
         Ok(Suite::reopen(digest, |id| self.object(id))?)
     }
     /// Rebuild a saved plan. Every byte is checked against `digest`.
     pub fn plan(&self, digest: &str) -> Result<Locked> {
-        self.known("plan", digest)?;
+        if !known(&self.db, "plan", digest)? {
+            return Err(Error::Unknown);
+        }
         Ok(Locked::reopen(digest, |id| self.object(id))?)
-    }
-    fn known(&self, kind: &str, digest: &str) -> Result<()> {
-        let sql = "SELECT 1 FROM root WHERE id=? AND kind=?";
-        let found = self.db.prepare(sql)?.exists([digest, kind])?;
-        found.then_some(()).ok_or(Error::Unknown)
     }
     fn object(&self, id: &str) -> Option<Vec<u8>> {
         let sql = "SELECT bytes FROM object WHERE id=?";
@@ -173,33 +201,32 @@ impl Store {
     /// it is shared with the store or with another copy.
     pub fn copy(&self, start: &Start) -> Result<TrialFiles<'_>> {
         let n = self.next.replace(self.next.get() + 1);
+        let path = self.copies.join(n.to_string());
+        folder(&path)?;
+        // Dropping `copy` on an error deletes whatever was written.
         let copy = TrialFiles {
-            path: self.copies.join(n.to_string()),
+            path,
             store: PhantomData,
         };
-        // Dropping `copy` on an error deletes whatever was written.
-        folder(&copy.path)?;
         write(&copy.source(), &start.source)?;
         write(&copy.home(), &start.home)?;
         Ok(copy)
     }
 }
 
-fn install(dir: &Path, path: &Path) -> Result<()> {
-    let new = dir.join("suites.new");
-    // The folder is locked, so this can only be left over from a crash.
-    if new.symlink_metadata().is_ok() {
-        fs::remove_file(&new)?;
-    }
-    let mut options = OpenOptions::new();
-    let file = options
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&new)?;
-    connect(&new)?.execute_batch(V1)?;
+fn known(db: &Connection, kind: &str, digest: &str) -> Result<bool> {
+    let sql = "SELECT 1 FROM root WHERE id=? AND kind=?";
+    Ok(db.prepare(sql)?.exists([digest, kind])?)
+}
+
+/// Fill the new database, then put it in place in one step.
+fn install(dir: &Path, new: &Path, file: &File, token: &str) -> Result<()> {
+    let db = connect(new)?;
+    db.execute_batch(V1)?;
+    db.execute("INSERT INTO store VALUES(1,?)", [token])?;
+    drop(db);
     file.sync_all()?;
-    fs::rename(&new, path)?;
+    fs::rename(new, dir.join(NAME))?;
     Ok(File::open(dir)?.sync_all()?)
 }
 
@@ -207,11 +234,30 @@ fn folder(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).create(path)
 }
 
+/// Delete a folder, including read-only folders that a trial left in it.
 fn clear(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            unlock(path)?;
+            fs::remove_dir_all(path)
+        }
+        result => result,
     }
+}
+
+fn unlock(path: &Path) -> io::Result<()> {
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(folder) = openat2(CWD, path, flags, Mode::empty(), ResolveFlags::empty()) else {
+        // Links and files need no permission of their own to be deleted.
+        return Ok(());
+    };
+    let handle = format!("/proc/self/fd/{}", folder.as_raw_fd());
+    fs::set_permissions(handle, Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(path)? {
+        unlock(&entry?.path())?;
+    }
+    Ok(())
 }
 
 /// Tree paths cannot leave `root`, and `create_new` never follows a link.
@@ -249,7 +295,7 @@ impl TrialFiles<'_> {
 impl Drop for TrialFiles<'_> {
     fn drop(&mut self) {
         // The next owner of the store deletes anything that remains.
-        let _ = fs::remove_dir_all(&self.path);
+        let _ = clear(&self.path);
     }
 }
 

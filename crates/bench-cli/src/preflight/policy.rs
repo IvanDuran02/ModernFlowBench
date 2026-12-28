@@ -201,9 +201,8 @@ impl Policy {
         }
     }
     pub fn tools(&self, private: bool) -> String {
-        self.describe_tools(private, |name| {
-            fs::metadata(format!("/usr/bin/{name}"))
-                .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+        self.describe_tools(private, |path| {
+            fs::metadata(path).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
         })
     }
     fn describe_tools(&self, private: bool, present: impl Fn(&str) -> bool) -> String {
@@ -214,11 +213,20 @@ impl Policy {
         ] {
             for path in names {
                 let name = path.strip_prefix("/usr/bin/").unwrap_or(path);
-                if present(name) {
+                let formatter = matches!(name, "mkfs.ext4" | "mkfs.xfs");
+                let destination = if formatter { "/usr/sbin" } else { "/usr/bin" };
+                if present(&format!("/usr/bin/{name}"))
+                    || formatter && present(&format!("/usr/sbin/{name}"))
+                {
                     writeln!(text, "{purpose}   {name}   detected, version unverified").unwrap();
                     continue;
                 }
-                writeln!(text, "{purpose}   {name}   missing from /usr/bin").unwrap();
+                let locations = if formatter {
+                    "/usr/bin and /usr/sbin"
+                } else {
+                    "/usr/bin"
+                };
+                writeln!(text, "{purpose}   {name}   missing from {locations}").unwrap();
                 if let Some(p) = self.packages.iter().find(|p| p.tool == name) {
                     if private {
                         writeln!(
@@ -227,7 +235,7 @@ impl Policy {
                             p.version, p.source, p.bytes, p.sha256
                         )
                         .unwrap();
-                        writeln!(text, "  Destination /usr/bin/{name}   administrator provisioning   undo via package manager").unwrap();
+                        writeln!(text, "  Destination {destination}/{name}   administrator provisioning   undo via package manager").unwrap();
                     } else {
                         text.push_str(
                             "  Review the private package proposal in an interactive terminal.\n",
@@ -279,6 +287,9 @@ mod tests {
                 .describe_tools(true, |_| true)
                 .contains("test.catalog")
         );
+        let sbin = policy.describe_tools(true, |path| path.starts_with("/usr/sbin/"));
+        assert!(sbin.contains("mkfs.ext4   detected") && sbin.contains("mkfs.xfs   detected"));
+        assert!(sbin.contains("git   missing"));
         policy.packages[0].tool = "other-tool".into();
         assert!(policy.validate().is_err());
     }

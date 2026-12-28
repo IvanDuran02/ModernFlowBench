@@ -229,7 +229,7 @@ fn main() -> ExitCode {
         Ok(Action::Preflight(request)) => match preflight::execute(request, &mut result) {
             Ok(text) => {
                 if machine {
-                    eprintln!("{text}");
+                    let _ = writeln!(io::stderr(), "{text}");
                 } else {
                     summary = Some(text);
                 }

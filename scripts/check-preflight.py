@@ -34,6 +34,10 @@ def sha(path):
 
 
 def check(base):
+    # Shell background jobs can start with SIGINT ignored. Ensure exec
+    # gives the CLI the same default signal disposition as a foreground run.
+    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     repo, home = base / "repo", base / "home"
     state = home / ".local/state/modernflowbench"
     env = {"HOME": str(home), "PATH": str(repo), "CI": "true"}
@@ -110,7 +114,10 @@ def check(base):
             subprocess.run([BENCH, "doctor", "--repo", repo], env={"HOME": str(home)},
                            stdin=slave, stdout=slave, stderr=slave, timeout=5, check=True)
             assert select.select([master], [], [], 2)[0]
-            return os.read(master, 4096)
+            chunks = []
+            while select.select([master], [], [], 0)[0]:
+                chunks.append(os.read(master, 4096))
+            return b"".join(chunks)
         finally:
             os.close(master)
             os.close(slave)
@@ -156,6 +163,37 @@ def check(base):
     assert {m["rule"] for m in changed["open"]} == {"sensitive_name", "private_key"}
     (repo / ".env").write_text("TEST_SENTINEL")
     policy.unlink()
+    # Failed diagnostic writes must never hide the published inventory ID.
+    with open("/dev/full", "wb") as full:
+        for cmd, flags in (("doctor", []), ("discover", [working])):
+            proc = subprocess.run([BENCH, "--ci", "--format", "json", cmd, "--repo", repo, *flags],
+                                  env=env, stdout=subprocess.PIPE, stderr=full, timeout=10, check=True)
+            result = json.loads(proc.stdout)
+            cli.validate(result)
+            assert result["reason"] == "ok"
+            if cmd == "discover":
+                assert (state / result["refs"]["inventory_id"] / "manifest.json").exists()
+        configure(limits=limits | dict(entries=1))
+        proc = subprocess.run([BENCH, "--ci", "--format", "json", "discover", "--repo", repo, working],
+                              env=env, stdout=subprocess.PIPE, stderr=full, timeout=10)
+        assert proc.returncode == 2 and json.loads(proc.stdout)["reason"] == "unsupported"
+        policy.unlink()
+
+    key_samples = base / "headers"
+    key_samples.mkdir()
+    for i, sample in enumerate([
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        json.dumps({"private_key": "-----BEGIN PRIVATE KEY-----\nTEST_SENTINEL"}),
+        "key = '-----BEGIN OPENSSH PRIVATE KEY-----'",
+        "K=-----BEGIN PRIVATE KEY-----",
+        "start\r-----BEGIN RSA PRIVATE KEY-----\rTEST_SENTINEL",
+    ]):
+        (key_samples / str(i)).write_text(sample)
+    (key_samples / "public").write_text("-----BEGIN PUBLIC KEY-----")
+    (key_samples / "long").write_text("-----BEGIN " + "A"*65 + " PRIVATE KEY-----")
+    found = invoke("discover", working, root=key_samples)[1]["sensitive_review"]["open"]
+    assert len(found) == 5 and all(m["rule"] == "private_key" for m in found)
+    assert {m["path"] for m in found} == {hashlib.sha256(str(i).encode()).hexdigest() for i in range(5)}
     bad = repo / "bad"
     bad.symlink_to(home)
     invoke("discover", working, reason="scope_denied")
@@ -323,6 +361,22 @@ def check(base):
     print("Preflight schemas, Git isolation, linked worktrees, hostile input and private storage passed.")
 
     if "--large" in sys.argv:
+        many = base / "many"
+        many.mkdir()
+        for i in range(4096):
+            (many / f".env.{i}").touch()
+        findings = invoke("discover", working, root=many)[1]["sensitive_review"]["open"]
+        assert len(findings) == 4096
+        configure(false_positives=findings[:128])
+        reviewed = invoke("discover", working, root=many)[1]["sensitive_review"]
+        assert len(reviewed["false_positives"]) == 128 and len(reviewed["open"]) == 3968
+        configure(false_positives=findings[:129])
+        invoke("doctor", reason="config")
+        policy.unlink()
+        (many / ".env.extra").touch()
+        before = set(state.iterdir())
+        assert b"finding limit" in invoke("discover", working, root=many, reason="unsupported")
+        assert set(state.iterdir()) == before
         large = base / "large"
         large.mkdir()
         payload = b"x" * 1024

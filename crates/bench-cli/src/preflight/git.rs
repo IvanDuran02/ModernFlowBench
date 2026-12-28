@@ -91,10 +91,12 @@ impl Repository {
             if !req.interactive {
                 return Err(BIND);
             }
-            eprintln!(
+            writeln!(
+                io::stderr(),
                 "Trust read-only Git metadata at {:?} for this worktree? [y/N]",
                 common.path
-            );
+            )
+            .map_err(|_| BIND)?;
             let mut line = String::new();
             io::stdin().lock().take(16).read_line(&mut line)?;
             if !matches!(line.trim(), "y" | "Y") {

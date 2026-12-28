@@ -55,6 +55,27 @@ impl Scan {
 }
 type Blobs = Vec<(&'static str, String)>;
 
+// Keys can be embedded in JSON or source code. Bound the label search
+// independently of line length, and never retain the matched text.
+fn private_key_header(data: &[u8]) -> bool {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    data.windows(BEGIN.len()).enumerate().any(|(i, marker)| {
+        if marker != BEGIN {
+            return false;
+        }
+        let tail = &data[i + BEGIN.len()..];
+        let Some(end) = tail.iter().take(65).position(|b| *b == b'-') else {
+            return false;
+        };
+        let label = &tail[..end];
+        tail[end..].starts_with(b"-----")
+            && (label.ends_with(b"PRIVATE KEY") || label.ends_with(b"PRIVATE KEY BLOCK"))
+            && label
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b' ')
+    })
+}
+
 fn stack(name: &str) -> Option<&'static str> {
     Some(match name {
         "Cargo.toml" => "rust",
@@ -120,26 +141,32 @@ impl Scan {
     }
     pub fn report_stop(&self, cause: &Problem) {
         let l = self.limits;
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "Incomplete inventory. Scanned {} files, {} bytes, {} entries visited, {} exclusions. Remaining scope unverified. No inventory saved.",
             self.files.len(),
             self.bytes,
             self.seen,
             self.excluded.len()
         );
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "Limits {} entries, {} bytes, {} seconds.",
-            l.entries, l.bytes, l.seconds
+            l.entries,
+            l.bytes,
+            l.seconds
         );
         if cause.0 == "unsupported"
             && let Some(first) = &self.subdirectory
         {
             if SHOW_PATHS.load(Ordering::Relaxed) {
-                eprintln!(
+                let _ = writeln!(
+                    io::stderr(),
                     "For a narrower scope, review subdirectory {first:?} and use --working-tree."
                 );
             } else {
-                eprintln!(
+                let _ = writeln!(
+                    io::stderr(),
                     "Example narrower root (relative path SHA-256) {}. Review scope before using --working-tree.",
                     hash(first.as_bytes())
                 );
@@ -263,10 +290,7 @@ impl Scan {
             || name.starts_with(".env.")
             || name.ends_with(".pem")
             || name.ends_with(".key");
-        let private_key = data.split(|b| *b == b'\n').any(|line| {
-            let line = line.trim_ascii();
-            line.starts_with(b"-----BEGIN ") && line.ends_with(b"PRIVATE KEY-----")
-        });
+        let private_key = private_key_header(data);
         if sensitive_name || private_key {
             self.signal(&id, "sensitive_candidates");
         }
@@ -278,7 +302,10 @@ impl Scan {
                 continue;
             }
             if self.matches.len() >= 4096 {
-                return Err(LIMIT);
+                return Err(Problem(
+                    "unsupported",
+                    "Sensitive finding limit exceeded (4096). Review a smaller root with --working-tree.",
+                ));
             }
             self.matches.insert(Finding {
                 scope: self.scope.clone(),

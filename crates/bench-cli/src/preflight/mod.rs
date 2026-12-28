@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::{self, DirBuilder, File},
-    io::{self, IsTerminal, Read},
+    io::{self, IsTerminal, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -26,7 +26,7 @@ static CANCELLED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static SHOW_PATHS: AtomicBool = AtomicBool::new(false);
 fn link_error(path: &str) -> Problem {
     if SHOW_PATHS.load(Ordering::Relaxed) {
-        eprintln!("Unsupported symbolic link: {path:?}");
+        let _ = writeln!(io::stderr(), "Unsupported symbolic link: {path:?}");
     }
     Problem(
         "scope_denied",
@@ -268,7 +268,7 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
             req.interactive && io::stdout().is_terminal(),
         )?;
         if has_git && git::dependencies().is_err() {
-            eprintln!("{report}");
+            let _ = writeln!(io::stderr(), "{report}");
             return Err(git::MISSING);
         }
         return Ok(report);

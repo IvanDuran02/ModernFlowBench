@@ -32,7 +32,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
           BENCH_TEST_BROWSER: google-chrome
-        run: cargo test --locked --bin bench render::instrumented_hostile_report -- --ignored --exact
+        run: cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
       - name: Check that piped setup refuses an existing checkout
         working-directory: ${{ runner.temp }}
         run: |

@@ -96,25 +96,94 @@ fn forged_frozen() -> Result<()> {
 
 #[test]
 fn interrupted_after_dispatch() -> Result<()> {
-    let mut db = Connection::open_in_memory()?;
-    let mut calls = 0;
-    assert!(
-        run(&mut db, "demo", |_| {
+    for failure in 1..=4 {
+        let mut db = Connection::open_in_memory()?;
+        let mut calls = 0;
+        let demo = run(&mut db, "demo", |input| {
             calls += 1;
-            Err("interrupted".into())
-        })
-        .is_err()
-    );
-    assert!(replay(&mut db, "demo").is_err());
-    assert_eq!(calls, 1);
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM dispatch WHERE output IS NULL",
+            if calls == failure {
+                return Err("interrupted".into());
+            }
+            mock(input)
+        })?;
+        assert_eq!(calls, failure);
+        assert_eq!(demo.cells.len(), 4);
+        assert_eq!(demo.report["evaluation_exit_code"], 3);
+        assert_eq!(demo.cells[failure - 1]["outcome"]["reason"], "uncertain");
+        for cell in &demo.cells[failure..] {
+            assert_eq!(cell["outcome"]["status"], "unrun");
+            assert_eq!(cell["attempt_ids"], json!([]));
+            assert!(cell["grade_id"].is_null());
+        }
+        assert_eq!(replay(&mut db, "demo")?.report, demo.report);
+        assert_eq!(render::junit(&demo).matches("<error ").count(), 5 - failure);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM dispatch", [], |r| r
+                .get::<_, usize>(0))?,
+            failure
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn controls_through_storage_and_reports() -> Result<()> {
+    let pack = Candidate::load().unwrap().validate().unwrap().freeze();
+    for (case, expected) in pack.pack()["expected"].as_object().unwrap() {
+        let frozen = Candidate::load()
+            .unwrap()
+            .validate()
+            .unwrap()
+            .freeze()
+            .with_control(case);
+        let id = Namespace::checked("demo")?;
+        let mut db = Connection::open_in_memory()?;
+        let demo = execute_fixture(Journal::create(&mut db)?, &id, mock, &frozen, false)?;
+        let replayed = execute_fixture(
+            Journal::reopen(&mut db)?,
+            &id,
+            |_| panic!("relaunched"),
+            &frozen,
+            false,
+        )?;
+        assert_eq!(demo.report, replayed.report);
+        let cell = &demo.cells[0];
+        assert_eq!(cell["outcome"]["status"], expected["status"], "{case}");
+        let body: Vec<u8> = db.query_row(
+            "SELECT body FROM events JOIN objects ON record=digest WHERE slot='grade/baseline1'",
             [],
-            |r| r.get::<_, usize>(0)
-        )?,
-        1
-    );
+            |r| r.get(0),
+        )?;
+        let grade: Value = serde_json::from_slice(&body)?;
+        assert_eq!(grade["outcome"], cell["outcome"]);
+        if expected["failed_checks"].is_null() {
+            assert_eq!(grade["checks"], json!([]));
+            assert!(grade["adjudication_digest"].is_string());
+            if case == "malformed" {
+                assert_eq!(grade["build"], false);
+            } else {
+                assert!(grade["build"].is_null());
+            }
+        }
+        assert_eq!(
+            grade["capture_digest"].is_null(),
+            matches!(case.as_str(), "timeout" | "detached")
+        );
+        let xml = render::junit(&demo);
+        assert_eq!(xml.contains("<error "), expected["status"] == "invalid");
+        assert_eq!(xml.contains("<failure "), expected["status"] == "fail");
+        assert!(render::html(&demo).contains(cell["outcome"]["reason"].as_str().unwrap()));
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_transport_is_not_a_pass() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    let result = run(&mut db, "demo", |_| Ok(br#"{"strict_pass":true}"#.to_vec()))?;
+    assert_eq!(result.report["evaluation_exit_code"], 3);
+    assert_eq!(result.cells[0]["outcome"]["status"], "invalid");
+    assert_eq!(result.report, replay(&mut db, "demo")?.report);
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-use modernflowbench::Demo;
+use crate::Demo;
 use serde_json::Value;
 
 /// Keep untrusted strings on one line, outside CI directives and formulas.
@@ -7,12 +7,17 @@ pub fn plain(s: &str) -> String {
     let mut text = s
         .replace(
             |c: char| {
-                c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}' | '\u{2028}' | '\u{2029}')
+                c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}' | '\u{2028}' | '\u{2029}' | '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
             },
             " ",
         )
-        .replace("::", ": :")
-        .replace("##[", "# #[");
+        ;
+    for marker in [':', '#'] {
+        let pair = marker.to_string().repeat(2);
+        while text.contains(&pair) {
+            text = text.replace(&pair, &format!("{marker} {marker}"));
+        }
+    }
     if text.trim_start().starts_with(['=', '+', '-', '@']) {
         text.insert(0, '\'');
     }
@@ -51,20 +56,65 @@ fn difference(report: &Value) -> String {
     }
 }
 
+fn spend(r: &Value) -> String {
+    let mut total = 0_u64;
+    for index in 0..2 {
+        let Some(micros) = r["arms"][index]["total_usd_micros"].as_u64() else {
+            return "Unknown spend".into();
+        };
+        let Some(sum) = total.checked_add(micros) else {
+            return "Unknown spend".into();
+        };
+        total = sum;
+    }
+    if total == 0 {
+        "$0".into()
+    } else {
+        format!("{total} µUSD")
+    }
+}
+
+fn classification(r: &Value) -> &'static str {
+    match r["classification"].as_str() {
+        Some("descriptive") => "Descriptive only",
+        Some("incomplete") => "Incomplete run",
+        Some("unmatched") => "Unmatched workflows",
+        _ => "Exploratory",
+    }
+}
+
+fn bounds(r: &Value) -> String {
+    let pp = |name: &str| {
+        r[name]
+            .as_i64()
+            .map(|n| format!("{:+} pp", n as f64 / 10000.0))
+            .unwrap_or_else(|| "Unavailable".into())
+    };
+    format!("{} to {}", pp("lower_ppm"), pp("upper_ppm"))
+}
+
+fn elapsed(v: &Value) -> String {
+    v.as_u64()
+        .map(|t| format!("{t} ms"))
+        .unwrap_or_else(|| "Unknown".into())
+}
+
 pub fn summary(demo: &Demo) -> String {
     let r = &demo.report;
     let arms = r["arms"].as_array().unwrap();
     let sum = |field: &str| arms.iter().map(|a| a[field].as_u64().unwrap()).sum::<u64>();
     let graded = sum("passed") + sum("failed");
     format!(
-        "Synthetic inventory-v1   {graded}/{} graded   ${}\nBaseline   {}/{}     Current   {}/{}     Difference   {}\nDescriptive only. No winner declared.\nRun {}   Report {}   Local only",
+        "Synthetic inventory-v1   {graded}/{} graded   {}\nBaseline   {}/{}     Current   {}/{}     Difference   {}\n{}. No winner declared.\nMissing-data bounds   {}\nRun {}   Report {}   Local only",
         sum("scheduled"),
-        sum("total_usd_micros") as f64 / 1_000_000.0,
+        spend(r),
         arms[0]["passed"],
         arms[0]["scheduled"],
         arms[1]["passed"],
         arms[1]["scheduled"],
         difference(r),
+        classification(r),
+        bounds(r),
         field(&r["run_id"]),
         field(&r["report_id"])
     )
@@ -76,30 +126,41 @@ pub fn html(demo: &Demo) -> String {
     for a in r["arms"].as_array().unwrap() {
         let missing = a["invalid"].as_u64().unwrap() + a["unrun"].as_u64().unwrap();
         arms += &format!(
-            "<tr><th scope=row>{}</th><td>{} / {}</td><td>{}</td><td>{missing}</td><td>{} ms</td><td>{} ms</td><td>{}</td></tr>",
+            "<tr><th scope=row>{}</th><td>{} / {}</td><td>{}</td><td>{missing}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             field(&a["arm_id"]),
             a["passed"],
             a["scheduled"],
             a["failed"],
-            a["p50_ms"],
-            a["p95_ms"],
+            elapsed(&a["p50_ms"]),
+            elapsed(&a["p95_ms"]),
             cost(a)
         );
     }
+    let paired = match (
+        r["arms"][0]["weighted_rate_ppm"].as_i64(),
+        r["arms"][1]["weighted_rate_ppm"].as_i64(),
+    ) {
+        (Some(a), Some(b)) => format!(
+            "Inventory filter · {}% baseline → {}% current",
+            a as f64 / 10000.0,
+            b as f64 / 10000.0
+        ),
+        _ => "Inventory filter · Matched change unavailable".into(),
+    };
     let mut rows = String::new();
     for cell in &demo.cells {
         let key = &cell["cell"];
         let outcome = &cell["outcome"];
         rows += &format!(
-            "<tr><th scope=row>{}</th><td>{}</td><td>{}</td><td class=\"{}\">{}</td><td>{}</td><td>{}</td><td>{} ms</td></tr>",
+            "<tr><th scope=row>{}</th><td>{}</td><td>{}</td><td class=\"{}\">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             field(&key["task_id"]),
             field(&key["arm_id"]),
-            key["repetition"],
+            key["repetition"].as_u64().unwrap_or_default(),
             field(&outcome["status"]),
             field(&outcome["status"]),
             field(&outcome["reason"]),
             field(&outcome["regression"]),
-            cell["usage"]["duration_ms"]["value"]
+            elapsed(&cell["usage"]["duration_ms"]["value"])
         );
     }
     format!(
@@ -112,19 +173,23 @@ pub fn html(demo: &Demo) -> String {
 <main><h1>Inventory filter</h1>
 <p>One scripted task · Two repetitions per workflow · No model calls</p>
 <section>Strict delivery difference · current minus baseline<strong>{}</strong>
-Descriptive only. No winner declared.</section>
+{}. No winner declared.
+<p>Missing-data bounds · {}</p></section>
 <h2>Workflow results</h2><div><table aria-label="Workflow results">
 <thead><tr><th>Workflow</th><th>Delivered</th><th>Failed</th><th>Missing</th><th>p50</th><th>p95</th><th>Per delivery</th></tr></thead>
 <tbody>{arms}</tbody></table></div>
-<p>Durations use a virtual clock. Total synthetic spend is $0 and usage is zero tokens.</p>
+<p>Durations use a virtual clock. Synthetic spend · {}. No model tokens used.</p>
 <h2>Attempts in dispatch order</h2><div><table aria-label="Scheduled cells">
 <thead><tr><th>Task</th><th>Workflow</th><th>Rep</th><th>Verdict</th><th>Reason</th><th>Regression</th><th>Elapsed</th></tr></thead>
 <tbody>{rows}</tbody></table></div>
-<p>The first baseline attempt leaves the filter unchanged. Its failure is intentional.</p></main>
+<p>{paired}. Repetitions are independent.</p></main>
 <footer>inventory-v1 · paired-1<br>{}<br>{}</footer></body></html>
 "#,
         include_str!("report.css"),
         difference(r),
+        classification(r),
+        bounds(r),
+        spend(r),
         field(&r["run_id"]),
         field(&r["report_id"])
     )
@@ -148,16 +213,16 @@ pub fn junit(demo: &Demo) -> String {
                 format!(r#"<error message="{reason}"/>"#)
             }
         };
+        let timing = row["usage"]["duration_ms"]["value"]
+            .as_u64()
+            .map(|t| format!(r#" time="{:.3}""#, t as f64 / 1000.0))
+            .unwrap_or_default();
         tests += &format!(
-            r#"<testcase classname="{}" name="{}-{}" time="{:.3}"><properties><property name="verdict" value="{}"/><property name="reason" value="{reason}"/></properties>{evidence}</testcase>
+            r#"<testcase classname="{}" name="{}-{}"{timing}><properties><property name="verdict" value="{}"/><property name="reason" value="{reason}"/></properties>{evidence}</testcase>
 "#,
             field(&key["task_id"]),
             field(&key["arm_id"]),
-            key["repetition"],
-            row["usage"]["duration_ms"]["value"]
-                .as_u64()
-                .unwrap_or_default() as f64
-                / 1000.0,
+            key["repetition"].as_u64().unwrap_or_default(),
             field(&verdict["status"])
         );
     }
@@ -204,6 +269,27 @@ mod tests {
             }
             assert!(junit(&demo).contains("errors=\"1\""));
         }
+    }
+
+    #[test]
+    fn incomplete_display() {
+        let mut demo = Demo {
+            report: serde_json::from_str(include_str!("../../../plan/m0/examples/report.json"))
+                .unwrap(),
+            cells: vec![],
+        };
+        demo.report["arms"][0]["total_usd_micros"] = Value::Null;
+        demo.report["classification"] = json!("incomplete");
+        demo.report["delta_ppm"] = Value::Null;
+        for text in [html(&demo), summary(&demo)] {
+            assert!(
+                text.contains("Unknown spend")
+                    && text.contains("Incomplete run")
+                    && text.contains("Missing-data bounds")
+            );
+        }
+        assert!(!plain("###vso[task]::::test").contains("##"));
+        assert_eq!(plain("##vso[task]\u{202e}x"), "# #vso[task] x");
     }
 
     #[test]

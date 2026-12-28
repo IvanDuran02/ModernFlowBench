@@ -172,7 +172,8 @@ impl<'a> Journal<'a> {
         lease: &crate::ids::LeaseId,
         request: &[u8],
         worker: &mut impl FnMut(&[u8]) -> Result<Vec<u8>>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>> {
+        let lost = json!({"worker":"uncertain"});
         let lease = lease.key();
         require(self.dispatches.insert(lease.to_owned()))?;
         let job: Value = serde_json::from_slice(request)?;
@@ -189,15 +190,21 @@ impl<'a> Journal<'a> {
             let result: Value = serde_json::from_slice(&bytes)?;
             require(stored == digest(&result) && bytes == result.to_string().as_bytes())?;
             self.objects.insert(stored);
-            return Ok(bytes);
+            return Ok((result != lost).then_some(bytes));
         }
         let tx = self.db.transaction()?;
         object(&tx, &job, false)?;
         tx.execute("INSERT INTO dispatch VALUES(?,?,NULL)", params![lease, id])?;
         tx.commit()?;
-        let output = worker(request)?;
-        let snapshot: Value = serde_json::from_slice(&output)?;
-        require(output == snapshot.to_string().as_bytes())?;
+        let output = worker(request).ok();
+        let snapshot = match &output {
+            Some(bytes) => {
+                let value: Value = serde_json::from_slice(bytes)?;
+                require(value != lost && bytes == value.to_string().as_bytes())?;
+                value
+            }
+            None => lost,
+        };
         let tx = self.db.transaction()?;
         object(&tx, &snapshot, false)?;
         self.objects.insert(digest(&snapshot));

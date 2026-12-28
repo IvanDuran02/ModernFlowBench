@@ -3,6 +3,8 @@
 
 import hashlib
 import json
+import os
+import resource
 import sqlite3
 import subprocess
 import sys
@@ -70,6 +72,10 @@ def check_artifacts(out, refs):
     html = (out / "report.html").read_text()
     assert "+50 pp" in html and "No winner" in html and "<script" not in html
 
+    check_journal(out,report,4,24)
+
+
+def check_journal(out,report,dispatches,records):
     db = sqlite3.connect((out / "state.sqlite3").as_uri() + "?mode=ro", uri=True)
     try:
         objects = {}
@@ -77,7 +83,7 @@ def check_artifacts(out, refs):
             assert hashlib.sha256(body).hexdigest() == digest
             objects[digest] = json.loads(body)
         events = dict(db.execute("SELECT record,manifest FROM events"))
-        assert len(events) == 24
+        assert len(events) == records
         for digest, manifest_digest in events.items():
             record, manifest = objects[digest], objects[manifest_digest]
             local.validate(record)
@@ -88,9 +94,51 @@ def check_artifacts(out, refs):
             assert set(manifest["blobs"]) <= objects.keys()
             if record["kind"] == "report":
                 assert record == report
-        assert db.execute("SELECT count(output) FROM dispatch").fetchone() == (4,)
+        assert db.execute("SELECT count(output) FROM dispatch").fetchone() == (dispatches,)
     finally:
         db.close()
+
+
+def check_failure(home):
+    # RLIMIT_NPROC is ignored for root. Only restrict this one child.
+    if os.geteuid() != 0:
+        out = home / "partial"
+        result = subprocess.run(
+            [BENCH, "--format", "json", *DEMO, "--out", out],
+            env={"HOME": str(home)}, capture_output=True, timeout=15,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NPROC, (0, 0)),
+        )
+        assert result.returncode == 3, result
+        response = json.loads(result.stdout)
+        cli.validate(response)
+        report = load(out / "report.json")
+        local.validate(report)
+        assert response["reason"] == "uncertain_dispatch"
+        assert response["files"] == ["report.json", "report.html", "junit.xml"]
+        assert response["refs"] == {k: report[k] for k in ("run_id", "report_id")}
+        assert report["evaluation_exit_code"] == 3 and report["delta_ppm"] is None
+        assert report["classification"] == "incomplete"
+        assert sum(a["unrun"] for a in report["arms"]) == 3
+        assert sum(a["invalid"] for a in report["arms"]) == 1
+        assert "Incomplete run" in (out / "report.html").read_text()
+        suite = ElementTree.parse(out / "junit.xml").getroot()
+        assert len(suite.findall("testcase/error")) == 4
+        check_journal(out, report, 1, 14)
+    with open("/dev/full", "wb") as full:
+        result = subprocess.run([BENCH, "--help"], stdout=full, stderr=subprocess.PIPE)
+        assert result.returncode == 4 and not result.stderr
+
+
+def check_concurrent_first_runs(home):
+    root = home / "shared"
+    root.mkdir()
+    processes = [subprocess.Popen(
+        [BENCH, "--format", "json", *DEMO], env={"HOME": str(root)},
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    ) for _ in range(8)]
+    responses = [proc.communicate(timeout=15)[0] for proc in processes]
+    assert all(proc.returncode == 0 for proc in processes)
+    assert len({json.loads(data)["refs"]["run_id"] for data in responses}) == len(processes)
 
 
 def check(home):
@@ -129,5 +177,8 @@ def check(home):
 
 
 with tempfile.TemporaryDirectory() as root:
-    check(Path(root).resolve())
+    home = Path(root).resolve()
+    check(home)
+    check_failure(home)
+    check_concurrent_first_runs(home)
 print("M1 offline CLI, storage, schema and report checks passed.")

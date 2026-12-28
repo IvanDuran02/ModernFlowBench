@@ -34,7 +34,7 @@ The specification script checks the frozen file digests, schemas, example record
 The demo check runs the release binary in a temporary home with an empty tool path. It validates the JSON, XML, permissions, refusal cases and stored manifests. CI also runs an instrumented browser test. To run that test locally, set `BENCH_TEST_BROWSER` to your installed Chromium-based browser.
 
 ```sh
-BENCH_TEST_BROWSER=google-chrome cargo test --locked --bin bench render::instrumented_hostile_report -- --ignored --exact
+BENCH_TEST_BROWSER=google-chrome cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
 ```
 
 ## Where changes belong

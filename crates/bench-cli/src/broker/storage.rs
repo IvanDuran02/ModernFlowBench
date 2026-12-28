@@ -86,15 +86,29 @@ pub(crate) fn lock(dir: &Path) -> Result<DirectoryLock> {
     })
 }
 
-pub(crate) fn connect(path: &Path) -> Result<Connection> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != rustix::process::geteuid().as_raw()
-    {
-        return Err(Error::Storage);
+/// SQLite opens the files next to a database without looking at them first. It
+/// would write through a hard link into another file, and wait for a FIFO.
+pub(crate) fn private(path: &Path) -> Result<()> {
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let meta = match fs::symlink_metadata(name) {
+            Err(error) if !suffix.is_empty() && error.kind() == io::ErrorKind::NotFound => continue,
+            meta => meta?,
+        };
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.mode() & 0o077 != 0
+            || meta.uid() != rustix::process::geteuid().as_raw()
+        {
+            return Err(Error::Storage);
+        }
     }
+    Ok(())
+}
+
+pub(crate) fn connect(path: &Path) -> Result<Connection> {
+    private(path)?;
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,

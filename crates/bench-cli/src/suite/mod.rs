@@ -212,10 +212,12 @@ impl Store {
         Ok(copies)
     }
     /// SQLite looks for its journal at the old path. Another store may be there
-    /// by now, so nothing works until this one is opened again.
+    /// by now, so nothing works until this one is opened again. Something else
+    /// may also have taken the place of the journal.
     fn ready(&self) -> Result<()> {
         let stayed = is_at(self.lock.folder(), &self.dir);
-        stayed.then_some(()).ok_or(Error::Storage)
+        stayed.then_some(()).ok_or(Error::Storage)?;
+        Ok(storage::private(&self.dir.join(NAME))?)
     }
 
     pub fn save_suite(&mut self, suite: &Suite) -> Result<()> {

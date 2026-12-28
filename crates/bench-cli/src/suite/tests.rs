@@ -9,6 +9,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::symlink,
     process::Command,
+    sync::mpsc,
+    time::Duration,
 };
 
 fn lock(draft: Draft) -> Locked {
@@ -559,6 +561,56 @@ fn a_store_only_deletes_its_own_trials() {
     drop(others);
     assert_eq!(first.tidy(), Ok(()));
     assert!(empty(&mine));
+}
+
+#[test]
+fn nothing_else_can_pose_as_a_file_of_the_database() {
+    let scratch = Scratch::new();
+    let folder = scratch.0.join("suites");
+    let plan = plan();
+    let digest = plan.draft().digest().to_owned();
+    drop(Store::create(&folder).unwrap());
+    let outside = scratch.0.join("outside");
+    fs::write(&outside, [0; 1000]).unwrap();
+    fs::set_permissions(&outside, Permissions::from_mode(0o600)).unwrap();
+    // A FIFO would block for ever.
+    let open = || {
+        let (folder, (tx, rx)) = (folder.clone(), mpsc::channel());
+        std::thread::spawn(move || tx.send(Store::open(&folder).err()));
+        rx.recv_timeout(Duration::from_secs(20)).unwrap()
+    };
+    for suffix in ["journal", "wal", "shm"] {
+        let path = folder.join(format!("{NAME}-{suffix}"));
+        let link = || fs::hard_link(&outside, &path).unwrap();
+        let symbolic = || symlink(&outside, &path).unwrap();
+        let fifo = || {
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            )
+        };
+        for make in [&link as &dyn Fn(), &symbolic, &fifo] {
+            make();
+            assert_eq!(open(), Some(Error::Storage), "{suffix}");
+            fs::remove_file(&path).unwrap();
+            let mut store = Store::open(&folder).unwrap();
+            make();
+            assert_eq!(store.save_plan(&plan), Err(Error::Storage));
+            assert_eq!(store.plan(&digest).err(), Some(Error::Storage));
+            fs::remove_file(&path).unwrap();
+            assert_eq!(store.plan(&digest).err(), Some(Error::Unknown));
+        }
+    }
+    assert_eq!(fs::read(&outside).unwrap(), [0; 1000]);
+    // SQLite can leave a journal of its own after a crash.
+    let own = folder.join(format!("{NAME}-journal"));
+    fs::copy(&outside, own).unwrap();
+    let mut store = Store::open(&folder).unwrap();
+    assert_eq!(store.save_plan(&plan), Ok(()));
+    assert!(store.plan(&digest).is_ok());
 }
 
 #[test]

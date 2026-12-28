@@ -25,6 +25,13 @@ case "$probe" in
         while [ "$n" -lt 1100 ] && touch "file-$n" 2>/error; do n=$((n+1)); done
         test "$(stat -f -c %d .)" = 0
         ;;
+    stacks)
+        mkdir /proc
+        mount -t proc -o nodev,nosuid,noexec proc /proc
+        /bin/stack-lab drive
+        test ! -e left
+        test ! -e right
+        ;;
     noise)
         dd if=/dev/zero bs=65536 count=2
         exit 1

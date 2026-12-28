@@ -632,7 +632,13 @@ fn vm_lab_needs_explicit_approval_and_exact_outcomes() {
         Some(Error::Insufficient(Pool::ScratchBytes, 1))
     );
     assert_eq!(count(&s, "dispatch"), 0);
-    for probe in [Probe::Disk, Probe::Inodes, Probe::Noise, Probe::Hang] {
+    for probe in [
+        Probe::Disk,
+        Probe::Inodes,
+        Probe::Noise,
+        Probe::Hang,
+        Probe::Stacks,
+    ] {
         for invalid in [
             b"".as_slice(),
             b"passed",
@@ -644,6 +650,11 @@ fn vm_lab_needs_explicit_approval_and_exact_outcomes() {
     }
     assert_eq!(Probe::Noise.outcome(b"passed\n"), Err(Error::Invalid));
     assert_eq!(Probe::Disk.outcome(b"expired\n"), Err(Error::Invalid));
+    assert_eq!(Probe::Stacks.outcome(b"expired\n"), Err(Error::Invalid));
+    assert_eq!(
+        Probe::Stacks.outcome(b"passed\n"),
+        Ok(vm::Observation::StacksIsolated)
+    );
 }
 
 #[test]
@@ -812,4 +823,27 @@ fn vm_outlives_controller_then_expires() {
         assert_eq!(count(&s, "capture"), 0);
         assert!(!dir.0.join("snapshot.img").exists());
     }
+}
+
+#[test]
+#[ignore = "requires the pinned KVM lab and the static stack guest"]
+fn stack_isolation_cold_and_warm() {
+    let (dir, mut s) = setup();
+    for n in 1..=2 {
+        let j = vm_job(n, 14_000);
+        let grant = installation()
+            .approve(&s, j, vm_capacity(), vm::Probe::Stacks, true, n == 1)
+            .unwrap();
+        assert_eq!(
+            s.probe_vm(grant, vm_capacity),
+            Ok(vm::Observation::StacksIsolated)
+        );
+        assert_eq!(s.status(j.attempt).unwrap(), Some(Status::Abandoned));
+        assert_eq!(count(&s, "cache"), 1);
+        assert_eq!(count(&s, "active"), 0);
+        assert_eq!(count(&s, "capture"), 0);
+        assert!(!dir.0.join("snapshot.img").exists());
+    }
+    assert_eq!(count(&s, "dispatch"), 2);
+    assert_eq!(count(&s, "released"), 2);
 }

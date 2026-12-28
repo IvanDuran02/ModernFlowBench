@@ -79,11 +79,11 @@ A case that cannot prove itself is quarantined with one of these reasons.
 | `available` | Documentation | Dropped | Retained | Retained |
 | `available` | Instructions, skills, memory | Dropped | Dropped | Retained |
 | `essential` | Documentation that the build needs | Retained | Retained | Retained |
-| `replaced` | Defaults, permissions | Replaced | Replaced | Replaced |
+| `replaced` | Defaults, permissions, without project files | Replaced | Replaced | Replaced |
 | `blocked_credential`, `blocked_host` | All except documentation | Dropped | Dropped | Dropped |
 | `unknown` | All except documentation, without project files | Unknown | Unknown | Unknown |
 
-The [filename rules](../crates/bench-core/src/context.rs) shared with discovery report files that an agent might load. Each of them needs an owner before a plan can exist. Files that belong to a blocked or replaced component are left out of every arm. An unknown component cannot own project files. Look at them and choose another state, so that no arm loses them without your confirmation. Known agent files cannot count as documentation. Files that can start programs, such as `.mcp.json`, `.vscode/mcp.json` or hook settings, cannot count as documentation, instructions, skills or memory. Home files have stricter rules, because the benchmark writes them itself. Each must be a Markdown file (`.md` or `.mdc`) in UTF-8 without the executable bit, inside the folder of a known agent such as `.codex` or `.claude`. Its place has to match the kind of the component. Skills are in `skills/<name>/`, memory is below a folder named `memory` or `memories`, and everything else counts as instructions. Known credential files and private keys are refused. These rules apply to every listed file, even if no selected arm uses it. Declare a skill that needs scripts, or a customization in another place, as `blocked_host` for now.
+The [filename rules](../crates/bench-core/src/context.rs) shared with discovery report files that an agent might load. Each of them needs an owner before a plan can exist. Files that belong to a blocked component are left out of every arm. A replaced or unknown component cannot own project files, so that no arm loses them without a visible reason. Declare project settings as `blocked_host`, and as `material` if they could change results. Known agent files cannot count as documentation. Files that can start programs, such as `.mcp.json`, `.vscode/mcp.json` or hook settings, cannot count as documentation, instructions, skills or memory. Home files have stricter rules, because the benchmark writes them itself. Each must be a Markdown file (`.md` or `.mdc`) in UTF-8 without the executable bit, inside the folder of a known agent such as `.codex` or `.claude`. Its place has to match the kind of the component. Skills are in `skills/<name>/`, memory is below a folder named `memory` or `memories`, and everything else counts as instructions. Known credential files and private keys are refused. These rules apply to every listed file, even if no selected arm uses it. Declare a skill that needs scripts, or a customization in another place, as `blocked_host` for now.
 
 **If a material part is blocked,** a plan with `current` is refused. Setting `portable` accepts an arm without the listed parts. That arm is named `portable_current` and recorded as an ablation, so no report can present it as the full setup. A material part in state `unknown`, or an unknown part of the requested agent, does not stop a plan. It appears in `matched_blockers`, and a later report must not call the arms matched while that list has entries.
 
@@ -122,7 +122,7 @@ A suite or plan needs only its confirmed digest to reopen. The library reads the
 
 The private store is a folder of its own that only its owner can use. `Store::create` makes this folder and refuses a path that exists. It holds an append-only SQLite file for suites and plans, a small file named `store` that marks the folder, and `copies`. Do not keep other files there, and do not move the folder while the store is open. A moved store refuses to work until it is opened at its new path. `Store::open` changes nothing in a folder without that mark. If a crash interrupts `Store::create`, the mark is missing. Delete the folder and create it again. Saving fails if a record is already there with other contents.
 
-Each trial gets its own writable copy of the project and home files in `copies`. It is deleted afterwards, or when the store opens again after a crash. If that fails, for example because the files belong to another user, saved suites and plans stay readable, but no new copies are made. The paths of a trial work in this process only. Resolve them before you pass them to another program.
+Each trial gets its own writable copy of the project and home files in `copies`. It is deleted afterwards, or when the store opens again after a crash. If that fails, for example because the files belong to another user, saved suites and plans stay readable and current trials continue. New copies are refused until the old files are gone. The paths of a trial work in this process only. Resolve them before you pass them to another program.
 
 ## When something is refused
 
@@ -141,7 +141,7 @@ Each trial gets its own writable copy of the project and home files in `copies`.
 | `Unreviewed` | Add the file to a component of the right kind. |
 | `Incomplete` | Set `portable` to continue without the listed parts, or compare only `bare` and `ordinary`. |
 | `NoDifference` | Leave this profile out. Its arm starts with the same files as `ordinary`. |
-| `Config` | Correct the named setting. |
+| `Config` | Correct the named setting. `namespace` means that a recheck needs a new one. |
 | `Unenforceable` | Set the spending limit to 0. |
 | `Unverified` | Repair the driver, then repeat the step. The named task and arm had no repeatable result. During `recheck` it can also name a case and its `controls`. |
 | `NoContrast` | Every task was excluded. Use the [exclusion reasons](#exclude-symmetrically) to change the components, profiles or tasks. |
@@ -158,7 +158,7 @@ Each trial gets its own writable copy of the project and home files in `copies`.
 
 | Reason in `Component` | Meaning |
 | --- | --- |
-| `state`, `empty` | The kind does not allow this state, an unknown component owns project files, or an available one has no files. |
+| `state`, `empty` | The kind does not allow this state, a replaced or unknown component owns project files, or an available one has no files. |
 | `path`, `claimed_twice`, `duplicate` | A path matches nothing, a file has two owners or an identifier is used twice. |
 | `agent_file`, `runtime_file` | An agent file is declared as documentation, or a file that can start programs as text. |
 | `home_file`, `credential` | A home file breaks the [rules above](#describe-the-current-setup), or it looks like a credential. |

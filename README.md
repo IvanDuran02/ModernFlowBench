@@ -7,27 +7,46 @@
 
 ModernFlowBench is an open-source project building a local Rust CLI for comparing AI coding workflows on your own repository. We want developers to measure what changes when they add instructions, memory, skills, planning, reviewers or parallel agents.
 
-**Status — early development.** The M0 specification, synthetic cases and a small Rust domain library are available. You can validate the examples today. The benchmark CLI, live agent runner and public dashboard are planned. No provider account, Docker setup or model credits are needed for the current checks.
+**M1 · Offline demo.** The Rust CLI runs a built-in inventory task, grades scripted edits, replays the evidence from SQLite and writes local reports. It cannot run your repository, call an AI model or publish results yet. Those capabilities have separate [roadmap gates](plan/README.md).
 
 [Start with the specification](plan/m0/README.md) · [Roadmap](plan/README.md) · [Contributing](CONTRIBUTING.md)
 
 ## Quick start
 
-From an existing checkout, run the setup command at the project root.
+From a trusted checkout on Linux or WSL with stable Rust and a C compiler, run the demo with one command.
 
 ```bash
-./setup
+cargo run --locked --release --bin bench -- demo --fixture inventory-v1
 ```
 
-For a fresh checkout, run this in the directory where you want the `ModernFlowBench` folder.
+Cargo downloads dependencies on the first build. The built `target/release/bench` executable runs offline without Python, Docker, an agent or provider credentials. It ignores project files and settings.
+
+```text
+Synthetic inventory-v1   4/4 graded   $0
+Baseline   1/2     Current   2/2     Difference   +50 pp
+Descriptive only. No winner declared.
+```
+
+Open `report.html` in the output directory printed by the command. Each run gets a new directory under `$XDG_STATE_HOME/modernflowbench` or `~/.local/state/modernflowbench`. The directory also contains `report.json`, `junit.xml` and the private replay journal `state.sqlite3`. Remove the directory when you no longer need the demo.
+
+### Run in CI
+
+```bash
+cargo build --locked --release --bin bench
+target/release/bench --ci --format json demo --fixture inventory-v1 --out reports
+```
+
+Choose a **new** directory under an existing trusted parent without symlinks. The CLI writes one [status object](plan/m0/examples/cli-result.json) to stdout. Gate on the command exit code. The demo returns 0 when it reproduces the frozen answers. JUnit intentionally records the first baseline attempt as a failure. Import it as informational if your CI normally fails on any unsuccessful test.
+
+### Set up for development
+
+Run `./setup` from the project root to build the binary and check the Rust code, frozen specifications and offline demo. For a fresh checkout, run this in the directory where you want the `ModernFlowBench` folder.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/IvanDuran02/ModernFlowBench/main/setup | bash
 ```
 
-This executes the [setup script](setup) from `main`. It clones the repo, prepares a local `.venv`, and runs the Rust and specification checks. It asks before adding Rust components and never overwrites an existing checkout. To review the code first, [clone manually](CONTRIBUTING.md#development-setup).
-
-Use Linux or WSL with Git, Bash, GNU coreutils, Python 3.10+ with venv, and [rustup](https://rustup.rs/) or a current Rust toolchain. No provider login or model credits needed.
+This executes the [setup script](setup) from `main`. It clones the repo, prepares a local `.venv` and runs the checks. It asks before adding Rust components and refuses to overwrite an existing checkout. See [prerequisites and manual setup](CONTRIBUTING.md#development-setup) to inspect the code first.
 
 ## What a comparison should tell you
 
@@ -59,7 +78,7 @@ The [inventory fixture](plan/m0/03-fixtures.md) tests an exact rarity filter. A 
 | Baseline | 1 | 2 | 50% |
 | Current | 2 | 2 | 100% |
 
-The [expected report](plan/m0/examples/report.json) shows a **+50 percentage point** difference. These are scripted outcomes on one synthetic task. They test the arithmetic and provide no evidence that one real workflow is better. The next milestone will reproduce this result through an offline CLI.
+The [expected report](plan/m0/examples/report.json) shows a **+50 percentage point** difference. These are scripted outcomes on one synthetic task. They test the arithmetic and provide no evidence that one real workflow is better.
 
 ## Get involved
 

@@ -1,10 +1,10 @@
 # Contributing to ModernFlowBench
 
-The first implementation goal is a trusted, offline synthetic benchmark. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](plan/README.md) for later work. Commands in the CLI design are planned interfaces.
+M1 implements the trusted offline demo. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](plan/README.md) for later work. Only the demo, help and version are available in M1.
 
 ## Development setup
 
-Use Linux or WSL with Git, Bash, GNU coreutils, Python 3.10+ with venv and pip, and [rustup](https://rustup.rs/) or a current stable Rust toolchain. We test with Python 3.14 in CI. For contributions, clone your fork instead and branch from the latest `main`.
+Use Linux or WSL with Git, Bash, GNU coreutils, a C toolchain for bundled SQLite, Python 3.10+ with venv and pip, and [rustup](https://rustup.rs/) or a current stable Rust toolchain. We test with Python 3.14 in CI. For contributions, clone your fork instead and branch from the latest `main`.
 
 ```sh
 git clone https://github.com/IvanDuran02/ModernFlowBench.git
@@ -13,26 +13,34 @@ cat setup
 ./setup
 ```
 
-The same script runs on a fresh checkout and on subsequent visits. It checks prerequisites, asks before adding a missing toolchain or components through rustup, creates or reuses the ignored `.venv`, installs the checker dependencies there and runs both check scripts. It does not use sudo or edit your shell profile. Declining a required tool stops setup. Install it yourself and rerun `./setup`. Without an interactive terminal, provision Rust, rustfmt and Clippy beforehand.
+The same script runs on a fresh checkout and on subsequent visits. It checks prerequisites, asks before adding a missing toolchain or components through rustup, creates or reuses the ignored `.venv`, installs the checker dependencies there and runs the Rust, frozen specification and end-to-end CLI checks. It does not use sudo or edit your shell profile. Declining a required tool stops setup. Install it yourself and rerun `./setup`. Without an interactive terminal, provision Rust, rustfmt and Clippy beforehand.
 
 If `python3 -m venv` fails on Ubuntu, check that `python3-venv` is installed. Setup leaves incomplete environments in place for inspection. If the fresh-checkout command fails after cloning, switch to the new checkout and rerun `./setup`.
 
 ### Run checks separately
 
-After setup, either check can run independently. For a manual setup, provision Rust with rustfmt and Clippy, run `python3 -m venv .venv` and then `.venv/bin/python -m pip install -r requirements-dev.txt`.
+After setup, run the following checks from the checkout root. For a manual setup, provision Rust with rustfmt and Clippy, run `python3 -m venv .venv` and then `.venv/bin/python -m pip install -r requirements-dev.txt`.
 
 ```sh
 ./scripts/check-rust.sh
 PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
+.venv/bin/python -I scripts/check-demo.py
 ```
 
-The Rust script checks formatting, runs Clippy with warnings denied, runs workspace tests and builds a release library. Use `cargo fmt --all` to fix formatting and `cargo test --locked --workspace` for a quick test cycle. Commit Cargo.lock changes with dependency updates.
+The Rust script checks formatting, runs Clippy with warnings denied, runs workspace tests and builds the release binary and libraries. Use `cargo fmt --all` to fix formatting and `cargo test --locked --workspace` for a quick test cycle. Commit Cargo.lock changes with dependency updates.
 
 The specification script checks the frozen file digests, schemas, example records, answer keys and links. A checksum failure means the snapshot differs. Inspect `git diff -- plan` and check line endings first. Never rewrite expected results just to satisfy an implementation.
+
+The demo check runs the release binary in a temporary home with an empty tool path. It validates the JSON, XML, permissions, refusal cases and stored manifests. CI also runs an instrumented browser test. To run that test locally, set `BENCH_TEST_BROWSER` to your installed Chromium-based browser.
+
+```sh
+BENCH_TEST_BROWSER=google-chrome cargo test --locked --bin bench render::instrumented_hostile_report -- --ignored --exact
+```
 
 ## Where changes belong
 
 - `crates/bench-core/` contains domain types. Keep scoring independent of the clock, network, filesystem and CLI.
+- `crates/bench-cli/` contains the controller, SQLite journal, fake worker entry point and local reports. Keep the demo independent of the surrounding checkout and caller credentials.
 - `plan/` contains the frozen design and audits. Propose subsequent versions in a separate directory with the changes, compatibility policy, independently computed examples and tests for earlier readers. Preserve the M0 files and checksums.
 - `scripts/` contains the same checks used in CI. Keep ordinary PR checks deterministic, free of provider credentials and suitable for forks.
 - `.github/workflows/` contains read-only CI and the version-tag delivery job. Pin external actions to reviewed full commit hashes.
@@ -40,6 +48,8 @@ The specification script checks the frozen file digests, schemas, example record
 For a grading change, include the affected contract or law ID, an input that would expose a broken implementation, and the expected answer calculated independently. Explain whether a missing result counts as a failed delivery, invalid evidence or an unlaunched job.
 
 ## Pull requests
+
+Start a short-lived branch from an up-to-date `main`. Make focused, tested commits with imperative subjects. Open a pull request targeting `main`, resolve review feedback and wait for CI to pass. Maintainers should squash each focused PR into one descriptive commit. Keep direct pushes and force pushes off `main`.
 
 Keep changes focused. Explain the behavior, include the commands you ran and note any skipped checks. Use invented inputs or redistributable fixtures. Avoid screenshots with account information and never attach private workspaces, raw agent conversations, credentials or paid execution logs. Follow [SECURITY.md](SECURITY.md) for sensitive reports.
 

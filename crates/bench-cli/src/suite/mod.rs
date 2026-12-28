@@ -203,6 +203,7 @@ impl Store {
             trial.delete(copies, &limit(MAX_DELETION))?;
             left.pop();
         }
+        vacate(copies)?;
         Ok(copies)
     }
     /// Another store may be at the old path by now, so nothing works until this
@@ -336,19 +337,8 @@ fn folder(path: &Path) -> io::Result<()> {
 fn recover(copies: &DirectoryLock, in_time: &impl Fn() -> io::Result<()>) -> Result<()> {
     let place = real(copies);
     let stuck = |_| Error::Leftovers(place.clone());
-    // A crash can leave this folder before it gets its own name. It is empty then,
-    // and nothing else can be removed like this. A running trial has a lock.
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let new = openat2(
-        copies.folder(),
-        NEW,
-        flags,
-        Mode::empty(),
-        ResolveFlags::NO_XDEV,
-    );
-    if let Some(_lock) = new.ok().and_then(|new| DirectoryLock::new(new.into()).ok()) {
-        let _ = fs::remove_dir(copies.path().join(NEW));
-    }
+    // If this fails, the folder is found below.
+    let _ = vacate(copies);
     loop {
         let (mut other, mut deleted) = (None, false);
         for name in names(copies.folder(), in_time).map_err(stuck)? {
@@ -363,6 +353,23 @@ fn recover(copies: &DirectoryLock, in_time: &impl Fn() -> io::Result<()>) -> Res
         if !deleted {
             return other.map_or(Ok(()), |other| Err(Error::Leftovers(other)));
         }
+    }
+}
+
+/// Make room for the next trial. A crash can leave its folder before it gets its
+/// own name. That one is empty, and nothing else can be removed like this. A
+/// running trial that someone moved here has a lock.
+fn vacate(copies: &DirectoryLock) -> Result<()> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let within = ResolveFlags::NO_XDEV;
+    let new = openat2(copies.folder(), NEW, flags, Mode::empty(), within);
+    let path = copies.path().join(NEW);
+    if let Some(_lock) = new.ok().and_then(|new| DirectoryLock::new(new.into()).ok()) {
+        let _ = fs::remove_dir(&path);
+    }
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(Error::Leftovers(real(copies).join(NEW))),
     }
 }
 

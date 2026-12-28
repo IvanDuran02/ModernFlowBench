@@ -867,6 +867,12 @@ fn a_store_keeps_what_someone_moved_between_its_trials() {
         // This folder often gets the number of the old one.
         let kept = scratch.0.join("kept");
         fs::create_dir(&kept).unwrap();
+        // Older kernels count the time in steps of a few milliseconds.
+        while old.ends_with(trial_name(&kept)) {
+            fs::remove_dir(&kept).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+            fs::create_dir(&kept).unwrap();
+        }
         let number = fs::metadata(&kept).unwrap().ino();
         let same = copies.join(format!("trial-{number}-1"));
         let moved = [old, same, copies.join("new"), copies.join("another")][row].clone();
@@ -922,10 +928,19 @@ fn a_store_keeps_what_someone_moved_between_its_trials() {
     assert_eq!(Store::open(&here).unwrap().tidy(), Ok(()));
     assert!(!old.exists());
 
-    // Someone can move a running trial to the place of a new one.
+    // Something can also take the place of a new trial while the store is open.
     let store = Store::open(&there).unwrap();
     assert!(store.plan(digest).is_ok());
-    let trial = store.copy(plan.start("bare").unwrap()).unwrap();
+    let bare = plan.start("bare").unwrap();
+    let new = there.join("copies/new");
+    fs::create_dir_all(new.join("kept")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(store.copy(bare).err(), Some(Error::Leftovers(new.clone())));
+        assert_eq!(store.tidy(), Err(Error::Leftovers(new.clone())));
+    }
+    fs::remove_dir(new.join("kept")).unwrap();
+    let trial = store.copy(bare).unwrap();
+    // It can even be a running trial of another store.
     fs::remove_dir_all(trial.source()).unwrap();
     fs::remove_dir_all(trial.home()).unwrap();
     fs::rename(place(&trial), copies.join("new")).unwrap();

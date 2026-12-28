@@ -1,0 +1,17 @@
+:root { color-scheme: light; font: 16px/1.55 system-ui, sans-serif; color: #192f38; background: #f5f7f7 }
+body { margin: auto; max-width: 66rem; padding: 3rem 5vw }
+header, footer { color: #49626b; font-size: .9rem }
+header { display: flex; justify-content: space-between; border-bottom: 1px solid #ccd8d8; padding-bottom: 1rem }
+h1, h2, p { margin: .45rem 0 }
+h1 { font-size: clamp(1.75rem, 5vw, 2.6rem); letter-spacing: -.04em; margin-top: 2rem }
+h2 { margin-top: 2rem; font-size: 1.25rem }
+section { padding: 1.4rem; margin: 1.5rem 0; background: #143a41; color: white; border-radius: .65rem }
+strong { display: block; color: #a4ecce; font-size: 2.3rem; letter-spacing: -.04em }
+div { overflow-x: auto; border: 1px solid #d7e0e0; border-radius: .65rem }
+table { border-collapse: collapse; width: 100%; background: white; font-variant-numeric: tabular-nums }
+td, th { white-space: nowrap; text-align: left; padding: .8rem 1rem }
+thead { background: #e5eeed; font-size: .88rem }
+tr + tr { border-top: 1px solid #e0e7e7 }
+.pass { color: #006549 }
+.fail { color: #963e18 }
+footer { margin-top: 2rem; overflow-wrap: anywhere }

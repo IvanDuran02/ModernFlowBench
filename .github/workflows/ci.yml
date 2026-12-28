@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   setup:
-    name: Setup, Rust and M0 checks
+    name: Rust, frozen contracts and offline demo
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -28,6 +28,11 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
         run: ./setup
+      - name: Check hostile reports in headless Chrome
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          BENCH_TEST_BROWSER: google-chrome
+        run: cargo test --locked --bin bench render::instrumented_hostile_report -- --ignored --exact
       - name: Check that piped setup refuses an existing checkout
         working-directory: ${{ runner.temp }}
         run: |

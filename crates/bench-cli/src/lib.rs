@@ -1,0 +1,194 @@
+//! Single-worker offline controller for the pinned inventory benchmark.
+mod ids;
+use ids::Namespace;
+mod records;
+mod store;
+
+use modernflowbench_core::{
+    Outcome,
+    inventory::{ARMS, Candidate, digest},
+    score::{self, Observation, Task},
+};
+use records::{Design, Trial};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use store::Journal;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn require(condition: bool) -> Result<()> {
+    condition
+        .then_some(())
+        .ok_or_else(|| "demo contract mismatch".into())
+}
+
+pub struct Demo {
+    pub report: Value,
+    pub cells: Vec<Value>,
+}
+
+pub fn run(
+    db: &mut Connection,
+    namespace: &str,
+    worker: impl FnMut(&[u8]) -> Result<Vec<u8>>,
+) -> Result<Demo> {
+    execute(Journal::create(db)?, namespace, worker)
+}
+
+pub fn replay(db: &mut Connection, namespace: &str) -> Result<Demo> {
+    execute(Journal::reopen(db)?, namespace, |_| {
+        Err("worker forbidden on replay".into())
+    })
+}
+
+fn execute(
+    mut log: Journal<'_>,
+    namespace: &str,
+    mut worker: impl FnMut(&[u8]) -> Result<Vec<u8>>,
+) -> Result<Demo> {
+    let namespace = Namespace::checked(namespace)?;
+    let frozen = Candidate::load()
+        .and_then(Candidate::validate)
+        .map_err(|_| "calibration failed")?
+        .freeze();
+    let pack = frozen.pack();
+    let design = Design::lock(&mut log, &frozen, &namespace)?;
+    let mut ms = 0;
+    let mut cells = Vec::new();
+    for cell in frozen.schedule() {
+        let key = cell.key();
+        let arm = key["arm_id"].as_str().unwrap();
+        let rep = key["repetition"].as_u64().unwrap() as usize;
+        let duration = pack["demo"]["duration_ms"][arm][rep - 1].as_u64().unwrap();
+        require(duration <= 1000)?;
+        let attempt = namespace.attempt(arm, rep)?;
+        let lease = attempt.lease();
+        let returned = log.dispatch(&lease, &cell.request(), &mut worker)?;
+        let trial = Trial {
+            key,
+            case: cell.case().into(),
+            duration,
+            attempt,
+            lease,
+            pack,
+            design: &design,
+        };
+        let collected = cell
+            .collect(&returned)
+            .map_err(|_| "unexpected worker snapshot")?;
+        let grade = collected.grade().map_err(|_| "verification failed")?;
+        require(grade.evidence() == pack["expected"][&trial.case])?;
+        let patch = collected.patch().map_err(|_| "invalid delta")?;
+        ms += duration;
+        cells.push(trial.record(&mut log, &patch, &grade, ms)?);
+    }
+    let report = analyze(&design, &namespace, &cells)?;
+    let expected = &pack["demo"]["expected"];
+    for (i, field) in ["baseline_successes", "current_successes"]
+        .iter()
+        .enumerate()
+    {
+        let arm = &report["arms"][i];
+        require(
+            arm["passed"] == expected[*field]
+                && arm["scheduled"] == expected["scheduled_per_arm"]
+                && arm["total_usd_micros"] == expected["cost_usd_micros"],
+        )?;
+    }
+    require(
+        report["delta_ppm"] == expected["delta_pp"].as_i64().unwrap() * 10_000
+            && expected["winner"].is_null(),
+    )?;
+    let parents: Vec<_> = std::iter::once(&design.plan).chain(&cells).collect();
+    log.record("report", &report, &parents, &[], ms)?;
+    log.finish()?;
+    Ok(Demo { report, cells })
+}
+
+fn analyze(design: &Design, namespace: &Namespace<'_>, cells: &[Value]) -> Result<Value> {
+    // Hash and reduce the same selected records. A second parallel list of
+    // measurements could disagree with the lineage in the report.
+    let mut matrix = BTreeMap::new();
+    let mut incomplete = false;
+    let mut unmatched = false;
+    for row in cells {
+        require(row["run_id"] == design.run["run_id"])?;
+        let key = &row["cell"];
+        let verdict = &row["outcome"];
+        let outcome = match verdict["status"].as_str() {
+            Some("pass") => Outcome::Pass,
+            Some("fail") => Outcome::Fail,
+            Some("invalid") => Outcome::Invalid,
+            Some("unrun") => Outcome::Unrun,
+            _ => return Err("invalid status".into()),
+        };
+        require(json!(outcome.strict_pass()) == verdict["strict_pass"])?;
+        let matched = verdict["drift"] == "matched";
+        incomplete |= outcome.strict_pass().is_none();
+        unmatched |= !matched;
+        let observation = Observation {
+            outcome,
+            matched,
+            cost: row["usage"]["cost_usd_micros"]["value"].as_u64(),
+            elapsed_ms: row["usage"]["duration_ms"]["value"].as_u64(),
+        };
+        require(key["task_id"] == design.plan["tasks"][0]["task_id"])?;
+        let arm = key["arm_id"].as_str().ok_or("missing arm")?.to_owned();
+        let rep = key["repetition"].as_u64().ok_or("missing repetition")?;
+        require(matrix.insert((arm, rep), observation).is_none())?;
+    }
+    let mut repetitions = Vec::new();
+    for rep in 1..=2 {
+        let [a, b] = ARMS.map(|arm| matrix.remove(&(arm.to_owned(), rep)));
+        repetitions.push([a.ok_or("missing baseline")?, b.ok_or("missing treatment")?]);
+    }
+    require(matrix.is_empty())?;
+    let comparison = score::compare(&[Task {
+        weight: 1,
+        repetitions,
+    }])
+    .map_err(|_| "invalid score")?;
+    let arms = ARMS
+        .iter()
+        .zip(comparison.arms)
+        .map(|(id, summary)| {
+            let mut row = json!(summary);
+            row["arm_id"] = json!(id);
+            row
+        })
+        .collect::<Vec<_>>();
+    let mut sorted: Vec<_> = cells.iter().collect();
+    sorted.sort_by_key(|row| {
+        let key = &row["cell"];
+        (
+            key["task_id"].as_str(),
+            key["arm_id"].as_str(),
+            key["repetition"].as_u64(),
+        )
+    });
+    let mut reasons = vec!["synthetic", "one_family"];
+    if incomplete {
+        reasons.push("missing_grade");
+    }
+    if unmatched {
+        reasons.push("drift");
+    }
+    let classification = if unmatched {
+        "unmatched"
+    } else if incomplete {
+        "incomplete"
+    } else {
+        "descriptive"
+    };
+    Ok(
+        json!({"schema_version":"1.0","kind":"report","evaluation_exit_code":if incomplete {3}else{0},
+        "report_id":namespace.report(),"run_id":design.run["run_id"],"plan_digest":design.run["plan_digest"],
+        "cell_set_digest":digest(&json!(sorted)),"reducer":"paired-1","baseline":ARMS[0],"treatment":ARMS[1],
+        "arms":arms,"delta_ppm":comparison.delta_ppm,"lower_ppm":comparison.lower_ppm,"upper_ppm":comparison.upper_ppm,
+        "classification":classification,"reason_codes":reasons}),
+    )
+}
+
+#[cfg(test)]
+mod tests;

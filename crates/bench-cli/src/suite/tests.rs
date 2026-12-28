@@ -4,7 +4,7 @@ use modernflowbench_core::suite::{
     Draft,
     fixture::{Fixture, Parcel, SEED, request},
 };
-use rustix::fs::{fchmod, mkdirat};
+use rustix::fs::{FlockOperation, fchmod, flock, mkdirat};
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::symlink,
@@ -389,6 +389,8 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
                 fs::create_dir_all(top(trial).join(name)).unwrap();
                 fs::write(top(trial).join(name).join("file"), "").unwrap();
             }
+            // Not even its owner can look into this one.
+            fs::set_permissions(top(trial).join("1"), Permissions::from_mode(0o000)).unwrap();
             let mut last = File::open(trial.home()).unwrap();
             for _ in 0..20 {
                 let name = "deep".repeat(60);
@@ -411,6 +413,8 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
         // A crash leaves its copies behind. The next owner deletes them.
         let crashed = store.copy(&current).unwrap();
         nest(&crashed);
+        // The system releases the locks of a process that is gone.
+        flock(crashed.trial.folder.folder(), FlockOperation::Unlock).unwrap();
         std::mem::forget(crashed);
         assert_eq!(fs::read_dir(&copies).unwrap().count(), 1);
         drop(store);
@@ -533,6 +537,28 @@ fn a_store_only_deletes_its_own_trials() {
     assert_eq!(first.copy(start).err(), blocked);
     untouched();
     assert_eq!(second.copy(start).err(), Some(Error::Storage));
+    drop(first);
+
+    // Nor does opening a store again delete a running trial, at any depth.
+    fs::rename(&mine, &theirs).unwrap();
+    let nested = mine.join("1/2");
+    fs::create_dir_all(&nested).unwrap();
+    fs::set_permissions(&mine, Permissions::from_mode(0o700)).unwrap();
+    for place in [nested.join("0"), mine.join("0")] {
+        fs::rename(theirs.join("0"), &place).unwrap();
+        let first = Store::open(&here).unwrap();
+        assert_eq!(first.tidy().err(), blocked);
+        untouched();
+        let now = fs::canonicalize(top(&others[0])).unwrap();
+        fs::rename(now, theirs.join("0")).unwrap();
+    }
+    // It does as soon as the trial is over.
+    fs::rename(theirs.join("0"), mine.join("0")).unwrap();
+    let first = Store::open(&here).unwrap();
+    assert_eq!(first.tidy().err(), blocked);
+    drop(others);
+    assert_eq!(first.tidy(), Ok(()));
+    assert!(empty(&mine));
 }
 
 #[test]

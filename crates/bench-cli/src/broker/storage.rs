@@ -5,7 +5,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use rustix::fs::{FlockOperation, flock};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{self, Write},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -31,6 +31,12 @@ pub(crate) struct DirectoryLock {
 }
 
 impl DirectoryLock {
+    /// Fails with `WouldBlock` while someone else has locked this folder.
+    pub(crate) fn new(handle: File) -> io::Result<Self> {
+        flock(&handle, FlockOperation::NonBlockingLockExclusive)?;
+        let owner = std::process::id();
+        Ok(Self { handle, owner })
+    }
     /// Leads to the locked folder itself, even after it was renamed. Works in
     /// this process only, and only while the lock exists.
     pub(crate) fn path(&self) -> PathBuf {
@@ -74,14 +80,9 @@ pub(crate) fn lock(dir: &Path) -> Result<DirectoryLock> {
             return Err(Error::Storage);
         }
     }
-    let handle = File::open(dir)?;
-    flock(&handle, FlockOperation::NonBlockingLockExclusive).map_err(|e| match e {
-        rustix::io::Errno::AGAIN => Error::Busy,
+    DirectoryLock::new(File::open(dir)?).map_err(|error| match error.kind() {
+        io::ErrorKind::WouldBlock => Error::Busy,
         _ => Error::Storage,
-    })?;
-    Ok(DirectoryLock {
-        handle,
-        owner: std::process::id(),
     })
 }
 

@@ -178,7 +178,7 @@ impl Store {
     /// Try again to delete what earlier trials left, and report what remains.
     /// Dropping a trial cannot report a failure, so call this after the last.
     pub fn tidy(&self) -> Result<()> {
-        self.stayed()?;
+        self.ready()?;
         self.copies().map(drop)
     }
     /// Working space without anything that earlier trials left. Current ones
@@ -213,7 +213,7 @@ impl Store {
     }
     /// SQLite looks for its journal at the old path. Another store may be there
     /// by now, so nothing works until this one is opened again.
-    fn stayed(&self) -> Result<()> {
+    fn ready(&self) -> Result<()> {
         let stayed = is_at(self.lock.folder(), &self.dir);
         stayed.then_some(()).ok_or(Error::Storage)
     }
@@ -225,7 +225,7 @@ impl Store {
         self.save("plan", plan.draft().digest(), &plan.objects())
     }
     fn save(&mut self, kind: &str, id: &str, objects: &Objects) -> Result<()> {
-        self.stayed()?;
+        self.ready()?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -250,7 +250,7 @@ impl Store {
 
     /// Rebuild a saved suite. Every byte is checked against `digest`.
     pub fn suite(&self, digest: &str) -> Result<Suite> {
-        self.stayed()?;
+        self.ready()?;
         if !known(&self.db, "suite", digest)? {
             return Err(Error::Unknown);
         }
@@ -258,7 +258,7 @@ impl Store {
     }
     /// Rebuild a saved plan. Every byte is checked against `digest`.
     pub fn plan(&self, digest: &str) -> Result<Locked> {
-        self.stayed()?;
+        self.ready()?;
         if !known(&self.db, "plan", digest)? {
             return Err(Error::Unknown);
         }
@@ -273,14 +273,15 @@ impl Store {
     /// Write a separate, writable copy of what an arm starts with. Nothing in
     /// it is shared with the store or with another copy.
     pub fn copy(&self, start: &Start) -> Result<TrialFiles<'_>> {
-        self.stayed()?;
+        self.ready()?;
         let copies = self.copies()?;
         let name = self.next.replace(self.next.get() + 1).to_string();
         let path = copies.path().join(&name);
         folder(&path)?;
-        let folder = unlock(CWD, &path)?.ok_or(Error::Storage)?.into();
+        let folder = unlock(copies.folder(), &name)?.ok_or(Error::Storage)?;
+        let path = folder.path();
+        let folder = Rc::new(folder);
         let trial = Trial { name, folder };
-        let path = PathBuf::from(format!("/proc/self/fd/{}", trial.folder.as_raw_fd()));
         // Dropping `copy` on an error deletes whatever was written.
         let copy = TrialFiles {
             trial,
@@ -328,6 +329,8 @@ fn folder(path: &Path) -> io::Result<()> {
 /// read-only, or nested so deeply that `fs::remove_dir_all` would run out of
 /// stack. Move every nested folder to the top before emptying it. Then paths
 /// stay short, nothing recurses and only a few descriptors are open at a time.
+/// Running trials and open stores have locked their folders. If one of them was
+/// moved in here, this fails and leaves it alone.
 fn empty(root: &File) -> io::Result<()> {
     root.set_permissions(Permissions::from_mode(0o700))?;
     let mut next = 0_u64;
@@ -340,15 +343,16 @@ fn empty(root: &File) -> io::Result<()> {
                 unlinkat(root, &name, AtFlags::empty())?;
                 continue;
             };
-            for name in names(&folder)? {
+            let folder = folder.folder();
+            for name in names(folder)? {
                 let name = name?;
-                if unlock(&folder, &name)?.is_none() {
-                    unlinkat(&folder, &name, AtFlags::empty())?;
+                if unlock(folder, &name)?.is_none() {
+                    unlinkat(folder, &name, AtFlags::empty())?;
                     continue;
                 }
                 loop {
                     next += 1;
-                    match renameat(&folder, &name, root, next.to_string()) {
+                    match renameat(folder, &name, root, next.to_string()) {
                         // Something else has this name already.
                         Err(Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR) => (),
                         result => break result?,
@@ -368,17 +372,26 @@ fn names(folder: &File) -> io::Result<impl Iterator<Item = io::Result<CString>>>
     Ok(names.filter(|name| !matches!(name, Ok(name) if [c".", c".."].contains(&&**name))))
 }
 
-/// Open a folder and allow its owner to change it. Links are not followed.
+/// Lock a folder and allow its owner to change it. Links are not followed.
 /// Returns `None` for anything that is not a folder.
-fn unlock(at: impl AsFd, name: impl Arg) -> io::Result<Option<File>> {
+fn unlock(at: impl AsFd, name: impl Arg) -> io::Result<Option<DirectoryLock>> {
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let handle = match openat(at, name, flags, Mode::empty()) {
         Err(Errno::NOTDIR | Errno::LOOP) => return Ok(None),
         handle => handle?,
     };
     let path = format!("/proc/self/fd/{}", handle.as_raw_fd());
-    fs::set_permissions(&path, Permissions::from_mode(0o700))?;
-    File::open(path).map(Some)
+    let open = Permissions::from_mode(0o700);
+    let folder = match File::open(&path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            fs::set_permissions(&path, open.clone())?;
+            File::open(path)?
+        }
+        folder => folder?,
+    };
+    let folder = DirectoryLock::new(folder)?;
+    folder.folder().set_permissions(open)?;
+    Ok(Some(folder))
 }
 
 /// Tree paths cannot leave `root`, and `create_new` never follows a link.
@@ -396,18 +409,19 @@ fn write(root: &Path, tree: &Tree) -> io::Result<()> {
     Ok(())
 }
 
-/// The folder of one trial. The handle leads to it, whatever has its name.
+/// The folder of one trial. The lock leads to it, whatever has its name, and
+/// keeps every store from deleting it.
 #[derive(Clone)]
 struct Trial {
     name: String,
-    folder: Rc<File>,
+    folder: Rc<DirectoryLock>,
 }
 
 impl Trial {
     fn delete(&self, copies: &DirectoryLock) -> io::Result<()> {
-        empty(&self.folder)?;
+        empty(self.folder.folder())?;
         let path = copies.path().join(&self.name);
-        if is_at(&self.folder, &path) {
+        if is_at(self.folder.folder(), &path) {
             return fs::remove_dir(path);
         }
         // Something else in its place does not belong to this trial.

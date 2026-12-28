@@ -218,9 +218,10 @@ impl Store {
         }
         Ok(Locked::reopen(digest, |id| self.object(id))?)
     }
+    /// SQLite reports the length without reading a damaged, huge object.
     fn object(&self, id: &str) -> Option<Vec<u8>> {
-        let sql = "SELECT bytes FROM object WHERE id=?";
-        let row = self.db.query_row(sql, [id], |row| row.get(0));
+        let sql = "SELECT bytes FROM object WHERE id=? AND length(bytes)<=?";
+        let row = self.db.query_row(sql, params![id, MAX_JSON], |r| r.get(0));
         row.optional().ok().flatten()
     }
 

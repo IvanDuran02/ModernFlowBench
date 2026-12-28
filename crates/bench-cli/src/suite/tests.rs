@@ -207,7 +207,7 @@ fn a_changed_store_is_refused() {
     let mut store = Store::open(&folder).unwrap();
     assert_eq!(
         store.plan(digest).err(),
-        Some(Error::Refused(Refusal::Blob(id)))
+        Some(Error::Refused(Refusal::Blob(id.clone())))
     );
     // Saving again must not claim success. It must not add anything either.
     let rows = || {
@@ -221,6 +221,13 @@ fn a_changed_store_is_refused() {
     }
     assert_eq!(rows(), before);
     drop(store);
+    // A huge object is not even read.
+    for (size, found) in [(MAX_JSON, true), (MAX_JSON + 1, false)] {
+        let huge = format!("UPDATE object SET bytes=zeroblob({size}) WHERE id='{id}'");
+        damage("object", &huge);
+        let store = Store::open(&folder).unwrap();
+        assert_eq!(store.object(&id).is_some(), found);
+    }
 
     // An unsupported database keeps its trial files as well.
     fs::write(folder.join("copies/kept"), "").unwrap();

@@ -40,10 +40,11 @@ pub enum Error {
 }
 
 pub struct Candidate(Value);
-pub struct Validated(Candidate, Vec<Value>);
+pub struct Validated(Candidate, Vec<Value>, Vec<Value>);
 pub struct Frozen {
     pack: Value,
     controls: Vec<Value>,
+    calibration: Vec<Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -315,6 +316,7 @@ impl Candidate {
         driver: impl Fn(&Value, &str) -> Result<Grade, Error>,
     ) -> Result<Validated, Error> {
         let mut controls = Vec::new();
+        let mut calibration = Vec::new();
         for case in ["noop", "reference", "partial", "alternative", "regression"] {
             let evidence = driver(&self.0, case)?.evidence();
             let repeat = driver(&self.0, case)?.evidence();
@@ -324,15 +326,20 @@ impl Candidate {
             }
             controls.push(json!({"control_id":case,"observed":evidence["status"],
                 "expected":expected["status"],"evidence_digest":digest(&evidence)}));
+            calibration.push(evidence);
         }
-        Ok(Validated(self, controls))
+        Ok(Validated(self, controls, calibration))
     }
 }
 
 impl Validated {
     pub fn freeze(self) -> Frozen {
-        let Validated(Candidate(pack), controls) = self;
-        Frozen { pack, controls }
+        let Validated(Candidate(pack), controls, calibration) = self;
+        Frozen {
+            pack,
+            controls,
+            calibration,
+        }
     }
 }
 
@@ -349,6 +356,9 @@ pub struct Collected<'a> {
 impl Frozen {
     pub fn pack(&self) -> &Value {
         &self.pack
+    }
+    pub fn calibration(&self) -> &[Value] {
+        &self.calibration
     }
     pub fn controls(&self) -> &[Value] {
         &self.controls

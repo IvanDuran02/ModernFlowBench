@@ -1,0 +1,37 @@
+name: Draft release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  draft:
+    name: Prepare checked source and specification archive
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Package a commit from main
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          git archive --format=zip --prefix=ModernFlowBench/ HEAD > ModernFlowBench.zip
+          sha256sum ModernFlowBench.zip > ModernFlowBench.zip.sha256
+      - name: Create a draft for maintainer review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+            --title "ModernFlowBench $GITHUB_REF_NAME" --generate-notes \
+            ModernFlowBench.zip ModernFlowBench.zip.sha256

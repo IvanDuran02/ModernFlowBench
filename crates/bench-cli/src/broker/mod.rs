@@ -372,12 +372,13 @@ impl Broker {
     }
     /// For the controller that exclusively holds the lease. Login changes
     /// revoke all leases even when no further inference request is made.
-    pub(crate) fn validate_login(&self, lease: &Lease) -> Result<()> {
+    pub(crate) fn validate_lease(&self, lease: &Lease) -> Result<()> {
         let s = self.state()?;
         if Some(lease.login) != s.login {
             return Err(Error::Revoked);
         }
-        s.check(lease.terms, 1)
+        s.check(lease.terms, 1)?;
+        s.store.validate_lease(lease, s.now())
     }
 
     pub fn revoke(&self, lease: &Lease) -> Result<()> {

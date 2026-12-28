@@ -11,6 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection.
 CASES = [
+    ("cli", "adapters/mod.rs", "!self.plan.threads.insert(thread.hex())", "false",
+     "failed_attempts_consume_their_thread"),
+    ("cli", "adapters/mod.rs", "if observation.is_err()", "if false",
+     "release_drift_blocks_plan_even_on_signout"),
     ("cli", "adapters/selection.rs", "self.challenge != challenge", "false",
      "precedence_binding_expiry_and_replay"),
     ("cli", "adapters/mod.rs", "evidence.fresh != Support::Supported", "false",

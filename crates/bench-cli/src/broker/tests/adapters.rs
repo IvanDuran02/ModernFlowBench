@@ -64,6 +64,15 @@ fn inputs(adapter: Adapter) -> (Preset, Installation, Connection, Requirement) {
     )
 }
 
+fn sign_in(b: &Broker, t: Terms) {
+    b.sign_in(Session {
+        expires_boot_ms: t.deadline_boot_ms,
+        guaranteed_through_ms: t.settle_by_boot_ms,
+        ..session(t)
+    })
+    .unwrap();
+}
+
 fn prepare(adapter: Adapter) -> (Scratch, Broker, Plan, Terms, Observation) {
     let (p, i, c, r) = inputs(adapter);
     let plan = Plan::negotiate(p, i, c, r, &[]).unwrap();
@@ -74,12 +83,7 @@ fn prepare(adapter: Adapter) -> (Scratch, Broker, Plan, Terms, Observation) {
     t.settle_by_boot_ms = t.deadline_boot_ms + 1000;
     let dir = Scratch::new();
     let b = Broker::create(&dir.0, id(0)).unwrap();
-    b.sign_in(Session {
-        expires_boot_ms: t.deadline_boot_ms,
-        guaranteed_through_ms: t.settle_by_boot_ms,
-        ..session(t)
-    })
-    .unwrap();
+    sign_in(&b, t);
     let e = Observation {
         scope: t.scope,
         binary: plan.installation().binary,
@@ -125,29 +129,43 @@ fn capability_and_binding_refusals_precede_dispatch() {
         Err(Failure::Unsupported)
     ));
     let (_dir, b, mut p, t, mut e) = prepare(Adapter::Codex0180);
-    let mut denied = |ev: &Observation| {
-        assert!(
-            p.start(&b, t, b.approve(t, true, true).unwrap(), ev)
-                .is_err()
-        )
+    let mut denied = |ev: &Observation, expected| {
+        assert_eq!(
+            p.start(&b, t, b.approve(t, true, true).unwrap(), ev).err(),
+            Some(expected)
+        );
     };
     e.fresh = Support::Unknown;
-    denied(&e);
+    denied(&e, Failure::Unverified);
     e.fresh = Support::Supported;
     e.auth = Support::Unknown;
-    denied(&e);
+    denied(&e, Failure::Unverified);
     e.auth = Support::Supported;
     e.confined = Support::Unsupported;
-    denied(&e);
+    denied(&e, Failure::Unverified);
     e.confined = Support::Supported;
     e.binary = id(31);
-    denied(&e);
+    denied(&e, Failure::Mismatch);
     e.binary = pinned();
     e.release = None;
-    denied(&e);
+    denied(&e, Failure::Unverified);
     e.release = Some(id(14));
+    e.scope.principal = id(41);
+    denied(&e, Failure::Mismatch);
+    e.scope = t.scope;
+    e.scope.route.destination = id(42);
+    denied(&e, Failure::Mismatch);
+    e.scope = t.scope;
     e.controls = None;
-    denied(&e);
+    denied(&e, Failure::Unverified);
+    let mut wrong = t;
+    wrong.scope.principal = id(43);
+    e.scope = wrong.scope;
+    assert_eq!(
+        p.start(&b, wrong, b.approve(wrong, true, true).unwrap(), &e)
+            .err(),
+        Some(Failure::Mismatch)
+    );
     assert_eq!(b.calls(), Ok(0));
     assert!(b.journal(None).unwrap().is_empty());
 }
@@ -315,7 +333,7 @@ fn cancellation_and_revocation_fence_launch_and_completion() {
     let (mut a, _) = begin(&mut p, &b, t, &e);
     a.stop().unwrap();
     assert_eq!(a.infer(&e, id(1), 3, LOST), Err(Failure::Stopped));
-    drop(a);
+    assert_eq!(a.finish(&e, TRACE.as_bytes()).err(), Some(Failure::Stopped));
     t.scope.attempt = id(33);
     e.scope = t.scope;
     let (mut a, _) = begin(&mut p, &b, t, &e);
@@ -337,4 +355,147 @@ fn cancellation_and_revocation_fence_launch_and_completion() {
         Err(Failure::Broker(super::Error::Revoked))
     ));
     assert_eq!(b.calls(), Ok(0));
+}
+
+#[test]
+fn unsupported_controls_and_provider_substitution_are_refused() {
+    let (p, i, mut c, r) = inputs(Adapter::Codex0180);
+    c.provider = id(66);
+    assert_eq!(
+        Plan::negotiate(p, i, c, r, &[]).err(),
+        Some(Failure::Mismatch)
+    );
+    for tier in [false, true] {
+        let (p, i, c, r) = inputs(Adapter::Codex0180);
+        let mut d = p.requested().clone();
+        if tier {
+            d.tier = Some("priority".into());
+        } else {
+            d.effort = None;
+        }
+        let challenge = Challenge {
+            owner: Owner {
+                principal: id(1),
+                project: id(19),
+            },
+            nonce: id(32),
+        };
+        let choice = resolve(challenge, Some(d), None, &[], |_, _| panic!()).unwrap();
+        assert_eq!(
+            Plan::negotiate(choice, i, c, r, &[]).err(),
+            Some(Failure::Unsupported)
+        );
+    }
+}
+
+#[test]
+fn failed_attempts_consume_their_thread() {
+    let clean = TRACE
+        .lines()
+        .filter(|s| !s.contains("warning"))
+        .map(|s| format!("{s}\n"))
+        .collect::<String>();
+    for lost in [false, true] {
+        let (_dir, b, mut p, mut t, mut e) = prepare(Adapter::Codex0180);
+        let (mut a, _) = begin(&mut p, &b, t, &e);
+        let expected = if lost {
+            assert_eq!(
+                a.infer(&e, id(1), 3, LOST),
+                Err(Failure::Broker(super::Error::Uncertain))
+            );
+            Failure::Stopped
+        } else {
+            a.infer(&e, id(1), 3, demand(1, 1)).unwrap();
+            b.sign_out().unwrap();
+            Failure::Broker(super::Error::Revoked)
+        };
+        assert_eq!(a.finish(&e, clean.as_bytes()).err(), Some(expected));
+        if !lost {
+            sign_in(&b, t);
+        }
+        t.scope.attempt = id(77);
+        e.scope = t.scope;
+        let (mut a, _) = begin(&mut p, &b, t, &e);
+        a.infer(&e, id(2), 3, demand(2, 1)).unwrap();
+        assert_eq!(
+            a.finish(&e, clean.as_bytes()).err(),
+            Some(Failure::Mismatch)
+        );
+    }
+}
+
+#[test]
+fn missing_or_malformed_codex_trace_prevents_next_launch() {
+    for malformed in [false, true] {
+        let (_dir, b, mut p, mut t, mut e) = prepare(Adapter::Codex0180);
+        let (mut a, _) = begin(&mut p, &b, t, &e);
+        a.infer(&e, id(1), 3, demand(1, 1)).unwrap();
+        if malformed {
+            assert_eq!(
+                a.finish(&e, TRACE.trim_end().as_bytes()).err(),
+                Some(Failure::Protocol)
+            );
+        } else {
+            drop(a);
+        }
+        t.scope.attempt = id(77);
+        e.scope = t.scope;
+        assert_eq!(
+            p.start(&b, t, b.approve(t, true, true).unwrap(), &e).err(),
+            Some(Failure::Stopped)
+        );
+        assert_eq!(b.calls(), Ok(1));
+    }
+}
+
+#[test]
+fn release_drift_blocks_plan_even_on_signout() {
+    for revoked in [false, true] {
+        let (_dir, b, mut p, mut t, mut e) = prepare(Adapter::Codex0180);
+        let (mut a, _) = begin(&mut p, &b, t, &e);
+        a.infer(&e, id(1), 3, demand(1, 1)).unwrap();
+        e.release = Some(id(66));
+        let expected = if revoked {
+            b.sign_out().unwrap();
+            Failure::Broker(super::Error::Revoked)
+        } else {
+            Failure::Mismatch
+        };
+        assert_eq!(a.finish(&e, TRACE.as_bytes()).err(), Some(expected));
+        if revoked {
+            sign_in(&b, t);
+        }
+        t.scope.attempt = id(77);
+        e.scope = t.scope;
+        e.release = Some(id(14));
+        assert_eq!(
+            p.start(&b, t, b.approve(t, true, true).unwrap(), &e).err(),
+            Some(Failure::Stopped)
+        );
+    }
+}
+
+#[test]
+fn timeout_and_disputed_charges_prevent_completion() {
+    let (_dir, b, mut p, t, e) = prepare(Adapter::Codex0180);
+    let (mut a, _) = begin(&mut p, &b, t, &e);
+    a.elapse_timeout();
+    assert_eq!(
+        a.infer(&e, id(1), 3, LOST),
+        Err(Failure::Broker(super::Error::Expired))
+    );
+    assert_eq!(b.calls(), Ok(0));
+
+    let (_dir, b, mut p, t, e) = prepare(Adapter::Codex0180);
+    let (mut a, _) = begin(&mut p, &b, t, &e);
+    a.infer(&e, id(1), 3, demand(1, 1)).unwrap();
+    assert_eq!(
+        b.reconcile(evidence(request(t, 1, 3), 1, Charge::Billed(2))),
+        Err(super::Error::Quarantined)
+    );
+    assert_eq!(
+        a.finish(&e, TRACE.as_bytes()).err(),
+        Some(Failure::Broker(super::Error::Quarantined))
+    );
+    assert_eq!(b.calls(), Ok(1));
 }

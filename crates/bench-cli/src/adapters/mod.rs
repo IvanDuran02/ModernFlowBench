@@ -104,6 +104,7 @@ pub struct Plan {
     route: Route,
     threads: BTreeSet<String>,
     blocked: bool,
+    awaiting_trace: bool,
 }
 
 impl Plan {
@@ -163,6 +164,7 @@ impl Plan {
             route,
             threads: BTreeSet::new(),
             blocked: false,
+            awaiting_trace: false,
         })
     }
 
@@ -185,7 +187,7 @@ impl Plan {
         consent: Consent,
         evidence: &Observation,
     ) -> Result<Attempt<'a>> {
-        if self.blocked {
+        if self.blocked || self.awaiting_trace {
             return Err(Error::Stopped);
         }
         let scope = terms.scope;
@@ -331,24 +333,37 @@ impl Attempt<'_> {
             self.stop()?;
             return Err(error);
         }
-        self.launch.take().ok_or(Error::AlreadyIssued)
+        let launch = self.launch.take().ok_or(Error::AlreadyIssued)?;
+        // A dropped attempt or an unparseable trace cannot establish which
+        // thread was used. Keep the plan closed until a trace is accounted for.
+        self.plan.awaiting_trace = self.plan.install.adapter == Adapter::Codex0180;
+        Ok(launch)
     }
 
     fn check(&mut self, evidence: &Observation) -> Result<()> {
+        // Remember drift even if a concurrent revocation or expiry takes
+        // precedence as the reason this operation failed.
+        let observation = self.plan.check(self.terms.scope, evidence).and_then(|()| {
+            if evidence.release != self.release {
+                Err(Error::Mismatch)
+            } else {
+                Ok(())
+            }
+        });
+        if observation.is_err() {
+            self.plan.blocked = true;
+        }
         let lease = self.lease.as_ref().ok_or(Error::Stopped)?;
         if boot_ms() >= self.expires {
             return Err(Error::Broker(broker::Error::Expired));
         }
-        self.broker.validate_login(lease)?;
-        if let Err(err) = self.plan.check(self.terms.scope, evidence) {
-            self.plan.blocked = true;
-            return Err(err);
-        }
-        if evidence.release != self.release {
-            self.plan.blocked = true;
-            return Err(Error::Mismatch);
-        }
-        Ok(())
+        self.broker.validate_lease(lease)?;
+        observation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn elapse_timeout(&mut self) {
+        self.expires -= Launch::TIMEOUT_MS as i64;
     }
 
     pub fn infer(
@@ -387,20 +402,30 @@ impl Attempt<'_> {
     }
 
     fn complete(&mut self, evidence: &Observation, frame: &[u8]) -> Result<(Output, Identity)> {
+        // Even revoked or failed attempts consume their observed thread.
+        // Decode first but preserve the original failure for the caller.
+        let decoded = match self.plan.install.adapter {
+            Adapter::GenericV1 => wire::generic(&self.session, frame),
+            Adapter::Codex0180 => wire::codex(frame),
+        };
+        let mut reused = false;
+        if let Ok(Output {
+            thread: Some(thread),
+            ..
+        }) = &decoded
+        {
+            self.plan.awaiting_trace = false;
+            reused = !self.plan.threads.insert(thread.hex());
+            self.plan.blocked |= reused;
+        }
         self.check(evidence)?;
         if self.calls == 0 {
             return Err(Error::Protocol);
         }
-        let output = match self.plan.install.adapter {
-            Adapter::GenericV1 => wire::generic(&self.session, frame)?,
-            Adapter::Codex0180 => wire::codex(frame)?,
-        };
-        if let Some(thread) = output.thread
-            && !self.plan.threads.insert(thread.hex())
-        {
-            self.plan.blocked = true;
+        if reused {
             return Err(Error::Mismatch);
         }
+        let output = decoded?;
         let identity = match self.plan.requirement {
             Requirement::ExactRelease(release) if !output.metadata_warning => {
                 Identity::SyntheticRelease(release)

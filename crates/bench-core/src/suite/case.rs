@@ -27,7 +27,7 @@ pub(super) fn leak<'a>(
             .any(|w| w.starts_with(CANARY.as_bytes()) && markers.iter().any(|m| m.as_bytes() == w))
     };
     visible
-        .find(|(_, bytes)| marked(bytes))
+        .find(|(place, bytes)| marked(place.as_bytes()) || marked(bytes))
         .map(|(place, _)| place.to_owned())
 }
 
@@ -299,7 +299,8 @@ impl Case {
         let mut rows = Vec::new();
         for control in &self.controls {
             let tree = control.patch.apply(base)?;
-            let seen: Runs = [(); 2].map(|()| session.observe(base, &tree, &queries, seed));
+            let mut run = || session.observe(base, &tree, &queries, seed);
+            let seen: Runs = [run()?, run()?];
             let evidence = objects.keep(&json!({"format":"control-evidence-1",
                 "candidate_id":self.id,"control_id":control.id,"seed":seed,
                 "driver_digest":session.driver.identity(),"tree_digest":tree.digest(),"runs":seen}));

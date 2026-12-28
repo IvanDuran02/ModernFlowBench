@@ -42,11 +42,8 @@ impl Environment {
     ) -> Result<Self> {
         stamp.check()?;
         let identity = Sha::try_from(driver.identity())?;
-        let mut session = Session {
-            driver,
-            calls: Vec::new(),
-        };
-        let runs = [0; 2].map(|seed| session.call(&tree, &[], seed));
+        let mut session = Session::new(driver);
+        let runs = [session.call(&tree, &[], 0)?, session.call(&tree, &[], 0)?];
         if runs.iter().any(|run| *run != Observation::Answers(vec![])) {
             return Err(Refusal::Unhealthy);
         }
@@ -196,10 +193,8 @@ impl Cases {
         if seed > SAFE {
             return Err(Refusal::Limit("seed"));
         }
-        let mut session = Session {
-            driver,
-            calls: env.calls,
-        };
+        let mut session = Session::new(driver);
+        session.calls = env.calls;
         let candidates = self.cases.iter().map(|case| case.record.clone()).collect();
         let mut entries = Vec::new();
         let mut rejected = Vec::new();

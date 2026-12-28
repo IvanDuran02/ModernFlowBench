@@ -1,5 +1,5 @@
 //! The boundary between deterministic planning and whatever builds a project.
-use super::{inventory::digest, tree::Tree};
+use super::{Refusal, Result, inventory::digest, strict::MAX_JSON, tree::Tree};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::slice;
@@ -52,10 +52,25 @@ fn request(tree: &Tree, queries: &[Query<'_>], seed: u64) -> String {
 pub(super) struct Session<'a> {
     pub(super) driver: &'a mut dyn Driver,
     pub(super) calls: Vec<Call>,
+    /// Bytes of all recorded answers.
+    size: usize,
 }
 
-impl Session<'_> {
-    pub(super) fn call(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+impl<'a> Session<'a> {
+    pub(super) fn new(driver: &'a mut dyn Driver) -> Self {
+        Self {
+            driver,
+            calls: Vec::new(),
+            size: 0,
+        }
+    }
+
+    pub(super) fn call(
+        &mut self,
+        tree: &Tree,
+        queries: &[Query<'_>],
+        seed: u64,
+    ) -> Result<Observation> {
         let mut seen = self.driver.observe(tree, queries, seed);
         if let Observation::Answers(answers) = &seen {
             // A missing, repeated, extra or reordered check is a driver fault.
@@ -63,15 +78,21 @@ impl Session<'_> {
                 && answers.iter().zip(queries).all(|((id, answer), query)| {
                     id == query.check_id && answer.as_ref().is_none_or(|a| a.len() <= MAX_TEXT)
                 });
+            let texts = answers.iter().filter_map(|(_, answer)| answer.as_ref());
+            self.size += texts.map(String::len).sum::<usize>();
             if !complete {
                 seen = Observation::Lost;
             }
+        }
+        // A project that floods every answer must not fill the memory first.
+        if self.size > MAX_JSON {
+            return Err(Refusal::Limit("answers"));
         }
         self.calls.push(Call {
             request_digest: request(tree, queries, seed),
             seen: seen.clone(),
         });
-        seen
+        Ok(seen)
     }
 
     /// A dead toolchain also reports a broken build. The unchanged project is
@@ -82,14 +103,14 @@ impl Session<'_> {
         tree: &Tree,
         queries: &[Query<'_>],
         seed: u64,
-    ) -> Observation {
-        let seen = self.call(tree, queries, seed);
+    ) -> Result<Observation> {
+        let seen = self.call(tree, queries, seed)?;
         if seen == Observation::Broken
-            && (tree == base || !matches!(self.call(base, queries, seed), Observation::Answers(_)))
+            && (tree == base || !matches!(self.call(base, queries, seed)?, Observation::Answers(_)))
         {
-            return Observation::Lost;
+            return Ok(Observation::Lost);
         }
-        seen
+        Ok(seen)
     }
 }
 

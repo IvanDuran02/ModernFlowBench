@@ -220,6 +220,48 @@ fn driver_faults_never_become_evidence() {
     }
 }
 
+/// The heavy case under `count` different names.
+fn repeated(count: usize) -> Fixture {
+    let mut fixture = alone("heavy");
+    let case = fixture.0["cases"][0].clone();
+    let cases = (0..count).map(|n| {
+        let mut case = case.clone();
+        case["candidate"]["candidate_id"] = json!(format!("candidate_{n}"));
+        case["candidate"]["task_id"] = json!(format!("task_{n}"));
+        for part in ["oracle", "solutions"] {
+            case[part]["canary"] = json!(format!("mfb-canary-{n:032}"));
+        }
+        case
+    });
+    fixture.0["cases"] = cases.collect();
+    fixture
+}
+
+#[test]
+fn a_flood_of_answers_stops_before_it_fills_the_memory() {
+    let fixture = repeated(100);
+    let flood = |_, seen| match seen {
+        Observation::Answers(answers) => {
+            let long = |(id, _)| (id, Some("9".repeat(64 << 10)));
+            Observation::Answers(answers.into_iter().map(long).collect())
+        }
+        seen => seen,
+    };
+    let mut driver = Faulty(0, flood);
+    let cases = fixture.import(&mut driver).unwrap();
+    let found = cases.validate(&mut driver, SEED);
+    assert_eq!(found.err(), Some(Refusal::Limit("answers")));
+    // Every call answers five questions, so 32 MiB are full after 102 calls.
+    assert_eq!(driver.0, 2 + 103);
+
+    let suite = fixture.suite(&mut Parcel).unwrap();
+    let components = fixture.0["components"].to_string();
+    let mut driver = Faulty(0, flood);
+    let found = suite.propose(components.as_bytes(), request(), &mut driver);
+    assert_eq!(found.err(), Some(Refusal::Limit("answers")));
+    assert_eq!(driver.0, 103);
+}
+
 #[test]
 fn evidence_from_another_driver_is_refused() {
     struct Other;
@@ -349,6 +391,10 @@ fn imports_bind_every_byte_and_identifier() {
         import(&fixture),
         Some(Refusal::Leak("docs/notes.md".into()))
     );
+    let mut fixture = Fixture::load();
+    let name = format!("docs/{marker}");
+    fixture.0["project"][&name] = json!("");
+    assert_eq!(import(&fixture), Some(Refusal::Leak(name)));
 
     // The bytes behind each digest are checked, and so is their absence.
     let (manifest, blobs) = Fixture::load().manifest();
@@ -940,18 +986,7 @@ fn settings_outside_the_contract_are_refused() {
 
 #[test]
 fn a_matrix_larger_than_the_contract_is_refused_before_any_preflight() {
-    let mut fixture = alone("heavy");
-    let case = fixture.0["cases"][0].clone();
-    let cases = (0..167).map(|n| {
-        let mut case = case.clone();
-        case["candidate"]["candidate_id"] = json!(format!("candidate_{n}"));
-        case["candidate"]["task_id"] = json!(format!("task_{n}"));
-        for part in ["oracle", "solutions"] {
-            case[part]["canary"] = json!(format!("mfb-canary-{n:032}"));
-        }
-        case
-    });
-    fixture.0["cases"] = cases.collect();
+    let fixture = repeated(167);
     let components = fixture.0["components"].to_string();
     let suite = fixture.suite(&mut Parcel).unwrap();
     let mut request = request();
@@ -985,18 +1020,23 @@ proptest! {
 
         let mut history = BTreeMap::<&str, Vec<Vec<&str>>>::new();
         for (round, cells) in (1..).zip(cells.chunks(tasks.len() * lanes)) {
-            let mut lead = 0_i32;
+            let mut leads = [0_i32; 3];
             for visit in cells.chunks(lanes) {
                 // The arms of one task run next to each other.
                 prop_assert!(visit.iter().all(|c| (&c.task_id, c.repetition) == (&visit[0].task_id, round)));
                 let visit: Vec<_> = visit.iter().map(|c| (&*c.task_id, &*c.arm_id)).collect();
                 let arms: Vec<_> = visit.iter().map(|(_, arm)| *arm).collect();
                 let place = |arm: &str| arms.iter().position(|a| *a == arm);
-                lead += if place("bare") < place("ordinary") { 1 } else { -1 };
+                let pairs = [("bare", "ordinary"), ("ordinary", "current"), ("current", "bare")];
+                for (lead, (a, b)) in leads.iter_mut().zip(pairs) {
+                    if let (Some(a), Some(b)) = (place(a), place(b)) {
+                        *lead += if a < b { 1 } else { -1 };
+                    }
+                }
                 history.entry(visit[0].0).or_default().push(arms);
             }
-            // Neither arm goes first in more than half of a round, plus one.
-            prop_assert!(lead.abs() <= 1);
+            // Of any two arms, each goes first equally often, give or take one.
+            prop_assert!(leads.iter().all(|lead| lead.abs() <= 1));
         }
         for orders in history.values() {
             for [first, second] in orders.as_chunks().0 {

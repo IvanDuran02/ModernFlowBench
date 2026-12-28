@@ -210,11 +210,11 @@ fn unfit<'a>(
     for arm in arms {
         // Excluding a task needs proof as well: the same result twice.
         let mut differs = |tree: &Tree, expected: &Observation| {
-            let seen = session.observe(base, tree, &queries, seed);
+            let seen = session.observe(base, tree, &queries, seed)?;
             if seen == *expected {
                 return Ok(None);
             }
-            if seen == Observation::Lost || session.observe(base, tree, &queries, seed) != seen {
+            if seen == Observation::Lost || session.observe(base, tree, &queries, seed)? != seen {
                 return Err(Refusal::Unverified(entry.case.task.to_string(), arm.id));
             }
             Ok(Some(seen))
@@ -282,10 +282,7 @@ impl Suite {
             return Err(Refusal::Limit("cells"));
         }
 
-        let mut session = Session {
-            driver,
-            calls: Vec::new(),
-        };
+        let mut session = Session::new(driver);
         let mut excluded = Vec::new();
         for entry in &self.entries {
             let managed = |path: &str| components.managed(path, &profiles);

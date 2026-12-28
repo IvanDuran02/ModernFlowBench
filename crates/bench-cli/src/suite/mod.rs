@@ -171,9 +171,9 @@ impl Store {
 
     /// Write a separate, writable copy of what an arm starts with. Nothing in
     /// it is shared with the store or with another copy.
-    pub fn copy(&self, start: &Start) -> Result<Copy<'_>> {
+    pub fn copy(&self, start: &Start) -> Result<TrialFiles<'_>> {
         let n = self.next.replace(self.next.get() + 1);
-        let copy = Copy {
+        let copy = TrialFiles {
             path: self.copies.join(n.to_string()),
             store: PhantomData,
         };
@@ -230,13 +230,13 @@ fn write(root: &Path, tree: &Tree) -> io::Result<()> {
 }
 
 /// Files for one trial. They are deleted when this is dropped.
-pub struct Copy<'a> {
+pub struct TrialFiles<'a> {
     path: PathBuf,
     // The lock of the store has to outlive its copies.
     store: PhantomData<&'a Store>,
 }
 
-impl Copy<'_> {
+impl TrialFiles<'_> {
     #[must_use]
     pub fn source(&self) -> PathBuf {
         self.path.join("source")
@@ -246,7 +246,7 @@ impl Copy<'_> {
         self.path.join("home")
     }
 }
-impl Drop for Copy<'_> {
+impl Drop for TrialFiles<'_> {
     fn drop(&mut self) {
         // The next owner of the store deletes anything that remains.
         let _ = fs::remove_dir_all(&self.path);

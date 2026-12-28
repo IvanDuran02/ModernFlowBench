@@ -371,7 +371,7 @@ fn isolated_cold_warm_build() {
         artifacts.push(isolated_build(&lease.snapshot));
         s.fence(&lease).unwrap();
         // Lab-only evidence. Never grant a worker receipt from this probe.
-        s.release(&lease.attempt, None).unwrap();
+        s.release(&lease.attempt, None, None).unwrap();
         assert_eq!(count(&s, "active"), 0);
     }
     assert_eq!(artifacts[0], artifacts[1]);
@@ -520,4 +520,296 @@ fn full_job_history_refuses_before_dispatch() {
     tx.commit().unwrap();
     assert_eq!(run(&mut s, job(2), false).err(), Some(Error::Storage));
     assert_eq!(count(&s, "dispatch"), 1);
+}
+
+#[test]
+fn local_completion_survives_a_concurrent_fork() {
+    let (dir, mut s) = setup();
+    let j = job(12);
+    let grant = s.approve(j, live(), true, true).unwrap();
+    let mut lease = s.reserve(&grant, live()).unwrap();
+    s.dispatch(&mut lease, j.limits, &mut live).unwrap();
+    // A child between fork and exec retains the same open description.
+    let inherited = lease.held.as_ref().unwrap().try_clone().unwrap();
+    let result = s.execute(&lease, j.limits, Load::default());
+    let receipt = s.finish_local(lease, result).unwrap();
+    assert!(s.verify(j, &receipt).unwrap());
+    assert_eq!(s.status(j.attempt).unwrap(), Some(Status::Finished));
+    assert_eq!(count(&s, "active"), 0);
+    assert!(!dir.0.join("snapshot.img").exists());
+    drop(inherited);
+}
+
+#[test]
+fn surviving_runtime_holds_slot_across_coordinator_loss() {
+    let (dir, mut s) = setup();
+    let j = job(33);
+    let grant = s.approve(j, live(), true, true).unwrap();
+    let lease = s.reserve(&grant, live()).unwrap();
+    s.allocate(&lease).unwrap();
+    let runtime = s.claim_image(&lease.attempt, false).unwrap().unwrap();
+    let inherited = runtime.try_clone().unwrap();
+    s.db.execute("INSERT INTO dispatch VALUES(?)", [&lease.attempt])
+        .unwrap();
+    drop(runtime);
+    assert_eq!(s.recover(), Err(Error::Busy));
+    assert_eq!(count(&s, "stopping"), 0);
+    assert_eq!(s.status(j.attempt).unwrap(), Some(Status::Held));
+    drop(s);
+    assert_eq!(Supervisor::resume(&dir.0, id(0)).err(), Some(Error::Busy));
+    assert!(dir.0.join("snapshot.img").is_file());
+    drop(inherited);
+    for _ in 0..2 {
+        let s = vm::retry_busy(|| Supervisor::resume(&dir.0, id(0))).unwrap();
+        assert_eq!(s.status(j.attempt).unwrap(), Some(Status::Abandoned));
+        assert_eq!(count(&s, "released"), 1);
+        assert_eq!(count(&s, "dispatch"), 1);
+        assert_eq!(count(&s, "capture"), 0);
+        assert!(!dir.0.join("snapshot.img").exists());
+    }
+}
+
+fn vm_capacity() -> Capacity {
+    Capacity {
+        available: vm::LIMITS,
+        ..live()
+    }
+}
+fn vm_job(n: u8, ms: i64) -> Job {
+    Job {
+        limits: vm::LIMITS,
+        deadline_boot_ms: boot_ms() + ms,
+        ..job(n)
+    }
+}
+fn installation() -> vm::Installation {
+    vm::Installation {
+        root: std::env::var_os("MFB_VM_ROOT")
+            .expect("trusted MFB_VM_ROOT")
+            .into(),
+        kernel: std::env::var_os("MFB_VM_KERNEL")
+            .expect("trusted MFB_VM_KERNEL")
+            .into(),
+    }
+}
+
+#[test]
+fn vm_lab_needs_explicit_approval_and_exact_outcomes() {
+    use vm::{Installation, Probe};
+    let (_d, s) = setup();
+    let lab = || Installation {
+        root: "/test".into(),
+        kernel: "/kernel".into(),
+    };
+    let j = vm_job(1, 10_000);
+    assert_eq!(
+        s.approve(j, vm_capacity(), true, true).err(),
+        Some(Error::Unsupported)
+    );
+    assert_eq!(
+        lab()
+            .approve(&s, j, vm_capacity(), Probe::Disk, false, true)
+            .err(),
+        Some(Error::Approval)
+    );
+    assert_eq!(
+        lab()
+            .approve(
+                &s,
+                vm_job(1, 30_000),
+                vm_capacity(),
+                Probe::Disk,
+                true,
+                true
+            )
+            .err(),
+        Some(Error::Expired)
+    );
+    let mut small = vm_capacity();
+    small.available.scratch_bytes -= 1;
+    assert_eq!(
+        lab().approve(&s, j, small, Probe::Disk, true, true).err(),
+        Some(Error::Insufficient(Pool::ScratchBytes, 1))
+    );
+    assert_eq!(count(&s, "dispatch"), 0);
+    for probe in [Probe::Disk, Probe::Inodes, Probe::Noise, Probe::Hang] {
+        for invalid in [
+            b"".as_slice(),
+            b"passed",
+            b"passed\npassed\n",
+            b"expired\nextra",
+        ] {
+            assert_eq!(probe.outcome(invalid), Err(Error::Invalid));
+        }
+    }
+    assert_eq!(Probe::Noise.outcome(b"passed\n"), Err(Error::Invalid));
+    assert_eq!(Probe::Disk.outcome(b"expired\n"), Err(Error::Invalid));
+}
+
+#[test]
+fn vm_timeout_and_busy_protocol_failure_preserve_the_slot() {
+    use vm::Failure;
+    for reason in [Failure::Timeout, Failure::Protocol] {
+        let (dir, mut s) = setup();
+        let j = vm_job(1, 10_000);
+        let grant = s
+            .approve_class(j, vm_capacity(), true, true, vm::LIMITS, 15_000)
+            .unwrap();
+        let mut lease = s.reserve(&grant, vm_capacity()).unwrap();
+        s.dispatch(&mut lease, vm::LIMITS, &mut vm_capacity)
+            .unwrap();
+        let mut runtime = lease.held.take();
+        let expected = if reason == Failure::Timeout {
+            // Even with no lock contention, timeout requires explicit recovery.
+            drop(runtime.take());
+            Error::Vm(reason)
+        } else {
+            Error::VmBusy(reason)
+        };
+        assert_eq!(s.finish_probe(lease, Err(Error::Vm(reason))), Err(expected));
+        assert_eq!(s.status(j.attempt).unwrap(), Some(Status::Held));
+        assert_eq!(count(&s, "stopping"), 0);
+        assert!(dir.0.join("snapshot.img").is_file());
+        drop(runtime);
+        vm::retry_busy(|| s.recover()).unwrap();
+        assert_eq!(s.status(j.attempt).unwrap(), Some(Status::Abandoned));
+        assert_eq!(count(&s, "released"), 1);
+        assert!(!dir.0.join("snapshot.img").exists());
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned KVM lab and a dedicated user systemd session"]
+fn vm_resource_probes() {
+    use vm::{Observation, Probe};
+    let (dir, mut s) = setup();
+    // A wrong digest must stop before boot and return only the fixed stage.
+    let mut wrong = installation();
+    wrong.kernel = wrong.root.join("usr/bin/busybox");
+    let refused = wrong
+        .approve(
+            &s,
+            vm_job(9, 10_000),
+            vm_capacity(),
+            Probe::Disk,
+            true,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        s.probe_vm(refused, vm_capacity),
+        Err(Error::Vm(vm::Failure::Installation))
+    );
+    assert_eq!(count(&s, "active"), 0);
+    assert!(!dir.0.join("snapshot.img").exists());
+    for (n, (probe, expected)) in [
+        (Probe::Disk, Observation::GuestQuota),
+        (Probe::Inodes, Observation::GuestQuota),
+        (Probe::Noise, Observation::OutputStopped),
+        (Probe::Hang, Observation::DeadlineStopped),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let j = vm_job(n as u8, if probe == Probe::Hang { 3000 } else { 12000 });
+        let a = installation()
+            .approve(&s, j, vm_capacity(), probe, true, n == 0)
+            .unwrap();
+        assert_eq!(s.probe_vm(a, vm_capacity), Ok(expected), "{probe:?}");
+        assert_eq!(s.status(j.attempt).unwrap(), Some(Status::Abandoned));
+        assert_eq!(count(&s, "active"), 0);
+        assert_eq!(count(&s, "capture"), 0);
+        assert!(!dir.0.join("snapshot.img").exists());
+    }
+}
+
+#[test]
+#[ignore = "kills a disposable coordinator after a pinned KVM guest is ready"]
+fn vm_outlives_controller_then_expires() {
+    use rustix::process::{Signal, getpid, kill_process};
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(path) = std::env::var_os("MFB_VM_CHILD_DIR") {
+        let mut s = Supervisor::create(Path::new(&path), id(0)).unwrap();
+        let j = vm_job(1, 6000);
+        s.vm_ready = Some(|launcher| {
+            use rustix::process::{Pid, kill_process_group};
+            let pid = launcher.id();
+            let client = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap();
+            let client: u32 = client.trim().parse().unwrap();
+            let stdin = std::path::PathBuf::from(format!("/proc/{client}/fd/0"));
+            assert!(stdin.is_file());
+            kill_process_group(Pid::from_child(launcher), Signal::KILL).unwrap();
+            assert_eq!(launcher.wait().unwrap().signal(), Some(9));
+            let until = boot_ms() + 500;
+            while stdin.try_exists().unwrap() && boot_ms() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!stdin.try_exists().unwrap());
+            kill_process(getpid(), Signal::KILL).unwrap();
+        });
+        let grant = installation()
+            .approve(&s, j, vm_capacity(), vm::Probe::Hang, true, true)
+            .unwrap();
+        panic!(
+            "monitor did not report ready: {:?}",
+            s.probe_vm(grant, vm_capacity)
+        );
+    }
+    let dir = Scratch::new();
+    let install = installation();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "supervisor::tests::vm_outlives_controller_then_expires",
+        ])
+        .env_clear()
+        .env("MFB_VM_ROOT", install.root)
+        .env("MFB_VM_KERNEL", install.kernel)
+        .env("MFB_VM_CHILD_DIR", &dir.0)
+        .status()
+        .unwrap();
+    assert_eq!(status.signal(), Some(9));
+    let db = crate::broker::storage::connect(&dir.0.join("supervisor.sqlite3")).unwrap();
+    let (nonce, deadline): (String, i64) = db
+        .query_row("SELECT nonce,deadline FROM active", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    drop(db);
+    let unit = format!("mfb-{nonce}.service");
+    let path = Command::new("/usr/bin/systemctl")
+        .args(["--user", "show", "-p", "ControlGroup", "--value", &unit])
+        .output()
+        .unwrap();
+    assert!(path.status.success());
+    let group = String::from_utf8(path.stdout).unwrap();
+    assert!(group.trim().ends_with(&unit));
+    let group = std::path::PathBuf::from(format!("/sys/fs/cgroup{}", group.trim()));
+    assert!(
+        fs::read_to_string(group.join("cgroup.procs"))
+            .unwrap()
+            .lines()
+            .count()
+            >= 2
+    );
+    // The launcher was reaped before the coordinator died. Only the
+    // independent service can still be protecting the image.
+    assert_eq!(Supervisor::resume(&dir.0, id(0)).err(), Some(Error::Busy));
+    assert!(dir.0.join("snapshot.img").is_file());
+    assert!(boot_ms() < deadline);
+    // Wait for the independent deadline, never send a stop command from the test.
+    while group.exists() && boot_ms() < deadline + 3000 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!group.try_exists().unwrap());
+    assert!(boot_ms() >= deadline);
+    for _ in 0..2 {
+        let s = vm::retry_busy(|| Supervisor::resume(&dir.0, id(0))).unwrap();
+        assert_eq!(s.status(id(1)).unwrap(), Some(Status::Abandoned));
+        assert_eq!(count(&s, "dispatch"), 1);
+        assert_eq!(count(&s, "released"), 1);
+        assert_eq!(count(&s, "capture"), 0);
+        assert!(!dir.0.join("snapshot.img").exists());
+    }
 }

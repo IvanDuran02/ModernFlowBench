@@ -1,8 +1,8 @@
 //! One sealed staging inode in the protected coordinator directory.
-//! No worker ever receives a path or handle into that directory.
+//! A trusted monitor can inherit the sealed file, never the directory.
 use super::*;
 use rusqlite::{OptionalExtension, params};
-use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, openat, unlinkat};
+use rustix::fs::{AtFlags, CWD, FlockOperation, Mode, OFlags, flock, linkat, openat, unlinkat};
 use std::{
     io::{Read, Write},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
@@ -129,8 +129,28 @@ impl Supervisor {
         Ok(Some(guard))
     }
 
-    pub(super) fn remove_image(&self, attempt: &str) -> Result<()> {
+    /// Lock the verified inode, never the path. The open description can be
+    /// inherited by the trusted runtime. Its last close releases the lock,
+    /// even when a controller exits without running destructors.
+    pub(super) fn claim_image(&self, attempt: &str, removing: bool) -> Result<Option<File>> {
+        let Some(guard) = self.verify_image(attempt, removing)? else {
+            return Ok(None);
+        };
+        let file = File::open(format!("/proc/self/fd/{}", guard.as_raw_fd()))?;
+        flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|err| match err {
+            rustix::io::Errno::AGAIN => Error::Busy,
+            _ => Error::Unsupported,
+        })?;
+        Ok(Some(file))
+    }
+
+    pub(super) fn remove_image(&self, attempt: &str, locked: Option<&File>) -> Result<()> {
         if let Some(guard) = self.verify_image(attempt, true)? {
+            let held = locked.ok_or(Error::Ownership)?.metadata()?;
+            let current = guard.metadata()?;
+            if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+                return Err(Error::Ownership);
+            }
             // The protected parent has one trusted writer under flock.
             unlinkat(&self.root, SLOT, AtFlags::empty()).map_err(|_| Error::Ownership)?;
             if guard.metadata()?.nlink() != 0 {

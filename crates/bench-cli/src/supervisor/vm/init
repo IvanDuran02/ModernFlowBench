@@ -1,0 +1,39 @@
+#!/bin/busybox sh
+# PID 1 in the fixed, networkless guest. Never run on the host.
+[ "$$" = 1 ] && [ "$mfb_vm" = yes ] || exit 2
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t devtmpfs dev /dev
+exec >/dev/console 2>&1
+trap 'poweroff -f' EXIT
+set -eu
+mount -t ext4 -o nodev,nosuid,noexec /dev/vda /job
+cd /job
+test ! -e prior-session
+echo marker >prior-session
+test "$(stat -f -c %c .)" = 1024
+test "$(stat -f -c %b .)" -le 8192
+echo "MFB ready"
+case "$probe" in
+    disk)
+        if dd if=/dev/zero of=burst bs=65536 count=600 2>/error; then exit 1; fi
+        grep -qi 'no space left' /error
+        test "$(stat -f -c %a .)" -lt 16
+        ;;
+    inodes)
+        n=0
+        while [ "$n" -lt 1100 ] && touch "file-$n" 2>/error; do n=$((n+1)); done
+        test "$(stat -f -c %d .)" = 0
+        ;;
+    noise)
+        dd if=/dev/zero bs=65536 count=2
+        exit 1
+        ;;
+    hang)
+        sleep 60
+        exit 1
+        ;;
+    *) exit 1 ;;
+esac
+sync
+echo "MFB passed $probe $(sha256sum /input | cut -d' ' -f1)"

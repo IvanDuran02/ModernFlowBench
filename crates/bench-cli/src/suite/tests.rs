@@ -39,6 +39,10 @@ fn files(root: &Path) -> BTreeMap<String, (u32, Vec<u8>)> {
     }
     found
 }
+/// The folder that holds everything of a trial.
+fn top<'a>(trial: &'a TrialFiles) -> &'a Path {
+    trial.source().parent().unwrap()
+}
 fn expected(tree: &Tree) -> BTreeMap<String, (u32, Vec<u8>)> {
     let row = |(path, file): (&String, &modernflowbench_core::suite::File)| {
         let mode = if file.exec() { 0o700 } else { 0o600 };
@@ -344,8 +348,8 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
         let plan = store.plan(digest).unwrap();
         let current = start(&plan, "portable_current");
         let trial = store.copy(&current).unwrap();
-        assert_eq!(files(&trial.source()), expected(&current.source), "{round}");
-        assert_eq!(files(&trial.home()), expected(&current.home));
+        assert_eq!(files(trial.source()), expected(&current.source), "{round}");
+        assert_eq!(files(trial.home()), expected(&current.home));
 
         // One trial changes its home and creates a file that bare must not see.
         fs::write(trial.home().join(".codex/AGENTS.md"), "seeded").unwrap();
@@ -356,13 +360,13 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
             let start = start(&plan, arm);
             let other = store.copy(&start).unwrap();
             assert_eq!(
-                files(&other.source()),
+                files(other.source()),
                 expected(&start.source),
                 "{round} {arm}"
             );
-            assert_eq!(files(&other.home()), expected(&start.home), "{round} {arm}");
+            assert_eq!(files(other.home()), expected(&start.home), "{round} {arm}");
             assert_eq!(other.source().join("README.md").exists(), arm != "bare");
-            assert_eq!(files(&other.home()).is_empty(), arm != "portable_current");
+            assert_eq!(files(other.home()).is_empty(), arm != "portable_current");
         }
         assert!(plan.objects() == before);
         // Programs stay executable, but only for their owner.
@@ -372,7 +376,7 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
         let other = store.copy(&Start { source, home }).unwrap();
         for folder in [other.source(), other.home()] {
             let row = ("run".to_owned(), (0o700, b"#!/bin/sh\n".to_vec()));
-            assert_eq!(files(&folder), [row].into());
+            assert_eq!(files(folder), [row].into());
         }
         drop(other);
         // Some package managers make their folders read-only. Others nest them
@@ -382,8 +386,8 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
             symlink(&outside, link).unwrap();
             // These names collide with those used while deleting.
             for name in ["1", "2/3"] {
-                fs::create_dir_all(trial.path().join(name)).unwrap();
-                fs::write(trial.path().join(name).join("file"), "").unwrap();
+                fs::create_dir_all(top(trial).join(name)).unwrap();
+                fs::write(top(trial).join(name).join("file"), "").unwrap();
             }
             let mut last = File::open(trial.home()).unwrap();
             for _ in 0..20 {
@@ -398,7 +402,7 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
             fchmod(&last, Mode::RUSR | Mode::XUSR).unwrap();
         };
         nest(&trial);
-        for (path, mode) in [(trial.source(), 0o500), (trial.path(), 0)] {
+        for (path, mode) in [(trial.source(), 0o500), (top(&trial), 0)] {
             fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
         }
         drop(trial);
@@ -429,7 +433,7 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
     assert!(store.copy(&start(&plan, "bare")).is_ok());
     // Nor does it go unnoticed after a trial, while others continue.
     let [stuck, other] = [(); 2].map(|()| store.copy(&start(&plan, "bare")).unwrap());
-    let path = fs::canonicalize(stuck.path()).unwrap();
+    let path = fs::canonicalize(top(&stuck)).unwrap();
     fs::remove_dir_all(&path).unwrap();
     fs::create_dir(&path).unwrap();
     drop(stuck);
@@ -438,7 +442,7 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
     fs::remove_dir(&path).unwrap();
     assert!(store.copy(&start(&plan, "bare")).is_ok());
     assert_eq!(
-        files(&other.source()),
+        files(other.source()),
         expected(&start(&plan, "bare").source)
     );
     drop(other);
@@ -486,7 +490,7 @@ fn a_store_only_deletes_its_own_trials() {
     let others = [(); 2].map(|()| second.copy(start).unwrap());
     let untouched = || {
         for other in &others {
-            assert_eq!(files(&other.source()), expected(&start.source));
+            assert_eq!(files(other.source()), expected(&start.source));
         }
     };
     let [mine, theirs] = [&here, &there].map(|folder| folder.join("copies"));
@@ -544,13 +548,13 @@ fn a_renamed_store_never_touches_the_one_that_took_its_place() {
     let new = second.copy(current).unwrap();
 
     // Both trials have the same number in their own store.
-    assert_eq!(files(&old.source()), expected(&bare.source));
-    assert_eq!(files(&new.source()), expected(&current.source));
+    assert_eq!(files(old.source()), expected(&bare.source));
+    assert_eq!(files(new.source()), expected(&current.source));
     let real = fs::canonicalize(old.source()).unwrap();
     assert_eq!(real, moved.join("copies/0/source"));
     drop(old);
     assert_eq!(fs::read_dir(moved.join("copies")).unwrap().count(), 0);
-    assert_eq!(files(&new.source()), expected(&current.source));
+    assert_eq!(files(new.source()), expected(&current.source));
 
     // The first store does nothing more until it is opened where it is now.
     let digest = plan.draft().digest();

@@ -274,10 +274,16 @@ impl Store {
         folder(&path)?;
         let folder = unlock(CWD, &path)?.ok_or(Error::Storage)?.into();
         let trial = Trial { name, folder };
+        let path = PathBuf::from(format!("/proc/self/fd/{}", trial.folder.as_raw_fd()));
         // Dropping `copy` on an error deletes whatever was written.
-        let copy = TrialFiles { trial, store: self };
-        write(&copy.source(), &start.source)?;
-        write(&copy.home(), &start.home)?;
+        let copy = TrialFiles {
+            trial,
+            source: path.join("source"),
+            home: path.join("home"),
+            store: self,
+        };
+        write(copy.source(), &start.source)?;
+        write(copy.home(), &start.home)?;
         Ok(copy)
     }
 }
@@ -410,24 +416,24 @@ impl Trial {
 ///
 /// Both paths work in this process only. They lead to the files of this trial
 /// even if something was renamed and another folder took its place. Resolve
-/// them with [`fs::canonicalize`] before another program gets them.
+/// them with [`fs::canonicalize`] before another program gets them. Never keep
+/// a copy of them for longer than the trial. They can lead to a later one.
 pub struct TrialFiles<'a> {
     trial: Trial,
+    source: PathBuf,
+    home: PathBuf,
     // The locks of the store have to outlive its copies.
     store: &'a Store,
 }
 
 impl TrialFiles<'_> {
     #[must_use]
-    pub fn source(&self) -> PathBuf {
-        self.path().join("source")
+    pub fn source(&self) -> &Path {
+        &self.source
     }
     #[must_use]
-    pub fn home(&self) -> PathBuf {
-        self.path().join("home")
-    }
-    fn path(&self) -> PathBuf {
-        format!("/proc/self/fd/{}", self.trial.folder.as_raw_fd()).into()
+    pub fn home(&self) -> &Path {
+        &self.home
     }
 }
 impl Drop for TrialFiles<'_> {

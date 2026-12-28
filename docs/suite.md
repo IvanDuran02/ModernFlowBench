@@ -33,7 +33,7 @@ A case is one [frozen candidate record](../plan/m0/01-data.md) with a prompt, an
 | `task.family_id`, `task.stratum` | Identifiers | Related tasks, and the group used to report coverage. |
 | `task.weight` | Positive integer without a unit | Relative weight. All cases together stay below 2^53. |
 | `task.category` | A frozen task category | Copied into the plan. |
-| `protected` | Files, or folders ending in `/` | No scripted edit may touch them. |
+| `protected` | Files or folders | No scripted edit may touch them or anything below them. They do not have to exist yet, so check the spelling. |
 | `checks[].check_id` | Identifier | Belongs to one requirement or guards existing behavior. |
 | `checks[].input` | UTF-8, up to 64 KiB | Exact standard input. |
 | `checks[].expected` | UTF-8, up to 64 KiB | Exact standard output. The driver never receives it. |
@@ -71,7 +71,7 @@ A case that cannot prove itself is quarantined with one of these reasons.
 | `kind` | `documentation`, `instructions`, `skill`, `memory`, `plugin`, `hook`, `mcp`, `defaults`, `permissions` | What it is. |
 | `state` | See the next table | Whether it can be reproduced. |
 | `material` | Boolean | The author's judgment that leaving it out could change results. |
-| `paths` | Files, or folders ending in `/` | Project files that belong to it. No file can have two owners. |
+| `paths` | Files or folders | Project files that belong to it. A folder includes everything below it. No file can have two owners. |
 | `files` | Path to `exec`, `encoding` and `data` | Frozen copies for a fresh home directory. Only for available instructions, skills and memory. |
 
 | State | Allowed kinds | `bare` | `ordinary` | `current` |
@@ -81,9 +81,9 @@ A case that cannot prove itself is quarantined with one of these reasons.
 | `essential` | Documentation that the build needs | Retained | Retained | Retained |
 | `replaced` | Defaults, permissions | Replaced | Replaced | Replaced |
 | `blocked_credential`, `blocked_host` | All except documentation | Dropped | Dropped | Dropped |
-| `unknown` | All except documentation | Unknown | Unknown | Unknown |
+| `unknown` | All except documentation, without project files | Unknown | Unknown | Unknown |
 
-The [filename rules](../crates/bench-core/src/context.rs) shared with discovery report files that an agent might load. Each of them needs an owner before a plan can exist. Files that belong to a blocked, replaced or unknown component are left out of every arm. Known agent files cannot count as documentation. Files that can start programs, such as `.mcp.json` or hook settings, cannot count as documentation, instructions, skills or memory. Home files have stricter rules, because the benchmark writes them itself. Each must be a Markdown file (`.md` or `.mdc`) in UTF-8 without the executable bit, inside the folder of a known agent such as `.codex` or `.claude`. Its place has to match the kind of the component. Skills are in `skills/<name>/`, memory is below a folder named `memory` or `memories`, and everything else counts as instructions. Known credential files and private keys are refused. These rules apply to every listed file, even if no selected arm uses it. Declare a skill that needs scripts, or a customization in another place, as `blocked_host` for now.
+The [filename rules](../crates/bench-core/src/context.rs) shared with discovery report files that an agent might load. Each of them needs an owner before a plan can exist. Files that belong to a blocked or replaced component are left out of every arm. An unknown component cannot own project files. Look at them and choose another state, so that no arm loses them without your confirmation. Known agent files cannot count as documentation. Files that can start programs, such as `.mcp.json`, `.vscode/mcp.json` or hook settings, cannot count as documentation, instructions, skills or memory. Home files have stricter rules, because the benchmark writes them itself. Each must be a Markdown file (`.md` or `.mdc`) in UTF-8 without the executable bit, inside the folder of a known agent such as `.codex` or `.claude`. Its place has to match the kind of the component. Skills are in `skills/<name>/`, memory is below a folder named `memory` or `memories`, and everything else counts as instructions. Known credential files and private keys are refused. These rules apply to every listed file, even if no selected arm uses it. Declare a skill that needs scripts, or a customization in another place, as `blocked_host` for now.
 
 **If a material part is blocked,** a plan with `current` is refused. Setting `portable` accepts an arm without the listed parts. That arm is named `portable_current` and recorded as an ablation, so no report can present it as the full setup. A material part in state `unknown`, or an unknown part of the requested agent, does not stop a plan. It appears in `matched_blockers`, and a later report must not call the arms matched while that list has entries.
 
@@ -118,18 +118,18 @@ The arms of one task therefore run next to each other. For any two arms in one r
 
 A suite or plan needs only its confirmed digest to reopen. The library reads the stored inputs and driver observations, repeats every decision without running anything and requires the same digest. Changing a stored conclusion never works, even if all digests that refer to it are updated. Every record has to be there unchanged, including those that could be derived again.
 
-`recheck` repeats every control and preflight with another driver. M2.7 will use it with the final verifier. It returns new evidence that needs its own confirmation. It refuses if any case or task is decided differently, or if another arm is the first to fail.
+`recheck` repeats every control and preflight with another driver. M2.7 will use it with the final verifier. It returns new evidence with identifiers from a new namespace, which needs its own confirmation. It refuses if any case or task is decided differently, or if another arm is the first to fail. A driver without a usable result decides nothing.
 
 The private store is a folder of its own that only its owner can use. `Store::create` makes this folder and refuses a path that exists. It holds an append-only SQLite file for suites and plans, a small file named `store` that marks the folder, and `copies`. Do not keep other files there. `Store::open` changes nothing in a folder without that mark. If a crash interrupts `Store::create`, the mark is missing. Delete the folder and create it again. Saving fails if a record is already there with other contents.
 
-Each trial gets its own writable copy of the project and home files in `copies`. It is deleted afterwards, or when the store opens again after a crash.
+Each trial gets its own writable copy of the project and home files in `copies`. It is deleted afterwards, or when the store opens again after a crash. If that fails, for example because the files belong to another user, saved suites and plans stay readable, but no new copies are made.
 
 ## When something is refused
 
 | Refusal | Next step |
 | --- | --- |
 | `Format` | Compare the named document with the [schema](../crates/bench-core/src/suite/schema.json). Missing, repeated and extra fields are refused. |
-| `Limit` | Reduce the named input. See the [limits](#limits). |
+| `Limit` | Reduce the named input. See the [limits](#limits). `blob` is one file of a case, and `blobs` all of them. |
 | `Path` | Use a relative path without `.`, `..`, `.git` or control characters. A path cannot be both a file and a folder. |
 | `Blob` | Supply the exact bytes for this SHA-256 as a regular file with one link. If this happens while reopening, restore the stored objects from a trusted copy. |
 | `Case` | Fix the named part of the candidate. See the next table. |
@@ -143,7 +143,7 @@ Each trial gets its own writable copy of the project and home files in `copies`.
 | `NoDifference` | Leave this profile out. Its arm starts with the same files as `ordinary`. |
 | `Config` | Correct the named setting. |
 | `Unenforceable` | Set the spending limit to 0. |
-| `Unverified` | Repair the driver, then propose the plan again. The named task and arm had no repeatable result. |
+| `Unverified` | Repair the driver, then repeat the step. The named task and arm had no repeatable result. During `recheck` it can also name a case and its `controls`. |
 | `NoContrast` | Every task was excluded. Use the [exclusion reasons](#exclude-symmetrically) to change the components, profiles or tasks. |
 | `Mismatch` | Review the new draft and confirm its digest. While reopening, it means that stored objects were replaced or that this build decides differently. Restore them from a trusted copy, or use the build that wrote them. |
 | `Disagreement` | Compare both drivers on the listed cases or tasks. Keep neither result until the difference is explained. |
@@ -158,18 +158,18 @@ Each trial gets its own writable copy of the project and home files in `copies`.
 
 | Reason in `Component` | Meaning |
 | --- | --- |
-| `state`, `empty` | The kind does not allow this state, or an available component has no files. |
+| `state`, `empty` | The kind does not allow this state, an unknown component owns project files, or an available one has no files. |
 | `path`, `claimed_twice`, `duplicate` | A path matches nothing, a file has two owners or an identifier is used twice. |
 | `agent_file`, `runtime_file` | An agent file is declared as documentation, or a file that can start programs as text. |
 | `home_file`, `credential` | A home file breaks the [rules above](#describe-the-current-setup), or it looks like a credential. |
 
-Folders and the private store add five more. `Storage` means that a folder or file is missing, damaged, linked or open to other users, or that old trial files cannot be deleted. `Exists` means that there is already something at the path of a new store. Open it if it is a store, or choose another path. `Version` means another database schema, so use the matching build. `Busy` means that another process has the store open. `Unknown` means that no suite or plan with this digest was saved here.
+Folders and the private store add six more. `Storage` means that a folder or file is missing, damaged, linked or open to other users. `Leftovers` means that old trial files cannot be deleted. End every process that still uses the named folder, then delete it with the rights that this needs. `Exists` means that there is already something at the path of a new store. Open it if it is a store, or choose another path. `Version` means another database schema, so use the matching build. `Busy` means that another process has the store open. `Unknown` means that no suite or plan with this digest was saved here.
 
 ## Private formats
 
 **All fields are private.** None may appear in a report, telemetry or publication. A worker may see its prompt and the files of its own arm, nothing else. Changing a field requires a new format name.
 
-Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1. Digests are lowercase SHA-256 over those bytes. The digest of a tree covers a map from the SHA-256 of each path to `<0 or 1 for executable> <SHA-256 of contents>`.
+Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1. Digests are lowercase SHA-256 over those bytes. The digest of a tree covers a map from the SHA-256 of each path to `<0 or 1 for executable> <SHA-256 of contents>`. The snapshot, exclusions and context index of the frozen inventory use the [formats of discovery](preflight.md). The frozen recipe digest covers the `recipe` map below.
 
 | Format | Field | Meaning and units |
 | --- | --- | --- |
@@ -186,6 +186,7 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 | | `files` | Executable flag and content digest per project path. |
 | | `candidates`, `driver_digest`, `seed` | Every imported record, including rejected ones, and how it was run. |
 | | `calls[]` | Every driver call in order. `request_digest` covers the tree digest, the questions and the seed. `seen_digest` names the observation. |
+| `workflow-1` | `workflow` | How agents work together. Always `solo`, which is one agent. |
 | `profile-1` | `arm_id`, `source_digest`, `home_digest` | The files that one arm starts with. |
 | | `components` | `disposition`, `reason`, `material` and `kind` per component. |
 | `preflight-1` | `excluded[]` | Task, first failing arm (`null` if it does not depend on one) and reason. |
@@ -202,7 +203,7 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 
 ## Limits
 
-- **Size.** 10,000 project files, 16 MiB per file and 64 MiB together. 1,000 cases with 4 MiB per file and 64 MiB together, 1,000 checks per case, 1,000 stack identifiers and 32 MiB per document. 32 MiB of different observations per suite and per plan. 50,000 cells, counted before exclusions. Trees stay in memory, so larger repositories are refused for now.
+- **Size.** 10,000 project files, 16 MiB per file and 64 MiB together. 1,000 cases with 4 MiB per file and 64 MiB together, 1,000 checks per case, 1,000 stack identifiers and 32 MiB per document. 32 MiB of different observations per suite and per plan. 50,000 cells, counted before exclusions. Trees stay in memory, so larger repositories are refused for now. The planner's own work grows with files times cases. With 10,000 files and 100 cases, reopening a plan took 6 seconds in a release build.
 - **Declarations.** Only project files are compared with the component list, and only by name. Forgotten documentation that is not named like a README, a missing global skill or a wrong `material` flag goes unnoticed.
 - **Contents.** Names and places decide what counts as text for an agent. Markdown can still contain settings, such as hooks in the front matter of a skill. M2.6 has to keep those from starting programs.
 - **Leaks.** The marker finds exact copies of grader files. It misses encoded, partial or paraphrased copies.
@@ -220,7 +221,7 @@ cargo test --locked -p modernflowbench-core --lib suite
 cargo test --locked -p modernflowbench --lib suite
 ```
 
-The lab needs user systemd with cgroup limits, Bubblewrap and GCC 15 or newer. It compiles the synthetic project in one sandbox and starts another for every question, without network access or host files. A result counts only if Bubblewrap reports that it started the program. Each observation is compared with the in-process driver. A hostile program then looks for grader files, inherited variables, handles, network access, earlier output and other processes.
+The lab needs user systemd with cgroup limits, Bubblewrap and GCC 15 or newer. It compiles the synthetic project in one sandbox and starts another for every question. They have no network access and see nothing of the host except a read-only `/usr`. A result counts only if Bubblewrap reports that it started the program. A compiler that runs out of memory or a program above 4 MiB is a failure of the lab, not of the project. Each observation is compared with the in-process driver. A hostile program then looks for grader files, inherited variables, handles, network access, earlier output and other processes.
 
 ```sh
 cargo test --locked -p modernflowbench --lib suite::lab -- --ignored

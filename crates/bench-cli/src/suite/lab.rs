@@ -351,6 +351,12 @@ fn a_sandbox_without_a_report_is_never_evidence() {
         (r#""/usr/bin/bwrap""#, r#""/usr/bin/false""#, "x\n"),
         (r#"["/usr/bin/sh""#, r#"["/usr/bin/missing""#, "x\n"),
         (r#"("0555", binary)"#, r#"("0444", binary)"#, "x\n"),
+        // Another limit applies on this system.
+        (
+            "# Check the actual limits before touching the project.",
+            "resource.setrlimit(resource.RLIMIT_DATA, (64 << 20, -1))",
+            "x\n",
+        ),
         // The project builds, but its program gets lost.
         ("cat parcel ||", "cat missing ||", "x\n"),
         // Bubblewrap dies together with an endless program.

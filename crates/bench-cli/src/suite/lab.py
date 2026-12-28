@@ -4,6 +4,7 @@ Project code runs in sandboxes that this process controls from the outside. One
 sandbox compiles. Every question gets a new one, so nothing carries over."""
 import json
 import os
+import resource
 import signal
 import subprocess
 import sys
@@ -21,6 +22,9 @@ group = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().strip().sp
 assert int((group / "memory.max").read_text()) == MEMORY
 assert int((group / "memory.swap.max").read_text()) == 0
 assert int((group / "pids.max").read_text()) == 32
+# With one of these, GCC would end as if the project had a mistake.
+for name in ["RLIMIT_AS", "RLIMIT_DATA", "RLIMIT_FSIZE", "RLIMIT_CPU"]:
+    assert resource.getrlimit(getattr(resource, name))[0] == resource.RLIM_INFINITY
 job = json.load(sys.stdin)
 
 

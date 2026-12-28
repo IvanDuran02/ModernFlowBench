@@ -33,7 +33,7 @@ A case is one [frozen candidate record](../plan/m0/01-data.md) with a prompt, an
 | `task.family_id`, `task.stratum` | Identifiers | Related tasks, and the group used to report coverage. |
 | `task.weight` | Positive integer without a unit | Relative weight. All cases together stay below 2^53. |
 | `task.category` | A frozen task category | Copied into the plan. |
-| `protected` | Files or folders | No scripted edit may touch them or anything below them. They do not have to exist yet, so check the spelling. |
+| `protected` | Files or folders | No scripted edit may touch them or anything below them, or put a file in the place of a folder above them. They do not have to exist yet, so check the spelling. |
 | `checks[].check_id` | Identifier | Belongs to one requirement or guards existing behavior. |
 | `checks[].input` | UTF-8, up to 64 KiB | Exact standard input. |
 | `checks[].expected` | UTF-8, up to 64 KiB | Exact standard output. The driver never receives it. |
@@ -159,7 +159,7 @@ The paths of a trial work in this process only, and only while the trial exists.
 | `version`, `environment`, `cutoff` | The record or its files have another version, belong to another environment or claim project history. |
 | `prompt`, `canary`, `duplicate` | The prompt is empty, too long or not text. The marker is malformed, escaped or differs between files. An identifier or marker is used twice. |
 | `requirements`, `checks` | A requirement repeats an identifier or has no weight or checks, or none is mandatory. A check is undefined, unused, used twice or too long. |
-| `protected`, `protected_path` | A protected rule is not a valid path, or a scripted edit touches a protected file. |
+| `protected`, `protected_path` | A protected rule is not a valid path or is below a file of the project. A scripted edit touches a protected path or leaves no room for it. |
 | `regression_control`, `redundant_edit` | Regression checks and a harmful edit need each other, and one is missing. An edit is empty, repeats another or contains an entry without effect. |
 
 | Reason in `Component` | Meaning |

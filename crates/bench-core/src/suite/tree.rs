@@ -148,16 +148,20 @@ impl Tree {
         {
             return Err(Refusal::Limit("tree"));
         }
-        // A file cannot also be the parent folder of another file.
-        let blocked = |path: &str| {
-            path.match_indices('/')
-                .any(|(end, _)| files.contains_key(&path[..end]))
-        };
-        if let Some(path) = files.keys().find(|p| !valid_path(p) || blocked(p)) {
+        let digest = OnceLock::new();
+        let tree = Self { files, digest };
+        let wrong = |path: &&String| !valid_path(path) || tree.blocks(path);
+        if let Some(path) = tree.files.keys().find(wrong) {
             return Err(Refusal::Path(path.clone()));
         }
-        let digest = OnceLock::new();
-        Ok(Self { files, digest })
+        Ok(tree)
+    }
+    /// Whether nothing can be at this path, because a file is in the place of a
+    /// folder above it. A path that ends with `/` means the same without it.
+    pub(super) fn blocks(&self, path: &str) -> bool {
+        let path = path.strip_suffix('/').unwrap_or(path);
+        path.match_indices('/')
+            .any(|(end, _)| self.files.contains_key(&path[..end]))
     }
     #[must_use]
     pub fn files(&self) -> &BTreeMap<String, File> {

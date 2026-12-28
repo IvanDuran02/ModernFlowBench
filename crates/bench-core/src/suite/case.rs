@@ -207,7 +207,8 @@ impl Case {
         )?;
 
         let protected = &oracle.protected;
-        require(protected.iter().all(|rule| valid_rule(rule)), "protected")?;
+        let possible = |rule: &String| valid_rule(rule) && !base.blocks(rule);
+        require(protected.iter().all(possible), "protected")?;
         let guarded = solutions.regression.is_some() != regression.is_empty();
         require(guarded, "regression_control")?;
         let mut controls = Vec::<Control>::new();
@@ -221,11 +222,15 @@ impl Case {
             let Some(files) = files else { continue };
             let patch = Patch::decode(&files)?;
             // Two controls with the same result would prove only one thing.
-            let minimal = Patch::between(base, &patch.apply(base)?) == patch;
+            let edited = patch.apply(base)?;
+            let minimal = Patch::between(base, &edited) == patch;
             let distinct = controls.iter().all(|c| c.patch != patch);
             require(minimal && distinct, "redundant_edit")?;
-            let allowed = |path| !protected.iter().any(|rule| covers(rule, path));
-            require(patch.paths().all(allowed), "protected_path")?;
+            // A new file above a protected path would leave no room for it.
+            let untouched = |rule: &String| {
+                !edited.blocks(rule) && !patch.paths().any(|path| covers(rule, path))
+            };
+            require(protected.iter().all(untouched), "protected_path")?;
             controls.push(Control { id, good, patch });
         }
         Ok(Self {

@@ -386,7 +386,7 @@ fn imports_bind_every_byte_and_identifier() {
     assert_eq!(import(&Fixture::load()), None);
 
     type Change = fn(&mut Fixture);
-    let refused: [(&str, Change); 25] = [
+    let refused: [(&str, Change); 28] = [
         ("version", |f| {
             f.case("zero", "candidate")["schema_version"] = json!("1.1")
         }),
@@ -458,6 +458,19 @@ fn imports_bind_every_byte_and_identifier() {
         ("protected_path", |f| {
             f.case("zero", "oracle")["protected"] = json!(["src/rates.def/"])
         }),
+        // A file in the place of a folder above it also blocks a path. Neither
+        // the project nor an edit may have one.
+        ("protected", |f| {
+            f.case("zero", "oracle")["protected"] = json!(["README.md/hidden/"])
+        }),
+        ("protected_path", |f| {
+            f.case("zero", "oracle")["protected"] = json!(["tests/deep/hidden"]);
+            f.case("zero", "solutions")["reference"]["tests"] = text("");
+        }),
+        ("protected_path", |f| {
+            f.case("zero", "oracle")["protected"] = json!(["tests/deep/hidden/"]);
+            f.case("zero", "solutions")["regression"]["tests/deep"] = text("");
+        }),
         ("regression_control", |f| {
             f.case("zero", "solutions")["regression"] = json!(null)
         }),
@@ -473,6 +486,13 @@ fn imports_bind_every_byte_and_identifier() {
             other => panic!("{reason}: {other:?}"),
         }
     }
+
+    // Files next to a protected path are no problem, whether or not it exists.
+    let mut fixture = Fixture::load();
+    let protected = json!(["README.md", "README.md/", "tests/deep/hidden"]);
+    fixture.case("zero", "oracle")["protected"] = protected;
+    fixture.case("zero", "solutions")["reference"]["tests/deep/shown"] = text("");
+    assert_eq!(import(&fixture), None);
 
     // Each control has to be a different, complete and minimal edit.
     let unchanged = json!({"src/rates.def":text("UPTO(5, \"4\")\nUPTO(20, \"9\")\n")});

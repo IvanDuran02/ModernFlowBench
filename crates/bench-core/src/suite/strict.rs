@@ -11,7 +11,8 @@ use std::fmt;
 const DEPTH: usize = 32;
 /// Largest integer that every JSON reader represents exactly.
 pub(super) const SAFE: u64 = (1 << 53) - 1;
-pub(super) const MAX_JSON: usize = 32 << 20;
+/// Largest document that can be read.
+pub const MAX_JSON: usize = 32 << 20;
 
 /// Remaining levels of nesting.
 #[derive(Clone, Copy)]

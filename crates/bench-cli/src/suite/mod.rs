@@ -1,0 +1,257 @@
+//! Import folders, private storage and working copies for authored suites.
+//! Library only: no command can run a suite or plan yet.
+use crate::broker::{
+    self,
+    storage::{self, DirectoryLock, connect, schema},
+};
+use modernflowbench_core::suite::{
+    Cases, Environment, Locked, MAX_BLOB, MAX_JSON, Objects, Refusal, Start, Suite, Tree,
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+use std::{
+    cell::Cell,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Read, Write},
+    marker::PhantomData,
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+};
+
+const NAME: &str = "suites.sqlite3";
+const V1: &str = include_str!("v1.sql");
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Refused(Refusal),
+    /// The folder or database is missing, unsafe or damaged.
+    Storage,
+    /// The database was written by an unsupported version, or changed since.
+    Version,
+    /// Another process is using this store.
+    Busy,
+    /// No suite or plan with this digest was saved here.
+    Unknown,
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+impl From<io::Error> for Error {
+    fn from(_: io::Error) -> Self {
+        Self::Storage
+    }
+}
+impl From<rusqlite::Error> for Error {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Storage
+    }
+}
+impl From<broker::Error> for Error {
+    fn from(error: broker::Error) -> Self {
+        match error {
+            broker::Error::Busy => Self::Busy,
+            _ => Self::Storage,
+        }
+    }
+}
+
+/// Import `cases.json` and `blobs/<sha256>` from an authored folder. Links and
+/// special files are refused, and nothing in the folder is executed.
+pub fn import(environment: Environment, folder: &Path) -> Result<Cases> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let root = openat2(CWD, folder, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS);
+    let root = root.map_err(io::Error::from)?;
+    let manifest = read(&root, "cases.json", MAX_JSON).ok_or(Error::Storage)?;
+    let blob = |id: &str| read(&root, &format!("blobs/{id}"), MAX_BLOB);
+    Ok(environment.import(&manifest, blob)?)
+}
+
+fn read(root: impl AsFd, path: &str, max: usize) -> Option<Vec<u8>> {
+    let flags = OFlags::PATH | OFlags::CLOEXEC;
+    let inside = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
+    let handle = File::from(openat2(root, path, flags, Mode::empty(), inside).ok()?);
+    let meta = handle.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > max as u64 {
+        return None;
+    }
+    // Reopen the checked inode, so that a FIFO can never take its place.
+    let file = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd())).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= max).then_some(bytes)
+}
+
+/// Frozen suites and locked plans in a private folder with one owner.
+pub struct Store {
+    db: Connection,
+    copies: PathBuf,
+    next: Cell<u64>,
+    // Drop after SQLite has closed.
+    _lock: DirectoryLock,
+}
+
+impl Store {
+    /// Use an existing folder that only this user can access. The database is
+    /// created on first use. Copies left behind by a crash are deleted.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let lock = storage::lock(dir)?;
+        let path = dir.join(NAME);
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => install(dir, &path)?,
+            _ => (),
+        }
+        let db = connect(&path)?;
+        let reference = Connection::open_in_memory()?;
+        reference.execute_batch(V1)?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != 1 || schema(&db)? != schema(&reference)? {
+            return Err(Error::Version);
+        }
+        let copies = dir.join("copies");
+        clear(&copies)?;
+        folder(&copies)?;
+        Ok(Self {
+            db,
+            copies,
+            next: Cell::new(0),
+            _lock: lock,
+        })
+    }
+
+    pub fn save_suite(&mut self, suite: &Suite) -> Result<()> {
+        self.save("suite", suite.digest(), suite.objects())
+    }
+    pub fn save_plan(&mut self, plan: &Locked) -> Result<()> {
+        self.save("plan", plan.draft().digest(), &plan.objects())
+    }
+    fn save(&mut self, kind: &str, id: &str, objects: &Objects) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut insert = tx.prepare("INSERT INTO object VALUES(?,?) ON CONFLICT DO NOTHING")?;
+            for (id, bytes) in objects.iter() {
+                insert.execute(params![id, bytes])?;
+            }
+            tx.execute(
+                "INSERT INTO root VALUES(?,?) ON CONFLICT DO NOTHING",
+                [id, kind],
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Rebuild a saved suite. Every byte is checked against `digest`.
+    pub fn suite(&self, digest: &str) -> Result<Suite> {
+        self.known("suite", digest)?;
+        Ok(Suite::reopen(digest, |id| self.object(id))?)
+    }
+    /// Rebuild a saved plan. Every byte is checked against `digest`.
+    pub fn plan(&self, digest: &str) -> Result<Locked> {
+        self.known("plan", digest)?;
+        Ok(Locked::reopen(digest, |id| self.object(id))?)
+    }
+    fn known(&self, kind: &str, digest: &str) -> Result<()> {
+        let sql = "SELECT 1 FROM root WHERE id=? AND kind=?";
+        let found = self.db.prepare(sql)?.exists([digest, kind])?;
+        found.then_some(()).ok_or(Error::Unknown)
+    }
+    fn object(&self, id: &str) -> Option<Vec<u8>> {
+        let sql = "SELECT bytes FROM object WHERE id=?";
+        let row = self.db.query_row(sql, [id], |row| row.get(0));
+        row.optional().ok().flatten()
+    }
+
+    /// Write a separate, writable copy of what an arm starts with. Nothing in
+    /// it is shared with the store or with another copy.
+    pub fn copy(&self, start: &Start) -> Result<Copy<'_>> {
+        let n = self.next.replace(self.next.get() + 1);
+        let copy = Copy {
+            path: self.copies.join(n.to_string()),
+            store: PhantomData,
+        };
+        // Dropping `copy` on an error deletes whatever was written.
+        folder(&copy.path)?;
+        write(&copy.source(), &start.source)?;
+        write(&copy.home(), &start.home)?;
+        Ok(copy)
+    }
+}
+
+fn install(dir: &Path, path: &Path) -> Result<()> {
+    let new = dir.join("suites.new");
+    // The folder is locked, so this can only be left over from a crash.
+    if new.symlink_metadata().is_ok() {
+        fs::remove_file(&new)?;
+    }
+    let mut options = OpenOptions::new();
+    let file = options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&new)?;
+    connect(&new)?.execute_batch(V1)?;
+    file.sync_all()?;
+    fs::rename(&new, path)?;
+    Ok(File::open(dir)?.sync_all()?)
+}
+
+fn folder(path: &Path) -> io::Result<()> {
+    DirBuilder::new().mode(0o700).create(path)
+}
+
+fn clear(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Tree paths cannot leave `root`, and `create_new` never follows a link.
+fn write(root: &Path, tree: &Tree) -> io::Result<()> {
+    let mut folders = DirBuilder::new();
+    folders.mode(0o700).recursive(true).create(root)?;
+    for (path, file) in tree.files() {
+        let path = root.join(path);
+        folders.create(path.parent().unwrap_or(root))?;
+        let mode = if file.exec() { 0o700 } else { 0o600 };
+        let mut options = OpenOptions::new();
+        let mut target = options.write(true).create_new(true).mode(mode).open(path)?;
+        target.write_all(file.bytes())?;
+    }
+    Ok(())
+}
+
+/// Files for one trial. They are deleted when this is dropped.
+pub struct Copy<'a> {
+    path: PathBuf,
+    // The lock of the store has to outlive its copies.
+    store: PhantomData<&'a Store>,
+}
+
+impl Copy<'_> {
+    #[must_use]
+    pub fn source(&self) -> PathBuf {
+        self.path.join("source")
+    }
+    #[must_use]
+    pub fn home(&self) -> PathBuf {
+        self.path.join("home")
+    }
+}
+impl Drop for Copy<'_> {
+    fn drop(&mut self) {
+        // The next owner of the store deletes anything that remains.
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -60,6 +60,7 @@ pub use freeze::{Cases, Environment, MAX_BLOB, Rejection, Suite, Validated};
 pub use plan::{Cell, Config, Draft, Exclusion, Identity, Locked, Request};
 pub use profile::{Profile, Start};
 pub use records::{Id, Namespace, Objects, Sha, Stamp};
+pub use strict::MAX_JSON;
 pub use tree::{File, MAX_FILE, Patch, Tree};
 
 pub type Result<T> = std::result::Result<T, Refusal>;

@@ -276,13 +276,7 @@ impl Store {
     pub fn copy(&self, start: &Start) -> Result<TrialFiles<'_>> {
         self.stayed()?;
         let copies = self.copies()?;
-        let new = copies.path().join(NEW);
-        folder(&new)?;
-        let Ok(trial) = Trial::new(copies) else {
-            // Nothing else knows about this folder yet.
-            let _ = fs::remove_dir(new);
-            return Err(Error::Storage);
-        };
+        let trial = Trial::new(copies)?;
         let path = trial.folder.path();
         // Dropping `copy` on an error deletes whatever was written.
         let copy = TrialFiles {
@@ -537,8 +531,9 @@ impl Trial {
         let born = born.ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
         (!born.is_zero()).then(|| format!("trial-{number}-{}", born.as_nanos()))
     }
-    /// Take the folder that was just made.
+    /// Make an empty folder. If this fails halfway, `vacate` removes it.
     fn new(copies: &DirectoryLock) -> io::Result<Self> {
+        folder(&copies.path().join(NEW))?;
         let folder = unlock(copies.folder(), NEW)?.ok_or(io::ErrorKind::NotADirectory)?;
         let meta = folder.folder().metadata()?;
         // No store ever takes the second name for an old trial of its own.

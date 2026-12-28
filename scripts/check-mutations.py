@@ -325,7 +325,7 @@ CASES = [
      "nothing_else_can_pose_as_a_file_of_the_database"),
     ("cli", "broker/storage.rs", "|| meta.nlink() != 1", "",
      "nothing_else_can_pose_as_a_file_of_the_database"),
-    ("cli", "suite/mod.rs", "let _ = fs::remove_dir(new);", "",
+    ("cli", "suite/mod.rs", "        vacate(copies)?;\n", "",
      "a_copy_that_runs_out_of_handles_leaves_nothing_behind"),
     ("cli", "suite/mod.rs", "let stayed = is_at(copies.folder(), &place);", "let stayed = true;",
      "a_store_only_deletes_its_own_trials"),

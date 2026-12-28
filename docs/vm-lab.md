@@ -2,7 +2,7 @@
 
 [Supervisor](supervisor.md) · [Rust launcher](../crates/bench-cli/src/supervisor/vm/mod.rs) · [Host monitor](../crates/bench-cli/src/supervisor/vm/monitor.py) · [Guest init](../crates/bench-cli/src/supervisor/vm/init)
 
-The optional `vm-lab` library feature runs four fixed synthetic probes in a disposable x86-64 KVM guest. The CLI, normal CI and default builds launch no VMs. No source checkout, host directory, Docker socket, account, network interface or caller-supplied command enters the guest. The guest gets the built-in synthetic source and header. The monitor checks the returned payload digest for the disk and inode probes.
+The optional `vm-lab` library feature runs four resource probes and an optional [two-stack integration probe](environment-lab.md) in a disposable x86-64 KVM guest. The CLI, normal CI and default builds launch no VMs. No source checkout, host directory, Docker socket, account, network interface or caller-supplied command enters the guest. The guest gets the built-in synthetic source and header. The monitor checks the returned payload digest for the disk, inode and stack probes.
 
 ## Lifetime and recovery
 

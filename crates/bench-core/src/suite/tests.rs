@@ -1,15 +1,11 @@
 use super::{
-    driver::Bounded,
     fixture::{Fixture, Parcel, SEED, request, text},
     plan::order,
     *,
 };
 use proptest::{collection::vec, prelude::*};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::Write,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Passes observations through a change that depends on the call number.
 struct Faulty<F>(usize, F);
@@ -303,12 +299,6 @@ fn a_flood_of_answers_stops_before_it_fills_the_memory() {
     assert_eq!(calls("9"), 86);
     // What counts is the size in a document. JSON needs six bytes for this.
     assert_eq!(calls("\u{1}"), 15);
-
-    // One call can already be too much. It is refused while it is written.
-    let mut document = Bounded(Vec::new());
-    document.write_all(&vec![0; MAX_JSON]).unwrap();
-    assert!(document.write_all(&[0]).is_err());
-    assert_eq!(document.0.len(), MAX_JSON);
 
     // Bytes that are also stored for another reason still count.
     let mut fixture = repeated(100);

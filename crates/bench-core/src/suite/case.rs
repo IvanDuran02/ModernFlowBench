@@ -263,6 +263,14 @@ impl Case {
             .patch
     }
 
+    /// Answers can be large. Keep only what decides about the edit.
+    fn shown(&self, seen: &Seen) -> Shown<'_> {
+        Shown {
+            digest: seen.digest.clone(),
+            lost: seen.what == Observation::Lost,
+            failed: self.failed(&seen.what),
+        }
+    }
     /// Checks with a wrong answer, or `None` without a complete set.
     fn failed(&self, seen: &Observation) -> Option<BTreeSet<&str>> {
         let Observation::Answers(answers) = seen else {
@@ -280,12 +288,12 @@ impl Case {
     fn preserved(&self, failed: &BTreeSet<&str>) -> bool {
         !self.regression.iter().any(|c| failed.contains(&**c))
     }
-    fn status(&self, runs: &Runs) -> &'static str {
-        if runs[0] != runs[1] || runs[0].what == Observation::Lost {
+    fn status(&self, runs: &Runs<'_>) -> &'static str {
+        if runs[0].digest != runs[1].digest || runs[0].lost {
             return "invalid";
         }
-        match self.failed(&runs[0].what) {
-            Some(failed) if self.complete(&failed) && self.preserved(&failed) => "pass",
+        match &runs[0].failed {
+            Some(failed) if self.complete(failed) && self.preserved(failed) => "pass",
             _ => "fail",
         }
     }
@@ -298,7 +306,7 @@ impl Case {
         for control in &self.controls {
             let tree = control.patch.apply(base)?;
             let mut run = || session.observe(base, &tree, &queries, seed);
-            let seen: Runs = [run()?, run()?];
+            let seen = [self.shown(&run()?), self.shown(&run()?)];
             let evidence = session.objects.keep(&json!({"format":"control-evidence-1",
                 "candidate_id":self.id,"control_id":control.id,"seed":seed,
                 "driver_digest":session.identity,"tree_digest":tree.digest(),
@@ -317,19 +325,19 @@ impl Case {
         })
     }
 
-    fn rejection(&self, runs: &BTreeMap<&str, Runs>) -> Option<&'static str> {
+    fn rejection(&self, runs: &BTreeMap<&str, Runs<'_>>) -> Option<&'static str> {
         let mut all = runs.values().flatten();
-        if all.any(|run| run.what == Observation::Lost) {
+        if all.any(|run| run.lost) {
             return Some("unverified");
         }
-        if runs.values().any(|run| run[0] != run[1]) {
+        if runs.values().any(|run| run[0].digest != run[1].digest) {
             return Some("unstable");
         }
-        let failed = |id: &str| self.failed(&runs[id][0].what);
+        let failed = |id: &str| runs[id][0].failed.as_ref();
         let Some(noop) = failed("noop") else {
             return Some("unverified");
         };
-        if !self.preserved(&noop) {
+        if !self.preserved(noop) {
             return Some("base_regression");
         }
         // A requirement that already holds gives credit for doing nothing.
@@ -347,14 +355,14 @@ impl Case {
         }
         // An incomplete edit builds and changes something, but not enough.
         match failed("partial") {
-            Some(failed) if self.complete(&failed) => return Some("partial_accepted"),
-            Some(_) if runs["partial"] != runs["noop"] => (),
+            Some(failed) if self.complete(failed) => return Some("partial_accepted"),
+            Some(_) if runs["partial"][0].digest != runs["noop"][0].digest => (),
             _ => return Some("partial_unchanged"),
         }
         // The harmful edit does everything right, optional parts included. It
         // fails only because of what it breaks.
         let guards: BTreeSet<_> = self.regression.iter().map(|id| &**id).collect();
-        let caught = |failed: BTreeSet<&str>| !failed.is_empty() && failed.is_subset(&guards);
+        let caught = |failed: &BTreeSet<&str>| !failed.is_empty() && failed.is_subset(&guards);
         if !self.regression.is_empty() && !failed("regression").is_some_and(caught) {
             return Some("regression_missed");
         }
@@ -362,8 +370,14 @@ impl Case {
     }
 }
 
+/// What one run of a control showed. The digest covers every answer.
+struct Shown<'a> {
+    digest: String,
+    lost: bool,
+    failed: Option<BTreeSet<&'a str>>,
+}
 /// Two runs of one control with the same seed.
-type Runs = [Seen; 2];
+type Runs<'a> = [Shown<'a>; 2];
 
 pub(super) struct Proof {
     /// `controls` of the validation record.

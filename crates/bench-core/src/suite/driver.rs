@@ -74,7 +74,7 @@ fn request(tree: &Tree, queries: &[Query<'_>], seed: u64) -> String {
 }
 
 /// Refuses more bytes than one document may have, before they are stored.
-pub(super) struct Bounded(pub(super) Vec<u8>);
+struct Bounded(Vec<u8>);
 
 impl io::Write for Bounded {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

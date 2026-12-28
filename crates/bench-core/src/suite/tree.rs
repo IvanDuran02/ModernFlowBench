@@ -111,9 +111,11 @@ pub(super) fn valid_path(path: &str) -> bool {
         })
 }
 
-/// A rule names one file, or everything below a folder when it ends with `/`.
+/// A rule names a file, or a folder with everything below it. Folders may end
+/// with `/`. Both spellings mean the same, so that neither covers nothing.
 pub(super) fn covers(rule: &str, path: &str) -> bool {
-    rule == path || (rule.ends_with('/') && path.starts_with(rule))
+    let rest = path.strip_prefix(rule.strip_suffix('/').unwrap_or(rule));
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 pub(super) fn valid_rule(rule: &str) -> bool {
     valid_path(rule.strip_suffix('/').unwrap_or(rule))

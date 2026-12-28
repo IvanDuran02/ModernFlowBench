@@ -396,7 +396,7 @@ fn imports_bind_every_byte_and_identifier() {
     assert_eq!(import(&Fixture::load()), None);
 
     type Change = fn(&mut Fixture);
-    let refused: [(&str, Change); 23] = [
+    let refused: [(&str, Change); 25] = [
         ("version", |f| {
             f.case("zero", "candidate")["schema_version"] = json!("1.1")
         }),
@@ -460,6 +460,13 @@ fn imports_bind_every_byte_and_identifier() {
         }),
         ("protected_path", |f| {
             f.case("zero", "oracle")["protected"] = json!(["src/"])
+        }),
+        // Folders are protected with and without a slash, and so are files.
+        ("protected_path", |f| {
+            f.case("zero", "oracle")["protected"] = json!(["src"])
+        }),
+        ("protected_path", |f| {
+            f.case("zero", "oracle")["protected"] = json!(["src/rates.def/"])
         }),
         ("regression_control", |f| {
             f.case("zero", "solutions")["regression"] = json!(null)

@@ -39,7 +39,7 @@ struct Component {
     state: State,
     /// Leaving it out could change the result.
     material: bool,
-    /// Project files, or folders that end with `/`.
+    /// Files or folders of the project.
     paths: Vec<String>,
     /// Frozen files for a fresh home directory.
     files: BTreeMap<String, Content>,

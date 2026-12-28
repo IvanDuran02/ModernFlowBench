@@ -502,7 +502,9 @@ fn deep_folders_are_deleted_with_a_small_stack() {
     // are enough to show that, and harmless if this test leaves them behind.
     let thread = std::thread::Builder::new().stack_size(128 << 10);
     let root = File::open(&top).unwrap();
-    let deletion = thread.spawn(move || empty(&root, MAX_DELETION)).unwrap();
+    let deletion = thread
+        .spawn(move || empty(&root, &limit(MAX_DELETION)))
+        .unwrap();
     deletion.join().unwrap().unwrap();
     assert_eq!(fs::read_dir(top).unwrap().count(), 0);
 }
@@ -526,24 +528,29 @@ fn a_deletion_ends_while_someone_keeps_adding_files() {
         while fs::read_dir(&scratch.0).unwrap().count() < 100 {
             assert!(writing());
         }
-        let found = empty(&root, Duration::from_secs(1)).unwrap_err();
+        let found = empty(&root, &limit(Duration::from_secs(1))).unwrap_err();
         assert_eq!(found.kind(), io::ErrorKind::TimedOut);
         assert!(writing());
         stop.store(true, Relaxed);
     });
-    empty(&root, MAX_DELETION).unwrap();
+    empty(&root, &limit(MAX_DELETION)).unwrap();
     assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
 
     // Someone can also take all the names that a deletion wants to use.
-    for name in ["1", "nested"] {
+    for name in ["1", "2", "nested"] {
         fs::create_dir(scratch.0.join(name)).unwrap();
     }
-    let lift = |end| lift(&root, c"nested", &root, &mut 0, end);
-    let found = lift(Instant::now()).unwrap_err();
+    // The time is over after the first of them.
+    let first = Cell::new(true);
+    let in_time = || {
+        let late = io::Error::from(io::ErrorKind::TimedOut);
+        first.replace(false).then_some(()).ok_or(late)
+    };
+    let found = lift(&root, c"nested", &root, &mut 0, &in_time).unwrap_err();
     assert_eq!(found.kind(), io::ErrorKind::TimedOut);
     assert!(scratch.0.join("nested").exists());
-    lift(Instant::now() + MAX_DELETION).unwrap();
-    assert!(!scratch.0.join("nested").exists() && scratch.0.join("2").exists());
+    lift(&root, c"nested", &root, &mut 0, &limit(MAX_DELETION)).unwrap();
+    assert!(!scratch.0.join("nested").exists() && scratch.0.join("3").exists());
 }
 
 #[test]
@@ -559,11 +566,11 @@ fn a_deletion_never_replaces_a_locked_folder() {
     fs::create_dir(places[0].join("nested")).unwrap();
     let locked = DirectoryLock::new(File::open(&places[1]).unwrap()).unwrap();
     let root = File::open(&scratch.0).unwrap();
-    let found = empty(&root, MAX_DELETION).unwrap_err();
+    let found = empty(&root, &limit(MAX_DELETION)).unwrap_err();
     assert_eq!(found.kind(), io::ErrorKind::WouldBlock);
     assert!(is_at(locked.folder(), &places[1]));
     drop(locked);
-    empty(&root, MAX_DELETION).unwrap();
+    empty(&root, &limit(MAX_DELETION)).unwrap();
     assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
 }
 

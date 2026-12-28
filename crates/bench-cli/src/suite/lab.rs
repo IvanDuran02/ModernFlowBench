@@ -283,7 +283,7 @@ fn a_mounted_folder_is_never_emptied() {
         let place = trial.join(place);
         fs::create_dir_all(&place).unwrap();
         mount(&outside, &place);
-        assert!(empty(&fs::File::open(&trial).unwrap(), MAX_DELETION).is_err());
+        assert!(empty(&fs::File::open(&trial).unwrap(), &limit(MAX_DELETION)).is_err());
         assert!(kept.exists() && outside.join("kept").exists());
         // It can be somewhere else by now.
         let place = fs::read_to_string("/proc/self/mountinfo").unwrap();
@@ -291,7 +291,7 @@ fn a_mounted_folder_is_never_emptied() {
         let mut place = place.filter(|path| path.starts_with(trial.to_str().unwrap()));
         let place = place.next_back().unwrap();
         unmount(place.as_ref());
-        assert!(empty(&fs::File::open(&trial).unwrap(), MAX_DELETION).is_ok());
+        assert!(empty(&fs::File::open(&trial).unwrap(), &limit(MAX_DELETION)).is_ok());
         assert_eq!(fs::read_dir(&trial).unwrap().count(), 0);
     }
 

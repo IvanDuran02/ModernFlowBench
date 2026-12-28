@@ -189,7 +189,8 @@ impl Store {
             let stuck = || Error::Leftovers(shown.clone());
             let copies = unlock(self.lock.folder(), COPIES).ok().flatten();
             let copies = copies.ok_or_else(stuck)?;
-            empty(copies.folder(), MAX_DELETION).map_err(|_| stuck())?;
+            let in_time = limit(MAX_DELETION);
+            empty(copies.folder(), &in_time).map_err(|_| stuck())?;
             let _ = self.copies.set(copies);
         }
         let copies = self.copies.get().ok_or(Error::Storage)?;
@@ -339,13 +340,12 @@ fn folder(path: &Path) -> io::Result<()> {
 /// Running trials and open stores have locked their folders. If one of them was
 /// moved in here, this fails and leaves it alone. The same goes for a mounted
 /// file system. It also fails when the time is over.
-fn empty(root: &File, time: Duration) -> io::Result<()> {
-    let end = Instant::now() + time;
+fn empty(root: &File, in_time: &impl Fn() -> io::Result<()>) -> io::Result<()> {
     root.set_permissions(Permissions::from_mode(0o700))?;
     let mut next = 0_u64;
     loop {
         let mut done = true;
-        for name in names(root, end)? {
+        for name in names(root, in_time)? {
             let name = name?;
             done = false;
             let Some(folder) = unlock(root, &name)? else {
@@ -353,13 +353,13 @@ fn empty(root: &File, time: Duration) -> io::Result<()> {
                 continue;
             };
             let folder = folder.folder();
-            for name in names(folder, end)? {
+            for name in names(folder, in_time)? {
                 let name = name?;
                 if unlock(folder, &name)?.is_none() {
                     unlinkat(folder, &name, AtFlags::empty())?;
                     continue;
                 }
-                lift(folder, &name, root, &mut next, end)?;
+                lift(folder, &name, root, &mut next, in_time)?;
             }
             unlinkat(root, &name, AtFlags::REMOVEDIR)?;
         }
@@ -370,30 +370,44 @@ fn empty(root: &File, time: Duration) -> io::Result<()> {
 }
 
 /// Move a nested folder to the top. Its new name is the next free number.
-fn lift(from: &File, name: &CStr, root: &File, next: &mut u64, end: Instant) -> io::Result<()> {
+fn lift(
+    from: &File,
+    name: &CStr,
+    root: &File,
+    next: &mut u64,
+    in_time: &impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
     loop {
-        in_time(end)?;
+        in_time()?;
         *next += 1;
+        let to = next.to_string();
         // Without this flag, it would replace an empty folder, even the one of
         // a running trial.
         let flags = RenameFlags::NOREPLACE;
-        match renameat_with(from, name, root, next.to_string(), flags) {
+        match renameat_with(from, name, root, to, flags) {
             Err(Errno::EXIST) => (),
             result => return Ok(result?),
         }
     }
 }
 
-fn in_time(end: Instant) -> io::Result<()> {
-    if Instant::now() >= end {
-        return Err(io::ErrorKind::TimedOut.into());
+/// Fails as soon as the time is over.
+fn limit(time: Duration) -> impl Fn() -> io::Result<()> {
+    let end = Instant::now() + time;
+    move || {
+        if Instant::now() >= end {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
     }
-    Ok(())
 }
 
-fn names(folder: &File, end: Instant) -> io::Result<impl Iterator<Item = io::Result<CString>>> {
+fn names(
+    folder: &File,
+    in_time: &impl Fn() -> io::Result<()>,
+) -> io::Result<impl Iterator<Item = io::Result<CString>>> {
     let names = Dir::read_from(folder)?.map(move |entry| {
-        in_time(end)?;
+        in_time()?;
         Ok(entry?.file_name().to_owned())
     });
     Ok(names.filter(|name| !matches!(name, Ok(name) if [c".", c".."].contains(&&**name))))
@@ -449,7 +463,7 @@ struct Trial {
 
 impl Trial {
     fn delete(&self, copies: &DirectoryLock) -> io::Result<()> {
-        empty(self.folder.folder(), MAX_DELETION)?;
+        empty(self.folder.folder(), &limit(MAX_DELETION))?;
         let path = copies.path().join(&self.name);
         if is_at(self.folder.folder(), &path) {
             return fs::remove_dir(path);

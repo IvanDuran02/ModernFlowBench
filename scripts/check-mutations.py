@@ -111,6 +111,8 @@ CASES = [
      "evidence_from_another_driver_is_refused"),
     ("core", "suite/tree.rs", "path.strip_prefix(rule.strip_suffix('/').unwrap_or(rule))", "path.strip_prefix(rule)",
      "imports_bind_every_byte_and_identifier"),
+    ("core", "suite/freeze.rs", "if total > MAX_BLOBS {", "if false {",
+     "imports_bind_every_byte_and_identifier"),
     ("core", "suite/freeze.rs", "if bytes.len() > MAX_BLOB {", "if false {",
      "imports_bind_every_byte_and_identifier"),
     ("core", "suite/case.rs", 'require(files.iter().all(marked), "canary")?;', "",
@@ -156,8 +158,8 @@ CASES = [
      "component_documents_cannot_hide_or_smuggle_files"),
     ("core", "suite/profile.rs", "|| !AGENT_DIRS.contains(folders.first()?)", "",
      "component_documents_cannot_hide_or_smuggle_files"),
-    ("core", "suite/profile.rs", "State::Unknown => !documentation && self.paths.is_empty(),",
-     "State::Unknown => !documentation,", "component_documents_cannot_hide_or_smuggle_files"),
+    ("core", "suite/profile.rs", "_ if !self.paths.is_empty() => false,", "",
+     "component_documents_cannot_hide_or_smuggle_files"),
     ("core", "context.rs", "if editor || matches!(", "if matches!(",
      "names_are_classified_by_what_an_agent_does_with_them"),
     ("core", "context.rs", " && !skill(n)", "", "names_are_classified_by_what_an_agent_does_with_them"),
@@ -198,6 +200,10 @@ CASES = [
      "another_driver_has_to_reach_the_same_decisions"),
     ("core", "suite/freeze.rs", "candidate[format!(\"{kind}_id\")] = json!(stamp.id(kind));", "",
      "another_driver_has_to_reach_the_same_decisions"),
+    ("core", "suite/freeze.rs", "if stamp.namespace == self.env.stamp.namespace {", "if false {",
+     "another_driver_has_to_reach_the_same_decisions"),
+    ("core", "suite/plan.rs", "if stamp.namespace == self.draft.index.request.stamp.namespace {", "if false {",
+     "another_driver_has_to_reach_the_same_decisions"),
     ("core", "suite/freeze.rs", "        index.stamp = stamp;\n", "",
      "another_driver_has_to_reach_the_same_decisions"),
     ("core", "suite/freeze.rs", "            Err(Refusal::NoEligibleCase(rejected)) => rejected,\n", "",
@@ -210,6 +216,8 @@ CASES = [
     ("core", "suite/plan.rs", "(e.arm_id.clone(), e.reason)", "(None::<String>, e.reason)",
      "another_driver_has_to_reach_the_same_decisions"),
     # Import folders, the private store and trial copies.
+    ("cli", "suite/mod.rs", "ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS", "ResolveFlags::BENEATH",
+     "authored_folders_are_read_without_following_or_waiting_for_anything"),
     ("cli", "suite/mod.rs", "|| meta.nlink() != 1", "",
      "authored_folders_are_read_without_following_or_waiting_for_anything"),
     ("cli", "suite/mod.rs", "|| schema(&db)? != schema(&reference)?", "",
@@ -220,19 +228,21 @@ CASES = [
      "a_changed_store_is_refused"),
     ("cli", "suite/mod.rs", "if read(File::open(lock.path())?, MARK, MARKED.len()).as_deref() != Some(MARKED) {",
      "if false {", "a_store_changes_nothing_that_it_did_not_create"),
-    ("cli", "suite/mod.rs", 'clear(&copies).map_err(|_| Error::Leftovers(self.dir.join("copies")))?;', "",
+    ("cli", "suite/mod.rs", "clear(&self.inside(name)).map_err(|_| Error::Leftovers(self.dir.join(name)))?;", "",
      "trials_share_no_files_with_each_other_or_the_plan"),
     ("cli", "suite/mod.rs", "let _ = store.tidy();", "store.tidy()?;",
      "trials_share_no_files_with_each_other_or_the_plan"),
-    ("cli", "suite/mod.rs", 'self.lock.path().join("copies")', 'self.dir.join("copies")',
+    ("cli", "suite/mod.rs", "self.lock.path().join(name)", "self.dir.join(name)",
      "a_renamed_store_never_touches_the_one_that_took_its_place"),
     ("cli", "suite/mod.rs", "let stayed = self.lock.is_at(&self.dir);", "let stayed = true;",
      "a_renamed_store_never_touches_the_one_that_took_its_place"),
     ("cli", "suite/mod.rs", "AND length(bytes)<=?", "AND ?>0",
      "a_changed_store_is_refused"),
-    ("cli", "suite/mod.rs", "let _ = clear(&self.path);", "",
+    ("cli", "suite/mod.rs", "if clear(&self.path()).is_err() {", "if false {",
      "trials_share_no_files_with_each_other_or_the_plan"),
-    ("cli", "suite/mod.rs", "empty(path)?;", "",
+    ("cli", "suite/mod.rs", "self.store.left.borrow_mut().push(name);", "drop(name);",
+     "trials_share_no_files_with_each_other_or_the_plan"),
+    ("cli", "suite/mod.rs", "if file.exec() { 0o700 } else { 0o600 }", "0o600",
      "trials_share_no_files_with_each_other_or_the_plan"),
     ("cli", "suite/mod.rs", "fs::set_permissions(&path, Permissions::from_mode(0o700))?;", "",
      "trials_share_no_files_with_each_other_or_the_plan"),
@@ -286,7 +296,7 @@ def replay(work, cases):
             sign = {".py": "\nAssertionError: ", ".rs": " ... FAILED"}.get(test[-3:], f"::{test} ... FAILED")
             if not result.returncode or sign not in result.stdout:
                 raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}")
-            print(f"{test} caught the regression in {filename}")
+            print(f"{test} caught the regression in {filename}", flush=True)
         finally:
             path.write_text(original)
 

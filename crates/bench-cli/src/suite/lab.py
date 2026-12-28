@@ -4,6 +4,7 @@ Project code runs in sandboxes that this process controls from the outside. One
 sandbox compiles. Every question gets a new one, so nothing carries over."""
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -23,7 +24,10 @@ job = json.load(sys.stdin)
 
 
 def sandbox(command, files, stdin, seconds, limit):
-    """Return the exit status and at most `limit` + 1 bytes of output."""
+    """Return the exit status and at most `limit` + 1 bytes of output.
+
+    Fails unless Bubblewrap reports that it really started the command. Its own
+    errors look like a failed build or a crash, and would count against an edit."""
     args = [
         "/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all",
         "--unshare-user", "--disable-userns", "--clearenv", "--setenv", "PATH", "/usr/bin",
@@ -41,20 +45,40 @@ def sandbox(command, files, stdin, seconds, limit):
         os.lseek(handles[-1], 0, os.SEEK_SET)
         return handles[-1]
 
+    def stop(pid):
+        # End the sandbox from inside. Bubblewrap itself has to stay alive to report.
+        if pid is not None:
+            try:
+                signal.pidfd_send_signal(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
     try:
         for path, (mode, data) in files.items():
             args += ["--perms", mode, "--ro-bind-data", str(handle(data)), path]
-        args += ["--remount-ro", "/", "--chdir", "/work", *command]
-        child = subprocess.Popen(args, stdin=handle(stdin), stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, pass_fds=handles[:-1])
-        timer = threading.Timer(seconds, child.kill)
-        timer.start()
-        output = child.stdout.read(limit + 1)
-        if len(output) > limit:
-            child.kill()
-        status = child.wait()
-        timer.cancel()
-        return status, output
+        reader, writer = os.pipe2(os.O_CLOEXEC)
+        # Bubblewrap closes these before it starts the command.
+        inherited = [*handles, writer]
+        with open(reader) as report:
+            args += ["--json-status-fd", str(writer), "--remount-ro", "/", "--chdir", "/work", *command]
+            child = subprocess.Popen(args, stdin=handle(stdin), stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, pass_fds=inherited)
+            os.close(writer)
+            pid = json.loads(report.readline())["child-pid"]
+            try:
+                handles.append(pid := os.pidfd_open(pid))
+            except ProcessLookupError:
+                pid = None  # It already ended.
+            timer = threading.Timer(seconds, stop, [pid])
+            timer.start()
+            output = child.stdout.read(limit + 1)
+            if len(output) > limit:
+                stop(pid)
+            child.wait()
+            timer.cancel()
+            # Missing if the command was never executed or Bubblewrap itself died.
+            status, = [row["exit-code"] for row in map(json.loads, report) if "exit-code" in row]
+            return status, output
     finally:
         for fd in handles:
             os.close(fd)

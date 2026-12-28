@@ -23,6 +23,7 @@ const LIMITS: [&str; 6] = [
 
 struct Lab {
     identity: String,
+    script: String,
     /// Compare each observation with the in-process driver.
     compare: bool,
     calls: usize,
@@ -36,6 +37,9 @@ struct Reply {
 
 impl Lab {
     fn new(compare: bool) -> Self {
+        Self::with(LAB.into(), compare)
+    }
+    fn with(script: String, compare: bool) -> Self {
         let version = |tool: &str| {
             let output = Command::new(tool).arg("--version").output().unwrap();
             assert!(output.status.success());
@@ -43,7 +47,8 @@ impl Lab {
         };
         let tools = [version("/usr/bin/gcc"), version("/usr/bin/bwrap")];
         Self {
-            identity: digest(&json!(["parcel-lab-1", LAB, LIMITS, tools])),
+            identity: digest(&json!(["parcel-lab-1", script, LIMITS, tools])),
+            script,
             compare,
             calls: 0,
         }
@@ -63,7 +68,7 @@ impl Lab {
             .args(["--expand-environment=no", "--working-directory=/"])
             .args(LIMITS.iter().flat_map(|limit| ["-p", limit]))
             .args(["/usr/bin/env", "-i", "PATH=/usr/bin", "/usr/bin/python3"])
-            .args(["-I", "-S", "-c", LAB])
+            .args(["-I", "-S", "-c", &self.script])
             .env_clear()
             .env("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")?)
             .current_dir("/")
@@ -127,7 +132,7 @@ fn a_real_build_reaches_the_frozen_decisions() {
     assert_eq!(lost.iter().filter(|e| e.reason == "build_break").count(), 3);
     fixture.component("readme")["state"] = json!("essential");
     let draft = fixture.propose(request(), &mut lab).unwrap();
-    assert_eq!(draft.excluded().len(), 1);
+    assert_eq!(draft.excluded(), []);
 }
 
 /// Each input selects one way to cheat. Honest failures print `nothing`.
@@ -238,4 +243,38 @@ fn a_hostile_program_only_affects_its_own_answers() {
         panic!("a forged verdict must not count");
     };
     assert_eq!(rejected[0].reason, "reference_rejected");
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and GCC 15"]
+fn a_sandbox_without_a_report_is_never_evidence() {
+    let mut fixture = Fixture::load();
+    fixture.0["project"]["src/parcel.c"] = json!(HOSTILE);
+    let tree = fixture.tree().unwrap();
+    let observe = |script: String, input| {
+        let check_id = "check";
+        Lab::with(script, false).observe(&tree, &[Query { check_id, input }], 1)
+    };
+    let answers = |answer: Option<&str>| {
+        let row = ("check".to_owned(), answer.map(str::to_owned));
+        Observation::Answers(vec![row])
+    };
+    assert_eq!(observe(LAB.into(), "x\n"), answers(Some("nothing\n")));
+    assert_eq!(observe(LAB.into(), "l\n"), answers(None));
+    for (old, new, input) in [
+        // Nothing starts at all, then only the compiler or only the program.
+        (r#""/usr/bin/bwrap""#, r#""/usr/bin/false""#, "x\n"),
+        (r#"["/usr/bin/sh""#, r#"["/usr/bin/missing""#, "x\n"),
+        (r#"("0555", binary)"#, r#"("0444", binary)"#, "x\n"),
+        // Bubblewrap dies together with an endless program.
+        (
+            "signal.pidfd_send_signal(pid, signal.SIGKILL)",
+            "child.kill()",
+            "l\n",
+        ),
+    ] {
+        assert_eq!(LAB.matches(old).count(), 1, "{old}");
+        let found = observe(LAB.replace(old, new), input);
+        assert_eq!(found, Observation::Lost, "{new}");
+    }
 }

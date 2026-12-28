@@ -10,7 +10,7 @@ use modernflowbench_core::suite::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustix::{
     fs::{
-        AtFlags, CWD, Dir, Mode, OFlags, RenameFlags, ResolveFlags, openat2, renameat_with,
+        AtFlags, CWD, Dir, Mode, OFlags, RenameFlags, ResolveFlags, openat, openat2, renameat_with,
         unlinkat,
     },
     io::Errno,
@@ -30,7 +30,7 @@ use std::{
     },
     path::{Path, PathBuf},
     rc::Rc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 const NAME: &str = "suites.sqlite3";
@@ -41,6 +41,9 @@ const MARKED: &[u8] = b"ModernFlowBench suite store\n";
 const COPIES: &str = "copies";
 /// The name of a new folder in there, until the store can give it its own.
 const NEW: &str = "new";
+/// Shows that a folder in there belongs to a trial. The trial does not see this
+/// file, and it is the last one to be deleted.
+const TRIAL: &CStr = c"modernflowbench-trial";
 /// How long one deletion may take. Only a program that keeps adding files needs
 /// more, or a huge folder on a slow disk. The next attempt continues there.
 const MAX_DELETION: Duration = Duration::from_secs(300);
@@ -122,8 +125,8 @@ pub struct Store {
     dir: PathBuf,
     /// Locked like the store, so that another one never takes it for its own.
     copies: OnceCell<DirectoryLock>,
-    /// Trials whose files still have to be deleted.
-    left: RefCell<Vec<Trial>>,
+    /// Trials whose files still exist. Nothing else holds those that ended.
+    trials: RefCell<Vec<Rc<Trial>>>,
     lock: DirectoryLock,
 }
 
@@ -164,7 +167,7 @@ impl Store {
         let store = Self {
             dir: dir.into(),
             copies: OnceCell::new(),
-            left: RefCell::default(),
+            trials: RefCell::default(),
             lock,
         };
         store.database()?;
@@ -192,18 +195,19 @@ impl Store {
             let stuck = || Error::Leftovers(shown.clone());
             let copies = unlock(self.lock.folder(), COPIES).ok().flatten();
             let copies = copies.ok_or_else(stuck)?;
-            recover(&copies, &limit(MAX_DELETION))?;
             let _ = self.copies.set(copies);
         }
         let copies = self.copies.get().ok_or(Error::Storage)?;
         let stayed = is_at(copies.folder(), &place);
         stayed.then_some(()).ok_or(Error::Storage)?;
-        let mut left = self.left.borrow_mut();
-        while let Some(trial) = left.last() {
-            trial.delete(copies, &limit(MAX_DELETION))?;
-            left.pop();
+        let in_time = limit(MAX_DELETION);
+        let mut trials = self.trials.borrow_mut();
+        let ended = |trial: &Rc<Trial>| Rc::strong_count(trial) == 1;
+        while let Some(at) = trials.iter().position(ended) {
+            trials[at].delete(copies, &in_time)?;
+            trials.swap_remove(at);
         }
-        vacate(copies)?;
+        recover(copies, &trials, &in_time)?;
         Ok(copies)
     }
     /// Another store may be at the old path by now, so nothing works until this
@@ -276,7 +280,8 @@ impl Store {
     pub fn copy(&self, start: &Start) -> Result<TrialFiles<'_>> {
         self.stayed()?;
         let copies = self.copies()?;
-        let trial = Trial::new(copies)?;
+        let trial = Rc::new(Trial::new(copies)?);
+        self.trials.borrow_mut().push(trial.clone());
         let path = trial.folder.path();
         // Dropping `copy` on an error deletes whatever was written.
         let copy = TrialFiles {
@@ -327,20 +332,26 @@ fn folder(path: &Path) -> io::Result<()> {
 }
 
 /// Delete the trials that a crash left. Anything else stays as it is, such as a
-/// store that someone moved in here. This fails and names one of these.
-fn recover(copies: &DirectoryLock, in_time: &impl Fn() -> io::Result<()>) -> Result<()> {
+/// store that someone moved in here. This fails and names one of these. It skips
+/// the trials in `known`.
+fn recover(
+    copies: &DirectoryLock,
+    known: &[Rc<Trial>],
+    in_time: &impl Fn() -> io::Result<()>,
+) -> Result<()> {
     let place = real(copies);
-    let stuck = |_| Error::Leftovers(place.clone());
-    // If this fails, the folder is found below.
-    let _ = vacate(copies);
     loop {
         let (mut other, mut deleted) = (None, false);
-        for name in names(copies.folder(), in_time).map_err(stuck)? {
-            let name = name.map_err(stuck)?;
+        for name in names(copies.folder(), in_time)? {
+            let name = name.map_err(|_| Error::Leftovers(place.clone()))?;
+            let path = copies.path().join(OsStr::from_bytes(name.to_bytes()));
+            if known.iter().any(|t| is_at(t.folder.folder(), &path)) {
+                continue;
+            }
             if let Some(trial) = Trial::find(copies, &name) {
                 trial.delete(copies, in_time)?;
                 deleted = true;
-            } else {
+            } else if !vacate(copies, &name) {
                 other = Some(place.join(OsStr::from_bytes(name.to_bytes())));
             }
         }
@@ -350,21 +361,16 @@ fn recover(copies: &DirectoryLock, in_time: &impl Fn() -> io::Result<()>) -> Res
     }
 }
 
-/// Make room for the next trial. A crash can leave its folder before it gets its
-/// own name. That one is empty, and nothing else can be removed like this. A
-/// running trial that someone moved here has a lock.
-fn vacate(copies: &DirectoryLock) -> Result<()> {
+/// Remove an empty folder that nobody has locked. This is what a crash leaves
+/// before a trial has its mark, or after it has lost it again.
+fn vacate(copies: &DirectoryLock, name: &CStr) -> bool {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let within = ResolveFlags::NO_XDEV;
-    let new = openat2(copies.folder(), NEW, flags, Mode::empty(), within);
-    let path = copies.path().join(NEW);
-    if let Some(_lock) = new.ok().and_then(|new| DirectoryLock::new(new.into()).ok()) {
-        let _ = fs::remove_dir(&path);
-    }
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        _ => Err(Error::Leftovers(real(copies).join(NEW))),
-    }
+    let folder = openat2(copies.folder(), name, flags, Mode::empty(), within);
+    let lock = folder.map_err(io::Error::from);
+    let lock = lock.and_then(|folder| DirectoryLock::new(folder.into()));
+    // This keeps a folder with anything in it.
+    lock.is_ok_and(|_lock| unlinkat(copies.folder(), name, AtFlags::REMOVEDIR).is_ok())
 }
 
 /// Where a folder is now, in a form that people can use.
@@ -378,7 +384,7 @@ fn real(folder: &DirectoryLock) -> PathBuf {
 /// stay short, nothing recurses and only a few descriptors are open at a time.
 /// If someone moved a running trial or a store in here, this fails and leaves it
 /// alone. The same goes for a mounted file system. It also fails when the time
-/// is over.
+/// is over. The mark of a trial stays, so that a crash cannot hide the rest.
 fn empty(root: &File, in_time: &impl Fn() -> io::Result<()>) -> io::Result<()> {
     root.set_permissions(Permissions::from_mode(0o700))?;
     let mut next = 0_u64;
@@ -386,6 +392,9 @@ fn empty(root: &File, in_time: &impl Fn() -> io::Result<()>) -> io::Result<()> {
         let mut done = true;
         for name in names(root, in_time)? {
             let name = name?;
+            if *name == *TRIAL {
+                continue;
+            }
             done = false;
             let Some(folder) = unlock(root, &name)? else {
                 unlinkat(root, &name, AtFlags::empty())?;
@@ -516,60 +525,58 @@ fn write(root: &Path, tree: &Tree) -> io::Result<()> {
 
 /// The folder of one trial. The lock leads to it, whatever has its name, and
 /// keeps every store from deleting it.
-#[derive(Clone)]
 struct Trial {
-    name: String,
-    folder: Rc<DirectoryLock>,
+    name: CString,
+    folder: DirectoryLock,
 }
 
 impl Trial {
-    /// A folder keeps its inode number and time of birth wherever it is moved.
-    /// After a crash, this name shows that a store has made it. The number alone
-    /// is not enough, because the next new folder can get it after a deletion.
-    /// Not every file system knows the time.
-    fn name(number: u64, born: io::Result<SystemTime>) -> Option<String> {
-        let born = born.ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-        (!born.is_zero()).then(|| format!("trial-{number}-{}", born.as_nanos()))
-    }
-    /// Make an empty folder. If this fails halfway, `vacate` removes it.
+    /// Make an empty folder with a mark. If this fails halfway, `recover` finds
+    /// what is left.
     fn new(copies: &DirectoryLock) -> io::Result<Self> {
         folder(&copies.path().join(NEW))?;
         let folder = unlock(copies.folder(), NEW)?.ok_or(io::ErrorKind::NotADirectory)?;
-        let meta = folder.folder().metadata()?;
-        // No store ever takes the second name for an old trial of its own.
-        let name = Self::name(meta.ino(), meta.created());
-        let name = name.unwrap_or_else(|| format!("trial-{}", meta.ino()));
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        openat(folder.folder(), TRIAL, flags, Mode::RUSR | Mode::WUSR)?;
+        // No other folder here can have this number.
+        let name = format!("trial-{}", folder.folder().metadata()?.ino());
+        let name = CString::new(name)?;
         let (copies, flags) = (copies.folder(), RenameFlags::NOREPLACE);
         renameat_with(copies, NEW, copies, &name, flags)?;
-        let folder = Rc::new(folder);
         Ok(Self { name, folder })
     }
-    /// Take the folder with this name if a store has made it and nothing uses it.
+    /// Take the folder with this name if it belongs to a trial that ended.
     fn find(copies: &DirectoryLock, name: &CStr) -> Option<Self> {
-        let name = name.to_str().ok()?;
-        let found = fs::symlink_metadata(copies.path().join(name)).ok()?;
-        if Self::name(found.ino(), found.created()).as_deref() != Some(name) {
+        let mark = Path::new(OsStr::from_bytes(name.to_bytes()));
+        let mark = mark.join(OsStr::from_bytes(TRIAL.to_bytes()));
+        let mark = fs::symlink_metadata(copies.path().join(mark)).ok()?;
+        if !mark.is_file() {
             return None;
         }
-        let folder = Rc::new(unlock(copies.folder(), name).ok()??);
+        let folder = unlock(copies.folder(), name).ok()??;
         let name = name.to_owned();
         Some(Self { name, folder })
+    }
+    fn path(&self, copies: &Path) -> PathBuf {
+        copies.join(OsStr::from_bytes(self.name.to_bytes()))
     }
     fn delete(&self, copies: &DirectoryLock, in_time: &impl Fn() -> io::Result<()>) -> Result<()> {
         // It can be somewhere else by now.
         let stuck = |_| Error::Leftovers(real(&self.folder));
-        empty(self.folder.folder(), in_time).map_err(stuck)?;
-        let path = copies.path().join(&self.name);
-        let deleted = if is_at(self.folder.folder(), &path) {
-            fs::remove_dir(path)
-        } else {
-            // Something else in its place does not belong to this trial.
-            match fs::symlink_metadata(path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                found => found.and(Err(io::ErrorKind::AlreadyExists.into())),
-            }
-        };
-        deleted.map_err(|_| Error::Leftovers(real(copies).join(&self.name)))
+        let folder = self.folder.folder();
+        empty(folder, in_time).map_err(stuck)?;
+        match unlinkat(folder, TRIAL, AtFlags::empty()) {
+            // An earlier attempt got this far.
+            Err(Errno::NOENT) => (),
+            deleted => deleted.map_err(io::Error::from).map_err(stuck)?,
+        }
+        // `recover` looks at anything else that is in its place.
+        let path = self.path(&copies.path());
+        if is_at(folder, &path) {
+            let stuck = |_| Error::Leftovers(self.path(&real(copies)));
+            fs::remove_dir(path).map_err(stuck)?;
+        }
+        Ok(())
     }
 }
 
@@ -580,7 +587,7 @@ impl Trial {
 /// them with [`fs::canonicalize`] before another program gets them. Never keep
 /// a copy of them for longer than the trial. They can lead to a later one.
 pub struct TrialFiles<'a> {
-    trial: Trial,
+    trial: Rc<Trial>,
     source: PathBuf,
     home: PathBuf,
     // The locks of the store have to outlive its copies.
@@ -601,8 +608,9 @@ impl Drop for TrialFiles<'_> {
     fn drop(&mut self) {
         // `tidy` and the next copy try again, and report it if that fails.
         let copies = self.store.copies.get();
-        if !copies.is_some_and(|copies| self.trial.delete(copies, &limit(MAX_DELETION)).is_ok()) {
-            self.store.left.borrow_mut().push(self.trial.clone());
+        if copies.is_some_and(|copies| self.trial.delete(copies, &limit(MAX_DELETION)).is_ok()) {
+            let mut trials = self.store.trials.borrow_mut();
+            trials.retain(|trial| !Rc::ptr_eq(trial, &self.trial));
         }
     }
 }

@@ -56,19 +56,19 @@ fn top<'a>(trial: &'a TrialFiles) -> &'a Path {
 fn place(trial: &TrialFiles) -> PathBuf {
     fs::canonicalize(top(trial)).unwrap()
 }
-/// The name that a store would give this folder.
-fn trial_name(folder: &Path) -> String {
-    let meta = fs::metadata(folder).unwrap();
-    let name = Trial::name(meta.ino(), meta.created());
-    name.expect("These tests need a file system that knows the time of birth.")
-}
 /// A folder that a crash left in `copies`.
 fn leftover(copies: &Path) -> PathBuf {
     let new = copies.join("made");
     fs::create_dir(&new).unwrap();
-    let place = copies.join(trial_name(&new));
+    fs::write(trial_mark(&new), "").unwrap();
+    let number = fs::metadata(&new).unwrap().ino();
+    let place = copies.join(format!("trial-{number}"));
     fs::rename(new, &place).unwrap();
     place
+}
+/// Shows that this folder belongs to a trial.
+fn trial_mark(trial: &Path) -> PathBuf {
+    trial.join(TRIAL.to_str().unwrap())
 }
 /// The limit for open files belongs to a process, so a test that changes it
 /// needs one of its own. Returns whether this is that process.
@@ -484,9 +484,20 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
         // The system releases the locks of a process that is gone.
         flock(crashed.trial.folder.folder(), FlockOperation::Unlock).unwrap();
         std::mem::forget(crashed);
-        // It can also happen before a new folder has its name.
-        fs::create_dir(copies.join("new")).unwrap();
-        assert_eq!(fs::read_dir(&copies).unwrap().count(), 2);
+        // It can also happen at every step before a folder has its name, and
+        // before the last one of a deletion.
+        for name in ["new", "trial-1", "trial-2"] {
+            fs::create_dir(copies.join(name)).unwrap();
+        }
+        fs::write(trial_mark(&copies.join("trial-1")), "").unwrap();
+        assert_eq!(fs::read_dir(&copies).unwrap().count(), 4);
+        if round == "warm" {
+            // For this store, its own trial is still running.
+            assert_eq!(store.tidy(), Ok(()));
+            assert_eq!(fs::read_dir(&copies).unwrap().count(), 1);
+            fs::create_dir(copies.join("new")).unwrap();
+            fs::write(trial_mark(&copies.join("new")), "").unwrap();
+        }
         drop(store);
         store = Store::open(&folder).unwrap();
         assert_eq!(fs::read_dir(&copies).unwrap().count(), 0);
@@ -510,14 +521,26 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
     let [stuck, other] = [(); 2].map(|()| store.copy(&start(&plan, "bare")).unwrap());
     let path = fs::canonicalize(top(&stuck)).unwrap();
     fs::remove_dir_all(&path).unwrap();
-    fs::create_dir(&path).unwrap();
+    fs::write(&path, "").unwrap();
     drop(stuck);
     let blocked = Some(Error::Leftovers(path.clone()));
     assert_eq!(store.tidy().err(), blocked);
     assert_eq!(store.copy(&start(&plan, "bare")).err(), blocked);
-    fs::remove_dir(&path).unwrap();
+    fs::remove_file(&path).unwrap();
     assert_eq!(store.tidy(), Ok(()));
     assert!(store.copy(&start(&plan, "bare")).is_ok());
+    // It can also hide its files next to its folder.
+    let trial = store.copy(&start(&plan, "bare")).unwrap();
+    let stray = copies.join("stray");
+    fs::rename(trial.source(), &stray).unwrap();
+    for trial in [Some(trial), None] {
+        let blocked = Some(Error::Leftovers(stray.clone()));
+        assert_eq!(store.tidy().err(), blocked);
+        assert_eq!(store.copy(&start(&plan, "bare")).err(), blocked);
+        drop(trial);
+    }
+    fs::remove_dir_all(&stray).unwrap();
+    assert_eq!(store.tidy(), Ok(()));
     assert_eq!(
         files(other.source()),
         expected(&start(&plan, "bare").source)
@@ -584,14 +607,17 @@ fn a_deletion_ends_while_someone_keeps_adding_files() {
         assert!(writing());
         stop.store(true, Relaxed);
     });
+    // What shows that this is a trial has to be there until the end.
+    fs::write(trial_mark(&scratch.0), "").unwrap();
     empty(&root, &limit(MAX_DELETION)).unwrap();
-    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+    fs::remove_file(trial_mark(&scratch.0)).unwrap();
 
     // Looking for old trials ends too. It names the folder, because it could not
     // read what is in there.
     fs::write(scratch.0.join("other"), "").unwrap();
     let copies = storage::lock(&scratch.0).unwrap();
-    let found = recover(&copies, &limit(Duration::ZERO)).unwrap_err();
+    let found = recover(&copies, &[], &limit(Duration::ZERO)).unwrap_err();
     assert_eq!(found, Error::Leftovers(real(&copies)));
 
     // Someone can also take all the names that a deletion wants to use.
@@ -673,6 +699,7 @@ fn a_store_only_deletes_its_own_trials() {
     let (used, theirs_0) = (place(&lost), place(&others[0]));
     fs::rename(&used, &away).unwrap();
     fs::rename(&theirs_0, &used).unwrap();
+    assert_eq!(first.tidy(), Err(Error::Leftovers(used.clone())));
     drop(lost);
     untouched();
     assert!(empty(&away));
@@ -842,9 +869,8 @@ fn a_store_keeps_what_someone_moved_between_its_trials() {
     Store::create(&there).unwrap().save_plan(&plan).unwrap();
     let copies = here.join("copies");
     let moved = File::open(&there).unwrap();
-    let own = trial_name(&there);
     let set = |mode| moved.set_permissions(Permissions::from_mode(mode)).unwrap();
-    for name in ["another", "new", "trial-1", &own] {
+    for name in ["another", "new", "trial-1"] {
         // An old trial next to it is deleted.
         let old = leftover(&copies);
         fs::rename(&there, copies.join(name)).unwrap();
@@ -863,20 +889,18 @@ fn a_store_keeps_what_someone_moved_between_its_trials() {
     // The same goes for other files, even in the place of an old trial.
     for row in 0..4 {
         let old = leftover(&copies);
-        fs::remove_dir(&old).unwrap();
-        // This folder often gets the number of the old one.
+        fs::remove_dir_all(&old).unwrap();
+        // This folder often gets the number of the old one. Older kernels can
+        // also give it the same time.
         let kept = scratch.0.join("kept");
         fs::create_dir(&kept).unwrap();
-        // Older kernels count the time in steps of a few milliseconds.
-        while old.ends_with(trial_name(&kept)) {
-            fs::remove_dir(&kept).unwrap();
-            std::thread::sleep(Duration::from_millis(1));
-            fs::create_dir(&kept).unwrap();
-        }
         let number = fs::metadata(&kept).unwrap().ino();
-        let same = copies.join(format!("trial-{number}-1"));
+        let same = copies.join(format!("trial-{number}"));
         let moved = [old, same, copies.join("new"), copies.join("another")][row].clone();
         fs::write(kept.join("file"), "").unwrap();
+        if row == 0 {
+            fs::create_dir(trial_mark(&kept)).unwrap();
+        }
         fs::rename(&kept, &moved).unwrap();
         fs::set_permissions(&moved, Permissions::from_mode(0o500)).unwrap();
         let store = Store::open(&here).unwrap();
@@ -941,38 +965,18 @@ fn a_store_keeps_what_someone_moved_between_its_trials() {
     fs::remove_dir(new.join("kept")).unwrap();
     let trial = store.copy(bare).unwrap();
     // It can even be a running trial of another store.
-    fs::remove_dir_all(trial.source()).unwrap();
-    fs::remove_dir_all(trial.home()).unwrap();
     fs::rename(place(&trial), copies.join("new")).unwrap();
     let other = Store::open(&here).unwrap();
+    assert_eq!(other.tidy(), Err(Error::Leftovers(copies.join("new"))));
+    // That does not depend on its files.
+    fs::remove_dir_all(trial.source()).unwrap();
+    fs::remove_dir_all(trial.home()).unwrap();
+    fs::remove_file(trial_mark(top(&trial))).unwrap();
     assert_eq!(other.tidy(), Err(Error::Leftovers(copies.join("new"))));
     drop(trial);
     assert!(copies.join("new").exists());
     assert_eq!(other.tidy(), Ok(()));
     assert!(!copies.join("new").exists());
-}
-
-#[test]
-fn an_old_trial_needs_proof_that_a_store_made_it() {
-    let born = SystemTime::UNIX_EPOCH + Duration::from_nanos(5);
-    assert_eq!(Trial::name(7, Ok(born)).as_deref(), Some("trial-7-5"));
-    // Without the time, another folder could have the same number.
-    let unknown = io::Error::from(io::ErrorKind::Unsupported);
-    let before = SystemTime::UNIX_EPOCH - Duration::from_nanos(5);
-    for born in [Err(unknown), Ok(SystemTime::UNIX_EPOCH), Ok(before)] {
-        assert_eq!(Trial::name(7, born), None);
-    }
-    // A trial has this name if its time is unknown.
-    let scratch = Scratch::new();
-    let folder = scratch.0.join("suites");
-    drop(Store::create(&folder).unwrap());
-    let old = leftover(&folder.join("copies"));
-    let name = format!("trial-{}", fs::metadata(&old).unwrap().ino());
-    let unknown = folder.join("copies").join(name);
-    fs::rename(old, &unknown).unwrap();
-    let store = Store::open(&folder).unwrap();
-    assert_eq!(store.tidy(), Err(Error::Leftovers(unknown.clone())));
-    assert!(unknown.exists());
 }
 
 #[test]

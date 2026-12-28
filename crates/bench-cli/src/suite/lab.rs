@@ -305,7 +305,7 @@ fn a_mounted_folder_is_never_emptied() {
         lock: DirectoryLock::new(fs::File::open(&dir).unwrap()).unwrap(),
         dir,
         copies: OnceCell::new(),
-        left: RefCell::default(),
+        trials: RefCell::default(),
     };
     let blocked = Some(Error::Leftovers(copies.clone()));
     assert_eq!(store.copies().err(), blocked);

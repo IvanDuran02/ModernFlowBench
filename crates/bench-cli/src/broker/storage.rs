@@ -6,8 +6,11 @@ use rustix::fs::{FlockOperation, flock};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Component, Path},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Component, Path, PathBuf},
 };
 
 pub(super) const V1: &str = include_str!("v1.sql");
@@ -25,6 +28,20 @@ pub(super) struct Store {
 pub(crate) struct DirectoryLock {
     handle: File,
     owner: u32,
+}
+
+impl DirectoryLock {
+    /// Leads to the locked folder itself, even after it was renamed. Works in
+    /// this process only, and only while the lock exists.
+    pub(crate) fn path(&self) -> PathBuf {
+        format!("/proc/self/fd/{}", self.handle.as_raw_fd()).into()
+    }
+    /// Whether `dir` is still the locked folder.
+    pub(crate) fn is_at(&self, dir: &Path) -> bool {
+        let id = |meta: fs::Metadata| (meta.dev(), meta.ino());
+        let found = fs::symlink_metadata(dir).map(id);
+        found.is_ok_and(|found| self.handle.metadata().map(id).is_ok_and(|id| id == found))
+    }
 }
 
 impl Drop for DirectoryLock {

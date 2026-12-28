@@ -105,12 +105,12 @@ fn read(root: impl AsFd, path: &str, max: usize) -> Option<Vec<u8>> {
 /// Frozen suites and locked plans in a private folder with one owner.
 pub struct Store {
     db: Connection,
-    copies: PathBuf,
+    dir: PathBuf,
     /// Nothing from an earlier process is left in `copies`.
     clean: Cell<bool>,
     next: Cell<u64>,
     // Drop after SQLite has closed.
-    _lock: DirectoryLock,
+    lock: DirectoryLock,
 }
 
 impl Store {
@@ -135,11 +135,12 @@ impl Store {
 
     /// Open a store that [`Store::create`] set up. Trial files that a crash
     /// left in it are deleted. If that fails, only [`Store::copy`] is refused.
+    /// The folder has to stay where it is while the store is open.
     pub fn open(dir: &Path) -> Result<Self> {
         let lock = storage::lock(dir)?;
         // SQLite can change or delete files next to a database as soon as it
         // looks at it. Find out first whether this folder belongs to a store.
-        if read(File::open(dir)?, MARK, MARKED.len()).as_deref() != Some(MARKED) {
+        if read(File::open(lock.path())?, MARK, MARKED.len()).as_deref() != Some(MARKED) {
             return Err(Error::Storage);
         }
         Self::load(dir, lock)
@@ -155,24 +156,34 @@ impl Store {
         }
         let store = Self {
             db,
-            copies: dir.join("copies"),
+            dir: dir.into(),
             clean: Cell::new(false),
             next: Cell::new(0),
-            _lock: lock,
+            lock,
         };
-        match store.tidy() {
-            Err(Error::Leftovers(_)) => Ok(store),
-            tidy => tidy.map(|()| store),
-        }
+        // Saved suites and plans need no working space. `copy` tries again.
+        let _ = store.tidy();
+        Ok(store)
     }
 
+    /// Working space in the locked folder, wherever that is by now.
+    fn copies(&self) -> PathBuf {
+        self.lock.path().join("copies")
+    }
     fn tidy(&self) -> Result<()> {
         if !self.clean.get() {
-            clear(&self.copies).map_err(|_| Error::Leftovers(self.copies.clone()))?;
-            folder(&self.copies)?;
+            let copies = self.copies();
+            clear(&copies).map_err(|_| Error::Leftovers(self.dir.join("copies")))?;
+            folder(&copies)?;
             self.clean.set(true);
         }
         Ok(())
+    }
+    /// SQLite looks for its journal at the old path. Another store may be there
+    /// by now, so nothing works until this one is opened again.
+    fn stayed(&self) -> Result<()> {
+        let stayed = self.lock.is_at(&self.dir);
+        stayed.then_some(()).ok_or(Error::Storage)
     }
 
     pub fn save_suite(&mut self, suite: &Suite) -> Result<()> {
@@ -182,6 +193,7 @@ impl Store {
         self.save("plan", plan.draft().digest(), &plan.objects())
     }
     fn save(&mut self, kind: &str, id: &str, objects: &Objects) -> Result<()> {
+        self.stayed()?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -206,6 +218,7 @@ impl Store {
 
     /// Rebuild a saved suite. Every byte is checked against `digest`.
     pub fn suite(&self, digest: &str) -> Result<Suite> {
+        self.stayed()?;
         if !known(&self.db, "suite", digest)? {
             return Err(Error::Unknown);
         }
@@ -213,6 +226,7 @@ impl Store {
     }
     /// Rebuild a saved plan. Every byte is checked against `digest`.
     pub fn plan(&self, digest: &str) -> Result<Locked> {
+        self.stayed()?;
         if !known(&self.db, "plan", digest)? {
             return Err(Error::Unknown);
         }
@@ -228,9 +242,10 @@ impl Store {
     /// Write a separate, writable copy of what an arm starts with. Nothing in
     /// it is shared with the store or with another copy.
     pub fn copy(&self, start: &Start) -> Result<TrialFiles<'_>> {
+        self.stayed()?;
         self.tidy()?;
         let n = self.next.replace(self.next.get() + 1);
-        let path = self.copies.join(n.to_string());
+        let path = self.copies().join(n.to_string());
         folder(&path)?;
         // Dropping `copy` on an error deletes whatever was written.
         let copy = TrialFiles {
@@ -357,6 +372,10 @@ fn write(root: &Path, tree: &Tree) -> io::Result<()> {
 }
 
 /// Files for one trial. They are deleted when this is dropped.
+///
+/// Both paths work in this process only. They lead to the files of this trial
+/// even if the store was renamed and another one took its place. Resolve them
+/// with [`fs::canonicalize`] before another program gets them.
 pub struct TrialFiles<'a> {
     path: PathBuf,
     // The lock of the store has to outlive its copies.

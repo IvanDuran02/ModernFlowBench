@@ -327,7 +327,7 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
     let folder = scratch.0.join("suites");
     let mut store = Store::create(&folder).unwrap();
     store.save_plan(&plan).unwrap();
-    let copies = store.copies.clone();
+    let copies = folder.join("copies");
     let outside = scratch.0.join("outside");
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("kept"), "").unwrap();
@@ -411,7 +411,51 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
     assert!(copies.is_file());
     fs::remove_file(&copies).unwrap();
     assert!(store.copy(&start(&plan, "bare")).is_ok());
+    // The same is true without any space for new files.
+    drop(store);
+    fs::remove_dir(&copies).unwrap();
+    fs::set_permissions(&folder, Permissions::from_mode(0o500)).unwrap();
+    let store = Store::open(&folder).unwrap();
+    assert!(store.plan(digest).is_ok());
+    let found = store.copy(&start(&plan, "bare")).err();
+    assert_eq!(found, Some(Error::Storage));
+    fs::set_permissions(&folder, Permissions::from_mode(0o700)).unwrap();
+    assert!(store.copy(&start(&plan, "bare")).is_ok());
     assert!(outside.join("kept").exists());
     assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o500);
     fs::set_permissions(&outside, Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_renamed_store_never_touches_the_one_that_took_its_place() {
+    let scratch = Scratch::new();
+    let (place, moved) = (scratch.0.join("suites"), scratch.0.join("moved"));
+    let plan = plan();
+    let [bare, current] = ["bare", "portable_current"].map(|arm| plan.start(arm).unwrap());
+    let mut first = Store::create(&place).unwrap();
+    first.save_plan(&plan).unwrap();
+    let old = first.copy(bare).unwrap();
+    fs::rename(&place, &moved).unwrap();
+    let mut second = Store::create(&place).unwrap();
+    second.save_plan(&plan).unwrap();
+    let new = second.copy(current).unwrap();
+
+    // Both trials have the same number in their own store.
+    assert_eq!(files(&old.source()), expected(&bare.source));
+    assert_eq!(files(&new.source()), expected(&current.source));
+    let real = fs::canonicalize(old.source()).unwrap();
+    assert_eq!(real, moved.join("copies/0/source"));
+    drop(old);
+    assert_eq!(fs::read_dir(moved.join("copies")).unwrap().count(), 0);
+    assert_eq!(files(&new.source()), expected(&current.source));
+
+    // The first store does nothing more until it is opened where it is now.
+    let digest = plan.draft().digest();
+    assert_eq!(first.copy(bare).err(), Some(Error::Storage));
+    assert_eq!(first.plan(digest).err(), Some(Error::Storage));
+    assert_eq!(first.suite(digest).err(), Some(Error::Storage));
+    assert_eq!(first.save_plan(&plan), Err(Error::Storage));
+    drop(first);
+    assert!(Store::open(&moved).unwrap().plan(digest).is_ok());
+    assert!(second.plan(digest).is_ok());
 }

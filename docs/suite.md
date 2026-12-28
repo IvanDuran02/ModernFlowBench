@@ -118,11 +118,11 @@ The arms of one task therefore run next to each other. For any two arms in one r
 
 A suite or plan needs only its confirmed digest to reopen. The library reads the stored inputs and driver observations, repeats every decision without running anything and requires the same digest. Changing a stored conclusion never works, even if all digests that refer to it are updated. Every record has to be there unchanged, including those that could be derived again.
 
-`recheck` repeats every control and preflight with another driver. M2.7 will use it with the final verifier. It returns new evidence with identifiers from a new namespace, which needs its own confirmation. It refuses if any case or task is decided differently, or if another arm is the first to fail. A driver without a usable result decides nothing.
+`recheck` repeats every control and preflight with another driver. M2.7 will use it with the final verifier. It returns new evidence with identifiers from a new namespace, which needs its own confirmation. It refuses if any case or task is decided differently, or if another arm is the first to fail. A driver without a usable result decides nothing, so two such drivers do not agree either. Remove a case that no driver can check before you freeze the suite.
 
-The private store is a folder of its own that only its owner can use. `Store::create` makes this folder and refuses a path that exists. It holds an append-only SQLite file for suites and plans, a small file named `store` that marks the folder, and `copies`. Do not keep other files there. `Store::open` changes nothing in a folder without that mark. If a crash interrupts `Store::create`, the mark is missing. Delete the folder and create it again. Saving fails if a record is already there with other contents.
+The private store is a folder of its own that only its owner can use. `Store::create` makes this folder and refuses a path that exists. It holds an append-only SQLite file for suites and plans, a small file named `store` that marks the folder, and `copies`. Do not keep other files there, and do not move the folder while the store is open. A moved store refuses to work until it is opened at its new path. `Store::open` changes nothing in a folder without that mark. If a crash interrupts `Store::create`, the mark is missing. Delete the folder and create it again. Saving fails if a record is already there with other contents.
 
-Each trial gets its own writable copy of the project and home files in `copies`. It is deleted afterwards, or when the store opens again after a crash. If that fails, for example because the files belong to another user, saved suites and plans stay readable, but no new copies are made.
+Each trial gets its own writable copy of the project and home files in `copies`. It is deleted afterwards, or when the store opens again after a crash. If that fails, for example because the files belong to another user, saved suites and plans stay readable, but no new copies are made. The paths of a trial work in this process only. Resolve them before you pass them to another program.
 
 ## When something is refused
 
@@ -163,7 +163,7 @@ Each trial gets its own writable copy of the project and home files in `copies`.
 | `agent_file`, `runtime_file` | An agent file is declared as documentation, or a file that can start programs as text. |
 | `home_file`, `credential` | A home file breaks the [rules above](#describe-the-current-setup), or it looks like a credential. |
 
-Folders and the private store add six more. `Storage` means that a folder or file is missing, damaged, linked or open to other users. `Leftovers` means that old trial files cannot be deleted. End every process that still uses the named folder, then delete it with the rights that this needs. `Exists` means that there is already something at the path of a new store. Open it if it is a store, or choose another path. `Version` means another database schema, so use the matching build. `Busy` means that another process has the store open. `Unknown` means that no suite or plan with this digest was saved here.
+Folders and the private store add six more. `Storage` means that a folder or file is missing, damaged, linked, open to other users or was moved while the store was open. `Leftovers` means that old trial files cannot be deleted. End every process that still uses the named folder, then delete it with the rights that this needs. `Exists` means that there is already something at the path of a new store. Open it if it is a store, or choose another path. `Version` means another database schema, so use the matching build. `Busy` means that another process has the store open. `Unknown` means that no suite or plan with this digest was saved here.
 
 ## Private formats
 

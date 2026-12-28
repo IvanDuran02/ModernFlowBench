@@ -36,12 +36,16 @@ impl DirectoryLock {
     pub(crate) fn path(&self) -> PathBuf {
         format!("/proc/self/fd/{}", self.handle.as_raw_fd()).into()
     }
-    /// Whether `dir` is still the locked folder.
-    pub(crate) fn is_at(&self, dir: &Path) -> bool {
-        let id = |meta: fs::Metadata| (meta.dev(), meta.ino());
-        let found = fs::symlink_metadata(dir).map(id);
-        found.is_ok_and(|found| self.handle.metadata().map(id).is_ok_and(|id| id == found))
+    pub(crate) fn folder(&self) -> &File {
+        &self.handle
     }
+}
+
+/// Whether `path` leads to this open file or folder. Links are not followed.
+pub(crate) fn is_at(handle: &File, path: &Path) -> bool {
+    let id = |meta: fs::Metadata| (meta.dev(), meta.ino());
+    let found = fs::symlink_metadata(path).map(id);
+    found.is_ok_and(|found| handle.metadata().map(id).is_ok_and(|id| id == found))
 }
 
 impl Drop for DirectoryLock {

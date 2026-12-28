@@ -230,6 +230,9 @@ fn a_changed_store_is_refused() {
         damage("object", &huge);
         let store = Store::open(&folder).unwrap();
         assert_eq!(store.object(&id).is_some(), found);
+        let same = "SELECT bytes=x'' FROM object WHERE id=?";
+        let same = store.db.query_row(same, [&id], |r| r.get::<_, bool>(0));
+        assert_eq!(same.is_ok(), found);
     }
 
     // An unsupported database keeps its trial files as well.
@@ -428,11 +431,11 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
     let [stuck, other] = [(); 2].map(|()| store.copy(&start(&plan, "bare")).unwrap());
     let path = fs::canonicalize(stuck.path()).unwrap();
     fs::remove_dir_all(&path).unwrap();
-    fs::write(&path, "").unwrap();
+    fs::create_dir(&path).unwrap();
     drop(stuck);
     let blocked = Some(Error::Leftovers(path.clone()));
     assert_eq!(store.copy(&start(&plan, "bare")).err(), blocked);
-    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&path).unwrap();
     assert!(store.copy(&start(&plan, "bare")).is_ok());
     assert_eq!(
         files(&other.source()),
@@ -462,10 +465,68 @@ fn deep_folders_are_deleted_with_a_small_stack() {
     // `fs::remove_dir_all` overflows this stack. Few folders with short names
     // are enough to show that, and harmless if this test leaves them behind.
     let thread = std::thread::Builder::new().stack_size(128 << 10);
-    let path = top.clone();
-    let deletion = thread.spawn(move || clear(&path)).unwrap();
+    let root = File::open(&top).unwrap();
+    let deletion = thread.spawn(move || empty(&root)).unwrap();
     deletion.join().unwrap().unwrap();
-    assert!(!top.exists());
+    assert_eq!(fs::read_dir(top).unwrap().count(), 0);
+}
+
+#[test]
+fn a_store_only_deletes_its_own_trials() {
+    let scratch = Scratch::new();
+    let [here, there] = ["first", "second"].map(|name| scratch.0.join(name));
+    let plan = plan();
+    let start = plan.start("bare").unwrap();
+    let (first, second) = (
+        Store::create(&here).unwrap(),
+        Store::create(&there).unwrap(),
+    );
+    let [lost, old] = [(); 2].map(|()| first.copy(start).unwrap());
+    // Both stores use the same numbers.
+    let others = [(); 2].map(|()| second.copy(start).unwrap());
+    let untouched = || {
+        for other in &others {
+            assert_eq!(files(&other.source()), expected(&start.source));
+        }
+    };
+    let [mine, theirs] = [&here, &there].map(|folder| folder.join("copies"));
+    let empty = |folder: &Path| fs::read_dir(folder).unwrap().count() == 0;
+
+    // A trial of the second store takes the place of one of the first.
+    let away = scratch.0.join("away");
+    fs::rename(mine.join("0"), &away).unwrap();
+    fs::rename(theirs.join("0"), mine.join("0")).unwrap();
+    drop(lost);
+    untouched();
+    assert!(empty(&away));
+    let blocked = Some(Error::Leftovers(mine.join("0")));
+    assert_eq!(first.copy(start).err(), blocked);
+    untouched();
+    fs::rename(mine.join("0"), theirs.join("0")).unwrap();
+    assert!(first.copy(start).is_ok());
+
+    // A link to the second store takes the place of all of them.
+    let away = scratch.0.join("copies");
+    fs::rename(&mine, &away).unwrap();
+    symlink(&theirs, &mine).unwrap();
+    drop(old);
+    untouched();
+    assert!(empty(&away));
+    assert_eq!(first.copy(start).err(), Some(Error::Storage));
+    drop(first);
+    let blocked = Some(Error::Leftovers(mine.clone()));
+    let first = Store::open(&here).unwrap();
+    assert_eq!(first.copy(start).err(), blocked);
+    untouched();
+    drop(first);
+
+    // So do the trials themselves, while the second store still uses them.
+    fs::remove_file(&mine).unwrap();
+    fs::rename(&theirs, &mine).unwrap();
+    let first = Store::open(&here).unwrap();
+    assert_eq!(first.copy(start).err(), blocked);
+    untouched();
+    assert_eq!(second.copy(start).err(), Some(Error::Storage));
 }
 
 #[test]

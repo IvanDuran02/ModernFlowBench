@@ -11,7 +11,7 @@ def reject(sql):
     raise AssertionError(sql)
 
 
-schema = Path(__file__).resolve().parents[1] / "docs/roadmap/runner-ledger.sql"
+schema = Path(__file__).resolve().parents[1] / "crates/bench-cli/src/broker/v1.sql"
 db = sqlite3.connect(":memory:", isolation_level=None)
 db.executescript(schema.read_text())
 assert db.execute("PRAGMA user_version").fetchone() == (1,)

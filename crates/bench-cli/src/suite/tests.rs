@@ -557,6 +557,22 @@ fn a_deletion_ends_while_someone_keeps_adding_files() {
     assert!(scratch.0.join("nested").exists());
     lift(&root, c"nested", &root, &mut 0, &limit(MAX_DELETION)).unwrap();
     assert!(!scratch.0.join("nested").exists() && scratch.0.join("trial-3").exists());
+
+    // The same limit applies inside a nested folder.
+    empty(&root, &limit(MAX_DELETION)).unwrap();
+    let nested = scratch.0.join("nested");
+    fs::create_dir(&nested).unwrap();
+    for name in ["a", "b", "c"] {
+        fs::write(nested.join(name), "").unwrap();
+    }
+    let left = || fs::read_dir(&nested).unwrap().count();
+    let in_time = || {
+        let late = io::Error::from(io::ErrorKind::TimedOut);
+        (left() == 3).then_some(()).ok_or(late)
+    };
+    let found = empty(&root, &in_time).unwrap_err();
+    assert_eq!(found.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(left(), 2);
 }
 
 #[test]
@@ -849,6 +865,7 @@ fn a_renamed_store_never_touches_the_one_that_took_its_place() {
     assert_eq!(first.plan(digest).err(), Some(Error::Storage));
     assert_eq!(first.suite(digest).err(), Some(Error::Storage));
     assert_eq!(first.save_plan(&plan), Err(Error::Storage));
+    assert_eq!(first.tidy(), Err(Error::Storage));
     drop(first);
     assert!(Store::open(&moved).unwrap().plan(digest).is_ok());
     assert!(second.plan(digest).is_ok());

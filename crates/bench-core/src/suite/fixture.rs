@@ -1,10 +1,10 @@
 //! The synthetic parcel project from `fixture.json`, with an in-process driver
 //! that imitates its C build. Nothing here runs project code.
 use super::{
-    Cases, Driver, Environment, File, Id, Observation, Query, Result, Suite, Tree, hash,
-    tree::Content,
+    Cases, Config, Draft, Driver, Environment, File, Id, Observation, Query, Request, Result,
+    Suite, Tree, hash,
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -77,6 +77,38 @@ impl Fixture {
     pub fn suite(&self, driver: &mut dyn Driver) -> Result<Suite> {
         self.import(driver)?.validate(driver, SEED)?.freeze()
     }
+    pub fn propose(&self, request: Request, driver: &mut dyn Driver) -> Result<Draft> {
+        let components = self.0["components"].to_string();
+        let suite = self.suite(driver)?;
+        suite.propose(components.as_bytes(), request, driver)
+    }
+
+    /// One row of the component document.
+    pub fn component(&mut self, id: &str) -> &mut Value {
+        let rows = self.0["components"]["components"].as_array_mut();
+        let mut rows = rows.expect("components").iter_mut();
+        rows.find(|row| row["component_id"] == id)
+            .expect("component")
+    }
+    /// The current setup after its owner decided that nothing blocked matters.
+    #[must_use]
+    pub fn without_material_gaps(&self) -> Self {
+        let mut fixture = self.clone();
+        for id in ["ticket_service", "format_hook"] {
+            fixture.component(id)["material"] = json!(false);
+        }
+        fixture
+    }
+}
+
+/// All three profiles, with a portable current arm and an unknown effort.
+#[must_use]
+pub fn request() -> Request {
+    let request = json!({"stamp":{"namespace":"b".repeat(32),"created_ms":1},
+        "config":Config::default(),"seed":11,"portable":true,
+        "expected":{"model_id":"model","model_release":"model_1","harness_id":"harness",
+            "harness_version":"v1","effort":null}});
+    serde_json::from_value(request).expect("request")
 }
 
 /// Gives the answers that the compiled project would print.
@@ -130,12 +162,4 @@ fn build(tree: &Tree) -> Option<(String, Vec<(i64, String)>)> {
 #[must_use]
 pub fn text(data: &str) -> Value {
     json!({"exec":false,"encoding":"utf8","data":data})
-}
-
-/// Decode a map of authored files.
-#[must_use]
-pub fn files(value: &Value) -> BTreeMap<String, File> {
-    let files = BTreeMap::<String, Content>::deserialize(value).expect("files");
-    let file = |(path, content): (String, Content)| (path, content.decode().expect("file"));
-    files.into_iter().map(file).collect()
 }

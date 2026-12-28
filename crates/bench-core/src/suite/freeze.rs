@@ -184,7 +184,6 @@ pub struct Rejection {
 pub(super) struct Entry {
     pub(super) case: Case,
     validation_id: String,
-    validation: String,
     pub(super) noop: Observation,
     pub(super) reference: Observation,
 }
@@ -204,6 +203,7 @@ impl Cases {
         let candidates = self.cases.iter().map(|case| case.record.clone()).collect();
         let mut entries = Vec::new();
         let mut rejected = Vec::new();
+        let mut validations = Vec::new();
         for (n, case) in (1..).zip(self.cases) {
             let proof = case.prove(&env.tree, &mut session, seed, &mut env.objects)?;
             let (quality, disposition) = match proof.reason {
@@ -215,14 +215,14 @@ impl Cases {
             let validation_id = env.stamp.id(&format!("validation{n}"));
             let evidence = proof.rows.iter().map(|row| field(row, "evidence_digest"));
             let evidence: Vec<_> = evidence.collect();
-            let validation = env.objects.record(
+            validations.push(env.objects.record(
                 &env.stamp,
                 json!({"kind":"validation","validation_id":validation_id,"candidate_id":case.id,
                     "controls":proof.rows,"quality":quality,"disposition":disposition,
                     "independent_review":false}),
                 &[&case.digest],
                 &evidence,
-            );
+            ));
             match proof.reason {
                 Some(reason) => rejected.push(Rejection {
                     candidate_id: case.id.into(),
@@ -232,7 +232,6 @@ impl Cases {
                 None => entries.push(Entry {
                     case,
                     validation_id,
-                    validation,
                     noop: proof.noop,
                     reference: proof.reference,
                 }),
@@ -244,6 +243,7 @@ impl Cases {
             markers: self.markers,
             seed,
             candidates,
+            validations,
             entries,
             rejected,
         })
@@ -256,6 +256,8 @@ pub struct Validated {
     markers: BTreeSet<String>,
     seed: u64,
     candidates: Vec<Value>,
+    /// Digests of all validation records.
+    validations: Vec<String>,
     entries: Vec<Entry>,
     rejected: Vec<Rejection>,
 }
@@ -320,7 +322,7 @@ impl Validated {
                     "validation_id":entry.validation_id})
             })
             .collect();
-        let parents: Vec<_> = self.entries.iter().map(|e| &*e.validation).collect();
+        let parents: Vec<_> = self.validations.iter().map(String::as_str).collect();
         let digest = env.objects.record(
             &env.stamp,
             json!({"kind":"suite","suite_id":env.stamp.id("suite"),"entries":entries,

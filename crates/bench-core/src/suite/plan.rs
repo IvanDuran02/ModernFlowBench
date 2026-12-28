@@ -402,6 +402,10 @@ impl Draft {
     pub fn digest(&self) -> &str {
         &self.digest
     }
+    #[must_use]
+    pub fn suite_digest(&self) -> &str {
+        self.suite.digest()
+    }
     /// What a person has to see before confirming the digest: settings, open
     /// questions, lost coverage and the treatment of every component.
     #[must_use]

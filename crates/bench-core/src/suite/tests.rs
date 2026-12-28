@@ -1,5 +1,5 @@
 use super::{
-    fixture::{Fixture, Parcel, SEED, text},
+    fixture::{Fixture, Parcel, SEED, request, text},
     plan::order,
     *,
 };
@@ -439,37 +439,8 @@ fn identifiers_are_checked_when_they_are_decoded() {
     assert!(!namespace(&"0F".repeat(16)) && !namespace(&"0".repeat(31)));
 }
 
-fn request() -> Request {
-    let identity = json!({"model_id":"model","model_release":"model_1","harness_id":"harness",
-        "harness_version":"v1","effort":null});
-    Request {
-        stamp: serde_json::from_value(json!({"namespace":"b".repeat(32),"created_ms":1})).unwrap(),
-        config: Config::default(),
-        seed: 11,
-        expected: serde_json::from_value(identity).unwrap(),
-        portable: true,
-    }
-}
-
-fn component<'a>(fixture: &'a mut Fixture, id: &str) -> &'a mut Value {
-    let rows = &mut fixture.0["components"]["components"];
-    let mut rows = rows.as_array_mut().unwrap().iter_mut();
-    rows.find(|row| row["component_id"] == id).unwrap()
-}
-
-/// The current setup without anything that would have to be blocked.
-fn complete() -> Fixture {
-    let mut fixture = Fixture::load();
-    for id in ["ticket_service", "format_hook"] {
-        component(&mut fixture, id)["material"] = json!(false);
-    }
-    fixture
-}
-
 fn propose(fixture: &Fixture, request: Request) -> Result<Draft> {
-    let components = fixture.0["components"].to_string();
-    let suite = fixture.suite(&mut Parcel)?;
-    suite.propose(components.as_bytes(), request, &mut Parcel)
+    fixture.propose(request, &mut Parcel)
 }
 
 /// The plan record of a draft.
@@ -636,7 +607,7 @@ fn component_documents_cannot_hide_or_smuggle_files() {
     ];
     for (id, reason, change) in table {
         let found = refused(&|f| {
-            let row = component(f, id);
+            let row = f.component(id);
             for (field, value) in change.as_object().unwrap() {
                 row[field] = value.clone();
             }
@@ -649,7 +620,7 @@ fn component_documents_cannot_hide_or_smuggle_files() {
         );
     }
     let found = refused(&|f| {
-        component(f, "global_rules")["files"] = json!({"../.codex/AGENTS.md":text("")})
+        f.component("global_rules")["files"] = json!({"../.codex/AGENTS.md":text("")})
     });
     assert_eq!(found, Some(Refusal::Path("../.codex/AGENTS.md".into())));
     let found = refused(&|f| f.0["components"]["format"] = json!("profile-components-2"));
@@ -659,7 +630,7 @@ fn component_documents_cannot_hide_or_smuggle_files() {
     let marker = Fixture::load().case("settled", "oracle")["canary"].clone();
     let path = ".codex/memories/parcel.md";
     let found = refused(&|f| {
-        component(f, "project_memory")["files"][path] = text(marker.as_str().unwrap());
+        f.component("project_memory")["files"][path] = text(marker.as_str().unwrap());
     });
     assert_eq!(found, Some(Refusal::Leak(path.into())));
 }
@@ -699,7 +670,7 @@ fn an_incomplete_setup_is_never_called_current() {
     );
 
     // The complete setup is another plan with its own confirmation.
-    let current = propose(&complete(), full.clone()).unwrap();
+    let current = propose(&Fixture::load().without_material_gaps(), full.clone()).unwrap();
     let (rows, primary) = arms(&current);
     assert_eq!(rows[2], json!(["current", "current", "none"]));
     assert_eq!(
@@ -713,7 +684,7 @@ fn an_incomplete_setup_is_never_called_current() {
 
     // There is nothing to approve when nothing is missing or current is absent.
     assert_eq!(
-        propose(&complete(), request()).err(),
+        propose(&Fixture::load().without_material_gaps(), request()).err(),
         Some(Refusal::Config("portable"))
     );
     let mut two = full.clone();
@@ -741,12 +712,12 @@ fn an_incomplete_setup_is_never_called_current() {
 fn an_arm_without_any_difference_is_refused() {
     let mut fixture = Fixture::load();
     for id in ["readme", "pricing_docs"] {
-        component(&mut fixture, id)["state"] = json!("essential");
+        fixture.component(id)["state"] = json!("essential");
     }
     let found = propose(&fixture, request()).err();
     assert_eq!(found, Some(Refusal::NoDifference("bare")));
 
-    let mut fixture = complete();
+    let mut fixture = Fixture::load().without_material_gaps();
     for id in [
         "project_rules",
         "rates_skill",
@@ -754,7 +725,7 @@ fn an_arm_without_any_difference_is_refused() {
         "release_skill",
         "project_memory",
     ] {
-        let row = component(&mut fixture, id);
+        let row = fixture.component(id);
         row["state"] = json!("unknown");
         row["files"] = json!({});
     }
@@ -819,7 +790,7 @@ fn a_task_that_breaks_in_one_arm_leaves_every_arm() {
     );
 
     // Declaring it essential keeps it in every arm.
-    component(&mut fixture, "readme")["state"] = json!("essential");
+    fixture.component("readme")["state"] = json!("essential");
     let draft = propose(&fixture, request()).unwrap();
     assert_eq!(excluded(&draft), json!({"letter":"managed_path"}));
     let digest = draft.digest().to_owned();
@@ -1115,7 +1086,7 @@ fn a_plan_digest_covers_every_input() {
         |f| f.0["recipe"]["compiler"] = json!("gcc-16"),
         |f| f.0["project"]["docs/pricing.md"] = json!("Ask.\n"),
         |f| *f.case("zero", "prompt") = json!("Refuse 0 kg.\n"),
-        |f| component(f, "readme")["material"] = json!(false),
+        |f| f.component("readme")["material"] = json!(false),
     ];
     for change in changes {
         let mut fixture = Fixture::load();

@@ -20,3 +20,7 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 
 [features]
 fixture-tests = []
+
+[[example]]
+name = "lock_suite"
+required-features = ["fixture-tests"]

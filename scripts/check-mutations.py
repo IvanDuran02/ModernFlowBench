@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the demo, broker, adapter and supervisor audit regressions in a throwaway workspace."""
+"""Replay the demo, broker, adapter, supervisor and environment audit regressions in a throwaway workspace."""
 
 import os
 import shutil
@@ -11,6 +11,18 @@ ROOT = Path(__file__).resolve().parents[1]
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection.
 CASES = [
+    ("environment", "device.rs", "now < self.last_ms || deadline <= now", "false",
+     "device_reservations_and_checks_reject_expiry_and_clock_rollback"),
+    ("environment", "device.rs", "self.last_ms = self.last_ms.max(now);", "",
+     "device_reservations_and_checks_reject_expiry_and_clock_rollback"),
+    ("environment", "device.rs", "self.fenced = true;", "",
+     "incomplete_cleanup_fences_a_healthy_device"),
+    ("environment", "lib.rs", "if observed != Some(expected)", "if false",
+     "only_a_completed_migration_unlocks_the_api"),
+    ("environment", "lib.rs", "dep.role.condition() != condition", "false",
+     "invalid_graphs_do_not_produce_plans"),
+    ("environment", "device.rs", "!Rc::ptr_eq(active, &lease.identity)", "false",
+     "device_loss_fences_and_never_releases_another_session"),
     ("cli", "supervisor/mod.rs", "lease.held,", "None,",
      "local_completion_survives_a_concurrent_fork"),
     ("cli", "supervisor/journal.rs", "self.claim_image(attempt, stopping)?",
@@ -66,7 +78,7 @@ CASES = [
 
 
 def run(work, crate, test):
-    package = "modernflowbench" if crate == "cli" else "modernflowbench-core"
+    package = "modernflowbench" if crate == "cli" else f"modernflowbench-{crate}"
     return subprocess.run(
         ["cargo", "test", "--offline", "--locked", "-p", package, "--lib", test],
         cwd=work, env={**os.environ, "CARGO_TARGET_DIR": str(work / "target")},
@@ -79,7 +91,7 @@ def check(work):
         shutil.copy(ROOT / filename, work)
     for folder in ["crates", "plan"]:
         shutil.copytree(ROOT / folder, work / folder, symlinks=True)
-    for crate in ("cli", "core"):
+    for crate in ("cli", "core", "environment"):
         baseline = run(work, crate, "")
         if baseline.returncode:
             raise RuntimeError(baseline.stdout)

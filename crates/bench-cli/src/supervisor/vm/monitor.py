@@ -14,6 +14,7 @@ MIB = 1 << 20
 DISK = 32 * MIB
 RESERVE = 256 * MIB
 SERIAL = 65536
+STACK_SHA256 = "b51d73779e624bb528f922a7d8697501a780c1a74135e26c48fd6e2750539e46"
 LIBRARIES = {
     "libcapstone.so.5": "682d8f1d8dbad76b2748ca55f2e5ddbbdf23ab61f5c5933aecfbbf07a3e546b9",
     "libcbor.so.0.14": "0126c6aac3405a9d184b281189a3e30f11bf668bd118bc94108bd96041bf5679",
@@ -59,7 +60,7 @@ def check_service():
         raise RuntimeError("runtime lock missing")
 
 
-def initrd(busybox, init, payload):
+def initrd(busybox, init, payload, stack):
     # Small newc image in RAM. No archive extraction, guest input paths or host mounts.
     data = bytearray()
 
@@ -73,6 +74,8 @@ def initrd(busybox, init, payload):
     for directory in ("bin", "dev", "job"):
         entry(directory, stat.S_IFDIR | 0o755)
     entry("bin/busybox", stat.S_IFREG | 0o755, busybox.read_bytes())
+    if stack is not None:
+        entry("bin/stack-lab", stat.S_IFREG | 0o755, stack)
     entry("init", stat.S_IFREG | 0o755, init.encode())
     entry("input", stat.S_IFREG | 0o400, payload)
     entry("TRAILER!!!", 0)
@@ -130,7 +133,7 @@ def main():
     global stage
     root, kernel, probe, deadline, init = sys.argv[1:]
     deadline = int(deadline)
-    require(probe in ("disk", "inodes", "noise", "hang") and 0 < deadline - now() <= 15000)
+    require(probe in ("disk", "inodes", "noise", "hang", "stacks") and 0 < deadline - now() <= 15000)
     check_service()
     stage = "installation"
     root = Path(root)
@@ -149,6 +152,13 @@ def main():
     checked(firmware / "linuxboot_dma.bin", "9c49e255340c78fc12e54ed043462bca02fb7fca29b7cfab62ff88a5344b6950")
     checked(firmware / "kvmvapic.bin", "cdf057a71b07e3b52b19cbe210bdefa59250d01a9810b960f7fe1f98eed95a27")
     busybox = checked(root / "usr/bin/busybox", "5b882b9edba7516ecb6f0b15f92c900bbd64230ef255142b96d7dd0d60783406")
+    stack = None
+    if probe == "stacks":
+        guest = root / "stack-lab"
+        require(guest.is_file() and not guest.is_symlink())
+        with guest.open("rb") as source:
+            stack = source.read(4 * MIB + 1)
+        require(len(stack) <= 4 * MIB and hashlib.sha256(stack).hexdigest() == STACK_SHA256)
     stage = "kvm"
     with open("/dev/kvm", "r+b", buffering=0):
         pass
@@ -158,7 +168,7 @@ def main():
     require(64 < len(image) <= 4096)
     payload = image[64:]
     digest = hashlib.sha256(payload).hexdigest()
-    archive = initrd(busybox, init, payload)
+    archive = initrd(busybox, init, payload, stack)
     lock = os.dup(0)
     stage = "storage"
     with tempfile.TemporaryFile(dir="/var/tmp") as backing:

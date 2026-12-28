@@ -61,6 +61,7 @@ pub enum Probe {
     Inodes,
     Noise,
     Hang,
+    Stacks,
 }
 
 impl Probe {
@@ -70,6 +71,7 @@ impl Probe {
             Self::Inodes => "inodes",
             Self::Noise => "noise",
             Self::Hang => "hang",
+            Self::Stacks => "stacks",
         }
     }
 
@@ -77,6 +79,7 @@ impl Probe {
         match (self, reply) {
             (Self::Disk | Self::Inodes, b"passed\n") => Ok(Observation::GuestQuota),
             (Self::Noise, b"overflow\n") => Ok(Observation::OutputStopped),
+            (Self::Stacks, b"passed\n") => Ok(Observation::StacksIsolated),
             (Self::Hang, b"expired\n") => Ok(Observation::DeadlineStopped),
             _ => Err(Error::Invalid),
         }
@@ -88,6 +91,7 @@ pub enum Observation {
     GuestQuota,
     OutputStopped,
     DeadlineStopped,
+    StacksIsolated,
 }
 
 /// A dedicated trusted installation including the dependency libraries.

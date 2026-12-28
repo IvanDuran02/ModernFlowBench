@@ -7,9 +7,9 @@
 
 ModernFlowBench is an open-source project building a local Rust CLI for comparing AI coding workflows on your own repository. We want developers to measure what changes when they add instructions, memory, skills, planning, reviewers or parallel agents.
 
-**M1.1 · Offline demo.** The Rust CLI runs a built-in inventory task, grades scripted edits, replays the evidence from SQLite and writes local reports. It cannot run your repository, call an AI model or publish results yet. Those capabilities have separate [roadmap gates](plan/README.md).
+**M1.1 · Offline demo.** The Rust CLI runs a built-in inventory task, grades scripted edits, replays the evidence from SQLite and writes local reports. It cannot run your repository, call an AI model or publish results yet. Those capabilities have separate [roadmap gates](docs/roadmap/README.md).
 
-[Start with the specification](plan/m0/README.md) · [Roadmap](plan/README.md) · [Contributing](CONTRIBUTING.md)
+[Start with the specification](plan/m0/README.md) · [Roadmap](docs/roadmap/README.md) · [Contributing](CONTRIBUTING.md)
 
 ## Quick start
 

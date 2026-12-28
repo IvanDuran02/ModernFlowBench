@@ -83,15 +83,15 @@ CASES = [
     # Authored suites: oracles, driver faults and imports.
     ("core", "suite/case.rs", "if !self.requirements.iter().all(open) {", "if false {",
      "oracles_that_cannot_tell_edits_apart_are_rejected"),
-    ("core", "suite/case.rs", 'Some(failed) if self.complete(&failed) => return Some("partial_accepted"),', "",
+    ("core", "suite/case.rs", 'Some(failed) if self.complete(failed) => return Some("partial_accepted"),', "",
      "oracles_that_cannot_tell_edits_apart_are_rejected"),
-    ("core", "suite/case.rs", 'Some(_) if runs["partial"] != runs["noop"] => (),', "Some(_) => (),",
+    ("core", "suite/case.rs", 'Some(_) if runs["partial"][0].digest != runs["noop"][0].digest => (),', "Some(_) => (),",
      "oracles_that_cannot_tell_edits_apart_are_rejected"),
     ("core", "suite/case.rs", '!failed("regression").is_some_and(caught)', "false",
      "oracles_that_cannot_tell_edits_apart_are_rejected"),
     ("core", "suite/case.rs", "&& failed.is_subset(&guards)", "",
      "oracles_that_cannot_tell_edits_apart_are_rejected"),
-    ("core", "suite/case.rs", "runs.values().any(|run| run[0] != run[1])", "false",
+    ("core", "suite/case.rs", "runs.values().any(|run| run[0].digest != run[1].digest)", "false",
      "driver_faults_never_become_evidence"),
     ("core", "suite/driver.rs", "if !complete {", "if false {",
      "driver_faults_never_become_evidence"),
@@ -99,8 +99,10 @@ CASES = [
      "driver_faults_never_become_evidence"),
     ("core", "suite/driver.rs", "if self.size > MAX_JSON {", "if false {",
      "a_flood_of_answers_stops_before_it_fills_the_memory"),
-    ("core", "suite/driver.rs", "if self.0.len() + bytes.len() > MAX_JSON {", "if false {",
-     "a_flood_of_answers_stops_before_it_fills_the_memory"),
+    ("core", "suite/driver.rs", "if self.0.len() + bytes.len() > MAX_JSON {", "if false {", "memory.rs"),
+    ("core", "suite/case.rs", "let seen = [self.shown(&run()?), self.shown(&run()?)];",
+     "let held = [run()?, run()?]; let seen = held.each_ref().map(|s| self.shown(s)); std::mem::forget(held);",
+     "memory.rs"),
     ("core", "suite/driver.rs", "if self.seen.insert(digest.clone()) {", "if self.objects.get(&digest).is_none() {",
      "a_flood_of_answers_stops_before_it_fills_the_memory"),
     ("core", "suite/driver.rs", "if self.driver.identity() == self.identity {", "if true {",
@@ -200,7 +202,8 @@ CASES = [
      "another_driver_has_to_reach_the_same_decisions"),
     ("core", "suite/freeze.rs", "            Err(Refusal::NoEligibleCase(rejected)) => rejected,\n", "",
      "another_driver_has_to_reach_the_same_decisions"),
-    ("core", "suite/freeze.rs", 'added.find(|(_, reason)| *reason == "unverified")', "added.find(|_| false)",
+    ("core", "suite/freeze.rs", 'rejected.iter().find(|r| r.reason == "unverified")',
+     'rejected.iter().find(|r| r.reason == "unverified" && !self.rejected.iter().any(|old| old.reason == r.reason))',
      "another_driver_has_to_reach_the_same_decisions"),
     ("core", "suite/plan.rs", "            Err(Refusal::NoContrast(excluded)) => excluded,\n", "",
      "another_driver_has_to_reach_the_same_decisions"),
@@ -215,12 +218,18 @@ CASES = [
      "a_changed_store_is_refused"),
     ("cli", "suite/mod.rs", "if !known(&tx, kind, id)? {", "if false {",
      "a_changed_store_is_refused"),
-    ("cli", "suite/mod.rs", "if read(File::open(dir)?, MARK, MARKED.len()).as_deref() != Some(MARKED) {",
+    ("cli", "suite/mod.rs", "if read(File::open(lock.path())?, MARK, MARKED.len()).as_deref() != Some(MARKED) {",
      "if false {", "a_store_changes_nothing_that_it_did_not_create"),
-    ("cli", "suite/mod.rs", "clear(&self.copies).map_err(|_| Error::Leftovers(self.copies.clone()))?;", "",
+    ("cli", "suite/mod.rs", 'clear(&copies).map_err(|_| Error::Leftovers(self.dir.join("copies")))?;', "",
      "trials_share_no_files_with_each_other_or_the_plan"),
-    ("cli", "suite/mod.rs", "Err(Error::Leftovers(_)) => Ok(store),", "",
+    ("cli", "suite/mod.rs", "let _ = store.tidy();", "store.tidy()?;",
      "trials_share_no_files_with_each_other_or_the_plan"),
+    ("cli", "suite/mod.rs", 'self.lock.path().join("copies")', 'self.dir.join("copies")',
+     "a_renamed_store_never_touches_the_one_that_took_its_place"),
+    ("cli", "suite/mod.rs", "let stayed = self.lock.is_at(&self.dir);", "let stayed = true;",
+     "a_renamed_store_never_touches_the_one_that_took_its_place"),
+    ("cli", "suite/mod.rs", "AND length(bytes)<=?", "AND ?>0",
+     "a_changed_store_is_refused"),
     ("cli", "suite/mod.rs", "let _ = clear(&self.path);", "",
      "trials_share_no_files_with_each_other_or_the_plan"),
     ("cli", "suite/mod.rs", "empty(path)?;", "",
@@ -235,6 +244,8 @@ CASES = [
 def run(work, crate, test):
     package = "modernflowbench" if crate == "cli" else f"modernflowbench-{crate}"
     command = ["cargo", "test", "--offline", "--locked", "-p", package, "--lib", test]
+    if test.endswith(".rs"):
+        command[-2:] = ["--features", "fixture-tests", "--test", test.removesuffix(".rs")]
     if test.endswith(".py"):
         command = [sys.executable, "-I", f"scripts/{test}"]
     return subprocess.run(
@@ -255,7 +266,7 @@ def prepare(base):
         shutil.copy(ROOT / filename, base)
     for folder in ["crates", "plan", "scripts"]:
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)
-    for crate, test in [("cli", ""), ("core", ""), ("environment", ""), ("core", "check-suite.py")]:
+    for crate, test in [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"), ("core", "check-suite.py")]:
         baseline = run(base, crate, test)
         if baseline.returncode:
             raise RuntimeError(baseline.stdout)
@@ -272,7 +283,7 @@ def replay(work, cases):
         try:
             path.write_text(original.replace(old, new))
             result = run(work, crate, test)
-            sign = "\nAssertionError: " if test.endswith(".py") else f"::{test} ... FAILED"
+            sign = {".py": "\nAssertionError: ", ".rs": " ... FAILED"}.get(test[-3:], f"::{test} ... FAILED")
             if not result.returncode or sign not in result.stdout:
                 raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}")
             print(f"{test} caught the regression in {filename}")

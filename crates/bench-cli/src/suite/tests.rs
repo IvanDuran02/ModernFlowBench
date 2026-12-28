@@ -427,6 +427,20 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
 }
 
 #[test]
+fn deep_folders_are_deleted_with_a_small_stack() {
+    let scratch = Scratch::new();
+    let top = scratch.0.join("top");
+    fs::create_dir_all(top.join("d/".repeat(1_000))).unwrap();
+    // `fs::remove_dir_all` overflows this stack. Few folders with short names
+    // are enough to show that, and harmless if this test leaves them behind.
+    let thread = std::thread::Builder::new().stack_size(128 << 10);
+    let path = top.clone();
+    let deletion = thread.spawn(move || clear(&path)).unwrap();
+    deletion.join().unwrap().unwrap();
+    assert!(!top.exists());
+}
+
+#[test]
 fn a_renamed_store_never_touches_the_one_that_took_its_place() {
     let scratch = Scratch::new();
     let (place, moved) = (scratch.0.join("suites"), scratch.0.join("moved"));

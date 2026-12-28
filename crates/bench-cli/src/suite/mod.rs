@@ -288,23 +288,15 @@ fn folder(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).create(path)
 }
 
-/// Delete a folder with everything in it, however a trial left it.
+/// Delete a folder with everything in it, however a trial left it. A folder may
+/// be read-only, or nested so deeply that `fs::remove_dir_all` would run out of
+/// stack. Move every nested folder to the top before emptying it. Then paths
+/// stay short, nothing recurses and only a few descriptors are open at a time.
 fn clear(path: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        // Some folders are read-only, or nested too deeply for one path.
-        Err(_) => {
-            empty(path)?;
-            fs::remove_dir(path)
-        }
-        Ok(()) => Ok(()),
-    }
-}
-
-/// Move every nested folder to the top before emptying it. Paths stay short,
-/// nothing recurses and only a few descriptors are open at a time.
-fn empty(path: &Path) -> io::Result<()> {
-    let root = unlock(CWD, path)?.ok_or(io::ErrorKind::NotADirectory)?;
+    let root = match unlock(CWD, path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        root => root?.ok_or(io::ErrorKind::NotADirectory)?,
+    };
     let mut next = 0_u64;
     loop {
         let mut done = true;
@@ -333,7 +325,7 @@ fn empty(path: &Path) -> io::Result<()> {
             unlinkat(&root, &name, AtFlags::REMOVEDIR)?;
         }
         if done {
-            return Ok(());
+            return fs::remove_dir(path);
         }
     }
 }

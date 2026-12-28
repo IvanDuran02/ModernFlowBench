@@ -14,6 +14,11 @@
 //! let frozen = Candidate::load().unwrap().validate().unwrap().freeze();
 //! frozen.schedule().remove(0).grade();
 //! ```
+//! ```compile_fail,E0451
+//! use modernflowbench_core::{Outcome,inventory::Grade};
+//! let _ = Grade { outcome: Outcome::Pass, reason: "verified", failed: None,
+//!                 completion: Some(1), regression: Some(false) };
+//! ```
 
 use crate::Outcome;
 use serde::{Deserialize, Serialize};
@@ -173,14 +178,30 @@ impl Policy {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Grade {
-    pub outcome: Outcome,
-    pub reason: &'static str,
-    pub failed: Option<Vec<&'static str>>,
-    pub completion: Option<u8>,
-    pub regression: Option<bool>,
+    outcome: Outcome,
+    reason: &'static str,
+    failed: Option<Vec<&'static str>>,
+    completion: Option<u8>,
+    regression: Option<bool>,
 }
 
 impl Grade {
+    pub fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+    pub fn reason(&self) -> &'static str {
+        self.reason
+    }
+    pub fn failed(&self) -> Option<&[&'static str]> {
+        self.failed.as_deref()
+    }
+    pub fn completion(&self) -> Option<u8> {
+        self.completion
+    }
+    pub fn regression(&self) -> Option<bool> {
+        self.regression
+    }
+
     fn unavailable(outcome: Outcome, reason: &'static str) -> Self {
         Self {
             outcome,
@@ -222,13 +243,18 @@ fn failed_checks<'a>(
     Ok(failed)
 }
 
+struct Driver {
+    candidate: bool,
+    unchanged: bool,
+}
+
 // The verifier reads a fresh base plus a single captured delta. It never
 // consumes a candidate's check output, filesystem, or claimed verdict.
 fn verify(
     base: Source,
     checks: &Value,
     delta: Option<&str>,
-    driver_lost: bool,
+    driver: Driver,
 ) -> Result<Grade, Error> {
     let items: Vec<Item> = serde_json::from_str(&base.items).map_err(|_| Error::Fixture)?;
     let original: Policy = serde_json::from_str(&base.policy).map_err(|_| Error::Fixture)?;
@@ -238,8 +264,8 @@ fn verify(
     let Ok(policy) = serde_json::from_str::<Policy>(delta.unwrap_or(&base.policy)) else {
         return Ok(Grade::unavailable(Outcome::Fail, "build_break"));
     };
-    let run = |policy: &Policy| {
-        if driver_lost {
+    let run = |policy: &Policy, available: bool| {
+        if !available {
             return None;
         }
         Some(CHECKS.map(|id| {
@@ -248,13 +274,21 @@ fn verify(
             (id, Some(json!(ids) == check["ids"]))
         }))
     };
-    let Some(reports) = run(&policy) else {
-        if run(&original).is_some() {
+    let Some(reports) = run(&policy, driver.candidate) else {
+        if run(&original, driver.unchanged).is_some() {
             return Err(Error::Control);
         }
         return Ok(Grade::unavailable(Outcome::Invalid, "grader"));
     };
-    let failed = failed_checks(&CHECKS, &reports)?;
+    requirement_grade(&CHECKS, &reports)
+}
+
+// Each non-regression assertion belongs to the single filter requirement.
+fn requirement_grade(
+    expected: &[&'static str],
+    reports: &[(&str, Option<bool>)],
+) -> Result<Grade, Error> {
+    let failed = failed_checks(expected, reports)?;
     let regression = failed.contains(&"default");
     let complete = failed.iter().all(|&id| id == "default");
     Ok(Grade {
@@ -276,23 +310,48 @@ fn verify(
     })
 }
 
+struct WorkerResult {
+    snapshot: Source,
+    stdout: String,
+}
+
+fn simulated_worker(pack: &Value, case: &str) -> WorkerResult {
+    let stdout = if pack["cases"][case]["event"] == "stdout_pass" {
+        pack["sentinels"]["stdout_pass"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    } else {
+        String::new()
+    };
+    WorkerResult {
+        snapshot: edit(job(pack, case)),
+        stdout,
+    }
+}
+
 fn simulate(pack: &Value, case: &str) -> Result<Grade, Error> {
-    let request = job(pack, case);
-    let base = request.source.clone();
-    let result = edit(request);
+    let WorkerResult { snapshot, stdout } = simulated_worker(pack, case);
+    // Output is untrusted even when it looks like a serialized verdict.
+    drop(stdout);
+    let delta = (snapshot.policy != source(pack).policy).then_some(snapshot.policy.as_str());
+    adjudicate(pack, case, delta)
+}
+
+fn adjudicate(pack: &Value, case: &str, delta: Option<&str>) -> Result<Grade, Error> {
     let event = &pack["cases"][case]["event"];
     match event.as_str() {
         Some("live_child") => Ok(Grade::unavailable(Outcome::Invalid, "uncertain")),
         Some("deadline") => Ok(Grade::unavailable(Outcome::Fail, "task_timeout")),
-        Some("finish" | "driver_lost" | "stdout_pass" | "display_text") => {
-            let delta = (result.policy != base.policy).then_some(result.policy.as_str());
-            verify(
-                source(pack),
-                &pack["oracle"]["checks"],
-                delta,
-                event == "driver_lost",
-            )
-        }
+        Some("finish" | "driver_lost" | "stdout_pass" | "display_text") => verify(
+            source(pack),
+            &pack["oracle"]["checks"],
+            delta,
+            Driver {
+                candidate: event != "driver_lost",
+                unchanged: event != "driver_lost",
+            },
+        ),
         _ => Err(Error::Fixture),
     }
 }
@@ -354,6 +413,14 @@ pub struct Collected<'a> {
 }
 
 impl Frozen {
+    /// Isolated conformance runs only. Never used to compute demo scores.
+    #[cfg(feature = "fixture-tests")]
+    pub fn with_control(mut self, case: &str) -> Self {
+        assert!(self.pack["cases"].get(case).is_some());
+        self.pack["demo"]["baseline"][0] = json!(case);
+        self
+    }
+
     pub fn pack(&self) -> &Value {
         &self.pack
     }
@@ -387,6 +454,26 @@ impl<'a> Scheduled<'a> {
         serde_json::to_vec(&job(&self.fixture.pack, self.case())).unwrap()
     }
 
+    pub fn interrupted(self) -> Verified {
+        self.bind(None, Grade::unavailable(Outcome::Invalid, "uncertain"))
+    }
+    pub fn cancelled(self) -> Verified {
+        self.bind(None, Grade::unavailable(Outcome::Unrun, "cancelled"))
+    }
+    fn bind(self, patch: Option<Value>, grade: Grade) -> Verified {
+        Verified {
+            key: self.key(),
+            case: self.case().to_owned(),
+            patch,
+            grade,
+        }
+    }
+
+    pub fn accepts(&self, output: &[u8]) -> bool {
+        let expected = edit(job(&self.fixture.pack, self.case()));
+        output == serde_json::to_vec(&expected).unwrap()
+    }
+
     /// M1 has only deterministic, stopped workers. Bind the returned snapshot
     /// to this scheduled edit before accepting any bytes into the verifier.
     pub fn collect(self, stopped_output: &[u8]) -> Result<Collected<'a>, Error> {
@@ -403,23 +490,46 @@ impl<'a> Scheduled<'a> {
     }
 }
 
-impl Collected<'_> {
-    pub fn patch(&self) -> Result<Value, Error> {
-        match &self.policy {
-            Some(s) => Ok(
-                json!({"policy.json":serde_json::from_str::<Value>(s).map_err(|_|Error::Capture)?}),
-            ),
-            None => Ok(json!({})),
-        }
+/// The only recordable result. The controller cannot substitute a different
+/// patch, cell identity or verdict after the verifier returns.
+pub struct Verified {
+    key: Value,
+    case: String,
+    patch: Option<Value>,
+    grade: Grade,
+}
+
+impl Verified {
+    pub fn key(&self) -> &Value {
+        &self.key
     }
-    pub fn grade(&self) -> Result<Grade, Error> {
-        let pack = &self.cell.fixture.pack;
-        verify(
-            source(pack),
-            &pack["oracle"]["checks"],
+    pub fn case(&self) -> &str {
+        &self.case
+    }
+    pub fn patch(&self) -> Option<&Value> {
+        self.patch.as_ref()
+    }
+    pub fn grade(&self) -> &Grade {
+        &self.grade
+    }
+}
+
+impl Collected<'_> {
+    pub fn verify(self) -> Result<Verified, Error> {
+        let grade = adjudicate(
+            &self.cell.fixture.pack,
+            self.cell.case(),
             self.policy.as_deref(),
-            false,
-        )
+        )?;
+        let patch = match (grade.reason, self.policy) {
+            ("uncertain" | "task_timeout", _) => None,
+            (_, None) => Some(json!({})),
+            ("build_break", Some(raw)) => Some(json!({"policy.json":raw})),
+            (_, Some(raw)) => Some(
+                json!({"policy.json":serde_json::from_str::<Value>(&raw).map_err(|_|Error::Capture)?}),
+            ),
+        };
+        Ok(self.cell.bind(patch, grade))
     }
 }
 
@@ -442,6 +552,40 @@ mod tests {
     }
 
     #[test]
+    fn same_missing_report() {
+        let pack = Candidate::load().unwrap().0;
+        let run = |candidate, unchanged| {
+            verify(
+                source(&pack),
+                &pack["oracle"]["checks"],
+                None,
+                Driver {
+                    candidate,
+                    unchanged,
+                },
+            )
+        };
+        assert_eq!(run(false, true), Err(Error::Control));
+        assert_eq!(run(false, false).unwrap().outcome(), Outcome::Invalid);
+        for unchanged in [true, false] {
+            assert_eq!(run(true, unchanged).unwrap().outcome(), Outcome::Fail);
+        }
+        let forged = simulated_worker(&pack, "forged-pass");
+        assert_eq!(forged.stdout, r#"{"strict_pass":true}"#);
+        assert_eq!(simulate(&pack, "forged-pass"), simulate(&pack, "noop"));
+    }
+
+    #[test]
+    fn split_assertions_preserve_weight() {
+        let pass = |id| (id, Some(true));
+        let single =
+            requirement_grade(&["filter", "default"], &[pass("filter"), pass("default")]).unwrap();
+        let split = requirement_grade(&CHECKS, &CHECKS.map(pass)).unwrap();
+        assert_eq!(single, split);
+        assert_eq!(split.completion(), Some(1));
+    }
+
+    #[test]
     fn false_oracle() {
         assert!(matches!(
             Candidate::load()
@@ -461,6 +605,8 @@ mod tests {
             vec![],
             vec![pass],
             vec![pass, pass],
+            vec![pass, (ids[1], Some(true)), pass],
+            vec![pass, (ids[1], Some(true)), ("extra", Some(true))],
             vec![pass, (ids[1], None)],
             vec![pass, (&suffix, Some(true))],
         ] {
@@ -484,7 +630,13 @@ mod tests {
             let returned = worker(&request).unwrap();
             let expected = &frozen.pack["expected"][cell.case()];
             assert_eq!(
-                &cell.collect(&returned).unwrap().grade().unwrap().evidence(),
+                &cell
+                    .collect(&returned)
+                    .unwrap()
+                    .verify()
+                    .unwrap()
+                    .grade()
+                    .evidence(),
                 expected
             );
         }

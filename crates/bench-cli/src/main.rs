@@ -1,9 +1,9 @@
 //! Linux/WSL entry point. The private worker mode has no CLI, filesystem
 //! inputs, inherited environment, provider adapter or command interpreter.
 mod output;
-mod render;
+use modernflowbench::render;
 
-use modernflowbench::{Result, replay, run};
+use modernflowbench::{Result, WorkerFailure, replay, run};
 use modernflowbench_core::inventory::worker;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -37,13 +37,14 @@ fn launch(request: &[u8]) -> Result<Vec<u8>> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .map_err(|_| WorkerFailure::Spawn)?;
     let write = child.stdin.take().ok_or("missing pipe")?.write_all(request);
     let stopped = child.wait_with_output()?;
-    write?;
     if !stopped.status.success() {
-        return Err("worker failed".into());
+        return Err(WorkerFailure::Exit.into());
     }
+    write?;
     Ok(stopped.stdout)
 }
 
@@ -135,11 +136,16 @@ fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Actio
     Ok(Action::Demo(out))
 }
 
-fn complete(namespace: &str, directory: &std::path::Path, result: &mut Value) -> Result<String> {
+fn complete(
+    namespace: &str,
+    directory: &std::path::Path,
+    result: &mut Value,
+) -> Result<(String, bool)> {
     let path = directory.join("state.sqlite3");
     output::new_file(&path)?;
     let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let demo = run(&mut db, namespace, launch)?;
+    result["refs"] = json!({"run_id":demo.report["run_id"]});
     drop(db);
     let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let checked = replay(&mut db, namespace)?;
@@ -160,7 +166,20 @@ fn complete(namespace: &str, directory: &std::path::Path, result: &mut Value) ->
         result["files"].as_array_mut().unwrap().push(json!(name));
     }
     result["next"] = json!(["inspect_report"]);
-    Ok(render::summary(&checked))
+    Ok((
+        render::summary(&checked),
+        report["evaluation_exit_code"] == 3,
+    ))
+}
+
+fn write_line(mut stream: impl Write, text: &str, code: u8) -> ExitCode {
+    if writeln!(stream, "{text}")
+        .and_then(|_| stream.flush())
+        .is_err()
+    {
+        return ExitCode::from(4);
+    }
+    ExitCode::from(code)
 }
 
 fn main() -> ExitCode {
@@ -180,12 +199,14 @@ fn main() -> ExitCode {
     let mut summary = None;
     let (code, reason, message) = match parse(&args, &mut command) {
         Ok(Action::Help) => {
-            println!("{HELP}");
-            return ExitCode::SUCCESS;
+            return write_line(io::stdout(), HELP, 0);
         }
         Ok(Action::Version) => {
-            println!("bench {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+            return write_line(
+                io::stdout(),
+                concat!("bench ", env!("CARGO_PKG_VERSION")),
+                0,
+            );
         }
         Err("unsupported") => (
             2,
@@ -199,23 +220,37 @@ fn main() -> ExitCode {
                 Err(_) => (4, "internal", "Could not allocate a private run ID."),
                 Ok(()) => {
                     let namespace = format!("{:032x}", u128::from_be_bytes(random));
+                    let custom = out.is_some();
                     match output::prepare(out, &namespace) {
+                        Err(_) if !custom => (
+                            2,
+                            "scope_denied",
+                            "Check HOME and XDG_STATE_HOME for symlinks and permissions, or use --out under a trusted parent.",
+                        ),
                         Err(_) => (
                             2,
                             "scope_denied",
                             "Choose a new output directory under an existing trusted parent without symlinks.",
                         ),
                         Ok(dir) => match complete(&namespace, &dir, &mut result) {
-                            Ok(text) => {
+                            Ok((text, incomplete)) => {
                                 summary = Some(format!(
                                     "{text}\nOutput   {}",
                                     render::plain(&dir.to_string_lossy())
                                 ));
-                                (
-                                    0,
-                                    "ok",
-                                    "Synthetic fixture complete. Descriptive results only.",
-                                )
+                                if incomplete {
+                                    (
+                                        3,
+                                        "uncertain_dispatch",
+                                        "Worker evidence is missing. Inspect the partial report.",
+                                    )
+                                } else {
+                                    (
+                                        0,
+                                        "ok",
+                                        "Synthetic fixture complete. Descriptive results only.",
+                                    )
+                                }
                             }
                             Err(_) => (
                                 4,
@@ -233,11 +268,10 @@ fn main() -> ExitCode {
         result["exit_code"] = json!(code);
         result["reason"] = json!(reason);
         result["message"] = json!(message);
-        println!("{result}");
+        write_line(io::stdout(), &result.to_string(), code)
     } else if let Some(text) = summary {
-        println!("{text}");
+        write_line(io::stdout(), &text, code)
     } else {
-        eprintln!("{reason}: {message}");
+        write_line(io::stderr(), &format!("{reason}: {message}"), code)
     }
-    ExitCode::from(code)
 }

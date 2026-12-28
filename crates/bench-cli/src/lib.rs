@@ -2,6 +2,7 @@
 mod ids;
 use ids::Namespace;
 mod records;
+pub mod render;
 mod store;
 
 use modernflowbench_core::{
@@ -9,11 +10,12 @@ use modernflowbench_core::{
     inventory::{ARMS, Candidate, digest},
     score::{self, Observation, Task},
 };
-use records::{Design, Trial};
+use records::Design;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use store::Journal;
+pub use store::{WorkerFailure, migrate_legacy};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -37,23 +39,41 @@ pub fn run(
 }
 
 pub fn replay(db: &mut Connection, namespace: &str) -> Result<Demo> {
-    execute(Journal::reopen(db)?, namespace, |_| {
-        Err("worker forbidden on replay".into())
-    })
+    // A concurrent edit must not mix two versions during verification.
+    require(db.is_autocommit())?;
+    db.execute_batch("BEGIN")?;
+    let result = Journal::reopen(db).and_then(|journal| {
+        execute(journal, namespace, |_| {
+            Err("worker forbidden on replay".into())
+        })
+    });
+    db.execute_batch("ROLLBACK")?;
+    result
 }
 
 fn execute(
-    mut log: Journal<'_>,
+    log: Journal<'_>,
     namespace: &str,
-    mut worker: impl FnMut(&[u8]) -> Result<Vec<u8>>,
+    worker: impl FnMut(&[u8]) -> Result<Vec<u8>>,
 ) -> Result<Demo> {
     let namespace = Namespace::checked(namespace)?;
     let frozen = Candidate::load()
         .and_then(Candidate::validate)
         .map_err(|_| "calibration failed")?
         .freeze();
+    execute_fixture(log, &namespace, worker, &frozen, true)
+}
+
+fn execute_fixture(
+    mut log: Journal<'_>,
+    namespace: &Namespace<'_>,
+    mut worker: impl FnMut(&[u8]) -> Result<Vec<u8>>,
+    frozen: &modernflowbench_core::inventory::Frozen,
+    check_demo: bool,
+) -> Result<Demo> {
+    let mut interrupted = false;
     let pack = frozen.pack();
-    let design = Design::lock(&mut log, &frozen, &namespace)?;
+    let design = Design::lock(&mut log, frozen, namespace)?;
     let mut ms = 0;
     let mut cells = Vec::new();
     for cell in frozen.schedule() {
@@ -64,44 +84,54 @@ fn execute(
         require(duration <= 1000)?;
         let attempt = namespace.attempt(arm, rep)?;
         let lease = attempt.lease();
-        let returned = log.dispatch(&lease, &cell.request(), &mut worker)?;
-        let trial = Trial {
-            key,
-            case: cell.case().into(),
-            duration,
-            attempt,
-            lease,
-            pack,
-            design: &design,
+        let verified = if interrupted {
+            cell.cancelled()
+        } else {
+            let request = cell.request();
+            let returned =
+                log.dispatch(&lease, &request, &mut worker, |bytes| cell.accepts(bytes))?;
+            match returned {
+                Some(bytes) => {
+                    let verified = cell
+                        .collect(&bytes)
+                        .and_then(|c| c.verify())
+                        .map_err(|_| "verification failed")?;
+                    require(verified.grade().evidence() == pack["expected"][verified.case()])?;
+                    ms += duration;
+                    verified
+                }
+                None => {
+                    interrupted = true;
+                    cell.interrupted()
+                }
+            }
         };
-        let collected = cell
-            .collect(&returned)
-            .map_err(|_| "unexpected worker snapshot")?;
-        let grade = collected.grade().map_err(|_| "verification failed")?;
-        require(grade.evidence() == pack["expected"][&trial.case])?;
-        let patch = collected.patch().map_err(|_| "invalid delta")?;
-        ms += duration;
-        cells.push(trial.record(&mut log, &patch, &grade, ms)?);
+        cells.push(design.record(&mut log, verified, namespace, pack, ms)?);
     }
-    let report = analyze(&design, &namespace, &cells)?;
-    let expected = &pack["demo"]["expected"];
-    for (i, field) in ["baseline_successes", "current_successes"]
-        .iter()
-        .enumerate()
-    {
-        let arm = &report["arms"][i];
+    let report = analyze(&design, namespace, &cells)?;
+    if check_demo && !interrupted {
+        let expected = &pack["demo"]["expected"];
+        for (i, field) in ["baseline_successes", "current_successes"]
+            .iter()
+            .enumerate()
+        {
+            let arm = &report["arms"][i];
+            require(
+                arm["passed"] == expected[*field]
+                    && arm["scheduled"] == expected["scheduled_per_arm"]
+                    && arm["total_usd_micros"] == expected["cost_usd_micros"],
+            )?;
+        }
         require(
-            arm["passed"] == expected[*field]
-                && arm["scheduled"] == expected["scheduled_per_arm"]
-                && arm["total_usd_micros"] == expected["cost_usd_micros"],
+            report["delta_ppm"] == expected["delta_pp"].as_i64().unwrap() * 10_000
+                && expected["winner"].is_null(),
         )?;
     }
-    require(
-        report["delta_ppm"] == expected["delta_pp"].as_i64().unwrap() * 10_000
-            && expected["winner"].is_null(),
-    )?;
     let parents: Vec<_> = std::iter::once(&design.plan).chain(&cells).collect();
     log.record("report", &report, &parents, &[], ms)?;
+    if log.has_revision()? {
+        log.revision(&design, namespace, cells.clone())?;
+    }
     log.finish()?;
     Ok(Demo { report, cells })
 }
@@ -126,7 +156,7 @@ fn analyze(design: &Design, namespace: &Namespace<'_>, cells: &[Value]) -> Resul
         require(json!(outcome.strict_pass()) == verdict["strict_pass"])?;
         let matched = verdict["drift"] == "matched";
         incomplete |= outcome.strict_pass().is_none();
-        unmatched |= !matched;
+        unmatched |= !matched && outcome.strict_pass().is_some();
         let observation = Observation {
             outcome,
             matched,

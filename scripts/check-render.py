@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -65,6 +66,41 @@ def observe(browser, url):
     active = "script, [href], [src], [onload], [onerror], iframe, object, embed, form"
     assert not call("DOM.querySelector", nodeId=root, selector=active)["nodeId"]
 
+    # Close via the browser session so Chromium flushes profile writes.
+    session = None
+    call("Browser.close")
+
+
+def timeout(*_):
+    raise TimeoutError("browser observation timed out")
+
+
+def shutdown(browser):
+    # The launcher may exit before its children. Only signal our own group.
+    for sig in (None, signal.SIGTERM, signal.SIGKILL):
+        if sig:
+            try:
+                os.killpg(browser.pid, sig)
+            except ProcessLookupError:
+                break
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            browser.poll()
+            try:
+                os.killpg(browser.pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+    browser.wait(timeout=5)
+    # Orphaned zombies cannot write and may await reaping by container PID 1.
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            state, _, group, *_ = stat.read_bytes().rsplit(b") ", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        if int(group) == browser.pid and state != b"Z":
+            raise RuntimeError("browser child still running")
+
 
 def main():
     html, xml = json.load(sys.stdin)
@@ -79,14 +115,14 @@ def main():
             f"--user-data-dir={tmp}/profile", "about:blank",
         ]
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL) as browser:
+                              stderr=subprocess.DEVNULL, start_new_session=True) as browser:
             try:
+                signal.signal(signal.SIGALRM, timeout)
                 signal.alarm(20)
                 observe(browser, path.as_uri())
             finally:
                 signal.alarm(0)
-                browser.terminate()
-                browser.wait(timeout=5)
+                shutdown(browser)
 
 
 if __name__ == "__main__":

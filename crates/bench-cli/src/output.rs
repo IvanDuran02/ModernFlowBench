@@ -46,7 +46,16 @@ pub fn prepare(out: Option<PathBuf>, namespace: &str) -> io::Result<PathBuf> {
         parent.push(part);
         match fs::symlink_metadata(&parent) {
             Ok(meta) if meta.is_dir() => (),
-            Err(e) if !custom && e.kind() == io::ErrorKind::NotFound => dir.create(&parent)?,
+            Err(e) if !custom && e.kind() == io::ErrorKind::NotFound => {
+                if let Err(error) = dir.create(&parent) {
+                    // Another first run may have created this ancestor.
+                    if error.kind() != io::ErrorKind::AlreadyExists
+                        || !fs::symlink_metadata(&parent)?.is_dir()
+                    {
+                        return Err(error);
+                    }
+                }
+            }
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         }
     }

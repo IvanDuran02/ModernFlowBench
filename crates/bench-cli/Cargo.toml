@@ -19,3 +19,6 @@ serde_json = "1"
 [[bin]]
 name = "bench"
 path = "src/main.rs"
+
+[dev-dependencies]
+modernflowbench-core = { path = "../bench-core", features = ["fixture-tests"] }

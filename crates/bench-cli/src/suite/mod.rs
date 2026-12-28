@@ -254,4 +254,6 @@ impl Drop for Copy<'_> {
 }
 
 #[cfg(test)]
+mod lab;
+#[cfg(test)]
 mod tests;

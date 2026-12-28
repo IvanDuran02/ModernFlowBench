@@ -1,0 +1,79 @@
+"""Opt-in driver for the parcel project, inside a transient systemd user service.
+
+Project code runs in sandboxes that this process controls from the outside. One
+sandbox compiles. Every question gets a new one, so nothing carries over."""
+import json
+import os
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+if not __debug__:
+    sys.exit("lab requires assertions")
+ANSWER = 65536  # Same limit as the planner.
+BINARY = 4 << 20
+
+# Check the actual limits before touching the project.
+group = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().strip().split("::")[1])
+assert int((group / "memory.max").read_text()) == 256 << 20
+assert int((group / "memory.swap.max").read_text()) == 0
+assert int((group / "pids.max").read_text()) == 32
+job = json.load(sys.stdin)
+
+
+def sandbox(command, files, stdin, seconds, limit):
+    """Return the exit status and at most `limit` + 1 bytes of output."""
+    args = [
+        "/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all",
+        "--unshare-user", "--disable-userns", "--clearenv", "--setenv", "PATH", "/usr/bin",
+        "--setenv", "TMPDIR", "/work", "--ro-bind", "/usr", "/usr",
+        "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+        "--symlink", "usr/lib", "/lib64", "--dev-bind", "/dev/null", "/dev/null",
+        "--size", "16777216", "--tmpfs", "/work",
+    ]
+    handles = []
+
+    def handle(data):
+        handles.append(os.memfd_create("input", os.MFD_CLOEXEC))
+        with open(handles[-1], "wb", closefd=False) as file:
+            file.write(data)
+        os.lseek(handles[-1], 0, os.SEEK_SET)
+        return handles[-1]
+
+    try:
+        for path, (mode, data) in files.items():
+            args += ["--perms", mode, "--ro-bind-data", str(handle(data)), path]
+        args += ["--remount-ro", "/", "--chdir", "/work", *command]
+        child = subprocess.Popen(args, stdin=handle(stdin), stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, pass_fds=handles[:-1])
+        timer = threading.Timer(seconds, child.kill)
+        timer.start()
+        output = child.stdout.read(limit + 1)
+        if len(output) > limit:
+            child.kill()
+        status = child.wait()
+        timer.cancel()
+        return status, output
+    finally:
+        for fd in handles:
+            os.close(fd)
+
+
+source = {f"/src/{path}": ("0555" if file["exec"] else "0444", bytes.fromhex(file["data"]))
+          for path, file in job["files"].items()}
+compiler = ["/usr/bin/gcc", "-std=c23", "-Wall", "-Wextra", "-Werror", "-O1",
+            f"-frandom-seed={job['seed']}", "-o", "parcel", "/src/src/parcel.c"]
+status, binary = sandbox(["/usr/bin/sh", "-c", '"$@" && exec cat parcel', "sh", *compiler],
+                         source, b"", 20, BINARY)
+# GCC reports errors with 1. Anything else says nothing about the project.
+assert status == 1 or (status == 0 and binary.startswith(b"\x7fELF") and len(binary) <= BINARY)
+answers = []
+for question in job["inputs"] if status == 0 else []:
+    code, output = sandbox(["/parcel"], {"/parcel": ("0555", binary)}, question.encode(), 2, ANSWER)
+    try:
+        usable = code == 0 and len(output) <= ANSWER
+        answers.append(output.decode() if usable else None)
+    except UnicodeDecodeError:
+        answers.append(None)
+json.dump({"built": status == 0, "answers": answers}, sys.stdout)

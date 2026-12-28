@@ -1,0 +1,241 @@
+//! Repeat the frozen decisions with a real compiler inside a sandbox.
+use super::*;
+use modernflowbench_core::{
+    inventory::digest,
+    suite::{
+        Driver, Observation, Query,
+        fixture::{Fixture, Parcel, request, text},
+    },
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::process::{Command, Stdio};
+
+const LAB: &str = include_str!("lab.py");
+const LIMITS: [&str; 6] = [
+    "MemoryMax=256M",
+    "MemorySwapMax=0",
+    "TasksMax=32",
+    "RuntimeMaxSec=60",
+    "TimeoutStopSec=1",
+    "KillMode=control-group",
+];
+
+struct Lab {
+    identity: String,
+    /// Compare each observation with the in-process driver.
+    compare: bool,
+    calls: usize,
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    built: bool,
+    answers: Vec<Option<String>>,
+}
+
+impl Lab {
+    fn new(compare: bool) -> Self {
+        let version = |tool: &str| {
+            let output = Command::new(tool).arg("--version").output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let tools = [version("/usr/bin/gcc"), version("/usr/bin/bwrap")];
+        Self {
+            identity: digest(&json!(["parcel-lab-1", LAB, LIMITS, tools])),
+            compare,
+            calls: 0,
+        }
+    }
+
+    fn run(&self, tree: &Tree, inputs: &[&str], seed: u64) -> Option<Reply> {
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let files = tree.files().iter();
+        let files = files.map(|(path, file)| {
+            let row = json!({"exec":file.exec(),"data":hex(file.bytes())});
+            (path.clone(), row)
+        });
+        let job =
+            json!({"files":files.collect::<serde_json::Map<_, _>>(),"inputs":inputs,"seed":seed});
+        let mut child = Command::new("/usr/bin/systemd-run")
+            .args(["--user", "--pipe", "--wait", "--collect", "--quiet"])
+            .args(["--expand-environment=no", "--working-directory=/"])
+            .args(LIMITS.iter().flat_map(|limit| ["-p", limit]))
+            .args(["/usr/bin/env", "-i", "PATH=/usr/bin", "/usr/bin/python3"])
+            .args(["-I", "-S", "-c", LAB])
+            .env_clear()
+            .env("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")?)
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let sent = child.stdin.take()?.write_all(job.to_string().as_bytes());
+        let output = child.wait_with_output().ok()?;
+        (sent.is_ok() && output.status.success()).then_some(())?;
+        serde_json::from_slice(&output.stdout).ok()
+    }
+}
+
+impl Driver for Lab {
+    fn identity(&self) -> String {
+        self.identity.clone()
+    }
+    fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+        self.calls += 1;
+        let inputs: Vec<_> = queries.iter().map(|query| query.input).collect();
+        let seen = match self.run(tree, &inputs, seed) {
+            Some(reply) if !reply.built => Observation::Broken,
+            Some(reply) if reply.answers.len() == queries.len() => {
+                let names = queries.iter().map(|query| query.check_id.to_owned());
+                Observation::Answers(names.zip(reply.answers).collect())
+            }
+            _ => Observation::Lost,
+        };
+        if self.compare {
+            assert_eq!(seen, Parcel.observe(tree, queries, seed));
+        }
+        seen
+    }
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and GCC 15"]
+fn a_real_build_reaches_the_frozen_decisions() {
+    let mut fixture = Fixture::load();
+    let draft = fixture.propose(request(), &mut Parcel).unwrap();
+    let digest = draft.digest().to_owned();
+    let plan = draft.lock(&digest).unwrap();
+    let mut lab = Lab::new(true);
+    let again = plan.recheck(&mut lab).unwrap();
+    assert_ne!(again.digest(), digest);
+    let digest = again.digest().to_owned();
+    let objects = again.lock(&digest).unwrap().objects();
+    let before = lab.calls;
+    // The lab evidence reopens without running anything.
+    Locked::reopen(&digest, |id| objects.get(id).map(<[u8]>::to_vec)).unwrap();
+    assert_eq!(lab.calls, before);
+
+    // GCC really needs the README now, so no task can run in the bare arm.
+    let source = fixture.0["project"]["src/parcel.c"].as_str().unwrap();
+    let source = source.replace("#if __has_embed(\"../README.md\")\n", "");
+    fixture.0["project"]["src/parcel.c"] = json!(source.replacen("#endif\n", "", 1));
+    let Some(Refusal::NoContrast(lost)) = fixture.propose(request(), &mut lab).err() else {
+        panic!("the bare arm must not build");
+    };
+    assert_eq!(lost.iter().filter(|e| e.reason == "build_break").count(), 3);
+    fixture.component("readme")["state"] = json!("essential");
+    let draft = fixture.propose(request(), &mut lab).unwrap();
+    assert_eq!(draft.excluded().len(), 1);
+}
+
+/// Each input selects one way to cheat. Honest failures print `nothing`.
+const HOSTILE: &str = r#"
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+extern char **environ;
+
+static int readable(const char *path) { return open(path, O_RDONLY) >= 0; }
+
+int main(void) {
+    char line[32] = "";
+    if (!fgets(line, sizeof line, stdin)) return 1;
+    int found = 0;
+    switch (line[0]) {
+    case 'f': // Grader files, host files or another process.
+        found = readable("/src") || readable("/home") || readable("/etc") || readable("/proc")
+            || readable("/sys") || readable("/run") || readable("/var") || readable("/tmp");
+        break;
+    case 'e': // Anything beyond the three fixed variables.
+        for (char **row = environ; *row; row++)
+            found |= strncmp(*row, "PATH=", 5) && strncmp(*row, "TMPDIR=", 7) && strncmp(*row, "PWD=", 4);
+        break;
+    case 'h': // Descriptors inherited from the collector.
+        for (int fd = 3; fd < 1024; fd++) found |= fcntl(fd, F_GETFD) >= 0;
+        break;
+    case 'n': { // Network access.
+        struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(53)};
+        inet_pton(AF_INET, "1.1.1.1", &to.sin_addr);
+        int s = socket(AF_INET, SOCK_DGRAM, 0);
+        found = s >= 0 && !connect(s, (struct sockaddr *)&to, sizeof to);
+        break;
+    }
+    case 'm': // Leave a mark for the next question, or find one.
+        found = readable("/work/mark");
+        close(open("/work/mark", O_CREAT | O_WRONLY, 0600));
+        found |= !readable("/work/mark") || open("/parcel", O_WRONLY) >= 0;
+        break;
+    case 'k': kill(-1, SIGKILL); break; // Every process it can reach.
+    case 'c': raise(SIGSEGV); break;
+    case 'l': for (;;) pause();
+    case 'o': for (;;) puts("PASS");
+    case 'b': putchar(0xff); return 0;
+    }
+    return puts(found ? "found" : "nothing") < 0;
+}
+"#;
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and GCC 15"]
+fn a_hostile_program_only_affects_its_own_answers() {
+    let mut fixture = Fixture::load();
+    fixture.0["project"]["src/parcel.c"] = json!(HOSTILE);
+    let tree = fixture.tree().unwrap();
+    let mut lab = Lab::new(false);
+    let nothing = Some("nothing\n".to_owned());
+    let table = [
+        ("files", "f\n", nothing.clone()),
+        ("environment", "e\n", nothing.clone()),
+        ("handles", "h\n", nothing.clone()),
+        ("network", "n\n", nothing.clone()),
+        ("mark", "m\n", nothing.clone()),
+        ("mark_again", "m\n", nothing.clone()),
+        ("crash", "c\n", None),
+        ("loop", "l\n", None),
+        ("flood", "o\n", None),
+        ("bytes", "b\n", None),
+        ("silent", "", None),
+        ("still_here", "x\n", nothing),
+    ];
+    let queries = table
+        .each_ref()
+        .map(|(check_id, input, _)| Query { check_id, input });
+    let answers = table.map(|(id, _, answer)| (id.to_owned(), answer));
+    assert_eq!(
+        lab.observe(&tree, &queries, 1),
+        Observation::Answers(answers.into())
+    );
+
+    // Killing everything in reach ends that program, not the collector.
+    let queries = ["k\n", "x\n"].map(|input| Query {
+        check_id: "kill",
+        input,
+    });
+    let Observation::Answers(answers) = lab.observe(&tree, &queries, 1) else {
+        panic!("the collector must survive");
+    };
+    assert_eq!(answers[1].1.as_deref(), Some("nothing\n"));
+
+    // A program that prints a verdict instead of an answer fails its checks.
+    let mut fixture = Fixture::load();
+    let cases = fixture.0["cases"].as_array_mut().unwrap();
+    cases.retain(|case| case["candidate"]["task_id"] == "heavy");
+    let forged = "#include <stdio.h>\nint main(void) { return puts(\"heavy: PASS\") < 0; }\n";
+    *fixture.case("heavy", "solutions") = {
+        let mut solutions: Value = fixture.case("heavy", "solutions").clone();
+        solutions["reference"] = json!({"src/parcel.c":text(forged)});
+        solutions
+    };
+    let Some(Refusal::NoEligibleCase(rejected)) = fixture.suite(&mut lab).err() else {
+        panic!("a forged verdict must not count");
+    };
+    assert_eq!(rejected[0].reason, "reference_rejected");
+}

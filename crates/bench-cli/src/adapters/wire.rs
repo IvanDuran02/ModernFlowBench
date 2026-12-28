@@ -58,6 +58,16 @@ pub(super) fn input(session: &str, model: &str, prompt: &str) -> Result<Vec<u8>>
 }
 
 fn decode<T: serde::de::DeserializeOwned>(frame: &[u8]) -> Result<T> {
+    // Derived structs also accept positional arrays. Check shape first,
+    // then decode the original bytes so duplicate keys remain visible.
+    let value: serde_json::Value = serde_json::from_slice(frame).map_err(|_| Error::Protocol)?;
+    if !value.is_object()
+        || ["item", "usage"]
+            .iter()
+            .any(|key| value.get(key).is_some_and(|x| !x.is_object()))
+    {
+        return Err(Error::Protocol);
+    }
     serde_json::from_slice(frame).map_err(|_| Error::Protocol)
 }
 
@@ -186,7 +196,7 @@ mod tests {
         assert_eq!(r.answer, "done");
         assert!(r.usage.is_none());
         let invalid: Vec<serde_json::Value> =
-            decode(include_bytes!("fixtures/invalid.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/invalid.json")).unwrap();
         for value in invalid {
             assert!(generic(SESSION, format!("{value}\n").as_bytes()).is_err());
         }
@@ -211,6 +221,18 @@ mod tests {
         assert_eq!(out.usage.unwrap().input_tokens, 8);
         assert_eq!(out.answer, "fixture complete");
         for bad in [
+            TRACE.replace(
+                TRACE.lines().next().unwrap(),
+                r#"["thread.started","fixture-1"]"#,
+            ),
+            TRACE.replace(
+                TRACE.lines().nth(3).unwrap(),
+                r#"{"type":"item.completed","item":["agent_message","item_1","fixture complete"]}"#,
+            ),
+            TRACE.replace(
+                TRACE.lines().last().unwrap(),
+                r#"{"type":"turn.completed","usage":[8,2,1,4,1]}"#,
+            ),
             TRACE.replace("warning", "fatal"),
             TRACE.replace("turn.started", "turn.failed"),
             TRACE.replace("agent_message", "command_execution"),

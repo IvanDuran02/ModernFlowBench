@@ -555,6 +555,18 @@ fn imports_bind_every_byte_and_identifier() {
             Some(Refusal::Blob(id.clone()))
         );
     }
+    // Spaces after a document do not change it. Only the size matters here.
+    let padded = |size: usize| {
+        let mut manifest = manifest.clone();
+        let mut bytes = blobs[manifest[0]["oracle_digest"].as_str().unwrap()].clone();
+        bytes.resize(size, b' ');
+        let id = hash(&bytes);
+        manifest[0]["oracle_digest"] = json!(id);
+        let blob = |other: &str| Some(if other == id { &bytes } else { &blobs[other] }.clone());
+        import(manifest, &blob)
+    };
+    assert_eq!(padded(MAX_BLOB), None);
+    assert_eq!(padded(MAX_BLOB + 1), Some(Refusal::Limit("blob")));
     let known = |id: &str| blobs.get(id).cloned();
     assert_eq!(import(json!({}), &known), Some(Refusal::Format("cases")));
     assert_eq!(import(json!([]), &known), Some(Refusal::Limit("cases")));

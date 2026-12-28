@@ -112,8 +112,13 @@ impl Environment {
         }
         let mut total = 0;
         let mut load = |id: &Sha| {
-            let bytes = blob(id).filter(|b| b.len() <= MAX_BLOB && hash(b) == **id);
-            let bytes = bytes.ok_or_else(|| Refusal::Blob(id.to_string()))?;
+            let bytes = blob(id).ok_or_else(|| Refusal::Blob(id.to_string()))?;
+            if bytes.len() > MAX_BLOB {
+                return Err(Refusal::Limit("blob"));
+            }
+            if hash(&bytes) != **id {
+                return Err(Refusal::Blob(id.to_string()));
+            }
             total += bytes.len();
             if total > MAX_BLOBS {
                 return Err(Refusal::Limit("blobs"));

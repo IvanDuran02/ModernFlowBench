@@ -74,7 +74,7 @@ pub enum Refusal {
     Limit(&'static str),
     /// An unsafe path, or one that is both a file and a folder.
     Path(String),
-    /// Bytes for this SHA-256 are missing, too large or different.
+    /// Bytes for this SHA-256 are missing or different.
     Blob(String),
     /// A candidate record or its grader files are inconsistent.
     Case(String, &'static str),

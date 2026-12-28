@@ -83,19 +83,21 @@ pub fn import(environment: Environment, folder: &Path) -> Result<Cases> {
     Ok(environment.import(&manifest, blob)?)
 }
 
+/// Read a regular file inside `root`. A longer file ends one byte after `max`,
+/// so that the caller notices.
 fn read(root: impl AsFd, path: &str, max: usize) -> Option<Vec<u8>> {
     let flags = OFlags::PATH | OFlags::CLOEXEC;
     let inside = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
     let handle = File::from(openat2(root, path, flags, Mode::empty(), inside).ok()?);
     let meta = handle.metadata().ok()?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.len() > max as u64 {
+    if !meta.is_file() || meta.nlink() != 1 {
         return None;
     }
     // Reopen the checked inode, so that a FIFO can never take its place.
     let file = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd())).ok()?;
     let mut bytes = Vec::new();
     file.take(max as u64 + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() <= max).then_some(bytes)
+    Some(bytes)
 }
 
 /// Frozen suites and locked plans in a private folder with one owner.

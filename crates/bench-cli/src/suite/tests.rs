@@ -96,9 +96,15 @@ fn authored_folders_are_read_without_following_or_waiting_for_anything() {
         let status = Command::new("mkfifo").arg(&blob).status();
         assert!(status.unwrap().success());
     });
-    // Too large to be read at all.
-    refused(&|| File::create(&blob).unwrap().set_len(1 << 40).unwrap());
     assert!(read(&folder).is_ok());
+    // Too large to be read completely.
+    for (path, limit) in [(&blob, "blob"), (&folder.join("cases.json"), "json")] {
+        let before = fs::read(path).unwrap();
+        File::create(path).unwrap().set_len(1 << 40).unwrap();
+        let found = read(&folder).err();
+        assert_eq!(found, Some(Error::Refused(Refusal::Limit(limit))));
+        fs::write(path, before).unwrap();
+    }
 
     let moved = scratch.0.join("blobs");
     fs::rename(folder.join("blobs"), &moved).unwrap();

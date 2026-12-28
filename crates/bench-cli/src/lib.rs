@@ -2,6 +2,7 @@
 pub mod adapters;
 pub mod broker;
 mod ids;
+pub mod supervisor;
 use ids::Namespace;
 mod records;
 pub mod render;

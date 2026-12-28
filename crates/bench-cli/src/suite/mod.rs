@@ -54,7 +54,8 @@ pub enum Error {
     Busy,
     /// No suite or plan with this digest was saved here.
     Unknown,
-    /// Old trial files in this folder cannot be deleted.
+    /// Something in this folder cannot be deleted. It may not belong to an old
+    /// trial, so nobody should delete it without looking.
     Leftovers(PathBuf),
 }
 pub type Result<T> = std::result::Result<T, Error>;

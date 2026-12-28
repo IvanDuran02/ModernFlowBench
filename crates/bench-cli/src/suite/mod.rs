@@ -336,8 +336,19 @@ fn folder(path: &Path) -> io::Result<()> {
 fn recover(copies: &DirectoryLock, in_time: &impl Fn() -> io::Result<()>) -> Result<()> {
     let place = real(copies);
     let stuck = |_| Error::Leftovers(place.clone());
-    // This only works if the folder is empty.
-    let _ = fs::remove_dir(copies.path().join(NEW));
+    // A crash can leave this folder before it gets its own name. It is empty then,
+    // and nothing else can be removed like this. A running trial has a lock.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let new = openat2(
+        copies.folder(),
+        NEW,
+        flags,
+        Mode::empty(),
+        ResolveFlags::NO_XDEV,
+    );
+    if let Some(_lock) = new.ok().and_then(|new| DirectoryLock::new(new.into()).ok()) {
+        let _ = fs::remove_dir(copies.path().join(NEW));
+    }
     loop {
         let (mut other, mut deleted) = (None, false);
         for name in names(copies.folder(), in_time).map_err(stuck)? {
@@ -441,8 +452,9 @@ fn names(
 }
 
 /// Lock a folder and allow its owner to change it. Links are not followed.
-/// Returns `None` for anything that is not a folder. Fails for a store and for a
-/// folder that someone else has locked. Both keep their permissions.
+/// Returns `None` for anything that is not a folder. Fails for a folder that
+/// someone else has locked, and for one that is a store or could be one. These
+/// keep their permissions.
 fn unlock(at: impl AsFd, name: impl Arg) -> io::Result<Option<DirectoryLock>> {
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let handle = match openat2(at, name, flags, Mode::empty(), ResolveFlags::NO_XDEV) {
@@ -463,11 +475,27 @@ fn unlock(at: impl AsFd, name: impl Arg) -> io::Result<Option<DirectoryLock>> {
         folder => folder?,
     };
     folder.folder().set_permissions(open)?;
-    if read(folder.folder(), MARK, MARKED.len()).as_deref() == Some(MARKED) {
+    if marked(folder.folder()).inspect_err(|_| restore())? {
         restore();
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     Ok(Some(folder))
+}
+
+/// Whether a folder has the mark of a store. This fails if nobody can tell, and
+/// then nothing in the folder may be deleted. A project can use the same name
+/// for something else.
+fn marked(folder: &File) -> io::Result<bool> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mark = match openat2(folder, MARK, flags, Mode::empty(), ResolveFlags::NO_XDEV) {
+        Err(Errno::NOENT) => return Ok(false),
+        mark => File::from(mark?),
+    };
+    let meta = mark.metadata()?;
+    if !meta.is_file() || meta.len() != MARKED.len() as u64 {
+        return Ok(false);
+    }
+    Ok(fs::read(format!("/proc/self/fd/{}", mark.as_raw_fd()))? == MARKED)
 }
 
 /// Tree paths cannot leave `root`, and `create_new` never follows a link.
@@ -497,19 +525,18 @@ impl Trial {
     /// A folder keeps its inode number and time of birth wherever it is moved.
     /// After a crash, this name shows that a store has made it. The number alone
     /// is not enough, because the next new folder can get it after a deletion.
-    fn name(folder: &fs::Metadata) -> String {
-        let born = folder.created().unwrap_or(SystemTime::UNIX_EPOCH);
-        let born = born.duration_since(SystemTime::UNIX_EPOCH);
-        format!(
-            "trial-{}-{}",
-            folder.ino(),
-            born.unwrap_or_default().as_nanos()
-        )
+    /// Not every file system knows the time.
+    fn name(number: u64, born: io::Result<SystemTime>) -> Option<String> {
+        let born = born.ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        (!born.is_zero()).then(|| format!("trial-{number}-{}", born.as_nanos()))
     }
     /// Take the folder that was just made.
     fn new(copies: &DirectoryLock) -> io::Result<Self> {
         let folder = unlock(copies.folder(), NEW)?.ok_or(io::ErrorKind::NotADirectory)?;
-        let name = Self::name(&folder.folder().metadata()?);
+        let meta = folder.folder().metadata()?;
+        // No store ever takes the second name for an old trial of its own.
+        let name = Self::name(meta.ino(), meta.created());
+        let name = name.unwrap_or_else(|| format!("trial-{}", meta.ino()));
         let (copies, flags) = (copies.folder(), RenameFlags::NOREPLACE);
         renameat_with(copies, NEW, copies, &name, flags)?;
         let folder = Rc::new(folder);
@@ -519,7 +546,7 @@ impl Trial {
     fn find(copies: &DirectoryLock, name: &CStr) -> Option<Self> {
         let name = name.to_str().ok()?;
         let found = fs::symlink_metadata(copies.path().join(name)).ok()?;
-        if name != Self::name(&found) {
+        if Self::name(found.ino(), found.created()).as_deref() != Some(name) {
             return None;
         }
         let folder = Rc::new(unlock(copies.folder(), name).ok()??);

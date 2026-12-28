@@ -56,13 +56,41 @@ fn top<'a>(trial: &'a TrialFiles) -> &'a Path {
 fn place(trial: &TrialFiles) -> PathBuf {
     fs::canonicalize(top(trial)).unwrap()
 }
+/// The name that a store would give this folder.
+fn trial_name(folder: &Path) -> String {
+    let meta = fs::metadata(folder).unwrap();
+    let name = Trial::name(meta.ino(), meta.created());
+    name.expect("These tests need a file system that knows the time of birth.")
+}
 /// A folder that a crash left in `copies`.
 fn leftover(copies: &Path) -> PathBuf {
     let new = copies.join("made");
     fs::create_dir(&new).unwrap();
-    let place = copies.join(Trial::name(&fs::metadata(&new).unwrap()));
+    let place = copies.join(trial_name(&new));
     fs::rename(new, &place).unwrap();
     place
+}
+/// The limit for open files belongs to a process, so a test that changes it
+/// needs one of its own. Returns whether this is that process.
+fn has_few_handles(test: &str) -> bool {
+    const CHILD: &str = "MFB_TEST_HANDLES";
+    if std::env::var_os(CHILD).is_some() {
+        let (current, maximum) = (Some(64), Some(64));
+        setrlimit(Resource::Nofile, Rlimit { current, maximum }).unwrap();
+        return true;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    let child = child.args(["--exact", &format!("suite::tests::{test}")]);
+    let output = child.env(CHILD, "1").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    false
+}
+/// Take all handles that this process can still get, except for `free`.
+fn take_handles(free: usize) -> Vec<File> {
+    let more = || File::open("/dev/null").ok();
+    let mut taken: Vec<_> = std::iter::from_fn(more).collect();
+    taken.truncate(taken.len() - free);
+    taken
 }
 fn expected(tree: &Tree) -> BTreeMap<String, (u32, Vec<u8>)> {
     let row = |(path, file): (&String, &modernflowbench_core::suite::File)| {
@@ -814,7 +842,7 @@ fn a_store_keeps_what_someone_moved_between_its_trials() {
     Store::create(&there).unwrap().save_plan(&plan).unwrap();
     let copies = here.join("copies");
     let moved = File::open(&there).unwrap();
-    let own = Trial::name(&moved.metadata().unwrap());
+    let own = trial_name(&there);
     let set = |mode| moved.set_permissions(Permissions::from_mode(mode)).unwrap();
     for name in ["another", "new", "trial-1", &own] {
         // An old trial next to it is deleted.
@@ -833,7 +861,7 @@ fn a_store_keeps_what_someone_moved_between_its_trials() {
         assert_eq!(store.tidy(), Ok(()));
     }
     // The same goes for other files, even in the place of an old trial.
-    for row in 0..3 {
+    for row in 0..4 {
         let old = leftover(&copies);
         fs::remove_dir(&old).unwrap();
         // This folder often gets the number of the old one.
@@ -841,7 +869,7 @@ fn a_store_keeps_what_someone_moved_between_its_trials() {
         fs::create_dir(&kept).unwrap();
         let number = fs::metadata(&kept).unwrap().ino();
         let same = copies.join(format!("trial-{number}-1"));
-        let moved = [old, same, copies.join("another")][row].clone();
+        let moved = [old, same, copies.join("new"), copies.join("another")][row].clone();
         fs::write(kept.join("file"), "").unwrap();
         fs::rename(&kept, &moved).unwrap();
         fs::set_permissions(&moved, Permissions::from_mode(0o500)).unwrap();
@@ -852,38 +880,125 @@ fn a_store_keeps_what_someone_moved_between_its_trials() {
         fs::set_permissions(&moved, Permissions::from_mode(0o700)).unwrap();
         fs::remove_dir_all(&moved).unwrap();
     }
-    // A store can also be inside an old trial, or in the place of one.
+    // A store can also be inside an old trial, or in the place of one. A second
+    // link to its mark changes nothing, and neither does a mark that nobody can
+    // read. Such files are not marks if a project has them.
+    let mark = there.join("store");
+    let mode = |mode| fs::set_permissions(&mark, Permissions::from_mode(mode)).unwrap();
     for inside in ["another", "source/deep/another", ""] {
+        let link = scratch.0.join("link");
+        fs::hard_link(&mark, &link).unwrap();
+        if inside == "another" {
+            mode(0o000);
+        }
         let old = leftover(&copies);
         fs::create_dir_all(old.join("source/deep")).unwrap();
         if inside.is_empty() {
             fs::remove_dir_all(&old).unwrap();
         }
         fs::rename(&there, old.join(inside)).unwrap();
+        set(0o500);
         let store = Store::open(&here).unwrap();
         for _ in 0..2 {
             assert_eq!(store.tidy(), Err(Error::Leftovers(old.clone())));
         }
+        assert_eq!(moved.metadata().unwrap().mode() & 0o777, 0o500);
+        set(0o700);
         // The folder around it can have moved.
         let now = fs::read_link(format!("/proc/self/fd/{}", moved.as_raw_fd())).unwrap();
         assert!(now.starts_with(&old));
         fs::rename(now, &there).unwrap();
         assert_eq!(store.tidy(), Ok(()));
         assert_eq!(fs::read_dir(&copies).unwrap().count(), 0);
+        fs::remove_file(link).unwrap();
+        mode(0o600);
     }
-    assert!(Store::open(&there).unwrap().plan(digest).is_ok());
+    let old = leftover(&copies);
+    fs::write(old.join("store"), [b'x'; MARKED.len()]).unwrap();
+    fs::create_dir_all(old.join("source/store/store")).unwrap();
+    fs::write(old.join("source/store/store/store"), "").unwrap();
+    fs::create_dir(old.join("home")).unwrap();
+    symlink("x".repeat(MARKED.len()), old.join("home/store")).unwrap();
+    assert_eq!(Store::open(&here).unwrap().tidy(), Ok(()));
+    assert!(!old.exists());
+
+    // Someone can move a running trial to the place of a new one.
+    let store = Store::open(&there).unwrap();
+    assert!(store.plan(digest).is_ok());
+    let trial = store.copy(plan.start("bare").unwrap()).unwrap();
+    fs::remove_dir_all(trial.source()).unwrap();
+    fs::remove_dir_all(trial.home()).unwrap();
+    fs::rename(place(&trial), copies.join("new")).unwrap();
+    let other = Store::open(&here).unwrap();
+    assert_eq!(other.tidy(), Err(Error::Leftovers(copies.join("new"))));
+    drop(trial);
+    assert!(copies.join("new").exists());
+    assert_eq!(other.tidy(), Ok(()));
+    assert!(!copies.join("new").exists());
+}
+
+#[test]
+fn an_old_trial_needs_proof_that_a_store_made_it() {
+    let born = SystemTime::UNIX_EPOCH + Duration::from_nanos(5);
+    assert_eq!(Trial::name(7, Ok(born)).as_deref(), Some("trial-7-5"));
+    // Without the time, another folder could have the same number.
+    let unknown = io::Error::from(io::ErrorKind::Unsupported);
+    let before = SystemTime::UNIX_EPOCH - Duration::from_nanos(5);
+    for born in [Err(unknown), Ok(SystemTime::UNIX_EPOCH), Ok(before)] {
+        assert_eq!(Trial::name(7, born), None);
+    }
+    // A trial has this name if its time is unknown.
+    let scratch = Scratch::new();
+    let folder = scratch.0.join("suites");
+    drop(Store::create(&folder).unwrap());
+    let old = leftover(&folder.join("copies"));
+    let name = format!("trial-{}", fs::metadata(&old).unwrap().ino());
+    let unknown = folder.join("copies").join(name);
+    fs::rename(old, &unknown).unwrap();
+    let store = Store::open(&folder).unwrap();
+    assert_eq!(store.tidy(), Err(Error::Leftovers(unknown.clone())));
+    assert!(unknown.exists());
+}
+
+#[test]
+fn a_store_survives_a_recovery_that_runs_out_of_handles() {
+    if !has_few_handles("a_store_survives_a_recovery_that_runs_out_of_handles") {
+        return;
+    }
+    let scratch = Scratch::new();
+    let [here, there] = ["first", "second"].map(|name| scratch.0.join(name));
+    let plan = plan();
+    drop(Store::create(&here).unwrap());
+    Store::create(&there).unwrap().save_plan(&plan).unwrap();
+    let recovered = |free: usize| {
+        let old = leftover(&here.join("copies"));
+        fs::rename(&there, old.join("another")).unwrap();
+        let taken = take_handles(free);
+        let found = Store::open(&here).and_then(|store| store.tidy());
+        drop(taken);
+        fs::rename(old.join("another"), &there).unwrap();
+        assert!(there.join("suites.sqlite3").exists(), "{free}");
+        assert!(there.join("store").exists(), "{free}");
+        assert_eq!(Store::open(&here).unwrap().tidy(), Ok(()));
+        found.unwrap_err() == Error::Leftovers(old)
+    };
+    // It stops at every step on the way to the other store, and then there.
+    assert!(!recovered(0));
+    for free in 1..30 {
+        recovered(free);
+    }
+    assert!(recovered(30));
+    assert!(
+        Store::open(&there)
+            .unwrap()
+            .plan(plan.draft().digest())
+            .is_ok()
+    );
 }
 
 #[test]
 fn a_copy_that_runs_out_of_handles_leaves_nothing_behind() {
-    // The limit belongs to a process, so this needs one of its own.
-    const CHILD: &str = "MFB_TEST_HANDLES";
-    if std::env::var_os(CHILD).is_none() {
-        let name = "suite::tests::a_copy_that_runs_out_of_handles_leaves_nothing_behind";
-        let mut child = Command::new(std::env::current_exe().unwrap());
-        let output = child.args(["--exact", name]).env(CHILD, "1").output();
-        let output = output.unwrap();
-        assert!(output.status.success(), "{output:?}");
+    if !has_few_handles("a_copy_that_runs_out_of_handles_leaves_nothing_behind") {
         return;
     }
     let scratch = Scratch::new();
@@ -891,12 +1006,8 @@ fn a_copy_that_runs_out_of_handles_leaves_nothing_behind() {
     let store = Store::create(&folder).unwrap();
     let plan = plan();
     let start = plan.start("portable_current").unwrap();
-    let (current, maximum) = (Some(64), Some(64));
-    setrlimit(Resource::Nofile, Rlimit { current, maximum }).unwrap();
     let copied = |free: usize| {
-        let more = || File::open("/dev/null").ok();
-        let mut taken: Vec<_> = std::iter::from_fn(more).collect();
-        taken.truncate(taken.len() - free);
+        let taken = take_handles(free);
         let copied = store.copy(start).is_ok();
         drop(taken);
         assert_eq!(store.tidy(), Ok(()), "{free}");

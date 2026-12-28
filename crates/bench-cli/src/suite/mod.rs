@@ -202,10 +202,24 @@ impl Store {
         stayed.then_some(()).ok_or(Error::Storage)?;
         let in_time = limit(MAX_DELETION);
         let mut trials = self.trials.borrow_mut();
-        let ended = |trial: &Rc<Trial>| Rc::strong_count(trial) == 1;
-        while let Some(at) = trials.iter().position(ended) {
-            trials[at].delete(copies, &in_time)?;
-            trials.swap_remove(at);
+        // Someone may have moved one into another. That one can only be deleted
+        // after the one inside it, so repeat this until nothing changes.
+        loop {
+            let (before, mut stuck) = (trials.len(), None);
+            trials.retain(|trial| {
+                if Rc::strong_count(trial) > 1 {
+                    return true;
+                }
+                let failed = trial.delete(copies, &in_time).err();
+                let keep = failed.is_some();
+                stuck = failed.or(stuck.take());
+                keep
+            });
+            match stuck {
+                None => break,
+                Some(error) if trials.len() == before => return Err(error),
+                Some(_) => (),
+            }
         }
         recover(copies, &trials, &in_time)?;
         Ok(copies)

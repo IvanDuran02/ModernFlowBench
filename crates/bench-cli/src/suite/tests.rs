@@ -781,6 +781,17 @@ fn a_store_only_deletes_its_own_trials() {
     drop(used);
     assert_eq!(first.tidy(), Ok(()));
     assert!(empty(&away));
+
+    // They can also be inside each other, and end from the outside in.
+    let trials = [(); 3].map(|()| first.copy(start).unwrap());
+    for at in [1, 2] {
+        let inside = trials[at - 1].source().join("inside");
+        fs::rename(place(&trials[at]), inside).unwrap();
+    }
+    trials.into_iter().for_each(drop);
+    assert!(!empty(&mine));
+    assert_eq!(first.tidy(), Ok(()));
+    assert!(empty(&mine));
 }
 
 #[test]

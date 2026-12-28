@@ -18,6 +18,7 @@ pub enum Failure {
     Kvm,
     Storage,
     Guest,
+    Protocol,
     Timeout,
 }
 
@@ -155,6 +156,14 @@ impl Supervisor {
             let image = lease.held.take().ok_or(Error::Ownership)?;
             self.observe_vm(approval, &lease, image)
         });
+        self.finish_probe(lease, result)
+    }
+
+    pub(super) fn finish_probe(
+        &self,
+        mut lease: Lease,
+        result: Result<Observation>,
+    ) -> Result<Observation> {
         if result == Err(Error::Vm(Failure::Timeout)) {
             // The service may still own the image. Require explicit recovery.
             return result;
@@ -240,10 +249,13 @@ impl Supervisor {
                 let _ = child.wait();
             });
         }
-        let observation = approval.probe.outcome(&response?)?;
+        let observation = approval
+            .probe
+            .outcome(&response?)
+            .map_err(|_| Error::Vm(Failure::Protocol))?;
         if observation == Observation::DeadlineStopped {
             if self.clock.now() < deadline {
-                return Err(Error::Invalid);
+                return Err(Error::Vm(Failure::Protocol));
             }
         } else {
             self.fence(lease)?;
@@ -274,7 +286,7 @@ fn collect(child: &mut Child, until: i64, mut on_ready: impl FnMut(&mut Child)) 
             Ok(count) => {
                 n += count;
                 if n == bytes.len() {
-                    return Err(Error::Invalid);
+                    return Err(Error::Vm(Failure::Protocol));
                 }
                 if !ready && bytes[..n].starts_with(b"ready\n") {
                     ready = true;
@@ -288,6 +300,20 @@ fn collect(child: &mut Child, until: i64, mut on_ready: impl FnMut(&mut Child)) 
         std::thread::sleep(Duration::from_millis(5));
     }
     Err(Error::Vm(Failure::Timeout))
+}
+
+#[test]
+fn oversized_monitor_reply_is_a_protocol_failure() {
+    let mut child = Command::new("/usr/bin/printf")
+        .arg("x".repeat(40))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        collect(&mut child, boot_ms() + 1000, |_| panic!()),
+        Err(Error::Vm(Failure::Protocol))
+    );
 }
 
 #[test]

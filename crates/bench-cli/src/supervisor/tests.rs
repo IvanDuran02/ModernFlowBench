@@ -647,6 +647,38 @@ fn vm_lab_needs_explicit_approval_and_exact_outcomes() {
 }
 
 #[test]
+fn vm_timeout_and_busy_protocol_failure_preserve_the_slot() {
+    use vm::Failure;
+    for reason in [Failure::Timeout, Failure::Protocol] {
+        let (dir, mut s) = setup();
+        let j = vm_job(1, 10_000);
+        let grant = s
+            .approve_class(j, vm_capacity(), true, true, vm::LIMITS, 15_000)
+            .unwrap();
+        let mut lease = s.reserve(&grant, vm_capacity()).unwrap();
+        s.dispatch(&mut lease, vm::LIMITS, &mut vm_capacity)
+            .unwrap();
+        let mut runtime = lease.held.take();
+        let expected = if reason == Failure::Timeout {
+            // Even with no lock contention, timeout requires explicit recovery.
+            drop(runtime.take());
+            Error::Vm(reason)
+        } else {
+            Error::VmBusy(reason)
+        };
+        assert_eq!(s.finish_probe(lease, Err(Error::Vm(reason))), Err(expected));
+        assert_eq!(s.status(j.attempt).unwrap(), Some(Status::Held));
+        assert_eq!(count(&s, "stopping"), 0);
+        assert!(dir.0.join("snapshot.img").is_file());
+        drop(runtime);
+        vm::retry_busy(|| s.recover()).unwrap();
+        assert_eq!(s.status(j.attempt).unwrap(), Some(Status::Abandoned));
+        assert_eq!(count(&s, "released"), 1);
+        assert!(!dir.0.join("snapshot.img").exists());
+    }
+}
+
+#[test]
 #[ignore = "requires the pinned KVM lab and a dedicated user systemd session"]
 fn vm_resource_probes() {
     use vm::{Observation, Probe};

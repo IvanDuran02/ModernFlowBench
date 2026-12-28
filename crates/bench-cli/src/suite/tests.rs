@@ -1,5 +1,5 @@
 use super::*;
-use crate::broker::tests::Scratch;
+use crate::broker::{storage::MAX_ROW, tests::Scratch};
 use modernflowbench_core::suite::{
     Draft,
     fixture::{Fixture, Parcel, SEED, request},
@@ -242,7 +242,23 @@ fn a_changed_store_is_refused() {
         let same = "SELECT bytes=x'' FROM object WHERE id=?";
         let same = store.db.query_row(same, [&id], |r| r.get::<_, bool>(0));
         assert_eq!(same.is_ok(), found);
+        if found {
+            // The store itself can write documents of this size.
+            let insert = "INSERT INTO object VALUES(?,zeroblob(?))";
+            let added = store.db.execute(insert, params!["0".repeat(64), size]);
+            assert_eq!(added, Ok(1));
+        }
     }
+
+    // Nor is a huge schema. No query comes before this limit.
+    let sql = "PRAGMA writable_schema=ON; UPDATE sqlite_schema
+        SET sql=sql||'--'||hex(zeroblob(17<<20)) WHERE name='object_update'";
+    let path = folder.join(NAME);
+    let copy = scratch.0.join("copy.sqlite3");
+    fs::copy(&path, &copy).unwrap();
+    assert!(connect(&copy).is_ok());
+    Connection::open(&copy).unwrap().execute_batch(sql).unwrap();
+    assert!(connect(&copy).is_err());
 
     // An unsupported database keeps its trial files as well.
     fs::write(folder.join("copies/kept"), "").unwrap();
@@ -436,6 +452,7 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
     let store = Store::open(&folder).unwrap();
     let plan = store.plan(digest).unwrap();
     let blocked = Some(Error::Leftovers(copies.clone()));
+    assert_eq!(store.tidy().err(), blocked);
     assert_eq!(store.copy(&start(&plan, "bare")).err(), blocked);
     assert!(copies.is_file());
     fs::remove_file(&copies).unwrap();

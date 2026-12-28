@@ -7,7 +7,7 @@ use crate::broker::{
 use modernflowbench_core::suite::{
     Cases, Environment, Locked, MAX_BLOB, MAX_JSON, Objects, Refusal, Start, Suite, Tree,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, limits::Limit, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustix::{
     fs::{AtFlags, CWD, Dir, Mode, OFlags, ResolveFlags, openat, openat2, renameat, unlinkat},
     io::Errno,
@@ -32,8 +32,6 @@ const MARK: &str = "store";
 const MARKED: &[u8] = b"ModernFlowBench suite store\n";
 /// Working space for trials.
 const COPIES: &str = "copies";
-/// The largest document with its digest and what SQLite adds to a row.
-const MAX_ROW: i32 = MAX_JSON as i32 + 1024;
 const V1: &str = include_str!("v1.sql");
 
 #[derive(Debug, PartialEq, Eq)]
@@ -154,8 +152,6 @@ impl Store {
 
     fn load(dir: &Path, lock: DirectoryLock) -> Result<Self> {
         let db = connect(&dir.join(NAME))?;
-        // No query reads a damaged, huge value into memory.
-        db.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_ROW)?;
         let reference = Connection::open_in_memory()?;
         reference.execute_batch(V1)?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;

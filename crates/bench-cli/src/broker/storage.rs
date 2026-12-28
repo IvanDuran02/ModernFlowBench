@@ -1,7 +1,8 @@
 //! One coordinator owns a protected local directory. The directory lock
 //! spans external calls, but a SQLite write transaction never does.
 use super::{Error, Id, Result};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use modernflowbench_core::suite::MAX_JSON;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, limits::Limit};
 use rustix::fs::{FlockOperation, flock};
 use std::{
     fs::{self, File, OpenOptions},
@@ -16,6 +17,9 @@ use std::{
 pub(super) const V1: &str = include_str!("v1.sql");
 const V2: &str = include_str!("v2.sql");
 const NAME: &str = "runner.sqlite3";
+/// The largest document of a suite with its digest and what SQLite adds to a
+/// row. No query reads more than that from a damaged file, not even its schema.
+pub(crate) const MAX_ROW: i32 = MAX_JSON as i32 + 1024;
 
 pub(super) struct Store {
     pub db: Connection,
@@ -113,6 +117,7 @@ pub(crate) fn connect(path: &Path) -> Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_ROW)?;
     db.execute_batch(
         "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;
         PRAGMA recursive_triggers=ON; PRAGMA synchronous=EXTRA; PRAGMA temp_store=MEMORY;",

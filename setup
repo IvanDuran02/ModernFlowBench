@@ -75,6 +75,8 @@ main() {
     PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
     .venv/bin/python3 -I scripts/check-types.py
     .venv/bin/python3 -I scripts/check-demo.py "${CARGO_TARGET_DIR:-target}/release/bench"
+    .venv/bin/python3 -I scripts/check-routes.py
+    .venv/bin/python3 -I scripts/check-preflight.py "${CARGO_TARGET_DIR:-target}/release/bench"
     printf '\nAll Rust, specification and offline demo checks passed in %s\n' "$PWD"
     printf 'Try the demo with: cargo run --locked --release --bin bench -- demo --fixture inventory-v1\n'
 }

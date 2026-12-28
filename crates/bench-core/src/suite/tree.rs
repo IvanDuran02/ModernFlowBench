@@ -3,7 +3,11 @@
 use super::{Refusal, Result, hash, inventory::digest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 pub const MAX_FILE: usize = 16 << 20;
 const MAX_FILES: usize = 10_000;
@@ -122,8 +126,19 @@ pub(super) fn valid_rule(rule: &str) -> bool {
 }
 
 /// Relative paths and files, checked for escapes, collisions and size.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Tree(BTreeMap<String, File>);
+#[derive(Clone, Debug, Default)]
+pub struct Tree {
+    files: BTreeMap<String, File>,
+    /// Every driver call needs it, and large trees take milliseconds to hash.
+    digest: OnceLock<String>,
+}
+
+impl PartialEq for Tree {
+    fn eq(&self, other: &Self) -> bool {
+        self.files == other.files
+    }
+}
+impl Eq for Tree {}
 
 impl Tree {
     pub fn new(files: BTreeMap<String, File>) -> Result<Self> {
@@ -141,20 +156,21 @@ impl Tree {
         if let Some(path) = files.keys().find(|p| !valid_path(p) || blocked(p)) {
             return Err(Refusal::Path(path.clone()));
         }
-        Ok(Self(files))
+        let digest = OnceLock::new();
+        Ok(Self { files, digest })
     }
     #[must_use]
     pub fn files(&self) -> &BTreeMap<String, File> {
-        &self.0
+        &self.files
     }
     /// Same value as the discovery snapshot digest for these files.
     #[must_use]
-    pub fn digest(&self) -> String {
-        digest(&json!(self.snapshot()))
+    pub fn digest(&self) -> &str {
+        self.digest.get_or_init(|| digest(&json!(self.snapshot())))
     }
     pub(super) fn snapshot(&self) -> BTreeMap<String, String> {
         let entry = |(path, file): (&String, &File)| (hash(path.as_bytes()), file.entry());
-        self.0.iter().map(entry).collect()
+        self.files.iter().map(entry).collect()
     }
 }
 
@@ -174,11 +190,11 @@ impl Patch {
     /// Files a profile removed beforehand are not part of the edit.
     #[must_use]
     pub fn between(start: &Tree, end: &Tree) -> Self {
-        let deleted = start.0.keys().filter(|path| !end.0.contains_key(*path));
+        let (start, end) = (&start.files, &end.files);
+        let deleted = start.keys().filter(|path| !end.contains_key(*path));
         let changed = end
-            .0
             .iter()
-            .filter(|(path, file)| start.0.get(*path) != Some(file));
+            .filter(|(path, file)| start.get(*path) != Some(file));
         Self(
             deleted
                 .map(|path| (path.clone(), None))
@@ -187,7 +203,7 @@ impl Patch {
         )
     }
     pub fn apply(&self, base: &Tree) -> Result<Tree> {
-        let mut files = base.0.clone();
+        let mut files = base.files.clone();
         for (path, file) in &self.0 {
             match file {
                 Some(file) => files.insert(path.clone(), file.clone()),

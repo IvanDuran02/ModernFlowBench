@@ -57,7 +57,7 @@ A case that cannot prove itself is quarantined with one of these reasons.
 | `base_regression` | The unchanged project fails a regression check. | Correct the expected output or choose another check. |
 | `already_met` | The unchanged project already meets a requirement. | Remove the requirement or write a check that fails first. |
 | `reference_rejected`, `alternative_rejected` | A correct solution fails a check. | Compare the solution with the checks. One of them is wrong. |
-| `partial_accepted` | The partial edit meets every requirement. | Add a check for what it lacks, or leave one requirement open in the edit. |
+| `partial_accepted` | The partial edit meets every mandatory requirement. | Add a check for what it lacks, or leave one mandatory requirement open in the edit. |
 | `partial_unchanged` | The partial edit does not build or changes no answer. | Write an edit that solves one part of the task. |
 | `regression_missed` | The harmful edit passes, or fails for another reason. | Strengthen the regression checks, or let the edit break only existing behavior. |
 
@@ -122,7 +122,11 @@ A suite or plan needs only its confirmed digest to reopen. The library reads the
 
 The private store is a folder of its own that only its owner can use. `Store::create` makes this folder and refuses a path that exists. It holds an append-only SQLite file for suites and plans, a small file named `store` that marks the folder, and `copies`. Do not keep other files there, and do not move the folder or anything in it while the store is open. A moved store refuses to work until it is opened at its new path. Every operation opens the database again, so an open store never answers from a file that was replaced or restored. If `copies` was moved, only new trials are refused. Links, FIFOs, mounted files and files that others can use are refused in place of the database and the files that SQLite keeps next to it. `Store::open` changes nothing in a folder without that mark. If a crash interrupts `Store::create`, the mark is missing or incomplete. Make sure that you have the right folder and that it holds nothing but these files. Then delete it and create it again. Saving fails if a record is already there with other contents.
 
-Each trial gets its own writable copy of the project and home files in `copies`, in a folder such as `trial-0`. It is deleted afterwards, or when the store opens again after a crash. If that fails, for example because the files belong to another user, saved suites and plans stay readable and current trials continue. New copies are refused until the old files are gone. Call `Store::tidy` after the last trial, because nothing else would report its leftovers. Every running trial locks its folder, so no store deletes it, wherever it was moved. If anything in `copies` has another kind of name, for example a store that someone moved there, nothing is deleted when the store opens. A deletion also stops at anything that is mounted there, and after five minutes, for example because a program keeps adding files. Both count as leftovers, and the next attempt continues. The file system has to support renames that never replace anything (`RENAME_NOREPLACE`), as ext4, XFS, Btrfs and tmpfs do. The paths of a trial work in this process only, and only while the trial exists. Later they can lead to another one. Resolve them before you pass them to another program.
+Each trial gets its own writable copy of the project and home files in `copies`. The name of its folder is `trial-`, its inode number and its time of birth. The copy is deleted afterwards, or when the store opens again after a crash. If that fails, for example because the files belong to another user, saved suites and plans stay readable and current trials continue. New copies are refused until the old files are gone. Call `Store::tidy` after the last trial, because nothing else would report its leftovers.
+
+Every running trial locks its folder, so no store deletes it, wherever it was moved. After a crash, a store only deletes folders whose name still fits their number and time. Another store is never deleted, even inside an old trial or if a trial made it. If someone moved something else into `copies`, it stays there and counts as leftovers. So do old trials in a store that was restored from a copy, because these have changed. A deletion also stops at anything that is mounted there, and after five minutes, for example because a program keeps adding files. Both count as leftovers, and the next attempt continues. The file system has to support renames that never replace anything (`RENAME_NOREPLACE`), as ext4, XFS, Btrfs and tmpfs do.
+
+The paths of a trial work in this process only, and only while the trial exists. Later they can lead to another one. Resolve them before you pass them to another program.
 
 ## When something is refused
 
@@ -169,7 +173,7 @@ Folders and the private store add six more. `Storage` means that a folder or fil
 
 The folder that `Leftovers` names can hold files that are still needed. Do not delete it before you have checked this:
 
-1. Look for anything that did not come from a trial of this store, such as another store. Move it back to where it was. Folders of trials are named `trial-` and a number.
+1. Look for anything that did not come from a trial of this store, such as another store. Move it back to where it was. `stat -c '%n %i %W' copies/*` shows the name, number and second of birth of each folder. In the folder of a trial, they fit together.
 2. Look for mounts at or below the folder, for example with `findmnt -o TARGET,SOURCE`. Unmount them. Their files belong elsewhere.
 3. Look for processes that still use the folder, for example with `lsof +D`. End those of finished trials. If it is a running trial of another store, move its folder back.
 4. Call `Store::tidy`. It deletes what is left of old trials.

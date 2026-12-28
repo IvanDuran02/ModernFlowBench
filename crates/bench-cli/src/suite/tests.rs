@@ -660,15 +660,15 @@ fn nothing_else_can_pose_as_a_file_of_the_database() {
         let link = || fs::hard_link(&outside, &path).unwrap();
         let symbolic = || symlink(&outside, &path).unwrap();
         let fifo = || {
-            assert!(
-                Command::new("mkfifo")
-                    .arg(&path)
-                    .status()
-                    .unwrap()
-                    .success()
-            )
+            let mut make = Command::new("mkfifo");
+            let made = make.args(["-m", "600"]).arg(&path).status();
+            assert!(made.unwrap().success());
         };
-        for make in [&link as &dyn Fn(), &symbolic, &fifo] {
+        let shared = || {
+            fs::write(&path, "").unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        };
+        for make in [&link as &dyn Fn(), &symbolic, &fifo, &shared] {
             make();
             assert_eq!(open(), Some(Error::Storage), "{suffix}");
             fs::remove_file(&path).unwrap();

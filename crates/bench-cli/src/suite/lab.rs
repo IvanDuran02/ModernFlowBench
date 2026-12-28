@@ -314,6 +314,22 @@ fn a_mounted_folder_is_never_emptied() {
     assert!(kept.exists() && outside.join("kept").exists());
     unmount(&copies);
     assert!(store.copies().is_ok());
+
+    // SQLite would write to these files, wherever they come from.
+    let file = scratch.0.join("file");
+    let private = || storage::private(store.lock.folder(), NAME);
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let place = store.dir.join(format!("{NAME}{suffix}"));
+        for path in [&file, &place] {
+            fs::write(path, "").unwrap();
+            fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(private().is_ok());
+        mount(&file, &place);
+        assert!(private().is_err(), "{suffix}");
+        unmount(&place);
+        assert!(private().is_ok());
+    }
 }
 
 #[test]

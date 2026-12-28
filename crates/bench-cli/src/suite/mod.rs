@@ -217,7 +217,7 @@ impl Store {
     fn ready(&self) -> Result<()> {
         let stayed = is_at(self.lock.folder(), &self.dir);
         stayed.then_some(()).ok_or(Error::Storage)?;
-        Ok(storage::private(&self.dir.join(NAME))?)
+        Ok(storage::private(self.lock.folder(), NAME)?)
     }
 
     pub fn save_suite(&mut self, suite: &Suite) -> Result<()> {

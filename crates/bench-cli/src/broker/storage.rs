@@ -3,8 +3,9 @@
 use super::{Error, Id, Result};
 use modernflowbench_core::suite::MAX_JSON;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, limits::Limit};
-use rustix::fs::{FlockOperation, flock};
+use rustix::fs::{FlockOperation, Mode, OFlags, ResolveFlags, flock, openat2};
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::{
@@ -91,14 +92,18 @@ pub(crate) fn lock(dir: &Path) -> Result<DirectoryLock> {
 }
 
 /// SQLite opens the files next to a database without looking at them first. It
-/// would write through a hard link into another file, and wait for a FIFO.
-pub(crate) fn private(path: &Path) -> Result<()> {
+/// would write through a hard link or a mount into another file, and wait for a
+/// FIFO.
+pub(crate) fn private(dir: &File, database: impl AsRef<OsStr>) -> Result<()> {
+    // This looks at a file without opening it.
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     for suffix in ["", "-journal", "-wal", "-shm"] {
-        let mut name = path.as_os_str().to_owned();
+        let mut name = database.as_ref().to_owned();
         name.push(suffix);
-        let meta = match fs::symlink_metadata(name) {
+        let file = openat2(dir, name, flags, Mode::empty(), ResolveFlags::NO_XDEV);
+        let meta = match file.map_err(io::Error::from) {
             Err(error) if !suffix.is_empty() && error.kind() == io::ErrorKind::NotFound => continue,
-            meta => meta?,
+            file => File::from(file?).metadata()?,
         };
         if !meta.is_file()
             || meta.nlink() != 1
@@ -112,7 +117,8 @@ pub(crate) fn private(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn connect(path: &Path) -> Result<Connection> {
-    private(path)?;
+    let (dir, name) = path.parent().zip(path.file_name()).ok_or(Error::Storage)?;
+    private(&File::open(dir)?, name)?;
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,

@@ -27,15 +27,7 @@ impl Default for Limits {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Declaration {
-    provider: String,
-    harness: String,
-    model: String,
-    effort: Option<String>,
-    tier: Option<String>,
-}
+use modernflowbench::adapters::selection::{Declaration, label};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,12 +71,6 @@ const OPTIONAL: &[&str] = &[
     "mkfs.xfs",
     "mkfs.ext4",
 ];
-fn label(s: &str) -> bool {
-    (1..=96).contains(&s.len())
-        && s.as_bytes()[0].is_ascii_alphanumeric()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
-}
 fn hex(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
@@ -148,12 +134,7 @@ impl Policy {
             return Err(CONFIG);
         }
         for s in &self.selections {
-            if ![&s.provider, &s.harness, &s.model]
-                .into_iter()
-                .all(|v| label(v))
-                || s.effort.as_deref().is_some_and(|v| !label(v))
-                || s.tier.as_deref().is_some_and(|v| !label(v))
-            {
+            if !s.valid() {
                 return Err(CONFIG);
             }
         }

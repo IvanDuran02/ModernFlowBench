@@ -4,7 +4,12 @@ use modernflowbench_core::suite::{
     Draft,
     fixture::{Fixture, Parcel, SEED, request},
 };
-use std::{collections::BTreeMap, os::unix::fs::symlink, process::Command};
+use rustix::fs::{fchmod, mkdirat};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    os::unix::fs::symlink,
+    process::Command,
+};
 
 fn lock(draft: Draft) -> Locked {
     let digest = draft.digest().to_owned();
@@ -115,7 +120,8 @@ fn saved_suites_and_plans_reopen_after_a_restart() {
     let plan = plan();
     let (suite_id, plan_id) = (plan.draft().suite_digest(), plan.draft().digest());
     let suite = Fixture::load().suite(&mut Parcel).unwrap();
-    let mut store = Store::create(&scratch.0).unwrap();
+    let folder = scratch.0.join("suites");
+    let mut store = Store::create(&folder).unwrap();
     assert_eq!(store.plan(plan_id).err(), Some(Error::Unknown));
     store.save_suite(&suite).unwrap();
     assert!(store.suite(suite_id).unwrap().objects() == suite.objects());
@@ -124,33 +130,34 @@ fn saved_suites_and_plans_reopen_after_a_restart() {
     store.save_plan(&plan).unwrap();
     store.save_plan(&plan).unwrap();
     assert_eq!(store.suite(plan_id).err(), Some(Error::Unknown));
-    assert_eq!(Store::open(&scratch.0).err(), Some(Error::Busy));
+    assert_eq!(Store::open(&folder).err(), Some(Error::Busy));
     drop(store);
 
-    let store = Store::open(&scratch.0).unwrap();
+    let store = Store::open(&folder).unwrap();
     let again = store.plan(plan_id).unwrap();
     assert_eq!(again.schedule(), plan.schedule());
     assert!(again.objects() == plan.objects());
-    let mode = fs::metadata(scratch.0.join(NAME)).unwrap().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    for (name, mode) in [("", 0o700), (NAME, 0o600), (MARK, 0o600), ("copies", 0o700)] {
+        let meta = fs::metadata(folder.join(name)).unwrap();
+        assert_eq!(meta.mode() & 0o777, mode, "{name}");
+    }
 }
 
 #[test]
 fn a_changed_store_is_refused() {
     let scratch = Scratch::new();
+    let folder = scratch.0.join("suites");
     let plan = plan();
     let digest = plan.draft().digest();
-    let mut store = Store::create(&scratch.0).unwrap();
+    let mut store = Store::create(&folder).unwrap();
     store.save_plan(&plan).unwrap();
     drop(store);
-    let raw = || Connection::open(scratch.0.join(NAME)).unwrap();
+    let raw = || Connection::open(folder.join(NAME)).unwrap();
     for sql in [
         "UPDATE object SET bytes=x''",
         "DELETE FROM object",
         "UPDATE root SET kind='suite'",
         "DELETE FROM root",
-        "UPDATE store SET token=''",
-        "DELETE FROM store",
     ] {
         assert!(raw().execute_batch(sql).is_err(), "{sql}");
     }
@@ -163,17 +170,17 @@ fn a_changed_store_is_refused() {
         raw()
             .execute_batch(&format!("DROP TRIGGER {trigger}"))
             .unwrap();
-        assert_eq!(Store::open(&scratch.0).err(), Some(Error::Version));
-        let sql = format!("PRAGMA ignore_check_constraints=ON; {sql}; {restore}");
+        assert_eq!(Store::open(&folder).err(), Some(Error::Version));
+        let sql = format!("{sql}; {restore}");
         raw().execute_batch(&sql).unwrap();
     };
     damage("root", "UPDATE root SET kind='suite'");
-    let mut store = Store::open(&scratch.0).unwrap();
+    let mut store = Store::open(&folder).unwrap();
     assert_eq!(store.plan(digest).err(), Some(Error::Unknown));
     assert_eq!(store.save_plan(&plan), Err(Error::Storage));
     drop(store);
     damage("root", "UPDATE root SET kind='plan'");
-    assert!(Store::open(&scratch.0).unwrap().plan(digest).is_ok());
+    assert!(Store::open(&folder).unwrap().plan(digest).is_ok());
 
     // Another plan for the same suite has the same preflight.
     let mut other = request();
@@ -191,7 +198,7 @@ fn a_changed_store_is_refused() {
         "object",
         &format!("UPDATE object SET bytes=CAST(bytes||' ' AS BLOB) WHERE id='{id}'"),
     );
-    let mut store = Store::open(&scratch.0).unwrap();
+    let mut store = Store::open(&folder).unwrap();
     assert_eq!(
         store.plan(digest).err(),
         Some(Error::Refused(Refusal::Blob(id)))
@@ -209,65 +216,93 @@ fn a_changed_store_is_refused() {
     assert_eq!(rows(), before);
     drop(store);
 
-    // The name of the folder that gets deleted cannot point anywhere else.
-    let outside = scratch.0.join("outside");
-    folder(&outside).unwrap();
-    folder(&scratch.0.join("copies-a")).unwrap();
-    damage("store", "UPDATE store SET token='a/../outside'");
-    assert_eq!(Store::open(&scratch.0).err(), Some(Error::Storage));
-    assert!(outside.exists());
-
+    // An unsupported database keeps its trial files as well.
+    fs::write(folder.join("copies/kept"), "").unwrap();
     raw().execute_batch("PRAGMA user_version=2").unwrap();
-    assert_eq!(Store::open(&scratch.0).err(), Some(Error::Version));
+    assert_eq!(Store::open(&folder).err(), Some(Error::Version));
+    assert!(folder.join("copies/kept").exists());
 }
 
 #[test]
-fn a_store_deletes_nothing_that_it_did_not_create() {
+fn a_store_changes_nothing_that_it_did_not_create() {
     let scratch = Scratch::new();
-    let other = "0".repeat(32);
-    let names = [
-        "copies/kept".into(),
-        "suites.new/kept".into(),
-        format!("copies-{other}/kept"),
-        format!("suites-{other}.new/kept"),
-    ];
-    for name in &names {
-        folder(scratch.0.join(name).parent().unwrap()).unwrap();
-        fs::write(scratch.0.join(name), name).unwrap();
-    }
-    let kept = || {
-        for name in &names {
-            assert_eq!(fs::read(scratch.0.join(name)).unwrap(), name.as_bytes());
-        }
-        fs::read_dir(&scratch.0).unwrap().count()
+    let everything = |folder: &Path| {
+        let names = fs::read_dir(folder).unwrap();
+        let names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
+        (names.collect::<BTreeSet<_>>(), files(folder))
     };
-    // A wrong path does not turn into an empty store.
-    assert_eq!(Store::open(&scratch.0).err(), Some(Error::Storage));
-    assert_eq!(kept(), 4);
-    drop(Store::create(&scratch.0).unwrap());
-    assert_eq!(Store::create(&scratch.0).err(), Some(Error::Exists));
-    drop(Store::open(&scratch.0).unwrap());
-    // The database and its folder for trial files.
-    assert_eq!(kept(), 4 + 2);
+    // SQLite deletes files with these names when it opens a database.
+    let database = |folder: &Path| {
+        let db = Connection::open(folder.join(NAME)).unwrap();
+        db.execute_batch("CREATE TABLE other(id)").unwrap();
+        fs::set_permissions(folder.join(NAME), Permissions::from_mode(0o600)).unwrap();
+    };
+    let sides = ["-journal", "-wal", "-shm"].map(|side| format!("{NAME}{side}"));
+    let sides = sides.each_ref().map(String::as_str);
+    let marks: [(&str, &[u8]); 2] = [(MARK, b"Other notes\n"), (MARK, b"")];
+    for (row, (names, mark, db)) in [
+        (vec!["copies/kept"], None, false),
+        (sides.to_vec(), None, false),
+        (sides.to_vec(), None, true),
+        (sides.to_vec(), Some(marks[0]), true),
+        (sides.to_vec(), Some(marks[1]), true),
+        // A crash while a store was created: everything except the mark.
+        (vec![], None, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let other = scratch.0.join(format!("other{row}"));
+        folder(&other).unwrap();
+        folder(&other.join("copies")).unwrap();
+        if db {
+            database(&other);
+        }
+        for name in names {
+            fs::write(other.join(name), "something else").unwrap();
+        }
+        if let Some((name, bytes)) = mark {
+            fs::write(other.join(name), bytes).unwrap();
+        }
+        let before = everything(&other);
+        assert_eq!(Store::open(&other).err(), Some(Error::Storage), "{row}");
+        assert_eq!(Store::create(&other).err(), Some(Error::Exists), "{row}");
+        assert_eq!(everything(&other), before, "{row}");
+    }
+    // The mark cannot be borrowed from somewhere else.
+    let suites = scratch.0.join("suites");
+    drop(Store::create(&suites).unwrap());
+    let linked = scratch.0.join("linked");
+    folder(&linked).unwrap();
+    symlink(suites.join(MARK), linked.join(MARK)).unwrap();
+    assert_eq!(Store::open(&linked).err(), Some(Error::Storage));
 }
 
 #[test]
 fn stores_need_a_private_folder() {
     let scratch = Scratch::new();
+    let suites = scratch.0.join("suites");
+    drop(Store::create(&suites).unwrap());
+    assert_eq!(Store::create(&suites).err(), Some(Error::Exists));
+    fs::set_permissions(&suites, Permissions::from_mode(0o750)).unwrap();
+    assert_eq!(Store::open(&suites).err(), Some(Error::Storage));
+    fs::set_permissions(&suites, Permissions::from_mode(0o700)).unwrap();
+    assert!(Store::open(&suites).is_ok());
+    let link = scratch.0.join("link");
+    symlink(&suites, &link).unwrap();
+    assert_eq!(Store::create(&link).err(), Some(Error::Exists));
+    assert_eq!(Store::open(&link).err(), Some(Error::Storage));
+
+    // Anyone could replace a store in a shared folder. Nothing stays behind.
     let shared = scratch.0.join("shared");
-    fs::create_dir(&shared).unwrap();
-    fs::set_permissions(&shared, Permissions::from_mode(0o750)).unwrap();
-    let missing = scratch.0.join("missing");
-    for folder in [&shared, &missing, Path::new("relative")] {
-        assert_eq!(Store::create(folder).err(), Some(Error::Storage));
-        assert_eq!(Store::open(folder).err(), Some(Error::Storage));
+    folder(&shared).unwrap();
+    fs::set_permissions(&shared, Permissions::from_mode(0o777)).unwrap();
+    let missing = scratch.0.join("missing/suites");
+    for path in [&shared.join("suites"), &missing, Path::new("relative")] {
+        assert_eq!(Store::create(path).err(), Some(Error::Storage));
+        assert_eq!(Store::open(path).err(), Some(Error::Storage));
+        assert!(!path.exists());
     }
-    assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
-    let private = scratch.0.join("private");
-    folder(&private).unwrap();
-    symlink("elsewhere", private.join(NAME)).unwrap();
-    assert_eq!(Store::create(&private).err(), Some(Error::Exists));
-    assert_eq!(Store::open(&private).err(), Some(Error::Storage));
 }
 
 #[test]
@@ -276,9 +311,14 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
     let plan = plan();
     let digest = plan.draft().digest();
     let start = |plan: &Locked, arm| plan.start(arm).unwrap().clone();
-    let mut store = Store::create(&scratch.0).unwrap();
+    let folder = scratch.0.join("suites");
+    let mut store = Store::create(&folder).unwrap();
     store.save_plan(&plan).unwrap();
     let copies = store.copies.clone();
+    let outside = scratch.0.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("kept"), "").unwrap();
+    fs::set_permissions(&outside, Permissions::from_mode(0o500)).unwrap();
     let before = plan.objects();
     // The second round reopens the store and the plan first.
     for round in ["warm", "cold"] {
@@ -306,9 +346,27 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
             assert_eq!(files(&other.home()).is_empty(), arm != "portable_current");
         }
         assert!(plan.objects() == before);
-        // Some package managers make their folders read-only.
+        // Some package managers make their folders read-only. Others nest them
+        // so deeply that the system accepts no path to the last one.
         let lock = |trial: &TrialFiles| {
-            symlink(&scratch.0, trial.source().join("link")).unwrap();
+            let link = trial.source().join("link");
+            symlink(&outside, link).unwrap();
+            // These names collide with those used while deleting.
+            for name in ["1", "2/3"] {
+                fs::create_dir_all(trial.path.join(name)).unwrap();
+                fs::write(trial.path.join(name).join("file"), "").unwrap();
+            }
+            let mut last = File::open(trial.home()).unwrap();
+            for _ in 0..1_500 {
+                let name = "deep".repeat(60);
+                mkdirat(&last, &name, Mode::RWXU).unwrap();
+                let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+                let next = openat(&last, &name, flags, Mode::empty()).unwrap();
+                last = next.into();
+            }
+            let flags = OFlags::CREATE | OFlags::WRONLY | OFlags::CLOEXEC;
+            openat(&last, "file", flags, Mode::RUSR).unwrap();
+            fchmod(&last, Mode::RUSR | Mode::XUSR).unwrap();
             for (path, mode) in [(trial.source(), 0o500), (trial.path.clone(), 0)] {
                 fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
             }
@@ -323,8 +381,11 @@ fn trials_share_no_files_with_each_other_or_the_plan() {
         std::mem::forget(crashed);
         assert_eq!(fs::read_dir(&copies).unwrap().count(), 1);
         drop(store);
-        store = Store::open(&scratch.0).unwrap();
+        store = Store::open(&folder).unwrap();
         assert_eq!(fs::read_dir(&copies).unwrap().count(), 0);
     }
     assert!(store.plan(digest).unwrap().objects() == before);
+    assert!(outside.join("kept").exists());
+    assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o500);
+    fs::set_permissions(&outside, Permissions::from_mode(0o700)).unwrap();
 }

@@ -5,12 +5,17 @@ use crate::broker::{
     storage::{self, DirectoryLock, connect, schema},
 };
 use modernflowbench_core::suite::{
-    Cases, Environment, Locked, MAX_BLOB, MAX_JSON, Namespace, Objects, Refusal, Start, Suite, Tree,
+    Cases, Environment, Locked, MAX_BLOB, MAX_JSON, Objects, Refusal, Start, Suite, Tree,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+use rustix::{
+    fs::{AtFlags, CWD, Dir, Mode, OFlags, ResolveFlags, openat, openat2, renameat, unlinkat},
+    io::Errno,
+    path::Arg,
+};
 use std::{
     cell::Cell,
+    ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, Read, Write},
     marker::PhantomData,
@@ -22,6 +27,9 @@ use std::{
 };
 
 const NAME: &str = "suites.sqlite3";
+/// Shows that a folder and all files in it belong to a store.
+const MARK: &str = "store";
+const MARKED: &[u8] = b"ModernFlowBench suite store\n";
 const V1: &str = include_str!("v1.sql");
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,7 +37,7 @@ pub enum Error {
     Refused(Refusal),
     /// The folder or database is missing, unsafe or damaged.
     Storage,
-    /// This folder already has a store. Open it instead.
+    /// There is already something at this path. Open it if it is a store.
     Exists,
     /// The database was written by an unsupported version, or changed since.
     Version,
@@ -100,31 +108,35 @@ pub struct Store {
 }
 
 impl Store {
-    /// Set up a store in an existing folder that only this user can access.
-    /// Everything that is already in the folder stays as it is.
+    /// Create `dir` and set up a store in it. The parent has to exist.
     pub fn create(dir: &Path) -> Result<Self> {
-        let lock = storage::lock(dir)?;
-        if dir.join(NAME).symlink_metadata().is_ok() {
-            return Err(Error::Exists);
+        // This makes a new folder or fails, so nothing in it can be older.
+        folder(dir).map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => Error::Exists,
+            _ => Error::Storage,
+        })?;
+        match install(dir) {
+            Ok(lock) => Self::load(dir, lock),
+            Err(error) => {
+                for name in [MARK, NAME, "suites.sqlite3-journal"] {
+                    let _ = fs::remove_file(dir.join(name));
+                }
+                let _ = fs::remove_dir(dir);
+                Err(error)
+            }
         }
-        let mut token = [0; 16];
-        File::open("/dev/urandom")?.read_exact(&mut token)?;
-        let token: String = token.iter().map(|b| format!("{b:02x}")).collect();
-        let new = dir.join(format!("suites-{token}.new"));
-        let mut options = OpenOptions::new();
-        let options = options.write(true).create_new(true).mode(0o600);
-        let file = options.open(&new)?;
-        if let Err(error) = install(dir, &new, &file, &token) {
-            let _ = fs::remove_file(&new);
-            return Err(error);
-        }
-        Self::load(dir, lock)
     }
 
-    /// Open a store that [`Store::create`] set up. Only trial files that a
-    /// crash left in it are deleted, and nothing before the store is verified.
+    /// Open a store that [`Store::create`] set up. Trial files that a crash
+    /// left in it are deleted.
     pub fn open(dir: &Path) -> Result<Self> {
-        Self::load(dir, storage::lock(dir)?)
+        let lock = storage::lock(dir)?;
+        // SQLite can change or delete files next to a database as soon as it
+        // looks at it. Find out first whether this folder belongs to a store.
+        if read(File::open(dir)?, MARK, MARKED.len()).as_deref() != Some(MARKED) {
+            return Err(Error::Storage);
+        }
+        Self::load(dir, lock)
     }
 
     fn load(dir: &Path, lock: DirectoryLock) -> Result<Self> {
@@ -135,9 +147,7 @@ impl Store {
         if version != 1 || schema(&db)? != schema(&reference)? {
             return Err(Error::Version);
         }
-        let token: String = db.query_row("SELECT token FROM store", [], |r| r.get(0))?;
-        let token = Namespace::try_from(token).map_err(|_| Error::Storage)?;
-        let copies = dir.join(format!("copies-{}", &*token));
+        let copies = dir.join("copies");
         clear(&copies)?;
         folder(&copies)?;
         Ok(Self {
@@ -219,45 +229,97 @@ fn known(db: &Connection, kind: &str, digest: &str) -> Result<bool> {
     Ok(db.prepare(sql)?.exists([digest, kind])?)
 }
 
-/// Fill the new database, then put it in place in one step.
-fn install(dir: &Path, new: &Path, file: &File, token: &str) -> Result<()> {
-    let db = connect(new)?;
-    db.execute_batch(V1)?;
-    db.execute("INSERT INTO store VALUES(1,?)", [token])?;
-    drop(db);
-    file.sync_all()?;
-    fs::rename(new, dir.join(NAME))?;
-    Ok(File::open(dir)?.sync_all()?)
+/// Fill a new folder. The mark comes last, so that `open` refuses a folder
+/// that a crash left incomplete.
+fn install(dir: &Path) -> Result<DirectoryLock> {
+    let lock = storage::lock(dir)?;
+    let new = |name| {
+        let mut options = OpenOptions::new();
+        let options = options.write(true).create_new(true).mode(0o600);
+        options.open(dir.join(name))
+    };
+    let database = new(NAME)?;
+    connect(&dir.join(NAME))?.execute_batch(V1)?;
+    database.sync_all()?;
+    let mut mark = new(MARK)?;
+    mark.write_all(MARKED)?;
+    mark.sync_all()?;
+    for folder in dir.ancestors().take(2) {
+        File::open(folder)?.sync_all()?;
+    }
+    Ok(lock)
 }
 
 fn folder(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).create(path)
 }
 
-/// Delete a folder, including read-only folders that a trial left in it.
+/// Delete a folder with everything in it, however a trial left it.
 fn clear(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            unlock(path)?;
-            fs::remove_dir_all(path)
+        // Some folders are read-only, or nested too deeply for one path.
+        Err(_) => {
+            empty(path)?;
+            fs::remove_dir(path)
         }
-        result => result,
+        Ok(()) => Ok(()),
     }
 }
 
-fn unlock(path: &Path) -> io::Result<()> {
-    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let Ok(folder) = openat2(CWD, path, flags, Mode::empty(), ResolveFlags::empty()) else {
-        // Links and files need no permission of their own to be deleted.
-        return Ok(());
-    };
-    let handle = format!("/proc/self/fd/{}", folder.as_raw_fd());
-    fs::set_permissions(handle, Permissions::from_mode(0o700))?;
-    for entry in fs::read_dir(path)? {
-        unlock(&entry?.path())?;
+/// Move every nested folder to the top before emptying it. Paths stay short,
+/// nothing recurses and only a few descriptors are open at a time.
+fn empty(path: &Path) -> io::Result<()> {
+    let root = unlock(CWD, path)?.ok_or(io::ErrorKind::NotADirectory)?;
+    let mut next = 0_u64;
+    loop {
+        let mut done = true;
+        for name in names(&root)? {
+            let name = name?;
+            done = false;
+            let Some(folder) = unlock(&root, &name)? else {
+                unlinkat(&root, &name, AtFlags::empty())?;
+                continue;
+            };
+            for name in names(&folder)? {
+                let name = name?;
+                if unlock(&folder, &name)?.is_none() {
+                    unlinkat(&folder, &name, AtFlags::empty())?;
+                    continue;
+                }
+                loop {
+                    next += 1;
+                    match renameat(&folder, &name, &root, next.to_string()) {
+                        // Something else has this name already.
+                        Err(Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR) => (),
+                        result => break result?,
+                    }
+                }
+            }
+            unlinkat(&root, &name, AtFlags::REMOVEDIR)?;
+        }
+        if done {
+            return Ok(());
+        }
     }
-    Ok(())
+}
+
+fn names(folder: &File) -> io::Result<impl Iterator<Item = io::Result<CString>>> {
+    let names = Dir::read_from(folder)?.map(|entry| Ok(entry?.file_name().to_owned()));
+    Ok(names.filter(|name| !matches!(name, Ok(name) if [c".", c".."].contains(&&**name))))
+}
+
+/// Open a folder and allow its owner to change it. Links are not followed.
+/// Returns `None` for anything that is not a folder.
+fn unlock(at: impl AsFd, name: impl Arg) -> io::Result<Option<File>> {
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let handle = match openat(at, name, flags, Mode::empty()) {
+        Err(Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+        handle => handle?,
+    };
+    let path = format!("/proc/self/fd/{}", handle.as_raw_fd());
+    fs::set_permissions(&path, Permissions::from_mode(0o700))?;
+    File::open(path).map(Some)
 }
 
 /// Tree paths cannot leave `root`, and `create_new` never follows a link.

@@ -63,7 +63,7 @@ A positive pause total marks the time in the trial. The frozen attempt refers to
 
 ## What counts as the edit
 
-An edit is the difference between the arm's starting files and the source left in `/work`. Empty folders and permissions other than the executable bit are no part of it.
+An edit is the difference between the arm's starting files and the source left in `/work`. Empty folders and permissions other than the executable bit are no part of it. If a source name is invalid UTF-8, the private refusal identifies the closest parent that is a valid project path, when there is one.
 
 The [locked list of build folders](suite.md#reserve-build-folders) applies at every depth and in every arm. Inside them the coordinator counts entries using metadata only. It never opens a file for reading or follows a link. The private evidence keeps totals and a bounded folder summary. As with scratch space, the contents are unavailable for later inspection, including for grader markers. An unexpected file elsewhere stays in the edit, even if a build produced it or the worker added it to `.gitignore`.
 
@@ -140,7 +140,9 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 
 ## Private formats
 
-**All fields are private,** and a changed field needs a new format name. The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The provenance and the identity of the agent are unknown, and tokens are unsupported.
+**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` becomes fixed when all of M3.0 and M3.1 have merged. Until then we can add fields under this name because no user command writes these trials yet. Earlier records keep their original bytes and digests.
+
+The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The provenance and the identity of the agent are unknown, and tokens are unsupported.
 
 | Format | Field | Meaning and units |
 | --- | --- | --- |

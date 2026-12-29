@@ -65,6 +65,19 @@ pub(super) fn read(root: &File, start: &Tree) -> Result<Tree, Problem> {
 
 pub(super) type Source = BTreeMap<String, suite::File>;
 
+// Stop before the first unsafe component, even when it is a directory.
+fn invalid_name(place: &str) -> Problem {
+    let parent = place
+        .rmatch_indices('/')
+        .map(|(i, _)| &place[..i])
+        .find(|path| suite::valid_path(path));
+    let reason = "a source name is not UTF-8";
+    Rule(match parent {
+        Some(dir) => format!("{dir}: {reason}"),
+        None => reason.to_owned(),
+    })
+}
+
 /// Read the source and account for output separately. Both walks are
 /// bounded and use the same descriptor checks, even inside a cache.
 pub(super) fn capture(
@@ -114,7 +127,7 @@ pub(super) fn capture(
             // NUL cannot alias a real name. Neither a source file nor a
             // diagnostic path with this component can pass path validation.
             Err(_) if !folder.generated && omitted.folders.is_some() => "\0",
-            Err(_) => return Err(Rule(format!("{}: a name is not UTF-8", folder.path))),
+            Err(_) => return Err(invalid_name(&folder.path)),
         };
         let place = format!("{}{text}", folder.path);
         let failed = |error: io::Error| Host(format!("{place}: {error}"));
@@ -146,7 +159,7 @@ pub(super) fn capture(
             continue;
         }
         if place.contains('\0') {
-            return Err(Rule("a source name is not UTF-8".into()));
+            return Err(invalid_name(&place));
         }
         // A sparse file can claim to be larger than any memory.
         if meta.len() > MAX_FILE as u64 {
@@ -374,6 +387,29 @@ mod tests {
             Tree::new(collect().unwrap().0),
             Err(suite::Refusal::Path(path)) if path == ".git"
         ));
+    }
+
+    #[test]
+    fn a_bad_source_name_keeps_only_its_safe_parent() {
+        let plan = suite::fixture::locked();
+        for (path, reason) in [
+            (b"\xff".as_slice(), "a source name is not UTF-8"),
+            (b"src/lib/\xff", "src/lib: a source name is not UTF-8"),
+            (b"src/\xff/private/item", "src: a source name is not UTF-8"),
+            (b"src/bad\nname/\xff", "src: a source name is not UTF-8"),
+        ] {
+            let scratch = Scratch::new();
+            let file = scratch.0.join(std::ffi::OsStr::from_bytes(path));
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "text").unwrap();
+            let root = File::open(&scratch.0).unwrap();
+            for locked in [Some(&plan), None] {
+                assert_eq!(
+                    capture(&root, &Tree::default(), locked).unwrap_err(),
+                    Rule(reason.to_owned())
+                );
+            }
+        }
     }
 
     #[test]

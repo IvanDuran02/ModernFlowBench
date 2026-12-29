@@ -1148,6 +1148,11 @@ CASES = [
     ("cli", "trial/wire.rs", "frame.version != VERSION ||", "", "executable_v2_is_closed"),
     ("cli", "trial/wire.rs", "shape.is_object() &&", "", "executable_v2_is_closed"),
     ("core", "suite/run.rs", "if !quota || !sizes.iter().chain(&others).all(useful)", "if false", "a_report_has_to_be_consistent"),
+    ("repo", "scripts/check-preflight.py", "/proc/{scan.pid}/status", "/proc/self/status",
+     "check-scan-memory.py"),
+    ("repo", "scripts/check-preflight.py", "0 < peak < 256 * 1024", "peak < 256 * 1024",
+     "check-scan-memory.py"),
+    ("repo", "scripts/check-preflight.py", "0 < peak < 256 * 1024", "peak > 0", "check-scan-memory.py"),
     # Split literals keep each mutation target unique in this file.
     ("repo", "scripts/check-mutations.py", "if result." "returncode == 0:", "if False:",
      "check-mutation-shards.py"),
@@ -1609,7 +1614,7 @@ def prepare(base):
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)
     for crate, test in [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"),
                         ("core", "check-suite.py"), ("repo", "check-mutation-shards.py"),
-                        ("repo", "check-linux-labs.py")]:
+                        ("repo", "check-linux-labs.py"), ("repo", "check-scan-memory.py")]:
         baseline = run(base, crate, test)
         if baseline.returncode:
             raise RuntimeError(baseline.stdout)

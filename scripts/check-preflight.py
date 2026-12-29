@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import pty
-import resource
 import select
 import signal
 import zlib
@@ -33,6 +32,32 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def measured_scan(command, **options):
+    """Read only this scanner's high-water mark after exec, while it is alive."""
+    deadline = time.monotonic() + 130
+    peak = 0
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as scan:
+        status = Path(f"/proc/{scan.pid}/status")
+        try:
+            while True:
+                # An exiting process can lose its memory map before it is reaped.
+                for line in status.read_bytes().splitlines():
+                    if line.startswith(b"VmHWM:"):
+                        peak = max(peak, int(line.split()[1]))
+                        break
+                try:
+                    out, err = scan.communicate(timeout=0.005)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+        except BaseException:
+            scan.kill()
+            raise
+    assert 0 < peak < 256 * 1024, f"scanner high water {peak} KiB"
+    return subprocess.CompletedProcess(command, scan.returncode, out, err), peak
+
+
 def check(base):
     # Shell background jobs can start with SIGINT ignored. Ensure exec
     # gives the CLI the same default signal disposition as a foreground run.
@@ -44,10 +69,14 @@ def check(base):
     repo.mkdir()
     home.mkdir()
 
-    def invoke(cmd, *flags, root=repo, reason="ok", overrides=None):
-        proc = subprocess.run([BENCH, "--ci", "--format", "json", cmd, "--repo", root, *flags],
-                              env=env | (overrides or {}), stdin=subprocess.DEVNULL,
-                              cwd=repo, capture_output=True, timeout=130)
+    def invoke(cmd, *flags, root=repo, reason="ok", overrides=None, measure=False):
+        command = [BENCH, "--ci", "--format", "json", cmd, "--repo", root, *flags]
+        options = dict(env=env | (overrides or {}), stdin=subprocess.DEVNULL, cwd=repo)
+        if measure:
+            proc, peak = measured_scan(command, **options)
+            print(f"Scanner high water {peak} KiB")
+        else:
+            proc = subprocess.run(command, capture_output=True, timeout=130, **options)
         assert proc.stdout.count(b"\n") == 1, proc
         result = json.loads(proc.stdout)
         cli.validate(result)
@@ -405,11 +434,10 @@ def check(base):
         for sig in (signal.SIGINT, signal.SIGTERM):
             interrupt(sig, working)
         start = time.monotonic()
-        _, detail = invoke("discover", working, root=large)
+        _, detail = invoke("discover", working, root=large, measure=True)
         elapsed = time.monotonic() - start
-        rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-        print(f"100k files including inventory checks: {elapsed:.2f}s, child high water {rss} KiB")
-        assert detail["files"] == 100000 and elapsed <= 120 and rss < 256 * 1024
+        print(f"100k files including inventory checks: {elapsed:.2f}s")
+        assert detail["files"] == 100000 and elapsed <= 120
         git("-C", str(large), "init", "-q", "-b", "main")
         git("-C", str(large), "add", ".")
         git("-C", str(large), "-c", "user.email=test@example.org", "-c", "user.name=Test",
@@ -417,11 +445,10 @@ def check(base):
         for sig in (signal.SIGINT, signal.SIGTERM):
             interrupt(sig)
         start = time.monotonic()
-        assert invoke("discover", root=large)[1]["files"] == 100000
+        assert invoke("discover", root=large, measure=True)[1]["files"] == 100000
         elapsed = time.monotonic() - start
-        rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-        print(f"100k Git files including inventory checks: {elapsed:.2f}s, child high water {rss} KiB")
-        assert elapsed <= 120 and rss < 256 * 1024
+        print(f"100k Git files including inventory checks: {elapsed:.2f}s")
+        assert elapsed <= 120
         for cap, message in ((dict(entries=10000), b"entry limit"), (dict(bytes=8 << 20), b"byte limit")):
             configure(limits=limits | cap)
             before = set(state.iterdir())
@@ -448,5 +475,6 @@ def check(base):
         print("Independent entry, byte and elapsed-time refusals left no partial inventory.")
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    check(Path(tmp))
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(tmp))

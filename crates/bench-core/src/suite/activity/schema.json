@@ -36,10 +36,11 @@
     },
     "observed":{
       "type":"object","additionalProperties":false,
-      "required":["duration_ms","pauses","model","between_calls","cutoff_ms","file_states","cpu_ms","peak_memory_bytes"],
+      "required":["duration_ms","pauses","provider_limit","model","between_calls","cutoff_ms","file_states","cpu_ms","peak_memory_bytes"],
       "properties":{
         "duration_ms":{"$ref":"#/$defs/uint"},
         "pauses":{"$ref":"#/$defs/intervals"},
+        "provider_limit":{"$ref":"#/$defs/intervals"},
         "model":{"$ref":"#/$defs/intervals"},
         "between_calls":{"$ref":"#/$defs/intervals"},
         "cutoff_ms":{"$ref":"#/$defs/optional"},

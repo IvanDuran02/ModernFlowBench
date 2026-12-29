@@ -18,6 +18,7 @@ pub struct Split {
     pub checks_ms: u64,
     pub mixed_ms: u64,
     pub other_tools_ms: u64,
+    pub provider_limit_ms: u64,
     pub model_ms: u64,
     pub idle_ms: u64,
     pub unknown_ms: u64,
@@ -144,6 +145,7 @@ enum Lane {
     Check,
     Mixed,
     Tool,
+    ProviderLimit,
     Model,
     Unrecognized,
     Between,
@@ -178,6 +180,9 @@ impl Activity {
         for &span in &seen.pauses {
             mark(span, Pause);
         }
+        for &span in &seen.provider_limit {
+            mark(span, ProviderLimit);
+        }
         for &span in &seen.model {
             mark(span, Model);
         }
@@ -200,7 +205,7 @@ impl Activity {
         }
         events.push((seen.duration_ms, 0, 0));
         events.sort_unstable();
-        let mut active = [0_i32; 8];
+        let mut active = [0_i32; Repeat as usize + 1];
         let mut split = Split::default();
         let (mut previous, mut between, mut unrecognized, mut repeated) = (0, 0, 0, 0);
         for (at, lane, change) in events {
@@ -224,6 +229,8 @@ impl Activity {
                     split.mixed_ms += ms;
                 } else if on(Tool) {
                     split.other_tools_ms += ms;
+                } else if on(ProviderLimit) {
+                    split.provider_limit_ms += ms;
                 } else if on(Model) {
                     split.model_ms += ms;
                 } else if report.is_ok() && !on(Unrecognized) {
@@ -235,7 +242,9 @@ impl Activity {
             active[lane] += change;
             previous = at;
         }
-        let awake = seen.duration_ms - split.paused_ms;
+        // Exclude only the time allocated to a limit. A concurrent check
+        // contributes to both numerator and denominator.
+        let eligible = seen.duration_ms - split.paused_ms - split.provider_limit_ms;
         let count = |status| checks.iter().filter(|c| c.status == status).count();
         let measures = report.map(|report| Checks {
             passed: count(Status::Passed),
@@ -243,8 +252,8 @@ impl Activity {
             unfinished: count(Status::Unfinished),
             unrecognized_ms: unrecognized,
             share: reading(
-                (awake > 0)
-                    .then_some([split.checks_ms, awake])
+                (eligible > 0)
+                    .then_some([split.checks_ms, eligible])
                     .ok_or(Reason::NoActiveTime),
             ),
             first_check_ms: reading(

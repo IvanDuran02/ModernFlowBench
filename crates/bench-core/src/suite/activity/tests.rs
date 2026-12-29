@@ -157,6 +157,9 @@ fn inconsistent_coordinator_evidence_is_refused() {
         ("cutoff_ms", json!(60)),
         ("cutoff_ms", json!(101)),
         ("pauses", json!([[1, 6], [5, 8]])),
+        ("provider_limit", json!([[25, 45], [40, 60]])),
+        ("provider_limit", json!([[100, 101]])),
+        ("provider_limit", json!([[55, 10]])),
         ("model", json!([[5, 4]])),
         ("model", json!([[90, 101]])),
         ("between_calls", json!([[9, 40]])),
@@ -180,6 +183,47 @@ fn inconsistent_coordinator_evidence_is_refused() {
             "{key}"
         );
     }
+}
+
+#[test]
+fn only_the_coordinator_can_supply_provider_limits() {
+    let mut case = examples().pop().unwrap();
+    let seen = case["observed"].clone();
+    case["report"]["provider_limit"] = json!([[0, 100]]);
+    let invalid = record(&case);
+    assert_eq!(invalid.commands(), Err(Reason::InvalidReport));
+    case["report"] = Value::Null;
+    for activity in [invalid, record(&case)] {
+        assert_eq!(json!(activity.observed()), seen);
+        let summary = activity.summary();
+        let split = summary.split.get().unwrap();
+        assert_eq!(split.provider_limit_ms, 60);
+        assert_eq!(split.model_ms, 15);
+        assert_eq!(split.paused_ms, 10);
+        assert_eq!(split.unknown_ms, 15);
+        assert!(summary.checks.get().is_err());
+    }
+}
+
+#[test]
+fn the_largest_combined_timeline_reopens() {
+    // A stored document combines several bounded observations and a
+    // separate bounded report. Together they can exceed the import limit.
+    let mut seen = record(&examples()[1]).observed().get().unwrap().clone();
+    seen.duration_ms = 20_000;
+    seen.pauses = (0..10_000).map(|i| [2 * i, 2 * i + 1]).collect();
+    seen.provider_limit = seen.pauses.clone();
+    seen.model = seen.pauses.clone();
+    seen.between_calls = (0..10_000).map(|i| [2 * i + 1, 2 * i + 2]).collect();
+    seen.file_states = (0..10_000).map(|ms| (ms, Reading::known(ms))).collect();
+    let row = json!({"start_ms":0,"end_ms":1,"steps":vec![["ls"];16],"cwd":"/",
+        "status":"passed","start_state":null,"end_state":null});
+    let report = json!({"commands":vec![row;4096],"final_state":null}).to_string();
+    let activity =
+        Activity::record(attempt(), Reading::known(seen), Some(report.as_bytes())).unwrap();
+    assert_eq!(activity.commands().unwrap().len(), 4096);
+    let restored = reopen(&activity.bytes()).unwrap();
+    assert_eq!(restored.commands().unwrap().len(), 4096);
 }
 
 #[test]
@@ -293,6 +337,7 @@ proptest! {
     #[test]
     fn each_millisecond_has_one_owner(spans in prop::collection::vec((0_u64..101,0_u64..101,0_usize..4),0..30)) {
         let mut case = examples().remove(1);
+        case["observed"]["value"]["provider_limit"] = json!([[5,45],[60,100]]);
         let mut rows = Vec::new();
         for (a,b,i) in spans {
             let mut row = case["report"]["commands"][[0_usize,1,2,4][i]].clone();

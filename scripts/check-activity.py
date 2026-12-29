@@ -90,7 +90,8 @@ def summary(doc):
     unrecognized = len(times["unknown"] - pauses)
     split = {}
     for lane, active in [("paused", pauses), ("checks", times["checks"]), ("mixed", times["mixed"]),
-                         ("other_tools", times["other_tools"]), ("model", mark(seen["model"]))]:
+                         ("other_tools", times["other_tools"]), ("provider_limit", mark(seen["provider_limit"])),
+                         ("model", mark(seen["model"]))]:
         split[lane + "_ms"] = len(free & active)
         free -= active
     split["unknown_ms"] = len(free & times["unknown"]) if report else len(free)
@@ -130,7 +131,7 @@ def summary(doc):
             final = missing("unfinished")
         else:
             final = known(last["status"] if unchanged(last, duration, report["final_state"]) else "changed")
-    active = duration - len(pauses)
+    active = duration - len(pauses) - split["provider_limit_ms"]
     result["checks"] = known(dict(
         passed=outcomes["passed"], failed=outcomes["failed"], unfinished=outcomes["unfinished"],
         unrecognized_ms=unrecognized, first_check_ms=first, final_version=final,
@@ -149,6 +150,10 @@ for case in cases:
     assert not validate.is_valid({**doc, "arguments": []})
     assert not validate.is_valid({**doc, "attempt_digest": "0"})
     assert not validate.is_valid({**doc, "reported": missing(None)})
+    if doc["observed"]["value"]:
+        invalid = deepcopy(doc)
+        invalid["observed"]["value"].pop("provider_limit")
+        assert not validate.is_valid(invalid), "the observed provider limits are required"
 for key, value in [("programs", ["private"]), ("cwd", "/"), ("group", "model"), ("start_ms", -1)]:
     invalid = document(cases[0])
     invalid["reported"]["value"]["commands"][0][key] = value

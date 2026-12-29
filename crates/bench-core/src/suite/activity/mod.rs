@@ -75,6 +75,8 @@ impl<T> Reading<T> {
 pub struct Observed {
     pub duration_ms: u64,
     pub pauses: Vec<[u64; 2]>,
+    /// Waiting until a provider will allow a call. Work may continue meanwhile.
+    pub provider_limit: Vec<[u64; 2]>,
     pub model: Vec<[u64; 2]>,
     pub between_calls: Vec<[u64; 2]>,
     pub cutoff_ms: Option<u64>,
@@ -102,6 +104,7 @@ impl Observed {
             && counter(&self.cpu_ms)
             && counter(&self.peak_memory_bytes)
             && intervals(&self.pauses)
+            && intervals(&self.provider_limit)
             && intervals(&self.model)
             && intervals(&self.between_calls)
             && self.between_calls.iter().all(|&[a, b]| {
@@ -173,7 +176,9 @@ impl Activity {
         if bytes.len() > strict::MAX_JSON || hash(bytes) != digest {
             return Err(Refusal::Mismatch);
         }
-        let doc: Document = strict::typed(&strict::import(bytes)?, FORMAT)?;
+        // Once the digest matches, use the stored-document reader. Together
+        // the observed lists and report can exceed a single import's budget.
+        let doc: Document = strict::typed(&strict::parse(bytes)?, FORMAT)?;
         if doc.format != FORMAT
             || &*doc.attempt_digest != attempt
             || doc.activity_rules_digest != rules

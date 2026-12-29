@@ -1876,6 +1876,8 @@ CASES = [
      "fetch_binds_origin_sizes_and_locked_bytes"),
     ("cli", "prepare/mod.rs", " + self.start.home.files().len()", "",
      "fetch_binds_origin_sizes_and_locked_bytes"),
+    ("cli", "prepare/cache.rs", "dir.read_dir().map_err(|_| Error::Storage)?.next().is_none()", "true",
+     "retry_empty_cache_but_never_adopt_unmarked_files"),
     ("cli", "prepare/cache.rs", "!= Some(owner.as_bytes())", "== Some(b\"other\")",
      "fetch_binds_origin_sizes_and_locked_bytes"),
     ("cli", "prepare/cache.rs", "trust: self.trust,", "trust: Id::of(b\"\"),",

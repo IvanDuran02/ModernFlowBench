@@ -33,6 +33,7 @@ pub enum Error {
     Approval,
     Capacity(supervisor::Error),
     Storage,
+    CacheOwner,
     Sandbox,
     Build,
     Signal(u8),

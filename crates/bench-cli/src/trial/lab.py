@@ -1,6 +1,22 @@
 #!/usr/bin/python3 -IS
 # A scripted worker for the lab. Each test adds what its worker does.
-import ctypes, glob, json, os, resource, signal, socket, subprocess, sys, time, traceback
+import os
+
+
+def handles(process):
+    """Where each open handle of a process leads."""
+    folder, found = f"/proc/{process}/fd", {}
+    for name in os.listdir(folder):
+        try:
+            found[name] = os.readlink(f"{folder}/{name}")
+        except FileNotFoundError:
+            pass  # The one that listed them.
+    return found
+
+
+# Before the other imports, because a library can open files of its own.
+HANDLES = {"worker": handles("self"), "first": handles(1)}
+import ctypes, glob, json, resource, signal, socket, subprocess, sys, time, traceback
 
 TASK = json.loads(sys.stdin.buffer.readline())
 

@@ -176,8 +176,7 @@ answer({
     "root": tree["/"],
     "environ": sorted(set(sum(environ.values(), []))),
     "processes": len(environ),
-    # Three for the worker, and one to list them.
-    "handles": len(os.listdir("/proc/self/fd")),
+    "handles": HANDLES,
     "home": os.listdir("/home"),
     "scratch": os.listdir("/tmp"),
     "ids": [os.getuid(), os.getgid(), socket.gethostname()],
@@ -200,14 +199,28 @@ answer({
 })
 "#;
     let trial = trial_in(&scratch, &body);
-    let seen = answer(&trial);
+    let mut seen = answer(&trial);
+    // Bash counts how deep it is nested, Dash does not. Any other value is not ours.
+    let environ = seen["environ"].as_array_mut().unwrap();
+    environ.retain(|variable| variable != "SHLVL=0");
+    // The only way out is the socket to the coordinator. The report of
+    // Bubblewrap goes through another one, which would show up here.
+    let handles = seen["handles"].take();
+    let socket = handles["worker"]["0"].as_str().unwrap();
+    assert!(socket.starts_with("socket:["), "{handles:#}");
+    let inherited = json!({"0": socket, "1": socket, "2": "/dev/null"});
+    assert_eq!(handles["worker"], inherited);
+    // Bubblewrap waits for the worker in the same sandbox, with an event of its own.
+    let mut first = handles["first"].clone();
+    let first = first.as_object_mut().unwrap();
+    first.retain(|_, place| place != "anon_inode:[eventfd]");
+    assert_eq!(json!(first), inherited, "{handles:#}");
     let denied = "Operation not permitted";
     let expected = json!({
         "found": [],
         "root": ["adapter","bin","dev","home","lib","lib64","proc","sbin","tmp","usr","work"],
         "processes": 2,
-        "environ": ["HOME=/home","LANG=C.UTF-8","PATH=/usr/bin","PWD=/work","SHLVL=0"],
-        "handles": 4,
+        "environ": ["HOME=/home","LANG=C.UTF-8","PATH=/usr/bin","PWD=/work"],
         "home": [],
         "scratch": [],
         "ids": [1000, 1000, "sandbox"],

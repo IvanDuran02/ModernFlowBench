@@ -107,6 +107,57 @@ fn required_pins(record: &Record, compiler: &str) {
 }
 
 #[test]
+fn gcc_plugin_can_be_non_executable_and_separate_from_libraries() {
+    let dir = Scratch::new();
+    let programs = dir.0.join("libexec/gcc");
+    let libraries = dir.0.join("lib/gcc");
+    fs::create_dir_all(&programs).unwrap();
+    fs::create_dir_all(&libraries).unwrap();
+    let search = format!(
+        "install: {0}/\nprograms: ={1}/absent/:{1}/\nlibraries: ={0}/\n",
+        libraries.display(),
+        programs.display()
+    );
+    let library = libraries.join("liblto_plugin.so");
+    let helper = programs.join("liblto_plugin.so");
+    assert_eq!(rust::linker_plugin(&search), None);
+    fs::write(&library, b"library").unwrap();
+    assert_eq!(rust::linker_plugin(&search), Some(library.clone()));
+    fs::write(&helper, b"helper").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(rust::linker_plugin(&search), Some(helper.clone()));
+    fs::remove_file(library).unwrap();
+    assert_eq!(rust::linker_plugin(&search), Some(helper));
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn installed_gcc_reports_all_six_support_files() {
+    // A development checkout can use another C compiler. On Ubuntu CI
+    // exercise the actual installed GCC without compiling any source.
+    let gcc = Path::new("/usr/bin/gcc");
+    if !gcc.try_exists().unwrap() {
+        return;
+    }
+    let gcc = gcc.canonicalize().unwrap();
+    for name in [
+        "collect2",
+        "crtbeginS.o",
+        "crtendS.o",
+        "libgcc.a",
+        "libgcc_s.so",
+        "liblto_plugin.so",
+    ] {
+        let path = rust::gcc_support(gcc.to_str().unwrap(), name).unwrap();
+        let file = Path::new(&path);
+        assert!(
+            file.starts_with("/usr") && file.ends_with(name) && file.is_file(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 #[cfg(target_arch = "x86_64")]
 fn rust_pins_include_a_linker_without_system_alternatives() {
     use std::os::unix::fs::symlink;

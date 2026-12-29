@@ -1,9 +1,14 @@
 //! Rust defaults. Resolve a trusted installed toolchain explicitly, never
 //! rustup proxies, project configuration or the caller's PATH.
 use super::{Error, Installation, Recipe, Result};
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 const TARGET: &str = "lib/rustlib/x86_64-unknown-linux-gnu";
+const PLUGIN: &str = "liblto_plugin.so";
 
 /// Resolve the installed tools and fill in an editable recipe together.
 /// The trusted controller supplies the absolute sysroot outside the checkout.
@@ -89,29 +94,58 @@ pub(super) fn with_support(
         "crtendS.o",
         "libgcc.a",
         "libgcc_s.so",
-        "liblto_plugin.so",
+        PLUGIN,
     ] {
         tools.host(&locate(compiler, name)?);
     }
     Ok((recipe(library_name, compiler), tools))
 }
 
-fn gcc_support(compiler: &str, name: &str) -> Result<String> {
-    let option = if name == "collect2" {
-        "prog-name"
-    } else {
-        "file-name"
+// GCC can load a non-executable plugin from its program search path.
+// Neither -print-file-name nor -print-prog-name covers that case.
+pub(super) fn linker_plugin(search: &str) -> Option<PathBuf> {
+    ["programs:", "libraries:"].into_iter().find_map(|kind| {
+        let dirs = search.lines().find_map(|line| line.strip_prefix(kind))?;
+        std::env::split_paths(dirs.trim_start().trim_start_matches('='))
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(PLUGIN))
+            .find(|file| file.is_file())
+    })
+}
+
+pub(super) fn gcc_support(compiler: &str, name: &str) -> Result<String> {
+    let option = match name {
+        PLUGIN => "-print-search-dirs".into(),
+        "collect2" => format!("-print-prog-name={name}"),
+        _ => format!("-print-file-name={name}"),
     };
+    let missing = || Error::Tool(name.into());
     let found = Command::new(compiler)
-        .arg(format!("-print-{option}={name}"))
+        .arg(option)
         .env_clear()
         .current_dir("/")
         .output()
-        .map_err(|_| Error::Tool(name.into()))?;
-    let path = String::from_utf8_lossy(&found.stdout);
-    let path = path.trim();
-    if !found.status.success() || !path.starts_with("/usr/") {
-        return Err(Error::Tool(name.into()));
+        .map_err(|_| missing())?;
+    let report = std::str::from_utf8(&found.stdout).map_err(|_| missing())?;
+    let file = if name == PLUGIN {
+        linker_plugin(report).ok_or_else(missing)?
+    } else {
+        PathBuf::from(report.trim())
+    };
+    if !found.status.success() || !file.is_absolute() || !file.is_file() {
+        return Err(missing());
     }
-    Ok(path.to_owned())
+    // Search directories can contain "..". Keep the filename used by GCC.
+    let dir = file
+        .parent()
+        .ok_or_else(missing)?
+        .canonicalize()
+        .map_err(|_| missing())?;
+    if !dir.starts_with("/usr") {
+        return Err(missing());
+    }
+    dir.join(file.file_name().ok_or_else(missing)?)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| missing())
 }

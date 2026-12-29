@@ -8,6 +8,7 @@ import stat
 import subprocess
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -79,6 +80,27 @@ assert collect(dict(hidden(), inputs=[]), health) == {"answers": []}, "health on
 assert collect(dict(hidden(), inputs=[]), lambda *_: None) == "broken", "an initial build is required"
 
 
+def dependency_paths():
+    compile_probe = runpy.run_path(str(helpers / "compile.py"))["compile_probe"]
+    with TemporaryDirectory() as directory:
+        profile = Path(directory) / "debug"
+        for names in [["deps"], ["build/inner/a1/out", "build/nested/b2/out"]]:
+            for name in names:
+                (profile / name).mkdir(parents=True)
+                (profile / name / "libinner.rlib").touch()
+            with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run:
+                compile_probe(recipe, {"rust_function": "cost"}, profile / "libunits.rlib")
+            args = run.call_args.args[0]
+            paths = [value for i, value in enumerate(args) if i and args[i - 1] == "-L"]
+            assert paths == [f"dependency={profile / name}" for name in names], "all Cargo dependency folders"
+            if names == ["deps"]:
+                (profile / "deps/libinner.rlib").unlink()
+                (profile / "deps").rmdir()
+
+
+dependency_paths()
+
+
 def compile_job(build, mode=stat.S_IFREG, size=8, explicit_target=False):
     build["recipe"]["artifact"] = "debug/libunits.rlib"
     result = io.BytesIO()
@@ -88,7 +110,7 @@ def compile_job(build, mode=stat.S_IFREG, size=8, explicit_target=False):
             patch.object(Path, "lstat", return_value=artifact), patch("subprocess.run") as run:
         run.side_effect = [subprocess.CompletedProcess([], code) for code in (0, 1, 1)]
         try:
-            runpy.run_path(str(helpers / "compile.py"))
+            runpy.run_path(str(helpers / "compile.py"), run_name="__main__")
         except SystemExit as error:
             if "probe" in build:
                 commands = [call.args[0] for call in run.call_args_list[1:]]
@@ -98,7 +120,6 @@ def compile_job(build, mode=stat.S_IFREG, size=8, explicit_target=False):
                 target = "x86_64-unknown-linux-gnu/" if explicit_target else ""
                 folder = f"/tmp/out/{target}debug"
                 assert f"subject={folder}/libunits.rlib" in first, "link the native artifact"
-                assert f"dependency={folder}/deps" in first, "dependencies follow the library"
             return error.code, result.getvalue(), run.call_count
         except OSError as error:
             raise AssertionError("probe output unavailable") from error

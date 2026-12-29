@@ -259,6 +259,62 @@ fn report(index: usize) -> Report {
     }
 }
 
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn path_dependencies_in_the_original_library_and_the_edit() {
+    let plain = units().tree().unwrap();
+    let mut files = plain.files().clone();
+    for (path, contents) in [
+        (
+            MANIFEST,
+            "[package]\nname='units'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ninner={path='inner'}",
+        ),
+        (
+            "inner/Cargo.toml",
+            "[package]\nname='inner'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nrate={path='../rate'}",
+        ),
+        ("inner/src/lib.rs", "pub fn unit() -> usize { rate::VALUE }"),
+        ("rate/Cargo.toml", "[package]\nname='rate'\nversion='0.1.0'"),
+        ("rate/src/lib.rs", "pub const VALUE: usize = 7;"),
+        (
+            "Cargo.lock",
+            "version = 4\n[[package]]\nname='inner'\nversion='0.1.0'\ndependencies=['rate']\n[[package]]\nname='rate'\nversion='0.1.0'\n[[package]]\nname='units'\nversion='0.1.0'\ndependencies=['inner']\n",
+        ),
+    ] {
+        files.insert(path.into(), File::new(false, contents.as_bytes()));
+    }
+    let dependent = |body| {
+        let mut files = files.clone();
+        files.insert(LIB.into(), File::new(false, library(body).as_bytes()));
+        Tree::new(files).unwrap()
+    };
+    let original = dependent("n * inner::unit()");
+    let fixed = dependent("(n - n / 10) * inner::unit()");
+    let checks = [
+        Query {
+            check_id: "ten",
+            input: "10",
+        },
+        Query {
+            check_id: PROJECT_TESTS,
+            input: "",
+        },
+    ];
+    for base in [&original, &plain] {
+        with_driver(base, Probe::RustFunction("cost".into()), |driver| {
+            for (tree, answer) in [(base, "70"), (&fixed, "63")] {
+                assert_eq!(
+                    driver.observe(tree, &checks, 0),
+                    Observation::Answers(vec![
+                        ("ten".into(), Some(answer.into())),
+                        (PROJECT_TESTS.into(), Some("ok".into()))
+                    ])
+                );
+            }
+        });
+    }
+}
+
 const SUPPORT: &str = "tests/support/src/lib.rs";
 const DEPENDENCY: &str = "[dev-dependencies]\nsupport = {path='tests/support'}";
 const HELPERS: [(&str, &str); 3] = [

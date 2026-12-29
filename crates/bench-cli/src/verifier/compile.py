@@ -33,8 +33,12 @@ def compile_probe(recipe, probe, artifact):
         source = probe["rust_source"]
     output = "/tmp/probe"
     args = ["/tools/bin/rustc", "--edition=2021", "--crate-name", "probe",
-            "--extern", f"subject={artifact}", "-L", f"dependency={artifact.parent}/deps",
-            "-o", output, "-"]
+            "--extern", f"subject={artifact}", "-o", output, "-"]
+    # Cargo can put dependencies side by side or in per-package folders.
+    profile = artifact.parent
+    for folder in [profile / "deps", *sorted(profile.glob("build/*/*/out"))]:
+        if folder.is_dir():
+            args += ["-L", f"dependency={folder}"]
     for option in recipe["argv"]:
         if option.startswith("target.x86_64-unknown-linux-gnu.linker="):
             args += ["-C", "linker=" + json.loads(option.split("=", 1)[1])]
@@ -50,24 +54,29 @@ def compile_probe(recipe, probe, artifact):
     sys.exit(0)
 
 
-job = json.load(sys.stdin)
-recipe = job["recipe"]
-os.chdir(Path("/work") / recipe["root"])
-subprocess.run(recipe["argv"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
-path = artifact_path(recipe)
-if "probe" not in job:
-    artifact = path.lstat()
-    if not stat.S_ISREG(artifact.st_mode) or not artifact.st_size:
+def main():
+    job = json.load(sys.stdin)
+    recipe = job["recipe"]
+    os.chdir(Path("/work") / recipe["root"])
+    subprocess.run(recipe["argv"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+    path = artifact_path(recipe)
+    if "probe" not in job:
+        artifact = path.lstat()
+        if not stat.S_ISREG(artifact.st_mode) or not artifact.st_size:
+            sys.exit(1)
+        sys.stdout.buffer.write(b"built")
+        sys.exit(0)
+    binary = compile_probe(recipe, job["probe"], path)
+    fd = os.open(binary, os.O_PATH | os.O_NOFOLLOW)
+    file = os.fstat(fd)
+    if not stat.S_ISREG(file.st_mode) or not 0 < file.st_size <= 16 << 20:
         sys.exit(1)
-    sys.stdout.buffer.write(b"built")
-    sys.exit(0)
-binary = compile_probe(recipe, job["probe"], path)
-fd = os.open(binary, os.O_PATH | os.O_NOFOLLOW)
-file = os.fstat(fd)
-if not stat.S_ISREG(file.st_mode) or not 0 < file.st_size <= 16 << 20:
-    sys.exit(1)
-with open(f"/proc/self/fd/{fd}", "rb") as stream:
-    data = stream.read(file.st_size + 1)
-    if len(data) != file.st_size:
-        sys.exit(1)
-    sys.stdout.buffer.write(data)
+    with open(f"/proc/self/fd/{fd}", "rb") as stream:
+        data = stream.read(file.st_size + 1)
+        if len(data) != file.st_size:
+            sys.exit(1)
+        sys.stdout.buffer.write(data)
+
+
+if __name__ == "__main__":
+    main()

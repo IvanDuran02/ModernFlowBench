@@ -883,19 +883,15 @@ fn a_sandbox_that_does_not_start_leaves_the_place_free() {
 }
 
 fn check_broker_wait(report: &Report, expected: End) {
-    // A genuine coordinator stall can interrupt a timeout. A collected
-    // answer or cancellation keeps its outcome even with a recorded gap.
-    if expected == End::Timeout {
-        if report.end == End::Interrupted {
-            assert_eq!(
-                report.detail.as_deref(),
-                Some("nobody listened for a while")
-            );
-            assert!(matches!(report.paused_ms, Some(1_000..)), "{report:?}");
-        } else {
-            assert_eq!(report.end, End::Timeout, "{report:?}");
-            assert_eq!(report.paused_ms, Some(0), "{report:?}");
-        }
+    // A stall during the conversation can interrupt a timeout. A stall
+    // during shutdown adds to the pause but leaves the outcome alone.
+    if expected == End::Timeout && report.end == End::Interrupted {
+        assert_eq!(
+            report.detail.as_deref(),
+            Some("nobody listened for a while"),
+            "{report:?}"
+        );
+        assert!(matches!(report.paused_ms, Some(1_000..)), "{report:?}");
     } else {
         assert_eq!(report.end, expected, "{report:?}");
         assert!(matches!(report.paused_ms, Some(0 | 1_000..)), "{report:?}");
@@ -944,33 +940,45 @@ fn pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation(
 #[test]
 fn a_slow_broker_reply_counts_towards_the_deadline() {
     let plan = hasty();
-    for expected in [End::Timeout, End::Cancelled] {
+    let sample = |expected| {
         let account = Account::new(1, 1);
-        let cancel = never();
-        let trial = broker::tests::concurrent::while_pending(
-            &account.broker,
-            || {
-                let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
-                let mut runner = fake.create_for(&plan, &account).unwrap();
-                let turn = runner.turn().unwrap().unwrap();
-                let mut script = |_: &str| (demand(), "text".to_owned());
-                let approval = account.inference(&turn, &mut script).unwrap();
-                runner.run(turn, Some(approval), &cancel).unwrap()
-            },
-            || match expected {
-                End::Timeout => sleep(Duration::from_secs(2)),
-                _ => cancel.store(true, Ordering::Relaxed),
-            },
-        );
+        let cancel = Arc::new(never());
+        let signal = cancel.clone();
+        broker::tests::concurrent::before_reply(&account.broker, move || match expected {
+            End::Timeout => sleep(Duration::from_secs(2)),
+            _ => signal.store(true, Ordering::Relaxed),
+        });
+        let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
+        let mut runner = fake.create_for(&plan, &account).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let mut script = |_: &str| (demand(), "text".to_owned());
+        let approval = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(approval), &cancel).unwrap();
         let report = trial.report();
+        let calls = account.broker.calls().unwrap();
+        // A stall before dispatch leaves no provider to wait for.
+        if calls == 0 {
+            assert_eq!(report.end, End::Interrupted, "{report:?}");
+            check_broker_wait(report, End::Timeout);
+            return false;
+        }
         check_broker_wait(report, expected);
         if expected == End::Timeout {
             assert!(report.duration_ms.unwrap() >= 2_000);
         }
-        assert_eq!(account.broker.calls(), Ok(1));
+        assert_eq!(calls, 1);
         assert_eq!(
             account.broker.journal(None).unwrap()[0].status,
             Status::Settled(broker::Charge::Included(1))
+        );
+        report.paused_ms == Some(0)
+    };
+    // Require one ordinary wait for each outcome. Check a genuine stall
+    // too, then take one more independent sample if necessary.
+    for expected in [End::Timeout, End::Cancelled] {
+        assert!(
+            sample(expected) || sample(expected),
+            "{expected:?} stalled twice"
         );
     }
 }

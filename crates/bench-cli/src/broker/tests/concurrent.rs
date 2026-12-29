@@ -2,6 +2,10 @@
 use super::*;
 use std::{sync::mpsc, thread, time::Duration};
 
+pub(crate) fn before_reply(b: &Broker, wait: impl FnOnce() + Send + 'static) {
+    b.state().unwrap().provider.before_reply = Some(Box::new(wait));
+}
+
 pub(crate) fn with_pending_calls(
     b: &Broker,
     count: u8,
@@ -29,14 +33,14 @@ pub(crate) fn while_pending<T: Send>(
     thread::scope(|scope| {
         let (accepted, wait) = mpsc::channel();
         let (reply, pending) = mpsc::channel();
-        b.state().unwrap().provider.before_reply = Some(Box::new(move || {
+        before_reply(b, move || {
             accepted.send(()).unwrap();
             // A failed peer drops the sender while unwinding.
             assert_ne!(
                 pending.recv_timeout(LIMIT),
                 Err(mpsc::RecvTimeoutError::Timeout)
             );
-        }));
+        });
         let caller = scope.spawn(call);
         wait.recv_timeout(LIMIT).unwrap();
         assert!(b.0.try_lock().is_ok(), "the provider holds the broker lock");

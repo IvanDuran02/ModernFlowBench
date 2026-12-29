@@ -442,6 +442,8 @@ CASES = [
      "if false {", "same_missing_report"),
     ("cli", "trial/mod.rs", "self.watch.during(reply)", "reply()",
      "the_provider_heartbeat_records_a_gap"),
+    ("cli", "broker/mod.rs", "monitor.during_reply(|| call.reply(response))", "call.reply(response)",
+     "a_slow_broker_reply_counts_towards_the_deadline"),
     ("cli", "broker/mod.rs", "let call = s.provider.accept(request);",
      "drop(s); let mut s = self.state()?; let call = s.provider.accept(request);",
      "approval_and_handoff_share_one_lock"),

@@ -36,11 +36,12 @@ If the worker leaves exactly the same tree as a control, including the no-op, th
 | `fail` | `requirement` | A mandatory requirement lacks a passing answer. |
 | `fail` | `regression` | A check that passed on the unchanged project now fails. Every authored regression check vetoes success and counts as major. This reason takes precedence even when new behavior fails too. |
 | `fail` | `build_break` | The edit breaks the build twice. Both unchanged builds succeed and agree. |
-| `fail` | `task_timeout` | The trial timed out. |
+| `fail` | `task_timeout` | The trial timed out without a provider wait. |
 | `fail` | `abandoned` | The trial ended as `exited`, `protocol`, `refused` or `unusable`. This follows the recorded `failed` phase. Even a request without prior approval ends as `refused`. Check the grants before launch. |
+| `invalid` | `infra` | The coordinator observed a provider limit end a [subscription trial](trials.md#subscription-trials), or the deadline expired after a measured provider wait. Only the first case can qualify for a repeat. |
 | `invalid` | `grader` | The driver was lost, changed identity, exceeded the answer limits, returned malformed checks or could not reproduce a healthy baseline. Check the driver and its tools. |
 | `invalid` | `uncertain` | The driver returned different complete observations or contradicted a calibrated control for the same tree. Inspect the edit for instability. |
-| `invalid` | `uncertain` | The trial ended as `out_of_memory`, `unsettled`, `interrupted` or `cancelled` after launch. Review the [trial evidence](trials.md#how-a-trial-ends). |
+| `invalid` | `uncertain` | The trial ended as `out_of_memory`, `unsettled`, `interrupted` or `cancelled` after launch without evidence of a terminal provider limit. Review the [trial evidence](trials.md#how-a-trial-ends). |
 | `invalid` | `uncertain` | The edit left after setting [managed changes](trials.md) aside touched a protected path, or the worker exposed a grader marker anywhere in the capture or answer. Quarantine it for independent review under [C10](../plan/m0/02-laws.md) and the [scoring contract](../plan/protocol.md#scoring-contract). The driver never sees this edit. |
 | `unrun` | `cancelled` | A place still free at close has no grade, attempts or spend. A `not_started` receipt leaves its place free. |
 
@@ -106,6 +107,18 @@ Call `verifier::project::review` with the prepared record, probe, optional regre
 Each observation stages one read-only [suite-sized project](suite.md#limits) at a time, including relative file links. Budget separately for the source copy, filesystem metadata and controller memory. Service scratch is a fresh bounded memory filesystem. The networkless build returns at most 16 MiB of executable. Every question starts a new sandbox. Each input and response has a 64 KiB limit, with up to 1,000 questions and equal shares of a 7 MiB budget for JSON-encoded answers. Large answers cannot displace later ones. Test output stops at 1 MiB. No project diagnostics go to logs. The host, ambient system files and installation must meet the [same trust assumptions as preparation](prepare.md#which-tools-are-pinned).
 
 The build and each question get independent deadlines. The service budgets the build limit and the full limit for every question. It also allows five seconds per question for the observer to resume after CPU throttling and reap the sandbox. Before the next clock starts, the observer checks that it is the only task left in the service. Missing that cleanup deadline loses the observation. Individual deadlines stay fixed. The separate regression build and run get one build limit together. Each service gets five extra seconds for collection and shutdown, then its client gets five more. The sandbox has a higher out-of-memory kill priority than the outside observer. If a confirmed launch loses its exit report, a new kill recorded by the memory controller counts as a missing answer. Without that evidence, the missing report is a verifier fault. A timeout, crash, denied task, excessive output or missing test result during a check gives no answer. Two matching observations and a healthy contemporaneous control are required for a loss under [C07](../plan/m0/02-laws.md). A confirmed broken build gives `fail/build_break`. Different observations give `invalid/uncertain`. Lost service evidence, a changed tool or a failed health check cannot count against the agent.
+
+## One grade per scheduled place
+
+The core checks [subscription trial records](trials.md#subscription-trials) in offline examples. The private formats and `paired-subscription-1` remain open to corrections until the subscription runner merges in M3.4b part 2b.
+
+A subscription run allows one repeat of a place when the plan permits it and a provider limit observed by the coordinator ended the original attempt. Both launches need grades. Each keeps its own trial, window, usage and activity. If the allowance ran out, the repeat must belong to a new window of the same account. Closing before a repeat leaves the original `invalid/infra` result. A later place cannot take the repeat's turn.
+
+`paired-subscription-1` keeps both attempt IDs in order, uses the repeat's grade and adds both attempts' durations and token totals. A missing part keeps the total unknown. An attempt with only refused or unsent calls, or no calls at all, contributes zero tokens.
+
+In the [independent example](../scripts/check-suite.py), the original attempt lasts 2 seconds including 1 second of waiting. After 60 seconds away, the repeat takes 3 seconds and fails. This is **one scheduled failure lasting 5 seconds**. The 60-second gap remains in `trial-3`. Three accepted calls each used 8 input and 4 output tokens. The two refusals leave the totals at 24 input and 12 output tokens. Cached input and reasoning remain unsupported.
+
+Both reducers use the same [paired arithmetic](../crates/bench-core/src/score.rs). All frozen `paired-1` vectors apply to both. A normal subscription analysis is descriptive. Its locked protocol does not make it exploratory. Offline regrades remain exploratory.
 
 ## Isolated verifier
 

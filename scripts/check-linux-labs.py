@@ -16,10 +16,11 @@ ROOT = Path(__file__).resolve().parents[1]
 LABS = [
     "--exact admission::output::tests::four_giant_lines",
     "--exact admission::tests::real_measurements",
+    "--exact admission::worker::tests::quotas_and_tree_shutdown",
     "--exact admission::worker::tests::real_crashes",
     "--exact broker::tests::separate_worker_namespace",
     "--exact supervisor::tests::isolated_cold_warm_build",
-    "trial::lab:: --skip trial::lab::pooled_recovery_keeps_exactly_one_receipt",
+    "trial::lab::",
     "verifier::tests::",
     "trial::grading::",
     "suite::lab:: --skip suite::lab::a_mounted_folder_is_never_emptied",

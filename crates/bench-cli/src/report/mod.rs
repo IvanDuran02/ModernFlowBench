@@ -26,7 +26,10 @@ pub struct Report {
     sealed: bool,
     regrade: Option<Sha>,
     secondary: bool,
+    basis: String,
     evaluation_exit_code: u8,
+    #[serde(skip)]
+    incomplete_reason: Option<&'static str>,
     arms: [Arm; 2],
     delta_ppm: Option<i64>,
     lower_ppm: i64,
@@ -206,17 +209,20 @@ fn details(trial: &Trial, grade: &Grade, activity: Option<Activity>) -> Result<A
 }
 
 // The original evaluation always covers every arm, even on a regrade.
-fn gate(cells: &[CellRecord], required: bool, sealed: bool) -> u8 {
-    let mut incomplete = !sealed;
+fn gate(cells: &[CellRecord], required: bool, sealed: bool) -> (u8, Option<&'static str>) {
+    let mut incomplete = (!sealed).then_some("the run is still open");
     for cell in cells {
         let outcome = &cell.record()["outcome"];
         if required && outcome["regression"] == "major" {
-            return 1;
+            return (1, None);
         }
-        incomplete |=
-            outcome["strict_pass"].is_null() || (required && outcome["regression"] == "unknown");
+        if outcome["strict_pass"].is_null() {
+            incomplete.get_or_insert("a verdict is missing");
+        } else if required && outcome["regression"] == "unknown" {
+            incomplete.get_or_insert("required regression evidence is missing");
+        }
     }
-    if incomplete { 3 } else { 0 }
+    (if incomplete.is_some() { 3 } else { 0 }, incomplete)
 }
 
 fn regression_required(policy: &Value) -> Result<bool> {
@@ -257,7 +263,7 @@ impl Report {
         }
         let policy = &review["policy"];
         let required = regression_required(policy)?;
-        let evaluation_exit_code = if regrade.is_some() {
+        let (evaluation_exit_code, incomplete_reason) = if regrade.is_some() {
             gate(&store.cells(None)?, required, true)
         } else {
             gate(&view.cells, required, view.sealed)
@@ -318,7 +324,9 @@ impl Report {
             sealed: view.sealed,
             regrade: regrade.cloned(),
             secondary: treatment != primary,
+            basis: text(&view.cells[0].record()["usage"]["basis"])?,
             evaluation_exit_code,
+            incomplete_reason,
             arms: comparison.arms,
             delta_ppm: comparison.score.delta_ppm,
             lower_ppm: comparison.score.lower_ppm,

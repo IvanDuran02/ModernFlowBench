@@ -232,6 +232,11 @@ impl Report {
         if self.evaluation_exit_code == 1 {
             lines.push("The original run failed its regression gate.".into());
         }
+        if let Some(reason) = self.incomplete_reason {
+            lines.push(format!(
+                "The original evaluation is incomplete (exit 3) because {reason}."
+            ));
+        }
         lines.push("Synthetic run. Harness reports can be incomplete or wrong. These results describe what happened and cannot show cause.".into());
         lines.push(format!("Time covers {} rounds on {} tasks with verdicts in both arms. Check shares use {} rounds with both reports.",
             self.paired_rounds, self.paired_tasks, self.reported_rounds));

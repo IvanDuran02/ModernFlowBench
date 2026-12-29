@@ -155,50 +155,106 @@ pub(super) fn reduce(places: &[Place], arms: [&str; 2]) -> Result<Comparison> {
     })
 }
 
-// Whole milliseconds and millionths. Use the locked weights and round
-// once, ties to even. An incomplete pair never supplies just one arm.
-fn rounded(n: u128, d: u128) -> u64 {
-    let (q, r) = (n / d, n % d);
-    (q + u128::from(r > d - r || (r == d - r && q % 2 == 1))) as u64
+// Each task contributes its mean, even if it has fewer surviving rounds.
+// For the check share take the ratio of the weighted means of check and
+// active time. Keep both sums exact until the final rounding.
+fn weighted(
+    pairs: &[Pair<'_>],
+    i: usize,
+    measure: impl Fn(&Place) -> [u64; 2],
+    scale: u64,
+    upper: u64,
+) -> u64 {
+    // reduce() visits pairs in task and round order. Tasks with the same
+    // number of rounds have a common divisor, so combine their terms.
+    let mut sums = BTreeMap::<usize, [i128; 2]>::new();
+    for rounds in pairs.chunk_by(|a, b| a[0].task == b[0].task) {
+        let sum = sums.entry(rounds.len()).or_default();
+        for pair in rounds {
+            let p = pair[i];
+            let [n, d] = measure(p);
+            let weight = i128::from(p.weight);
+            sum[0] += weight * i128::from(n);
+            sum[1] += weight * i128::from(d);
+        }
+    }
+
+    // Compare the result with q + 1/2. Weight and total elapsed time
+    // each fit in 53 bits. Even scaling by 2,000,001 fits in i128.
+    let (mut lo, mut hi) = (0, upper);
+    while lo < hi {
+        let q = (lo + hi) / 2;
+        let mut terms: Vec<_> = sums
+            .iter()
+            .map(|(&k, &[n, d])| {
+                (
+                    2 * i128::from(scale) * n - i128::from(2 * q + 1) * d,
+                    k as i128,
+                )
+            })
+            .collect();
+        let order = sum_sign(&mut terms);
+        if order.is_gt() || (order.is_eq() && q % 2 == 1) {
+            lo = q + 1;
+        } else {
+            hi = q;
+        }
+    }
+    lo
+}
+
+// The common denominator for 1..=100 rounds can exceed 128 bits.
+// Split off the whole part, leaving each remainder in [0, divisor).
+// Scale by successive integers until the sign is clear. Each fraction
+// becomes integral by the time we multiply by its own divisor.
+fn sum_sign(terms: &mut [(i128, i128)]) -> std::cmp::Ordering {
+    let mut whole = 0;
+    for factor in 1..=100 {
+        whole *= factor;
+        for (n, d) in &mut *terms {
+            let scaled = *n * factor;
+            whole += scaled.div_euclid(*d);
+            *n = scaled.rem_euclid(*d);
+        }
+        if whole > 0 || whole <= -(terms.len() as i128) || terms.iter().all(|&(n, _)| n == 0) {
+            break;
+        }
+    }
+    whole.cmp(&0)
 }
 
 fn compare_time(pairs: &[Pair<'_>], reported: &[Pair<'_>], i: usize) -> Result<Paired> {
     let mut reason = pairs.is_empty().then_some("no_pairs");
-    let (mut weighted, mut weights) = (0_u128, 0_u128);
     let mut pause_reason = None;
     let mut paused = false;
     for pair in pairs {
         let p = pair[i];
-        let weight = u128::from(p.weight);
-        weights += weight;
-        if let Some(ms) = p.elapsed.ms {
-            weighted += weight * u128::from(ms);
-        } else {
+        if p.elapsed.ms.is_none() {
             reason = p.elapsed.reason;
         }
         paused |= p.elapsed.paused_ms.is_some_and(|ms| ms > 0);
         pause_reason = pause_reason.or(p.elapsed.pause_reason);
     }
     let total = score::total(pairs.iter().map(|p| p[i].elapsed.ms))
-        .map_err(|_| Refusal::Limit("elapsed total"))?;
-    let (mut checks, mut active) = (0_u128, 0_u128);
-    for pair in reported {
-        let p = pair[i];
-        let &[ms, duration] = p.checks().unwrap().share.get().unwrap();
-        checks += u128::from(p.weight) * u128::from(ms);
-        active += u128::from(p.weight) * u128::from(duration);
-    }
-    let scaled = checks
-        .checked_mul(1_000_000)
-        .ok_or(Refusal::Limit("check share"))?;
+        .map_err(|_| Refusal::Limit("elapsed total"))?
+        .filter(|_| reason.is_none());
     Ok(Paired {
-        total_ms: total.filter(|_| reason.is_none()),
-        weighted_mean_ms: reason.is_none().then(|| rounded(weighted, weights)),
+        total_ms: total,
+        weighted_mean_ms: total
+            .map(|limit| weighted(pairs, i, |p| [p.elapsed.ms.unwrap(), 1], 1, limit)),
         reason,
         includes_pause: (reason.is_none() && (paused || pause_reason.is_none())).then_some(paused),
         pause_reason: pause_reason.or(reason),
-        reported_share_ppm: (active > 0).then(|| rounded(scaled, active)),
-        share_reason: (active == 0).then_some("no_paired_reports"),
+        reported_share_ppm: (!reported.is_empty()).then(|| {
+            weighted(
+                reported,
+                i,
+                |p| *p.checks().unwrap().share.get().unwrap(),
+                1_000_000,
+                1_000_000,
+            )
+        }),
+        share_reason: reported.is_empty().then_some("no_paired_reports"),
     })
 }
 
@@ -227,6 +283,30 @@ mod tests {
             cost_usd_micros: Value::Null,
             attempts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn matched_grades_and_fractional_task_means() {
+        let mut places = [
+            place("ordinary", 1, Some(0), Some(0)),
+            place("current", 1, Some(0), Some(0)),
+        ];
+        for p in &mut places {
+            p.drift = "matched".into();
+        }
+        places[0].status = "fail".into();
+        let result = reduce(&places, ["ordinary", "current"]).unwrap();
+        assert_eq!(result.score.delta_ppm, Some(1_000_000));
+        assert_eq!(result.arms[0].paired.weighted_mean_ms, Some(0));
+
+        // 1/2 - 1/3 - 1/6 is an exact tie. A single round out of 97
+        // decides either side. All divisors in a full plan must work.
+        for n in -1..=1 {
+            let mut terms = [(1, 2), (-1, 3), (-1, 6), (n, 97)];
+            assert_eq!(sum_sign(&mut terms), n.cmp(&0));
+        }
+        let mut terms: Vec<_> = (1..=100).flat_map(|k| [(1, k), (-1, k)]).collect();
+        assert!(sum_sign(&mut terms).is_eq());
     }
 
     #[test]

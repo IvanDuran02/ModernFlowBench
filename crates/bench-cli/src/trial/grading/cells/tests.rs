@@ -68,9 +68,19 @@ use modernflowbench_core::suite::{
 use serde_json::{Value, json};
 use std::path::Path;
 
-fn study() -> Locked {
+#[derive(Clone, Copy, PartialEq)]
+enum Example {
+    Original,
+    Uneven,
+    Ungated,
+    Timeout,
+}
+
+fn study(example: Example) -> Locked {
     let mut settings = request();
-    settings.config.fail_on_new_regression = true;
+    settings.config.fail_on_new_regression = example != Example::Ungated;
+    settings.config.repetitions = if example == Example::Uneven { 3 } else { 1 };
+    settings.config.timeout_seconds = 2;
     let draft = Fixture::load().propose(settings, &mut Parcel).unwrap();
     let id = draft.digest().to_owned();
     draft.lock(&id).unwrap()
@@ -78,37 +88,51 @@ fn study() -> Locked {
 
 // Pilot with invented durations. Keep the two journals for the independent
 // calculation. No sandbox, broker, worker file or verifier installation.
-fn record(dir: &Path, plan: &Locked, count: usize) {
+fn record(dir: &Path, plan: &Locked, count: usize, example: Example) {
     let run = Run::new(plan, setup()).unwrap();
     let _lock = journal::install(dir, run.digest(), run.objects()).unwrap();
     let mut db = journal::open(dir).unwrap();
     for (i, place) in plan.schedule().iter().take(count).enumerate() {
         let arm = place.arm_id.as_str();
         let heavy = place.task_id == "heavy";
-        let lost = arm == "bare" && !heavy;
-        let duration = if heavy { 100 } else { 200 };
+        let round = place.repetition;
+        let uneven = example == Example::Uneven;
+        let lost = (example == Example::Original && arm == "bare" && !heavy)
+            || (uneven && arm == "portable_current" && heavy && round > 1);
+        let timeout = example == Example::Timeout && arm == "bare";
+        let collected = !lost && !timeout;
+        let duration = match (uneven, heavy, arm) {
+            _ if timeout => 2_000,
+            (true, false, "ordinary") => 1_000,
+            (true, false, _) => 850,
+            (true, true, "portable_current") => 200,
+            (_, true, _) => 100,
+            _ => 200,
+        };
         let paused = if heavy { 15 } else { 0 };
         let trial_report = TrialReport {
             cell: i,
             attempt: format!("{i:032x}").try_into().unwrap(),
             end: if lost {
                 End::Interrupted
+            } else if timeout {
+                End::Timeout
             } else {
                 End::Collected
             },
             detail: None,
-            answer: (!lost).then(|| "<script>secret_worker_answer()</script>".into()),
-            exit_code: (!lost).then_some(0),
+            answer: collected.then(|| "<script>secret_worker_answer()</script>".into()),
+            exit_code: collected.then_some(0),
             duration_ms: (!lost).then_some(duration),
             paused_ms: (!lost).then_some(paused),
-            omitted: (!lost).then(Default::default),
+            omitted: collected.then(Default::default),
             oom_kills: (!lost).then_some(0),
             operations: vec![],
             proof: Proof::Emptied,
         };
         journal::lease(&db, &trial_report.attempt, i, "test").unwrap();
         journal::launch(&db, &trial_report.attempt).unwrap();
-        let left = (!lost).then(|| {
+        let left = collected.then(|| {
             let mut files = plan.start(arm).unwrap().source.files().clone();
             let mut fixture = Fixture::load();
             let reference =
@@ -148,13 +172,21 @@ fn record(dir: &Path, plan: &Locked, count: usize) {
                 peak_memory_bytes: Reading::missing(Reason::Unavailable),
             })
         };
-        let report = json!({"commands":[{"start_ms":20,"end_ms":if arm=="ordinary" {40} else {50},
+        let mut report = json!({"commands":[{"start_ms":20,"end_ms":if arm=="ordinary" {40} else {50},
             "steps":[["cargo","test","private_argument"]],"cwd":"/work","status":"passed",
             "start_state":1,"end_state":1}],"final_state":1});
+        if uneven && arm == "ordinary" && heavy {
+            match round {
+                1 => report["commands"][0]["status"] = json!("failed"),
+                2 => report["final_state"] = json!(2),
+                _ => report["commands"] = json!([]),
+            }
+        }
+        let reported = arm != "bare" && !(uneven && round == 3 && !heavy && arm != "ordinary");
         let activity = Activity::record(
             trial.attempt().to_owned().try_into().unwrap(),
             observed,
-            (arm != "bare").then_some(report.to_string().as_bytes()),
+            reported.then_some(report.to_string().as_bytes()),
         )
         .unwrap();
         journal::finish(&mut db, &trial, Some(&activity)).unwrap();
@@ -194,7 +226,7 @@ fn report_from_private_journals() {
     std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
         .create(&root)
         .unwrap();
-    let plan = study();
+    let plan = study(Example::Original);
     let id = plan.draft().digest();
     fs::write(root.join("plan.json"), plan.objects().get(id).unwrap()).unwrap();
     let all = plan.schedule().len();
@@ -204,7 +236,7 @@ fn report_from_private_journals() {
         std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
             .create(&dir)
             .unwrap();
-        record(&dir, &plan, count);
+        record(&dir, &plan, count, Example::Original);
         let store = Grades::open(&dir, &plan).unwrap();
         let export = |name: &str, key: Option<&Sha>, arm: Option<&str>| {
             let report = Report::read(&store, key, arm).unwrap();
@@ -243,6 +275,14 @@ fn report_from_private_journals() {
             assert_eq!(doc["arms"][1]["name"], arm.unwrap_or("portable_current"));
             assert!(html.contains("default-src 'none'"));
             assert!(text.contains("Bare got "));
+            for output in [&text, &html] {
+                assert!(output.contains("lies between -100 and 100 percentage points"));
+                assert_eq!(output.contains("Open run."), name == "open");
+                assert_eq!(
+                    output.contains("Secondary comparison."),
+                    name == "secondary"
+                );
+            }
             if count == all {
                 assert!(text.contains("100 ms (includes 15 ms paused)"));
                 assert!(html.contains("20 ms (includes 5 ms paused)"));
@@ -267,6 +307,11 @@ fn report_from_private_journals() {
                     assert_eq!(doc["arms"][0]["final_checks"]["passed"], json!([1, 1, 0]));
                 }
                 assert!(xml.contains("<error ") && xml.contains("<failure "));
+                assert!(text.contains(
+                    "Bare got 0 of 2 scheduled task attempts right. 1 failed, 1 invalid"
+                ));
+                let losses = if key.is_some() { 5 } else { 2 };
+                assert!(xml.contains(&format!(r#"failures="{losses}" errors="1""#)));
                 assert_eq!(doc["evaluation_exit_code"], 1);
                 assert_eq!(doc["arms"][0]["p50"]["paused_ms"], 15);
                 assert_eq!(doc["arms"][0]["p95"]["paused_ms"], 0);
@@ -326,6 +371,74 @@ fn report_from_private_journals() {
             assert!(Report::read(&store, Some(&key), None).is_err());
             store.close(Some(&key)).unwrap();
             export("regrade", Some(&key), None);
+        }
+    }
+}
+
+#[test]
+fn report_gate_and_task_weights() {
+    let scratch = Scratch::new();
+    let root = std::env::var_os("MFB_REPORT_EXAMPLES")
+        .map(std::path::PathBuf::from)
+        .unwrap_or(scratch.0.clone());
+    for (name, example) in [
+        ("uneven", Example::Uneven),
+        ("ungated", Example::Ungated),
+        ("timeout", Example::Timeout),
+    ] {
+        let plan = study(example);
+        let dir = root.join(name);
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+            .create(&dir)
+            .unwrap();
+        record(&dir, &plan, plan.schedule().len(), example);
+        fs::write(
+            dir.join("plan.json"),
+            plan.objects().get(plan.draft().digest()).unwrap(),
+        )
+        .unwrap();
+        let store = Grades::open(&dir, &plan).unwrap();
+        let read = |mode: &str| {
+            let report = Report::read(&store, None, None).unwrap();
+            report.export(&dir.join(mode)).unwrap();
+            let doc = serde_json::to_value(&report).unwrap();
+            assert_eq!(doc["basis"], "synthetic");
+            (doc, report)
+        };
+        if example == Example::Ungated {
+            let (doc, report) = read("open");
+            assert_eq!(doc["evaluation_exit_code"], 3);
+            assert!(report.text().contains("Open run."));
+        }
+        store.close(None).unwrap();
+        let (doc, report) = read("closed");
+        match example {
+            Example::Ungated => {
+                assert_eq!(doc["evaluation_exit_code"], 0);
+                assert!(!report.text().contains("failed its regression gate"));
+            }
+            Example::Timeout => {
+                assert_eq!(doc["evaluation_exit_code"], 3);
+                for output in [report.text(), report.html()] {
+                    assert!(output.contains("required regression evidence is missing"));
+                }
+            }
+            Example::Uneven => {
+                // One paired round on the task of weight 2, three on the
+                // task of weight 1. Only two of those three have both reports.
+                assert_eq!(doc["paired_rounds"], 4);
+                assert_eq!(doc["reported_rounds"], 3);
+                let [a, b] = [0, 1].map(|i| &doc["arms"][i]["paired"]);
+                assert_eq!(a["total_ms"], 3100);
+                assert_eq!(a["weighted_mean_ms"], 400);
+                assert_eq!(b["weighted_mean_ms"], 417);
+                assert_eq!(a["reported_share_ppm"], 34632); // 40 / 1155
+                assert_eq!(b["reported_share_ppm"], 58091); // 70 / 1205
+                for state in ["failed", "changed", "never_checked"] {
+                    assert_eq!(doc["arms"][0]["final_checks"][state], json!([1, 0, 0]));
+                }
+            }
+            Example::Original => unreachable!(),
         }
     }
 }

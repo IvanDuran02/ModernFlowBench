@@ -71,6 +71,7 @@ def schedule(plan, run, grades, sealed, key):
         grade = get(grades, digest)
         assert grade["attempt_id"] == attempt["attempt_id"]
         row.update({k: grade["outcome"][k] for k in ["status", "reason", "regression", "drift"]})
+        assert attempt["usage"]["basis"] == "synthetic"
         row["cost_usd_micros"] = attempt["usage"]["cost_usd_micros"]
         ms = evidence["duration_ms"]
         row["elapsed"] = dict(ms=ms, reason=None if ms is not None else "coordinator_lost",
@@ -123,10 +124,21 @@ def arm(name, rows, paired, reported):
         return sorted(times, key=lambda t: t["ms"])[(len(times)*p - 1)//100]
 
     elapsed = [r["elapsed"]["ms"] for r in paired]
-    weighted = sum(r["weight"] * t for r, t in zip(paired, elapsed))
-    w = sum(r["weight"] for r in paired)
-    n, d = [sum(r["weight"] * share(r)[j] for r in reported) for j in (0, 1)]
-    timing = dict(total_ms=sum(elapsed) if paired else None, weighted_mean_ms=round(Fraction(weighted, w)) if w else None,
+
+    def average(pairs, value):
+        tasks = {}
+        for row in pairs:
+            tasks.setdefault(row["task"], []).append(row)
+        weighted, weights = 0, 0
+        for rounds in tasks.values():
+            weight = rounds[0]["weight"]
+            weighted += weight * Fraction(sum(map(value, rounds)), len(rounds))
+            weights += weight
+        return weighted / weights if weights else None
+
+    mean = average(paired, lambda r: r["elapsed"]["ms"])
+    n, d = [average(reported, lambda r: share(r)[j]) for j in (0, 1)]
+    timing = dict(total_ms=sum(elapsed) if paired else None, weighted_mean_ms=round(mean) if mean is not None else None,
                   reason=None if paired else "no_pairs", pause_reason=None if paired else "no_pairs",
                   includes_pause=any(r["elapsed"]["paused_ms"] for r in paired) if paired else None,
                   reported_share_ppm=ppm(n, d), share_reason=None if d else "no_paired_reports")
@@ -144,10 +156,10 @@ def expected(plan, run, grades, mode):
     setup = get(run, run.execute("SELECT setup FROM run").fetchone()[0])
     sealed = mode != "open"
     original = schedule(plan, run, grades, sealed, None)
-    code = 0
-    if not sealed or any(r["status"] not in ("pass", "fail") or r["regression"] == "unknown" for r in original):
-        code = 3
-    if any(r["regression"] == "major" for r in original):
+    verdicts = all(r["status"] in ("pass", "fail") for r in original)
+    regressions = {r["regression"] for r in original} if plan["fail_on_new_regression"] else set()
+    code = 0 if sealed and verdicts and "unknown" not in regressions else 3
+    if "major" in regressions:
         code = 1
     key = None
     if mode == "regrade":
@@ -163,9 +175,20 @@ def expected(plan, run, grades, mode):
     arms = [arm(name, values, select(values, pairs), select(values, shared)) for name, values in zip(names, by_arm)]
     return dict(format="private-report-1", reducer=plan["reducer"], run_id="run_"+setup["setup"]["stamp"]["namespace"],
                 plan_digest=setup["plan_digest"], sealed=sealed, secondary=mode == "secondary", regrade=key,
-                evaluation_exit_code=code, arms=arms, places=places, delta_ppm=None,
+                basis="synthetic", evaluation_exit_code=code, arms=arms, places=places, delta_ppm=None,
                 lower_ppm=-1_000_000, upper_ppm=1_000_000, paired_tasks=len({t for t, _ in pairs}),
                 paired_rounds=len(pairs), reported_rounds=len(shared)), rows
+
+
+def elapsed_property(elapsed):
+    if elapsed["ms"] is None:
+        return "unknown (" + elapsed["reason"].replace("_", " ") + ")"
+    value = str(elapsed["ms"]) + " ms"
+    if elapsed["paused_ms"] is None:
+        return value + " (pause unknown, " + elapsed["pause_reason"].replace("_", " ") + ")"
+    if elapsed["paused_ms"]:
+        return value + f' (includes {elapsed["paused_ms"]} ms paused)'
+    return value
 
 
 def check(folder, run, grades, plan):
@@ -179,13 +202,22 @@ def check(folder, run, grades, plan):
     assert {p.name for p in folder.iterdir()} == {"report.json", "report.html", "junit.xml"}
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in folder.iterdir())
     suite = ElementTree.parse(folder / "junit.xml").getroot()
-    assert len(suite) == len(rows)
+    assert len(suite) == int(suite.get("tests")) == len(rows)
+    assert int(suite.get("errors")) == sum(r["status"] not in ("pass", "fail") for r in rows)
+    assert int(suite.get("failures")) == sum(r["status"] == "fail" for r in rows)
     for case, row in zip(suite, rows):
         assert case.get("classname") == row["arm"]
         assert case.get("name") == f'task-{row["task"]}-round-{row["round"]}'
+        metadata = {p.get("name"): p.get("value") for p in case.findall("properties/property")}
+        assert metadata["elapsed"] == elapsed_property(row["elapsed"])
+        verdict = row["status"].replace("_", " ")
+        if row["attempts"]:
+            verdict += " (" + row["reason"].replace("_", " ") + ")"
+        assert metadata["verdict"] == verdict
         assert (case.find("error") is not None) == (row["status"] not in ("pass", "fail"))
         assert (case.find("failure") is not None) == (row["status"] == "fail")
-    for change in [dict(format="private-report-2"), dict(arms=[]), dict(reducer="unknown"), dict(probe="hidden")]:
+    for change in [dict(format="private-report-2"), dict(arms=[]), dict(reducer="unknown"), dict(basis="actual"),
+                   dict(probe="hidden")]:
         assert not validate.is_valid({**report, **change})
     wrong = deepcopy(report)
     del wrong["places"][0]["elapsed"]["paused_ms"]
@@ -194,14 +226,19 @@ def check(folder, run, grades, plan):
 
 with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "modernflowbench", "--lib",
-                    "trial::grading::cells::tests::report_from_private_journals", "--", "--exact"],
+                    "trial::grading::cells::tests::report_"],
                    env={**os.environ, "MFB_REPORT_EXAMPLES": tmp}, cwd=ROOT, check=True)
     examples = Path(tmp) / "examples"
-    plan = json.loads((examples / "plan.json").read_bytes())
-    for name in ["full", "partial", "empty"]:
-        directory = examples / name
+    for name, modes in {
+        "full": ["closed", "secondary", "regrade"], "partial": ["open", "closed"], "empty": ["open", "closed"],
+        "uneven": ["closed"], "ungated": ["open", "closed"], "timeout": ["closed"],
+    }.items():
+        root = examples if name in ("full", "partial", "empty") else Path(tmp)
+        directory = root / name
+        plan_file = (examples if root == examples else directory) / "plan.json"
+        plan = json.loads(plan_file.read_bytes())
         with sqlite3.connect(directory / "run.sqlite3") as run, sqlite3.connect(directory / "grades.sqlite3") as grades:
-            for mode in (["closed", "secondary", "regrade"] if name == "full" else ["open", "closed"]):
+            for mode in modes:
                 check(directory / mode, run, grades, plan)
 assert not validate.is_valid(json.loads((ROOT / "plan/m0/examples/report.json").read_text()))
-print("All seven reports agree with an independent calculation from the stored grades.")
+print("All eleven reports agree with an independent calculation from the stored grades.")

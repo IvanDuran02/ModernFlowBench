@@ -210,7 +210,10 @@ def committed(sql):
                             timeout=2, check=True)
     answer = json.loads(result.stdout)
     if answer == "query-quotes":
-        raise ValueError("strict double quotes unavailable, use [name] for identifiers")
+        raise ValueError(
+            "No double quotes in the supplied SELECT, even in text or comments. "
+            "Use [order] for names, single quotes for text and char(34) for the character itself."
+        )
     if answer in ("scratch", "sqlite-full"):
         raise CapacityError(answer)
     if answer in ("database", "query", "query-size", "query-columns", "query-rows", "query-value"):

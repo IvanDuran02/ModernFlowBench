@@ -269,18 +269,21 @@ with patch.object(Path, "touch") as touch, patch.dict(scope, QUERY="reader"), \
             attempts = []
 
             def advance(seconds):
+                assert seconds >= 0, "negative delay after readiness timeout"
                 clock.return_value += seconds
 
             def silent(*_):
                 attempts.append(timer.call_args.args[1])
                 assert len(attempts) <= 2, "readiness continued after the total deadline"
                 advance(attempts[-1])
+                if len(attempts) == 2:
+                    advance(0.001)  # The final alarm arrives just after the deadline.
                 raise controller["Expired"]
 
             hooks.request.side_effect = silent
             sleep.side_effect = advance
             refused(failure, "readiness", run_api, "api", document, [])
-            assert attempts == [2, 1.975] and clock.return_value == 4, "clip retries to the readiness deadline"
+            assert attempts == [2, 1.975] and clock.return_value == 4.001, "clip retries to the readiness deadline"
             sleep.side_effect = None
         app.poll.return_value = 1
         refused(failure, "exited", run_api, "api", document, [])
@@ -397,7 +400,8 @@ with patch.dict(scope, QUERY="reader", children=MagicMock(return_value=False)), 
         child.return_value.stdout = json.dumps(reason)
         refused(failure, reason, controller["committed"], "query")
     child.return_value.stdout = b'"query-quotes"'
-    refused(ValueError, "strict double quotes unavailable, use [name] for identifiers",
+    refused(ValueError, "No double quotes in the supplied SELECT, even in text or comments. "
+            "Use [order] for names, single quotes for text and char(34) for the character itself.",
             controller["committed"], 'SELECT "name"')
     child.return_value.stdout = "{}"
     refused(RuntimeError, "missing query evidence", controller["committed"], "query")
@@ -449,22 +453,10 @@ with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query"
     for action in [sql.SQLITE_ATTACH, sql.SQLITE_DELETE, sql.SQLITE_PRAGMA, sql.SQLITE_RECURSIVE]:
         assert authorize(action) == sql.SQLITE_DENY, "unsafe query"
     assert cursor.fetchmany.call_args == call(17), "bounded row count"
-    quoted = 'SELECT "order" FROM awards'
-    with patch.object(sql, "SQLITE_DBCONFIG_DQS_DML", 1013, create=True):
-        strict = MagicMock()
-        strict.execute.return_value = cursor
-        assert reader["rows"](strict, quoted) == "[[10]]", "valid quoted identifiers"
-        assert strict.setconfig.call_args_list == [call(1013, False)], "disable double-quoted strings"
-        legacy = MagicMock(spec=["execute", "setlimit", "set_authorizer"])
-        legacy.execute.return_value = cursor
-        try:
-            assert reader["rows"](legacy, quoted) == '"query-quotes"', "no setconfig"
-        except AttributeError as error:
-            raise AssertionError("required setconfig on an older interpreter") from error
-        assert call(quoted) not in legacy.execute.call_args_list, "refuse before executing ambiguous SQL"
-        assert reader["rows"](legacy, "SELECT [order] FROM awards") == "[[10]]", "legacy identifiers"
-    with patch.object(sql, "SQLITE_DBCONFIG_DQS_DML", None, create=True):
-        assert reader["rows"](db, quoted) == '"query-quotes"', "no strict quote option"
+    for quoted in ('SELECT "order" FROM awards', "SELECT '\"'", 'SELECT 1 /* " */'):
+        assert reader["query"](quoted) == '"query-quotes"', "double quote in supplied SELECT"
+    assert connect.call_count == 2, "reject double quotes before database recovery"
+    assert reader["query"]("SELECT [order] FROM awards") == "[[10]]", "bracketed identifiers"
     cursor.description = ["field"] * 17
     assert reader["rows"](db, "query") == '"query-columns"', "column limit"
     cursor.description = ["field"]

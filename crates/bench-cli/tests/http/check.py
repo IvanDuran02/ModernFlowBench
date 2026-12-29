@@ -18,6 +18,15 @@ assert committed("SELECT count(*), sum(amount) FROM awards") == [[2, 17]]
 assert committed("SELECT name FROM sqlite_schema WHERE type='index' AND name='award_amount'") == [["award_amount"]]
 with closing(sqlite3.connect(DATABASE)) as db:
     db.execute("CREATE TABLE wide (" + ",".join(f"c{i}" for i in range(17)) + ")")
+    # The reader must preserve the project's interpretation of stored views.
+    db.executescript("""
+        ALTER TABLE awards ADD COLUMN state TEXT DEFAULT 'inactive';
+        UPDATE awards SET state = 'active' WHERE token = 'initial';
+        CREATE VIEW active AS SELECT token, amount FROM awards WHERE state = "active";
+    """)
+    view = "SELECT count(*), sum(amount) FROM active"
+    assert db.execute(view).fetchone() == (1, 10)
+assert committed(view) == [[1, 10]]
 assert committed("SELECT count(*) FROM wide") == [[0]]
 for sql in ("DELETE FROM awards", "ATTACH ':memory:' AS other"):
     try:
@@ -39,18 +48,16 @@ def fails(sql, reason):
 fails("SELECT status FROM awards", "query")
 fails("SELECT count(*) FROM awards WHERE [order] > 0", "query")
 assert committed("SELECT sum([amount]) FROM awards") == [[17]]
+assert committed("SELECT 'active', char(34)") == [["active", '"']]
 for sql in ('SELECT count(*) FROM awards WHERE "status" IS NOT NULL',
-            'SELECT count(*) FROM awards WHERE "order" > 0'):
-    if hasattr(sqlite3.Connection, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_DQS_DML"):
-        fails(sql, "query")
-        assert committed('SELECT sum("amount") FROM awards') == [[17]]
+            'SELECT count(*) FROM awards WHERE "order" > 0',
+            'SELECT sum("amount") FROM awards', "SELECT '\"'", 'SELECT 1 -- "'):
+    try:
+        committed(sql)
+    except ValueError as error:
+        assert "[order]" in str(error) and "char(34)" in str(error)
     else:
-        try:
-            committed(sql)
-        except ValueError as error:
-            assert "[name]" in str(error)
-        else:
-            raise AssertionError("accepted ambiguous quotes")
+        raise AssertionError("accepted a double quote")
 fails("SELECT count(*) FROM orders", "query")
 fails("SELECT CAST(x'ff' AS TEXT)", "query-value")
 fails("SELECT length(printf('%100000s', 'x'))", "query-size")

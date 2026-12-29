@@ -20,12 +20,6 @@ def rows(db, sql):
     db.execute("PRAGMA trusted_schema=OFF")
     db.execute("PRAGMA query_only=ON")
     db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
-    # Otherwise SQLite can read a missing "column" as a string literal.
-    dqs = getattr(sqlite3, "SQLITE_DBCONFIG_DQS_DML", None)
-    if dqs is not None and hasattr(db, "setconfig"):
-        db.setconfig(dqs, False)
-    elif '"' in sql:
-        return json.dumps("query-quotes")
     db.set_authorizer(authorize)
     # Decode TEXT explicitly so invalid UTF-8 is distinct from a reader fault.
     db.text_factory = bytes.decode
@@ -72,6 +66,10 @@ def snapshot(target):
 
 
 def query(sql):
+    # A missing "column" can become a string. Changing the connection's
+    # quoting rules would also change the meaning of the project's views.
+    if '"' in sql:
+        return json.dumps("query-quotes")
     try:
         with TemporaryDirectory(dir="/tmp") as folder:
             target = folder + "/copy.sqlite3"

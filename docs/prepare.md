@@ -35,7 +35,9 @@ After shutdown the caller can supply one read-only SELECT of up to 4,096 UTF-8 b
 
 The reader allows ordinary SELECT statements, reads and function calls. Avoid recursive queries and virtual tables such as FTS5. SQLite may need additional permissions for them, and the reader refuses those operations. Check the query first on a known good solution.
 
-The reader disables SQLite's double-quoted string literals so a missing `"status"` column cannot silently turn into the text `status`. Without `Connection.setconfig` or `SQLITE_DBCONFIG_DQS_DML`, including on Python 3.11, the reader refuses any query containing a double quote with `query-quotes`. Use square brackets for identifiers such as `[order]` and single quotes for string literals.
+On every Python version, the reader refuses a double quote anywhere in the supplied SELECT, even inside text or a comment. It returns `query-quotes` before opening the database. Use square brackets for names such as `[order]`, single quotes for text and `char(34)` for the double quote character itself.
+
+SQLite can interpret a missing `"status"` column as the text `status`. Checking the supplied SELECT prevents this mistake while preserving SQLite's usual interpretation of the project's stored views.
 
 The reader has two seconds including recovery and returns at most 16 rows of 16 columns and 64 KiB of ASCII JSON. Use finite numbers, UTF-8 text or null. SQLite also limits individual values and encoded rows to 64 KiB during execution. Even a query that returns a single number can exceed this limit if it constructs a large string before measuring its length.
 
@@ -78,7 +80,7 @@ A second case on Arch Linux compiled a synthetic dependency from a local registr
 
 The build script also checked Cargo's choice of GCC and saw only loopback interfaces. Separate synthetic programs linked the output directory to `/usr/bin`, used up the task allowance and filled the scratch disk. The controller refused the linked output and identified each exhausted resource.
 
-On Arch Linux the API lab built the same bytecode twice. A [separate start](../crates/bench-cli/tests/http/check.py) used two migrations and sent 32 requests, including a 64 KiB JSON body with synthetic headers. The same POST returned 201 then 409. A GET returned 200 with a balance of 17. After the server and a detached worker stopped, the reader saw two committed rows totaling 17 and refused writes. The lab also tested an unanswered first readiness request, 1.2 second responses, incomplete SQL, explicit transactions, a long migration, failed startup, missing double-quoted identifiers, damaged databases and excessive output. After a writer died during a 12 MiB update the reader saw the preceding commit with both journal modes. The bytes of the original database and its companion files stayed unchanged.
+On Arch Linux the API lab built the same bytecode twice. A [separate start](../crates/bench-cli/tests/http/check.py) used two migrations and sent 32 requests, including a 64 KiB JSON body with synthetic headers. The same POST returned 201 then 409. A GET returned 200 with a balance of 17. After the server and a detached worker stopped, the reader saw two committed rows totaling 17 and refused writes. The lab also tested an unanswered first readiness request, responses delayed by 1.2 seconds, incomplete SQL, explicit transactions, a long migration, failed startup, damaged databases and excessive output. A stored view using `state = "active"` returned one row totaling 10 on both the original connection and the private copy. The reader refused double quotes in supplied names, text and comments. After a writer died during a 12 MiB update the reader saw the preceding commit with both journal modes. The bytes of the original database and its companion files stayed unchanged.
 
 ## Private prepared-environment-1
 

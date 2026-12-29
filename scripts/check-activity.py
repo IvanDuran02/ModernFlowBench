@@ -4,6 +4,7 @@ from collections import Counter
 from copy import deepcopy
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 
 from jsonschema import Draft202012Validator as Validator
@@ -35,6 +36,113 @@ assert [None] + programs == schema["$defs"]["program"]["enum"]
 assert len(programs) == len(set(programs))
 
 
+# Tokenize literal words independently from the Rust cursor. Keep the raw
+# spelling until assignment detection so "'X=1' pytest" is not a check.
+WORD = r"""(?:[a-zA-Z0-9_./=:+,@%-]|'[^']*'|"[^"$`\\]*")+"""
+TOKEN = re.compile(r"2>&1|1>&2|[12]?>>?|0?<|&&|\|\||[;|]|" + WORD)
+OPERATORS = {"&&", "||", ";", "|"}
+SHELLS = {"sh", "bash", "/bin/sh", "/bin/bash", "/usr/bin/sh", "/usr/bin/bash"}
+
+
+def chain(line):
+    if len(line.encode()) > 8192 or "\n" in line or "\r" in line:
+        raise ValueError
+    words, parts, redirect, target, before = [], [], False, False, ""
+    pos = 0
+    while pos < len(line):
+        if line[pos] in " \t":
+            pos += 1
+            continue
+        match = TOKEN.match(line, pos)
+        if not match:
+            raise ValueError
+        token, pos = match.group(), match.end()
+        if re.fullmatch(WORD, token):
+            if target:
+                target = False
+            elif words or not re.match(r"[A-Za-z_][A-Za-z_0-9]*=", token):
+                words.append(re.sub(r'''(?:'([^']*)'|"([^"]*)")''', lambda m: m[1] or m[2] or "", token))
+        elif target:
+            raise ValueError
+        elif token in OPERATORS:
+            if not words or len(parts) == 15:
+                raise ValueError
+            parts.append((before, words, redirect))
+            before, words, redirect = token, [], False
+        else:
+            redirect = True
+            target = token not in {"2>&1", "1>&2"}
+            if not target and pos < len(line) and line[pos] not in " \t;&|<>":
+                raise ValueError
+    if not words or target:
+        raise ValueError
+    return parts + [(before, words, redirect)]
+
+
+def program(argv, failed, allow_shell):
+    timeout = argv[0] == "timeout"
+    if timeout:
+        if len(argv) < 3 or not re.fullmatch(r"[0-9]+[smhd]?", argv[1]):
+            raise ValueError
+        argv = argv[2:]
+    if argv[0] in SHELLS:
+        if not allow_shell or len(argv) != 3 or argv[1] not in {"-c", "-lc"}:
+            raise ValueError
+        labels, hidden = shell(argv[2], failed, False)
+    else:
+        label = next((p for p in programs if argv[:len(p.split())] == p.split()), None)
+        if not label:
+            raise ValueError
+        labels, hidden = [label], False
+    return labels, hidden or (timeout and failed and any(p in rules["checks"] for p in labels))
+
+
+def shell(line, failed, allow_shell=True):
+    parts = chain(line)
+    labels, pipeline, masked = [], False, False
+    for i, (before, argv, redirect) in enumerate(parts):
+        after = parts[i+1][0] if i+1 < len(parts) else ""
+        names, hidden = program(argv, failed, allow_shell)
+        check = any(p in rules["checks"] for p in names)
+        pipe_filter = pipeline and before == "|" and argv[0] in rules["filters"]
+        trailer = (pipeline and not redirect and before in {"||", ";", "&&"}
+                   and argv[0] in {"true", "echo"})
+        move = argv[0] == "cd" and len(argv) == 2 and not redirect and after in {"&&", ";"}
+        if not (move or pipe_filter or trailer):
+            labels.extend(names)
+        pipeline = pipe_filter or check
+        masked |= hidden or (check and bool(after))
+    return labels, masked or (failed and before == "&&" and any(p in rules["checks"] for p in labels))
+
+
+def classify(steps, status):
+    labels, masked = [], False
+    for i, step in enumerate(steps):
+        failed = status == "failed"
+        try:
+            names, hidden = shell(step, failed) if isinstance(step, str) else program(step, failed, True)
+        except ValueError:
+            names, hidden = [None], False
+        masked |= hidden or (i+1 < len(steps) and any(p in rules["checks"] for p in names))
+        labels.extend(names)
+        if len(labels) > 16:
+            return "unknown", status, [None]
+    checks = sum(p in rules["checks"] for p in labels)
+    group = ("checks" if checks == len(labels) else "mixed" if checks else
+             "other_tools" if any(labels) else "unknown")
+    if masked and status != "unfinished":
+        status = "unknown"
+    return group, status, labels
+
+
+for step, status, group, outcome, labels in read("shell-examples.json"):
+    assert classify([step], status) == (group, outcome, labels), step
+for p in programs:
+    group = "checks" if p in rules["checks"] else "other_tools"
+    for step in (p, p.split()):
+        assert classify([step], "passed") == (group, "passed", [p]), step
+
+
 def known(value):
     return dict(value=value, reason=None)
 
@@ -55,15 +163,10 @@ def document(case):
             if key not in identities:
                 identities.append(key)
             cmd["invocation"] = identities.index(key) + 1
-            labels = [next((p for p in programs if argv[:len(p.split())] == p.split()), None)
-                      for argv in steps]
-            cmd["programs"] = labels
-            checks = sum(label in rules["checks"] for label in labels)
-            cmd["group"] = ("checks" if checks == len(steps) else "mixed" if checks else
-                            "other_tools" if any(labels) else "unknown")
             if cmd["end_ms"] is None:
                 assert cmd["status"] == "running"
                 cmd.update(status="unfinished", end_ms=observed["value"]["cutoff_ms"])
+            cmd["group"], cmd["status"], cmd["programs"] = classify(steps, cmd["status"])
         reported = known(report)
     return dict(format="activity-1", attempt_digest="a" * 64, activity_rules_digest=digest(rules),
                 observed=observed, reported=reported)
@@ -176,6 +279,8 @@ def summary(doc):
             final = missing("ambiguous_order")
         elif last["status"] == "unfinished":
             final = missing("unfinished")
+        elif last["status"] == "unknown":
+            final = missing("unknown_outcome")
         elif changed_during_overlap(last):
             final = missing("concurrent_change")
         else:
@@ -188,7 +293,7 @@ def summary(doc):
     active = duration - len(pauses) - split["provider_limit_ms"]
     result["checks"] = known(dict(
         passed=outcomes["passed"], failed=outcomes["failed"], unfinished=outcomes["unfinished"],
-        unrecognized_ms=unrecognized, first_check_ms=first, final_version=final,
+        unknown_outcome=outcomes["unknown"], unrecognized_ms=unrecognized, first_check_ms=first, final_version=final,
         share=known([split["checks_ms"], active]) if active else missing("no_active_time"),
         repeats=repetition))
     return result

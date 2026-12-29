@@ -43,7 +43,7 @@ fn commands_keep_only_recognized_words_and_exact_invocation_identity() {
     let mut case = examples().remove(0);
     let rows = &mut case["report"]["commands"];
     rows[0]["steps"] = json!([["cargo", "testing", "private"]]);
-    rows[1]["steps"] = json!([["sh", "-c", "pytest"], ["cat", "private"]]);
+    rows[1]["steps"] = json!([["sh", "-c", "pytest $ARGS"], ["cat", "private"]]);
     rows[2]["steps"] = json!([["cargo", "test", "another-argument"]]);
     rows[4]["cwd"] = json!("/another-folder");
     let activity = record(&case);
@@ -308,7 +308,7 @@ fn mixed_and_unknown_commands_cannot_certify_the_first_or_last_check() {
     for (steps, group) in [
         (json!([["cargo", "test"], ["git", "commit"]]), Group::Mixed),
         (json!([["custom"], ["cargo", "test"]]), Group::Mixed),
-        (json!([["bash", "-lc", "cargo test"]]), Group::Unknown),
+        (json!([["bash", "-lc", "cargo test $ARGS"]]), Group::Unknown),
         (json!([["cat"], ["custom"]]), Group::OtherTools),
     ] {
         let mut case = examples().remove(0);
@@ -604,6 +604,122 @@ fn sub_millisecond_checks_are_not_their_own_repeat() {
     case["report"]["commands"][4]["end_ms"] = json!(190000);
     case["report"]["commands"][5]["start_ms"] = json!(190000);
     assert_eq!(measures(&case)["repeats"]["reason"], "ambiguous_order");
+}
+
+#[test]
+fn shell_lines_match_the_hand_labels_and_outcomes() {
+    let mut case = examples().remove(12);
+    let row = case["report"]["commands"][0].clone();
+    type Example = (Value, String, Group, Status, Vec<Option<String>>);
+    let examples: Vec<Example> = serde_json::from_str(include_str!("shell-examples.json")).unwrap();
+    for (input, status, group, outcome, programs) in examples {
+        let mut cmd = row.clone();
+        cmd["steps"] = json!([input]);
+        cmd["status"] = json!(status);
+        case["report"]["commands"] = json!([cmd]);
+        let restored = reopen(&record(&case).bytes()).unwrap();
+        let command = &restored.commands().unwrap()[0];
+        assert_eq!(command.group, group, "{input}");
+        assert_eq!(command.status, outcome, "{input}");
+        assert_eq!(command.programs, programs, "{input}");
+    }
+}
+
+#[test]
+fn every_rule_matches_its_exact_words_in_both_forms() {
+    let rules: Value = serde_json::from_str(include_str!("rules.json")).unwrap();
+    let mut case = examples().remove(12);
+    case["report"]["commands"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    for group in ["checks", "other_tools"] {
+        for label in rules[group].as_array().unwrap() {
+            let words: Vec<_> = label.as_str().unwrap().split(' ').collect();
+            for step in [json!(words), label.clone()] {
+                case["report"]["commands"][0]["steps"] = json!([step]);
+                let activity = record(&case);
+                let command = &activity.commands().unwrap()[0];
+                assert_eq!(json!(command.programs), json!([label]), "{step}");
+                assert_eq!(json!(command.group), group, "{step}");
+                assert_eq!(command.status, Status::Passed);
+            }
+        }
+    }
+}
+
+#[test]
+fn shell_text_is_bounded_and_never_stored() {
+    let mut case = examples().remove(12);
+    let mut cmd = case["report"]["commands"][0].clone();
+    for line in [
+        format!("pytest {}", "x".repeat(8192 - 7)),
+        format!("{}pytest", "cd dir && ".repeat(15)),
+    ] {
+        cmd["steps"] = json!([line]);
+        case["report"]["commands"] = json!([cmd]);
+        assert_eq!(record(&case).commands().unwrap()[0].group, Group::Checks);
+    }
+    for line in [
+        format!("pytest {}", "x".repeat(8192 - 6)),
+        format!("pytest {}", "x".repeat(900_000)),
+        format!("{}pytest", "cd dir && ".repeat(16)),
+        format!("{}pytest", "sh -c ".repeat(1000)),
+        "timeout 30".into(),
+        "pytest 2>&1suffix".into(),
+        "pytest\r".into(),
+        "pytest \"unsafe\\escape\"".into(),
+        "pytest '' &&".into(),
+        "pytest ||".into(),
+        "pytest || && true".into(),
+    ] {
+        cmd["steps"] = json!([line]);
+        case["report"]["commands"] = json!([cmd]);
+        let activity = record(&case);
+        assert_eq!(activity.commands().unwrap()[0].group, Group::Unknown);
+        assert_eq!(activity.summary().checks.get().unwrap().unrecognized_ms, 60);
+    }
+    cmd["steps"] = json!(["pytest\0"]);
+    case["report"]["commands"] = json!([cmd]);
+    assert_eq!(record(&case).commands(), Err(Reason::InvalidReport));
+    cmd["steps"] = json!(vec!["pytest && pytest"; 9]);
+    case["report"]["commands"] = json!([cmd]);
+    assert_eq!(record(&case).commands().unwrap()[0].group, Group::Unknown);
+
+    cmd["steps"] = json!(["KEY=private cd private && cargo test 'private' | tee private"]);
+    let mut different = cmd.clone();
+    different["steps"] = json!([["sh", "-c", "cargo test another | tee private"]]);
+    case["report"]["commands"] = json!([cmd, different, cmd]);
+    let activity = record(&case);
+    let bytes = String::from_utf8(activity.bytes()).unwrap();
+    for secret in ["private", "another", "KEY", "tee", "/src", "-c"] {
+        assert!(!bytes.contains(secret), "{secret}");
+    }
+    let commands = activity.commands().unwrap();
+    assert_eq!(commands[0].programs, [Some("cargo test".into())]);
+    assert_eq!(commands[0].invocation, commands[2].invocation);
+    assert_ne!(commands[0].invocation, commands[1].invocation);
+}
+
+#[test]
+fn a_later_step_can_hide_the_status_but_cannot_supply_a_classification() {
+    let mut case = examples().remove(12);
+    let mut cmd = case["report"]["commands"][0].clone();
+    cmd["steps"] = json!([["cargo", "test"], ["cargo", "build"]]);
+    case["report"]["commands"] = json!([cmd]);
+    let activity = record(&case);
+    assert_eq!(activity.commands().unwrap()[0].status, Status::Unknown);
+    assert_eq!(measures(&case)["unknown_outcome"], 1);
+    assert_eq!(
+        measures(&case)["final_version"]["reason"],
+        "unknown_outcome"
+    );
+    cmd["status"] = json!("unknown");
+    case["report"]["commands"] = json!([cmd]);
+    assert_eq!(record(&case).commands(), Err(Reason::InvalidReport));
+    let mut doc: Value = serde_json::from_slice(&record(&examples()[0]).bytes()).unwrap();
+    doc["reported"]["value"]["commands"][0]["status"] = json!("unknown");
+    assert!(reopen(doc.to_string().as_bytes()).is_err());
 }
 
 proptest! {

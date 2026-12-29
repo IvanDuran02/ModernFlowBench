@@ -1,9 +1,10 @@
-//! This is the only place raw argument vectors and working directories enter.
-//! A step is an argv, never a piece of shell text to parse or run.
+//! Assign invocation numbers before discarding command text and directories.
+mod shell;
 use super::{Observed, Reason, Refusal, strict};
 use crate::inventory::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use shell::Step;
 use std::{collections::BTreeMap, sync::LazyLock};
 
 pub const MAX_REPORT_BYTES: usize = 1 << 20;
@@ -13,6 +14,8 @@ const MAX_STEPS: usize = 16;
 #[derive(Deserialize, Serialize)]
 struct Rules {
     format: String,
+    reader: String,
+    filters: Vec<String>,
     checks: Vec<String>,
     other_tools: Vec<String>,
 }
@@ -74,6 +77,7 @@ pub enum Status {
     Passed,
     Failed,
     Unfinished,
+    Unknown,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,7 +90,7 @@ struct Input {
 struct Raw {
     start_ms: u64,
     end_ms: Option<u64>,
-    steps: Vec<Vec<String>>,
+    steps: Vec<Step>,
     cwd: String,
     status: String,
     start_state: Option<u64>,
@@ -133,10 +137,7 @@ impl Report {
             }
             if !row.cwd.starts_with('/')
                 || row.cwd.contains('\0')
-                || row.steps.iter().any(|step| {
-                    step.first().is_none_or(String::is_empty)
-                        || step.iter().any(|arg| arg.contains('\0'))
-                })
+                || row.steps.iter().any(Step::invalid)
             {
                 return Err(Reason::InvalidReport);
             }
@@ -151,7 +152,7 @@ impl Report {
                 (None, _) => return Err(Reason::MissingEnd),
                 _ => return Err(Reason::InvalidReport),
             };
-            let programs: Vec<_> = row.steps.iter().map(|step| recognize(step)).collect();
+            let (programs, status) = shell::read(&row.steps, status);
             let next = invocations.len() + 1;
             let invocation = *invocations.entry((row.steps, row.cwd)).or_insert(next);
             commands.push(Command {
@@ -193,6 +194,8 @@ impl Report {
                     && cmd.end_ms <= limit
                     && (1..=MAX_STEPS).contains(&cmd.programs.len())
                     && classify(&cmd.programs) == Some(cmd.group)
+                    && (cmd.status != Status::Unknown
+                        || matches!(cmd.group, Group::Checks | Group::Mixed))
                     && cmd
                         .invocation
                         .checked_sub(1)

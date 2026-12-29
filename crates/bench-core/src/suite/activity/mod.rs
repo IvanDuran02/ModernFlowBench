@@ -32,6 +32,7 @@ pub enum Reason {
     ConcurrentChange,
     NeverChecked,
     Unfinished,
+    UnknownOutcome,
     NoActiveTime,
 }
 

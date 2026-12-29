@@ -29,6 +29,7 @@ pub struct Checks {
     pub passed: usize,
     pub failed: usize,
     pub unfinished: usize,
+    pub unknown_outcome: usize,
     /// Union of wholly unrecognized commands, except pauses.
     pub unrecognized_ms: u64,
     /// Exact numerator and denominator in milliseconds.
@@ -230,6 +231,7 @@ impl<'a> FileStates<'a> {
             Status::Passed => FinalVersion::Passed,
             Status::Failed => FinalVersion::Failed,
             Status::Unfinished => return Err(Reason::Unfinished),
+            Status::Unknown => return Err(Reason::UnknownOutcome),
         };
         run.coverage?;
         if self.unchanged(
@@ -403,6 +405,7 @@ impl Activity {
             passed: count(Status::Passed),
             failed: count(Status::Failed),
             unfinished: count(Status::Unfinished),
+            unknown_outcome: count(Status::Unknown),
             unrecognized_ms: unrecognized,
             share: reading(
                 (eligible > 0)

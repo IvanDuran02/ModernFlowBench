@@ -1,13 +1,32 @@
 {
   "format": "activity-rules-1",
+  "reader": "literal-shell-1",
+  "filters": ["tail", "head", "grep", "tee"],
   "checks": [
     "cargo build", "cargo check", "cargo clippy", "cargo test",
-    "go build", "go test", "go vet", "mypy", "npm run build", "npm run lint",
-    "npm test", "pytest", "python -m pytest", "python -m unittest",
-    "python3 -m pytest", "python3 -m unittest", "ruff check", "tsc"
+    "go build", "go test", "go vet",
+    "mypy", "pytest", "python -m pytest", "python -m unittest",
+    "python3 -m pytest", "python3 -m unittest", "ruff check",
+    "npm test", "npm run test", "npm run build", "npm run lint", "npm run typecheck",
+    "pnpm test", "pnpm build", "pnpm lint", "pnpm typecheck",
+    "pnpm run test", "pnpm run build", "pnpm run lint", "pnpm run typecheck",
+    "yarn test", "yarn build", "yarn lint", "yarn typecheck",
+    "yarn run test", "yarn run build", "yarn run lint", "yarn run typecheck",
+    "bun test", "bun build", "bun run test", "bun run build", "bun run lint", "bun run typecheck",
+    "tsc", "vitest", "jest", "eslint", "npx tsc", "npx vitest", "npx jest", "npx eslint",
+    "pnpm exec tsc", "pnpm exec vitest", "pnpm exec jest", "pnpm exec eslint",
+    "gradle test", "gradle check", "gradle build", "./gradlew test", "./gradlew check", "./gradlew build",
+    "mvn test", "mvn verify", "mvn package", "mvn clean test",
+    "./mvnw test", "./mvnw verify", "./mvnw package", "./mvnw clean test",
+    "dotnet test", "dotnet build", "dart test", "dart analyze",
+    "flutter test", "flutter analyze", "flutter build",
+    "rspec", "bundle exec rspec", "rake test", "bundle exec rake test", "rubocop", "bundle exec rubocop",
+    "phpunit", "vendor/bin/phpunit", "./vendor/bin/phpunit", "php artisan test", "composer test",
+    "cmake --build", "ctest", "swift build", "swift test",
+    "make test", "make check", "make build", "make lint", "make all"
   ],
   "other_tools": [
-    "apply_patch", "cat", "find", "git add", "git commit", "git diff",
-    "git status", "grep", "ls", "rg", "sed"
+    "apply_patch", "cat", "cd", "echo", "find", "git add", "git commit", "git diff",
+    "git status", "grep", "head", "ls", "printf", "rg", "sed", "tail", "tee", "true"
   ]
 }

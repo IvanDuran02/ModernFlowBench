@@ -20,6 +20,7 @@ LABS = [
     "--exact admission::worker::tests::real_crashes",
     "--exact broker::tests::separate_worker_namespace",
     "--exact supervisor::tests::isolated_cold_warm_build",
+    "--exact prepare::tests::rust_library",
     "trial::lab::",
     "verifier::tests::",
     "trial::grading::",
@@ -28,6 +29,7 @@ LABS = [
 ]
 
 for name in [
+    "crates/bench-cli/src/prepare/linux.rs",
     "crates/bench-cli/src/verifier/sandbox.py",
     "crates/bench-cli/src/supervisor/lab.py",
     "crates/bench-cli/src/broker/tests.rs",

@@ -49,6 +49,7 @@ mod grade;
 pub mod links;
 mod markdown;
 mod plan;
+pub mod prepared;
 mod profile;
 mod records;
 mod run;

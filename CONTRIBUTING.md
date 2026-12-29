@@ -28,6 +28,7 @@ PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
 .venv/bin/python -I scripts/check-mutation-shards.py
 .venv/bin/python -I scripts/check-linux-labs.py
 .venv/bin/python -I scripts/check-suite.py
+.venv/bin/python -I scripts/check-prepared.py
 .venv/bin/python -I scripts/check-activity.py
 .venv/bin/python -I scripts/check-demo.py
 .venv/bin/python -I scripts/check-routes.py
@@ -62,7 +63,7 @@ A push to a pull request cancels any older CI run for that same pull request. Ru
 
 Run `bash scripts/lab/linux.sh` only in a trusted checkout on a disposable x86-64 Linux host. It runs the real sandbox, broker, supervisor build, isolated grading, scripted pilots and most [admission tests](docs/admission.md#reproduce) in release mode. They intentionally trigger memory and task limits and kill disposable processes. Each memory measurement starts a fresh test process. A failed group or a filter that matches no tests fails the run.
 
-The labs need the [sandbox requirements](docs/trials.md#requirements), local storage in `/var/tmp`, cgroup v2 with peak counters, GCC 15 or newer, and system Python with SQLite and venv. The Ubuntu runner provides all of this without extra packages. It had GCC 15.2.0, systemd 259 and Bubblewrap 0.11.1 when this was written. Each run prints its versions.
+The labs need the [sandbox requirements](docs/trials.md#requirements), local storage in `/var/tmp`, cgroup v2 with peak counters, GCC 15 or newer, and system Python with SQLite and venv. The [preparation lab](docs/prepare.md) also uses the installed stable Rust toolchain. It has run locally on Arch Linux and awaits its first daily Ubuntu run. The Ubuntu runner had GCC 15.2.0, systemd 259 and Bubblewrap 0.11.1 when this was written. Each run prints its versions.
 
 The browser test runs in ordinary CI. The admission lab starts `crash_child` from `real_crashes`.
 

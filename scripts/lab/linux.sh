@@ -22,6 +22,7 @@ lab --exact admission::worker::tests::quotas_and_tree_shutdown
 lab --exact admission::worker::tests::real_crashes
 lab --exact broker::tests::separate_worker_namespace
 lab --exact supervisor::tests::isolated_cold_warm_build
+lab --exact prepare::tests::rust_library
 lab trial::lab::
 lab verifier::tests::
 lab trial::grading::

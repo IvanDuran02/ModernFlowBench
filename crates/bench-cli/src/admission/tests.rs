@@ -9,6 +9,7 @@ use Pool::*;
 use std::{cell::Cell, os::unix::fs::DirBuilderExt};
 
 mod initial_files;
+mod monitor;
 
 const PARENT: &str = "/user/jobs";
 const JOB: &str = "/user/jobs/one";
@@ -539,7 +540,7 @@ fn repeated_emergencies_invalidate_older_readings() {
     let earlier = a.measure(&db).unwrap();
     assert_eq!(b.pressure().unwrap()[3].1, Pressure::Emergency);
     let tx = a.begin(&mut db).unwrap();
-    assert_eq!(earlier.assess(&tx, 20, Some(all(5)), false), Err(Busy));
+    assert_eq!(earlier.assess(&tx, 20, Check::Reserve(all(5))), Err(Busy));
 }
 
 pub fn during_measure(owner: &Controller) {
@@ -1388,7 +1389,7 @@ fn cleanup_measures_the_inode_and_keeps_the_excerpt_charged() {
     let reading = b.measure(&db).unwrap();
     a.release(id).unwrap();
     assert_eq!(
-        reading.assess(&b.begin(&mut db).unwrap(), 10, None, false),
+        reading.assess(&b.begin(&mut db).unwrap(), 10, Check::Pressure),
         Err(Busy)
     );
     assert_eq!(held.metadata().unwrap().blocks(), 0);
@@ -1422,7 +1423,7 @@ fn cleanup_measures_the_inode_and_keeps_the_excerpt_charged() {
     let reading = a.measure(&db).unwrap();
     b.release(next.attempt).unwrap();
     assert_eq!(
-        reading.assess(&a.begin(&mut db).unwrap(), 10, None, false),
+        reading.assess(&a.begin(&mut db).unwrap(), 10, Check::Pressure),
         Err(Busy)
     );
 }

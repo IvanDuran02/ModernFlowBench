@@ -237,15 +237,19 @@ impl Drop for Scope {
 // Give it the same brief retry window as publication and teardown. Every
 // retry measures again, before any handoff. Emergencies stop immediately.
 pub(crate) fn fresh<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
-    let until = boot_ms() + 1000;
+    // The first sample can itself expire waiting for a writer. Start the
+    // retry window when the first failure arrives so we always sample again.
+    let mut until = None;
     loop {
-        match operation() {
+        let result = operation();
+        let now = boot_ms();
+        match result {
             Err(
                 Error::Busy
                 | Error::Unmeasured("populated" | "memory.stat" | "pids.current")
                 | Error::Short(Pool::RamBytes, _)
                 | Error::Paused(Pool::RamBytes, _),
-            ) if boot_ms() < until => sleep(TICK),
+            ) if now < *until.get_or_insert(now + 1000) => sleep(TICK),
             other => return other,
         }
     }
@@ -255,21 +259,49 @@ impl Controller {
     // Never hand off a new task in an emergency. Running controllers
     // shed the most recent job first and sample again before the next.
     pub(crate) fn monitor(&self, attempt: Id, pending: bool) -> Result<Capture> {
-        let levels = fresh(|| self.pressure())?;
-        if levels
-            .iter()
-            .any(|(_, level)| *level == Pressure::Emergency)
-            && (pending || self.order()?.first() == Some(&attempt))
-        {
-            return Err(Error::Interrupted);
-        }
-        Ok(
-            if levels.iter().any(|(_, level)| *level != Pressure::Normal) {
-                Capture::Suppress
+        fresh(|| self.observe(attempt, pending))
+    }
+
+    fn observe(&self, attempt: Id, pending: bool) -> Result<Capture> {
+        let mut db = self.db()?;
+        let mut recovered = false;
+        loop {
+            let reading = self.measure(&db)?;
+            let tx = self.begin(&mut db)?;
+            let (deadline, _, _) = self.owned(&tx, attempt)?;
+            let now = self.clock.now();
+            self.valid(attempt, deadline, now)?;
+            let check = if pending {
+                Check::Pressure
             } else {
-                Capture::Keep
-            },
-        )
+                Check::Running
+            };
+            let levels = reading.assess(&tx, now, check)?.0;
+            let emergency = levels
+                .iter()
+                .any(|(_, level)| *level == Pressure::Emergency);
+            let stop = emergency
+                && (pending || (recovered && self.ordered(&tx)?.first() == Some(&attempt)));
+            self.checked_commit(tx, "pressure", None, Some(&reading))?;
+            self.valid(attempt, deadline, self.clock.now())?;
+            if stop {
+                return Err(Error::Interrupted);
+            }
+            if emergency && !recovered {
+                // Recovery may release the newest job. Measure again and
+                // choose the next one in the same transaction as the check.
+                self.recover(&mut db)?;
+                recovered = true;
+                continue;
+            }
+            return Ok(
+                if levels.iter().any(|(_, level)| *level != Pressure::Normal) {
+                    Capture::Suppress
+                } else {
+                    Capture::Keep
+                },
+            );
+        }
     }
 
     pub(crate) fn return_job(&self, attempt: Id) -> Result<()> {
@@ -358,7 +390,7 @@ impl Controller {
                     if self.monitor(attempt, pending.get())? == Capture::Suppress {
                         suppress.set(true);
                     }
-                    last = now;
+                    last = boot_ms();
                 }
                 self.valid(attempt, deadline, boot_ms())?;
                 Ok(if cancel.load(Ordering::Relaxed) {

@@ -141,7 +141,8 @@ impl Pooled {
             slot.owner
                 .monitor(slot.attempt, phase == Phase::Handoff)
                 .map_err(interrupted)?;
-            slot.checked = now;
+            // A slow observation must not immediately trigger another one.
+            slot.checked = boot_ms();
         }
         if boot_ms() >= slot.deadline {
             return Err(interrupted(admission::Error::Expired));

@@ -25,7 +25,7 @@ Use one user, one stable machine ID, one host cgroup v2 hierarchy, one parent gr
 
 ## What fits
 
-[Measurements](../crates/bench-cli/src/admission/computer.rs) precede the immediate SQLite transaction. A reading over one second old or superseded by a pressure transition or a repeated adverse reading needs a retry. Check freshness and the deadline on both sides of a commit. A delayed commit can leave a record without granting authority. The sole owner then blocks further use of that attempt, except for cleanup. For every resource, use the lowest applicable host and ancestor limit, including the parent. An unlisted controller adds no limit at that level. A listed controller must supply its values. The kernel value `max` removes that bound.
+[Measurements](../crates/bench-cli/src/admission/computer.rs) precede the immediate SQLite transaction. A reading over one second old always needs a retry. A pressure transition or repeated adverse report also invalidates any earlier measurement for admission or handoff. Check freshness and the deadline on both sides of a commit. A delayed commit can leave a record without granting authority. The sole owner then blocks further use of that attempt, except for cleanup. For every resource, use the lowest applicable host and ancestor limit, including the parent. An unlisted controller adds no limit at that level. A listed controller must supply its values. The kernel value `max` removes that bound.
 
 - CPU uses online processors, effective CPU sets and quota divided by period, rounded down to millicores.
 - RAM uses `MemAvailable` and the lower of `memory.high` and `memory.max`, less current usage excluding inactive file pages.
@@ -38,7 +38,7 @@ Outstanding means the claim less observed usage, with a floor of zero. For each 
 
 Linux charges the initial project and home files to the coordinator. Before the worker gets a task, the coordinator measures how many blocks the writes used on each private tmpfs. It also frees the temporary copy of the worker after Bubblewrap has copied it into the group. The pool credits the smaller of the bytes in the measured blocks and the claim minus the verified group limit. A one-byte file can use a whole page.
 
-Another controller can see the drop in free memory while a copy is in progress. On a memory shortage or pause, the pooled launcher retries with fresh readings for up to one second before refusing. An emergency stops the launch immediately.
+Another controller can see the drop in free memory while a copy is in progress. The pooled launcher retries with fresh readings for up to one second after the first memory shortage or pause. An emergency stops the launch immediately.
 
 For example, with a 256 MiB claim and an 80 MiB group limit, an arm that uses 150 MiB of blocks gets 150 MiB of credit. An arm using 100 MiB gets 100 MiB. Both workers still have 80 MiB for their work. Deleting inputs cannot increase that limit, so the credit can safely stay until release. Only active attempts get credit. A crash before recording the blocks earns none. Every controller checks actual free memory for emergencies before applying credit.
 
@@ -58,7 +58,11 @@ Separately, shared admission checks the share of each ceiling the computer can n
 | Pause | At least 90% missing | Below 80% |
 | Emergency | Availability below emergency space | Below 90% missing |
 
-A falling level can still leave a lower restriction in force. Pause blocks new claims needing that resource. Emergency blocks reserve, prepare and start. Capacity refusals still commit pressure changes. `order()` reconciles and lists active attempts for possible cancellation. Fenced or expired attempts come first. Within each class the newest reservation comes first. Both built-in runners withhold every new handoff in emergency. A running coordinator interrupts its job if it heads this list. It samples again before cancelling more work. Lost jobs remain charged until proven stopped. The policy alone cannot kill other controllers’ processes.
+A falling level can still leave a lower restriction in force. Pause blocks new claims needing that resource. Emergency blocks reserve, prepare and start. Capacity refusals still commit pressure changes. `order()` reconciles and lists active attempts for possible cancellation. Fenced or expired attempts come first. Within each class the newest reservation comes first. Both built-in runners withhold every new handoff in emergency. In an emergency, a running coordinator reconciles lost jobs and samples again. It checks the order in the same transaction as that second reading and interrupts its job only if it heads the list. Lost jobs remain charged until proven stopped. The policy alone cannot kill other controllers’ processes.
+
+Pool connections check a busy database lock at one-millisecond intervals, with up to five seconds of sleep per lock. If the first reading expires while waiting, the one-second retry window starts at that failure. The expired reading cannot authorize work.
+
+While a job is running, another controller may report pressure, change an allocation or release a job during the measurement. The running job can continue with optional capture suppressed if its own fresh reading agrees with the shared report about emergencies. That check cannot change shared pressure, admit work or authorize a handoff. After a change in file credit, staging or releases, the pool needs a new reading before it can cancel a job. The monitor checks ownership and the deadline even when readings overlap.
 
 Each controller locks an anonymous file before publishing its name. Another controller that obtains the lock records permanent loss before inspecting jobs. A missing lock file alone proves nothing. Expiry alone frees nothing. Open, reserve and order repeat recovery. Only three proofs release claims.
 
@@ -109,7 +113,7 @@ The [base schema](../crates/bench-cli/src/admission/v1.sql) plus [preparation](.
 | instance | singleton 1, nonce of 32 random bytes bound into the pooled trial sandbox digest |
 | pool | singleton 1, machine SHA-256 hex of the 32 lowercase machine ID digits, parent group path |
 | policy | resource 0 CPU millicores, 1 RAM bytes, 2 task count, 3 scratch bytes, 4 inode count. ceiling, emergency and growth use that unit |
-| pressure | resource as above, level 0 normal, 1 suppress diagnostics, 2 pause, 3 emergency. revision counts transitions and repeated adverse readings |
+| pressure | resource as above, level 0 normal, 1 suppress diagnostics, 2 pause, 3 emergency. revision counts transitions and repeated adverse reports |
 | lease | number in reservation order, attempt as 32 bytes, controller as SHA-256 hex of a random nonce, boot as SHA-256 hex of the boot UUID text. cpu, ram, processes, scratch and files use policy units in order |
 | scratch_pressure | attempt, resource 3 or 4, level 0 through 2 as above, needed bytes or files to leave pause |
 | term | attempt, deadline in boot milliseconds. The largest deadline applies |

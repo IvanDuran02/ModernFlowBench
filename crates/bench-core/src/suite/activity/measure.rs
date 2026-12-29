@@ -162,6 +162,20 @@ impl<'a> FileStates<'a> {
         Ok(true)
     }
 
+    // Without an overlapping command, a change in the harness report may
+    // just be the check's output. Only compare coordinator samples here.
+    fn observed_change(&self, cmd: &Command) -> bool {
+        let states = &self.seen.file_states;
+        let first = states.partition_point(|s| s.0 < cmd.start_ms);
+        let mut values = states[first..]
+            .iter()
+            .take_while(|s| s.0 <= cmd.end_ms)
+            .filter_map(|(_, state)| state.get().ok());
+        values
+            .next()
+            .is_some_and(|initial| values.any(|n| n != initial))
+    }
+
     fn check_runs<'c>(&self, commands: &'c [Command]) -> Vec<CheckRun<'c>> {
         let mut runs = Vec::new();
         let mut latest_end = 0;
@@ -177,12 +191,7 @@ impl<'a> FileStates<'a> {
             if cmd.group != Group::Checks {
                 continue;
             }
-            // A coordinator sample can show a temporary change even if
-            // the report lists no other command.
-            let states = &self.seen.file_states;
-            let next = states.partition_point(|s| s.0 <= cmd.start_ms);
-            let sampled = states.get(next).is_some_and(|s| s.0 < cmd.end_ms);
-            let coverage = if concurrent || sampled {
+            let coverage = if concurrent {
                 // The check itself could have produced the change, or an
                 // overlapping edit could have left the new version untested.
                 self.unchanged(
@@ -191,6 +200,8 @@ impl<'a> FileStates<'a> {
                     Comparison::DuringCheck,
                 )
                 .and_then(|same| same.then_some(()).ok_or(Reason::ConcurrentChange))
+            } else if self.observed_change(cmd) {
+                Err(Reason::ConcurrentChange)
             } else {
                 Ok(())
             };

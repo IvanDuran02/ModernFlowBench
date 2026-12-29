@@ -355,5 +355,43 @@
       "checks":{"value":{"passed":0,"failed":0,"unfinished":0,"unknown_outcome":1,"unrecognized_ms":20,
         "share":{"value":[55,100],"reason":null},"first_check_ms":{"value":null,"reason":"ambiguous_command"},
         "repeats":{"value":{"count":0,"ms":0},"reason":null},"final_version":{"value":null,"reason":"unknown_outcome"}},"reason":null}}
+  },
+  {
+    "name":"a piped check can repeat and trailing messages hide the result",
+    "observed":{"value":{
+      "duration_ms":100,"pauses":[],"provider_limit":[],"model":[],"between_calls":[],
+      "cutoff_ms":null,"file_states":[],
+      "cpu_ms":{"value":50,"reason":null},"peak_memory_bytes":{"value":300,"reason":null}
+    },"reason":null},
+    "report":{"commands":[
+      {"start_ms":0,"end_ms":20,"steps":["pytest | tail"],"cwd":"/src","status":"passed","start_state":1,"end_state":1},
+      {"start_ms":20,"end_ms":30,"steps":["pytest > 2>x"],"cwd":"/src","status":"failed","start_state":1,"end_state":1},
+      {"start_ms":30,"end_ms":60,"steps":["pytest | tail"],"cwd":"/src","status":"passed","start_state":1,"end_state":1},
+      {"start_ms":60,"end_ms":100,"steps":["cargo test && echo PASS || echo FAIL"],"cwd":"/src","status":"passed","start_state":1,"end_state":1}
+    ],"final_state":1},
+    "activity_digest": "9c66eb148b096050f7db5edc09417eee0f5b86bcd69156aa056d4d98f3294165",
+    "expected":{"between_calls_ms":{"value":0,"reason":null},
+      "split":{"value":{"paused_ms":0,"checks_ms":90,"mixed_ms":0,"other_tools_ms":0,"provider_limit_ms":0,"model_ms":0,"idle_ms":0,"unknown_ms":10},"reason":null},
+      "checks":{"value":{"passed":0,"failed":0,"unfinished":0,"unknown_outcome":3,"unrecognized_ms":10,
+        "share":{"value":[90,100],"reason":null},"first_check_ms":{"value":0,"reason":null},
+        "repeats":{"value":{"count":1,"ms":30},"reason":null},"final_version":{"value":null,"reason":"unknown_outcome"}},"reason":null}}
+  },
+  {
+    "name":"a lone check with consistent coordinator samples and its own output",
+    "observed":{"value":{
+      "duration_ms":100,"pauses":[],"provider_limit":[],"model":[],"between_calls":[],
+      "cutoff_ms":null,"file_states":[[0,{"value":6,"reason":null}],[25,{"value":7,"reason":null}],
+        [55,{"value":7,"reason":null}],[90,{"value":8,"reason":null}]],
+      "cpu_ms":{"value":50,"reason":null},"peak_memory_bytes":{"value":300,"reason":null}
+    },"reason":null},
+    "report":{"commands":[
+      {"start_ms":10,"end_ms":80,"steps":["cargo test"],"cwd":"/src","status":"passed","start_state":1,"end_state":2}
+    ],"final_state":2},
+    "activity_digest": "9dc4838cf715910165cb1fe3cb933b20eae04ab7c4ed806718942991d58fd77c",
+    "expected":{"between_calls_ms":{"value":0,"reason":null},
+      "split":{"value":{"paused_ms":0,"checks_ms":70,"mixed_ms":0,"other_tools_ms":0,"provider_limit_ms":0,"model_ms":0,"idle_ms":30,"unknown_ms":0},"reason":null},
+      "checks":{"value":{"passed":1,"failed":0,"unfinished":0,"unknown_outcome":0,"unrecognized_ms":0,
+        "share":{"value":[70,100],"reason":null},"first_check_ms":{"value":10,"reason":null},
+        "repeats":{"value":{"count":0,"ms":0},"reason":null},"final_version":{"value":"passed","reason":null}},"reason":null}}
   }
 ]

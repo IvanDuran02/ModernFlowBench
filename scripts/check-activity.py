@@ -39,13 +39,16 @@ assert len(programs) == len(set(programs))
 # Tokenize literal words independently from the Rust cursor. Keep the raw
 # spelling until assignment detection so "'X=1' pytest" is not a check.
 WORD = r"""(?:[a-zA-Z0-9_./=:+,@%-]|'[^']*'|"[^"$`\\]*")+"""
-TOKEN = re.compile(r"2>&1|1>&2|[12]?>>?|0?<|&&|\|\||[;|]|" + WORD)
+TOKEN = re.compile(r"2>&1|1>&2|>&2|[0-9]*(?:>>?|<)|&>>?|&&|\|\||[;|]|" + WORD)
 OPERATORS = {"&&", "||", ";", "|"}
 SHELLS = {"sh", "bash", "/bin/sh", "/bin/bash", "/usr/bin/sh", "/usr/bin/bash"}
 
 
-def chain(line):
-    if len(line.encode()) > 8192 or "\n" in line or "\r" in line:
+def chain(line, bash):
+    if len(line.encode()) > 8192:
+        raise ValueError
+    line = line.rstrip(" \t\n").removesuffix(";")
+    if "\n" in line or "\r" in line:
         raise ValueError
     words, parts, redirect, target, before = [], [], False, False, ""
     pos = 0
@@ -71,7 +74,10 @@ def chain(line):
             before, words, redirect = token, [], False
         else:
             redirect = True
-            target = token not in {"2>&1", "1>&2"}
+            target = token not in {"2>&1", "1>&2", ">&2"}
+            if target and token not in {"<", "0<", ">", "1>", "2>", ">>", "1>>", "2>>"}:
+                if not bash or token not in {"&>", "&>>"}:
+                    raise ValueError
             if not target and pos < len(line) and line[pos] not in " \t;&|<>":
                 raise ValueError
     if not words or target:
@@ -88,8 +94,10 @@ def program(argv, failed, allow_shell):
     if argv[0] in SHELLS:
         if not allow_shell or len(argv) != 3 or argv[1] not in {"-c", "-lc"}:
             raise ValueError
-        labels, hidden = shell(argv[2], failed, False)
+        labels, hidden = shell(argv[2], failed, argv[0])
     else:
+        if argv[0] == "find" and {"-exec", "-execdir", "-ok", "-okdir"}.intersection(argv):
+            raise ValueError
         label = next((p for p in programs if argv[:len(p.split())] == p.split()), None)
         if not label:
             raise ValueError
@@ -97,22 +105,26 @@ def program(argv, failed, allow_shell):
     return labels, hidden or (timeout and failed and any(p in rules["checks"] for p in labels))
 
 
-def shell(line, failed, allow_shell=True):
-    parts = chain(line)
-    labels, pipeline, masked = [], False, False
+def shell(line, failed, wrapper=""):
+    parts = chain(line, wrapper.endswith("bash"))
+    labels, pipeline, trailer, masked = [], False, False, False
+    condition = ""
     for i, (before, argv, redirect) in enumerate(parts):
         after = parts[i+1][0] if i+1 < len(parts) else ""
-        names, hidden = program(argv, failed, allow_shell)
+        names, hidden = program(argv, failed, not wrapper)
         check = any(p in rules["checks"] for p in names)
         pipe_filter = pipeline and before == "|" and argv[0] in rules["filters"]
-        trailer = (pipeline and not redirect and before in {"||", ";", "&&"}
+        trailer = ((pipeline or trailer) and not redirect and before in {"||", ";", "&&"}
                    and argv[0] in {"true", "echo"})
         move = argv[0] == "cd" and len(argv) == 2 and not redirect and after in {"&&", ";"}
         if not (move or pipe_filter or trailer):
             labels.extend(names)
         pipeline = pipe_filter or check
-        masked |= hidden or (check and bool(after))
-    return labels, masked or (failed and before == "&&" and any(p in rules["checks"] for p in labels))
+        if before != "|":
+            condition = before
+        skipped = (condition == "&&" and failed) or (condition == "||" and not failed)
+        masked |= hidden or (check and (bool(after) or skipped or (failed and redirect)))
+    return labels, masked
 
 
 def classify(steps, status):
@@ -235,8 +247,11 @@ def summary(doc):
         concurrent = any(other is not check and (other["start_ms"] == check["start_ms"] or
                          other["start_ms"] < check["end_ms"] and other["end_ms"] > check["start_ms"])
                          for other in commands)
-        sampled = any(check["start_ms"] < ms < check["end_ms"] for ms in observations)
-        return (concurrent or sampled) and not unchanged(
+        if not concurrent:
+            known = {r["value"] for ms, r in observations.items()
+                     if check["start_ms"] <= ms <= check["end_ms"] and r["value"] is not None}
+            return len(known) > 1
+        return not unchanged(
             check["start_ms"], check["start_state"], check["end_ms"], check["end_state"], during_check=True)
 
     def latest(rows):

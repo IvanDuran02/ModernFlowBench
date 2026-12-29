@@ -42,7 +42,7 @@ pub(super) fn read(steps: &[Step], status: Status) -> (Vec<Option<String>>, Stat
     for (i, step) in steps.iter().enumerate() {
         let parsed = match step {
             Step::Argv(argv) => program(argv, true, status),
-            Step::Line(line) => parse(line, true, status),
+            Step::Line(line) => parse(line, Shell::Unspecified, status),
         };
         if let Some(parsed) = parsed {
             masked |= parsed.masked || (parsed.checks() && i + 1 < steps.len());
@@ -74,12 +74,26 @@ fn program(mut argv: &[String], allow_shell: bool, status: Status) -> Option<Par
         }
         argv = &argv[2..];
     }
-    let mut parsed = match argv.first()?.as_str() {
+    let name = argv.first()?.as_str();
+    let mut parsed = match name {
         "sh" | "bash" | "/bin/sh" | "/bin/bash" | "/usr/bin/sh" | "/usr/bin/bash" => {
             if !allow_shell || argv.len() != 3 || !matches!(argv[1].as_str(), "-c" | "-lc") {
                 return None;
             }
-            parse(&argv[2], false, status)?
+            let shell = if name.ends_with("bash") {
+                Shell::Bash
+            } else {
+                Shell::Sh
+            };
+            parse(&argv[2], shell, status)?
+        }
+        // find can run a command for each match. It need not run it at all.
+        "find"
+            if argv
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")) =>
+        {
+            return None;
         }
         _ => Parsed {
             labels: vec![recognize(argv)?],
@@ -91,40 +105,62 @@ fn program(mut argv: &[String], allow_shell: bool, status: Status) -> Option<Par
     Some(parsed)
 }
 
-fn parse(mut line: &str, allow_shell: bool, status: Status) -> Option<Parsed> {
-    if line.len() > MAX_LINE || line.contains(['\n', '\r']) {
+enum Shell {
+    Unspecified,
+    Sh,
+    Bash,
+}
+
+fn parse(mut line: &str, shell: Shell, status: Status) -> Option<Parsed> {
+    if line.len() > MAX_LINE {
+        return None;
+    }
+    line = line.trim_end_matches([' ', '\t', '\n']);
+    line = line.strip_suffix(';').unwrap_or(line);
+    if line.contains(['\n', '\r']) {
         return None;
     }
     let mut result = Parsed::default();
     let mut before = "";
     let mut pipeline = false;
+    let mut trailer = false;
+    let mut skipped = false;
     for _ in 0..MAX_STEPS {
-        let (words, redirected) = command(&mut line)?;
+        let (words, redirected) = command(&mut line, matches!(shell, Shell::Bash))?;
         let after = ["&&", "||", ";", "|"]
             .into_iter()
             .find(|op| line.starts_with(op));
         if after.is_none() && !line.is_empty() {
             return None;
         }
-        let item = program(&words, allow_shell, status)?;
+        let item = program(&words, matches!(shell, Shell::Unspecified), status)?;
         let name = words[0].as_str();
         let cd =
             name == "cd" && words.len() == 2 && !redirected && matches!(after, Some("&&" | ";"));
         // A filter sees the pipeline's output. Its exit status says nothing
         // about the check. An output redirect on echo may instead be an edit.
         let filter = before == "|" && pipeline && RULES.filters.contains(&words[0]);
-        let trailer = pipeline
+        // Further messages are harmless too, but a pipe after echo carries
+        // the message, not the check output. Keep its consumers visible.
+        trailer = (pipeline || trailer)
             && !redirected
             && matches!(before, "||" | ";" | "&&")
             && matches!(name, "true" | "echo");
         pipeline = filter || item.checks();
-        result.masked |= item.masked || (item.checks() && after.is_some());
+        // A conditional gates the whole pipeline. A failed redirect can
+        // also mean the shell never started the check.
+        if before != "|" {
+            skipped = matches!(
+                (before, status),
+                ("&&", Status::Failed) | ("||", Status::Passed)
+            );
+        }
+        let hidden = after.is_some() || skipped || (redirected && status == Status::Failed);
+        result.masked |= item.masked || (item.checks() && hidden);
         if !cd && !filter && !trailer {
             result.labels.extend(item.labels);
         }
         let Some(op) = after else {
-            // A failed conditional chain may have stopped at cd.
-            result.masked |= status == Status::Failed && result.checks() && before == "&&";
             return Some(result);
         };
         before = op;
@@ -133,17 +169,14 @@ fn parse(mut line: &str, allow_shell: bool, status: Status) -> Option<Parsed> {
     None
 }
 
-fn command(line: &mut &str) -> Option<(Vec<String>, bool)> {
+fn command(line: &mut &str, bash: bool) -> Option<(Vec<String>, bool)> {
     let mut words = Vec::new();
     let mut redirected = false;
     loop {
         *line = line.trim_start_matches([' ', '\t']);
-        if line.is_empty() || line.starts_with([';', '&', '|']) {
-            return (!words.is_empty()).then_some((words, redirected));
-        }
-        if let Some(rest) = line
-            .strip_prefix("2>&1")
-            .or_else(|| line.strip_prefix("1>&2"))
+        if let Some(rest) = ["2>&1", "1>&2", ">&2"]
+            .iter()
+            .find_map(|op| line.strip_prefix(op))
         {
             if !rest.is_empty() && !rest.starts_with([' ', '\t', ';', '&', '|', '>', '<']) {
                 return None;
@@ -152,14 +185,20 @@ fn command(line: &mut &str) -> Option<(Vec<String>, bool)> {
             redirected = true;
             continue;
         }
-        if let Some(rest) = ["2>>", "1>>", ">>", "2>", "1>", "0<", ">", "<"]
+        // Other shells can read &> as a background command followed by a
+        // redirect. Only use Bash's interpretation for an explicit Bash.
+        if let Some(rest) = ["2>>", "1>>", ">>", "2>", "1>", "0<", ">", "<", "&>>", "&>"]
             .iter()
+            .filter(|op| bash || !op.starts_with('&'))
             .find_map(|op| line.strip_prefix(op))
         {
             *line = rest.trim_start_matches([' ', '\t']);
             word(line)?;
             redirected = true;
             continue;
+        }
+        if line.is_empty() || line.starts_with([';', '&', '|']) {
+            return (!words.is_empty()).then_some((words, redirected));
         }
         let raw = *line;
         let arg = word(line)?;
@@ -180,7 +219,7 @@ fn assignment(raw: &str) -> bool {
 }
 
 fn word(line: &mut &str) -> Option<String> {
-    let start = line.len();
+    let original = *line;
     let mut word = String::new();
     while let Some(c) = line.chars().next() {
         match c {
@@ -200,5 +239,11 @@ fn word(line: &mut &str) -> Option<String> {
             _ => return None,
         }
     }
-    (line.len() < start).then_some(word)
+    // Unquoted digits touching a redirect belong to that redirect. They
+    // cannot be the target of a previous redirect or a command argument.
+    let raw = &original[..original.len() - line.len()];
+    if line.starts_with(['<', '>']) && raw.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    (!raw.is_empty()).then_some(word)
 }

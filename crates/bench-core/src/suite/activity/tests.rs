@@ -471,6 +471,33 @@ fn matching_endpoints_cannot_hide_a_reverted_edit() {
 }
 
 #[test]
+fn a_lone_check_requires_conflicting_coordinator_readings_to_lose_coverage() {
+    let mut case = examples().remove(21);
+    let mut seen = case["observed"]["value"]["file_states"].clone();
+    for samples in [
+        json!([]),
+        json!([[25,{"value":7,"reason":null}]]),
+        json!([[25,{"value":null,"reason":"limit"}], [55,{"value":7,"reason":null}]]),
+        seen.clone(),
+    ] {
+        case["observed"]["value"]["file_states"] = samples;
+        assert_eq!(measures(&case)["final_version"]["value"], "passed");
+    }
+    // A different coordinator state at either boundary or inside the
+    // check is evidence, even if no other command was reported.
+    seen[2][1]["value"] = json!(8);
+    for (a, b) in [(10, 55), (25, 55), (25, 80)] {
+        seen[1][0] = json!(a);
+        seen[2][0] = json!(b);
+        case["observed"]["value"]["file_states"] = seen.clone();
+        assert_eq!(
+            measures(&case)["final_version"]["reason"],
+            "concurrent_change"
+        );
+    }
+}
+
+#[test]
 fn overlapping_commands_include_long_runs_and_tied_starts_but_not_adjacent_work() {
     let mut case = examples().remove(10);
     let mut edit = case["report"]["commands"][1].clone();

@@ -49,13 +49,11 @@ fn blank(c: char) -> bool {
 }
 
 /// Agents replace these with the output of the command before anyone reads the
-/// file. In the middle of a word they mean nothing, as in `println!`.
+/// file. Within a line, the short form means nothing in the middle of a word, as
+/// in `println!`.
 fn runs_command(text: &str) -> bool {
     let mut inline = text.match_indices("!`").map(|(at, _)| &text[..at]);
-    inline.any(|before| before.chars().next_back().is_none_or(blank))
-        || text
-            .lines()
-            .any(|line| line.trim_start_matches(blank).starts_with("```!"))
+    inline.any(|before| before.chars().next_back().is_none_or(blank)) || text.contains("```!")
 }
 
 fn describes(text: &str) -> bool {
@@ -133,6 +131,9 @@ fn settings_are_told_apart_from_text() {
         "Today is\u{feff}!`date`.\n",
         "Today is\u{1}!`date`.\n",
         "Text\n\u{feff}```!\nnode --version\n```\n",
+        "Text\r```!\rnode --version\r```\r",
+        "Text\u{2028}```!\u{2028}node --version\u{2028}```\u{2028}",
+        "- ```!\n  node --version\n  ```\n",
         "---\n\"hooks\": {}\n---\n",
         "---\n? hooks\n: {}\n---\n",
         "---\n{hooks: {}}\n---\n",

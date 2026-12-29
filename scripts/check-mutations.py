@@ -385,6 +385,7 @@ CASES = [
     ("core", "suite/profile.rs", "if loaded && ", "if false && ", "component_documents_cannot_hide_or_smuggle_files"),
     ("core", "suite/profile.rs", "owner.custom() && owner.state == State::Available;", "owner.custom();",
      "component_documents_cannot_hide_or_smuggle_files"),
+    ("core", "suite/markdown.rs", " || text.contains(\"```!\")", "", "settings_are_told_apart_from_text"),
     ("core", "suite/markdown.rs", "is_none_or(blank)", "is_some_and(blank)",
      "settings_are_told_apart_from_text"),
     ("core", "suite/markdown.rs", "known && (item", "(item", "settings_are_told_apart_from_text"),

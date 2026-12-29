@@ -1,6 +1,8 @@
 //! Rust defaults. Resolve a trusted installed toolchain explicitly, never
 //! rustup proxies, project configuration or the caller's PATH.
+mod lock;
 use super::{Error, Installation, Recipe, Result};
+pub(super) use lock::packages;
 use std::{
     fs,
     path::{Path, PathBuf},

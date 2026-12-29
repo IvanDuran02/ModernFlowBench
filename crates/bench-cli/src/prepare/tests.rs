@@ -1,3 +1,4 @@
+mod packages;
 use super::*;
 use crate::broker::tests::Scratch;
 use modernflowbench_core::suite::File;
@@ -21,6 +22,11 @@ fn main() {
     assert_eq!(std::env::current_dir().unwrap(), std::path::Path::new("/work"));
     assert!(std::fs::write("/work/probe", "no").is_err());
     assert!(!std::path::Path::new("/home").exists());
+    if std::path::Path::new("/packages").exists() {
+        assert_eq!(std::fs::read_dir("/packages").unwrap().count(), 1);
+        assert!(std::path::Path::new("/packages/rate-1.0.0.crate").is_file());
+        assert!(std::fs::write("/packages/extra", "no").is_err());
+    }
     let linker = std::path::PathBuf::from(std::env::var("RUSTC_LINKER").unwrap());
     assert!(linker.is_file() && linker.starts_with("/usr"));
     assert_eq!(linker.canonicalize().unwrap(), linker);
@@ -275,6 +281,7 @@ fn approval_binds_manifest_and_driver_contents() {
     let driver = serde_json::json!([
         include_str!("limits.py"),
         include_str!("build.py"),
+        include_str!("rust/vendor.py"),
         include_str!("linux.rs"),
         include_str!("mod.rs"),
         include_str!("tools.rs"),
@@ -339,7 +346,7 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
     assert_eq!(
         propose(edited)
             .unwrap()
-            .build_with(&confirmed, &store, capacity(), |_, _, _| panic!(
+            .build_with(&confirmed, &store, capacity(), |_, _, _, _| panic!(
                 "unapproved"
             ))
             .err(),
@@ -349,7 +356,9 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
     small.available.ram_bytes -= 1;
     assert_eq!(
         original
-            .build_with(&confirmed, &store, small, |_, _, _| panic!("insufficient"))
+            .build_with(&confirmed, &store, small, |_, _, _, _| panic!(
+                "insufficient"
+            ))
             .err(),
         Some(Error::Capacity(supervisor::Error::Insufficient(
             supervisor::Pool::RamBytes,
@@ -398,6 +407,7 @@ fn rust_library() {
         "Both fresh library builds produced {}",
         &**evidence.artifact()
     );
+    packages::offline_library(root, &store);
     let mut missing = project().files().clone();
     missing.remove("README.md");
     let (recipe, tools) = rust::library(root, "units").unwrap();
@@ -492,7 +502,7 @@ fn fresh_builds_disagree_or_lose_the_tool() {
             fs::remove_file(&path).unwrap();
         }
         let mut count = 0;
-        let result = proposal.build_with(&confirmed, &store, capacity(), |_, source, recipe| {
+        let result = proposal.build_with(&confirmed, &store, capacity(), |_, source, _, recipe| {
             count += 1;
             assert_eq!(recipe, &rust::recipe("units", "/usr/bin/gcc"));
             assert_eq!(
@@ -529,6 +539,10 @@ fn preparation_requires_the_service_and_one_artifact() {
     let hash = "a".repeat(64);
     for (text, error) in [
         ("failed", Error::Build),
+        (
+            "archive",
+            Error::Unsupported("Cargo archive layout or expansion limit"),
+        ),
         ("tasks", Error::Limit("tasks")),
         ("scratch", Error::Limit("scratch")),
         ("signal:15", Error::Signal(15)),
@@ -565,60 +579,76 @@ fn launch_only_uses_the_confined_helper() {
     program(&file);
     let tools = fake(&file).inspect().unwrap();
     let source = Path::new("/fixture");
-    let mut launch = std::process::Command::new(linux::TIMEOUT);
-    launch.env("MFB_TEST_UNRELATED", "remove");
-    linux::configure(&mut launch, &tools, source, 1);
-    let args: Vec<_> = launch.get_args().map(|arg| arg.to_str().unwrap()).collect();
-    assert_eq!(launch.get_program(), "/usr/bin/timeout");
-    assert_eq!(launch.get_current_dir(), Some(Path::new("/")));
-    assert!(launch.get_envs().next().is_none());
-    assert!(args.starts_with(&["--kill-after=2", "35", "/usr/bin/systemd-run"]));
-    assert!(!args.contains(&"--share-net"));
-    for value in [
-        "--user",
-        "--pipe",
-        "--wait",
-        "--working-directory=/",
-        "--expand-environment=no",
-        "MemoryMax=536870912",
-        "MemorySwapMax=0",
-        "CPUQuota=100%",
-        "TasksMax=48",
-        "RuntimeMaxSec=30",
-        "KillMode=control-group",
-        "OOMPolicy=kill",
-        "LimitCORE=0",
-        "TimeoutStopSec=1",
-        "KeyringMode=private",
-        "SystemCallFilter=~@keyring",
-        "SystemCallErrorNumber=EPERM",
-        "SystemCallArchitectures=native",
-    ] {
-        assert!(args.contains(&value), "{value}");
+    for packages in [None, Some(Path::new("/archives"))] {
+        let mut launch = std::process::Command::new(linux::TIMEOUT);
+        launch.env("MFB_TEST_UNRELATED", "remove");
+        linux::configure(&mut launch, &tools, source, packages, 1);
+        let args: Vec<_> = launch.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(launch.get_program(), "/usr/bin/timeout");
+        assert_eq!(launch.get_current_dir(), Some(Path::new("/")));
+        assert!(launch.get_envs().next().is_none());
+        assert!(args.starts_with(&["--kill-after=2", "35", "/usr/bin/systemd-run"]));
+        assert!(!args.contains(&"--share-net"));
+        for value in [
+            "--user",
+            "--pipe",
+            "--wait",
+            "--working-directory=/",
+            "--expand-environment=no",
+            "MemoryMax=536870912",
+            "MemorySwapMax=0",
+            "CPUQuota=100%",
+            "TasksMax=48",
+            "RuntimeMaxSec=30",
+            "KillMode=control-group",
+            "OOMPolicy=kill",
+            "LimitCORE=0",
+            "TimeoutStopSec=1",
+            "KeyringMode=private",
+            "SystemCallFilter=~@keyring",
+            "SystemCallErrorNumber=EPERM",
+            "SystemCallArchitectures=native",
+        ] {
+            assert!(args.contains(&value), "{value}");
+        }
+        let limits = serde_json::json!(LIMITS).to_string();
+        let env = args.iter().position(|arg| *arg == "/usr/bin/env").unwrap();
+        // Every argument from the limits helper to the build is accounted for.
+        // Even an extra mount among otherwise correct mounts must fail.
+        #[rustfmt::skip]
+        let mut expected = vec![
+            "/usr/bin/env", "-i", "/usr/bin/python3", "-I", "-S", "-c",
+            include_str!("limits.py"), &limits,
+            "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user",
+            "--disable-userns", "--clearenv",
+            "--setenv", "PATH", "/tools/bin:/usr/bin",
+            "--setenv", "LANG", "C.UTF-8",
+            "--setenv", "HOME", "/tmp",
+            "--ro-bind", "/usr", "/usr",
+            "--symlink", "usr/bin", "/bin",
+            "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64",
+            "--proc", "/proc", "--ro-bind", "/dev/null", "/proc/keys",
+            "--dev-bind", "/dev/null", "/dev/null",
+            "--size", "268435456", "--tmpfs", "/tmp",
+            "--ro-bind", "/fixture", "/work",
+        ];
+        let helper = if packages.is_some() {
+            expected.extend(["--ro-bind", "/archives", "/packages"]);
+            concat!(
+                include_str!("rust/vendor.py"),
+                "\n",
+                include_str!("build.py")
+            )
+        } else {
+            include_str!("build.py")
+        };
+        #[rustfmt::skip]
+        expected.extend([
+            "--ro-bind", file.to_str().unwrap(), "/tools/bin/cargo",
+            "--remount-ro", "/", "--chdir", "/work",
+            "/usr/bin/python3", "-I", "-S", "-c", helper,
+        ]);
+        assert_eq!(&args[env..], expected);
     }
-    let limits = serde_json::json!(LIMITS).to_string();
-    let env = args.iter().position(|arg| *arg == "/usr/bin/env").unwrap();
-    // Every argument from the limits helper to the build is accounted for.
-    // Even an extra mount among otherwise correct mounts must fail.
-    #[rustfmt::skip]
-    assert_eq!(&args[env..], &[
-        "/usr/bin/env", "-i", "/usr/bin/python3", "-I", "-S", "-c",
-        include_str!("limits.py"), &limits,
-        "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user",
-        "--disable-userns", "--clearenv",
-        "--setenv", "PATH", "/tools/bin:/usr/bin",
-        "--setenv", "LANG", "C.UTF-8",
-        "--setenv", "HOME", "/tmp",
-        "--ro-bind", "/usr", "/usr",
-        "--symlink", "usr/bin", "/bin",
-        "--symlink", "usr/lib", "/lib",
-        "--symlink", "usr/lib64", "/lib64",
-        "--proc", "/proc", "--ro-bind", "/dev/null", "/proc/keys",
-        "--dev-bind", "/dev/null", "/dev/null",
-        "--size", "268435456", "--tmpfs", "/tmp",
-        "--ro-bind", "/fixture", "/work",
-        "--ro-bind", file.to_str().unwrap(), "/tools/bin/cargo",
-        "--remount-ro", "/", "--chdir", "/work",
-        "/usr/bin/python3", "-I", "-S", "-c", include_str!("build.py"),
-    ]);
 }

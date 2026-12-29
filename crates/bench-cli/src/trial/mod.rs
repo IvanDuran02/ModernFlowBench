@@ -21,6 +21,7 @@ use rusqlite::Connection;
 use sandbox::{Host, Spec, Stopped, Systemd};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::{self, DirBuilder, File},
     io::{self, Read, Write},
     os::unix::{fs::DirBuilderExt, net::UnixStream},
@@ -51,6 +52,8 @@ pub enum Error {
     Sandbox(&'static str),
     /// Nobody can tell whether this service has ended.
     Stuck(String),
+    /// The trial is recorded, but the broker could not end its approval.
+    Unrevoked,
     /// Another attempt took this turn.
     Stale,
     /// This permission belongs to another attempt, or the plan forbids it.
@@ -181,6 +184,15 @@ impl<'p> Runner<'p> {
             limits,
         };
         let run = Run::new(plan, setup)?;
+        // One arm must not fail halfway through the run because it has more.
+        let arms: BTreeSet<&str> = plan.schedule().iter().map(|cell| &*cell.arm_id).collect();
+        let fits = |arm: &str| {
+            let start = plan.start(arm);
+            start.is_some_and(|start| sandbox::memory(start, &run.setup().limits).is_some())
+        };
+        if !arms.into_iter().all(fits) {
+            return Err(Refusal::Config("limits").into());
+        }
         let objects = run.objects().clone().with_blob(worker);
         // This makes a new folder or fails, so nothing in it can be older.
         let made = DirBuilder::new().mode(0o700).create(dir);
@@ -232,7 +244,12 @@ impl<'p> Runner<'p> {
         if !is_at(self.lock.folder(), &self.dir) {
             return Err(Error::Storage);
         }
-        journal::open(&self.dir)
+        let db = journal::open(&self.dir)?;
+        // A file of another run can have the same name.
+        if journal::setup(&db)? != self.run.digest() {
+            return Err(Refusal::Mismatch.into());
+        }
+        Ok(db)
     }
 
     /// The next place in the schedule, or `None` after the last one.
@@ -360,7 +377,7 @@ impl<'p> Runner<'p> {
         report.duration_ms = u64::try_from(boot_ms() - began).ok();
         report.operations = journal::operations(&db, &turn.attempt)?;
         // No more requests, then no more processes, then the files.
-        drop(inference);
+        let revoked = inference.map(|own| own.broker.revoke(&own.lease));
         self.point("answered")?;
         let Stopped { proof, project } = room.stop()?;
         report.proof = proof;
@@ -369,7 +386,7 @@ impl<'p> Runner<'p> {
         match ended {
             Ok(answer) => {
                 report.answer = Some(answer);
-                match files::read(&project) {
+                match files::read(&project, &start.source) {
                     Ok(tree) => (report.end, left) = (End::Collected, Some(tree)),
                     Err(problem) => {
                         // Names of files can be anything, even commands for a terminal.
@@ -381,7 +398,11 @@ impl<'p> Runner<'p> {
             Err((end, detail)) => (report.end, report.detail) = (end, Some(detail)),
         }
         drop(project);
-        self.finish(report, left.as_ref())
+        let trial = self.finish(report, left.as_ref())?;
+        match revoked {
+            Some(Err(_)) => Err(Error::Unrevoked),
+            _ => Ok(trial),
+        }
     }
 
     /// Record how an attempt ended. Nothing of it runs any more.
@@ -508,11 +529,13 @@ impl Talk<'_> {
             request: Id::bind((number, input)),
             request_cap: to.request_cap,
         };
+        let (simulated, text) = (to.script)(input);
+        // That can take time. Nothing is sent once the trial has to end.
+        self.valid()?;
         // If this coordinator is lost, its successor still knows the request.
         let operation = request.operation();
         journal::operation(self.db, self.session, &operation.hex())
             .map_err(|error| (End::Interrupted, format!("{error:?}")))?;
-        let (simulated, text) = (to.script)(input);
         let result = to.broker.infer(&to.lease, request, simulated);
         // Only the journal of the broker knows whether anything was sent.
         let entry = to.broker.entry(operation);
@@ -546,16 +569,18 @@ impl Talk<'_> {
             let end = self.received[searched..].iter().position(|b| *b == b'\n');
             // An answer that comes too late does not count.
             self.valid()?;
-            if let Some(end) = end.map(|end| end + searched) {
+            let end = end.map(|end| end + searched);
+            let size = end.unwrap_or(self.received.len()) + 1;
+            if size > wire::MAX_FRAME {
+                return Err((End::Protocol, "a line is too long".into()));
+            }
+            if let Some(end) = end {
                 let rest = self.received.split_off(end + 1);
                 let mut line = std::mem::replace(&mut self.received, rest);
                 line.pop();
                 return Ok(line);
             }
             searched = self.received.len();
-            if searched >= wire::MAX_FRAME {
-                return Err((End::Protocol, "a line is too long".into()));
-            }
             match self.stream.read(&mut part) {
                 Ok(0) => return Err((End::Exited, "no answer".into())),
                 Ok(n) => self.received.extend(&part[..n]),

@@ -5,7 +5,10 @@ use super::{
     *,
 };
 use crate::broker::tests::Scratch;
-use modernflowbench_core::suite::fixture::{Fixture, locked, setup};
+use modernflowbench_core::suite::{
+    self,
+    fixture::{Fixture, locked, setup},
+};
 use serde_json::{Value, json};
 use std::{
     process::Command,
@@ -243,16 +246,61 @@ fn nobody_writes_after_the_end() {
             assert_eq!(stopped.proof, Proof::Emptied);
             let [one, two] = [(); 2].map(|()| {
                 sleep(Duration::from_millis(100));
-                files::read(&stopped.project).unwrap()
+                files::read(&stopped.project, &start.source).unwrap()
             });
             assert_eq!(one, two);
             assert_eq!(one.files().len(), start.source.files().len() + 10);
         }
-        let before = files::read(&project).unwrap();
+        let before = files::read(&project, &start.source).unwrap();
         sleep(Duration::from_millis(100));
-        assert_eq!(files::read(&project).unwrap(), before);
+        assert_eq!(files::read(&project, &start.source).unwrap(), before);
         assert_eq!(Systemd.clear(&name), Ok(Proof::Absent));
     }
+}
+
+/// The kernel does not count what the coordinator writes.
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn the_first_files_count_towards_the_memory() {
+    let body = r#"
+out, into = os.pipe()
+if os.fork() == 0:
+    data = []
+    while True:
+        data.append(bytes([1]) * (1 << 20))
+        os.write(into, b"x")
+os.wait()
+with open("reached", "w") as file:
+    file.write(str(len(os.read(out, 1 << 10))))
+send(answer="done")
+time.sleep(60)
+"#;
+    let reached = |megabytes: usize| {
+        let file = suite::File::new(false, &vec![1; 10 << 20]);
+        let files = (0..megabytes / 10).map(|n| (format!("n{n}"), file.clone()));
+        let start = suite::Start {
+            source: Tree::new(files.collect()).unwrap(),
+            home: Tree::default(),
+        };
+        let mut limits = setup().limits;
+        limits.memory_bytes = 96 << 20;
+        let name = service(&format!("{megabytes:032x}"));
+        let room = Systemd.open(&Spec {
+            name: &name,
+            worker: &worker(body),
+            start: &start,
+            limits: &limits,
+            seconds: 60,
+        });
+        let room = room.unwrap();
+        start_talking(&*room, &name);
+        let left = files::read(&room.stop().unwrap().project, &start.source).unwrap();
+        let text = std::str::from_utf8(left.files()["reached"].bytes()).unwrap();
+        text.parse::<usize>().unwrap()
+    };
+    let [without, with] = [0, 50].map(reached);
+    assert!(without < 96 && with < 46, "{without} {with}");
+    assert!((45..=55).contains(&(without - with)), "{without} {with}");
 }
 
 /// `trial_of` checks that the service is gone each time.
@@ -476,5 +524,11 @@ fn a_sandbox_without_a_coordinator_ends_in_time() {
     }
     // The files are still there for whoever holds them.
     let stopped = room.stop().unwrap();
-    assert!(files::read(&stopped.project).unwrap().files().len() > 10);
+    assert!(
+        files::read(&stopped.project, &Tree::default())
+            .unwrap()
+            .files()
+            .len()
+            > 10
+    );
 }

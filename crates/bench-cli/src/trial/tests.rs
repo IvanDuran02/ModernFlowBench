@@ -48,6 +48,12 @@ impl Inside {
     fn answer(&mut self) {
         self.send("answer", &json!("done"));
     }
+    /// An answer with spaces up to this length.
+    fn padded(&mut self, length: usize) {
+        let line = json!({"version":2,"session":self.session,"answer":"done"});
+        let spaces = " ".repeat(length - 1 - line.to_string().len());
+        self.write(format!("{line}{spaces}\n").as_bytes());
+    }
     /// Ask for inference and return what came back, if anything did.
     fn ask(&mut self, id: u64) -> Option<Value> {
         self.send("infer", &json!({"id":id,"input":"question"}));
@@ -216,7 +222,8 @@ fn every_place_is_used_once_and_in_order() {
     let tasks = Arc::new(Mutex::new(Vec::new()));
     let seen = tasks.clone();
     let fake = Fake::new(move |inside, task| {
-        let list = |folder: &Path| files::read(&File::open(folder).unwrap()).unwrap();
+        let list =
+            |folder: &Path| files::read(&File::open(folder).unwrap(), &Tree::default()).unwrap();
         let (project, home) = (list(&inside.project), list(&inside.home));
         seen.lock().unwrap().push((task.clone(), project, home));
         fs::write(inside.project.join("new"), "text").unwrap();
@@ -471,7 +478,7 @@ fn the_journal_refuses_a_second_launch() {
 fn every_end_has_its_own_name() {
     let plan = locked();
     type Case<'a> = (&'a str, fn(&mut Inside), End, &'a str);
-    let table: [Case; 11] = [
+    let table: [Case; 13] = [
         ("silent exit", |_| (), End::Exited, "no answer"),
         (
             "half a line",
@@ -505,6 +512,18 @@ fn every_end_has_its_own_name() {
             |inside| inside.write(&vec![b' '; wire::MAX_FRAME + 1]),
             End::Protocol,
             "a line is too long",
+        ),
+        (
+            "a line that is one byte too long",
+            |inside| inside.padded(wire::MAX_FRAME + 1),
+            End::Protocol,
+            "a line is too long",
+        ),
+        (
+            "the longest line",
+            |inside| inside.padded(wire::MAX_FRAME),
+            End::Collected,
+            "",
         ),
         (
             "inference without approval",
@@ -576,11 +595,20 @@ fn an_edit_that_does_not_fit_the_project_is_unusable() {
     let plan = locked();
     let fake = Fake::new(|inside, _| {
         let project = File::open(&inside.project).unwrap();
-        let used = files::read(&project).unwrap().files().len();
+        let used = files::read(&project, &Tree::default())
+            .unwrap()
+            .files()
+            .len();
         for n in used..MAX_FILES {
             File::create(inside.project.join(format!("n{n}"))).unwrap();
         }
-        assert_eq!(files::read(&project).unwrap().files().len(), MAX_FILES);
+        assert_eq!(
+            files::read(&project, &Tree::default())
+                .unwrap()
+                .files()
+                .len(),
+            MAX_FILES
+        );
         inside.answer();
     });
     let trial = run_next(&mut fake.create(&plan).unwrap()).unwrap();
@@ -679,13 +707,123 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
     assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
 }
 
+/// The time of a trial can end while a request is prepared.
+#[test]
+fn nothing_is_sent_after_the_end() {
+    let (plan, cancel) = (hasty(), never());
+    for end in [End::Timeout, End::Cancelled] {
+        let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
+        let mut runner = fake.create(&plan).unwrap();
+        let account = Account::new(1, 1);
+        let turn = runner.turn().unwrap().unwrap();
+        let mut script = |_: &str| {
+            match end {
+                End::Timeout => sleep(Duration::from_millis(1100)),
+                _ => cancel.store(true, Ordering::Relaxed),
+            }
+            (demand(), "text".to_owned())
+        };
+        let inference = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(inference), &cancel).unwrap();
+        assert_eq!(trial.report().end, end);
+        assert!(trial.report().operations.is_empty());
+        assert_eq!(account.broker.calls(), Ok(0));
+    }
+}
+
+#[test]
+fn an_approval_that_does_not_end_is_reported() {
+    let plan = locked();
+    let fake = Fake::new(|inside, _| inside.answer());
+    let mut runner = fake.create(&plan).unwrap();
+    let account = Account::new(1, 1);
+    let turn = runner.turn().unwrap().unwrap();
+    let mut script = unused;
+    let inference = account.inference(&turn, &mut script).unwrap();
+    let journal = Connection::open(account.scratch.0.join("runner.sqlite3")).unwrap();
+    let broken = "CREATE TRIGGER broken BEFORE UPDATE ON lease
+        BEGIN SELECT RAISE(ABORT,'broken'); END";
+    journal.execute(broken, []).unwrap();
+    let failed = runner.run(turn, Some(inference), &never()).err();
+    assert_eq!(failed, Some(Error::Unrevoked));
+    // The trial itself went well.
+    let receipt = &runner.receipts().unwrap()[0];
+    assert_eq!(runner.trial(receipt).unwrap().report().end, End::Collected);
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+}
+
+/// Another run can have the same plan, worker and limits.
+#[test]
+fn a_journal_belongs_to_one_run() {
+    let plan = locked();
+    let [ours, theirs] = [(); 2].map(|()| Fake::new(|inside, _| inside.answer()));
+    let mut runner = ours.create(&plan).unwrap();
+    let mut stamp = setup().stamp;
+    stamp.created_ms += 1;
+    let host = Box::new(theirs.clone());
+    let limits = setup().limits;
+    drop(Runner::create_on(host, &theirs.dir(), &plan, stamp, WORKER, limits).unwrap());
+    let turn = runner.turn().unwrap().unwrap();
+    let [from, to] = [&theirs, &ours].map(|fake| fake.dir().join("run.sqlite3"));
+    fs::copy(from, to).unwrap();
+    let mismatch = Some(Error::Refused(Refusal::Mismatch));
+    assert_eq!(runner.receipts().err(), mismatch);
+    assert_eq!(runner.run(turn, None, &never()).err(), mismatch);
+    assert_eq!(ours.events(), Vec::<String>::new());
+}
+
+/// The coordinator writes the files of an arm, so they are taken off the limit
+/// for the rest. No run starts if one of its arms does not fit.
+#[test]
+fn the_files_of_every_arm_fit_and_count() {
+    let plan = locked();
+    let limits = setup().limits;
+    let page = rustix::param::page_size() as u64;
+    let file = |len: usize| modernflowbench_core::suite::File::new(false, &vec![b'x'; len]);
+    let tree = |rows: &[(&str, usize)]| {
+        let rows = rows.iter().map(|(path, len)| ((*path).into(), file(*len)));
+        Tree::new(rows.collect()).unwrap()
+    };
+    let start = modernflowbench_core::suite::Start {
+        source: tree(&[("a", 1), ("b/c", page as usize + 1), ("b/empty", 0)]),
+        home: tree(&[("d", page as usize)]),
+    };
+    let with = |project, home, memory| {
+        let limits = Limits {
+            memory_bytes: memory,
+            project_bytes: project,
+            home_bytes: home,
+            ..limits.clone()
+        };
+        sandbox::memory(&start, &limits)
+    };
+    // Three pages, one page, and five files and folders.
+    let used = 4 * page + 5 * 1024;
+    assert_eq!(with(3 * page, page, used + 7), Some(7));
+    assert_eq!(with(3 * page, page, used), None);
+    assert_eq!(with(3 * page - 1, page, 1 << 30), None);
+    assert_eq!(with(3 * page, page - 1, 1 << 30), None);
+
+    let fake = Fake::new(|_, _| ());
+    // The smallest arm fits into this, but no larger one.
+    let arms = plan.schedule().iter().map(|cell| &*cell.arm_id);
+    let sizes = arms.map(|arm| plan.start(arm).unwrap().source.files().len() as u64);
+    let tight = Limits {
+        project_bytes: sizes.min().unwrap() * page,
+        ..limits.clone()
+    };
+    let refused = fake.create_with(&plan, WORKER, tight).err();
+    assert_eq!(refused, Some(Refusal::Config("limits").into()));
+    assert!(!fake.dir().exists());
+}
+
 /// A synthetic subscription that may use so many units in total.
 pub(super) struct Account {
     broker: Broker,
     limit: i64,
     /// Of these, one attempt gets so many.
     each: i64,
-    _scratch: Scratch,
+    scratch: Scratch,
 }
 
 fn id(n: u8) -> Id {
@@ -738,7 +876,7 @@ impl Account {
             broker,
             limit,
             each,
-            _scratch: scratch,
+            scratch,
         }
     }
     fn lease(&self, scope: Scope) -> broker::Result<broker::Lease> {
@@ -936,7 +1074,7 @@ fn a_request_needs_a_journal() {
     let mut runner = fake.create(&plan).unwrap();
     let account = Account::new(1, 1);
     let turn = runner.turn().unwrap().unwrap();
-    let mut script = unused;
+    let mut script = |_: &str| (demand(), "text".into());
     let inference = account.inference(&turn, &mut script).unwrap();
     let trial = runner.run(turn, Some(inference), &never()).unwrap();
     assert_eq!(trial.report().end, End::Interrupted);

@@ -144,10 +144,12 @@ fn executable_v2_is_closed() {
     ] {
         assert_eq!(read(&line), None, "{line}");
     }
-    assert_eq!(
-        message(SESSION, b"{\"version\":2,\"answer\":\"\xff\"}"),
-        None
-    );
+    // Nothing is wrong with this one except for a single byte.
+    let (before, after) = fourth.trim_end().split_once("done").unwrap();
+    for (byte, valid) in [(b'x', true), (b'\xff', false)] {
+        let line = [before.as_bytes(), &[byte], after.as_bytes()].concat();
+        assert_eq!(message(SESSION, &line).is_some(), valid);
+    }
 
     for wrong in ["", "a\0b"] {
         assert_eq!(task(SESSION, None, wrong), None);

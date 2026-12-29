@@ -25,7 +25,7 @@ Every place is used once and in order. The code checks this, and so does the dat
 | Files | The project in `/work`, the files of the arm in `/home` and an empty `/tmp`. All three stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, read-only. |
 | Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, and no variable except `HOME`, `LANG`, `PATH` and what a shell adds. |
 | Rights | No capabilities, no new user namespaces, and no access to processes outside. |
-| Limits | Memory including all files, size of each folder, processor time, processes and time. The same for all trials of a run. |
+| Limits | Memory including all files, size of each folder, processor time, processes and time. The same for all trials of a run. The files that an arm starts with are taken off the memory limit in full, even if the worker deletes them. |
 
 The worker runs its own tools inside the sandbox. It cannot ask the coordinator to run, read or fetch anything. The sandbox does not use the `copies` folder of the suite store, which stays for sandboxes with a disk of their own.
 
@@ -34,8 +34,8 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | End | Meaning | Phase |
 | --- | --- | --- |
 | `collected` | An answer in time, and files that can be compared. | `collected` |
-| `unusable` | An answer, but a file is not a plain file with a [valid path](suite.md#when-something-is-refused), or there are too many files or bytes. | `failed` |
-| `exited` | No answer. The worker ended, or closed its output. | `failed` |
+| `unusable` | An answer, but a file is not a plain file with a [valid path](suite.md#when-something-is-refused), or there are too many files or bytes. A worker can add 50,000 files and folders, and the [size limits](suite.md#limits) of a project apply to the result. | `failed` |
+| `exited` | No answer. The worker ended, or closed both its input and its output. If it closes only one of them, the coordinator waits until the deadline. | `failed` |
 | `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow. | `failed` |
 | `refused` | Inference without approval, beyond it or after it. Nothing is open at the provider. | `failed` |
 | `timeout` | No answer before the deadline of the plan. It starts with the launch and includes the time that inference takes. | `failed` |
@@ -88,14 +88,15 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 
 | Refusal | Next step |
 | --- | --- |
-| `Refused` | See the [reasons of the planner](suite.md#when-something-is-refused). `Limit("worker")` means an empty worker file or one above 16 MiB. `Config("limits")` means a limit below 1. `Mismatch` while opening means another plan, or changed records. |
+| `Refused` | See the [reasons of the planner](suite.md#when-something-is-refused). `Limit("worker")` means an empty worker file or one above 16 MiB. `Config("limits")` means a limit below 1, or one that is too small for the files of some arm. `Mismatch` means another plan, or a journal or records that do not belong to this run. |
 | `Storage` | The folder or journal is missing, damaged, moved, linked or open to other users, or the disk is full. Put the folder back where it was, or restore a complete copy. |
 | `Exists` | There is something at this path. Open it if it is a run, or choose another path. |
 | `Version` | Another build started this run, with another journal or sandbox. Finish it with that build, or start a new run. |
 | `Busy` | Another process has this run open. |
 | `Space` | Free at least 128 MiB where the run is stored. |
-| `Sandbox` | The sandbox failed before the launch, so the place is still free. `needs systemd` means that `systemd-run` or `systemctl` is missing. `did not start` can mean that Bubblewrap or user namespaces are missing, or that the memory limit is too low. `is too small for the files` means that the project or home limit is. |
+| `Sandbox` | The sandbox failed before the launch, so the place is still free. `needs systemd` means that `systemd-run` or `systemctl` is missing. `did not start` can mean that Bubblewrap or user namespaces are missing, or that the memory limit is too low. |
 | `Stuck` | Look at the named service with `systemctl --user status`. End it, then open the run again. |
+| `Unrevoked` | The trial is recorded, but the broker could not end its approval. Check the folder and disk of the broker. Until this works or the approval expires, its allowance is not free. |
 | `Stale` | Another attempt took this place. Ask for a new turn. |
 | `Scope` | The approval belongs to another attempt, plan or worker, or the route costs money. Approve the scope of this turn. |
 
@@ -113,14 +114,14 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 | `trial-1` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |
 | | `end`, `detail` | [How it ended](#how-a-trial-ends), and a text for people or `null`. The text can contain names that the worker chose. |
 | | `duration_ms` | From the launch to the end of the conversation, in milliseconds. `null` if nobody measured it. |
-| | `operations` | Requests that the broker got, in order. Its journal knows which of them were sent. After a crash, look for unsettled requests there. |
+| | `operations` | Requests, in order. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |
 | | `answer_digest`, `edit_digest` | The bytes of the answer and the `edit-1` document. `null` if there is none. |
 | | `proof` | Why nothing runs any more. `emptied` if the control group was killed and is empty or gone, `absent` if the service manager does not know the service, `restarted` if the computer has started again since. |
 | | `protected`, `managed` | Changed paths of each kind. |
 | | `marked` | A path with a grader marker, `answer` for the answer, or `null`. |
 | `edit-1` | `files` | Per changed path the executable flag and content digest, or `null` if it was deleted. |
 
-A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder.
+A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
 
 ## Limits
 

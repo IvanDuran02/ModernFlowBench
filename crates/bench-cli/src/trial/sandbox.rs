@@ -1,11 +1,15 @@
 //! A disposable place for one worker: a transient systemd service with
 //! Bubblewrap in it. Its files stay in memory. It has no network, and the only
 //! handle that leads out is the socket to the coordinator.
-use super::{Error, Result, files::path, wire::ARGUMENT};
+use super::{
+    Error, Result,
+    files::{entries, path},
+    wire::ARGUMENT,
+};
 use crate::suite::write;
 use modernflowbench_core::{
     inventory::digest,
-    suite::{Limits, Proof, Start},
+    suite::{Limits, Proof, Start, Tree},
 };
 use rustix::{
     fs::{MemfdFlags, memfd_create},
@@ -78,6 +82,28 @@ const START: &str =
     "cd / && exec 3>&2 2>/dev/null 4<\"$1\" && shift && exec /usr/bin/env -i \"$@\"";
 /// The worker takes the place of this shell when the first line arrives.
 const WAIT: &str = "echo ready && read -r _ && exec \"$@\"";
+
+/// Space that the contents of these files take in a folder in memory.
+fn space(tree: &Tree) -> u64 {
+    let page = rustix::param::page_size() as u64;
+    let files = tree.files().values();
+    files
+        .map(|file| (file.bytes().len() as u64).next_multiple_of(page))
+        .sum()
+}
+
+/// The limit for the kernel. The coordinator writes the files of the arm, so
+/// the kernel does not count them towards the sandbox. `None` if they do not
+/// fit into the limits.
+pub(super) fn memory(start: &Start, limits: &Limits) -> Option<u64> {
+    let (project, home) = (space(&start.source), space(&start.home));
+    let entries = entries(&start.source) + entries(&start.home);
+    // Every file and folder needs about this much on its own.
+    let files = project + home + 1024 * entries as u64;
+    let fits = project <= limits.project_bytes && home <= limits.home_bytes;
+    let left = limits.memory_bytes.checked_sub(files);
+    left.filter(|left| fits && *left > 0)
+}
 
 fn arguments(name: &str, worker: &str, limits: &Limits, seconds: u64) -> Vec<String> {
     let text = |rows: &[&str]| rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>();
@@ -201,12 +227,15 @@ impl Host for Systemd {
         let handle = format!("/proc/{}/fd/{}", std::process::id(), worker.as_raw_fd());
         let (stream, inside) = UnixStream::pair()?;
         let (status, report) = UnixStream::pair()?;
+        let mut limits = spec.limits.clone();
+        let memory = memory(spec.start, spec.limits);
+        limits.memory_bytes = memory.ok_or(Error::Sandbox("is too small for the files"))?;
         for socket in [&stream, &status] {
             socket.set_read_timeout(Some(TICK))?;
             socket.set_write_timeout(Some(TICK))?;
         }
         let client = Self::command("/usr/bin/systemd-run")
-            .args(arguments(spec.name, &handle, spec.limits, spec.seconds))
+            .args(arguments(spec.name, &handle, &limits, spec.seconds))
             .stdin(Stdio::from(OwnedFd::from(inside.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(inside)))
             .stderr(Stdio::from(OwnedFd::from(report)))
@@ -274,7 +303,7 @@ fn enter(spec: &Spec<'_>, stream: &UnixStream, status: &UnixStream) -> Result<(G
         return Err(Error::Sandbox("is not the one that started"));
     }
     for (folder, files) in [(&project, &spec.start.source), (&home, &spec.start.home)] {
-        write(&path(folder), files).map_err(|_| Error::Sandbox("is too small for the files"))?;
+        write(&path(folder), files).map_err(|_| Error::Sandbox("did not take the files"))?;
     }
     Ok((opened, project))
 }

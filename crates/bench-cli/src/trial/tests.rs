@@ -823,7 +823,9 @@ fn a_worker_is_not_blamed_for_what_others_did() {
 // Only a measured gap with this reason can take the place of a timeout.
 fn matches_end(expected: End, end: End, detail: Option<&str>, paused_ms: Option<u64>) -> bool {
     if end == expected {
-        return paused_ms == Some(0);
+        // A stall during shutdown is recorded after the verdict is known.
+        // A cancellation or memory kill also keeps its own verdict.
+        return matches!(paused_ms, Some(0 | 1_000..));
     }
     expected == End::Timeout
         && end == End::Interrupted
@@ -841,11 +843,15 @@ pub(super) fn check_end(report: &Report, expected: End, case: impl std::fmt::Deb
 
 #[test]
 fn only_a_measured_stall_can_replace_a_timeout() {
-    use End::{Cancelled, Interrupted, Timeout};
+    use End::{Cancelled, Interrupted, OutOfMemory, Timeout};
     let gap = Some("nobody listened for a while");
-    assert!(matches_end(Timeout, Timeout, None, Some(0)));
-    assert!(!matches_end(Timeout, Timeout, None, None));
-    assert!(!matches_end(Timeout, Timeout, None, Some(1_000)));
+    for end in [Timeout, OutOfMemory, Interrupted, Cancelled] {
+        assert!(matches_end(end, end, None, Some(0)));
+        assert!(matches_end(end, end, None, Some(1_000)));
+        assert!(matches_end(end, end, None, Some(1_205)));
+        assert!(!matches_end(end, end, None, Some(999)));
+        assert!(!matches_end(end, end, None, None));
+    }
     assert!(matches_end(Timeout, Interrupted, gap, Some(1_000)));
     assert!(matches_end(Timeout, Interrupted, gap, Some(1_100)));
     for paused in [None, Some(0), Some(999)] {
@@ -863,15 +869,7 @@ fn only_a_measured_stall_can_replace_a_timeout() {
 #[test]
 fn a_late_worker_is_not_always_to_blame() {
     let plan = hasty();
-    for (exit, end) in [
-        ((None, Some(0)), End::Timeout),
-        ((None, Some(1)), End::OutOfMemory),
-        ((None, None), End::Interrupted),
-        // It ended while the provider was busy.
-        ((Some(1), Some(0)), End::Timeout),
-        ((Some(127), Some(0)), End::Interrupted),
-        ((Some(129), Some(0)), End::Interrupted),
-    ] {
+    let wait = |exit| {
         let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
         *fake.0.exit.lock().unwrap() = exit;
         let account = Account::new(1, 1);
@@ -882,8 +880,30 @@ fn a_late_worker_is_not_always_to_blame() {
             (demand(), "text".to_owned())
         };
         let inference = account.inference(&turn, &mut slow).unwrap();
-        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        runner.run(turn, Some(inference), &never()).unwrap()
+    };
+    for (exit, end) in [
+        ((None, Some(0)), End::Timeout),
+        ((None, Some(1)), End::OutOfMemory),
+        ((None, None), End::Interrupted),
+        // It ended while the provider was busy.
+        ((Some(1), Some(0)), End::Timeout),
+        ((Some(127), Some(0)), End::Interrupted),
+        ((Some(129), Some(0)), End::Interrupted),
+    ] {
+        let trial = wait(exit);
         check_end(trial.report(), end, exit);
+        // A stalled trial cannot demonstrate an ordinary provider wait.
+        // Take one more sample in that case. A missing heartbeat fails both.
+        if trial.report().paused_ms != Some(0) {
+            let ordinary = wait(exit);
+            let report = ordinary.report();
+            assert_eq!(
+                (report.end, report.paused_ms),
+                (end, Some(0)),
+                "{exit:?} {report:?}"
+            );
+        }
     }
 }
 

@@ -58,13 +58,15 @@ A push to a pull request cancels any older CI run for that same pull request. Ru
 
 ### Linux labs
 
-[Linux labs](.github/workflows/labs.yml) runs daily and on manual dispatch from `main` on a fresh Ubuntu 26.04 runner. It has read-only repository access, uses no secrets and runs separately from pull requests. Check the [latest results](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/labs.yml) or the Linux labs badge in the README.
+[Linux labs](.github/workflows/labs.yml) runs daily at 04:27 UTC and on manual dispatch from `main` on a fresh Ubuntu 26.04 runner. It has read-only repository access, uses no secrets and runs separately from pull requests. Check the [latest results](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/labs.yml) or the Linux labs badge in the README.
 
 Run `bash scripts/lab/linux.sh` only in a trusted checkout on a disposable x86-64 Linux host. It runs the real sandbox, broker, supervisor build, isolated grading, scripted pilots and most [admission tests](docs/admission.md#reproduce) in release mode. They intentionally trigger memory and task limits and kill disposable processes. Each memory measurement starts a fresh test process. A failed group or a filter that matches no tests fails the run.
 
 The labs need the [sandbox requirements](docs/trials.md#requirements), local storage in `/var/tmp`, cgroup v2 with peak counters, GCC 15 or newer, and system Python with SQLite and venv. The Ubuntu runner provides all of this without extra packages. It had GCC 15.2.0, systemd 259 and Bubblewrap 0.11.1 when this was written. Each run prints its versions.
 
-These labs cannot run on the hosted machine. The browser test runs in ordinary CI.
+The browser test runs in ordinary CI. The admission lab starts `crash_child` from `real_crashes`.
+
+The tests below need a different host. Commits `1e8cf03` and `e97b814` are on [PR #38](https://github.com/IvanDuran02/ModernFlowBench/pull/38).
 
 | Test | Why not | Where to run it | Last successful run (UTC) |
 | --- | --- | --- | --- |
@@ -74,7 +76,7 @@ These labs cannot run on the hosted machine. The browser test runs in ordinary C
 | `supervisor::tests::vm_resource_probes` and `supervisor::tests::vm_outlives_controller_then_expires` | Need KVM, one exact kernel and pinned archives | [VM lab](docs/vm-lab.md#reproduce-on-a-dedicated-host) | Arch Linux, 2026-12-29, `bc8097c` |
 | `supervisor::tests::stack_isolation_cold_and_warm` | Needs the same host and the pinned stack guest | [Environment lab](docs/environment-lab.md#reproduce) | Arch Linux, 2026-12-29, `bc8097c` |
 
-To switch a lab on, add it to [linux.sh](scripts/lab/linux.sh) or remove its `--skip` there, update the expected list in [check-linux-labs.py](scripts/check-linux-labs.py) and delete its row here. `./setup` fails if only one of the two files changes.
+To switch a lab on, add it to [linux.sh](scripts/lab/linux.sh) or remove its `--skip` there, update the expected list in [check-linux-labs.py](scripts/check-linux-labs.py) and delete its row here. `./setup` lists the ignored tests without running them and fails if any are missing from both CI and this table.
 
 Before a release, run the manual tests above on a suitable host and update the date and commit.
 

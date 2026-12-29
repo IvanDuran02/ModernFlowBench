@@ -1264,6 +1264,18 @@ CASES = [
     ("cli", "verifier/sandbox.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
     ("cli", "supervisor/lab.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
     ("cli", "broker/tests.rs", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("cli", "admission/worker.rs", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("cli", "trial/sandbox.rs", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("cli", "trial/sandbox.rs", '"--symlink", target, link', '"--symlink", link, target', "check-linux-labs.py"),
+    ("repo", "scripts/lab/pilot-library.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "27 4 * * *", "27 4 * * 1", "check-linux-labs.py"),
+    ("cli", "tests.rs", "fn offline_replay()", "#[ignore]\nfn offline_replay()", "check-linux-labs.py"),
+    ("core", "lib.rs", "pub mod suite;",
+     "pub mod suite;\n#[cfg(test)] mod trial { mod lab { #[test] #[ignore] fn missing() {} } }",
+     "check-linux-labs.py"),
+    ("repo", "CONTRIBUTING.md", "supervisor::tests::stack_isolation_cold_and_warm", "stale", "check-linux-labs.py"),
+    ("cli", "admission/worker.rs", '"admission::worker::tests::crash_child"', '"missing"', "check-linux-labs.py"),
+    ("repo", ".github/workflows/ci.yml", "render::instrumented_hostile_report", "missing", "check-linux-labs.py"),
     ("repo", "scripts/lab/probe-codex.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
     ("repo", ".github/workflows/labs.yml", "workflow_dispatch:", "pull_request:", "check-linux-labs.py"),
     ("repo", ".github/workflows/labs.yml", "refs/heads/main", "refs/heads/other", "check-linux-labs.py"),
@@ -1682,7 +1694,7 @@ def prepare(base):
     """Copy the sources and require that every test passes without a mistake."""
     base.mkdir()
     (base / "tmp").mkdir(mode=0o700)
-    for filename in ["Cargo.toml", "Cargo.lock"]:
+    for filename in ["Cargo.toml", "Cargo.lock", "CONTRIBUTING.md"]:
         shutil.copy(ROOT / filename, base)
     for folder in ["crates", "plan", "scripts", ".github"]:
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)

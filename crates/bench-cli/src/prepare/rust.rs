@@ -104,13 +104,13 @@ pub(super) fn with_support(
 // GCC can load a non-executable plugin from its program search path.
 // Neither -print-file-name nor -print-prog-name covers that case.
 pub(super) fn linker_plugin(search: &str) -> Option<PathBuf> {
-    ["programs:", "libraries:"].into_iter().find_map(|kind| {
-        let dirs = search.lines().find_map(|line| line.strip_prefix(kind))?;
-        std::env::split_paths(dirs.trim_start().trim_start_matches('='))
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(PLUGIN))
-            .find(|file| file.is_file())
-    })
+    let dirs = search
+        .lines()
+        .find_map(|line| line.strip_prefix("programs:"))?;
+    std::env::split_paths(dirs.trim_start().trim_start_matches('='))
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(PLUGIN))
+        .find(|file| file.is_file())
 }
 
 pub(super) fn gcc_support(compiler: &str, name: &str) -> Result<String> {

@@ -122,7 +122,7 @@ fn gcc_plugin_can_be_non_executable_and_separate_from_libraries() {
     let helper = programs.join("liblto_plugin.so");
     assert_eq!(rust::linker_plugin(&search), None);
     fs::write(&library, b"library").unwrap();
-    assert_eq!(rust::linker_plugin(&search), Some(library.clone()));
+    assert_eq!(rust::linker_plugin(&search), None);
     fs::write(&helper, b"helper").unwrap();
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(rust::linker_plugin(&search), Some(helper.clone()));
@@ -593,45 +593,32 @@ fn launch_only_uses_the_confined_helper() {
         "SystemCallFilter=~@keyring",
         "SystemCallErrorNumber=EPERM",
         "SystemCallArchitectures=native",
-        "--die-with-parent",
-        "--new-session",
-        "--unshare-all",
-        "--unshare-user",
-        "--disable-userns",
-        "--clearenv",
     ] {
         assert!(args.contains(&value), "{value}");
     }
     let limits = serde_json::json!(LIMITS).to_string();
-    for row in [
-        &[
-            "/usr/bin/env",
-            "-i",
-            "/usr/bin/python3",
-            "-I",
-            "-S",
-            "-c",
-            include_str!("limits.py"),
-            &limits,
-            "--die-with-parent",
-        ][..],
-        &["--setenv", "PATH", "/tools/bin:/usr/bin"],
-        &["--setenv", "HOME", "/tmp"],
-        &["--proc", "/proc", "--ro-bind", "/dev/null", "/proc/keys"],
-        &["--dev-bind", "/dev/null", "/dev/null"],
-        &["--ro-bind", "/usr", "/usr"],
-        &["--ro-bind", "/fixture", "/work"],
-        &["--ro-bind", file.to_str().unwrap(), "/tools/bin/cargo"],
-        &["--size", "268435456", "--tmpfs", "/tmp"],
-        &["--remount-ro", "/", "--chdir", "/work"],
-        &[
-            "/usr/bin/python3",
-            "-I",
-            "-S",
-            "-c",
-            include_str!("build.py"),
-        ],
-    ] {
-        assert!(args.windows(row.len()).any(|window| window == row));
-    }
+    let env = args.iter().position(|arg| *arg == "/usr/bin/env").unwrap();
+    // Every argument from the limits helper to the build is accounted for.
+    // Even an extra mount among otherwise correct mounts must fail.
+    #[rustfmt::skip]
+    assert_eq!(&args[env..], &[
+        "/usr/bin/env", "-i", "/usr/bin/python3", "-I", "-S", "-c",
+        include_str!("limits.py"), &limits,
+        "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user",
+        "--disable-userns", "--clearenv",
+        "--setenv", "PATH", "/tools/bin:/usr/bin",
+        "--setenv", "LANG", "C.UTF-8",
+        "--setenv", "HOME", "/tmp",
+        "--ro-bind", "/usr", "/usr",
+        "--symlink", "usr/bin", "/bin",
+        "--symlink", "usr/lib", "/lib",
+        "--symlink", "usr/lib64", "/lib64",
+        "--proc", "/proc", "--ro-bind", "/dev/null", "/proc/keys",
+        "--dev-bind", "/dev/null", "/dev/null",
+        "--size", "268435456", "--tmpfs", "/tmp",
+        "--ro-bind", "/fixture", "/work",
+        "--ro-bind", file.to_str().unwrap(), "/tools/bin/cargo",
+        "--remount-ro", "/", "--chdir", "/work",
+        "/usr/bin/python3", "-I", "-S", "-c", include_str!("build.py"),
+    ]);
 }

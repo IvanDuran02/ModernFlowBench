@@ -19,7 +19,7 @@ The user service manager stops the whole group after 30 seconds and the client g
 
 The [Rust description](../crates/bench-cli/src/prepare/rust.rs) selects Cargo and rustc, compiler libraries, host target libraries, linker helpers, the system linker, GCC and selected support files. The controller resolves the full `/usr/bin/cc` link chain on the host. The final file must be under `/usr`. The recipe passes that same pinned file to Cargo, so GCC can find its plugin without exposing the system's `/etc/alternatives` directory.
 
-GCC can keep `liblto_plugin.so` with its helper programs or with its libraries. The controller reads the selected compiler's `-print-search-dirs` output and looks for the plugin in the program directories first, then the library directories. The plugin only needs to be readable. An ordinary test checks all six support files when `/usr/bin/gcc` is installed.
+The controller looks for `liblto_plugin.so` in the program directories listed by the selected GCC's `-print-search-dirs`. A copy only in the library search path cannot supply the linker plugin. The plugin only needs to be readable. An ordinary test checks all six support files when `/usr/bin/gcc` is installed.
 
 The [launcher](../crates/bench-cli/src/prepare/linux.rs) also uses pinned system tools, the loader and selected runtime libraries. See `tools` for the exact list. All other files under `/usr` remain visible and unpinned, including additional programs, Python modules and shared libraries. The kernel and service manager are trusted.
 

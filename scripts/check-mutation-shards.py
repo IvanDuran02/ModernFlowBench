@@ -20,6 +20,28 @@ completed = runner["completed"]
 verify = runner["verify_shards"]
 
 
+def check_failures():
+    def caught(output, code=101, test="parent"):
+        return runner["caught_failure"](subprocess.CompletedProcess([], code, output), test)
+
+    status = "test admission::tests::parent ... FAILED\n"
+    split = "test admission::tests::parent ... thread 'child' panicked\nFAILED\n"
+    failures = "\nfailures:\n    admission::tests::parent\n\ntest result: FAILED. 0 passed; 1 failed\n"
+    assert caught(status + failures), "ordinary Rust failure"
+    assert caught(split + failures), "child output can split the status line"
+    assert not caught(status + failures, code=0), "require a nonzero exit"
+    assert not caught("error: could not compile"), "build failure"
+    assert not caught("running 0 tests\n\ntest result: ok. 0 passed"), "no matching tests"
+    assert not caught("test tests::parent ... FAILED\n\ntest result: FAILED."), "no final failure list"
+    assert not caught(status + failures + "\ntest result: ok. 1 passed"), "child failure only"
+    assert not caught(status + failures + failures.replace("parent", "parent_child")), "wrong parent"
+    assert caught(failures, test="memory.rs"), "integration test binary"
+    assert caught("\nAssertionError: incorrect result", test="check.py"), "Python failure"
+
+
+check_failures()
+
+
 def rejected(check, *args):
     try:
         check(*args)

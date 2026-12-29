@@ -1141,6 +1141,17 @@ CASES = [
     ("cli", "trial/wire.rs", "shape.is_object() &&", "", "executable_v2_is_closed"),
     ("core", "suite/run.rs", "if !quota || !sizes.iter().chain(&others).all(useful)", "if false", "a_report_has_to_be_consistent"),
     # Split literals keep each mutation target unique in this file.
+    ("repo", "scripts/check-mutations.py", "if result." "returncode == 0:", "if False:",
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'summary.startswith(' '"FAILED.")', 'True',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'name.rsplit("::", ' '1)[-1] == test', 'test in name',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", "if not header " "or not summary.", "if not summary.",
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", "for name in " "failures.split())",
+     'for name in ' 'failures.split()) and " ... FAILED" in output',
+     "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", "indices[shard - 1" "::len(SHARDS)]", "indices[shard::len(SHARDS)]",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'jobs["result"] ' '!= "success"', "False",
@@ -1586,6 +1597,23 @@ def prepare(base):
             raise RuntimeError(baseline.stdout)
 
 
+def caught_failure(result, test):
+    if result.returncode == 0:
+        return False
+    if test.endswith(".py"):
+        return "\nAssertionError: " in result.stdout
+
+    # A child can write between a test's name and its status. Use libtest's
+    # final list instead, after the parent has waited for its children.
+    output, _, summary = result.stdout.rpartition("\ntest result: ")
+    _, header, failures = output.rpartition("\nfailures:\n")
+    if not header or not summary.startswith("FAILED."):
+        return False
+    # A .rs target selects a whole integration test binary.
+    return any(test.endswith(".rs") or name.rsplit("::", 1)[-1] == test
+               for name in failures.split())
+
+
 def replay(work, cases, indices):
     caught = []
     for i in indices:
@@ -1599,8 +1627,7 @@ def replay(work, cases, indices):
         try:
             path.write_text(original.replace(old, new))
             result = run(work, crate, test)
-            sign = {".py": "\nAssertionError: ", ".rs": " ... FAILED"}.get(test[-3:], f"::{test} ... FAILED")
-            if not result.returncode or sign not in result.stdout:
+            if not caught_failure(result, test):
                 raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}")
             print(f"{test} caught the regression in {filename}", flush=True)
             caught.append(i)

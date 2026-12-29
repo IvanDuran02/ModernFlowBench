@@ -1,8 +1,16 @@
 use super::{End, Grades, Receipt, Result, journal, point};
-use modernflowbench_core::suite::{CellRecord, Refusal, Sha};
+use modernflowbench_core::suite::{CellRecord, Locked, Refusal, Sha};
 use rusqlite::{Connection, params};
 
 const ORIGINAL: &str = "original";
+
+/// The cells of a closed analysis, or a provisional view of the open run.
+/// In the latter, unlaunched places are still available for dispatch.
+pub struct Snapshot<'a> {
+    pub plan: &'a Locked,
+    pub sealed: bool,
+    pub cells: Vec<CellRecord>,
+}
 
 fn present(db: &Connection, analysis: &str) -> Result<bool> {
     Ok(db
@@ -11,6 +19,22 @@ fn present(db: &Connection, analysis: &str) -> Result<bool> {
 }
 
 impl Grades<'_> {
+    /// Read without cancelling the rest of the schedule. A named regrade
+    /// must already be sealed. Never substitute the original for a regrade.
+    pub fn snapshot(&self, regrade: Option<&Sha>) -> Result<Snapshot<'_>> {
+        let sealed = present(&self.database()?, ORIGINAL)?;
+        let cells = if sealed || regrade.is_some() {
+            self.cells(regrade)?
+        } else {
+            self.derive_cells(None)?
+        };
+        Ok(Snapshot {
+            plan: self.plan,
+            sealed,
+            cells,
+        })
+    }
+
     /// Seal the original set, cancelling any unlaunched places. After that,
     /// seal exploratory sets separately, one per rechecked driver.
     pub fn close(&self, regrade: Option<&Sha>) -> Result<Vec<CellRecord>> {
@@ -96,7 +120,7 @@ impl Grades<'_> {
                 continue;
             }
             let digest = super::selected(&grades, &attempt, regrade.map(|id| &**id))?;
-            let (trial, grade) = self.read(&digest.ok_or(Refusal::Mismatch)?)?;
+            let (trial, grade) = self.read(&digest.ok_or(Refusal::Config("not graded yet"))?)?;
             if launched != Some(index)
                 || trial.report().cell != index
                 || trial.attempt() != attempt
@@ -112,3 +136,6 @@ impl Grades<'_> {
         Ok(self.run.cells(self.plan, cells)?)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -2351,6 +2351,14 @@ GRADING = [
      "only_a_lost_exploratory_driver_can_retry"),
     ("cli", "trial/grading/cells.rs", "FROM result LEFT JOIN launch", "FROM result JOIN launch",
      "a_missing_launch_cannot_turn_a_failure_into_an_unrun_cell"),
+    ("cli", "trial/grading/cells.rs", "self.derive_cells(None)?", "self.close(None)?",
+     "a_snapshot_does_not_close_or_skip_a_place"),
+    ("cli", "trial/grading/cells.rs", "if sealed || regrade.is_some()", "if sealed",
+     "a_snapshot_does_not_close_or_skip_a_place"),
+    ("cli", "trial/grading/cells.rs", "self.cells(regrade)?", "self.derive_cells(regrade)?",
+     "a_snapshot_does_not_close_or_skip_a_place"),
+    ("cli", "trial/grading/cells.rs", 'Refusal::Config("not graded yet")', "Refusal::Mismatch",
+     "a_snapshot_does_not_close_or_skip_a_place"),
 ]
 
 CASES += GRADING

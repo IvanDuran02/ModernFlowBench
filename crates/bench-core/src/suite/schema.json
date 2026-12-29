@@ -11,6 +11,8 @@
     { "$ref": "#/$defs/evidence" },
     { "$ref": "#/$defs/rejections" },
     { "$ref": "#/$defs/suite" },
+    { "$ref": "#/$defs/linkedSuite" },
+    { "$ref": "#/$defs/linkedProfile" },
     { "$ref": "#/$defs/workflow" },
     { "$ref": "#/$defs/profile" },
     { "$ref": "#/$defs/preflight" },
@@ -338,6 +340,47 @@
         "candidates": { "type": "array", "items": { "type": "object" }, "minItems": 1, "maxItems": 1000 },
         "seed": { "$ref": "#/$defs/count" },
         "calls": { "$ref": "#/$defs/calls" }
+      }
+    },
+    "linkedSuite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "stamp", "stack", "recipe", "files", "driver_digest", "candidates", "seed", "calls"],
+      "properties": {
+        "format": { "const": "frozen-suite-2" },
+        "stamp": { "$ref": "#/$defs/stamp" },
+        "stack": { "$ref": "#/$defs/suite/properties/stack" },
+        "recipe": { "$ref": "#/$defs/suite/properties/recipe" },
+        "files": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/path" },
+          "not": { "$ref": "#/$defs/suite/properties/files" },
+          "additionalProperties": {
+            "oneOf": [
+              { "$ref": "#/$defs/suite/properties/files/additionalProperties" },
+              {
+                "type": "object", "required": ["link"], "additionalProperties": false,
+                "properties": { "link": { "$ref": "#/$defs/sha" } }
+              }
+            ]
+          }
+        },
+        "driver_digest": { "$ref": "#/$defs/sha" },
+        "candidates": { "$ref": "#/$defs/suite/properties/candidates" },
+        "seed": { "$ref": "#/$defs/count" },
+        "calls": { "$ref": "#/$defs/calls" }
+      }
+    },
+    "linkedProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "arm_id", "source_digest", "home_digest", "components"],
+      "properties": {
+        "format": { "const": "profile-2" },
+        "arm_id": { "$ref": "#/$defs/arm" },
+        "source_digest": { "$ref": "#/$defs/sha" },
+        "home_digest": { "$ref": "#/$defs/sha" },
+        "components": { "$ref": "#/$defs/profile/properties/components" }
       }
     },
     "arm": { "enum": ["bare", "ordinary", "current", "portable_current"] },

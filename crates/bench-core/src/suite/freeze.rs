@@ -60,7 +60,7 @@ impl Environment {
         for file in tree.files().values() {
             objects.add(file.shared());
         }
-        let snapshot = objects.keep(&json!(tree.snapshot()));
+        let snapshot = objects.keep(&tree.snapshot());
         let exclusions = objects.keep(&json!([]));
         let paths = tree.files().keys();
         let context = paths.filter(|path| classify(path).is_some());
@@ -279,7 +279,7 @@ pub struct Validated {
     rejected: Vec<Rejection>,
 }
 
-/// `frozen-suite-1`. The inputs of a suite and everything its driver saw.
+/// `frozen-suite-1` or `frozen-suite-2`. The inputs of a suite and everything its driver saw.
 /// Conclusions are left out because they have to be derived again.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -295,10 +295,18 @@ struct Index {
     calls: Vec<Call>,
 }
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Stored {
-    exec: bool,
-    digest: String,
+#[serde(untagged, deny_unknown_fields)]
+enum Stored {
+    Regular { exec: bool, digest: Sha },
+    Link { link: Sha },
+}
+
+fn suite_format(links: bool) -> &'static str {
+    if links {
+        "frozen-suite-2"
+    } else {
+        "frozen-suite-1"
+    }
 }
 
 impl Validated {
@@ -313,11 +321,19 @@ impl Validated {
             return Err(Refusal::NoEligibleCase(self.rejected));
         }
         let stored = |(path, file): (&String, &File)| {
-            let (exec, digest) = (file.exec(), file.digest().into());
-            (path.clone(), Stored { exec, digest })
+            let digest = Sha::try_from(file.digest().to_owned()).expect("file digest");
+            let row = if file.target().is_some() {
+                Stored::Link { link: digest }
+            } else {
+                Stored::Regular {
+                    exec: file.exec(),
+                    digest,
+                }
+            };
+            (path.clone(), row)
         };
         let index = env.objects.keep(&json!(Index {
-            format: "frozen-suite-1".into(),
+            format: suite_format(env.tree.has_links()).into(),
             stamp: env.stamp.clone(),
             stack: env.stack.clone(),
             recipe: env.recipe.clone(),
@@ -488,7 +504,11 @@ impl Index {
         let rejections = fetch(field(&suite, "rejections_digest"), object)?;
         let index = fetch(field(&rejections, "index_digest"), object)?;
         let index: Self = strict::typed(&index, "suite")?;
-        if index.format != "frozen-suite-1" {
+        let linked = index
+            .files
+            .values()
+            .any(|row| matches!(row, Stored::Link { .. }));
+        if index.format != suite_format(linked) {
             return Err(Refusal::Format("suite"));
         }
         Ok(index)
@@ -501,9 +521,19 @@ impl Index {
     ) -> Result<Suite> {
         let mut files = BTreeMap::new();
         for (path, stored) in &self.files {
-            let bytes = object(&stored.digest).filter(|bytes| hash(bytes) == stored.digest);
-            let bytes = bytes.ok_or_else(|| Refusal::Blob(stored.digest.clone()))?;
-            files.insert(path.clone(), File::new(stored.exec, &bytes));
+            let id = match stored {
+                Stored::Regular { digest, .. } => digest,
+                Stored::Link { link } => link,
+            };
+            let bytes = object(id).filter(|bytes| hash(bytes) == **id);
+            let bytes = bytes.ok_or_else(|| Refusal::Blob(id.to_string()))?;
+            let file = match stored {
+                Stored::Regular { exec, .. } => File::new(*exec, &bytes),
+                Stored::Link { .. } => {
+                    File::link(std::str::from_utf8(&bytes).map_err(|_| Refusal::Format("link"))?)
+                }
+            };
+            files.insert(path.clone(), file);
         }
         let (stack, recipe) = (self.stack.clone(), self.recipe.clone());
         Environment::synthetic(self.stamp.clone(), Tree::new(files)?, stack, recipe, driver)?

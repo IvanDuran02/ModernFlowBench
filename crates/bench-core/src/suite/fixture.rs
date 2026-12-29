@@ -36,7 +36,15 @@ impl Fixture {
     pub fn tree(&self) -> Result<Tree> {
         let files: BTreeMap<String, String> = self.get("project");
         let file = |(path, text): (String, String)| (path, File::new(false, text.as_bytes()));
-        Tree::new(files.into_iter().map(file).collect())
+        let mut files: BTreeMap<_, _> = files.into_iter().map(file).collect();
+        if let Some(links) = self.0.get("links") {
+            let links: BTreeMap<String, String> =
+                serde_json::from_value(links.clone()).expect("links");
+            for (path, target) in links {
+                assert!(files.insert(path, File::link(&target)).is_none());
+            }
+        }
+        Tree::new(files)
     }
     /// The case manifest and the blobs it refers to.
     #[must_use]

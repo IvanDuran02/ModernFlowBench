@@ -1,6 +1,6 @@
 # ModernFlowBench roadmap
 
-**M2 synthetic trials.** [Offline grading](../grading.md) rechecks suite controls, grades stored trials and seals the full schedule. The optional verifier lab checks HTTP responses against independent SQLite evidence. [Trials](../trials.md) run a locked plan with one confined, scripted worker at a time, answer its requests and record what it changed. Inference is synthetic. The [suite planner](../suite.md) validates authored cases, applies profiles and locks complete plans for a synthetic project. Its evidence comes from an in-process driver and an opt-in compiler lab. The [environment lab](../environment-lab.md) plans service dependencies and checks two isolated SQLite/API stacks in one disposable guest. Device leases are simulated. The [M2.8 admission library](../admission.md) lets independent scripted runs share one Linux resource pool. The [single-job supervisor](../supervisor.md) exercises synthetic quotas, recovery and an isolated compiler lab. The [VM lab](../vm-lab.md) tests fixed KVM guests and shutdown after coordinator loss. Production execution remains gated. The [adapter contracts](../adapters.md) exercise simulated launcher imports, generic executable v1 and Codex with synthetic provider evidence. The [feasibility record](feasibility.md) selects a provisional broker and dedicated VM. The [preflight CLI](../preflight.md) and M1.1 demo run offline. The [synthetic broker](../broker.md) implements consent, provider reservations, dispatch and reconciliation in a private runner ledger. Live accounts, installation, project execution and verified T3 selection remain closed.
+**M2 works offline, but no real agent has run yet.** A scripted worker can run a locked plan in a sandbox. An independent verifier grades the result, and a crash or an empty budget still leaves a complete record. The real comparison that M2 also asked for is missing. So its core gate stays open, and the work to close it is now part of M3. See [where M2 ended](#where-m2-ended) and [what comes next](#m3-work-packages).
 
 The goal is to answer a practical question on a developer's own project. Does their usual coding setup deliver more correct changes for the time, money, quota and hardware it consumes? Start with one selected setup and a small, reproducible comparison. Show any missing evidence before suggesting a workflow change.
 
@@ -9,7 +9,7 @@ The goal is to answer a practical question on a developer's own project. Does th
 1. **Start where you work.** Start by confirming the selection imported from T3 Code. Automatic handoff requires a trusted bridge. A terminal user can choose a saved preset. Show the resolved harness, model, reasoning effort, account mode and controls that can be verified. A signed-in user should need no second key wherever supported. Start each trial fresh.
 2. **Review the project.** Discover build roots, dependencies, services and tests without executing project code. Suggest the smallest complete environment for the selected tasks. Explain missing tools, ambiguous choices and omitted coverage. Reuse approved, unchanged recipes.
 3. **See the bill and machine impact first.** Preview what leaves the machine, initial downloads, peak scratch space, cumulative evidence, time limits, concurrency, worst-case charges and quota uncertainty. Show what gets deleted. Offer a smaller plan before lock. Obtain separate permissions at the point of use.
-4. **Run and inspect.** Each arm starts from the same revision and seed. Show the actual settings, completed, failed and missing cases, resource peaks, cleanup status and remaining disk use. Regrade retained edits offline. Everything stays local except explicitly authorized provider or dependency traffic.
+4. **Run and inspect.** Each arm starts from the same revision and seed. Show the actual settings, completed, failed and missing cases, where the time went, resource peaks, cleanup status and remaining disk use. Regrade retained edits offline. Everything stays local except explicitly authorized provider or dependency traffic.
 
 The eventual single entry point (working name `bench audit .`) would guide the user through the [existing stages](../../plan/m0/04-cli.md#local-audit-lifecycle). It needs a versioned CLI proposal after those stages work. Keep each stage independently usable in CI. A saved preference can remove a repeated question. It cannot grant new privileges.
 
@@ -18,23 +18,70 @@ The eventual single entry point (working name `bench audit .`) would guide the u
 | [Providers, subscriptions and T3](providers.md) | Can we reproduce the selected setup, keep credentials out of the project and enforce the budget? |
 | [Project integration and verification](environments.md) | Which parts of this repository need to run together, and who can prove that the result works? |
 | [Hardware, storage and recovery](resources.md) | Will this fit, what happens if it grows, and how do we prove we cleaned up? |
+| [Where the time goes](activity.md) | How much of a run goes into tests and builds, and does that make changes more correct? |
 
 ## Delivery sequence
 
-The [original plan](../../plan/README.md) remains frozen for provenance. This page updates sequencing and scope. The [M0 specifications](../../plan/m0/README.md) govern v1.0. Keep the [review gates](../../plan/review-02.md), including those moved earlier here. The old 2–4 person-week M2 estimate covered a basic runner. Re-estimate the expanded work after the provider and quota feasibility tests, then again after the first end-to-end repository. Track engineering time separately from machine time, integration access and review.
+The [original plan](../../plan/README.md) remains frozen for provenance. This page updates sequencing and scope. The [M0 specifications](../../plan/m0/README.md) govern v1.0. Keep the [review gates](../../plan/review-02.md), including those moved earlier here. The old 2–4 person-week M2 estimate covered a basic runner. Re-estimate the expanded work after the provider and quota feasibility tests, then again after the first end-to-end repository. M3 now includes the open part of M2, so its old estimate of 2–3 person-weeks no longer holds. Estimate it again after M3.2. Track engineering time separately from machine time, integration access and review.
 
 | Milestone | Decision to advance |
 | --- | --- |
 | M0, M1, M1.1 · delivered | Frozen definitions, synthetic inventory, offline replay, interruption handling and local reports. [Run the demo](../../README.md#quick-start). |
-| M2 · approved test repositories | Prove safe execution on Linux Docker, with authored cases, one real enhanced adapter, a generic adapter and independently verified integration fixtures. See release gates below. |
-| M3 · personal audit | Run bare, ordinary and current on permitted projects with symmetric preflight, randomized paired order, protected CI and explicit missingness. Reconcile provider totals. Validate the guided flow with first-time users. |
-| M4 · task discovery | Mine history without future leakage, sample families, calibrate alternatives and partial fixes on unrelated projects, publish local exclusions and reserve holdouts. |
-| M5 · workflow experiments | Isolate skill use, planning, review and memory. Compare fresh starts with declared chronological episodes. Bound team depth, fan-out, conflicts, total workers and inclusive cost. |
-| M6 · evidence review | Independently validate reducers, power, uncertainty, blinded UI grading and decision thresholds. No winners from pilots. |
-| M7 · site preview | After M3 reports, use synthetic data for an accessible Astro dashboard. May proceed alongside M4–M6. |
-| M8–M9 · contribution and replication | After M6 and M7, test [account-free consent and withdrawal](../../plan/publication.md), Rust ingestion, PostgreSQL and suppression. Separate common-suite results from private paired effects. Require holdout replication for advice. |
+| M2 · offline part delivered | Safe execution, grading and recovery work with scripted workers and synthetic projects. The real comparison is open and moves to M3. See [where M2 ended](#where-m2-ended). |
+| M3 · personal audit | Make results fair, record [where the time goes](activity.md) and connect the parts into one path. Then run bare, ordinary and current on permitted projects with symmetric preflight, randomized paired order, protected CI and explicit missingness. Reconcile provider totals. Validate the guided flow with first-time users. See the [work packages](#m3-work-packages). |
+| M4 · task discovery | Mine history without future leakage, sample families, calibrate alternatives and partial fixes on unrelated projects, publish local exclusions and reserve holdouts. With permission, also read how long CI waited and ran for past changes. |
+| M5 · workflow experiments | Start with [how much an agent checks its work](activity.md#from-time-to-correctness). Isolate skill use, planning, review and memory. Give skills with scripts, hooks and MCP servers a reviewed way into the current setup, which accepts only Markdown today. Compare fresh starts with declared chronological episodes. Bound team depth, fan-out, conflicts, total workers and inclusive cost. |
+| M6 · evidence review | Independently validate reducers, power, uncertainty, blinded UI grading and decision thresholds, also for claims about checking. No winners from pilots. |
+| M7 · site preview | After M3 reports, use synthetic data for an accessible Astro dashboard. Show time next to correctness and keep unknown time visible. May proceed alongside M4–M6. |
+| M8–M9 · contribution and replication | After M6 and M7, test [account-free consent and withdrawal](../../plan/publication.md), Rust ingestion, PostgreSQL and suppression. Separate common-suite results from private paired effects. Activity totals need a consent of their own. Require holdout replication for advice. |
+
+## Where M2 ended
+
+Checked on 2026-12-29 at `bc8097c`. The default tests and 36 of the 41 opt-in tests passed again on one Arch Linux machine. CI ran the browser test and caught all 534 planted mistakes. The virtual machine tests and the fake Codex lab were not repeated.
+
+| Part | What works | What is missing |
+| --- | --- | --- |
+| [Preflight](../preflight.md) | `doctor` and `discover` inspect a project without running it | Nothing uses the inventory yet. Projects with symbolic links are refused ([#20](https://github.com/IvanDuran02/ModernFlowBench/issues/20)). |
+| [Broker](../broker.md) | Consent, budgets and uncertain charges with a synthetic provider | A live provider. One call blocks all others ([#19](https://github.com/IvanDuran02/ModernFlowBench/issues/19)). |
+| [Adapters](../adapters.md) | Simulated T3 import, a generic program and a Codex answer without tools | No trial uses an adapter |
+| [Supervisor](../supervisor.md) and [VM lab](../vm-lab.md) | Limits, crash recovery and shutdown without the coordinator | A connection to trials. Tests for power loss and reboot. |
+| [Environment lab](../environment-lab.md) | Two separate database and API stacks in one guest | A connection to suites. Android devices are simulated. |
+| [Suites](../suite.md) | Checked tasks, three profiles and locked plans | Real projects. `prepare` was designed for M2 and never built. |
+| [Trials](../trials.md) | One confined worker at a time, relayed requests and a recorded edit | Real agents. Build output can turn a correct change into a failure ([#17](https://github.com/IvanDuran02/ModernFlowBench/issues/17)). |
+| [Grading](../grading.md) | A separate verifier, stored verdicts and offline regrading | Other projects. Only two built-in recipes exist, and they compare exact text. |
+| [Admission](../admission.md) | Independent runs share one machine and recover | More than one worker per plan |
+| [Pilot](../pilot.md) | Three scripted profiles through grading and recovery | A report. Graded runs do not reach the reducer yet. |
+
+| [Gate](#what-counts-as-done) | State | Continues in |
+| --- | --- | --- |
+| Core | Open. No real comparison and no live Codex run. The reference fixtures are covered in part. | M3.3, M3.6 and M3.7 |
+| Integration | Open. T3 import is simulated, subscription and metered routes are blocked, and Android is untested. | M3.6 for one route. The others stay closed. |
+| Safety | Shown offline. Protected CI, power loss, reboot and some [storage and device cases](resources.md#tests-required-for-release) are open. | M3.6 |
+| Usability | Open. A repeat run needs no manual steps, but the review screen and separate permissions are untested. | M3.5 and M3.7 |
+| Review | Every package had an independent review. The labs never run in CI ([#22](https://github.com/IvanDuran02/ModernFlowBench/issues/22)). | M3.0 |
+
+## M3 work packages
+
+M3.0 to M3.5 use a synthetic provider, so they need no account and no paid call. Of these, only M3.2 downloads anything, after approval. M3.6 and M3.7 each need the approval of the project owner first. As in M2, merging a package enables no project build, service, installer or model call by itself.
+
+Start with M3.0. M3.1 and M3.2 can then run side by side. M3.3 and M3.4 need M3.2. Use one small approved project until the whole path works.
+
+| Order | Deliverable | Evidence required to close |
+| --- | --- | --- |
+| M3.0 | **Fair results.** Keep generated files out of the edit and grade on a clean copy ([#17](https://github.com/IvanDuran02/ModernFlowBench/issues/17)). Start the verifier on Debian-style systems ([#18](https://github.com/IvanDuran02/ModernFlowBench/issues/18)). Refuse plan settings that no run can honor ([#21](https://github.com/IvanDuran02/ModernFlowBench/issues/21)). Run the labs on a second machine ([#22](https://github.com/IvanDuran02/ModernFlowBench/issues/22)). | The same correct change gets the same grade with and without build folders, links and large caches. A file planted in a build folder never reaches the verifier. The labs pass on Arch Linux and on one Debian-style system. |
+| M3.1 | **[Activity record](activity.md).** Record how the time of an attempt divides into checks, other tools and waiting for the model. | Meet the [criteria](activity.md#done-when) with scripted workers. |
+| M3.2 | **`prepare`.** Turn a discovered project into a locked environment with its toolchain, dependencies and services. Pin the tools, so that a system update between two trials is noticed. Limit the dependency cache and evict old entries. Support symbolic links ([#20](https://github.com/IvanDuran02/ModernFlowBench/issues/20)). Decide what happens above 10,000 files or 64 MiB. | A small library and an API with a database go from `discover` to a locked plan without hand-written digests. The second build works offline. If the build needs a README that one arm lacks, the task leaves every arm before lock. |
+| M3.3 | **General verifier.** Grade with a project's own hidden tests and regression tests. | In both projects of M3.2 the unchanged and the incomplete version fail and two different solutions pass, each of them twice. Forged output and changed test files never pass. |
+| M3.4 | **Real harness in the sandbox.** Run Codex with its tools in the [layout without credentials](feasibility.md#account-and-tool-boundary), against a synthetic provider. Allow more than today's single worker file of 16 MiB. Take model, effort and time limit from the plan. Let several calls run at once ([#19](https://github.com/IvanDuran02/ModernFlowBench/issues/19)). | The harness edits, runs the tests and answers over several turns without network or credentials. Deadline and cancellation work during a call. The activity record matches a known timeline. |
+| M3.5 | **Commands and report.** Propose a versioned extension of the [CLI](../../plan/m0/04-cli.md), then connect suite, plan, run, grade and report. Show one review screen with separate permissions. Show stored data and delete it after its retention time. | One documented sequence leads from a project to a report without writing Rust. Every scheduled place appears, including the missing ones. A second calculation from the stored grades gives the same report. |
+| M3.6 | **Live route.** Finish M2.6b for one route and add protected CI. A [local model](providers.md#routes-to-test) needs no account and costs nothing per call, so it can come first. It does not replace the Codex evidence of the core gate. | [Route evidence](providers.md#evidence-before-enabling-a-route) within an approved limit. [C11 and G05](../../plan/m0/02-laws.md) pass. Recorded usage matches the provider, or the report shows the gap. Recovery after power loss and reboot is tested before the first paid call. |
+| M3.7 | **First comparison.** Run ordinary and current on one approved project, then add bare. Let first-time users try the guided flow. | Random paired order, a complete schedule and time next to correctness. This closes the core and usability gates of M2 or records why not. No claim about which workflow wins. |
+
+Three things stay closed until they have evidence of their own. Projects that you do not trust need the [virtual machine](../vm-lab.md) as a boundary. T3 execution needs a bridge on the T3 side. Android needs a real device or emulator. The first comparison uses an approved project that you trust, so it needs none of them.
 
 ## M2 work packages
+
+All rows except M2.6b are delivered. M2.6b continues as M3.6.
 
 Each row is a reviewable outcome, divisible into smaller PRs. Develop adapters and fault tests with fakes first. **No project build, service, installer or model call is implicitly enabled by landing an earlier package.** Run M2.0 and M2.1 independently. Block M2.2 until M2.0 records a viable route for each core requirement and M2.1 passes. Use synthetic inputs for feasibility tests. On disposable protected machines, require demonstrated single-job admission, job confinement and crash cleanup before executing project code. Also require tool mediation and separately scoped grants before live provider calls.
 
@@ -63,6 +110,8 @@ M2.0 should leave one decision record per tested route and backend. Include the 
 
 ### What counts as done
 
+These are the gates of M2. The open ones continue in M3.
+
 - **Core gate.** On a pinned Linux runner, complete the library, API/database and large-workspace [fixtures](environments.md#reference-projects) using approved, redistributable projects. Run a real two-arm comparison on at least one of them using ordinary documentation and an explicitly controlled current setup. Require generic adapter conformance and a live enhanced Codex run with verified model ID and effort. A missing exact release permits an execution-only pilot with a null effect under the [matching rule](providers.md#what-a-run-can-claim). A synthetic transcript only tests the protocol. No claim about which workflow wins.
 - **Integration gates.** Evaluate selection import, T3 execution, subscription mode and Android independently. Record supported, blocked and untested combinations with evidence. A blocked T3 route leaves that feature closed. A separately chosen supported preset can satisfy the core pilot under its own identity. An unverified Astra Medium selection never passes as Astra Medium. Require the full Android fixture on a capable dedicated runner before claiming device support. M3 may proceed on passed core targets while unsupported integrations remain visibly closed.
 - **Safety gate.** Demonstrate [C08–C10, L09 and G03–G04](../../plan/m0/02-laws.md), plus early budget and drift checks from C11 and G05. Run cold and warm trials with identical source bytes and no shared writable state. For each test save revision, environment, fixture seed, expected result, observed result, absent side effects and redacted evidence. A required test skipped for lack of hardware or permission remains open.
@@ -73,4 +122,4 @@ M2.0 should leave one decision record per tested route and backend. Include the 
 
 Keep the Rust core deterministic. Trusted constructors mint authority only after checking current policy and evidence. A decoded record alone cannot launch, spend or delete. Bind private selection, environment, resource and retention policies to the plan through digested sidecars. Keep append-only usage, lease and cleanup receipts in private state with their own versions. Test readers with changed digests, unsupported revisions and interrupted migrations.
 
-Do not extend frozen YAML, CLI enums or report fields in place. Before introducing a new wire field or command, ship a separate schema revision, field dictionary with units and disclosure rules, independent examples, negative cases and migration tests. Preserve v1.0 replay and reject unknown versions cleanly. Changes to scoring require a new reducer. No M2 telemetry is eligible for automatic publication.
+Do not extend frozen YAML, CLI enums or report fields in place. Before introducing a new wire field or command, ship a separate schema revision, field dictionary with units and disclosure rules, independent examples, negative cases and migration tests. Preserve v1.0 replay and reject unknown versions cleanly. Changes to scoring require a new reducer. No M2 or M3 telemetry is eligible for automatic publication.

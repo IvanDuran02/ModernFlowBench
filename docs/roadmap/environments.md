@@ -1,6 +1,6 @@
 # Project integration and verification
 
-[Roadmap](README.md) · Proposed M2 design · [Resource limits](resources.md)
+[Roadmap](README.md) · Design, built in part in M2 and continued in [M3](README.md#m3-work-packages) · [Resource limits](resources.md)
 
 A project may be a small library, a monorepo with multiple toolchains, or several processes and a device. Discover the parts needed for each task. Build one explicit dependency graph. Give the user a reviewable proposal and a short list of decisions the tool could not resolve.
 

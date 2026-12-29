@@ -300,13 +300,15 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn pause(&mut self, t: Terms, until: i64) -> Result<()> {
-        self.db.execute(
+    pub(super) fn pause(&mut self, t: Terms, until: i64) -> Result<i64> {
+        // Replies can arrive out of order. A shorter pause never lifts a longer one.
+        Ok(self.db.query_row(
             "INSERT INTO pause VALUES(?,?,?) ON CONFLICT(account_pool)
-            DO UPDATE SET until_boot_ms=excluded.until_boot_ms,boot_id=excluded.boot_id",
+            DO UPDATE SET until_boot_ms=max(until_boot_ms,excluded.until_boot_ms)
+            RETURNING until_boot_ms",
             params![t.pools()[0].0, until, self.boot],
-        )?;
-        Ok(())
+            |row| row.get(0),
+        )?)
     }
 
     pub(super) fn record(&mut self, r: Receipt) -> Result<()> {

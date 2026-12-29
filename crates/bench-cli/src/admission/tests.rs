@@ -1430,3 +1430,17 @@ fn emergency_blocks_every_handoff_and_sheds_running_jobs_in_order() {
     a.computer.disk = Some((1000, 1000));
     assert_eq!(a.monitor(old.attempt, false), Ok(Capture::Keep));
 }
+
+#[test]
+fn the_longest_trial_and_shutdown_fit_one_lease() {
+    let dir = setup();
+    let owner = open(&dir.0);
+    let mut job = claim(&dir.0, 1, 1);
+    // The test clock starts at 10 ms. One full day fits exactly.
+    let seconds = 86_340 + modernflowbench_core::suite::TRIAL_GRACE_SECONDS as i64;
+    assert_eq!(seconds, 86_400);
+    job.deadline_boot_ms = 10 + seconds * 1000 + 1;
+    assert_eq!(owner.reserve(&job), Err(Expired));
+    job.deadline_boot_ms -= 1;
+    owner.reserve(&job).unwrap();
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive every object behind the example suite, both example plans and a run without the Rust code."""
+"""Derive every object behind the example suite, three example plans and a run without the Rust code."""
 import hashlib
 import json
 import re
@@ -46,7 +46,9 @@ def validator(path):
 
 
 def tree(files):
-    return {sha(path): f"0 {sha(text)}" for path, text in files.items()}
+    rows = {sha(path): ("link " + sha(text["link"]) if isinstance(text, dict) else "0 " + sha(text))
+            for path, text in files.items()}
+    return dict(format="tree-2", files=rows) if any(row.startswith("link ") for row in rows.values()) else rows
 
 
 def edit(files, changes):
@@ -124,8 +126,12 @@ def derive(fixture, request):
         return f"{kind}_{stamp['namespace']}"
 
     # The pinned project.
-    for text in project.values():
-        objects.text(text)
+    stored = {}
+    for path, text in project.items():
+        if isinstance(text, dict):
+            stored[path] = dict(link=objects.text(text["link"]))
+        else:
+            stored[path] = dict(exec=False, digest=objects.text(text))
     snapshot, exclusions = objects.keep(tree(project)), objects.keep([])
     context = objects.keep(sorted(map(sha, expected["context"])))
     inventory = objects.record(
@@ -180,8 +186,9 @@ def derive(fixture, request):
         else:
             entries.append(dict(row, task_id=task))
     index = objects.keep(dict(
-        format="frozen-suite-1", stamp=stamp, stack=fixture["stack"], recipe=fixture["recipe"], driver_digest=driver,
-        files={path: dict(exec=False, digest=sha(text)) for path, text in project.items()}, seed=seed, calls=calls,
+        format="frozen-suite-2" if any("link" in row for row in stored.values()) else "frozen-suite-1",
+        stamp=stamp, stack=fixture["stack"], recipe=fixture["recipe"], driver_digest=driver,
+        files=stored, seed=seed, calls=calls,
         candidates=[case["candidate"] for case in cases.values()]))
     rejections = objects.keep(dict(format="rejections-1", index_digest=index, rejected=rejected))
     suite = objects.record(ms, validations, [rejections, index], kind="suite", suite_id=name("suite"),
@@ -245,7 +252,8 @@ def derive(fixture, request):
     workflow, policy_digest, preflight_digest = map(
         objects.keep, (dict(format="workflow-1", workflow="solo"), policy, preflight))
     profiles = [dict(
-        format="profile-1", arm_id=arm, source_digest=digest(tree(starts[arm])),
+        format="profile-2" if "CLAUDE.md" in starts[arm] else "profile-1",
+        arm_id=arm, source_digest=digest(tree(starts[arm])),
         home_digest=digest(tree({path: home[path] for path in expected["home"][p]})),
         components={row["component_id"]: dict(
             disposition=(kept_as := expected["dispositions"][row["component_id"]][PROFILES.index(p)]),
@@ -446,6 +454,7 @@ def derive_grades(fixture, run):
 
 frozen = validator(ROOT / "plan/m0/schemas/local.schema.json")
 private = validator(SUITE / "schema.json")
+snapshots = validator(ROOT / "crates/bench-cli/src/preflight/schema.json")
 fixture = json.loads((SUITE / "fixture.json").read_text(), object_pairs_hook=unique)
 defaults = json.loads((ROOT / "plan/m0/schemas/config.schema.json").read_text())["properties"]
 defaults = {field: rule["default"] for field, rule in defaults.items() if "default" in rule}
@@ -485,7 +494,9 @@ def validate(objects):
     for id, value in documents.items():
         if "kind" in value:
             frozen.validate(value)
-        if "format" in value:
+        if value.get("format") == "tree-2":
+            snapshots.validate(value)
+        elif "format" in value:
             private.validate(value)
             samples.setdefault(value["format"], value)
         if value.get("kind") == "manifest":
@@ -500,6 +511,15 @@ for row in settled["components"]["components"]:
     row["material"] &= row["component_id"] not in fixture["expected"]["missing"]
 full = dict(request["config"], profiles=["ordinary", "current"], repetitions=2)
 assert check(bundles["full"], settled, dict(request, config=full, portable=False)) == portable
+
+# An alias of the project instructions. Its name belongs to the same owner
+# and appears only in the current arm. Its target text is a separate object.
+linked = deepcopy(fixture)
+linked["project"]["CLAUDE.md"] = dict(link="./AGENTS.md")
+linked["expected"]["context"].append("CLAUDE.md")
+linked["expected"]["source"]["current"].append("CLAUDE.md")
+linked["components"]["components"][2]["paths"].append("CLAUDE.md")
+assert check(bundles["linked"], linked, request) != portable
 
 # A run of the first plan. Its setup stands for a sandbox and a worker that do not exist.
 bundle = bundles["run"]
@@ -525,6 +545,9 @@ for part, stored in zip([run, *run["trials"]], [bundle, *bundle["trials"]], stri
 assert bundle == run
 
 # Every private format has an example. These changes make each one invalid.
+samples["edit-2"] = dict(format="edit-2", files={"rates": "link " + sha("./src/parcel.c"),
+                                                "deleted": None, "file": "0 " + sha("text")})
+private.validate(samples["edit-2"])
 samples["trial-1"] = dict(samples["trial-2"], format="trial-1")
 del samples["trial-1"]["paused_ms"], samples["trial-1"]["pause_reason"], samples["trial-1"]["omitted"]
 early = dict(samples["trial-2"])
@@ -584,6 +607,11 @@ invalid = {
         lambda d: d.update(calls=["lost"]), lambda d: d["calls"][0].pop("seen_digest"), lambda d: d.update(seed=-1),
         lambda d: d.update(stack=[f"part_{n}" for n in range(1001)]),
         lambda d: d["files"].update({"a/../b": dict(exec=False, digest="0" * 64)})],
+    "frozen-suite-2": [
+        lambda d: d.update(format="frozen-suite-1"), lambda d: d["files"].pop("CLAUDE.md"),
+        lambda d: d["files"]["CLAUDE.md"].update(exec=False),
+        lambda d: d["files"]["CLAUDE.md"].update(link="AGENTS.md")],
+    "profile-2": [lambda d: d.update(source_digest="text"), lambda d: d.update(format="profile-3")],
     "profile-1": [
         lambda d: d.update(arm_id="best"),
         lambda d: next(iter(d["components"].values())).update(disposition="dropped", reason=None)],
@@ -673,7 +701,12 @@ invalid = {
         lambda d: d.update(original_digest="1"), lambda d: d.update(attempt_digest=None),
         lambda d: d.update(recheck_digest=""), lambda d: d["calls"].pop(),
         lambda d: d.update(calls=d["calls"] * 3), lambda d: d["calls"][0].update(seen_digest="")],
+    "edit-2": [
+        lambda d: d.update(format="edit-1"), lambda d: d.update(format="edit-3"),
+        lambda d: d["files"].pop("rates"), lambda d: d["files"].update(rates="link text"),
+        lambda d: d["files"].update(a="2 " + "0" * 64), lambda d: d["files"].update({"/a": None})],
     "edit-1": [
+        lambda d: d["files"].update(alias="link " + "0" * 64),
         lambda d: d["files"].update(a="2 " + "0" * 64), lambda d: d["files"].update(a="text"),
         lambda d: d["files"].update({"/a": None})],
 }
@@ -684,7 +717,7 @@ for name, changes in invalid.items():
         change(document)
         assert not private.is_valid(document), f"{name} accepted change {n}"
     assert not private.is_valid({**samples[name], "extra": 1}), name
-print("Every object of the suite, both plans, the run and its grades agrees with an independent derivation.")
+print("Every object of the suite, three plans, the run and its grades agrees with an independent derivation.")
 
 # Exercise the installed parser separately from the independent derivation.
 parse_response = runpy.run_path(str(ROOT / "crates/bench-cli/src/verifier/services.py"))["parse_response"]

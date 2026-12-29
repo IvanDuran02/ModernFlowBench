@@ -5,6 +5,7 @@ use super::{
     File, Patch, Refusal, Result, Tree,
     case::leak,
     inventory::digest,
+    links,
     plan::{GeneratedDirs, Locked, folders},
     records::{Namespace, Objects, Sha, Stamp, fetch, field},
     strict,
@@ -264,7 +265,7 @@ struct TrialDocument {
     marked: Option<String>,
 }
 
-/// `edit-1`. File contents are objects of their own.
+/// `edit-1` or `edit-2`. Contents and link text are objects of their own.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EditDocument {
@@ -302,8 +303,19 @@ impl Edit {
 }
 
 impl Locked {
+    /// Changes here are evidence only. This includes restoring a name that
+    /// the current arm did not receive.
+    #[must_use]
+    pub fn is_managed(&self, path: &str) -> bool {
+        self.draft().managed.iter().any(|rule| collides(rule, path))
+    }
+
     /// Judge what is left of a trial. Fails if it cannot be an edit.
     pub fn judge(&self, cell: usize, left: &Tree) -> Result<Edit> {
+        self.judge_files(cell, left.files())
+    }
+
+    fn judge_files(&self, cell: usize, left: &BTreeMap<String, File>) -> Result<Edit> {
         let cell = self.schedule().get(cell).ok_or(Refusal::Format("cell"))?;
         let arm = Refusal::Format("arm");
         let start = &self.start(&cell.arm_id).ok_or(arm)?.source;
@@ -312,7 +324,8 @@ impl Locked {
         let case = entries.find(|case| *case.task == *cell.task_id);
         let guarded = &case.ok_or(Refusal::Format("task"))?.protected;
 
-        let patch = Patch::between(start, left);
+        Tree::check_entries(left)?;
+        let patch = Patch::from_files(start, left);
         // Capture must have removed all generated output. Enforce this
         // independently when recording and replaying a stored edit.
         if let Some(policy) = self.generated_dirs()
@@ -328,7 +341,41 @@ impl Locked {
             patch.paths().filter(touches).map(str::to_owned).collect()
         };
         let managed: Vec<String> = among(&self.draft().managed);
+        // A worker may have left a loop, a folder alias or an absolute
+        // target. Keep only its text, up to the Linux symlink limit.
+        for path in &managed {
+            if let Some(text) = left.get(path).and_then(File::target)
+                && text.len() > 4095
+            {
+                return Err(Refusal::Link(
+                    path.clone(),
+                    "Link text exceeds 4,095 bytes.",
+                ));
+            }
+        }
         let kept = patch.without(&managed);
+        // Only a changed source link can introduce a step into managed
+        // context. Check it before restoring context from the full project.
+        // Applying the remaining edit below checks every complete chain.
+        for (path, file) in kept.files() {
+            let Some(text) = file.and_then(File::target) else {
+                continue;
+            };
+            if !start.is_link(path) {
+                return Err(Refusal::Link(
+                    path.into(),
+                    "New project links are not allowed.",
+                ));
+            }
+            let dest = links::destination(path, text)
+                .map_err(|reason| Refusal::Link(path.into(), reason))?;
+            if self.is_managed(&dest) {
+                return Err(Refusal::Link(
+                    path.into(),
+                    "A source link is missing its target.",
+                ));
+            }
+        }
         Ok(Edit {
             protected: among(guarded),
             result: kept.apply(&suite.env.tree)?,
@@ -337,7 +384,7 @@ impl Locked {
         })
     }
 
-    /// Digest of the `profile-1` document of an arm.
+    /// Digest of the profile document of an arm.
     fn profile(&self, arm: &str) -> String {
         let profiles = self.draft().review()["profiles"].as_array();
         let mut profiles = profiles.into_iter().flatten();
@@ -468,6 +515,17 @@ impl Run {
     /// source after applying the plan's output policy. Only [`End::Collected`]
     /// has a source tree. Include its output counts in [`Report::omitted`].
     pub fn record(&self, plan: &Locked, report: Report, left: Option<&Tree>) -> Result<Trial> {
+        self.record_files(plan, report, left.map(Tree::files))
+    }
+
+    /// Record stopped entries. Managed link text is private evidence only.
+    /// Only the checked result tree can go to a verifier.
+    pub fn record_files(
+        &self,
+        plan: &Locked,
+        report: Report,
+        left: Option<&BTreeMap<String, File>>,
+    ) -> Result<Trial> {
         self.record_current(plan, report, left, true)
     }
 
@@ -475,7 +533,7 @@ impl Run {
         &self,
         plan: &Locked,
         report: Report,
-        left: Option<&Tree>,
+        left: Option<&BTreeMap<String, File>>,
         include_reason: bool,
     ) -> Result<Trial> {
         match (report.duration_ms, report.paused_ms) {
@@ -500,7 +558,7 @@ impl Run {
         &self,
         plan: &Locked,
         report: Report,
-        left: Option<&Tree>,
+        left: Option<&BTreeMap<String, File>>,
         format: TrialFormat,
     ) -> Result<Trial> {
         self.check_plan(plan)?;
@@ -529,7 +587,9 @@ impl Run {
         ) {
             return Err(Refusal::Format("report"));
         }
-        let edit = left.map(|left| plan.judge(report.cell, left)).transpose()?;
+        let edit = left
+            .map(|left| plan.judge_files(report.cell, left))
+            .transpose()?;
         let mut objects = Objects::default();
         let edit_digest = edit.as_ref().map(|edit| edit.keep(&mut objects));
         let answer = report.answer.as_ref();
@@ -646,7 +706,7 @@ impl Run {
                 let cell = plan.schedule().get(seen.cell);
                 let start = cell.and_then(|cell| plan.start(&cell.arm_id));
                 let start = &start.ok_or(Refusal::Format("cell"))?.source;
-                Some(Patch::load(&edit.files, &mut blob)?.apply(start)?)
+                Some(Patch::load(&edit.format, &edit.files, &mut blob)?.apply_files(start))
             }
             None => None,
         };
@@ -697,7 +757,7 @@ impl Edit {
             (path.to_owned(), row)
         });
         let files = files.collect();
-        let format = "edit-1".into();
+        let format = self.patch.format().into();
         objects.keep(&json!(EditDocument { format, files }))
     }
 }

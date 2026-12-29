@@ -95,6 +95,13 @@ fn main() -> Result<()> {
     two.config.profiles = vec![Profile::Ordinary, Profile::Current];
     two.config.repetitions = 2;
     let (_, full) = lock(&fixture.without_material_gaps(), two)?;
-    println!("{}", json!({"portable":portable,"full":full,"run":run}));
+    let mut linked = fixture.clone();
+    linked.0["links"] = json!({"CLAUDE.md":"./AGENTS.md"});
+    linked.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
+    let (_, linked) = lock(&linked, request())?;
+    println!(
+        "{}",
+        json!({"portable":portable,"full":full,"run":run,"linked":linked})
+    );
     Ok(())
 }

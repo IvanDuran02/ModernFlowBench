@@ -17,9 +17,11 @@ use crate::broker::{
     storage::{DirectoryLock, is_at, lock},
 };
 use files::Problem;
+#[cfg(test)]
+use modernflowbench_core::suite::Tree;
 use modernflowbench_core::suite::{
     Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, Namespace, Proof, Quota, Refusal, Report, Run,
-    Setup, Sha, Stamp, TRIAL_GRACE_SECONDS as GRACE_SECONDS, Tree, Trial, own_exit,
+    Setup, Sha, Stamp, TRIAL_GRACE_SECONDS as GRACE_SECONDS, Trial, own_exit,
 };
 use rusqlite::Connection;
 use sandbox::{Host, Spec, Systemd};
@@ -525,14 +527,14 @@ impl<'p> Runner<'p> {
                 report.answer = Some(answer);
                 // The worker may have used the time for more changes.
                 let files = if stopped.at < deadline {
-                    files::capture(&project, &start.source, self.plan.generated_dirs())
+                    files::capture(&project, &start.source, Some(self.plan))
                 } else {
                     Err(Problem::Host("stopped after the deadline".into()))
                 };
                 let (end, problem) = match files {
-                    Ok((tree, omitted)) => {
+                    Ok((source, omitted)) => {
                         report.omitted = self.plan.generated_dirs().map(|_| omitted);
-                        left = Some(tree);
+                        left = Some(source);
                         (End::Collected, None)
                     }
                     Err(Problem::Rule(text)) => (End::Unusable, Some(text)),
@@ -565,8 +567,8 @@ impl<'p> Runner<'p> {
     }
 
     /// Record how an attempt ended. Nothing of it runs any more.
-    fn finish(&self, mut report: Report, left: Option<&Tree>) -> Result<Trial> {
-        let trial = match self.run.record(self.plan, report.clone(), left) {
+    fn finish(&self, mut report: Report, left: Option<&files::Source>) -> Result<Trial> {
+        let trial = match self.run.record_files(self.plan, report.clone(), left) {
             // The files are too much for the project, or do not fit into it.
             Err(refusal) if left.is_some() => {
                 report.omitted = None;

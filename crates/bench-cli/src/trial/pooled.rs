@@ -251,7 +251,7 @@ mod tests {
                 cpu_millis: 750,
                 ram_bytes: 1 << 28,
                 processes: 32,
-                scratch_bytes: 144 << 20,
+                scratch_bytes: 208 << 20,
                 files: 8,
             }
         );

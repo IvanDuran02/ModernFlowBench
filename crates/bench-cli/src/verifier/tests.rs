@@ -6,6 +6,16 @@ use modernflowbench_core::suite::{
 };
 
 #[test]
+fn neither_recipe_can_send_link_text_to_a_build() {
+    let mut fixture = modernflowbench_core::suite::fixture::Fixture::load();
+    fixture.0["links"] = json!({"CLAUDE.md":"AGENTS.md"});
+    let tree = fixture.tree().unwrap();
+    for recipe in [Recipe::Parcel, Recipe::Rewards] {
+        assert!(super::request(recipe, &tree, &[], 7).is_none());
+    }
+}
+
+#[test]
 fn questions_are_bounded_and_only_inputs_leave_the_controller() {
     let tree = rewards().tree().unwrap();
     let q = Query {

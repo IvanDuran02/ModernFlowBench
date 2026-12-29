@@ -72,16 +72,9 @@ These labs cannot run on the hosted machine. The browser test runs in ordinary C
 | `supervisor::tests::vm_resource_probes` and `supervisor::tests::vm_outlives_controller_then_expires` | Need KVM, one exact kernel and pinned archives | [VM lab](docs/vm-lab.md#reproduce-on-a-dedicated-host) | Arch Linux, 2026-12-29, `bc8097c` |
 | `supervisor::tests::stack_isolation_cold_and_warm` | Needs the same host and the pinned stack guest | [Environment lab](docs/environment-lab.md#reproduce) | Arch Linux, 2026-12-29, `bc8097c` |
 
-These labs currently fail on Ubuntu because of a known bug. `linux.sh` leaves them out until it is fixed.
-
-| Test | Issue | Last successful run (UTC) |
-| --- | --- | --- |
-| `trial::lab::pooled_recovery_keeps_exactly_one_receipt` | [#36](https://github.com/IvanDuran02/ModernFlowBench/issues/36) | Arch Linux, 2026-12-29, `1e8cf03` |
-| `admission::worker::tests::quotas_and_tree_shutdown` | [#37](https://github.com/IvanDuran02/ModernFlowBench/issues/37), fails in some runs only | Arch Linux, 2026-12-29, `1e8cf03` |
-
 To switch a lab on, add it to [linux.sh](scripts/lab/linux.sh) or remove its `--skip` there, update the expected list in [check-linux-labs.py](scripts/check-linux-labs.py) and delete its row here. `./setup` fails if only one of the two files changes.
 
-Before a release, run the tests of both tables on a suitable host and update the date and commit.
+Before a release, run the manual tests above on a suitable host and update the date and commit.
 
 ### Journal compatibility
 

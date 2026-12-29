@@ -841,6 +841,177 @@ fn independent_runs_share_the_pool() {
 
 #[test]
 #[ignore = "requires a Linux user session, cgroups, local disk and Bubblewrap"]
+fn pooled_memory_refusal_leaves_the_same_cell_free_after_release() {
+    use crate::{admission::Error::Short, supervisor::Pool::RamBytes};
+    let pool = crate::admission::worker::tests::pool();
+    let plan = locked();
+    let create = |name, body, limits| {
+        Runner::create_pooled(
+            &pool.0,
+            &pool.0.join(name),
+            &plan,
+            setup().stamp,
+            &worker(body),
+            limits,
+        )
+        .unwrap()
+    };
+    // Use the pool's 512 MiB ceiling to force a 32 MiB shortage regardless
+    // of how much memory this kernel uses for the worker's output names.
+    let account = Account::new(1, 1);
+    let mut limits = account.limits();
+    limits.memory_bytes = 288 << 20;
+    let mut first = create(
+        "first",
+        r#"
+os.mkdir("target")
+with open("target/object", "wb") as f:
+    f.write(b"x" * (8 << 20))
+for i in range(99999):
+    open("target/" + str(i), "wb").close()
+answer(infer(1, "ready"))
+"#,
+        limits,
+    );
+    let mut second = create("second", "answer('retried')", setup().limits);
+    let mut reply = |_: &str| {
+        let turn = second.turn().unwrap().unwrap();
+        assert_eq!(turn.cell, 0);
+        let refused = second.run(turn, None, &never()).err();
+        assert!(
+            matches!(refused, Some(Error::Admission(Short(RamBytes, n))) if n >= 32 << 20),
+            "{refused:?}"
+        );
+        assert!(second.receipts().unwrap().is_empty());
+        let db = second.database().unwrap();
+        assert!(
+            !db.prepare("SELECT 1 FROM lease")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        (demand(), "done".to_owned())
+    };
+    let turn = first.turn().unwrap().unwrap();
+    let approval = account.inference(&turn, &mut reply).unwrap();
+    let trial = first.run(turn, Some(approval), &never()).unwrap();
+    assert_eq!(answer(&trial), "done");
+    let omitted = trial.report().omitted.as_ref().unwrap();
+    assert_eq!((omitted.files, omitted.bytes), (100_000, 8 << 20));
+
+    let retry = second.turn().unwrap().unwrap();
+    assert_eq!(retry.cell, 0);
+    let trial = second.run(retry, None, &never()).unwrap();
+    assert_eq!(trial.report().end, End::Collected);
+    assert_eq!(trial.report().cell, 0);
+    assert_eq!(answer(&trial), "retried");
+    assert_eq!(second.receipts().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "requires a Linux user session, cgroups, local disk and Bubblewrap"]
+fn two_large_inputs_share_the_pool_even_after_the_workers_delete_them() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    // Split 20,000 files and 96 MiB across both private mounts to stay
+    // within the current limit for a single tree. Include one-byte files.
+    let tree = || {
+        let files = (0..10_000).map(|i| {
+            let size = match i {
+                0..=2 => 12 << 20,
+                3 => (12 << 20) - 9_996,
+                _ => 1,
+            };
+            (i.to_string(), suite::File::new(false, &vec![b'x'; size]))
+        });
+        Tree::new(files.collect()).unwrap()
+    };
+    let start = suite::Start {
+        source: tree(),
+        home: tree(),
+    };
+    let limits = setup().limits;
+    let cap = limits.memory_bytes - sandbox::memory(&start);
+    let scratch = crate::admission::worker::tests::pool();
+    let plan = locked();
+    let script = br#"#!/usr/bin/python3 -IS
+import os, sys
+blocks = 0
+for root in ('/work', '/home'):
+    for entry in os.scandir(root):
+        blocks += entry.stat().st_blocks
+        os.unlink(entry.path)
+print(blocks * 512, flush=True)
+sys.stdin.readline()
+"#;
+    let run = |i, notify: Sender<()>, peer: Receiver<()>| {
+        let together = || {
+            notify.send(()).unwrap();
+            peer.recv_timeout(Duration::from_secs(45)).unwrap();
+        };
+        let dir = scratch.0.join(format!("large-{i}"));
+        let runner = Runner::create_pooled(
+            &scratch.0,
+            &dir,
+            &plan,
+            setup().stamp,
+            script,
+            limits.clone(),
+        )
+        .unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let id = Id::bind(("trial", &*turn.attempt));
+        runner
+            .host
+            .pool()
+            .unwrap()
+            .reserve(&turn, &limits, 60)
+            .unwrap();
+        // Both claims must fit before either controller writes its files.
+        together();
+        let room = runner
+            .host
+            .open(&Spec {
+                name: &service(&turn.attempt),
+                worker: script,
+                start: &start,
+                limits: &limits,
+                memory: cap,
+                seconds: 60,
+            })
+            .unwrap();
+        // Keep both sets of files until both starts have been authorized.
+        together();
+        room.stream().write_all(b"go\n").unwrap();
+        let db = crate::broker::storage::connect(&scratch.0.join("pool.sqlite3")).unwrap();
+        room.stream()
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(room.stream()).read_line(&mut line).unwrap();
+        let bytes: u64 = db
+            .query_row(
+                "SELECT bytes FROM initial_files JOIN active USING(attempt) WHERE attempt=?",
+                [id.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bytes, line.trim().parse::<u64>().unwrap());
+        assert!(bytes > 96 << 20 && bytes + cap <= limits.memory_bytes);
+        eprintln!("initial files {bytes} bytes, group limit {cap} bytes");
+        room.stop(None).unwrap();
+        runner.host.pool().unwrap().release().unwrap();
+    };
+    let (one, from_one) = channel();
+    let (two, from_two) = channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| run(0, one, from_two));
+        run(1, two, from_one);
+    });
+}
+
+#[test]
+#[ignore = "requires a Linux user session, cgroups, local disk and Bubblewrap"]
 fn a_conflicting_service_is_never_stopped() {
     let pool = crate::admission::worker::tests::pool();
     let plan = locked();
@@ -894,6 +1065,7 @@ fn pooled_recovery_keeps_exactly_one_receipt() {
     let observer = Controller::open(&pool.0).unwrap();
     for step in [
         "leased",
+        "files",
         "opened",
         "launched",
         "answered",
@@ -907,7 +1079,14 @@ fn pooled_recovery_keeps_exactly_one_receipt() {
             Runner::create_pooled(&pool.0, &dir, &plan, setup().stamp, &script, setup().limits)
                 .unwrap(),
         );
-        let status = Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        if step == "files" {
+            // Kill inside the transaction, after both mounts were filled.
+            child
+                .env("ADMISSION_DIR", &pool.0)
+                .env("ADMISSION_KILL", "initial_files-false");
+        }
+        let status = child
             .args([
                 "--ignored",
                 "--exact",
@@ -919,7 +1098,16 @@ fn pooled_recovery_keeps_exactly_one_receipt() {
             .status()
             .unwrap();
         assert_eq!(status.signal(), Some(9), "{step}");
-        let launched = !matches!(step, "leased" | "opened");
+        if step == "files" {
+            let db = crate::broker::storage::connect(&pool.0.join("pool.sqlite3")).unwrap();
+            assert!(
+                !db.prepare("SELECT 1 FROM initial_files")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+        }
+        let launched = !matches!(step, "leased" | "files" | "opened");
         for _ in 0..2 {
             let runner = Runner::open_pooled(&pool.0, &dir, &plan).unwrap();
             let receipts = runner.receipts().unwrap();

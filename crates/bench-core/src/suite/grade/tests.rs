@@ -25,6 +25,7 @@ fn report(plan: &Locked) -> Report {
         detail: Some("PASS".into()),
         duration_ms: Some(1),
         paused_ms: Some(0),
+        omitted: Some(Default::default()),
         operations: vec![],
         answer: Some("done".into()),
         exit_code: Some(0),
@@ -75,6 +76,7 @@ fn every_end_has_one_adjudication() {
     ] {
         let mut row = report(&plan);
         row.end = end;
+        row.omitted = (end == Collected).then(Default::default);
         if !matches!(end, Collected | Unusable) {
             row.answer = None;
         }

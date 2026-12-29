@@ -1,5 +1,7 @@
 //! Read what a worker left, after everything that could write there has ended.
-use modernflowbench_core::suite::{self, MAX_BYTES, MAX_FILE, MAX_FILES, Tree};
+use modernflowbench_core::suite::{
+    self, GeneratedDirs, MAX_BYTES, MAX_FILE, MAX_FILES, Omitted, Tree,
+};
 use rustix::fs::{Dir, Mode, OFlags, ResolveFlags, openat2};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -53,35 +55,55 @@ struct Folder {
     /// Path from the root, empty or with a final `/`.
     path: String,
     names: Vec<CString>,
+    generated: bool,
 }
 
-/// Read every file below `root`. This fails for anything that a [`Tree`]
-/// cannot hold, such as a link, instead of leaving it out. `start` was there
-/// before the worker, so it never counts as too much.
+/// Inspect an entire sandbox in tests, including files outside the project.
+#[cfg(test)]
 pub(super) fn read(root: &File, start: &Tree) -> Result<Tree, Problem> {
+    capture(root, start, None).map(|(tree, _)| tree)
+}
+
+/// Read the source and account for output separately. Both walks are
+/// bounded and use the same descriptor checks, even inside a cache.
+pub(super) fn capture(
+    root: &File,
+    start: &Tree,
+    policy: Option<&GeneratedDirs>,
+) -> Result<(Tree, Omitted), Problem> {
     let owner = rustix::process::geteuid().as_raw();
     let mut free = entries(start) + MAX_ENTRIES;
+    let mut output_free = Omitted::MAX_ENTRIES;
     let (mut files, mut bytes) = (BTreeMap::new(), 0);
-    let mut open = |handle: File, path: String| {
-        let names = names(&handle, &path, &mut free)?;
+    let mut omitted = Omitted::default();
+    let mut open = |handle: File, path: String, generated| {
+        let remaining = if generated {
+            &mut output_free
+        } else {
+            &mut free
+        };
+        let names = names(&handle, &path, remaining)?;
         let folder = Folder {
             handle,
             path,
             names,
+            generated,
         };
         Ok::<_, Problem>(folder)
     };
     let top = root.metadata().and_then(|meta| readable(root, &meta));
     let top = top.map_err(|error| Host(error.to_string()))?;
-    let mut folders = vec![open(top, String::new())?];
+    let mut folders = vec![open(top, String::new(), false)?];
     while let Some(folder) = folders.last_mut() {
         let Some(name) = folder.names.pop() else {
             folders.pop();
             continue;
         };
-        let Ok(text) = name.to_str() else {
-            let folder = &folder.path;
-            return Err(Rule(format!("{folder}: a name is not UTF-8")));
+        let text = match name.to_str() {
+            Ok(text) => text,
+            // Only used for diagnostics. Lookup always uses the exact bytes.
+            Err(_) if folder.generated => "<non-UTF-8>",
+            Err(_) => return Err(Rule(format!("{}: a name is not UTF-8", folder.path))),
         };
         let place = format!("{}{text}", folder.path);
         let failed = |error: io::Error| Host(format!("{place}: {error}"));
@@ -95,15 +117,24 @@ pub(super) fn read(root: &File, start: &Tree) -> Result<Tree, Problem> {
             return Err(Rule(format!("{place}: belongs to another user")));
         }
         let (kind, mode) = (meta.file_type(), meta.mode());
+        if folder.generated && !kind.is_dir() {
+            // Do not open output, follow a link or wait on a FIFO.
+            omitted
+                .add(meta.len())
+                .map_err(|_| Rule("too many omitted bytes".into()))?;
+            continue;
+        }
         if !kind.is_dir() && !kind.is_file() {
             return Err(Rule(format!("{place}: neither a file nor a folder")));
         }
         let file = readable(&handle, &meta).map_err(failed)?;
+        let generated = folder.generated;
         if kind.is_dir() {
             if folders.len() >= MAX_DEPTH {
                 return Err(Rule(format!("{place}: nested too deeply")));
             }
-            folders.push(open(file, format!("{place}/"))?);
+            let generated = generated || policy.is_some_and(|dirs| dirs.matches(&place));
+            folders.push(open(file, format!("{place}/"), generated)?);
             continue;
         }
         // A sparse file can claim to be larger than any memory.
@@ -118,7 +149,8 @@ pub(super) fn read(root: &File, start: &Tree) -> Result<Tree, Problem> {
         read.map_err(failed)?;
         files.insert(place, suite::File::new(mode & 0o100 != 0, &contents));
     }
-    Tree::new(files).map_err(|refusal| Rule(format!("{refusal:?}")))
+    let source = Tree::new(files).map_err(|refusal| Rule(format!("{refusal:?}")))?;
+    Ok((source, omitted))
 }
 
 /// Open what a handle leads to, even if the worker has taken away its own
@@ -153,6 +185,76 @@ mod tests {
     use crate::{broker::tests::Scratch, suite::write};
     use rustix::fs::{CWD, FileType, mknodat};
     use std::os::unix::{ffi::OsStrExt, fs::symlink, net::UnixListener};
+
+    #[test]
+    fn only_generated_directories_are_counted_without_opening_files() {
+        let plan = suite::fixture::locked();
+        let scratch = Scratch::new();
+        let root = File::open(&scratch.0).unwrap();
+        let collect = || capture(&root, &Tree::default(), plan.generated_dirs());
+        let output = scratch.0.join("pkg/node_modules/.bin");
+        fs::create_dir_all(&output).unwrap();
+        symlink("/etc/passwd", output.join("tool")).unwrap();
+        symlink("loop", output.join("loop")).unwrap();
+        mknodat(CWD, output.join("fifo"), FileType::Fifo, Mode::RUSR, 0).unwrap();
+        let weird = std::ffi::OsStr::from_bytes(b"\xff");
+        fs::write(output.join(weird), b"ab").unwrap();
+        let sparse = File::create(output.join("large")).unwrap();
+        sparse.set_len(1 << 40).unwrap();
+        let left = ["build", ".gitignore", "pkg/node_modules.bak/change"];
+        fs::create_dir(scratch.0.join("pkg/node_modules.bak")).unwrap();
+        for name in left {
+            fs::write(scratch.0.join(name), "*").unwrap();
+        }
+        let (source, omitted) = collect().unwrap();
+        assert_eq!(source.files().len(), left.len());
+        assert!(left.iter().all(|name| source.files().contains_key(*name)));
+        assert_eq!(
+            omitted,
+            Omitted {
+                files: 5,
+                bytes: (1 << 40) + 11 + 4 + 2
+            }
+        );
+        // An old plan never skipped the link, even below a known name.
+        assert!(matches!(read(&root, &Tree::default()), Err(Rule(_))));
+        // A workspace package can be hard-linked into node_modules.
+        // Each source name is still read and checked as a regular file.
+        fs::hard_link(scratch.0.join("build"), output.join("copy")).unwrap();
+        let (linked, skipped) = collect().unwrap();
+        assert_eq!(linked, source);
+        assert_eq!(skipped.files, omitted.files + 1);
+        assert_eq!(skipped.bytes, omitted.bytes + 1);
+        for name in ["dist", "pkg/target", "pkg/node_modules.bak/tool", "tests"] {
+            let link = scratch.0.join(name);
+            symlink("node_modules", &link).unwrap();
+            assert!(matches!(collect(), Err(Rule(s)) if s.contains(name)));
+            fs::remove_file(link).unwrap();
+        }
+        fs::create_dir_all(output.join("d/".repeat(MAX_DEPTH))).unwrap();
+        assert!(matches!(collect(), Err(Rule(s)) if s.contains("nested too deeply")));
+    }
+
+    #[test]
+    fn caches_share_one_limit_apart_from_source() {
+        let plan = suite::fixture::locked();
+        let scratch = Scratch::new();
+        let root = File::open(&scratch.0).unwrap();
+        let collect = || capture(&root, &Tree::default(), plan.generated_dirs());
+        let dirs = ["target", "node_modules"].map(|dir| scratch.0.join(dir));
+        for dir in &dirs {
+            fs::create_dir(dir).unwrap();
+        }
+        for n in 0..Omitted::MAX_ENTRIES {
+            File::create(dirs[n % 2].join(n.to_string())).unwrap();
+        }
+        let (source, omitted) = collect().unwrap();
+        assert_eq!(source, Tree::default());
+        assert_eq!(omitted.files, 100_000);
+        assert_eq!(omitted.bytes, 0);
+        File::create(dirs[0].join("extra")).unwrap();
+        assert!(matches!(collect(), Err(Rule(s)) if s.contains("too many files and folders")));
+    }
 
     #[test]
     fn a_folder_is_read_completely_or_not_at_all() {

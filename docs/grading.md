@@ -24,7 +24,9 @@ In memory, use `Grader::check` with the locked plan and its run. Pass a reopened
 
 The driver gets the complete project with the unmanaged edit. It also gets the check IDs, inputs and suite seed. It builds twice from scratch. It must give the same observation both times. Each answer must carry the full check ID in the frozen order. A missing, repeated, extra or reordered ID invalidates the observation. An explicit `None` for a question means the program **ran** and gave no usable answer. That check failed.
 
-`Trial::result` applies the edit to the **complete** project. After a broken build the driver rebuilds that unchanged project. Its answers must reproduce the baseline observed during the recheck. A missing answer also triggers this comparison, unless the baseline itself lacked any answer. In that case the driver builds the reference edit and must reproduce all its successful answers. A failed control invalidates the grade.
+`Trial::result` applies the edit to a fresh copy of the **complete** project. [Generated files](suite.md#reserve-build-folders) never enter the patch. The scorer checks the patch against the plan again during replay, before handing any source to the verifier. The verifier has no access to the worker's directory. Its limits still apply to the reconstructed source, including unexpected files outside the reserved folders.
+
+After a broken build the driver rebuilds that unchanged project. Its answers must reproduce the baseline observed during the recheck. A missing answer also triggers this comparison, unless the baseline itself lacked any answer. In that case the driver builds the reference edit and must reproduce all its successful answers. A failed control invalidates the grade.
 
 If the worker leaves exactly the same tree as a control, including the no-op, the answers must match that control. Disagreement between complete runs is invalid even if neither run passed. It cannot be retried to obtain a better score.
 

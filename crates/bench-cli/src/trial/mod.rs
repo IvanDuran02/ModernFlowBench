@@ -400,6 +400,7 @@ impl<'p> Runner<'p> {
             detail: None,
             duration_ms: None,
             paused_ms: None,
+            omitted: None,
             operations: Vec::new(),
             answer: None,
             exit_code: None,
@@ -524,12 +525,13 @@ impl<'p> Runner<'p> {
                 report.answer = Some(answer);
                 // The worker may have used the time for more changes.
                 let files = if stopped.at < deadline {
-                    files::read(&project, &start.source)
+                    files::capture(&project, &start.source, self.plan.generated_dirs())
                 } else {
                     Err(Problem::Host("stopped after the deadline".into()))
                 };
                 let (end, problem) = match files {
-                    Ok(tree) => {
+                    Ok((tree, omitted)) => {
+                        report.omitted = self.plan.generated_dirs().map(|_| omitted);
                         left = Some(tree);
                         (End::Collected, None)
                     }
@@ -567,6 +569,7 @@ impl<'p> Runner<'p> {
         let trial = match self.run.record(self.plan, report.clone(), left) {
             // The files are too much for the project, or do not fit into it.
             Err(refusal) if left.is_some() => {
+                report.omitted = None;
                 (report.end, report.detail) = (End::Unusable, Some(format!("{refusal:?}")));
                 self.run.record(self.plan, report, None)?
             }
@@ -605,6 +608,7 @@ impl<'p> Runner<'p> {
             detail: None,
             duration_ms: None,
             paused_ms: None,
+            omitted: None,
             answer: None,
             exit_code: None,
             oom_kills: None,
@@ -702,6 +706,16 @@ fn marked(what: &str) -> (End, String) {
     (End::Interrupted, detail)
 }
 
+impl broker::CallMonitor for Talk<'_> {
+    fn allowed(&self) -> bool {
+        self.valid().is_ok()
+    }
+
+    fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
+        self.watch.during(reply)
+    }
+}
+
 impl Talk<'_> {
     /// Returns the answer of the worker, or why there is none.
     fn run(&mut self, task: &[u8], inference: Option<&mut Inference<'_>>) -> Ended<String> {
@@ -784,8 +798,7 @@ impl Talk<'_> {
         journal::operation(self.db, self.session, &operation.hex())
             .map_err(|error| (End::Interrupted, format!("{error:?}")))?;
         // Both journals can take time as well, so the broker asks once more.
-        let valid = || self.valid().is_ok();
-        let result = to.broker.infer_while(&to.lease, request, simulated, &valid);
+        let result = to.broker.infer_while(&to.lease, request, simulated, self);
         let Err(error) = result else {
             return match self.plan.leaks(text.as_bytes()) {
                 true => Err(marked("reply")),

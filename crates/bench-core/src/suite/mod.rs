@@ -64,13 +64,13 @@ pub use driver::{Driver, Observation, Query};
 pub use freeze::{Cases, Environment, MAX_BLOB, Rejection, Suite, Validated};
 pub use grade::{Grade, Grader};
 pub use plan::{
-    Cell, Config, Draft, Exclusion, Identity, Locked, MAX_LEASE_SECONDS, Request,
+    Cell, Config, Draft, Exclusion, GeneratedDirs, Identity, Locked, MAX_LEASE_SECONDS, Request,
     TRIAL_GRACE_SECONDS,
 };
 pub use profile::{Profile, Start};
 pub use records::{Id, Namespace, Objects, Sha, Stamp};
 pub use run::{
-    Edit, End, Limits, MAX_OPERATIONS, Proof, Quota, Report, Run, Setup, Trial, own_exit,
+    Edit, End, Limits, MAX_OPERATIONS, Omitted, Proof, Quota, Report, Run, Setup, Trial, own_exit,
 };
 pub use strict::MAX_JSON;
 pub use tree::{File, MAX_BYTES, MAX_FILE, MAX_FILES, Patch, Tree};

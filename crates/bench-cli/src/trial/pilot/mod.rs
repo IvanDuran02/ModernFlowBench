@@ -1,4 +1,5 @@
 //! Opt-in synthetic pilot. No external service, repository or credentials.
+mod output;
 use super::{
     grading::Grades,
     tests::{Account, demand, never},

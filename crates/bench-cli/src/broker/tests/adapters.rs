@@ -206,6 +206,27 @@ fn drift_stops_the_route_without_erasing_spend() {
 }
 
 #[test]
+fn pending_calls_do_not_end_an_adapter_attempt() {
+    let (_dir, b, mut p, t, e) = prepare(Adapter::Codex0180);
+    let (mut attempt, _) = begin(&mut p, &b, t, &e);
+    let mut other = t;
+    other.scope.attempt = id(42);
+    let lease = reserve(&b, other).unwrap();
+    concurrent::with_pending_calls(
+        &b,
+        4,
+        &|n| {
+            b.infer(&lease, request(other, n, 1), demand(n, 1)).unwrap();
+        },
+        || {
+            attempt.infer(&e, id(5), 1, demand(5, 1)).unwrap();
+            attempt.finish(&e, TRACE.as_bytes()).unwrap();
+        },
+    );
+    assert_eq!(b.calls(), Ok(5));
+}
+
+#[test]
 fn lost_reply_cannot_be_retried_or_claim_identity() {
     let (dir, b, mut p, t, e) = prepare(Adapter::Codex0180);
     let (mut a, _) = begin(&mut p, &b, t, &e);

@@ -233,17 +233,19 @@ impl Drop for Scope {
     }
 }
 
-// Publication and teardown by another controller can invalidate a sample.
-// No task has been sent at any call site that retries an authorization.
+// A peer may be between writing its private mounts and recording the bytes.
+// Give it the same brief retry window as publication and teardown. Every
+// retry measures again, before any handoff. Emergencies stop immediately.
 pub(crate) fn fresh<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
     let until = boot_ms() + 1000;
     loop {
         match operation() {
-            Err(Error::Busy | Error::Unmeasured("populated" | "memory.stat" | "pids.current"))
-                if boot_ms() < until =>
-            {
-                sleep(TICK)
-            }
+            Err(
+                Error::Busy
+                | Error::Unmeasured("populated" | "memory.stat" | "pids.current")
+                | Error::Short(Pool::RamBytes, _)
+                | Error::Paused(Pool::RamBytes, _),
+            ) if boot_ms() < until => sleep(TICK),
             other => return other,
         }
     }

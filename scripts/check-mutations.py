@@ -20,6 +20,15 @@ SHARDS = range(1, 5)
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
 CASES = [
+    ("cli", "admission/worker.rs", "| Error::Short(Pool::RamBytes, _)", "",
+     "a_waiting_trial_rechecks_memory_after_a_peer_finishes_writing"),
+    ("cli", "admission/worker.rs", "| Error::Paused(Pool::RamBytes, _)", "",
+     "a_new_claim_rechecks_a_pause_during_a_peer_write"),
+    ("cli", "admission/worker.rs", "| Error::Short(Pool::RamBytes, _)", "| Error::Emergency(Pool::RamBytes, _)",
+     "initial_files_cannot_hide_a_memory_emergency"),
+    ("cli", "admission/mod.rs", "let (_, _, limits) = self.owned(&tx, attempt)?;",
+     'let limits = tx.query_row("SELECT * FROM active WHERE attempt=?", [attempt.0], limits)?;',
+     "a_waiting_trial_rechecks_memory_after_a_peer_finishes_writing"),
     ("cli", "admission/mod.rs", ".checked_sub(memory_max)", ".checked_sub(0)",
      "both_arms_get_only_the_pages_written_outside_the_group_limit"),
     ("cli", "admission/mod.rs", "allocated.min(room)", "allocated",

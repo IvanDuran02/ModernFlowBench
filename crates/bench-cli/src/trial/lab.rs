@@ -841,6 +841,7 @@ fn independent_runs_share_the_pool() {
 #[ignore = "requires a Linux user session, cgroups, local disk and Bubblewrap"]
 fn two_large_inputs_share_the_pool_even_after_the_workers_delete_them() {
     use std::io::{BufRead, BufReader};
+    use std::sync::mpsc::{Receiver, Sender, channel};
     // Split 20,000 files and 96 MiB across both private mounts to stay
     // within the current limit for a single tree. Include one-byte files.
     let tree = || {
@@ -872,8 +873,11 @@ for root in ('/work', '/home'):
 print(blocks * 512, flush=True)
 sys.stdin.readline()
 "#;
-    let mut live = Vec::new();
-    for i in 0..2 {
+    let run = |i, notify: Sender<()>, peer: Receiver<()>| {
+        let together = || {
+            notify.send(()).unwrap();
+            peer.recv_timeout(Duration::from_secs(45)).unwrap();
+        };
         let dir = scratch.0.join(format!("large-{i}"));
         let runner = Runner::create_pooled(
             &scratch.0,
@@ -892,6 +896,8 @@ sys.stdin.readline()
             .unwrap()
             .reserve(&turn, &limits, 60)
             .unwrap();
+        // Both claims must fit before either controller writes its files.
+        together();
         let room = runner
             .host
             .open(&Spec {
@@ -903,13 +909,10 @@ sys.stdin.readline()
                 seconds: 60,
             })
             .unwrap();
-        live.push((runner, id, room));
-    }
-    for (_, _, room) in &live {
+        // Keep both sets of files until both starts have been authorized.
+        together();
         room.stream().write_all(b"go\n").unwrap();
-    }
-    let db = crate::broker::storage::connect(&scratch.0.join("pool.sqlite3")).unwrap();
-    for (runner, id, room) in live {
+        let db = crate::broker::storage::connect(&scratch.0.join("pool.sqlite3")).unwrap();
         room.stream()
             .set_read_timeout(Some(Duration::from_secs(15)))
             .unwrap();
@@ -927,7 +930,13 @@ sys.stdin.readline()
         eprintln!("initial files {bytes} bytes, group limit {cap} bytes");
         room.stop(None).unwrap();
         runner.host.pool().unwrap().release().unwrap();
-    }
+    };
+    let (one, from_one) = channel();
+    let (two, from_two) = channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| run(0, one, from_two));
+        run(1, two, from_one);
+    });
 }
 
 #[test]

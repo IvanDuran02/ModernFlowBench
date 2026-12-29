@@ -41,7 +41,69 @@ fn initial_files_cannot_hide_a_memory_emergency() {
     waiting(&a, c.attempt);
     a.record_files(c.attempt, 90, 10).unwrap();
     group(&dir.0, "memory.current", "106");
-    assert_eq!(a.start(c.attempt), Err(Emergency(RamBytes, 17)));
+    let mut calls = 0;
+    let result = worker::fresh(|| {
+        calls += 1;
+        a.start(c.attempt)
+    });
+    assert_eq!(result, Err(Emergency(RamBytes, 17)));
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn a_waiting_trial_rechecks_memory_after_a_peer_finishes_writing() {
+    let dir = setup();
+    group(&dir.0, "memory.max", "115");
+    let (a, b) = (open(&dir.0), open(&dir.0));
+    let (one, two) = (claim(&dir.0, 1, 50), claim(&dir.0, 2, 50));
+    a.reserve(&one).unwrap();
+    b.reserve(&two).unwrap();
+    waiting(&a, one.attempt);
+    b.prepare(two.attempt, "/user/jobs/two").unwrap();
+    group(&dir.0, "two/cgroup.events", "populated 1");
+    group(&dir.0, "two/memory.stat", "active_anon 0\ninactive_anon 0");
+    group(&dir.0, "two/pids.current", "1");
+    // Both copies are in memory. Only the second has been recorded.
+    group(&dir.0, "memory.current", "60");
+    b.record_files(two.attempt, 30, 20).unwrap();
+    assert_eq!(b.record_files(one.attempt, 30, 20), Err(Ownership));
+    let mut calls = 0;
+    worker::fresh(|| {
+        let result = b.start(two.attempt);
+        calls += 1;
+        if calls == 1 {
+            assert_eq!(result, Err(Short(RamBytes, 30)));
+            a.record_files(one.attempt, 30, 20).unwrap();
+        }
+        result
+    })
+    .unwrap();
+    assert_eq!(calls, 2);
+    a.start(one.attempt).unwrap();
+}
+
+#[test]
+fn a_new_claim_rechecks_a_pause_during_a_peer_write() {
+    let dir = setup();
+    group(&dir.0, "memory.max", "115");
+    let (a, b) = (open(&dir.0), open(&dir.0));
+    let one = claim(&dir.0, 1, 96);
+    a.reserve(&one).unwrap();
+    waiting(&a, one.attempt);
+    group(&dir.0, "memory.current", "95");
+    let two = claim(&dir.0, 2, 4);
+    let mut calls = 0;
+    worker::fresh(|| {
+        let result = b.reserve(&two);
+        calls += 1;
+        if calls == 1 {
+            assert_eq!(result, Err(Paused(RamBytes, 16)));
+            a.record_files(one.attempt, 95, 1).unwrap();
+        }
+        result
+    })
+    .unwrap();
+    assert_eq!(calls, 2);
 }
 
 #[test]

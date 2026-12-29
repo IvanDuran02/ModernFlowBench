@@ -206,7 +206,7 @@ impl Tree {
         if let Some(path) = tree.files.keys().find(wrong) {
             return Err(Refusal::Path(path.clone()));
         }
-        let edges = links::inspect(&tree.files, File::target)
+        let edges = links::inspect(&tree.files, File::target, |_| false)
             .map_err(|(path, reason)| Refusal::Link(path.into(), reason))?;
         for (path, dest) in edges {
             let name = dest.ok_or_else(|| {

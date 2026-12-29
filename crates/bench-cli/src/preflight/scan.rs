@@ -30,6 +30,7 @@ pub struct Scan {
     subdirectory: Option<String>,
     bytes: u64,
     files: BTreeMap<String, Row>,
+    directories: BTreeSet<String>,
     context: BTreeSet<String>,
     excluded: BTreeSet<String>,
     stack: BTreeSet<&'static str>,
@@ -50,6 +51,7 @@ impl Scan {
             subdirectory: None,
             bytes: 0,
             files: BTreeMap::new(),
+            directories: BTreeSet::new(),
             context: BTreeSet::new(),
             excluded: BTreeSet::new(),
             stack: BTreeSet::new(),
@@ -104,7 +106,10 @@ impl Scan {
         }
         self.remaining().map(|_| ())
     }
-    pub fn account_path(&mut self, path: &str) -> Result<()> {
+    pub fn account_path(&mut self, path: &str, directory: bool) -> Result<()> {
+        if directory {
+            self.directories.insert(path.to_owned());
+        }
         if self.subdirectory.is_none()
             && let Some((first, _)) = path.split_once('/')
         {
@@ -313,7 +318,7 @@ impl Scan {
         root.walk("", &mut |p, handle, m| {
             let dir = m.is_dir();
             self.step()?;
-            self.account_path(p)?;
+            self.account_path(p, dir)?;
             let name = p.rsplit('/').next().ok_or(SCOPE)?;
             if name == ".git"
                 || dir
@@ -366,8 +371,12 @@ impl Scan {
     }
     pub fn finish(self, meta: &Value, git: bool) -> Result<(Value, Blobs, String)> {
         self.remaining()?;
-        let edges = links::inspect(&self.files, |row| row.target.as_deref())
-            .map_err(|(path, reason)| link_error(path, reason))?;
+        let edges = links::inspect(
+            &self.files,
+            |row| row.target.as_deref(),
+            |name| self.directories.contains(name),
+        )
+        .map_err(|(path, reason)| link_error(path, reason))?;
         let mut links = BTreeMap::new();
         let mut rows = BTreeMap::new();
         for (path, row) in &self.files {
@@ -472,6 +481,11 @@ mod tests {
         bytes.limits.bytes = 8 << 20;
         bytes.add("first", false, &vec![0; 8 << 20]).unwrap();
         assert!(bytes.add("next", false, b"x").is_err());
+        let mut paths = Scan::new(Policy::load(None).unwrap(), "test".into());
+        paths.path_bytes = (24 << 20) - 2;
+        paths.account_path("a", false).unwrap();
+        paths.add_link("a", b"b").unwrap();
+        assert!(paths.add_link("b", b"c").is_err());
         let mut clock = Scan::new(Policy::load(None).unwrap(), "test".into());
         clock.limits.seconds = 1;
         clock.start -= std::time::Duration::from_secs(2);

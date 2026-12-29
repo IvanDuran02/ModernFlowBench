@@ -88,6 +88,8 @@ def check(base):
                 break
         if detail["version"] == 3:
             assert manifest["producer"] == "preflight_4", manifest
+            missing = any(row["missing"] for row in detail["links"].values())
+            assert (b"Some link targets are missing" in proc.stderr) == missing, proc
             private.validate(detail)
             private.validate(json.loads((path / "snapshot.json").read_bytes()))
         else:
@@ -234,8 +236,8 @@ def check(base):
     invoke("discover", working, reason="unsupported")
     bad.unlink()
 
-    def git(*argv):
-        return subprocess.check_output(["/usr/bin/git", *argv], cwd=repo, text=True,
+    def git(*argv, data=None):
+        return subprocess.check_output(["/usr/bin/git", *argv], cwd=repo, text=True, input=data,
                                        env={"HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1",
                                             "PATH": "/usr/bin:/bin"}).strip()
 
@@ -434,6 +436,33 @@ def check(base):
         found = invoke("discover", *flags, root=project)[1]["links"]
         assert found[key("bin/tool")] == dict(target="../target/debug/tool", missing=True), found
         assert found[key("tool")]["missing"], found
+    # Empty and excluded directories are still known to be directories.
+    for folder in ("empty", "node_modules"):
+        (project / folder).mkdir()
+        (project / "alias").symlink_to(folder)
+        refusal = invoke("discover", working, root=project, reason="scope_denied")
+        assert b"Directory links" in refusal, refusal
+        (project / "alias").unlink()
+
+    # A Git tree can explicitly include a directory with no file entries.
+    def revision(entries):
+        tree = git("-C", project, "mktree", data=entries)
+        return git("-C", project, "-c", "user.email=test@example.org", "-c", "user.name=Test",
+                   "commit-tree", tree, "-m", "synthetic")
+
+    empty = git("-C", project, "mktree", data="")
+    target = git("-C", project, "hash-object", "-w", "--stdin", data="empty")
+    ref = revision(f"040000 tree {empty}\tempty\n120000 blob {target}\talias\n")
+    refusal = invoke("discover", "--revision", ref, root=project, reason="scope_denied")
+    assert b"Directory links" in refusal, refusal
+
+    # Reusing one Git blob keeps the fixture small. Its target counts once
+    # per path, so these names and targets exceed 24 MiB together.
+    target = git("-C", project, "hash-object", "-w", "--stdin", data="./" * 1023 + "aa")
+    ref = revision("".join(f"120000 blob {target}\tl{i}\n" for i in range(12 * 1024)))
+    refusal = invoke("discover", "--revision", ref, root=project, reason="unsupported")
+    assert b"Inventory limit" in refusal, refusal
+
     # A pinned fd is readable as target text, never as the contents of the
     # destination. Links in Git metadata and multiply linked entries stay out.
     os.link(alias, project / "second", follow_symlinks=False)

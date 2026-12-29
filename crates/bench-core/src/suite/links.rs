@@ -41,10 +41,12 @@ fn destination(path: &str, target: &str) -> Result<String, &'static str> {
 
 /// Direct edges between selected entries. A chain ending outside the selection
 /// has no destination for any of its links. Discovery reports those names and
-/// a suite requires a complete graph.
+/// a suite requires a complete graph. Discovery may also know about empty
+/// or excluded directories that have no file rows.
 pub fn inspect<T>(
     files: &BTreeMap<String, T>,
     target: impl Fn(&T) -> Option<&str>,
+    directory: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<&str, Option<&str>>, (&str, &'static str)> {
     let mut edges = BTreeMap::new();
     for (path, file) in files {
@@ -54,10 +56,11 @@ pub fn inspect<T>(
         let dest = files.get_key_value(&name).map(|(key, _)| key.as_str());
         if dest.is_none() {
             let prefix = format!("{name}/");
-            if files
-                .range(prefix.clone()..)
-                .next()
-                .is_some_and(|(key, _)| key.starts_with(&prefix))
+            if directory(&name)
+                || files
+                    .range(prefix.clone()..)
+                    .next()
+                    .is_some_and(|(key, _)| key.starts_with(&prefix))
                 || name
                     .match_indices('/')
                     .any(|(i, _)| files.contains_key(&name[..i]))
@@ -111,7 +114,7 @@ mod tests {
             ("alias".into(), Some("src//name")),
         ]);
         let check = |files: &BTreeMap<String, Option<&str>>| {
-            inspect(files, |v| *v)
+            inspect(files, |v| *v, |_| false)
                 .map(|_| ())
                 .map_err(|(_, reason)| reason)
         };
@@ -128,6 +131,7 @@ mod tests {
             ("src/name/file", DIRECTORY),
             (".", DIRECTORY),
             ("file/", DIRECTORY),
+            ("file/.", DIRECTORY),
             ("alias", CHAIN),
         ] {
             files.insert("alias".into(), Some(text));
@@ -141,14 +145,14 @@ mod tests {
         assert_eq!(check(&files), Err(CHAIN));
         files.insert("src/name".into(), Some("../missing"));
         assert_eq!(
-            inspect(&files, |v| *v).unwrap(),
+            inspect(&files, |v| *v, |_| false).unwrap(),
             BTreeMap::from([("alias", None), ("src/name", None)])
         );
         let mut chain = BTreeMap::from([("0".to_string(), String::new())]);
         for i in 1..=41 {
             chain.insert(i.to_string(), (i - 1).to_string());
             assert_eq!(
-                inspect(&chain, |v| (!v.is_empty()).then_some(v.as_str())).is_ok(),
+                inspect(&chain, |v| (!v.is_empty()).then_some(v.as_str()), |_| false).is_ok(),
                 i <= 40
             );
         }

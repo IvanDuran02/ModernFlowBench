@@ -346,7 +346,7 @@ impl Reader {
                     return Err(GIT);
                 }
                 let path = format!("{base}{name}");
-                scan.account_path(&path)?;
+                scan.account_path(&path, matches!(mode, "40000" | "040000"))?;
                 let raw = entries.get(end + 1..end + 21).ok_or(GIT)?;
                 let object = raw.iter().fold(String::with_capacity(40), |mut s, b| {
                     use std::fmt::Write;

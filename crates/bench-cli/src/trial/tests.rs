@@ -679,30 +679,55 @@ fn a_worker_is_not_blamed_for_what_others_did() {
     let plan = locked();
     let silent: fn(&mut Inside) = |_| ();
     let table = [
-        (silent, false, (Some(1), Some(0)), End::Exited),
-        (silent, false, (Some(255), Some(0)), End::Exited),
+        (silent, false, (Some(1), Some(0)), Ok(End::Exited)),
+        (silent, false, (Some(255), Some(0)), Ok(End::Exited)),
         // Nobody could count what the kernel killed.
-        (silent, false, (Some(1), None), End::Interrupted),
+        (
+            silent,
+            false,
+            (Some(1), None),
+            Err("may have lacked memory"),
+        ),
         // Anyone can send a signal.
-        (silent, false, (Some(129), None), End::Interrupted),
-        (silent, false, (Some(143), Some(0)), End::Interrupted),
+        (
+            silent,
+            false,
+            (Some(129), Some(0)),
+            Err("ended by a signal"),
+        ),
+        (
+            silent,
+            false,
+            (Some(143), Some(0)),
+            Err("ended by a signal"),
+        ),
         // The shell could not start it, or it ended like that itself.
-        (silent, false, (Some(126), Some(0)), End::Interrupted),
-        (silent, false, (Some(127), Some(0)), End::Interrupted),
-        (silent, false, (Some(137), Some(1)), End::OutOfMemory),
-        (silent, false, (None, Some(2)), End::OutOfMemory),
-        (silent, false, (None, Some(0)), End::Interrupted),
-        (silent, false, (None, None), End::Interrupted),
+        (
+            silent,
+            false,
+            (Some(126), Some(0)),
+            Err("may not have started"),
+        ),
+        (
+            silent,
+            false,
+            (Some(127), Some(0)),
+            Err("may not have started"),
+        ),
+        (silent, false, (Some(137), Some(1)), Ok(End::OutOfMemory)),
+        (silent, false, (None, Some(2)), Ok(End::OutOfMemory)),
+        (silent, false, (None, Some(0)), Err("ended from outside")),
+        (silent, false, (None, None), Err("ended from outside")),
         // It has closed the conversation itself.
-        (silent, true, (None, Some(0)), End::Protocol),
-        (silent, true, (None, Some(1)), End::OutOfMemory),
+        (silent, true, (None, Some(0)), Ok(End::Protocol)),
+        (silent, true, (None, Some(1)), Ok(End::OutOfMemory)),
         // These have an answer, or a reason of their own.
-        (Inside::answer, true, (None, Some(1)), End::Collected),
+        (Inside::answer, true, (None, Some(1)), Ok(End::Collected)),
         (
             |inside| inside.write(b"\n"),
             true,
             (None, Some(1)),
-            End::Protocol,
+            Ok(End::Protocol),
         ),
     ];
     for (n, (work, lasting, exit, end)) in table.into_iter().enumerate() {
@@ -714,11 +739,12 @@ fn a_worker_is_not_blamed_for_what_others_did() {
         let report = trial.report();
         assert_eq!(
             (report.end, report.exit_code, report.oom_kills),
-            (end, exit.0, exit.1),
+            (end.unwrap_or(End::Interrupted), exit.0, exit.1),
             "{n}"
         );
-        let unclear = report.detail.as_deref() == Some("may not have started");
-        assert_eq!(unclear, matches!(exit.0, Some(126 | 127)), "{n}");
+        if let Err(reason) = end {
+            assert_eq!(report.detail.as_deref(), Some(reason), "{n}");
+        }
         let receipt = &runner.receipts().unwrap()[0];
         assert_eq!(runner.trial(receipt).unwrap().report(), report);
     }
@@ -885,13 +911,15 @@ fn nothing_is_sent_while_a_journal_is_busy() {
 #[test]
 fn a_pause_is_not_held_against_a_worker() {
     let plan = locked();
-    for (answers, end) in [(false, End::Interrupted), (true, End::Collected)] {
+    for (answers, lasting) in [(false, false), (false, true), (true, false)] {
+        let end = [End::Interrupted, End::Collected][usize::from(answers)];
         let fake = Fake::new(move |inside, _| {
             assert!(inside.ask(1).is_some());
             if answers {
                 inside.answer();
             }
         });
+        fake.0.lasting.store(lasting, Ordering::Relaxed);
         *fake.0.exit.lock().unwrap() = (Some(1), Some(0));
         let mut runner = fake.create(&plan).unwrap();
         let account = Account::new(1, 1);

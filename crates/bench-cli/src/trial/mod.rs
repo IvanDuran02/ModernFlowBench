@@ -456,12 +456,12 @@ impl<'p> Runner<'p> {
                 let other = |text: &str| (End::Interrupted, text.to_owned());
                 let (end, detail) = match (end, report.exit_code) {
                     _ if killed => (End::OutOfMemory, detail),
-                    _ if left_early => (End::Protocol, "closed the conversation".into()),
                     _ if absent => other("nobody listened for a while"),
+                    _ if left_early => (End::Protocol, "closed the conversation".into()),
+                    (End::Exited, None) => other("ended from outside"),
                     _ if report.oom_kills.is_none() => other("may have lacked memory"),
                     (_, Some(126 | 127)) => other("may not have started"),
                     (_, Some(code)) if !own_exit(code) => other("ended by a signal"),
-                    (End::Exited, None) => other("ended from outside"),
                     _ => (end, detail),
                 };
                 (report.end, report.detail) = (end, Some(detail));

@@ -400,6 +400,8 @@ send(answer="done")
                 );
                 let killed = report.oom_kills.is_some_and(|kills| kills > 0);
                 assert_eq!(killed, end == End::OutOfMemory, "{report:?}");
+                let outside = report.detail.as_deref() == Some("ended from outside");
+                assert_eq!(outside, (end, exit_code) == (End::Interrupted, None));
             });
         }
     });

@@ -102,22 +102,40 @@ def summary(doc):
     if report is None:
         return result
 
+    observations = dict(seen["file_states"])
+
     def state(offset, claimed):
-        observed = dict(seen["file_states"]).get(offset)
+        observed = observations.get(offset)
         if observed is not None:
             return "observed", observed["value"]
         return "reported", claimed
 
-    def unchanged(previous, offset, claimed):
-        a, left = state(previous["end_ms"], previous["end_state"])
-        b, right = state(offset, claimed)
+    def unchanged(start, before, end, after):
+        a, left = state(start, before)
+        b, right = state(end, after)
         assert a == b and None not in (left, right), "the examples require comparable states"
-        return left == right
+        values = {"reported": set(), "observed": set()}
+        values[a].update([left, right])
+        for ms, reading in observations.items():
+            if start < ms < end and reading["value"] is not None:
+                values["observed"].add(reading["value"])
+        for c in commands:
+            for boundary in ["start", "end"]:
+                ms, number = c[boundary + "_ms"], c[boundary + "_state"]
+                if start < ms < end and ms not in observations and number is not None:
+                    values["reported"].add(number)
+        return all(len(group) <= 1 for group in values.values())
 
     def changed_during_overlap(check):
-        concurrent = any(other is not check and other["start_ms"] < check["end_ms"]
-                         and other["end_ms"] > check["start_ms"] for other in commands)
-        return concurrent and not unchanged(check, check["start_ms"], check["start_state"])
+        concurrent = any(other is not check and (other["start_ms"] == check["start_ms"] or
+                         other["start_ms"] < check["end_ms"] and other["end_ms"] > check["start_ms"])
+                         for other in commands)
+        return concurrent and not unchanged(check["start_ms"], check["start_state"],
+                                            check["end_ms"], check["end_state"])
+
+    def latest(rows):
+        end = max(c["end_ms"] for c in rows)
+        return [c for c in rows if c["end_ms"] == end]
 
     checks = [c for c in commands if c["group"] == "checks"]
     possible = [c for c in commands if c["group"] == "mixed" or None in c["programs"]]
@@ -127,11 +145,18 @@ def summary(doc):
         earlier = [p for p in checks if p is not cmd and p["status"] != "unfinished"
                    and p["invocation"] == cmd["invocation"] and p["end_ms"] <= cmd["start_ms"]]
         if earlier:
-            previous = max(earlier, key=lambda c: c["end_ms"])
+            candidates = latest(earlier)
+            if len(candidates) != 1 or candidates[0]["start_ms"] == cmd["start_ms"]:
+                repetition = missing("ambiguous_order")
+                break
+            previous = candidates[0]
             if changed_during_overlap(previous):
                 repetition = missing("concurrent_change")
                 break
-            if unchanged(previous, cmd["start_ms"], cmd["start_state"]):
+            if unchanged(previous["end_ms"], previous["end_state"], cmd["start_ms"], cmd["start_state"]):
+                if changed_during_overlap(cmd):
+                    repetition = missing("concurrent_change")
+                    break
                 repeats.append(cmd)
     else:
         repeated = {t for c in repeats for t in span(c)} - pauses
@@ -140,15 +165,19 @@ def summary(doc):
     first = missing("never_checked")
     if checks:
         first = known(min(c["start_ms"] for c in checks))
-        last = max(checks, key=lambda c: c["end_ms"])
+        candidates = latest(checks)
+        last = candidates[0]
         if any(c["end_ms"] >= last["end_ms"] for c in possible):
             final = missing("ambiguous_command")
+        elif len(candidates) > 1:
+            final = missing("ambiguous_order")
         elif last["status"] == "unfinished":
             final = missing("unfinished")
         elif changed_during_overlap(last):
             final = missing("concurrent_change")
         else:
-            final = known(last["status"] if unchanged(last, duration, report["final_state"]) else "changed")
+            same = unchanged(last["end_ms"], last["end_state"], duration, report["final_state"])
+            final = known(last["status"] if same else "changed")
     if any(not checks or c["start_ms"] < first["value"] for c in possible):
         first = missing("ambiguous_command")
     if not checks and possible:

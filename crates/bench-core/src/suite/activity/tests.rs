@@ -152,7 +152,12 @@ fn cutoff_requires_a_running_command_and_a_coordinator_stop() {
     case["report"]["commands"][1]["end_ms"] = Value::Null;
     case["report"]["commands"][1]["status"] = json!("running");
     case["observed"]["value"]["cutoff_ms"] = json!(null);
-    assert_eq!(record(&case).commands(), Err(Reason::MissingEnd));
+    let missing = record(&case);
+    assert_eq!(missing.commands(), Err(Reason::MissingEnd));
+    assert_eq!(
+        reopen(&missing.bytes()).unwrap().commands(),
+        Err(Reason::MissingEnd)
+    );
     case["observed"]["value"]["cutoff_ms"] = json!(49);
     assert_eq!(record(&case).commands(), Err(Reason::InvalidReport));
 }
@@ -202,6 +207,7 @@ fn inconsistent_coordinator_evidence_is_refused() {
 #[test]
 fn only_the_coordinator_can_supply_provider_limits() {
     let mut case = examples().remove(8);
+    case["observed"]["value"]["between_calls"] = json!([[0, 60]]);
     let seen = case["observed"].clone();
     case["report"]["provider_limit"] = json!([[0, 100]]);
     let invalid = record(&case);
@@ -210,6 +216,7 @@ fn only_the_coordinator_can_supply_provider_limits() {
     for activity in [invalid, record(&case)] {
         assert_eq!(json!(activity.observed()), seen);
         let summary = activity.summary();
+        assert_eq!(summary.between_calls_ms.get(), Ok(&50));
         let split = summary.split.get().unwrap();
         assert_eq!(split.provider_limit_ms, 60);
         assert_eq!(split.model_ms, 15);
@@ -330,6 +337,13 @@ fn mixed_and_unknown_commands_cannot_certify_the_first_or_last_check() {
             "ambiguous_command"
         );
         assert_eq!(measures(&case)["final_version"]["value"], "failed");
+        case["report"]["commands"][1]["start_ms"] = json!(5);
+        case["report"]["commands"][1]["end_ms"] = json!(10);
+        assert_eq!(measures(&case)["first_check_ms"]["value"], 5);
+        assert_eq!(
+            measures(&case)["final_version"]["reason"],
+            "ambiguous_command"
+        );
     }
 }
 
@@ -365,22 +379,133 @@ fn edits_during_a_check_leave_coverage_unknown() {
 }
 
 #[test]
+fn an_edit_during_the_rerun_prevents_counting_a_repeat() {
+    let mut case = examples().remove(10);
+    for observed in [
+        json!([]),
+        json!([
+            [0,{"value":1,"reason":null}], [50,{"value":1,"reason":null}],
+            [60,{"value":1,"reason":null}], [120,{"value":2,"reason":null}]
+        ]),
+    ] {
+        case["observed"]["value"]["file_states"] = observed;
+        assert_eq!(measures(&case)["repeats"]["reason"], "concurrent_change");
+        let mut later = case.clone();
+        let rows = later["report"]["commands"].as_array_mut().unwrap();
+        rows[1]["start_ms"] = json!(90);
+        rows[1]["end_ms"] = json!(92);
+        rows.swap(1, 2);
+        assert_eq!(measures(&later)["repeats"]["reason"], "concurrent_change");
+    }
+    case["observed"]["value"]["file_states"] = json!([]);
+    case["report"]["commands"][2]["start_ms"] = json!(63);
+    case["report"]["commands"][2]["start_state"] = json!(2);
+    assert_eq!(measures(&case)["repeats"]["value"]["count"], 0);
+    assert_eq!(measures(&case)["final_version"]["value"], "passed");
+}
+
+#[test]
+fn matching_endpoints_cannot_hide_a_reverted_edit() {
+    let mut case = examples().remove(12);
+    assert_eq!(
+        measures(&case)["final_version"]["reason"],
+        "concurrent_change"
+    );
+    case["observed"]["value"]["file_states"] = json!([
+        [0,{"value":7,"reason":null}], [22,{"value":8,"reason":null}],
+        [60,{"value":7,"reason":null}]
+    ]);
+    // The coordinator alone saw a change. Its numbers and the harness's
+    // numbers are unrelated, even when they describe the same files.
+    case["report"]["commands"][1]["end_state"] = json!(1);
+    case["report"]["commands"][2]["start_state"] = json!(1);
+    assert_eq!(
+        measures(&case)["final_version"]["reason"],
+        "concurrent_change"
+    );
+    case["observed"]["value"]["file_states"][1][1]["value"] = json!(7);
+    assert_eq!(measures(&case)["final_version"]["value"], "passed");
+    // Ignore a conflicting report at the observed offset. Another report
+    // at an unsampled offset can still show a change within that source.
+    case["report"]["commands"][1]["end_state"] = json!(2);
+    assert_eq!(measures(&case)["final_version"]["value"], "passed");
+    case["report"]["commands"][2]["start_state"] = json!(2);
+    assert_eq!(
+        measures(&case)["final_version"]["reason"],
+        "concurrent_change"
+    );
+
+    let mut case = examples().remove(12);
+    case["report"]["commands"][0]["end_ms"] = json!(10);
+    assert_eq!(measures(&case)["final_version"]["value"], "changed");
+    let mut rerun = case["report"]["commands"][0].clone();
+    rerun["start_ms"] = json!(50);
+    rerun["end_ms"] = json!(60);
+    case["report"]["commands"]
+        .as_array_mut()
+        .unwrap()
+        .push(rerun);
+    assert_eq!(measures(&case)["repeats"]["value"]["count"], 0);
+    assert_eq!(measures(&case)["final_version"]["value"], "passed");
+}
+
+#[test]
+fn overlapping_commands_include_long_runs_and_tied_starts_but_not_adjacent_work() {
+    let mut case = examples().remove(10);
+    let mut edit = case["report"]["commands"][1].clone();
+    let mut check = case["report"]["commands"][2].clone();
+    edit["start_ms"] = json!(0);
+    edit["end_ms"] = json!(90);
+    let mut search = edit.clone();
+    search["steps"] = json!([["rg"]]);
+    search["start_ms"] = json!(5);
+    search["end_ms"] = json!(10);
+    check["start_ms"] = json!(20);
+    check["end_ms"] = json!(60);
+    case["report"]["commands"] = json!([edit, search, check]);
+    assert_eq!(
+        measures(&case)["final_version"]["reason"],
+        "concurrent_change"
+    );
+
+    edit["start_ms"] = json!(60);
+    case["report"]["commands"] = json!([check, edit]);
+    assert_eq!(measures(&case)["final_version"]["value"], "passed");
+    edit["start_ms"] = json!(5);
+    edit["end_ms"] = json!(20);
+    case["report"]["commands"] = json!([edit, check]);
+    assert_eq!(measures(&case)["final_version"]["value"], "passed");
+    edit["start_ms"] = json!(20);
+    for end in [20, 60] {
+        check["end_ms"] = json!(end);
+        for rows in [json!([edit, check]), json!([check, edit])] {
+            case["report"]["commands"] = rows;
+            assert_eq!(
+                measures(&case)["final_version"]["reason"],
+                "concurrent_change"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_most_recent_completed_check_is_chosen_by_finish() {
     let mut case = examples().remove(0);
     let mut commands = Vec::new();
-    for (start, end, state) in [(0, 30, 2), (5, 20, 1), (50, 60, 2)] {
+    for (start, end) in [(0, 30), (5, 20), (50, 60)] {
         let mut cmd = case["report"]["commands"][5].clone();
         cmd["start_ms"] = json!(start);
         cmd["end_ms"] = json!(end);
-        cmd["start_state"] = json!(state);
-        cmd["end_state"] = json!(state);
         commands.push(cmd);
     }
+    commands[1]["start_state"] = Value::Null;
     case["report"]["commands"] = json!(commands);
     assert_eq!(measures(&case)["repeats"]["value"]["count"], 1);
     case["report"]["commands"][1]["end_ms"] = json!(30);
     assert_eq!(measures(&case)["repeats"]["reason"], "ambiguous_order");
     case["report"]["commands"][0]["status"] = json!("unfinished");
+    case["report"]["commands"][1]["start_state"] = json!(1);
+    case["report"]["commands"][1]["end_state"] = json!(1);
     assert_eq!(measures(&case)["repeats"]["value"]["count"], 0);
     case["report"]["commands"].as_array_mut().unwrap().remove(1);
     assert_eq!(measures(&case)["repeats"]["value"]["count"], 0);

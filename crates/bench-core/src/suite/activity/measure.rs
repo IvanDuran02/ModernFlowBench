@@ -85,15 +85,41 @@ fn first_check(commands: &[Command]) -> Evidence<u64> {
     first.map(|c| c.start_ms).ok_or(Reason::NeverChecked)
 }
 
-impl Observed {
+struct FileStates<'a> {
+    seen: &'a Observed,
+    // Boundary samples in time order. The flag identifies coordinator readings.
+    samples: Vec<(u64, bool, u64)>,
+}
+
+impl<'a> FileStates<'a> {
+    fn new(seen: &'a Observed, commands: &[Command]) -> Self {
+        let mut samples: Vec<_> = seen
+            .file_states
+            .iter()
+            .filter_map(|(ms, state)| state.get().ok().map(|n| (*ms, true, *n)))
+            .collect();
+        for cmd in commands {
+            for (ms, state) in [(cmd.start_ms, cmd.start_state), (cmd.end_ms, cmd.end_state)] {
+                if let Some(n) = state
+                    && seen.file_states.binary_search_by_key(&ms, |s| s.0).is_err()
+                {
+                    samples.push((ms, false, n));
+                }
+            }
+        }
+        samples.sort_unstable();
+        Self { seen, samples }
+    }
+
     /// State numbers have separate namespaces. An observation supersedes
     /// a claim at the same boundary, even when that leaves no common source.
     fn unchanged(&self, a: (u64, Option<u64>), b: (u64, Option<u64>)) -> Evidence<bool> {
         let state = |(at, reported): (u64, Option<u64>)| match self
+            .seen
             .file_states
             .binary_search_by_key(&at, |&(ms, _)| ms)
         {
-            Ok(i) => self.file_states[i].1.get().map(|n| (true, *n)),
+            Ok(i) => self.seen.file_states[i].1.get().map(|n| (true, *n)),
             Err(_) => reported.map(|n| (false, n)).ok_or(Reason::MissingState),
         };
         let (source, left) = state(a)?;
@@ -101,19 +127,41 @@ impl Observed {
         if source != other {
             return Err(Reason::DifferentSources);
         }
-        Ok(left == right)
+        if left != right {
+            return Ok(false);
+        }
+        // Equal endpoints can hide an edit that was reverted. Look for a
+        // difference within either source, keeping their numbers separate.
+        let mut observed = source.then_some(left);
+        let mut reported = (!source).then_some(left);
+        let i = self.samples.partition_point(|s| s.0 <= a.0);
+        for &(ms, coordinator, n) in &self.samples[i..] {
+            if ms >= b.0 {
+                break;
+            }
+            let value = if coordinator {
+                &mut observed
+            } else {
+                &mut reported
+            };
+            if *value.get_or_insert(n) != n {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
-    fn check_runs<'a>(&self, commands: &'a [Command]) -> Vec<CheckRun<'a>> {
+    fn check_runs<'c>(&self, commands: &'c [Command]) -> Vec<CheckRun<'c>> {
         let mut runs = Vec::new();
         let mut latest_end = 0;
         for (i, cmd) in commands.iter().enumerate() {
-            // Commands are in start order. Only a previous end or the next
-            // start can put another command inside this run.
+            // Commands are in start order. Equal starts have no reliable
+            // order, even if a command took less than one millisecond.
             let concurrent = latest_end > cmd.start_ms
-                || commands
-                    .get(i + 1)
-                    .is_some_and(|next| next.start_ms < cmd.end_ms);
+                || (i > 0 && commands[i - 1].start_ms == cmd.start_ms)
+                || commands.get(i + 1).is_some_and(|next| {
+                    next.start_ms == cmd.start_ms || next.start_ms < cmd.end_ms
+                });
             latest_end = latest_end.max(cmd.end_ms);
             if cmd.group != Group::Checks {
                 continue;
@@ -165,14 +213,17 @@ impl Observed {
             Status::Unfinished => return Err(Reason::Unfinished),
         };
         run.coverage?;
-        if self.unchanged((check.end_ms, check.end_state), (self.duration_ms, last))? {
+        if self.unchanged(
+            (check.end_ms, check.end_state),
+            (self.seen.duration_ms, last),
+        )? {
             Ok(result)
         } else {
             Ok(FinalVersion::Changed)
         }
     }
 
-    fn repeats<'a>(&self, checks: &[CheckRun<'a>]) -> Evidence<Vec<&'a Command>> {
+    fn repeats<'c>(&self, checks: &[CheckRun<'c>]) -> Evidence<Vec<&'c Command>> {
         // Parallel copies are not each other's repeat. An interrupted run
         // can repeat an earlier run but cannot establish a completed check.
         let mut runs = std::collections::BTreeMap::<usize, Vec<&CheckRun>>::new();
@@ -213,6 +264,7 @@ impl Observed {
                 (prior.end_ms, prior.end_state),
                 (current.start_ms, current.start_state),
             )? {
+                run.coverage?;
                 repeats.push(current);
             }
         }
@@ -249,8 +301,9 @@ impl Activity {
         };
         let report = self.0.reported.get();
         let commands = self.commands().unwrap_or_default();
-        let checks = seen.check_runs(commands);
-        let repeats = seen.repeats(&checks);
+        let states = FileStates::new(seen, commands);
+        let checks = states.check_runs(commands);
+        let repeats = states.repeats(&checks);
         let mut events = Vec::new();
         let mut mark = |[start, end]: [u64; 2], lane: Lane| {
             events.push((start, lane as usize, 1));
@@ -340,7 +393,7 @@ impl Activity {
                 count: rows.len(),
                 ms: repeated,
             })),
-            final_version: reading(seen.final_version(&checks, commands, report.final_state)),
+            final_version: reading(states.final_version(&checks, commands, report.final_state)),
         });
         Summary {
             between_calls_ms: Reading::known(between),

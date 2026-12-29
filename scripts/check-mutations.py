@@ -20,6 +20,8 @@ SHARDS = range(1, 5)
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
 CASES = [
+    ("cli", "admission/worker.rs", '"OOMPolicy=continue",', '"OOMPolicy=stop",',
+     "probe_survives_its_child_running_out_of_memory"),
     ("cli", "admission/worker.rs", "pending || self.order()?", "self.order()?",
      "emergency_blocks_every_handoff_and_sheds_running_jobs_in_order"),
     ("cli", "admission/worker.rs", "self.order()?.first()", "self.order()?.last()",

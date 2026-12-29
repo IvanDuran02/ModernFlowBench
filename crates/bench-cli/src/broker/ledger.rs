@@ -115,8 +115,12 @@ fn check_active(db: &Connection, lease: &Lease, now: i64, boot: &str, epoch: i64
 }
 
 impl Store {
+    pub(super) fn validate_active(&self, lease: &Lease, now: i64) -> Result<()> {
+        check_active(&self.db, lease, now, &self.boot, self.epoch)
+    }
+
     pub(super) fn validate_lease(&self, lease: &Lease, now: i64) -> Result<()> {
-        check_active(&self.db, lease, now, &self.boot, self.epoch)?;
+        self.validate_active(lease, now)?;
         for (pool, limit) in lease.terms.pools() {
             check_pool(
                 &self.db,

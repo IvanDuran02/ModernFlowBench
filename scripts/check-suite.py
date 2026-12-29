@@ -274,7 +274,7 @@ def derive_run(fixture, plan, plan_objects, setup):
     suite, = (id for id, text in plan_objects.items() if text.startswith('{') and
               json.loads(text).get("kind") == "suite")
     run = f"run_{stamp['namespace']}"
-    root = objects.keep(dict(format="run-setup-1", plan_digest=plan, setup=setup))
+    root = objects.keep(dict(format="run-setup-2", plan_digest=plan, setup=setup))
     parent = objects.record(ms, [plan], [root], kind="run", run_id=run, plan_id=record["plan_id"], plan_digest=plan,
                             started_ms=ms)
 
@@ -392,7 +392,7 @@ bundle = bundles["run"]
 setup = dict(
     stamp=dict(namespace="d" * 32, created_ms=3), worker_digest=sha("worker"), sandbox_digest=sha("sandbox"),
     limits=dict(memory_bytes=1 << 28, project_bytes=1 << 26, home_bytes=1 << 24, scratch_bytes=1 << 24,
-                cpu_percent=100, tasks=32))
+                cpu_percent=100, tasks=32, inference=dict(requests=10000, units=10000, units_per_request=1)))
 run = derive_run(fixture, bundles["portable"]["plan_digest"], bundles["portable"]["objects"], setup)
 for part in [run, *run["trials"]]:
     validate(part["objects"])
@@ -454,7 +454,11 @@ invalid = {
     "locked-plan-1": [
         lambda d: d["request"].pop("portable"), lambda d: d.update(suite_digest="0"),
         lambda d: d["request"]["expected"].update(effort="")],
-    "run-setup-1": [
+    "run-setup-2": [
+        lambda d: d["setup"]["limits"].pop("inference"),
+        lambda d: d["setup"]["limits"]["inference"].update(requests=10001),
+        lambda d: d["setup"]["limits"]["inference"].update(units=0),
+        lambda d: d["setup"]["limits"]["inference"].update(units_per_request=0),
         lambda d: d["setup"].pop("worker_digest"), lambda d: d["setup"]["limits"].update(tasks=0),
         lambda d: d["setup"]["limits"].pop("memory_bytes"), lambda d: d["setup"]["stamp"].update(namespace="d")],
     "trial-1": [

@@ -1,13 +1,13 @@
 //! Hostile workers in the real sandbox. None of them uses the network or any
 //! account, and nothing here is started by ordinary tests.
 use super::{
-    tests::{Account, Fake, demand, hasty, never},
+    tests::{Account, Fake, demand, hasty, never, setup},
     *,
 };
 use crate::{broker::tests::Scratch, suite::tests::ran_one_test};
 use modernflowbench_core::suite::{
     self,
-    fixture::{Fixture, locked, setup},
+    fixture::{Fixture, locked},
 };
 use serde_json::{Value, json};
 use std::{
@@ -86,10 +86,9 @@ answer("done")
 "#;
     let (scratch, plan) = (Scratch::new(), locked());
     let dir = scratch.0.join("run");
-    let limits = setup().limits;
-    let worker = worker(body);
-    let mut runner = Runner::create(&dir, &plan, setup().stamp, &worker, limits).unwrap();
     let account = Account::new(plan.schedule().len() as i64, 1);
+    let (limits, worker) = (account.limits(), worker(body));
+    let mut runner = Runner::create(&dir, &plan, setup().stamp, &worker, limits).unwrap();
     for cell in 0..plan.schedule().len() {
         // Every trial has a coordinator of its own.
         drop(runner);

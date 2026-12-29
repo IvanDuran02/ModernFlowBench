@@ -276,6 +276,7 @@ impl Host for Systemd {
             scratch_bytes: 0,
             cpu_percent: 0,
             tasks: 0,
+            inference: None,
         };
         digest(&json!(["sandbox-1", arguments("", "", &limits, 0)]))
     }

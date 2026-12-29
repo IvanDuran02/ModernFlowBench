@@ -450,7 +450,7 @@
       "additionalProperties": false,
       "required": ["format", "plan_digest", "setup"],
       "properties": {
-        "format": { "const": "run-setup-1" },
+        "format": { "const": "run-setup-2" },
         "plan_digest": { "$ref": "#/$defs/sha" },
         "setup": {
           "type": "object",
@@ -463,18 +463,31 @@
             "limits": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["memory_bytes", "project_bytes", "home_bytes", "scratch_bytes", "cpu_percent", "tasks"],
+              "required": [
+                "memory_bytes", "project_bytes", "home_bytes", "scratch_bytes", "cpu_percent", "tasks", "inference"
+              ],
               "properties": {
                 "memory_bytes": { "$ref": "#/$defs/weight" },
                 "project_bytes": { "$ref": "#/$defs/weight" },
                 "home_bytes": { "$ref": "#/$defs/weight" },
                 "scratch_bytes": { "$ref": "#/$defs/weight" },
                 "cpu_percent": { "$ref": "#/$defs/weight" },
-                "tasks": { "$ref": "#/$defs/weight" }
+                "tasks": { "$ref": "#/$defs/weight" },
+                "inference": { "anyOf": [{ "$ref": "#/$defs/quota" }, { "type": "null" }] }
               }
             }
           }
         }
+      }
+    },
+    "quota": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requests", "units", "units_per_request"],
+      "properties": {
+        "requests": { "type": "integer", "minimum": 1, "maximum": 10000 },
+        "units": { "$ref": "#/$defs/weight" },
+        "units_per_request": { "$ref": "#/$defs/weight" }
       }
     },
     "digest": { "anyOf": [{ "$ref": "#/$defs/sha" }, { "type": "null" }] },

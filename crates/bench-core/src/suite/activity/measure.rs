@@ -29,6 +29,7 @@ pub struct Checks {
     pub passed: usize,
     pub failed: usize,
     pub unfinished: usize,
+    pub unknown_outcome: usize,
     /// Union of wholly unrecognized commands, except pauses.
     pub unrecognized_ms: u64,
     /// Exact numerator and denominator in milliseconds.
@@ -85,6 +86,11 @@ fn first_check(commands: &[Command]) -> Evidence<u64> {
     first.map(|c| c.start_ms).ok_or(Reason::NeverChecked)
 }
 
+enum Comparison {
+    Endpoints,
+    DuringCheck,
+}
+
 struct FileStates<'a> {
     seen: &'a Observed,
     // Boundary samples in time order. The flag identifies coordinator readings.
@@ -113,7 +119,12 @@ impl<'a> FileStates<'a> {
 
     /// State numbers have separate namespaces. An observation supersedes
     /// a claim at the same boundary, even when that leaves no common source.
-    fn unchanged(&self, a: (u64, Option<u64>), b: (u64, Option<u64>)) -> Evidence<bool> {
+    fn unchanged(
+        &self,
+        a: (u64, Option<u64>),
+        b: (u64, Option<u64>),
+        comparison: Comparison,
+    ) -> Evidence<bool> {
         let state = |(at, reported): (u64, Option<u64>)| match self
             .seen
             .file_states
@@ -127,8 +138,8 @@ impl<'a> FileStates<'a> {
         if source != other {
             return Err(Reason::DifferentSources);
         }
-        if left != right {
-            return Ok(false);
+        if matches!(comparison, Comparison::Endpoints) || left != right {
+            return Ok(left == right);
         }
         // Equal endpoints can hide an edit that was reverted. Look for a
         // difference within either source, keeping their numbers separate.
@@ -151,6 +162,20 @@ impl<'a> FileStates<'a> {
         Ok(true)
     }
 
+    // Without an overlapping command, a change in the harness report may
+    // just be the check's output. Only compare coordinator samples here.
+    fn observed_change(&self, cmd: &Command) -> bool {
+        let states = &self.seen.file_states;
+        let first = states.partition_point(|s| s.0 < cmd.start_ms);
+        let mut values = states[first..]
+            .iter()
+            .take_while(|s| s.0 <= cmd.end_ms)
+            .filter_map(|(_, state)| state.get().ok());
+        values
+            .next()
+            .is_some_and(|initial| values.any(|n| n != initial))
+    }
+
     fn check_runs<'c>(&self, commands: &'c [Command]) -> Vec<CheckRun<'c>> {
         let mut runs = Vec::new();
         let mut latest_end = 0;
@@ -169,8 +194,14 @@ impl<'a> FileStates<'a> {
             let coverage = if concurrent {
                 // The check itself could have produced the change, or an
                 // overlapping edit could have left the new version untested.
-                self.unchanged((cmd.start_ms, cmd.start_state), (cmd.end_ms, cmd.end_state))
-                    .and_then(|same| same.then_some(()).ok_or(Reason::ConcurrentChange))
+                self.unchanged(
+                    (cmd.start_ms, cmd.start_state),
+                    (cmd.end_ms, cmd.end_state),
+                    Comparison::DuringCheck,
+                )
+                .and_then(|same| same.then_some(()).ok_or(Reason::ConcurrentChange))
+            } else if self.observed_change(cmd) {
+                Err(Reason::ConcurrentChange)
             } else {
                 Ok(())
             };
@@ -211,11 +242,13 @@ impl<'a> FileStates<'a> {
             Status::Passed => FinalVersion::Passed,
             Status::Failed => FinalVersion::Failed,
             Status::Unfinished => return Err(Reason::Unfinished),
+            Status::Unknown => return Err(Reason::UnknownOutcome),
         };
         run.coverage?;
         if self.unchanged(
             (check.end_ms, check.end_state),
             (self.seen.duration_ms, last),
+            Comparison::Endpoints,
         )? {
             Ok(result)
         } else {
@@ -263,6 +296,7 @@ impl<'a> FileStates<'a> {
             if self.unchanged(
                 (prior.end_ms, prior.end_state),
                 (current.start_ms, current.start_state),
+                Comparison::Endpoints,
             )? {
                 run.coverage?;
                 repeats.push(current);
@@ -382,6 +416,7 @@ impl Activity {
             passed: count(Status::Passed),
             failed: count(Status::Failed),
             unfinished: count(Status::Unfinished),
+            unknown_outcome: count(Status::Unknown),
             unrecognized_ms: unrecognized,
             share: reading(
                 (eligible > 0)

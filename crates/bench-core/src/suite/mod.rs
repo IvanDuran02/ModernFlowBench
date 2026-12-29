@@ -46,6 +46,7 @@ mod driver;
 pub mod fixture;
 mod freeze;
 mod grade;
+pub mod links;
 mod markdown;
 mod plan;
 pub mod prepared;
@@ -88,6 +89,8 @@ pub enum Refusal {
     Limit(&'static str),
     /// An unsafe path, or one that is both a file and a folder.
     Path(String),
+    /// A symbolic link and the reason this tree cannot contain it.
+    Link(String, &'static str),
     /// Bytes for this SHA-256 are missing or different.
     Blob(String),
     /// A candidate record or its grader files are inconsistent.

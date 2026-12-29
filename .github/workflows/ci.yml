@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   setup:
     name: Rust, frozen contracts and offline demo
@@ -51,13 +55,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     # Each job sets only its own output, in any completion order.
     outputs:
       shard_1: ${{ steps.check.outputs.shard_1 }}
       shard_2: ${{ steps.check.outputs.shard_2 }}
       shard_3: ${{ steps.check.outputs.shard_3 }}
       shard_4: ${{ steps.check.outputs.shard_4 }}
+      shard_5: ${{ steps.check.outputs.shard_5 }}
+      shard_6: ${{ steps.check.outputs.shard_6 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -33,15 +33,24 @@ for name in [
     "crates/bench-cli/src/verifier/sandbox.py",
     "crates/bench-cli/src/supervisor/lab.py",
     "crates/bench-cli/src/broker/tests.rs",
+    "crates/bench-cli/src/admission/worker.rs",
+    "crates/bench-cli/src/trial/sandbox.rs",
+    "scripts/lab/pilot-library.py",
     "scripts/lab/probe-codex.py",
 ]:
-    links = re.findall(r'"--symlink",\s*"([^"]+)",\s*"(/lib(?:64)?)"', (ROOT / name).read_text())
+    source = (ROOT / name).read_text()
+    prefix = r'"--symlink",\s*'
+    if name.endswith("trial/sandbox.rs"):
+        assert '["--symlink", target, link]' in source, "use the trial links in order"
+        prefix = r'\('
+    links = re.findall(prefix + r'"([^"]+)",\s*"(/lib(?:64)?)"', source)
     assert links == [("usr/lib", "/lib"), ("usr/lib64", "/lib64")], f"wrong loader links in {name}"
 
 workflow = (ROOT / ".github/workflows/labs.yml").read_text()
 config = yaml.load(workflow, Loader=yaml.BaseLoader)
 events = config["on"]
-assert set(events) == {"schedule", "workflow_dispatch"} and events["schedule"][0]["cron"], "run labs separately"
+assert set(events) == {"schedule", "workflow_dispatch"}, "run labs separately"
+assert events["schedule"] == [{"cron": "27 4 * * *"}], "run labs daily at 04:27 UTC"
 assert config["permissions"] == {"contents": "read"}, "read-only labs"
 assert "secrets" not in workflow.lower(), "no workflow secrets"
 job, = config["jobs"].values()
@@ -80,4 +89,40 @@ exit "$status"
         assert all(required.issubset(cmd.split()) for cmd in commands), "run locked release labs one at a time"
         assert [cmd.split("--test-threads=1 ")[1] for cmd in commands] == LABS, "run exactly the documented labs"
 
-print("Sandbox loader links, lab workflow and failure checks passed.")
+
+def ignored_tests(*targets):
+    # --list never runs the tests. Lab filters only apply to the CLI library.
+    listing = subprocess.run(["cargo", "test", "--locked", "--offline", *targets, "--", "--ignored", "--list"],
+                             cwd=ROOT, check=True, text=True, stdout=subprocess.PIPE, timeout=120)
+    return re.findall(r"^(.+): test$", listing.stdout, re.MULTILINE)
+
+
+workspace = ignored_tests("--workspace", "--tests")
+ignored = set(workspace)
+assert len(workspace) == len(ignored), "give each opt-in test a distinct path"
+cli = set(ignored_tests("-p", "modernflowbench", "--lib"))
+hosted = set()
+for command in LABS:
+    pattern, *skips = command.split(" --skip ")
+    if pattern.startswith("--exact "):
+        matches = {pattern.removeprefix("--exact ")} & cli
+    else:
+        matches = {name for name in cli if name.startswith(pattern)}
+    matches -= set(skips)
+    assert matches, f"no ignored tests for {command}"
+    hosted.update(matches)
+
+# One helper only runs as a subprocess. The browser runs in ordinary CI.
+child = "admission::worker::tests::crash_child"
+worker = (ROOT / "crates/bench-cli/src/admission/worker.rs").read_text()
+assert re.search(rf'"--exact",\s*"{child}",\s*"--ignored"', worker), "real_crashes starts its child"
+browser = "render::instrumented_hostile_report"
+assert f"{browser} -- --ignored --exact" in (ROOT / ".github/workflows/ci.yml").read_text(), "run the browser"
+hosted.update([child, browser])
+
+section = (ROOT / "CONTRIBUTING.md").read_text().split("### Linux labs")[1].split("### ")[0]
+manual = {name for line in section.splitlines() if line.startswith("| `")
+          for name in re.findall(r"`([\w:]+)`", line.split("|")[1])}
+assert manual == ignored - hosted, f"update Linux labs or its table for {manual ^ (ignored - hosted)}"
+assert hosted <= cli, f"stale lab names: {hosted - cli}"
+print(f"Sandbox loader links, lab workflow and coverage of {len(ignored)} opt-in tests passed.")

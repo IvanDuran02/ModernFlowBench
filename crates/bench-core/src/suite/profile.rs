@@ -231,9 +231,23 @@ impl Components {
             .iter()
             .map(|(p, (_, f)): (&String, &(usize, File))| (p.clone(), f.clone()));
         Tree::new(files.collect())?;
+        // A chain is one component, or all ordinary source. Checking each
+        // edge also covers unclassified aliases and intermediate links.
+        for (path, dest) in &tree.links {
+            if owners.get(path) != owners.get(dest) {
+                return Err(Refusal::Link(
+                    path.clone(),
+                    "Assign the link and its target to the same component.",
+                ));
+            }
+        }
         for (path, row) in &owners {
             let owner = &rows[*row];
-            let text = std::str::from_utf8(tree.files()[path].bytes()).unwrap_or("\0");
+            let file = &tree.files()[path];
+            if file.target().is_some() {
+                continue; // The owner also claims the file that holds the text.
+            }
+            let text = std::str::from_utf8(file.bytes()).unwrap_or("\0");
             let loaded = owner.custom() && owner.state == State::Available;
             if loaded && (text.contains('\0') || !only_text(text)) {
                 return Err(Refusal::Component(
@@ -301,7 +315,7 @@ impl Components {
             home: Tree::new(home.map(|(p, (_, f))| (p.clone(), f.clone())).collect())?,
         })
     }
-    /// `profile-1`. The visible difference between one arm and the others.
+    /// The visible difference between one arm and the others.
     pub(super) fn describe(&self, arm: &str, profile: Profile, start: &Start) -> Value {
         let row = |component: &Component| {
             let (disposition, reason) = component.disposition(profile);
@@ -309,7 +323,12 @@ impl Components {
                 "material":component.material,"kind":component.kind});
             (component.component_id.to_string(), row)
         };
-        json!({"format":"profile-1","arm_id":arm,"source_digest":start.source.digest(),
+        let format = if start.source.has_links() {
+            "profile-2"
+        } else {
+            "profile-1"
+        };
+        json!({"format":format,"arm_id":arm,"source_digest":start.source.digest(),
             "home_digest":start.home.digest(),
             "components":self.rows.iter().map(row).collect::<BTreeMap<_, _>>()})
     }

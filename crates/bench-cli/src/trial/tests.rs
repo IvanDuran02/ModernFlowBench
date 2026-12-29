@@ -643,7 +643,7 @@ fn every_end_has_its_own_name() {
                 inside.answer();
             },
             End::Unusable,
-            "link: neither a file nor a folder",
+            "link: new project links are not allowed",
         ),
         (
             "a name that a terminal would obey",
@@ -652,7 +652,7 @@ fn every_end_has_its_own_name() {
                 inside.answer();
             },
             End::Unusable,
-            "\\u{1b}[2J: neither a file nor a folder",
+            "\\u{1b}[2J: new project links are not allowed",
         ),
         (
             "a file instead of a folder",
@@ -720,7 +720,7 @@ fn an_edit_that_does_not_fit_the_project_is_unusable() {
     let trial = run_next(&mut fake.create(&plan).unwrap()).unwrap();
     assert_eq!(trial.report().end, End::Unusable);
     let detail = trial.report().detail.as_deref();
-    assert_eq!(detail, Some("Limit(\"tree\")"));
+    assert!(detail.is_some_and(|text| text.contains("20,000") && text.contains("smaller")));
 }
 
 #[test]
@@ -819,38 +819,50 @@ fn a_worker_is_not_blamed_for_what_others_did() {
     }
 }
 
-// A journal flush can stall the coordinator for the entire one-second trial.
-// Only a measured gap with this reason can take the place of a timeout.
-fn matches_end(expected: End, end: End, detail: Option<&str>, paused_ms: Option<u64>) -> bool {
-    if end == expected {
+// A long journal flush can hide a timeout or a closed socket. Only the
+// cleanup lab supplies the precise detail expected from a closed socket.
+fn matches_end(
+    expected: End,
+    exit_detail: Option<&str>,
+    end: End,
+    detail: Option<&str>,
+    paused_ms: Option<u64>,
+) -> bool {
+    if end == expected && exit_detail.is_none_or(|wanted| detail == Some(wanted)) {
         // A stall during shutdown is recorded after the verdict is known.
         // A cancellation or memory kill also keeps its own verdict.
         return matches!(paused_ms, Some(0 | 1_000..));
     }
-    expected == End::Timeout
+    (expected == End::Timeout || exit_detail.is_some())
         && end == End::Interrupted
         && detail == Some("nobody listened for a while")
         && matches!(paused_ms, Some(1_000..))
 }
 
-// Check every sample. A genuine stall cannot prove the ordinary outcome, so
-// take one fresh sample after a stall. A broken poll or heartbeat fails twice.
-pub(super) fn check_end(expected: End, case: impl std::fmt::Debug, run: impl Fn() -> Trial) {
-    let trial = run();
-    let report = trial.report();
-    let detail = report.detail.as_deref();
-    assert!(
-        matches_end(expected, report.end, detail, report.paused_ms),
-        "expected {expected:?} for {case:?}, got {report:?}"
-    );
-    if report.paused_ms != Some(0) {
-        let ordinary = run();
-        let report = ordinary.report();
-        assert_eq!(
-            (report.end, report.paused_ms),
-            (expected, Some(0)),
-            "second sample for {case:?} {report:?}"
+fn check_end(expected: End, case: impl std::fmt::Debug, run: impl Fn() -> Trial) {
+    check_end_with_detail(expected, None, case, run);
+}
+
+// A genuine stall cannot prove the ordinary outcome. Check the verdict and
+// detail on both samples, and require the second sample to be uninterrupted.
+pub(super) fn check_end_with_detail(
+    expected: End,
+    exit_detail: Option<&str>,
+    case: impl std::fmt::Debug,
+    run: impl Fn() -> Trial,
+) {
+    for sample in 1..=2 {
+        let trial = run();
+        let report = trial.report();
+        let detail = report.detail.as_deref();
+        assert!(
+            matches_end(expected, exit_detail, report.end, detail, report.paused_ms),
+            "expected {expected:?} {exit_detail:?} for {case:?}, got {report:?}"
         );
+        if report.paused_ms == Some(0) {
+            return;
+        }
+        assert_eq!(sample, 1, "second sample for {case:?} {report:?}");
     }
 }
 
@@ -859,22 +871,54 @@ fn only_a_measured_stall_can_replace_a_timeout() {
     use End::{Cancelled, Interrupted, OutOfMemory, Timeout};
     let gap = Some("nobody listened for a while");
     for end in [Timeout, OutOfMemory, Interrupted, Cancelled] {
-        assert!(matches_end(end, end, None, Some(0)));
-        assert!(matches_end(end, end, None, Some(1_000)));
-        assert!(matches_end(end, end, None, Some(1_205)));
-        assert!(!matches_end(end, end, None, Some(999)));
-        assert!(!matches_end(end, end, None, None));
+        assert!(matches_end(end, None, end, None, Some(0)));
+        assert!(matches_end(end, None, end, None, Some(1_000)));
+        assert!(matches_end(end, None, end, None, Some(1_205)));
+        assert!(!matches_end(end, None, end, None, Some(999)));
+        assert!(!matches_end(end, None, end, None, None));
     }
-    assert!(matches_end(Timeout, Interrupted, gap, Some(1_000)));
-    assert!(matches_end(Timeout, Interrupted, gap, Some(1_100)));
+    assert!(matches_end(Timeout, None, Interrupted, gap, Some(1_000)));
+    assert!(matches_end(Timeout, None, Interrupted, gap, Some(1_100)));
     for paused in [None, Some(0), Some(999)] {
-        assert!(!matches_end(Timeout, Interrupted, gap, paused));
+        assert!(!matches_end(Timeout, None, Interrupted, gap, paused));
     }
     for detail in [None, Some("Storage"), Some("nobody listened")] {
-        assert!(!matches_end(Timeout, Interrupted, detail, Some(1_000)));
+        assert!(!matches_end(
+            Timeout,
+            None,
+            Interrupted,
+            detail,
+            Some(1_000)
+        ));
     }
-    assert!(!matches_end(Cancelled, Interrupted, gap, Some(1_000)));
-    assert!(!matches_end(Timeout, Cancelled, gap, Some(1_000)));
+    assert!(!matches_end(Cancelled, None, Interrupted, gap, Some(1_000)));
+    assert!(!matches_end(Timeout, None, Cancelled, gap, Some(1_000)));
+}
+
+#[test]
+fn only_a_measured_stall_can_replace_an_exit() {
+    use End::{Exited, Interrupted, Protocol};
+    let gap = Some("nobody listened for a while");
+    for (end, reason) in [
+        (Protocol, "closed the conversation"),
+        (Interrupted, "ended from outside"),
+        (Interrupted, "ended by a signal"),
+        (Exited, "no answer"),
+    ] {
+        let matches = |actual, detail, ms| matches_end(end, Some(reason), actual, detail, ms);
+        for ms in [Some(0), Some(1_100)] {
+            assert!(matches(end, Some(reason), ms));
+            assert!(!matches(end, Some("wrong reason"), ms));
+            assert!(!matches(End::Timeout, Some(reason), ms));
+        }
+        for ms in [None, Some(0), Some(999)] {
+            assert!(!matches(Interrupted, gap, ms));
+        }
+        assert!(matches(Interrupted, gap, Some(1_000)));
+        assert!(!matches(Interrupted, Some("nobody listened"), Some(1_000)));
+    }
+    // A malformed message is unrelated to a closed socket.
+    assert!(!matches_end(Protocol, None, Interrupted, gap, Some(1_000)));
 }
 
 /// It may have waited for something that the kernel killed. The time of a
@@ -1591,7 +1635,8 @@ fn revocation_ends_the_conversation() {
     let mut request = request();
     request.config.timeout_seconds = 5;
     let plan = lock_plan(request);
-    let run = |action: &'static str| {
+    let run = |action: &'static str, delay_ms| {
+        let (send, wait) = mpsc::channel();
         let account = Arc::new(Account::new(2, 2));
         let other = account.clone();
         let fake = Fake::new(move |inside, _| {
@@ -1600,11 +1645,20 @@ fn revocation_ends_the_conversation() {
                 other.broker.sign_out().unwrap();
             }
             match action {
-                "wait" => assert_eq!(inside.line(), None),
+                "wait" => {
+                    // The stream closes before the sandbox finishes stopping.
+                    let start = Instant::now();
+                    assert_eq!(inside.line(), None);
+                    send.send(start.elapsed()).unwrap();
+                }
                 "ask" => assert_eq!(inside.ask(2), None),
                 _ => inside.answer(),
             }
         });
+        if delay_ms > 0 {
+            *fake.0.stopping.lock().unwrap() =
+                Some(Box::new(move || sleep(Duration::from_millis(delay_ms))));
+        }
         if action == "stopping" {
             let other = account.clone();
             *fake.0.stopping.lock().unwrap() =
@@ -1620,26 +1674,49 @@ fn revocation_ends_the_conversation() {
         let inference = account.inference(&turn, &mut script).unwrap();
         let trial = runner.run(turn, Some(inference), &never()).unwrap();
         let report = trial.report();
+        let waited = wait.try_recv().ok();
+        let context = format!("{action} waited {waited:?}, stop delay {delay_ms} ms, {report:?}");
         assert_eq!(
             (report.end, report.detail.as_deref()),
             (End::Interrupted, Some("Revoked")),
-            "{action} {report:?}"
+            "{context}"
         );
-        assert!(report.answer.is_none() && trial.result().is_none());
+        assert!(
+            report.answer.is_none() && trial.result().is_none(),
+            "{context}"
+        );
         assert_eq!(
             (report.operations.len(), calls, account.broker.calls()),
-            (1, 1, Ok(1))
+            (1, 1, Ok(1)),
+            "{context}"
         );
         if action == "wait" {
-            assert!(
-                report.duration_ms.unwrap() < 1000 + report.paused_ms.unwrap(),
-                "{report:?}"
+            let paused = report.paused_ms.unwrap();
+            assert!(delay_ms == 0 || paused >= 1000, "{context}");
+            // Only a measured stall can excuse a slow poll on the first try.
+            let limit = Duration::from_millis(1000 + paused.saturating_sub(delay_ms));
+            assert!(waited.is_some_and(|time| time < limit), "{context}");
+        }
+        (trial, waited)
+    };
+    // Require a prompt EOF even if every shutdown stalls. A pause after
+    // the worker saw EOF cannot cast doubt on the conversation poll.
+    for delay_ms in [0, 1100] {
+        for sample in 1..=2 {
+            let (trial, waited) = run("wait", delay_ms);
+            if waited.unwrap() < Duration::from_secs(1) {
+                break;
+            }
+            assert_eq!(
+                sample,
+                1,
+                "wait {waited:?}, stop delay {delay_ms} ms, {:?}",
+                trial.report()
             );
         }
-        trial
-    };
-    for action in ["answer", "ask", "wait", "stopping"] {
-        check_end(End::Interrupted, action, || run(action));
+    }
+    for action in ["answer", "ask", "stopping"] {
+        check_end(End::Interrupted, action, || run(action, 0).0);
     }
 }
 
@@ -2237,4 +2314,180 @@ fn a_worker_cannot_ask_for_ever() {
 
 fn unused(_: &str) -> (Simulated, String) {
     unreachable!()
+}
+
+#[test]
+fn managed_link_edits_never_decide_the_grade_of_any_arm() {
+    use modernflowbench_core::suite::File as Source;
+    use std::os::unix::fs::symlink;
+    let mut fixture = Fixture::load();
+    fixture.0["cases"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|case| case["candidate"]["task_id"] == "heavy");
+    let prepare = |fixture: &Fixture| {
+        let proposed = fixture.propose(request(), &mut Parcel).unwrap();
+        let digest = proposed.digest().to_owned();
+        (proposed.lock(&digest).unwrap(), fixture.tree().unwrap())
+    };
+    let plain = prepare(&fixture);
+    fixture.0["links"] = json!({"CLAUDE.md":"AGENTS.md", "rates":"src/rates.def"});
+    fixture.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
+    let linked = prepare(&fixture);
+    let solution = fixture.case("heavy", "solutions")["reference"]["src/rates.def"]["data"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let unlink = |path: &Path| match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        result => result.unwrap(),
+    };
+    for change in [
+        "delete target",
+        "restore link",
+        "replace with text",
+        "dangling managed",
+        "dangling source",
+        "loop through instructions",
+        "replace target with folder",
+        "link to docs",
+        "absolute managed",
+    ] {
+        // The plain project has no links and only the bare arm lacks docs.
+        let (plan, original) = if change == "link to docs" {
+            &plain
+        } else {
+            &linked
+        };
+        for correct in [false, true] {
+            let mut graded = original.files().clone();
+            if correct {
+                graded.insert(
+                    "src/rates.def".into(),
+                    Source::new(false, solution.as_bytes()),
+                );
+            }
+            let fix = correct.then(|| solution.to_owned());
+            let fake = Fake::new(move |inside, _| {
+                let root = &inside.project;
+                if let Some(text) = &fix {
+                    fs::write(root.join("src/rates.def"), text).unwrap();
+                }
+                let link = root.join("CLAUDE.md");
+                let target = root.join("AGENTS.md");
+                match change {
+                    "delete target" => unlink(&target),
+                    "restore link" => {
+                        unlink(&link);
+                        fs::write(target, "new rules").unwrap();
+                        symlink("AGENTS.md", link).unwrap();
+                    }
+                    "replace with text" => {
+                        unlink(&link);
+                        fs::write(link, "ordinary text").unwrap();
+                    }
+                    "dangling managed" => {
+                        unlink(&link);
+                        symlink("missing", link).unwrap();
+                    }
+                    "dangling source" => {
+                        unlink(&root.join("rates"));
+                        symlink("missing", root.join("rates")).unwrap();
+                    }
+                    "loop through instructions" => {
+                        unlink(&target);
+                        symlink("CLAUDE.md", target).unwrap();
+                    }
+                    "replace target with folder" => {
+                        unlink(&target);
+                        fs::create_dir(&target).unwrap();
+                        fs::write(target.join("child"), "new rules").unwrap();
+                    }
+                    "link to docs" => {
+                        let readme = root.join("README.md");
+                        unlink(&readme);
+                        symlink("docs", readme).unwrap();
+                    }
+                    "absolute managed" => {
+                        unlink(&link);
+                        symlink("/private/notes", link).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                inside.answer();
+            });
+            let mut runner = fake.create(plan).unwrap();
+            let mut arms = BTreeSet::new();
+            let invalid = change == "dangling source";
+            for place in plan.schedule() {
+                let arm = &place.arm_id;
+                arms.insert(arm.as_str());
+                let trial = run_next(&mut runner).unwrap();
+                if invalid {
+                    assert_eq!(trial.report().end, End::Unusable, "{arm}");
+                    continue;
+                }
+                assert_eq!(
+                    trial.report().end,
+                    End::Collected,
+                    "{arm} {change}: {:?}",
+                    trial.report().detail
+                );
+                let edit = trial.edit().unwrap();
+                let expected = match (change, arm.as_str()) {
+                    ("delete target", "portable_current")
+                    | ("restore link", "portable_current")
+                    | ("loop through instructions", _) => vec!["AGENTS.md"],
+                    ("delete target", _) => vec![],
+                    ("restore link", _) => vec!["AGENTS.md", "CLAUDE.md"],
+                    ("replace target with folder", "portable_current") => {
+                        vec!["AGENTS.md", "AGENTS.md/child"]
+                    }
+                    ("replace target with folder", _) => vec!["AGENTS.md/child"],
+                    ("link to docs", _) => vec!["README.md"],
+                    _ => vec!["CLAUDE.md"],
+                };
+                assert_eq!(edit.managed(), expected, "{arm} {change}");
+                if change == "dangling managed" {
+                    let (_, file) = edit
+                        .patch()
+                        .files()
+                        .find(|(name, _)| *name == "CLAUDE.md")
+                        .unwrap();
+                    assert_eq!(file.unwrap().target(), Some("missing"));
+                }
+                assert_eq!(trial.result().unwrap().files(), &graded, "{arm} {change}");
+            }
+            assert_eq!(
+                arms,
+                BTreeSet::from(["bare", "ordinary", "portable_current"])
+            );
+            let dir = runner.dir.clone();
+            drop(runner);
+            // Grade the reopened evidence from the journal, including the
+            // dangling link that cannot appear in a complete project.
+            let store = grading::Grades::open(&dir, plan).unwrap();
+            let stamp = Stamp {
+                namespace: "c".repeat(32).try_into().unwrap(),
+                created_ms: 5,
+            };
+            let mut driver = Parcel;
+            let mut checked = store.check(stamp, &mut driver).unwrap();
+            let mut outcomes = Vec::new();
+            for receipt in store.receipts().unwrap() {
+                let grade = checked.grade(&receipt).unwrap().unwrap();
+                outcomes.push(grade.record()["outcome"].clone());
+            }
+            assert_eq!(outcomes.len(), 3);
+            assert!(
+                outcomes.iter().all(|o| o == &outcomes[0]),
+                "{change} {correct} {outcomes:?}"
+            );
+            assert_eq!(
+                outcomes[0]["status"],
+                if correct && !invalid { "pass" } else { "fail" }
+            );
+            assert_eq!(outcomes[0]["reason"] == "abandoned", invalid);
+        }
+    }
 }

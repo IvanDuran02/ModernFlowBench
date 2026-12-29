@@ -513,12 +513,14 @@ def subscription_journal(run):
         db.execute(lease, [name, 0, "boot", window, row["retry_of"]])
         blocked(lease, ["f" * 32, 0, "boot", window, row["retry_of"]])
         blocked(result, [name, trial["attempt"], None, 1, 0, None])
+        blocked(launch, [1, name])
         db.execute(launch, [0, name])
         blocked(launch, [0, name])
         blocked("DELETE FROM launch WHERE attempt=?", [name])
         blocked(result, [name, trial["attempt"], None, 0, None, None])
         blocked(result, [name, trial["attempt"], None, 1, None, "rate"])
         blocked(result, [name, trial["attempt"], None, 1, 42, "timeout"])
+        blocked(result, [name, trial["attempt"], run["digest"], 1, 42, "rate"])
         blocked(result, [name, trial["attempt"], None, 0, 42, None])
         for call in row["calls"]:
             db.execute(operation, [call["operation"], name])
@@ -531,6 +533,16 @@ def subscription_journal(run):
             assert next_turn() == [(1, None)], "unexpected third launch"
             db.execute("ROLLBACK TO another_limit")
             db.execute("RELEASE another_limit")
+        else:
+            # A rate pause can end in this window. Exhaustion below cannot.
+            db.execute("SAVEPOINT rate_pause")
+            db.execute(result, [name, trial["attempt"], None, 1, 2000, "rate"])
+            try:
+                db.execute(lease, ["2" * 32, 0, "boot", window, name])
+            except sqlite3.IntegrityError as error:
+                raise AssertionError("a rate pause blocked a repeat in the same window") from error
+            db.execute("ROLLBACK TO rate_pause")
+            db.execute("RELEASE rate_pause")
         db.execute(result, [name, trial["attempt"], None, 1, 65000 if ordinal else 2000, row["provider_limit"]])
         blocked(operation, ["0" * 64, name])
     assert next_turn() == [(1, None)], "unexpected third launch"

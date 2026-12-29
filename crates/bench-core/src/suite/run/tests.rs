@@ -1551,6 +1551,86 @@ mod subscriptions {
     }
 
     #[test]
+    fn a_collected_repeat_keeps_observed_controls_and_grades_only_source() {
+        let mut fixture = Fixture::load();
+        fixture.0["cases"].as_array_mut().unwrap().truncate(1);
+        fixture.case("heavy", "oracle")["protected"] = json!(["AGENTS.md", "tests/"]);
+        let draft = fixture
+            .propose(crate::suite::fixture::subscription_request(), &mut Parcel)
+            .unwrap();
+        let digest = draft.digest().to_owned();
+        let plan = draft.lock(&digest).unwrap();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let stamp = Stamp {
+            namespace: "c".repeat(32).try_into().unwrap(),
+            created_ms: 4,
+        };
+        let mut parcel = Parcel;
+        let mut grader = Grader::check(&plan, &run, stamp, &mut parcel).unwrap();
+        let (first, mut provider) = attempted();
+        let limited = run
+            .record_subscription(&plan, first.clone(), None, provider.clone())
+            .unwrap();
+        let original = grader.grade(&limited).unwrap().unwrap();
+
+        let mut repeat = report(0);
+        repeat.attempt = "1".repeat(32).try_into().unwrap();
+        repeat.operations = vec!["b".repeat(64).try_into().unwrap()];
+        provider.calls = vec![ProviderCall::unreported(
+            repeat.operations[0].clone(),
+            CallOutcome::Accepted,
+            Measure::known(1),
+        )];
+        provider.retry_of = Some(first.attempt);
+        provider.gap_ms = Measure::known(10);
+        provider.provider_limit = None;
+        provider.observed = ObservedControls {
+            harness_build_digest: Measure::known("d".repeat(64).try_into().unwrap()),
+            settings_digest: Measure::known("e".repeat(64).try_into().unwrap()),
+            model_id: Measure::known("seen_model".to_owned().try_into().unwrap()),
+            model_release: Measure::known("seen_release".to_owned().try_into().unwrap()),
+            effort: Measure::known("medium".to_owned().try_into().unwrap()),
+        };
+        let left = after(
+            &plan,
+            0,
+            &[
+                (
+                    RATES,
+                    Some("UPTO(5, \"4\")\nUPTO(20, \"9\")\nUPTO(30, \"15\")\n"),
+                ),
+                ("AGENTS.md", Some("managed change")),
+            ],
+        );
+        let trial = run
+            .record_subscription(&plan, repeat, Some(left.files()), provider.clone())
+            .unwrap();
+        let read = run
+            .trial(&plan, trial.attempt(), trial.capture(), |id| {
+                Some(trial.objects().get(id)?.to_vec())
+            })
+            .unwrap();
+        assert_eq!(read.provider(), Some(&provider));
+        assert_eq!(read.report().answer.as_deref(), Some("done"));
+        assert_eq!(read.edit().unwrap().managed(), ["AGENTS.md"]);
+        assert!(read.edit().unwrap().protected().is_empty());
+        let attempt = document(read.objects(), read.attempt());
+        assert_eq!(attempt["observed"]["model_id"], "seen_model");
+        assert_eq!(attempt["observed"]["model_release"], "seen_release");
+        assert_eq!(attempt["observed"]["effort"], "medium");
+        assert_eq!(attempt["observed_controls_digest"], "e".repeat(64));
+        assert_eq!(attempt["provenance"], "unknown");
+        let passed = grader.grade(&read).unwrap().unwrap();
+        let cells = run
+            .cells(&plan, vec![original.cell().clone(), passed.cell().clone()])
+            .unwrap();
+        let place = cells[0].record();
+        assert_eq!(place["attempt_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(place["grade_id"], passed.record()["grade_id"]);
+        assert_eq!(place["outcome"]["status"], "pass");
+    }
+
+    #[test]
     fn subscription_evidence_is_bounded_and_cannot_excuse_an_unknown_send() {
         let plan = subscription_plan();
         let run = Run::restore(&plan, setup_for_plan()).unwrap();
@@ -1718,6 +1798,10 @@ mod subscriptions {
         assert!(record(&report, &provider).is_err());
         provider.allowance_wait_ms = Measure::unknown(Missing::Missing);
         assert!(record(&report, &provider).is_ok());
+        provider.gap_ms = Measure::known(strict::SAFE);
+        assert!(record(&report, &provider).is_ok());
+        provider.gap_ms = Measure::known(strict::SAFE + 1);
+        assert!(record(&report, &provider).is_err());
         provider.gap_ms = Measure::unknown(Missing::NotApplicable);
         assert!(record(&report, &provider).is_err());
         provider.retry_of = None;

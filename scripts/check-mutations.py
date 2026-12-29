@@ -3,6 +3,8 @@
 
 Works on throwaway copies of the sources. Every worker has its own copy."""
 
+import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -13,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
+SHARDS = range(1, 5)
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
@@ -909,6 +912,17 @@ CASES = [
     ("cli", "trial/wire.rs", "frame.version != VERSION ||", "", "executable_v2_is_closed"),
     ("cli", "trial/wire.rs", "shape.is_object() &&", "", "executable_v2_is_closed"),
     ("core", "suite/run.rs", "if !quota || !sizes.iter().chain(&others).all(useful)", "if false", "a_report_has_to_be_consistent"),
+    # Split literals keep each mutation target unique in this file.
+    ("repo", "scripts/check-mutations.py", "indices[shard - 1" "::len(SHARDS)]", "indices[shard::len(SHARDS)]",
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'jobs["result"] ' '!= "success"', "False",
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'jobs["outputs"] ' '!= expected', "False",
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", "if caught " "!= indices:", "if False:",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "if: ${{ always() }}", "if: ${{ success() }}",
+     "check-mutation-shards.py"),
 ]
 
 
@@ -1033,7 +1047,25 @@ GRADING = [
     ("cli", "trial/grading/cells.rs", "FROM result LEFT JOIN launch", "FROM result JOIN launch",
      "a_missing_launch_cannot_turn_a_failure_into_an_unrun_cell"),
 ]
-CASES = GRADING if sys.argv[1:] == ["--grading"] else CASES + GRADING
+
+CASES += GRADING
+
+
+def select(cases, shard):
+    indices = list(range(len(cases)))
+    return indices if shard is None else indices[shard - 1::len(SHARDS)]
+
+
+def verify_shards(jobs):
+    if jobs["result"] != "success":
+        raise RuntimeError(f"Mutation jobs did not succeed: {jobs['result']}")
+    # Derive the expected job for each entry independently of the runner's slices.
+    expected = {f"shard_{n}": [] for n in SHARDS}
+    for i in range(len(CASES)):
+        expected[f"shard_{1 + i % len(SHARDS)}"].append(str(i))
+    expected = {name: ",".join(entries) for name, entries in expected.items()}
+    if jobs["outputs"] != expected:
+        raise RuntimeError("Missing or incorrect mutation results. Check each share's completed indices.")
 
 
 def run(work, crate, test):
@@ -1059,17 +1091,20 @@ def prepare(base):
     (base / "tmp").mkdir(mode=0o700)
     for filename in ["Cargo.toml", "Cargo.lock"]:
         shutil.copy(ROOT / filename, base)
-    for folder in ["crates", "plan", "scripts"]:
+    for folder in ["crates", "plan", "scripts", ".github"]:
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)
-    for crate, test in [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"), ("core", "check-suite.py")]:
+    for crate, test in [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"),
+                        ("core", "check-suite.py"), ("repo", "check-mutation-shards.py")]:
         baseline = run(base, crate, test)
         if baseline.returncode:
             raise RuntimeError(baseline.stdout)
 
 
-def replay(work, cases):
-    for crate, filename, old, new, test in cases:
-        path = work / f"crates/bench-{crate}/src/{filename}"
+def replay(work, cases, indices):
+    caught = []
+    for i in indices:
+        crate, filename, old, new, test = cases[i]
+        path = work / filename if crate == "repo" else work / f"crates/bench-{crate}/src/{filename}"
         if not path.resolve().is_relative_to(work):
             raise RuntimeError("mutation target escaped the temporary workspace")
         original = path.read_text()
@@ -1082,19 +1117,50 @@ def replay(work, cases):
             if not result.returncode or sign not in result.stdout:
                 raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}")
             print(f"{test} caught the regression in {filename}", flush=True)
+            caught.append(i)
         finally:
             path.write_text(original)
+    return caught
 
 
-# On disk, because /tmp is often kept in memory.
-with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/var/tmp")) as directory:
-    base = Path(directory).resolve() / "base"
-    prepare(base)
-    copies = [base.with_name(f"copy{n}") for n in range(WORKERS)]
-    for copy in copies:
-        shutil.copytree(base, copy, symlinks=True)
-    with ThreadPoolExecutor(WORKERS) as pool:
-        shares = [pool.submit(replay, copy, CASES[n::WORKERS]) for n, copy in enumerate(copies)]
-    for share in shares:
-        share.result()
-print(f"All {len(CASES)} regressions were caught")
+def completed(indices, shares):
+    caught = sorted(i for share in shares for i in share)
+    if caught != indices:
+        raise RuntimeError("Workers did not catch each assigned mutation exactly once")
+    return ",".join(map(str, caught))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--grading", action="store_true", help="run the grading cases only")
+    mode.add_argument("--shard", type=int, choices=SHARDS, help="run one CI share")
+    mode.add_argument("--verify-shards", action="store_true", help="check CI results in MUTATION_JOBS")
+    args = parser.parse_args()
+    if args.verify_shards:
+        verify_shards(json.loads(os.environ["MUTATION_JOBS"]))
+        print(f"All {len(CASES)} regressions were caught across {len(SHARDS)} jobs")
+        return
+
+    cases = GRADING if args.grading else CASES
+    indices = select(cases, args.shard)
+    # On disk, because /tmp is often kept in memory.
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/var/tmp")) as directory:
+        base = Path(directory).resolve() / "base"
+        prepare(base)
+        copies = [base.with_name(f"copy{n}") for n in range(WORKERS)]
+        for copy in copies:
+            shutil.copytree(base, copy, symlinks=True)
+        with ThreadPoolExecutor(WORKERS) as pool:
+            shares = [pool.submit(replay, copy, cases, indices[n::WORKERS]) for n, copy in enumerate(copies)]
+        result = completed(indices, (share.result() for share in shares))
+    if args.shard is not None:
+        print(f"Share {args.shard} caught indices {result}")
+        if "GITHUB_OUTPUT" in os.environ:
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print(f"shard_{args.shard}={result}", file=output)
+    print(f"All {len(indices)} assigned regressions were caught")
+
+
+if __name__ == "__main__":
+    main()

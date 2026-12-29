@@ -532,6 +532,19 @@
     "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"4\")\nUPTO(30, \"15\")\n"}
    },
    "expected": {"protected": [], "managed": [], "marked": null, "phase": "collected"}
+  },
+  {
+   "attempt": "00000000000000000000000000000e10",
+   "place": {"task_id": "heavy", "arm_id": "bare", "repetition": 2},
+   "end": "collected",
+   "detail": null,
+   "duration_ms": 200,
+   "operations": [],
+   "answer": "PASS",
+   "exit_code": 0,
+   "oom_kills": 0,
+   "changes": {"src/rates.def": {"exec": false, "encoding": "utf8", "data": "#error broken\n"}},
+   "expected": {"protected": [], "managed": [], "marked": null, "phase": "collected"}
   }
  ],
  "expected": {

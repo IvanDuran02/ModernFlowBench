@@ -2,7 +2,8 @@
 //! print every object behind them. `scripts/check-suite.py` derives the same
 //! results on its own.
 use modernflowbench_core::suite::{
-    CellRecord, Grader, Locked, Objects, Profile, Request, Result, Run, Stamp,
+    CellRecord, Driver, Grader, Locked, Objects, Observation, Profile, Query, Request, Result, Run,
+    Stamp, Tree,
     fixture::{Fixture, Parcel, request, setup},
 };
 use serde_json::{Value, json};
@@ -28,6 +29,22 @@ fn cell(row: &CellRecord) -> Value {
     json!({"digest":row.digest(),"objects":texts(row.objects())})
 }
 
+// This second driver loses its identity after the controls. No answer
+// from the changed driver can become evidence against the edit.
+struct Drift(std::cell::Cell<bool>);
+impl Driver for &Drift {
+    fn identity(&self) -> String {
+        if self.0.get() {
+            "f".repeat(64)
+        } else {
+            Parcel.identity()
+        }
+    }
+    fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+        Parcel.observe(tree, queries, seed)
+    }
+}
+
 fn main() -> Result<()> {
     let fixture = Fixture::load();
     let mut three = request();
@@ -40,13 +57,21 @@ fn main() -> Result<()> {
         created_ms: 4,
     };
     let mut parcel = Parcel;
-    let mut grader = Grader::check(&plan, &run, stamp, &mut parcel)?;
+    let mut grader = Grader::check(&plan, &run, stamp.clone(), &mut parcel)?;
     let mut trials = Vec::new();
     for trial in fixture.trials(&plan, &run)? {
         let result = trial.result().map(|tree| tree.digest());
         let mut grades = Vec::new();
         if let Some(first) = grader.grade(&trial)? {
-            let again = grader.regrade(&trial, &first)?;
+            let again = if first.record()["build"] == false {
+                let drift = Drift(std::cell::Cell::new(false));
+                let mut driver = &drift;
+                let mut checked = Grader::check(&plan, &run, stamp.clone(), &mut driver)?;
+                drift.0.set(true);
+                checked.regrade(&trial, &first)?
+            } else {
+                grader.regrade(&trial, &first)?
+            };
             for grade in [first, again] {
                 grades.push(json!({"digest":grade.digest(),"objects":texts(grade.objects()),"cell":cell(grade.cell())}));
             }

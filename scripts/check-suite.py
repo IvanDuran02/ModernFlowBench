@@ -359,6 +359,7 @@ def derive_grades(fixture, run):
         objects, calls, checks = Objects(controls), [], []
         parent = trial["capture"] or trial["attempt"]
         regression, completion = "unknown", None
+        broken = False
         if trial["result"]:
             case = cases[row["place"]["task_id"]]
             candidate, oracle = case["candidate"], case["oracle"]["checks"]
@@ -367,20 +368,29 @@ def derive_grades(fixture, run):
             for path, change in row["changes"].items():
                 if path not in row["expected"]["managed"]:
                     files[path] = change["data"]
-            for _ in range(2):
-                seen = objects.keep(dict(format="observation-1", seen=dict(answers=answers(files, queries))))
-                calls.append(dict(request_digest=digest([trial["result"], queries, 7]), seen_digest=seen))
-            wrong = {name for (name, text), check in zip(answers(files, queries), oracle, strict=True)
-                     if text != check["expected"]}
-            checks = [dict(check_id=c["check_id"], assurance="synthetic",
-                           result="fail" if c["check_id"] in wrong else "pass") for c in oracle]
-            required = candidate["requirements"]
-            met = [r for r in required if wrong.isdisjoint(r["checks"])]
-            completion = round(Fraction(1_000_000 * sum(r["weight"] for r in met), sum(r["weight"] for r in required)))
-            regression = "none" if wrong.isdisjoint(candidate["regression_checks"]) else "major"
-            reason = "verified" if all(r in met or not r["mandatory"] for r in required) else "requirement"
-            if regression == "major":
-                reason = "regression"
+            broken = files["src/rates.def"].startswith("#error")
+            if broken:
+                original_tree = digest(tree(fixture["project"]))
+                seen = objects.keep(dict(format="observation-1", seen="broken"))
+                base = objects.keep(dict(format="observation-1", seen=dict(answers=answers(fixture["project"], queries))))
+                calls = [dict(request_digest=digest([project, queries, 7]), seen_digest=observation)
+                         for project, observation in [(trial["result"], seen), (original_tree, base)] * 2]
+                reason = "build_break"
+            else:
+                for _ in range(2):
+                    seen = objects.keep(dict(format="observation-1", seen=dict(answers=answers(files, queries))))
+                    calls.append(dict(request_digest=digest([trial["result"], queries, 7]), seen_digest=seen))
+                wrong = {name for (name, text), check in zip(answers(files, queries), oracle, strict=True)
+                         if text != check["expected"]}
+                checks = [dict(check_id=c["check_id"], assurance="synthetic",
+                               result="fail" if c["check_id"] in wrong else "pass") for c in oracle]
+                required = candidate["requirements"]
+                met = [r for r in required if wrong.isdisjoint(r["checks"])]
+                completion = round(Fraction(1_000_000 * sum(r["weight"] for r in met), sum(r["weight"] for r in required)))
+                regression = "none" if wrong.isdisjoint(candidate["regression_checks"]) else "major"
+                reason = "verified" if all(r in met or not r["mandatory"] for r in required) else "requirement"
+                if regression == "major":
+                    reason = "regression"
         elif row["expected"]["phase"] == "failed":
             reason = "task_timeout" if row["end"] == "timeout" else "abandoned"
         else:
@@ -391,6 +401,10 @@ def derive_grades(fixture, run):
         parents = [parent, suite]
         for original in (False, True):
             stored = Objects(objects)
+            if original and broken:
+                stored = Objects(controls)
+                calls = None
+                outcome = dict(status="invalid", strict_pass=None, reason="grader", regression="unknown", drift="unknown")
             evidence = stored.keep(dict(format="grade-evidence-1", attempt_digest=trial["attempt"],
                                         recheck_digest=suite, original_digest=parents[-1] if original else None,
                                         calls=calls))
@@ -398,7 +412,8 @@ def derive_grades(fixture, run):
                 4, parents, [evidence], kind="grade", grade_id="grade_" + evidence[:32],
                 run_id="run_" + run["setup"]["stamp"]["namespace"], attempt_id="attempt_" + row["attempt"],
                 capture_digest=trial["capture"], verifier_digest=sha("parcel-in-process-1"),
-                build=True if checks else None, checks=[dict(c, evidence_digest=evidence) for c in checks],
+                build=False if broken and not original else (True if checks else None),
+                checks=[dict(c, evidence_digest=evidence) for c in checks],
                 adjudication_digest=None if checks else evidence, outcome=outcome, completion_ppm=completion)
             item = json.loads(trial["objects"][trial["attempt"]])
             cells = Objects()

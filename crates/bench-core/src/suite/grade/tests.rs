@@ -564,3 +564,18 @@ fn a_rehashed_assurance_claim_is_not_a_verifier() {
         .is_err()
     );
 }
+
+#[test]
+fn replay_rejects_an_unrelated_suite_with_the_same_control_index() {
+    let plan = locked();
+    let suite = &plan.draft().suite;
+    let checked = suite.recheck(stamp(), &mut Parcel).unwrap();
+    let mut objects = checked.objects().clone();
+    let mut altered = fetch(checked.digest(), &mut |id| Some(objects.get(id)?.to_vec())).unwrap();
+    altered["suite_id"] = json!("suite_00000000000000000000000000000000");
+    let id = objects.keep(&altered);
+    assert!(matches!(
+        suite.replay_recheck(&id, &mut |key| Some(objects.get(key)?.to_vec())),
+        Err(Refusal::Mismatch)
+    ));
+}

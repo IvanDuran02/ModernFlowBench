@@ -938,6 +938,8 @@ CASES = [
 
 # M2.7. A changed conclusion, missing parent or second dispatch is never a replay.
 GRADING = [
+    ("core", "suite/grade.rs", 'Some(fetch(field(record, "verifier_digest"), object)?)', "None",
+     "replay_keeps_the_verifier_pin_from_before_the_loader_change"),
     ("core", "suite/cell.rs", "self.check_plan(plan)?;", "", "an_empty_run_cannot_close_another_plan"),
     ("cli", "verifier/services.py", r"HTTP/1\.0", "HTTP/1.0", "check-suite.py"),
     ("core", "suite/grade.rs", "let checked = suite.recheck(stamp, driver)?;", "let checked = suite.clone();",

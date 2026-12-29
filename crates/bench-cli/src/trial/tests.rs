@@ -24,6 +24,7 @@ const WORKER: &[u8] = b"worker";
 
 thread_local! {
     pub(super) static OPENING_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    static ON_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static LAUNCHED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
@@ -205,6 +206,9 @@ impl Host for Fake {
                 (fake.0.work)(&mut inside, &serde_json::from_str(&task).unwrap());
             }
         });
+        if let Some(action) = ON_OPEN.take() {
+            action();
+        }
         Ok(Box::new(FakeRoom {
             fake: self.clone(),
             stream,
@@ -1187,6 +1191,25 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
         cancel.store(false, Ordering::Relaxed);
     }
     assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+
+    // Cancellation during open stops the sandbox before another consent
+    // check. Waiting for the later check would report revocation instead.
+    let account = Arc::new(Account::new(1, 1));
+    let fake = Fake::new(|_, _| panic!("cancelled worker started"));
+    let mut runner = fake.create_for(&plan, &account).unwrap();
+    let turn = runner.turn().unwrap().unwrap();
+    let mut script = unused;
+    let approval = account.inference(&turn, &mut script).unwrap();
+    let (signal, login) = (cancel.clone(), account.clone());
+    ON_OPEN.set(Some(Box::new(move || {
+        signal.store(true, Ordering::Relaxed);
+        login.broker.sign_out().unwrap();
+    })));
+    let trial = runner.run(turn, Some(approval), &cancel).unwrap();
+    assert_eq!(trial.report().end, End::NotStarted);
+    assert_eq!(trial.report().detail.as_deref(), Some("cancelled"));
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 0);
+    assert_eq!(account.broker.calls(), Ok(0));
 }
 
 /// A read can end in EOF after the last poll. Cancellation can also
@@ -1582,30 +1605,36 @@ fn a_slow_open_leaves_the_place_free_when_time_is_short() {
 #[test]
 fn a_shortened_login_must_still_cover_the_trial() {
     let plan = locked();
-    let account = Arc::new(Account::new(1, 1));
-    let fake = Fake::new(|_, _| panic!("worker started"));
-    let mut runner = fake.create_for(&plan, &account).unwrap();
-    let login = account.clone();
-    LAUNCHED.set(Some(Box::new(move || {
-        login
-            .broker
-            .refresh(Session {
-                route: route(Billing::Subscription),
-                window: id(10),
-                expires_boot_ms: boot_ms() + 30_000,
-                guaranteed_through_ms: boot_ms() + 3_600_000,
-                proof: Some(Enforcement::IncludedOnly {
-                    max_enforceable_request_units: 2,
-                }),
-            })
-            .unwrap();
-    })));
-    let trial = run_asking(&mut runner, &account).unwrap();
-    let r = trial.report();
-    assert_eq!(r.end, End::Interrupted);
-    assert_eq!(r.detail.as_deref(), Some("deadline before handoff"));
-    assert_eq!(r.duration_ms, Some(0));
-    assert_eq!(account.broker.calls(), Ok(0));
+    for (when, expected) in [(&ON_OPEN, End::NotStarted), (&LAUNCHED, End::Interrupted)] {
+        let account = Arc::new(Account::new(1, 1));
+        let fake = Fake::new(|_, _| panic!("worker started"));
+        let mut runner = fake.create_for(&plan, &account).unwrap();
+        let login = account.clone();
+        // Opening took only a second and a half. The login alone is short.
+        OPENING_MS.set(1_500);
+        when.set(Some(Box::new(move || {
+            login
+                .broker
+                .refresh(Session {
+                    route: route(Billing::Subscription),
+                    window: id(10),
+                    expires_boot_ms: boot_ms() + 30_000,
+                    guaranteed_through_ms: boot_ms() + 3_600_000,
+                    proof: Some(Enforcement::IncludedOnly {
+                        max_enforceable_request_units: 2,
+                    }),
+                })
+                .unwrap();
+        })));
+        let trial = run_asking(&mut runner, &account).unwrap();
+        let r = trial.report();
+        assert_eq!(r.end, expected);
+        assert_eq!(r.detail.as_deref(), Some("deadline before handoff"));
+        let launched = expected == End::Interrupted;
+        assert_eq!(r.duration_ms, launched.then_some(0));
+        assert_eq!(runner.turn().unwrap().unwrap().cell, usize::from(launched));
+        assert_eq!(account.broker.calls(), Ok(0));
+    }
 }
 
 #[test]

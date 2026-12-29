@@ -610,7 +610,10 @@ pub(crate) mod tests {
                     let usage = result.unwrap().usage;
                     assert_eq!(usage.streamed, Some(total));
                     assert_eq!(usage.reclaimed, Some(usage.staged));
-                    assert_eq!(usage.retained, 4096);
+                    assert!(usage.digest.is_some());
+                    assert_eq!(usage.discarded, None);
+                    // A peer can release its claim during the last reading.
+                    assert_eq!(usage.retained, if usage.suppressed { 0 } else { 4096 });
                 });
             }
         });

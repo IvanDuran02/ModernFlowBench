@@ -338,6 +338,9 @@ fn start(owner: &Controller, id: Id, spec: &Spec<'_>, worker: File, bytes: u64) 
 }
 
 #[cfg(test)]
+use tests::boot_ms;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::admission::tests::HOOK;
@@ -347,6 +350,11 @@ mod tests {
         pub(super) static WAITING: Cell<Option<Pooled>> = const { Cell::new(None) };
         static REPORTS: Cell<u32> = const { Cell::new(0) };
         static DURING: Cell<i64> = const { Cell::new(0) };
+        static ELAPSED: Cell<i64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn boot_ms() -> i64 {
+        broker::boot_ms() + ELAPSED.get()
     }
 
     fn compete(owner: &Controller) {
@@ -433,6 +441,27 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_cannot_restart_the_ten_second_wait() {
+        let (_dir, pool) = waiting();
+        let cancel = AtomicBool::new(false);
+        let service_end = boot_ms() + 61_000;
+        HOOK.set(Some(|owner| {
+            owner.pressure().unwrap();
+            // Advancing the clock takes us to the wait limit. The service
+            // and reservation would still have time for another reading.
+            ELAPSED.set(10_000);
+            HOOK.set(Some(|_| panic!("extra reading after the wait expired")));
+        }));
+        let result = handoff(Some(&pool), None, &cancel, 1, service_end);
+        assert_eq!(ELAPSED.take(), 10_000);
+        HOOK.take();
+        assert_eq!(
+            result.err(),
+            Some((End::Interrupted, "deadline before handoff".into()))
+        );
+    }
+
+    #[test]
     fn a_worker_still_waiting_for_its_first_line_cannot_time_out() {
         use super::super::tests::{Fake, hasty};
         let plan = hasty();
@@ -500,7 +529,7 @@ mod tests {
         let turn = fake.create(&plan).unwrap().turn().unwrap().unwrap();
         let account = Account::new(100, 10);
         let mut script = |_: &str| unreachable!();
-        let a = account.inference(&turn, &mut script).unwrap();
+        let mut a = account.inference(&turn, &mut script).unwrap();
         assert_eq!(wait_until(100, 159_000), 10_100);
         assert_eq!(wait_until(100, 2_000), 2_000);
         let deadline = a.lease.terms().deadline_boot_ms;
@@ -514,6 +543,12 @@ mod tests {
             handoff(None, Some(&a), &cancel, 1800, deadline + 60_000).err(),
             err
         );
+        // The synthetic account only guarantees requests of up to two units.
+        a.request_cap = 3;
+        assert_eq!(
+            latest_start(None, Some(&a), 1, deadline),
+            Err((End::Interrupted, "Unenforceable".into()))
+        );
         let (_dir, pool) = waiting();
         // A reading that took the last of the available time is unusable.
         HOOK.set(Some(|_| {
@@ -524,6 +559,16 @@ mod tests {
             err
         );
         HOOK.take();
+    }
+
+    #[test]
+    fn the_pool_check_can_notice_cancellation_before_launch() {
+        static CANCEL: AtomicBool = AtomicBool::new(false);
+        let (_dir, pool) = waiting();
+        HOOK.set(Some(|_| CANCEL.store(true, Ordering::Relaxed)));
+        let ready = before_launch(Some(&pool), None, &CANCEL, 1, boot_ms() + 61_000, 0);
+        assert!(CANCEL.swap(false, Ordering::Relaxed));
+        assert_eq!(ready, Err((End::Cancelled, "cancelled".into())));
     }
 
     #[test]

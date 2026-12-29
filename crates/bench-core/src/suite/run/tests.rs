@@ -127,6 +127,182 @@ fn original_plans_capture_all_files_and_reproduce_the_original_grade() {
 }
 
 #[test]
+fn totals_only_records_keep_their_original_policy_and_grade() {
+    use crate::suite::{Grader, Stamp, plan::totals_plan};
+    // Exported by lock_suite at e2f5c11.
+    let plan = totals_plan();
+    let policy = plan.generated_dirs().unwrap();
+    assert!(policy.matches("target"));
+    assert!(!policy.matches(".git") && !policy.matches("pkg/.tox"));
+    let mut counts = Omitted::for_policy(Some(policy));
+    counts.add(4).unwrap();
+    counts.finish_root("target", (0, 0));
+    assert_eq!(json!(counts), json!({"files":1,"bytes":4}));
+    let run = Run::new(&plan, setup()).unwrap();
+    let mut fixture = Fixture::load();
+    for row in fixture.0["trials"].as_array_mut().unwrap() {
+        if let Some(total) = row["omitted"].as_object_mut() {
+            total.remove("folders");
+        }
+    }
+    let trial = fixture.trials(&plan, &run).unwrap().remove(0);
+    let again = run
+        .trial(
+            &plan,
+            "5e2245adecef6a99934dc481605c30425c289601786941bc45d92933c50d48d2",
+            Some("7ee8df906b64a3acf393ec1331b89dc6168a57c70d83841e6b33e10a48658e38"),
+            |id| Some(trial.objects().get(id)?.to_vec()),
+        )
+        .unwrap();
+    assert_eq!(json!(again.report().omitted), json!({"files":2,"bytes":15}));
+    let stamp = Stamp {
+        namespace: "c".repeat(32).try_into().unwrap(),
+        created_ms: 4,
+    };
+    let mut driver = Parcel;
+    let mut grader = Grader::check(&plan, &run, stamp, &mut driver).unwrap();
+    let grade = grader.grade(&again).unwrap().unwrap();
+    assert_eq!(
+        grade.digest(),
+        "8b1ce78222bfa12520abb94356129dee142d0fa091fbdebf05566b1a996d75ab"
+    );
+    assert_eq!(
+        run.record(&plan, report(0), Some(&after(&plan, 0, &[])))
+            .err(),
+        Some(Refusal::Format("report"))
+    );
+}
+
+#[test]
+fn private_folder_rows_must_agree_with_counts_and_policy() {
+    let mut fixture = Fixture::load();
+    fixture.0["project"]["src/dist/tracked"] = json!("original");
+    let draft = fixture
+        .propose(crate::suite::fixture::request(), &mut Parcel)
+        .unwrap();
+    let digest = draft.digest().to_owned();
+    let plan = draft.lock(&digest).unwrap();
+    let run = Run::new(&plan, setup()).unwrap();
+    let left = after(&plan, 0, &[]);
+    let record = |total| {
+        run.record(
+            &plan,
+            Report {
+                omitted: Some(total),
+                ..report(0)
+            },
+            Some(&left),
+        )
+    };
+    let mut total = Omitted::default();
+    total.add(9).unwrap();
+    total.finish_root("src/build", (0, 0));
+    total.add(1).unwrap();
+    total.finish_root("tests/.tox", (1, 9));
+    let trial = record(total.clone()).unwrap();
+    let attempt = document(trial.objects(), trial.attempt());
+    let capture = document(trial.objects(), trial.capture().unwrap());
+    for record in [attempt, capture] {
+        assert!(!record.to_string().contains("src/build"));
+        assert!(record.get("omitted").is_none());
+    }
+    let again = run
+        .trial(&plan, trial.attempt(), trial.capture(), |k| {
+            Some(trial.objects().get(k)?.to_vec())
+        })
+        .unwrap();
+    assert_eq!(again.report().omitted.as_ref(), Some(&total));
+    let reject = |bad| assert_eq!(record(bad).err(), Some(Refusal::Format("report")));
+    for path in [
+        "src/dist",
+        "src/build/dist",
+        "../build",
+        ".git/dist",
+        "x/.tox",
+        "src/bin",
+        "src/\nt/venv",
+    ] {
+        let mut bad = total.clone();
+        let paths = &mut bad.folders.as_mut().unwrap().paths;
+        let row = paths.remove("src/build").unwrap();
+        paths.insert(path.into(), row);
+        reject(bad);
+    }
+    for name in ["other", "tests/.tox", "build"] {
+        let mut bad = total.clone();
+        let caches = &mut bad.folders.as_mut().unwrap().caches;
+        let row = caches.remove(".tox").unwrap();
+        caches.insert(name.into(), row);
+        reject(bad);
+    }
+    let mut excess = Omitted::default();
+    for i in 0..17 {
+        excess
+            .folders
+            .as_mut()
+            .unwrap()
+            .paths
+            .insert(format!("{i}/build"), Default::default());
+    }
+    reject(excess);
+    for (files, bytes, unlisted) in [
+        (2, 11, 0),
+        (3, 10, 0),
+        (2, 9, 0),
+        (1, 10, 0),
+        (2, 11, 1),
+        (2, 10, 1 << 53),
+    ] {
+        let mut bad = Omitted {
+            files,
+            bytes,
+            ..total.clone()
+        };
+        bad.folders.as_mut().unwrap().unlisted = unlisted;
+        reject(bad);
+    }
+    let mut bad = total;
+    bad.files = 1;
+    bad.folders
+        .as_mut()
+        .unwrap()
+        .paths
+        .get_mut("src/build")
+        .unwrap()
+        .files = 0;
+    reject(bad);
+}
+
+#[test]
+fn bounded_folder_rows_do_not_depend_on_iteration_order() {
+    let collect = |indices: Vec<u64>| {
+        let mut total = Omitted::default();
+        for path in ["a/.nox", "b/.nox", "bad\nname/build"] {
+            let before = (total.files, total.bytes);
+            total.add(2).unwrap();
+            total.finish_root(path, before);
+        }
+        for n in indices {
+            let before = (total.files, total.bytes);
+            total.add(n).unwrap();
+            total.finish_root(&format!("src/{n:02}/target"), before);
+        }
+        total
+    };
+    let total = collect((0..20).collect());
+    assert_eq!(total, collect((0..20).rev().collect()));
+    let rows = total.folders.as_ref().unwrap();
+    assert_eq!((total.files, total.bytes), (23, 196));
+    assert_eq!(json!(rows.caches), json!({".nox":{"files":2,"bytes":4}}));
+    assert_eq!(rows.unlisted, 5);
+    let paths = &rows.paths;
+    assert_eq!(paths.len(), 16);
+    assert_eq!(paths["src/15/target"].bytes, 15);
+    assert!(!paths.contains_key("src/16/target"));
+    assert!(total.consistent(locked().generated_dirs().unwrap()));
+}
+
+#[test]
 fn a_missing_capture_explains_why_there_are_no_counts() {
     let plan = locked();
     let run = Run::new(&plan, setup()).unwrap();
@@ -160,23 +336,27 @@ fn counts_belong_to_captures_with_a_policy() {
     let run = Run::new(&plan, setup()).unwrap();
     let left = after(&plan, 0, &[]);
     let wrong = Some(Refusal::Format("report"));
-    for omitted in [
-        None,
-        Some(Omitted { files: 0, bytes: 1 }),
-        Some(Omitted {
-            files: 1,
-            bytes: 1 << 53,
-        }),
-        Some(Omitted {
-            files: 100_001,
-            bytes: 0,
-        }),
-    ] {
+    let missing = Report {
+        omitted: None,
+        ..report(0)
+    };
+    assert_eq!(run.record(&plan, missing, Some(&left)).err(), wrong);
+    // Totals must be checked even when there are no folder rows.
+    let old = crate::suite::plan::totals_plan();
+    let first = Run::new(&old, setup()).unwrap();
+    for (files, bytes) in [(0, 1), (1, 1 << 53), (100_001, 0)] {
         let row = Report {
-            omitted,
+            omitted: Some(Omitted {
+                files,
+                bytes,
+                folders: None,
+            }),
             ..report(0)
         };
-        assert_eq!(run.record(&plan, row, Some(&left)).err(), wrong);
+        assert_eq!(
+            first.record(&old, row, Some(&after(&old, 0, &[]))).err(),
+            wrong
+        );
     }
     let row = Report {
         end: End::Unusable,
@@ -193,15 +373,15 @@ fn counts_belong_to_captures_with_a_policy() {
             .err(),
         Some(Refusal::Format("trial"))
     );
-    for omitted in [
-        Omitted::default(),
-        Omitted {
-            files: 10_001,
-            bytes: 9 << 20,
-        },
-    ] {
+    let mut full = Omitted {
+        files: 10_001,
+        bytes: 9 << 20,
+        ..Default::default()
+    };
+    full.finish_root("target", (0, 0));
+    for omitted in [Omitted::default(), full] {
         let row = Report {
-            omitted: Some(omitted),
+            omitted: Some(omitted.clone()),
             ..report(0)
         };
         let trial = run.record(&plan, row, Some(&left)).unwrap();
@@ -229,7 +409,8 @@ fn sparse_output_counters_never_wrap() {
         total,
         Omitted {
             files: 2,
-            bytes: strict::SAFE
+            bytes: strict::SAFE,
+            ..Default::default()
         }
     );
     assert_eq!(total.add(1), Err(Refusal::Limit("omitted")));
@@ -237,6 +418,7 @@ fn sparse_output_counters_never_wrap() {
     let mut full = Omitted {
         files: Omitted::MAX_ENTRIES as u64,
         bytes: 0,
+        ..Default::default()
     };
     assert_eq!(full.add(0), Err(Refusal::Limit("omitted")));
 }
@@ -808,6 +990,12 @@ fn a_forged_conclusion_is_noticed() {
         (
             &|d| d["format"] = json!("trial-1"),
             Refusal::Format("trial"),
+        ),
+        (
+            &|d| {
+                d["omitted"].as_object_mut().unwrap().remove("folders");
+            },
+            Refusal::Format("report"),
         ),
         (&|d| d["paused_ms"] = json!(13), Refusal::Format("report")),
         (

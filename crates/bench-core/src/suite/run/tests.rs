@@ -83,10 +83,10 @@ fn original_plans_capture_all_files_and_reproduce_the_original_grade() {
     let start = &plan.start("bare").unwrap().source;
     let left = first.edit().unwrap().patch().apply(start).unwrap();
     let original = run
-        .derive(&plan, old, Some(&left), TrialFormat::Legacy)
+        .derive(&plan, old, Some(left.files()), TrialFormat::Legacy)
         .unwrap();
     let early = run
-        .record_current(&plan, first.report().clone(), Some(&left), false)
+        .record_current(&plan, first.report().clone(), Some(left.files()), false)
         .unwrap();
     let stamp = Stamp {
         namespace: "c".repeat(32).try_into().unwrap(),
@@ -369,7 +369,7 @@ fn counts_belong_to_captures_with_a_policy() {
         ..report(0)
     };
     assert_eq!(
-        run.derive(&plan, row, Some(&left), TrialFormat::Legacy)
+        run.derive(&plan, row, Some(left.files()), TrialFormat::Legacy)
             .err(),
         Some(Refusal::Format("trial"))
     );
@@ -571,10 +571,11 @@ fn files_that_do_not_fit_into_the_project_are_no_edit() {
     let run = Run::new(&plan, setup()).unwrap();
     // Alone they fit, but not next to the documentation that this arm lacks.
     let large = File::new(false, &vec![0; crate::suite::MAX_FILE]);
-    let files = (0..4).map(|n| (format!("f{n}"), large.clone()));
+    let files = (0..6).map(|n| (format!("f{n}"), large.clone()));
     let left = Tree::new(files.collect()).unwrap();
     let n = cell(&plan, "heavy", "bare");
-    let refused = Some(Refusal::Limit("tree"));
+    let refused = Tree::size_limit(6, (96 << 20) + 1).map(Refusal::Limit);
+    assert!(refused.is_some());
     assert_eq!(plan.judge(n, &left).err(), refused);
     assert_eq!(run.record(&plan, report(n), Some(&left)).err(), refused);
 }
@@ -876,7 +877,7 @@ fn original_trials_reopen_without_inventing_a_pause_measurement() {
         ..report(0)
     };
     let trial = run
-        .derive(&plan, old.clone(), Some(&left), TrialFormat::Legacy)
+        .derive(&plan, old.clone(), Some(left.files()), TrialFormat::Legacy)
         .unwrap();
     let attempt = document(trial.objects(), trial.attempt());
     let seen = document(trial.objects(), field(&attempt, "evidence_digest"));
@@ -1046,4 +1047,246 @@ fn a_forged_conclusion_is_noticed() {
     let reopen = |attempt| run.trial(&plan, attempt, None, get).err();
     assert_eq!(reopen(trial.attempt()), None);
     assert_eq!(reopen(&attempt), Some(Refusal::Mismatch));
+}
+
+#[test]
+fn source_links_must_belong_to_the_arm_and_managed_links_are_evidence() {
+    let mut fixture = Fixture::load();
+    fixture.0["links"] = json!({"rates":"src/rates.def", "CLAUDE.md":"AGENTS.md"});
+    fixture.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
+    let draft = fixture
+        .propose(crate::suite::fixture::request(), &mut Parcel)
+        .unwrap();
+    let id = draft.digest().to_owned();
+    let plan = draft.lock(&id).unwrap();
+    let run = Run::new(&plan, setup()).unwrap();
+    for arm in ["bare", "ordinary", "portable_current"] {
+        let n = cell(&plan, "heavy", arm);
+        let start = &plan.start(arm).unwrap().source;
+        let record = |files| run.record(&plan, report(n), Some(&Tree::new(files).unwrap()));
+        let mut files = start.files().clone();
+        let same = record(files.clone()).unwrap();
+        assert!(same.edit().unwrap().patch().is_empty());
+        assert_eq!(same.result(), Some(&fixture.tree().unwrap()));
+
+        let target = "./src/parcel.c";
+        files.insert("rates".into(), File::link(target));
+        let trial = record(files.clone()).unwrap();
+        let objects = trial.objects();
+        let capture = document(objects, trial.capture().unwrap());
+        let edit = document(objects, field(&capture, "patch_digest"));
+        let digest = crate::suite::hash(target.as_bytes());
+        assert_eq!(
+            edit,
+            json!({"format":"edit-2","files":{"rates":format!("link {digest}")}})
+        );
+        assert_eq!(objects.get(&digest), Some(target.as_bytes()));
+        let reopened = run
+            .trial(&plan, trial.attempt(), trial.capture(), |id| {
+                objects.get(id).map(<[u8]>::to_vec)
+            })
+            .unwrap();
+        assert_eq!(
+            reopened.result().unwrap().files()["rates"].target(),
+            Some(target)
+        );
+        assert_eq!(reopened.edit(), trial.edit());
+        assert_eq!(
+            run.trial(&plan, trial.attempt(), trial.capture(), |id| {
+                if id == digest {
+                    Some(b"src/parcel.c".to_vec())
+                } else {
+                    objects.get(id).map(<[u8]>::to_vec)
+                }
+            })
+            .err(),
+            Some(Refusal::Blob(digest))
+        );
+
+        files.remove("rates");
+        let gone = record(files.clone()).unwrap();
+        assert!(!gone.result().unwrap().files().contains_key("rates"));
+        files.insert("rates".into(), File::new(false, target.as_bytes()));
+        for trial in [gone, record(files).unwrap()] {
+            let capture = document(trial.objects(), trial.capture().unwrap());
+            assert_eq!(
+                document(trial.objects(), field(&capture, "patch_digest"))["format"],
+                "edit-1"
+            );
+            assert!(!trial.result().unwrap().is_link("rates"));
+        }
+
+        for (path, target) in [
+            ("unexpected", target),
+            ("src/rates.def", "parcel.c"),
+            ("CLAUDE.md", target),
+        ] {
+            let mut files = start.files().clone();
+            files.insert(path.into(), File::link(target));
+            if path == "CLAUDE.md" {
+                let trial = record(files).unwrap();
+                assert_eq!(trial.edit().unwrap().managed(), ["CLAUDE.md"]);
+                assert_eq!(trial.result(), Some(&fixture.tree().unwrap()));
+            } else {
+                assert!(matches!(record(files), Err(Refusal::Link(..))));
+            }
+        }
+        // Even if an arm restores a missing instruction itself, the graded
+        // version of that file would be different.
+        let mut files = start.files().clone();
+        files.insert("AGENTS.md".into(), File::new(false, b"new rules"));
+        files.insert("rates".into(), File::link("AGENTS.md"));
+        let missing = Some(Refusal::Link(
+            "rates".into(),
+            "A source link is missing its target.",
+        ));
+        assert_eq!(record(files.clone()).err(), missing);
+        // A missing destination cannot become valid through restoration.
+        files.remove("AGENTS.md");
+        let stopped = |files: &_| run.record_files(&plan, report(n), Some(files));
+        assert_eq!(stopped(&files).err(), missing);
+
+        let mut files = start.files().clone();
+        // The same text is evidence on a managed path, never a source link.
+        for target in [
+            "missing",
+            "/outside",
+            "../outside",
+            "CLAUDE.md",
+            "src",
+            "rates/.",
+            &("./".repeat(1024) + "src/parcel.c"),
+            &"x".repeat(4095),
+        ] {
+            files.insert("CLAUDE.md".into(), File::link(target));
+            let trial = stopped(&files).unwrap();
+            let reopened = run
+                .trial(&plan, trial.attempt(), trial.capture(), |id| {
+                    trial.objects().get(id).map(<[u8]>::to_vec)
+                })
+                .unwrap();
+            assert_eq!(reopened.result(), Some(&fixture.tree().unwrap()));
+            assert_eq!(reopened.edit(), trial.edit());
+            let mut rows = reopened.edit().unwrap().patch().files();
+            assert_eq!(rows.next(), Some(("CLAUDE.md", Some(&File::link(target)))));
+            assert_eq!(rows.next(), None);
+            assert!(reopened.report().detail.is_none());
+            assert!(Tree::new(files.clone()).is_err());
+
+            let mut source = start.files().clone();
+            source.insert("rates".into(), File::link(target));
+            assert!(matches!(stopped(&source), Err(Refusal::Link(..))));
+        }
+        // Name, conflict and recording limits still apply to evidence.
+        files.insert("CLAUDE.md".into(), File::link(&"x".repeat(4096)));
+        assert!(matches!(stopped(&files), Err(Refusal::Link(..))));
+        files.insert("CLAUDE.md".into(), File::link("anything"));
+        for path in ["CLAUDE.md/child", "docs/../rules"] {
+            files.insert(path.into(), File::new(false, b"text"));
+            assert_eq!(stopped(&files).err(), Some(Refusal::Path(path.into())));
+            files.remove(path);
+        }
+    }
+}
+
+#[test]
+fn managed_edits_leave_the_same_result_in_every_arm() {
+    let mut seed = 0x001e_af52_u32;
+    let mut pick = |count: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as usize % count
+    };
+    let text = || Some(File::new(false, b"new"));
+    let link = |target| Some(File::link(target));
+    let managed = [
+        ("AGENTS.md", None),
+        ("AGENTS.md", link("CLAUDE.md")),
+        ("CLAUDE.md", link("AGENTS.md")),
+        ("AGENTS.md/child", text()),
+        ("CLAUDE.md", link("/outside")),
+        ("README.md", link("docs")),
+        ("docs", text()),
+        ("docs", link("README.md")),
+        ("docs/pricing.md", link("../README.md")),
+        ("docs/pricing.md", text()),
+    ];
+    let source = [
+        (RATES, text()),
+        (RATES, None),
+        ("rates", text()),
+        ("rates", link("AGENTS.md")),
+        ("rates", link("docs/pricing.md")),
+        ("rates", link("src/parcel.c")),
+        ("rates", link("price")),
+        ("new", link("missing")),
+    ];
+    // Replace a file or a whole directory, just as a worker could on disk.
+    let apply = |files: &mut BTreeMap<String, File>, (path, file): &(&str, Option<File>)| {
+        files.retain(|name, _| !collides(name, path));
+        if let Some(file) = file {
+            files.insert((*path).into(), file.clone());
+        }
+    };
+    for linked in [false, true] {
+        let mut fixture = Fixture::load();
+        fixture.component("pricing_docs")["paths"] = json!(["docs/pricing.md"]);
+        fixture.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
+        if linked {
+            fixture.0["links"] = json!({"CLAUDE.md":"AGENTS.md", "price":"rates", "rates":RATES});
+        } else {
+            fixture.0["project"]["CLAUDE.md"] = json!("rules");
+        }
+        let draft = fixture
+            .propose(crate::suite::fixture::request(), &mut Parcel)
+            .unwrap();
+        let id = draft.digest().to_owned();
+        let plan = draft.lock(&id).unwrap();
+        let arms = ["bare", "ordinary", "portable_current"].map(|arm| {
+            (
+                cell(&plan, "heavy", arm),
+                plan.start(arm).unwrap().source.files(),
+            )
+        });
+        // Compare the full tree given to the grader, or the exact refusal.
+        let judge = |n, files: &_| plan.judge_files(n, files).map(|edit| edit.result);
+        let unchanged = judge(arms[0].0, arms[0].1).unwrap();
+        for _ in 0..512 {
+            let edits = (0..=pick(3))
+                .map(|_| &managed[pick(managed.len())])
+                .collect::<Vec<_>>();
+            let mixed = &source[pick(source.len())];
+            let mut ordinary = arms[0].1.clone();
+            apply(&mut ordinary, mixed);
+            let expected = judge(arms[0].0, &ordinary);
+            for (n, start) in arms {
+                let mut left = start.clone();
+                for change in &edits {
+                    apply(&mut left, change);
+                }
+                assert_eq!(judge(n, &left).as_ref(), Ok(&unchanged), "{n} {edits:?}");
+                apply(&mut left, mixed);
+                assert_eq!(judge(n, &left), expected, "{n} {edits:?} {mixed:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn edit_revisions_distinguish_link_text_from_regular_bytes() {
+    for (format, mode, bytes) in [
+        ("edit-1", "link", b"target".as_slice()),
+        ("edit-2", "0", b"target"),
+        ("edit-3", "link", b"target"),
+        ("edit-1", "other", b"target"),
+        ("edit-2", "link", b"\xff"),
+    ] {
+        let rows = BTreeMap::from([(
+            "alias".into(),
+            Some(format!("{mode} {}", crate::suite::hash(bytes))),
+        )]);
+        assert!(matches!(
+            Patch::load(format, &rows, &mut |_| Ok(bytes.to_vec())),
+            Err(Refusal::Format(_))
+        ));
+    }
 }

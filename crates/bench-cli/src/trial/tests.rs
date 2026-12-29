@@ -643,7 +643,7 @@ fn every_end_has_its_own_name() {
                 inside.answer();
             },
             End::Unusable,
-            "link: neither a file nor a folder",
+            "link: new project links are not allowed",
         ),
         (
             "a name that a terminal would obey",
@@ -652,7 +652,7 @@ fn every_end_has_its_own_name() {
                 inside.answer();
             },
             End::Unusable,
-            "\\u{1b}[2J: neither a file nor a folder",
+            "\\u{1b}[2J: new project links are not allowed",
         ),
         (
             "a file instead of a folder",
@@ -720,7 +720,7 @@ fn an_edit_that_does_not_fit_the_project_is_unusable() {
     let trial = run_next(&mut fake.create(&plan).unwrap()).unwrap();
     assert_eq!(trial.report().end, End::Unusable);
     let detail = trial.report().detail.as_deref();
-    assert_eq!(detail, Some("Limit(\"tree\")"));
+    assert!(detail.is_some_and(|text| text.contains("20,000") && text.contains("smaller")));
 }
 
 #[test]
@@ -2237,4 +2237,180 @@ fn a_worker_cannot_ask_for_ever() {
 
 fn unused(_: &str) -> (Simulated, String) {
     unreachable!()
+}
+
+#[test]
+fn managed_link_edits_never_decide_the_grade_of_any_arm() {
+    use modernflowbench_core::suite::File as Source;
+    use std::os::unix::fs::symlink;
+    let mut fixture = Fixture::load();
+    fixture.0["cases"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|case| case["candidate"]["task_id"] == "heavy");
+    let prepare = |fixture: &Fixture| {
+        let proposed = fixture.propose(request(), &mut Parcel).unwrap();
+        let digest = proposed.digest().to_owned();
+        (proposed.lock(&digest).unwrap(), fixture.tree().unwrap())
+    };
+    let plain = prepare(&fixture);
+    fixture.0["links"] = json!({"CLAUDE.md":"AGENTS.md", "rates":"src/rates.def"});
+    fixture.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
+    let linked = prepare(&fixture);
+    let solution = fixture.case("heavy", "solutions")["reference"]["src/rates.def"]["data"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let unlink = |path: &Path| match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        result => result.unwrap(),
+    };
+    for change in [
+        "delete target",
+        "restore link",
+        "replace with text",
+        "dangling managed",
+        "dangling source",
+        "loop through instructions",
+        "replace target with folder",
+        "link to docs",
+        "absolute managed",
+    ] {
+        // The plain project has no links and only the bare arm lacks docs.
+        let (plan, original) = if change == "link to docs" {
+            &plain
+        } else {
+            &linked
+        };
+        for correct in [false, true] {
+            let mut graded = original.files().clone();
+            if correct {
+                graded.insert(
+                    "src/rates.def".into(),
+                    Source::new(false, solution.as_bytes()),
+                );
+            }
+            let fix = correct.then(|| solution.to_owned());
+            let fake = Fake::new(move |inside, _| {
+                let root = &inside.project;
+                if let Some(text) = &fix {
+                    fs::write(root.join("src/rates.def"), text).unwrap();
+                }
+                let link = root.join("CLAUDE.md");
+                let target = root.join("AGENTS.md");
+                match change {
+                    "delete target" => unlink(&target),
+                    "restore link" => {
+                        unlink(&link);
+                        fs::write(target, "new rules").unwrap();
+                        symlink("AGENTS.md", link).unwrap();
+                    }
+                    "replace with text" => {
+                        unlink(&link);
+                        fs::write(link, "ordinary text").unwrap();
+                    }
+                    "dangling managed" => {
+                        unlink(&link);
+                        symlink("missing", link).unwrap();
+                    }
+                    "dangling source" => {
+                        unlink(&root.join("rates"));
+                        symlink("missing", root.join("rates")).unwrap();
+                    }
+                    "loop through instructions" => {
+                        unlink(&target);
+                        symlink("CLAUDE.md", target).unwrap();
+                    }
+                    "replace target with folder" => {
+                        unlink(&target);
+                        fs::create_dir(&target).unwrap();
+                        fs::write(target.join("child"), "new rules").unwrap();
+                    }
+                    "link to docs" => {
+                        let readme = root.join("README.md");
+                        unlink(&readme);
+                        symlink("docs", readme).unwrap();
+                    }
+                    "absolute managed" => {
+                        unlink(&link);
+                        symlink("/private/notes", link).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                inside.answer();
+            });
+            let mut runner = fake.create(plan).unwrap();
+            let mut arms = BTreeSet::new();
+            let invalid = change == "dangling source";
+            for place in plan.schedule() {
+                let arm = &place.arm_id;
+                arms.insert(arm.as_str());
+                let trial = run_next(&mut runner).unwrap();
+                if invalid {
+                    assert_eq!(trial.report().end, End::Unusable, "{arm}");
+                    continue;
+                }
+                assert_eq!(
+                    trial.report().end,
+                    End::Collected,
+                    "{arm} {change}: {:?}",
+                    trial.report().detail
+                );
+                let edit = trial.edit().unwrap();
+                let expected = match (change, arm.as_str()) {
+                    ("delete target", "portable_current")
+                    | ("restore link", "portable_current")
+                    | ("loop through instructions", _) => vec!["AGENTS.md"],
+                    ("delete target", _) => vec![],
+                    ("restore link", _) => vec!["AGENTS.md", "CLAUDE.md"],
+                    ("replace target with folder", "portable_current") => {
+                        vec!["AGENTS.md", "AGENTS.md/child"]
+                    }
+                    ("replace target with folder", _) => vec!["AGENTS.md/child"],
+                    ("link to docs", _) => vec!["README.md"],
+                    _ => vec!["CLAUDE.md"],
+                };
+                assert_eq!(edit.managed(), expected, "{arm} {change}");
+                if change == "dangling managed" {
+                    let (_, file) = edit
+                        .patch()
+                        .files()
+                        .find(|(name, _)| *name == "CLAUDE.md")
+                        .unwrap();
+                    assert_eq!(file.unwrap().target(), Some("missing"));
+                }
+                assert_eq!(trial.result().unwrap().files(), &graded, "{arm} {change}");
+            }
+            assert_eq!(
+                arms,
+                BTreeSet::from(["bare", "ordinary", "portable_current"])
+            );
+            let dir = runner.dir.clone();
+            drop(runner);
+            // Grade the reopened evidence from the journal, including the
+            // dangling link that cannot appear in a complete project.
+            let store = grading::Grades::open(&dir, plan).unwrap();
+            let stamp = Stamp {
+                namespace: "c".repeat(32).try_into().unwrap(),
+                created_ms: 5,
+            };
+            let mut driver = Parcel;
+            let mut checked = store.check(stamp, &mut driver).unwrap();
+            let mut outcomes = Vec::new();
+            for receipt in store.receipts().unwrap() {
+                let grade = checked.grade(&receipt).unwrap().unwrap();
+                outcomes.push(grade.record()["outcome"].clone());
+            }
+            assert_eq!(outcomes.len(), 3);
+            assert!(
+                outcomes.iter().all(|o| o == &outcomes[0]),
+                "{change} {correct} {outcomes:?}"
+            );
+            assert_eq!(
+                outcomes[0]["status"],
+                if correct && !invalid { "pass" } else { "fail" }
+            );
+            assert_eq!(outcomes[0]["reason"] == "abandoned", invalid);
+        }
+    }
 }

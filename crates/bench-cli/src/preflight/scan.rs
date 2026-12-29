@@ -1,5 +1,5 @@
 use super::*;
-use modernflowbench_core::context;
+use modernflowbench_core::{context, suite::Tree};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Instant,
@@ -14,6 +14,11 @@ pub const COUNT: usize = 120_000;
 
 use policy::{Finding, Limits, Policy};
 
+struct Row {
+    entry: String,
+    target: Option<String>,
+}
+
 pub struct Scan {
     policy: Policy,
     scope: String,
@@ -24,7 +29,8 @@ pub struct Scan {
     path_bytes: usize,
     subdirectory: Option<String>,
     bytes: u64,
-    files: BTreeMap<String, String>,
+    files: BTreeMap<String, Row>,
+    directories: BTreeSet<String>,
     context: BTreeSet<String>,
     excluded: BTreeSet<String>,
     stack: BTreeSet<&'static str>,
@@ -45,6 +51,7 @@ impl Scan {
             subdirectory: None,
             bytes: 0,
             files: BTreeMap::new(),
+            directories: BTreeSet::new(),
             context: BTreeSet::new(),
             excluded: BTreeSet::new(),
             stack: BTreeSet::new(),
@@ -99,7 +106,10 @@ impl Scan {
         }
         self.remaining().map(|_| ())
     }
-    pub fn account_path(&mut self, path: &str) -> Result<()> {
+    pub fn account_path(&mut self, path: &str, directory: bool) -> Result<()> {
+        if directory {
+            self.directories.insert(path.to_owned());
+        }
         if self.subdirectory.is_none()
             && let Some((first, _)) = path.split_once('/')
         {
@@ -157,17 +167,42 @@ impl Scan {
         self.limits.bytes.saturating_sub(self.bytes)
     }
     pub fn add(&mut self, path: &str, exec: bool, data: &[u8]) -> Result<()> {
+        self.record(path, exec, data, None)
+    }
+    pub fn add_link(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        let target = std::str::from_utf8(data)
+            .map_err(|_| link_error(path, "Use a UTF-8 symbolic link target."))?;
+        self.path_bytes += data.len();
+        if self.path_bytes > 24 << 20 || data.len() > links::MAX_TARGET {
+            return Err(LIMIT);
+        }
+        self.record(path, false, data, Some(target.to_owned()))
+    }
+    fn record(
+        &mut self,
+        path: &str,
+        exec: bool,
+        data: &[u8],
+        target: Option<String>,
+    ) -> Result<()> {
         self.bytes += data.len() as u64;
         if self.bytes > self.limits.bytes || data.len() as u64 > FILE_MAX {
             return Err(LIMIT);
         }
         let id = hash(path.as_bytes());
         let content = hash(data);
-        if self
-            .files
-            .insert(id.clone(), format!("{} {}", u8::from(exec), content))
-            .is_some()
-        {
+        let kind = if target.is_some() {
+            "link"
+        } else if exec {
+            "1"
+        } else {
+            "0"
+        };
+        let row = Row {
+            entry: format!("{kind} {content}"),
+            target,
+        };
+        if self.files.insert(path.to_owned(), row).is_some() {
             return Err(SCOPE);
         }
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
@@ -280,9 +315,10 @@ impl Scan {
     }
     pub fn working(&mut self, root: &source::Root) -> Result<()> {
         let mut stamps = BTreeMap::new();
-        root.walk("", &mut |p, dir| {
+        root.walk("", &mut |p, handle, m| {
+            let dir = m.is_dir();
             self.step()?;
-            self.account_path(p)?;
+            self.account_path(p, dir)?;
             let name = p.rsplit('/').next().ok_or(SCOPE)?;
             if name == ".git"
                 || dir
@@ -299,17 +335,21 @@ impl Scan {
                 self.excluded.insert(hash(p.as_bytes()));
                 return Ok(false);
             }
-            let m = root.meta(p)?;
-            if m.is_dir() != dir {
-                return Err(SCOPE);
-            }
             stamps.insert(p.to_owned(), (m.ino(), m.ctime(), m.ctime_nsec()));
             if !dir {
                 if m.len() > self.available_bytes() || m.len() > FILE_MAX {
                     return Err(CONTENT);
                 }
-                let bytes = root.read(p, FILE_MAX.min(self.available_bytes()))?;
-                self.add(p, m.mode() & 0o111 != 0, &bytes)?;
+                if m.is_symlink() {
+                    if m.nlink() != 1 {
+                        return Err(SCOPE);
+                    }
+                    let target = rustix::fs::readlinkat(handle, "", Vec::new())?;
+                    self.add_link(p, target.to_bytes())?;
+                } else {
+                    let bytes = root.read(p, FILE_MAX.min(self.available_bytes()))?;
+                    self.add(p, m.mode() & 0o111 != 0, &bytes)?;
+                }
             }
             Ok(true)
         })?;
@@ -322,9 +362,36 @@ impl Scan {
         }
         Ok(())
     }
+    pub fn producer(&self) -> &'static str {
+        if self.files.values().any(|row| row.target.is_some()) {
+            "preflight_4"
+        } else {
+            "preflight_3"
+        }
+    }
     pub fn finish(self, meta: &Value, git: bool) -> Result<(Value, Blobs, String)> {
         self.remaining()?;
-        let snapshot = serde_json::to_string(&self.files).map_err(|_| STATE)?;
+        let edges = links::inspect(
+            &self.files,
+            |row| row.target.as_deref(),
+            |name| self.directories.contains(name),
+        )
+        .map_err(|(path, reason)| link_error(path, reason))?;
+        let mut links = BTreeMap::new();
+        let mut rows = BTreeMap::new();
+        for (path, row) in &self.files {
+            let id = hash(path.as_bytes());
+            if let Some(target) = &row.target {
+                links.insert(
+                    id.clone(),
+                    json!({"target":target,"missing":edges[path.as_str()].is_none()}),
+                );
+            }
+            if rows.insert(id, row.entry.clone()).is_some() {
+                return Err(SCOPE);
+            }
+        }
+        let snapshot = links::snapshot(rows).to_string();
         let excluded = serde_json::to_string(&self.excluded).map_err(|_| STATE)?;
         let context = serde_json::to_string(&self.context).map_err(|_| STATE)?;
         let inv = json!({"schema_version":"1.0","kind":"inventory","source":meta["source"],"history":meta["history"],
@@ -334,15 +401,26 @@ impl Scan {
             .matches
             .iter()
             .partition(|m| self.policy.false_positives.contains(m));
-        let detail = json!({"version":2,"policy_digest":self.policy.digest,"limits":self.limits,"scope":self.scope,
+        let mut detail = json!({"version":2,"policy_digest":self.policy.digest,"limits":self.limits,"scope":self.scope,
             "sensitive_review":{"open":open,"false_positives":reviewed},"selection":meta,"files":self.files.len(),"bytes":self.bytes,
             "indicators":self.signals,"indicator_examples":self.examples,"confidence":"heuristic","manifest_roots":self.roots,"eligible_for_execution":false});
+        if !links.is_empty() {
+            detail["version"] = json!(3);
+            detail["links"] = json!(links);
+        }
         let source = if meta["source"] == "commit" {
             "Git commit only. Local edits and untracked files excluded."
         } else {
             "Working tree including ignored files except documented exclusions."
         };
         let mut guidance = String::new();
+        if let Some(reason) = Tree::size_limit(self.files.len(), self.bytes) {
+            guidance.push('\n');
+            guidance.push_str(reason);
+        }
+        if edges.values().any(Option::is_none) {
+            guidance.push_str("\nSome link targets are missing. Check links in private discovery.json before building a suite.");
+        }
         if self.roots.len() > 1 {
             guidance.push_str(
                 "\nMultiple manifest roots. Review entry points and shared dependencies.",
@@ -403,6 +481,11 @@ mod tests {
         bytes.limits.bytes = 8 << 20;
         bytes.add("first", false, &vec![0; 8 << 20]).unwrap();
         assert!(bytes.add("next", false, b"x").is_err());
+        let mut paths = Scan::new(Policy::load(None).unwrap(), "test".into());
+        paths.path_bytes = (24 << 20) - 2;
+        paths.account_path("a", false).unwrap();
+        paths.add_link("a", b"b").unwrap();
+        assert!(paths.add_link("b", b"c").is_err());
         let mut clock = Scan::new(Policy::load(None).unwrap(), "test".into());
         clock.limits.seconds = 1;
         clock.start -= std::time::Duration::from_secs(2);

@@ -642,15 +642,6 @@ fn trees_refuse_escapes_and_collisions() {
     for paths in [&["a", "a/b"][..], &["a", "a-b", "a/b/c"]] {
         assert!(matches!(tree(paths), Err(Refusal::Path(_))), "{paths:?}");
     }
-    let large = |n: usize, size: usize| {
-        let file = File::new(false, &vec![0; size]);
-        Tree::new((0..n).map(|i| (i.to_string(), file.clone())).collect()).err()
-    };
-    assert_eq!(large(4, MAX_FILE), None);
-    assert_eq!(large(1, MAX_FILE + 1), Some(Refusal::Limit("tree")));
-    assert_eq!(large(5, MAX_FILE), Some(Refusal::Limit("tree")));
-    assert_eq!(large(10_000, 1), None);
-    assert_eq!(large(10_001, 0), Some(Refusal::Limit("tree")));
     // Contents stay out of assertion and panic messages.
     let secret = File::new(true, b"hunter2");
     assert_eq!(format!("{secret:?}"), format!("1 {}", hash(b"hunter2")));
@@ -1950,4 +1941,193 @@ fn another_driver_has_to_reach_the_same_decisions() {
     assert_eq!(broken.draft().suite.rejected()[0].reason, "unverified");
     let found = broken.recheck(stamp(), &mut Faulty(0, lost(3))).err();
     assert_eq!(found, expected);
+}
+
+#[test]
+fn file_links_have_a_kind_and_must_end_at_selected_files() {
+    let plain = File::new(false, b"AGENTS.md");
+    let link = File::link("AGENTS.md");
+    assert_ne!(plain, link);
+    assert_eq!(plain.digest(), link.digest());
+    assert_eq!(link.bytes(), b"AGENTS.md");
+    assert_eq!(link.target(), Some("AGENTS.md"));
+    assert!(!format!("{link:?}").contains("AGENTS.md"));
+    let tree = |file| {
+        Tree::new(BTreeMap::from([
+            ("AGENTS.md".into(), File::new(false, b"# Notes\n")),
+            ("CLAUDE.md".into(), file),
+        ]))
+    };
+    let base = tree(plain).unwrap();
+    let linked = tree(link).unwrap();
+    assert_ne!(base.digest(), linked.digest());
+    assert_ne!(
+        linked.digest(),
+        tree(File::link("./AGENTS.md")).unwrap().digest()
+    );
+    assert_eq!(Patch::between(&base, &linked).apply(&base).unwrap(), linked);
+    for target in [
+        "CLAUDE.md",
+        "../outside",
+        "/absolute",
+        "missing",
+        "target/debug/tool",
+    ] {
+        assert!(
+            matches!(tree(File::link(target)), Err(Refusal::Link(..))),
+            "{target}"
+        );
+    }
+    let mut fixture = alone("heavy");
+    fixture.0["links"] = json!({"tests/rates":"../src/rates.def"});
+    assert!(matches!(
+        fixture.import(&mut Parcel),
+        Err(Refusal::Case(_, "protected_link"))
+    ));
+    fixture.0["links"] = json!({"tests/alias":"rates", "tests/rates":"./data"});
+    fixture.0["project"]["tests/data"] = json!("fixture");
+    fixture.import(&mut Parcel).unwrap();
+}
+
+#[test]
+fn all_names_of_an_instruction_stay_together() {
+    let mut fixture = alone("heavy");
+    fixture.0["links"] = json!({"CLAUDE.md":"guide", "guide":"./AGENTS.md"});
+    // Neither end alone is enough. An unclassified intermediate name would
+    // also expose the instructions in arms that deliberately omit them.
+    for paths in [
+        json!(["AGENTS.md", "guide"]),
+        json!(["CLAUDE.md", "guide"]),
+        json!(["CLAUDE.md", "AGENTS.md"]),
+    ] {
+        fixture.component("project_rules")["paths"] = paths;
+        assert!(matches!(
+            propose(&fixture, request()),
+            Err(Refusal::Link(..))
+        ));
+    }
+    fixture.component("project_rules")["paths"] = json!(["AGENTS.md", "guide"]);
+    fixture.component("rates_skill")["paths"] = json!([".agents/skills/rates/", "CLAUDE.md"]);
+    assert!(matches!(
+        propose(&fixture, request()),
+        Err(Refusal::Link(..))
+    ));
+    fixture.component("rates_skill")["paths"] = json!([".agents/skills/rates/"]);
+    fixture.component("project_rules")["paths"] = json!(["CLAUDE.md", "guide", "AGENTS.md"]);
+    let plan = lock(propose(&fixture, request()).unwrap());
+    let objects = plan.objects();
+    let plan = Locked::reopen(plan.draft().digest(), |id| {
+        objects.get(id).map(<[u8]>::to_vec)
+    })
+    .unwrap();
+    for arm in ["bare", "ordinary", "portable_current"] {
+        let files = plan.start(arm).unwrap().source.files();
+        for name in ["CLAUDE.md", "guide", "AGENTS.md"] {
+            assert_eq!(files.contains_key(name), arm == "portable_current");
+        }
+    }
+    let files = plan.start("portable_current").unwrap().source.files();
+    assert_eq!(files["guide"].target(), Some("./AGENTS.md"));
+    assert_eq!(files["CLAUDE.md"].target(), Some("guide"));
+    let suite = &plan.draft().suite;
+    let corrupt = |id: &str| {
+        if id == hash(b"./AGENTS.md") {
+            Some(b"AGENTS.md".to_vec())
+        } else {
+            objects.get(id).map(<[u8]>::to_vec)
+        }
+    };
+    assert_eq!(
+        Suite::reopen(suite.digest(), corrupt).err(),
+        Some(Refusal::Blob(hash(b"./AGENTS.md")))
+    );
+    fixture.0["project"]["AGENTS.md"] = json!("---\nhooks: true\n---");
+    assert!(matches!(
+        propose(&fixture, request()),
+        Err(Refusal::Component(_, "settings"))
+    ));
+    fixture.0["project"]["AGENTS.md"] = json!("instructions");
+    fixture.0["links"][".claude/settings.json"] = json!("../guide");
+    fixture.component("project_rules")["paths"] =
+        json!(["CLAUDE.md", "guide", "AGENTS.md", ".claude"]);
+    assert!(matches!(
+        propose(&fixture, request()),
+        Err(Refusal::Component(_, "runtime_file"))
+    ));
+}
+
+#[test]
+fn only_the_linked_suite_revision_can_contain_links() {
+    for version in ["frozen-suite-2", "frozen-suite-3"] {
+        assert_eq!(
+            forge("suite", |index, _, _| index["format"] = json!(version)),
+            Some(Refusal::Format("suite"))
+        );
+    }
+    assert_eq!(
+        forge("suite", |index, _, _| {
+            index["files"]["extra"] = json!({"link":hash(b"AGENTS.md")});
+        }),
+        Some(Refusal::Format("suite"))
+    );
+}
+
+#[test]
+fn project_limits_count_every_name_and_target_byte() {
+    let refusal = |files, limit: &str| {
+        let Err(Refusal::Limit(message)) = Tree::new(files) else {
+            panic!("expected size refusal")
+        };
+        assert!(
+            message.contains(limit) && message.contains("smaller"),
+            "{message}"
+        );
+    };
+    let file = File::new(false, &vec![0; 16 << 20]);
+    let mut files = BTreeMap::from([("src".into(), file.clone())]);
+    for i in 1..20_000 {
+        files.insert(i.to_string(), File::new(false, b""));
+    }
+    Tree::new(files.clone()).unwrap();
+    files.insert("alias".into(), File::link("src"));
+    refusal(files, "20,000");
+    let mut files: BTreeMap<_, _> = (0..6).map(|i| (i.to_string(), file.clone())).collect();
+    Tree::new(files.clone()).unwrap();
+    files.insert("alias".into(), File::link("0"));
+    refusal(files, "96 MiB");
+    refusal(
+        BTreeMap::from([("x".into(), File::new(false, &vec![0; (16 << 20) + 1]))]),
+        "16 MiB",
+    );
+}
+
+#[test]
+fn both_builtin_verifiers_refuse_links_before_the_first_build() {
+    struct Builtin(&'static str);
+    impl Driver for Builtin {
+        fn identity(&self) -> String {
+            Parcel.identity()
+        }
+        fn verifier(&self) -> Option<Value> {
+            Some(json!({"format":"verifier-1", "recipe":self.0}))
+        }
+        fn observe(&mut self, _: &Tree, _: &[Query<'_>], _: u64) -> Observation {
+            panic!("no build should start")
+        }
+    }
+    let mut fixture = alone("heavy");
+    fixture.0["links"] = json!({"rates":"src/rates.def"});
+    let plan = lock(propose(&fixture, request()).unwrap());
+    let check = |refusal| {
+        let Some(Refusal::Link(path, reason)) = refusal else {
+            panic!("expected a link refusal")
+        };
+        assert_eq!(path, "rates");
+        assert!(reason.contains("verifiers") && reason.contains("symbolic links"));
+    };
+    for recipe in ["parcel", "rewards"] {
+        let mut driver = Builtin(recipe);
+        check(fixture.suite(&mut driver).err());
+        check(plan.recheck(fixture::setup().stamp, &mut driver).err());
+    }
 }

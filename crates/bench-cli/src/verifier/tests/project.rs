@@ -9,7 +9,7 @@ use crate::{
 use modernflowbench_core::suite::{
     Locked, MAX_BYTES, MAX_FILES,
     fixture::{Fixture, text},
-    prepared::LIMITS,
+    prepared::{LIMITS, Limits as ServiceLimits},
     verification::{PROJECT_TESTS, Probe, RustTests},
 };
 use std::path::Path;
@@ -103,7 +103,7 @@ fn capacity() -> Capacity {
             ram_bytes: 512 << 20,
             scratch_bytes: 256 << 20,
             files: MAX_FILES as u64 + 1,
-            processes: 48,
+            processes: 256,
         },
         committed: Limits::default(),
         emergency: Limits::default(),
@@ -124,13 +124,22 @@ fn with_driver(tree: &Tree, probe: Probe, run: impl FnOnce(&mut Project<'_>)) {
     } else {
         8
     };
-    with_deadlines(tree, probe, build, 2, run)
+    with_limits(
+        tree,
+        probe,
+        ServiceLimits {
+            timeout_seconds: build,
+            ..LIMITS
+        },
+        2,
+        run,
+    )
 }
 
-fn with_deadlines(
+fn with_limits(
     tree: &Tree,
     probe: Probe,
-    build: u64,
+    limits: ServiceLimits,
     question: u64,
     run: impl FnOnce(&mut Project<'_>),
 ) {
@@ -154,8 +163,6 @@ fn with_deadlines(
     .unwrap();
     let confirmed = proposal.review().digest();
     let prepared = proposal.build(&confirmed, &store, capacity()).unwrap();
-    let mut limits = LIMITS;
-    limits.timeout_seconds = build;
     let pin = review(
         prepared.record(),
         probe,
@@ -200,39 +207,102 @@ fn busy_questions_do_not_exhaust_the_observer_deadline() {
     "#;
     files.insert(LIB.into(), File::new(false, library(body).as_bytes()));
     let edited = Tree::new(files).unwrap();
-    with_deadlines(&base, Probe::RustFunction("cost".into()), 3, 1, |driver| {
-        let names: Vec<_> = (0..60).map(|i| format!("busy{i}")).collect();
-        let mut queries: Vec<_> = names
-            .iter()
-            .map(|name| Query {
-                check_id: name,
-                input: "10",
-            })
-            .collect();
-        queries.push(Query {
-            check_id: "small",
-            input: "3",
-        });
-        queries.push(Query {
-            check_id: PROJECT_TESTS,
-            input: "",
-        });
-        let Observation::Answers(rows) = driver.observe(&edited, &queries, 0) else {
-            panic!("lost an observation under CPU pressure")
-        };
-        assert_eq!(rows.len(), queries.len());
-        for (i, (id, answer)) in rows.iter().enumerate() {
-            assert_eq!(id, queries[i].check_id);
-            assert_eq!(
-                answer.as_deref(),
-                match i {
-                    60 => Some("21"),
-                    61 => Some("ok"),
-                    _ => None,
-                }
-            );
+    with_limits(
+        &base,
+        Probe::RustFunction("cost".into()),
+        ServiceLimits {
+            timeout_seconds: 3,
+            ..LIMITS
+        },
+        1,
+        |driver| {
+            let names: Vec<_> = (0..60).map(|i| format!("busy{i}")).collect();
+            let mut queries: Vec<_> = names
+                .iter()
+                .map(|name| Query {
+                    check_id: name,
+                    input: "10",
+                })
+                .collect();
+            queries.push(Query {
+                check_id: "small",
+                input: "3",
+            });
+            queries.push(Query {
+                check_id: PROJECT_TESTS,
+                input: "",
+            });
+            let Observation::Answers(rows) = driver.observe(&edited, &queries, 0) else {
+                panic!("lost an observation under CPU pressure")
+            };
+            assert_eq!(rows.len(), queries.len());
+            for (i, (id, answer)) in rows.iter().enumerate() {
+                assert_eq!(id, queries[i].check_id);
+                assert_eq!(
+                    answer.as_deref(),
+                    match i {
+                        60 => Some("21"),
+                        61 => Some("ok"),
+                        _ => None,
+                    }
+                );
+            }
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn alternate_busy_and_fast_questions_at_the_task_and_cpu_boundaries() {
+    let base = units().tree().unwrap();
+    let body = r#"
+        if n < 10 { return 7 * n }
+        for _ in 0..240 {
+            std::thread::spawn(|| loop { std::hint::spin_loop() });
         }
-    });
+        loop { std::thread::park() }
+    "#;
+    let mut files = base.files().clone();
+    files.insert(LIB.into(), File::new(false, library(body).as_bytes()));
+    let edited = Tree::new(files).unwrap();
+    let limits = ServiceLimits {
+        cpu_percent: 10,
+        tasks: 256,
+        ..LIMITS
+    };
+    with_limits(
+        &base,
+        Probe::RustFunction("cost".into()),
+        limits,
+        1,
+        |driver| {
+            let checks = [
+                ("busy1", "10"),
+                ("fast1", "3"),
+                ("busy2", "10"),
+                ("fast2", "3"),
+                ("busy3", "10"),
+                ("fast3", "3"),
+                (PROJECT_TESTS, ""),
+            ];
+            let queries = checks.map(|(check_id, input)| Query { check_id, input });
+            let Observation::Answers(rows) = driver.observe(&edited, &queries, 0) else {
+                panic!("observer lost at the task limit");
+            };
+            assert_eq!(rows.len(), checks.len());
+            for ((name, input), (id, answer)) in checks.into_iter().zip(rows) {
+                assert_eq!(id, name);
+                assert_eq!(
+                    answer.as_deref(),
+                    match input {
+                        "3" => Some("21"),
+                        "" => Some("ok"),
+                        _ => None,
+                    }
+                );
+            }
+        },
+    );
 }
 
 fn stamp() -> Stamp {

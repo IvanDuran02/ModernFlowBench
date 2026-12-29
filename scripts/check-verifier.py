@@ -150,23 +150,47 @@ for inputs in (["big"] * 112 + ["small"], ["small"] + ["big"] * 112):
     assert rows == ["ok" if s == "small" else None for s in inputs], "equal shares of seven MiB"
 
 
-def time_slices():
+def time_slices(stuck):
     observe = observer["observe"]
     clock = 0
+    remaining = 1
+    launches = 0
 
     def launch(group, args, until, command, data, bound, program):
-        nonlocal clock
+        nonlocal clock, remaining, launches
+        assert remaining == 1, "earlier sandbox must be gone before launch"
         assert until - clock == (7 if program is None else 2), "independent time per question"
+        launches += 1
         clock = until
         if program is None:
             return binary
+        remaining = 3
         return None if data == b"one" else b"ok"
 
-    with patch.dict(observe.__globals__, launch_target=launch), patch("time.monotonic", lambda: clock):
-        assert observe(None, [], hidden(), 7, 2) == {"answers": [None, "ok", "ok"]}, "one late question"
+    def cleanup(_):
+        nonlocal remaining, clock
+        clock += 1
+        assert clock <= 15 or not stuck, "bounded cleanup wait"
+        if not stuck:
+            remaining -= 1
+
+    def tasks(path):
+        assert path.name == "pids.current", "count all tasks before another clock starts"
+        return str(remaining)
+
+    with patch.dict(observe.__globals__, launch_target=launch), patch("time.monotonic", lambda: clock), \
+            patch("time.sleep", cleanup), patch.object(Path, "read_text", tasks):
+        try:
+            result = observe(Path("unit"), [], hidden(), 7, 2)
+        except RuntimeError:
+            assert stuck and launches == 2 and clock == 15, "five seconds to reap the first target"
+            return
+        assert not stuck and launches == 4, "stuck cleanup loses evidence"
+        assert result == {"answers": [None, "ok", "ok"]}, "one late question"
 
 
-time_slices()
+time_slices(False)
+time_slices(True)
 
 
 def simulate(status=0, output=b"answer", tasks=0, oom=0, timeout=False, launched=1, report=True):

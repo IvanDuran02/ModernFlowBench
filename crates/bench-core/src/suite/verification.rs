@@ -83,8 +83,8 @@ impl Verification {
             || !limits.memory_bytes.is_multiple_of(4096)
             || !(1 << 20..=limits.memory_bytes).contains(&limits.scratch_bytes)
             || !limits.scratch_bytes.is_multiple_of(4096)
-            || !(8..=4096).contains(&limits.tasks)
-            || !(1..=6400).contains(&limits.cpu_percent)
+            || !(8..=256).contains(&limits.tasks)
+            || !(10..=6400).contains(&limits.cpu_percent)
             || !(1..=3600).contains(&limits.timeout_seconds)
             || !(1..=3600).contains(&self.question_timeout_seconds)
         {

@@ -241,9 +241,9 @@ fn command(
     let mut run = Command::new(linux::TIMEOUT);
     let mut service_limits = pin.limits.clone();
     // The observer shares the CPU quota. After a busy question times out
-    // it can be throttled while killing and reaping the sandbox. Allow one
-    // second per cleanup without extending any individual question.
-    service_limits.timeout_seconds += questions as u64 * (pin.question_timeout_seconds + 1);
+    // it can be throttled while killing and reaping the sandbox. Allow five
+    // seconds per cleanup without extending any individual question.
+    service_limits.timeout_seconds += questions as u64 * (pin.question_timeout_seconds + 5);
     // Let the outside observer classify a deadline before systemd reaps it.
     service_limits.timeout_seconds += 5;
     linux::service(

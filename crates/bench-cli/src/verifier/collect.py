@@ -146,7 +146,17 @@ def observe(group, args, job, seconds, per_question):
     # The build, each question and the test target start fresh clocks.
     def run(command, data, bound, binary=None):
         until = time.monotonic() + (seconds if binary is None else per_question)
-        return launch_target(group, args, until, command, data, bound, binary)
+        result = launch_target(group, args, until, command, data, bound, binary)
+        # Reaping Bubblewrap can precede the last task in its namespace.
+        # Only this observer should remain in the service between launches.
+        cleanup = min(until, time.monotonic()) + 5
+        while True:
+            remaining = int((group / "pids.current").read_text())
+            if time.monotonic() > cleanup:
+                raise RuntimeError("sandbox teardown exceeded the service allowance")
+            if remaining == 1:
+                return result
+            time.sleep(0.01)
 
     return collect(job, run)
 

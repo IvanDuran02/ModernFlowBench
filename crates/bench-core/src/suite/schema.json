@@ -16,6 +16,7 @@
     { "$ref": "#/$defs/preflight" },
     { "$ref": "#/$defs/policy" },
     { "$ref": "#/$defs/plan" },
+    { "$ref": "#/$defs/plan2" },
     { "$ref": "#/$defs/setup" },
     { "$ref": "#/$defs/trial" },
     { "$ref": "#/$defs/trial2" },
@@ -502,6 +503,27 @@
         "calls": { "$ref": "#/$defs/calls" }
       }
     },
+    "plan2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "suite_digest", "components", "request", "calls", "generated_dirs"],
+      "properties": {
+        "format": { "const": "locked-plan-2" },
+        "suite_digest": { "$ref": "#/$defs/sha" },
+        "components": { "$ref": "#/$defs/components" },
+        "request": { "$ref": "#/$defs/plan/properties/request" },
+        "calls": { "$ref": "#/$defs/calls" },
+        "generated_dirs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["names", "source_dirs"],
+          "properties": {
+            "names": { "const": [".cache", ".dart_tool", ".mypy_cache", ".pytest_cache", ".venv", "__pycache__", "build", "dist", "node_modules", "target", "venv"] },
+            "source_dirs": { "type": "array", "items": { "$ref": "#/$defs/path" }, "uniqueItems": true }
+          }
+        }
+      }
+    },
     "setup": {
       "type": "object",
       "additionalProperties": false,
@@ -561,7 +583,31 @@
       "properties": {
         "format": { "const": "trial-2" },
         "paused_ms": { "description": "Milliseconds within duration_ms, at most duration_ms." },
-        "pause_reason": {}
+        "pause_reason": {},
+        "omitted_reason": {
+          "description": "New records carry either counts or a reason. Early trial-2 under locked-plan-1 had neither.",
+          "enum": ["legacy_plan", "no_capture"]
+        },
+        "omitted": {
+          "description": "Required for a collected trial under locked-plan-2. Absent under locked-plan-1.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["files", "bytes"],
+          "properties": { "files": { "type": "integer", "minimum": 0, "maximum": 100000 }, "bytes": { "$ref": "#/$defs/count" } },
+          "if": { "properties": { "files": { "const": 0 } } },
+          "then": { "properties": { "bytes": { "const": 0 } } }
+        }
+      },
+      "dependentSchemas": {
+        "omitted": {
+          "properties": { "end": { "const": "collected" } },
+          "not": { "required": ["omitted_reason"] }
+        },
+        "omitted_reason": {
+          "if": { "properties": { "end": { "const": "collected" } } },
+          "then": { "properties": { "omitted_reason": { "const": "legacy_plan" } } },
+          "else": { "properties": { "omitted_reason": { "const": "no_capture" } } }
+        }
       },
       "if": { "properties": { "duration_ms": { "type": "integer" } } },
       "then": {

@@ -16,7 +16,7 @@ Use [shared admission](admission.md) to run independent plans concurrently. Call
 4. **Launch.** The launch is recorded first. Then the worker gets its task. From here on, this place in the schedule is used up.
 5. **Talk.** The worker can ask for inference, one request after the other, until it gives an answer. Anything else ends the trial.
 6. **Stop.** The kernel kills every process of the sandbox at once, including those that left the session of the worker. This comes first, because the worker can change its files until then.
-7. **Capture.** Only a stopped sandbox gives access to its files. They are read completely or not at all, compared with the files that the arm started with, and recorded. At the end the approval is revoked.
+7. **Capture.** Only a stopped sandbox gives access to its files. The coordinator counts generated output and compares the remaining files with the arm's starting files. It records the whole edit or none of it. At the end the approval is revoked.
 
 Every place is used once and in order. The code checks this, and so does the database. There are no retries.
 
@@ -36,7 +36,7 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | End | Meaning | Phase |
 | --- | --- | --- |
 | `collected` | An answer in time, and files that can be compared. | `collected` |
-| `unusable` | An answer, but a file is not a plain file with a [valid path](suite.md#when-something-is-refused), or there are too many files or bytes. A worker can add 50,000 files and folders, and the [size limits](suite.md#limits) of a project apply to the result. | `failed` |
+| `unusable` | An answer, but source includes a link or another special file, a path fails the [path rules](suite.md#when-something-is-refused), or the result exceeds the [capture limits](#limits). | `failed` |
 | `exited` | The worker ended without an answer, with a status that only it can have chosen. | `failed` |
 | `out_of_memory` | The worker ended without an answer or was too late, and the kernel killed something in the sandbox for lack of memory. The worker, the limit or other programs on this computer can be the reason. | `uncertain` |
 | `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow, or a worker that shut the connection down and went on. | `failed` |
@@ -63,7 +63,11 @@ A positive pause total marks the time in the trial. The frozen attempt refers to
 
 ## What counts as the edit
 
-An edit is the difference between the files that the arm started with and those that are left. Empty folders and permissions other than the executable bit are no part of it.
+An edit is the difference between the arm's starting files and the source left in `/work`. Empty folders and permissions other than the executable bit are no part of it.
+
+The [locked list of build folders](suite.md#reserve-build-folders) applies at every depth and in every arm. Inside them the coordinator counts entries using metadata only. It never opens a file for reading or follows a link. Only the totals survive. As with scratch space, the contents are unavailable for later inspection, including for grader markers. An unexpected file elsewhere stays in the edit, even if a build produced it or the worker added it to `.gitignore`.
+
+The coordinator refuses a symbolic link in place of a build folder. If a tool hard-links a source file into a cache, the coordinator still reads and checks the bytes at the source path. It counts the cache name as output. The [verifier](grading.md#isolated-verifier) rebuilds from the complete snapshot with the source edit applied. It gets independent files. The scorer rejects a submitted patch under a reserved folder, including when it reopens a trial.
 
 - **Managed paths** belong to a component that some arm lacks, such as `AGENTS.md` or a README that the bare arm does not have. Changes there are kept as evidence, but no arm is graded on them. Otherwise an arm could win or lose because of a file that others never had.
 - **Protected paths** are named by the author of the case. An edit that touches one is kept and must not be graded.
@@ -142,12 +146,16 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 | | `oom_kills` | How many processes of the sandbox the kernel killed for lack of memory. `null` if nobody counted them. |
 | | `operations` | Requests, in order, at most 10,000. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |
 | | `answer_digest`, `edit_digest` | The bytes of the answer and the `edit-1` document. `null` if there is none. |
+| | `omitted.files`, `omitted.bytes` | Required for a collected edit under `locked-plan-2`. Count every non-directory entry once per name. Sum logical lengths in bytes, including holes in sparse files and each symbolic link's own text. Zero files means the coordinator checked and found no output. |
+| | `omitted_reason` | In place of the counts, `no_capture` if there is no edit to inspect or `legacy_plan` if the plan captured the whole project. Absent when the counts are present. |
 | | `proof` | Why nothing runs any more. `emptied` if the control group was killed and is empty or gone, `absent` if the service manager does not know the service, `restarted` if the computer has started again since. |
 | | `protected`, `managed` | Changed paths of each kind. |
 | | `marked` | A path with a grader marker, `answer` for the answer, or `null`. |
 | `edit-1` | `files` | Per changed path the executable flag and content digest, or `null` if it was deleted. |
 
 Earlier `trial-1` records lack both pause fields. They reopen without rewriting any object or digest. For an old measured duration, `Report::paused_ms` is `None` and `Report::pause_reason()` returns `Some("not_recorded")`. For a missing duration the same reasons apply as in `trial-2`. New trials in an old run use `trial-2`.
+
+Both `trial-1` and the first `trial-2` records predate the output policy. They have neither `omitted` nor `omitted_reason`. Only `locked-plan-1` can reopen that combination. `Report::omitted_reason()` supplies the reason on read, preserving the original bytes and digests.
 
 A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
 
@@ -160,7 +168,7 @@ Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user s
 - **Trust.** The kernel, systemd, Bubblewrap and the user account of the coordinator are trusted. A bug in the kernel could let a worker out. For projects that you do not trust, a [virtual machine](vm-lab.md) is the stronger boundary, and it is not connected yet.
 - **Visible.** A worker can see which programs are installed in `/usr`, and what the kernel tells everyone about the computer. An update of the system between two trials changes the tools of the later one. Nothing notices that yet.
 - **Memory.** All files count towards the memory limit. A dependency cache or a large build can need more than fits.
-- **Build output.** Files that a worker's own build or test leaves in the project count as part of its result. A symbolic link or too many files make the trial `unusable`, even if the change is correct. [Issue 17](https://github.com/IvanDuran02/ModernFlowBench/issues/17) tracks this.
+- **Capture.** The worker can add 50,000 files and folders, including the roots of output directories. Inside those directories, new plans allow another 100,000 entries in total. The entire walk allows 64 levels of directories and counters up to 2^53 − 1. The [project size limits](suite.md#limits) apply to the remaining files. A larger source tree can still exceed the [verifier's limits](grading.md#isolated-verifier) and give `invalid/grader`. For larger caches, point the tool directly at scratch space. A symbolic link from `target` to `/tmp/target` makes the trial `unusable`.
 - **Disk.** One trial adds at most the changed files, up to 64 MiB, and its records. Nothing is deleted during a run.
 - **Time.** A coordinator pause is measured between observations. It can include a little ordinary work on either side of the stop. Shorter gaps while awake are indistinguishable from ordinary work. The coordinator reads the monotonic clock on both sides of the boot reading to avoid mistaking a delay between reads for sleep. That delay can hide some sleep. A worker that shares the computer with other programs has less of it.
 - **Workers.** Only scripts have run here. No agent has, and nothing here says anything about a real workflow. Live checks belong to M2.6b.
@@ -180,4 +188,30 @@ The lab needs what is listed under [requirements](#requirements), and Python 3. 
 
 ```sh
 cargo test --locked -p modernflowbench --lib trial::lab -- --ignored
+```
+
+### Build output lab
+
+The [Parcel test](../crates/bench-cli/src/trial/pilot/output.rs) also needs Python's `venv` module and the [isolated verifier](grading.md#isolated-verifier). On Arch Linux the same rate edit earned `pass/verified` in all 21 cases below. Only `src/rates.def` entered the patch. Each grade reopened from the journal.
+
+| What the worker left | Omitted entries | Omitted bytes on this host |
+| --- | ---: | ---: |
+| Clean | 0 | 0 |
+| GCC executable in `build/` | 1 | 16,360 |
+| `node_modules/.bin/tool` link at the root or under `packages/a/`, protected `tests/e2e/` or tracked `tools/build/` | 1 each | 11 each |
+| Python `.venv/` or `venv/` including the `lib64` link | 11 each | 14,571 or 14,560 |
+| One-byte files in `crates/a/target/` | 200, 300 or 10,001 | 200, 300 or 10,001 |
+| Empty files in `node_modules/` | 51,000 | 0 |
+| One-byte files in `.mypy_cache/` | 300 | 300 |
+| One file in `build/` | 1 | 7,340,032 or 9,437,184 |
+| A file in `__pycache__/` under `src/pkg/` or `tools/build/` | 1 each | 9 each |
+| Bytecode from importing `tests/test_rates.py` | 1 | 159 |
+| Hard link to `src/parcel.c` in `node_modules/.pnpm/` | 1 | 603 |
+| Hard link to the edited rates in `dist/` | 1 | 42 |
+| Planted `build/trap.h` | 1 | 26 |
+
+Giving GCC the planted header directly broke the build. Outside the policy, a link and a file one byte above 16 MiB each gave `fail/abandoned`. The verifier refused 300 unexpected source files with `invalid/grader`.
+
+```sh
+cargo test --locked --release -p modernflowbench --lib trial::pilot::output -- --ignored --nocapture --test-threads=1
 ```

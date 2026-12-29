@@ -112,6 +112,8 @@ impl Fixture {
                 detail: serde_json::from_value(field("detail")).expect("detail"),
                 duration_ms: trial["duration_ms"].as_u64(),
                 paused_ms: trial["paused_ms"].as_u64(),
+                omitted: (left.is_some() && plan.generated_dirs().is_some())
+                    .then(|| serde_json::from_value(field("omitted")).expect("output totals")),
                 operations: serde_json::from_value(field("operations")).expect("operations"),
                 answer: serde_json::from_value(field("answer")).expect("answer"),
                 exit_code: trial["exit_code"].as_u64(),

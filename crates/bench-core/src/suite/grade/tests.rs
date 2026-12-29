@@ -402,6 +402,8 @@ fn quarantine_and_foreign_trials_never_reach_the_driver() {
         .is_err()
     );
     assert!(grader.regrade(&foreign, &grade).is_err());
+    assert!(grade.unavailable(&plan, &other, &foreign).is_err());
+    assert!(grade.unavailable(&plan, &run, &trial).is_err());
 }
 
 #[test]

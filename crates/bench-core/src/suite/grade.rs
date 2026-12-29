@@ -174,6 +174,39 @@ impl Grade {
         self.original.as_deref()
     }
 
+    fn evidence(
+        record: &Value,
+        object: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<(Evidence, Option<Value>)> {
+        let id = record["adjudication_digest"]
+            .as_str()
+            .unwrap_or_else(|| field(&record["checks"][0], "evidence_digest"));
+        let evidence: Evidence = strict::typed(&fetch(id, object)?, "grade evidence")?;
+        let pin = match evidence.format.as_str() {
+            "grade-evidence-1" => None,
+            "isolated-grade-evidence-1" => Some(fetch(field(record, "verifier_digest"), object)?),
+            _ => return Err(Refusal::Format("grade evidence")),
+        };
+        Ok((evidence, pin))
+    }
+
+    /// Finish another original when this run's verifier is no longer
+    /// installed. Only its recorded controls are replayed. No new check
+    /// result can be claimed for the other trial.
+    pub fn unavailable(&self, plan: &Locked, run: &Run, trial: &Trial) -> Result<Self> {
+        bind(plan, run, trial)?;
+        if self.original.is_some() || !self.cell.belongs_to(run) || self.attempt == trial.attempt()
+        {
+            return Err(Refusal::Mismatch);
+        }
+        let mut object = |id: &str| Some(self.objects.get(id)?.to_vec());
+        let (evidence, pin) = Self::evidence(&self.record, &mut object)?;
+        let suite = &plan.draft().suite;
+        let checked = suite.replay_recheck(&evidence.recheck_digest, &mut object)?;
+        suite.check_controls(&checked)?;
+        derive(plan, run, trial, &checked, pin.as_ref(), None, None)
+    }
+
     /// Reconstruct every conclusion, including those of the original grade.
     /// Only the digests and the independently reopened trial are trusted.
     pub fn reopen(
@@ -196,15 +229,7 @@ impl Grade {
         allow_parent: bool,
     ) -> Result<Self> {
         let record = fetch(digest, object)?;
-        let id = record["adjudication_digest"]
-            .as_str()
-            .unwrap_or_else(|| field(&record["checks"][0], "evidence_digest"));
-        let evidence: Evidence = strict::typed(&fetch(id, object)?, "grade evidence")?;
-        let pin = match evidence.format.as_str() {
-            "grade-evidence-1" => None,
-            "isolated-grade-evidence-1" => Some(fetch(field(&record, "verifier_digest"), object)?),
-            _ => return Err(Refusal::Format("grade evidence")),
-        };
+        let (evidence, pin) = Self::evidence(&record, object)?;
         if let Some(parent) = &evidence.original_digest {
             if !allow_parent {
                 return Err(Refusal::Mismatch);

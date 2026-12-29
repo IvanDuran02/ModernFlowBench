@@ -19,14 +19,23 @@ use std::{
 const NAME: &str = "grades.sqlite3";
 const V2: &str = include_str!("v2.sql");
 
-/// Called only while holding the run lock. An incomplete or unfamiliar
-/// grade database must be recovered before dispatch can resume.
+fn empty(db: &Connection) -> Result<bool> {
+    let sql = "SELECT (SELECT * FROM pragma_user_version)=0
+        AND NOT EXISTS(SELECT 1 FROM sqlite_schema)";
+    Ok(db.query_row(sql, [], |row| row.get(0))?)
+}
+
+/// Called only while holding the run lock. A crash before installation
+/// commits can leave an empty database. It cannot contain a sealed set.
 pub(super) fn require_open(dir: &Path, run: &Run) -> Result<()> {
     let path = dir.join(NAME);
     match path.symlink_metadata() {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
         Ok(_) => (),
+    }
+    if empty(&storage::connect(&path)?)? {
+        return Ok(());
     }
     let db = storage::database(&path, V2)?;
     if journal::setup(&db)? != run.digest() {
@@ -73,10 +82,7 @@ impl<'p> Grades<'p> {
         // A crash during installation can leave an empty database. Never
         // interpret an unknown version or an existing schema as empty.
         let mut db = storage::connect(&path)?;
-        let sql = "SELECT (SELECT * FROM pragma_user_version)=0
-            AND NOT EXISTS(SELECT 1 FROM sqlite_schema)";
-        let empty: bool = db.query_row(sql, [], |row| row.get(0))?;
-        if empty {
+        if empty(&db)? {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(V2)?;
             point("schema");
@@ -202,6 +208,30 @@ impl<'p> Grades<'p> {
         let db = self.database()?;
         let id = selected(&db, trial.attempt(), driver)?;
         id.map(|id| self.reopen(&id)).transpose()
+    }
+
+    /// Explicitly finish missing originals after losing the original
+    /// toolchain. A captured edit gets invalid/grader, never a check result.
+    pub fn unavailable(&self, receipt: &Receipt) -> Result<Option<Grade>> {
+        let trial = self.trial(receipt)?;
+        if trial.report().end == End::NotStarted {
+            return Ok(None);
+        }
+        let db = self.database()?;
+        if let Some(id) = selected(&db, trial.attempt(), None)? {
+            return self.reopen(&id).map(Some);
+        }
+        let first: Option<String> = db
+            .query_row(
+                "SELECT digest FROM grade WHERE original IS NULL ORDER BY rowid LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let prior = self.reopen(&first.ok_or(Refusal::Mismatch)?)?;
+        let grade = prior.unavailable(self.plan, &self.run, &trial)?;
+        self.append(&trial, &grade, None)?;
+        Ok(Some(grade))
     }
 
     fn append(&self, trial: &Trial, grade: &Grade, previous: Option<&str>) -> Result<()> {

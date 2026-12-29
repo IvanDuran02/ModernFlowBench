@@ -602,3 +602,110 @@ fn sealed_trials_regrade_with_the_isolated_compiler() {
     assert!(store.cells(Some(&identity)).is_err());
     assert!(store.cells(None).is_ok());
 }
+
+#[test]
+fn disagreements_are_not_retryable_driver_losses() {
+    struct Vary(u64);
+    impl Driver for Vary {
+        fn identity(&self) -> String {
+            Later.identity()
+        }
+        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+            let mut seen = Parcel.observe(tree, queries, seed);
+            if tree.files().contains_key("extra")
+                && let Observation::Answers(rows) = &mut seen
+            {
+                self.0 += 1;
+                rows[0].1 = Some(self.0.to_string());
+            }
+            seen
+        }
+    }
+    let plan = locked();
+    let dir = stored(&plan, 3);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let first = original(&store);
+    let mut driver = Vary(0);
+    let mut checked = store.check(stamp(6), &mut driver).unwrap();
+    let grade = checked.regrade(first.digest()).unwrap();
+    assert_eq!(grade.record()["outcome"]["reason"], "uncertain");
+    assert!(checked.retry(grade.digest()).is_err());
+    assert_eq!(driver.0, 2);
+}
+
+#[test]
+fn a_retired_toolchain_never_strands_a_run() {
+    let plan = locked();
+    for order in [[1, 2], [2, 1]] {
+        let dir = stored(&plan, 3);
+        let store = Grades::open(&dir.0, &plan).unwrap();
+        let receipts = store.receipts().unwrap();
+        let [first, missing] = order.map(|n| &receipts[n]);
+        assert!(store.unavailable(first).is_err());
+        let original = store
+            .check(stamp(5), &mut Parcel)
+            .unwrap()
+            .grade(first)
+            .unwrap()
+            .unwrap();
+        let mut later = Later;
+        let mut batch = store.check(stamp(6), &mut later).unwrap();
+        assert!(batch.grade(missing).is_err());
+        assert!(store.unavailable(&receipts[0]).unwrap().is_none());
+        let saved = store.unavailable(missing).unwrap().unwrap();
+        assert_eq!(saved.record()["verifier_digest"], Parcel.identity());
+        assert_eq!(
+            saved.record()["outcome"]["reason"],
+            if missing.capture.is_some() {
+                "grader"
+            } else {
+                "abandoned"
+            }
+        );
+        assert_eq!(saved.record()["checks"], serde_json::json!([]));
+        assert_eq!(
+            store.unavailable(first).unwrap().unwrap().digest(),
+            original.digest()
+        );
+        assert_eq!(
+            store.unavailable(missing).unwrap().unwrap().digest(),
+            saved.digest()
+        );
+        let cells = store.close(None).unwrap();
+        for id in cells.iter().filter_map(|cell| cell.selected()) {
+            batch.regrade(id).unwrap();
+        }
+        let key = Later.identity().try_into().unwrap();
+        let rows = store.close(Some(&key)).unwrap();
+        assert_eq!(rows[0].record()["outcome"]["status"], "fail");
+        assert_eq!(rows[1].record()["outcome"]["reason"], "abandoned");
+    }
+}
+
+#[test]
+fn incomplete_installation_does_not_block_recovery() {
+    use crate::trial::{Runner, tests::Fake};
+    let plan = locked();
+    for step in ["created", "schema", "bound"] {
+        let host = Fake::new(|_, _| panic!("no launch"));
+        let dir = host.create(&plan).unwrap().dir.clone();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "trial::grading::tests::a_process_lost_at_each_grade_step_leaves_all_or_nothing",
+            ])
+            .env("MFB_GRADE_RUN", &dir)
+            .env("MFB_GRADE_CRASH", step)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(77));
+        drop(Runner::open_on(Box::new(host.clone()), &dir, &plan).unwrap());
+        assert!(
+            Grades::open(&dir, &plan)
+                .unwrap()
+                .digests()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

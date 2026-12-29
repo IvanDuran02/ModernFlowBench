@@ -20,6 +20,12 @@ struct Source {
 }
 
 impl CellRecord {
+    pub(super) fn belongs_to(&self, run: &Run) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.run == run.digest())
+    }
+
     #[must_use]
     pub fn selected(&self) -> Option<&str> {
         self.source.as_ref().map(|source| source.grade.as_str())
@@ -88,7 +94,7 @@ impl Run {
         for (row, place) in launched.iter().zip(plan.schedule()) {
             let source = row.source.as_ref().ok_or(Refusal::Mismatch)?;
             let current = (&source.driver, source.exploratory);
-            if source.run != self.digest()
+            if !row.belongs_to(self)
                 || row.record["cell"] != json!(place)
                 || version.is_some_and(|old| old != current)
             {

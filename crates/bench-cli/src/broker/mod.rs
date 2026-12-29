@@ -207,24 +207,54 @@ impl Request {
     }
 }
 
+/// Concurrent calls accepted by one synthetic provider, across all logins.
+pub const SYNTHETIC_SLOTS: usize = 4;
+
 #[derive(Default)]
 struct FakeProvider {
     calls: u64,
+    in_flight: Vec<Id>,
     #[cfg(test)]
-    consumed: u128,
+    consumed: std::sync::Arc<Mutex<u128>>,
+    #[cfg(test)]
+    before_reply: Option<Box<dyn FnOnce() + Send>>,
+}
+
+struct FakeCall {
+    request: Request,
+    #[cfg(test)]
+    consumed: std::sync::Arc<Mutex<u128>>,
+    #[cfg(test)]
+    before_reply: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl FakeProvider {
-    fn send(&mut self, request: Request, simulation: Simulated) -> Result<Receipt> {
+    // Immediate handoff under the same lock as the final consent check.
+    // From here on the provider owns the call, even on sign-out.
+    fn accept(&mut self, request: Request) -> FakeCall {
+        self.in_flight.push(request.operation());
         self.calls += 1;
+        FakeCall {
+            request,
+            #[cfg(test)]
+            consumed: self.consumed.clone(),
+            #[cfg(test)]
+            before_reply: self.before_reply.take(),
+        }
+    }
+}
+
+impl FakeCall {
+    fn reply(self, simulation: Simulated) -> Result<Receipt> {
+        let request = self.request;
         let (key, demand) = match simulation {
             Simulated::Demand {
                 provider_key,
                 units,
-            } => (Some(provider_key), units),
-            Simulated::Lost { units } => (None, units),
+            } => (Ok(provider_key), units),
+            Simulated::Lost { units } => (Err(Error::Uncertain), units),
             Simulated::Throttled { retry_at_boot_ms } => {
-                return Err(Error::Throttled(retry_at_boot_ms));
+                (Err(Error::Throttled(retry_at_boot_ms)), 0)
             }
         };
         let units = i64::try_from(demand)
@@ -232,7 +262,10 @@ impl FakeProvider {
             .min(request.request_cap);
         #[cfg(test)]
         {
-            self.consumed += units as u128;
+            *self.consumed.lock().unwrap() += units as u128;
+            if let Some(wait) = self.before_reply {
+                wait();
+            }
         }
         let charge = match request.scope.route.billing {
             Billing::Api => Charge::Billed(units),
@@ -241,7 +274,7 @@ impl FakeProvider {
         Ok(Receipt {
             operation: request.operation(),
             route: request.scope.route,
-            provider_key: key.ok_or(Error::Uncertain)?,
+            provider_key: key?,
             charge,
         })
     }
@@ -258,6 +291,14 @@ struct State {
     time: Option<i64>,
 }
 impl State {
+    fn validate_active(&self, lease: &Lease, cap: i64) -> Result<()> {
+        if Some(lease.login) != self.login {
+            return Err(Error::Revoked);
+        }
+        self.check(lease.terms, cap)?;
+        self.store.validate_active(lease, self.now())
+    }
+
     fn now(&self) -> i64 {
         #[cfg(test)]
         if let Some(now) = self.time {
@@ -413,12 +454,7 @@ impl Broker {
     /// Check continued consent between calls. A temporary throttle on new
     /// requests does not revoke an existing approval.
     pub(crate) fn validate_active(&self, lease: &Lease, cap: i64) -> Result<()> {
-        let s = self.state()?;
-        if Some(lease.login) != s.login {
-            return Err(Error::Revoked);
-        }
-        s.check(lease.terms, cap)?;
-        s.store.validate_active(lease, s.now())
+        self.state()?.validate_active(lease, cap)
     }
 
     /// Fails if this broker has never issued the lease.
@@ -447,6 +483,9 @@ impl Broker {
             return Err(Error::Denied);
         }
         s.check(lease.terms, request.request_cap)?;
+        if s.provider.in_flight.len() >= SYNTHETIC_SLOTS {
+            return Err(Error::Busy);
+        }
         let op = request.operation();
         let now = s.now();
         s.store.dispatch(lease, request, now)?;
@@ -464,18 +503,33 @@ impl Broker {
             })?;
             return Err(error);
         }
-        let receipt = match s.provider.send(request, response) {
+        let call = s.provider.accept(request);
+        drop(s);
+        let result = call.reply(response);
+
+        // Settle against the original operation before checking whether
+        // its caller still has permission to use the answer.
+        let mut s = self.state()?;
+        s.provider.in_flight.retain(|id| *id != op);
+        let receipt = match result {
             Err(Error::Throttled(until)) => {
-                s.store.pause(lease.terms, until)?;
+                let until = s.store.pause(lease.terms, until)?;
                 return Err(Error::Throttled(until));
             }
             other => other?,
         };
         s.store.record(receipt)?;
+        s.validate_active(lease, request.request_cap)?;
         Ok(receipt.charge)
     }
+    /// While a call is running only its own reply may settle it. Otherwise
+    /// early evidence could free the cap before the provider finishes.
     pub fn reconcile(&self, receipt: Receipt) -> Result<()> {
-        self.state()?.store.record(receipt)
+        let mut s = self.state()?;
+        if s.provider.in_flight.contains(&receipt.operation) {
+            return Err(Error::Busy);
+        }
+        s.store.record(receipt)
     }
     pub fn entry(&self, operation: Id) -> Result<Entry> {
         self.state()?.store.entry(operation)

@@ -840,6 +840,41 @@ fn a_sandbox_that_does_not_start_leaves_the_place_free() {
 }
 
 #[test]
+fn a_pending_reply_does_not_block_another_trial_or_its_deadline_or_cancellation() {
+    let account = Account::new(4, 1);
+    let ask = || {
+        let plan = locked();
+        let fake = Fake::new(|inside, _| {
+            inside.ask(1).unwrap();
+            inside.answer();
+        });
+        let mut runner = fake.create_for(&plan, &account).unwrap();
+        let trial = run_asking(&mut runner, &account).unwrap();
+        assert_eq!(trial.report().end, End::Collected);
+    };
+    broker::tests::concurrent::while_pending(&account.broker, ask, || {
+        ask();
+        assert_eq!(account.broker.calls(), Ok(2));
+        let plan = hasty();
+        for end in [End::Cancelled, End::Timeout] {
+            let cancel = Arc::new(never());
+            let worker = cancel.clone();
+            let fake = Fake::new(move |inside, _| {
+                worker.store(end == End::Cancelled, Ordering::Relaxed);
+                assert_eq!(inside.line(), None);
+            });
+            let mut runner = fake.create_for(&plan, &account).unwrap();
+            let turn = runner.turn().unwrap().unwrap();
+            let mut script = unused;
+            let approval = account.inference(&turn, &mut script).unwrap();
+            let trial = runner.run(turn, Some(approval), &cancel).unwrap();
+            assert_eq!(trial.report().end, end);
+        }
+    });
+    assert_eq!(account.broker.calls(), Ok(2));
+}
+
+#[test]
 fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
     let plan = hasty();
     // Silence, a flood of allowed messages, and an answer that is too late.

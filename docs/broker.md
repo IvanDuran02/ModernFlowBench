@@ -12,6 +12,12 @@ A trusted coordinator owns the broker and its private directory. Only the coordi
 4. **Infer.** The coordinator binds a stable request ID to an attempted operation. It checks scope, expiry, proof, revocation, pauses, available units and calls. It commits dispatch intent and claim links before the fake provider sees anything. A final check covers time spent committing. A proven local refusal before sending consumes no units. Subscription dollars always remain absent. The broker never resends a committed operation.
 5. **Reconcile.** Only the trusted coordinator can supply authoritative evidence. The writer computes the receipt digest and compares stored fields on duplicates. A conflicting, reused, over-cap or wrong-basis receipt preserves evidence and freezes the affected pools, even after release. An uncertain operation retains its reservation until authoritative settlement. Revocation and expiry alone cannot resolve a charge.
 
+## Calls in progress
+
+The synthetic provider has four slots per broker, shared across logins. If all four are busy, a new request gets `Busy` before dispatch. The broker keeps its lock through the final approval check and handoff, then releases it while the provider answers. Other trials can make calls, check approval, cancel and reach their deadlines. Each caller still waits for its own reply.
+
+Until a receipt arrives, the full request cap counts against the lease. `reconcile` returns `Busy` for that operation while the provider is answering. After the call returns, submit any separate evidence again. Receipts settle by operation in any order. If approval ends during a call, the broker still records its charge but withholds the answer. A throttle blocks new dispatches in the original account window. Calls already accepted can finish, and the latest retry time wins.
+
 ## Units and uncertainty
 
 | Route | Enforced by the synthetic issuer | Journal result |
@@ -27,7 +33,7 @@ The provider contract must cover the entire settlement horizon, which can extend
 
 ## Persistence and recovery
 
-Use a dedicated, pre-provisioned 0700 directory on trusted local storage, outside all checkouts. One coordinator holds an exclusive directory lock and serializes its callers. All controllers sharing a pool must use it. Separate directories or machines do not coordinate. Private SQLite files are 0600. Links, mounted files and files that others can use are refused in their place. Never copy the ledger into an execution environment or publish it.
+Use a dedicated, pre-provisioned 0700 directory on trusted local storage, outside all checkouts. One coordinator holds an exclusive directory lock for its lifetime and serializes changes to the ledger. All controllers sharing a pool must use it. Separate directories or machines do not coordinate. Private SQLite files are 0600. Links, mounted files and files that others can use are refused in their place. Never copy the ledger into an execution environment or publish it.
 
 - `Broker::create` initializes a new [v2 ledger](../crates/bench-cli/src/broker/v2.sql). `resume` requires a matching runner identity and intact schema. The [v1 design](../crates/bench-cli/src/broker/v1.sql) had no live writer. Only an exact empty v1 bootstrap can migrate using `migrate_empty_v1`. The migration checks a staged copy, records the source digest and atomically replaces the original. Populated or unknown versions require separate review. Preserve abandoned staging files for inspection.
 - A restart fences old leases and drops the simulated session and grants. The coordinator must establish a new simulated session. Use `journal` on a quiescent ledger to read pages of up to 128 operations in ID order, or `entry` for one stable operation. Neither path sends a request. An interrupted attempt stays recorded. Never treat a missing receipt as free or automatically retry it.
@@ -36,6 +42,8 @@ Use a dedicated, pre-provisioned 0700 directory on trusted local storage, outsid
 ## Evidence and limits
 
 Run the [offline tests](../crates/bench-cli/src/broker/tests.rs) with `cargo test --locked -p modernflowbench --lib broker::`. They exercise simultaneous callers, rejected grants with zero calls, subscription fallback, renewal, disputed charges, migration, and exit after reservation, durable intent, simulated send and settlement. Recovery opens each interrupted ledger twice and verifies no new calls.
+
+The [concurrency tests](../crates/bench-cli/src/broker/tests/concurrent.rs) hold back a reply after the provider accepts the request. Run `cargo test --locked -p modernflowbench --lib a_pending_reply` to see three other approved trials finish, cancel and time out while the first is waiting.
 
 The optional lab uses a trusted Linux host with Bubblewrap, GNU timeout and unprivileged namespaces. Run from a trusted checkout with a private temporary location outside `/usr`.
 

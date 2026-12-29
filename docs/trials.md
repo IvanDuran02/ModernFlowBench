@@ -25,7 +25,7 @@ Every place is used once and in order. The code checks this, and so does the dat
 | Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, read-only. No other folder takes files. |
 | Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, and no variable except `HOME`, `LANG`, `PATH` and what a shell adds. |
 | Rights | No capabilities, no new user namespaces, and no access to processes outside. |
-| Limits | Memory including all files, size of each folder, processor time, processes and time. The same for all trials of a run. The files that an arm starts with are taken off the memory limit in full, even if the worker deletes them. |
+| Limits | Memory including all files, free space in each folder, processor time, processes and time. The same for all trials of a run and for every arm. The files of the largest arm are taken off the memory of all of them, so that no arm has less for its work because it starts with more. This stays so even if a worker deletes them. |
 
 The worker runs its own tools inside the sandbox. It cannot ask the coordinator to run, read or fetch anything. The sandbox does not use the `copies` folder of the suite store, which stays for sandboxes with a disk of their own.
 
@@ -41,7 +41,7 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | `refused` | The worker asked for inference without an approval, for more than was approved, or more than 10,000 times. Nothing is open at the provider. | `failed` |
 | `timeout` | No answer before the deadline of the plan. It starts with the launch and includes the time that inference takes. A worker that only closes its output ends here too. | `failed` |
 | `unsettled` | A request may have used allowance, and no receipt came back, also if the time was over by then. [Reconcile it](broker.md) before the allowance is free again. | `uncertain` |
-| `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The approval ended early, the broker failed before it sent a request, or the provider returned a text that the protocol cannot carry. | `uncertain` |
+| `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The worker was killed by `SIGKILL` or `SIGTERM`, and nobody knows who sent it. The approval ended early, the broker failed before it sent a request, or the provider returned a text that the protocol cannot carry. | `uncertain` |
 | `cancelled` | Somebody cancelled it after the launch. | `cancelled` |
 | `not_started` | The worker never got its task. The place stays free, and the next turn gets it. | `cancelled` |
 
@@ -89,15 +89,15 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 
 | Refusal | Next step |
 | --- | --- |
-| `Refused` | See the [reasons of the planner](suite.md#when-something-is-refused). `Limit("worker")` means an empty worker file or one above 16 MiB. `Config("limits")` means a limit below 1, or one that is too small for the files of some arm. `Mismatch` means another plan, or a journal or records that do not belong to this run. |
+| `Refused` | See the [reasons of the planner](suite.md#when-something-is-refused). `Limit("worker")` means an empty worker file or one above 16 MiB. `Config("limits")` means a limit below 1, or too little memory. After the files of the largest arm, 32 MiB and the size of the worker have to be left. `Mismatch` means another plan, or a journal or records that do not belong to this run. |
 | `Storage` | The folder or journal is missing, damaged, moved, linked or open to other users, or the disk is full. Put the folder back where it was, or restore a complete copy. |
 | `Exists` | There is something at this path. Open it if it is a run, or choose another path. |
 | `Version` | Another build started this run, with another journal or sandbox. Finish it with that build, or start a new run. |
 | `Busy` | Another process has this run open. |
 | `Space` | Free at least 128 MiB where the run is stored. |
-| `Sandbox` | The sandbox failed before the launch, so the place is still free. A text with `needs` names what is [missing](#requirements). `needs a user session` means that the service manager of the user does not answer. Log in as that user, or run `loginctl enable-linger`. `did not start` can mean that user namespaces are forbidden, or that the memory limit is too low. |
+| `Sandbox` | This computer cannot start a sandbox, so this place is still free. A text with `needs` names what is [missing](#requirements). `needs a user session` means that the service manager of the user does not answer. Log in as that user, or run `loginctl enable-linger`. `did not start` can mean that user namespaces are forbidden, or that the memory limit is too low. If opening a run gives this, the last attempt has no result yet. It gets one as soon as opening works again. |
 | `Stuck` | Look at the named service with `systemctl --user status`. End it, then open the run again. |
-| `Unrevoked` | The broker could not end the approval, or has never issued it. Check that it is the right broker, and check its folder and disk. Until this works or the approval expires, its allowance is not free. The trial is recorded, unless this contains another error. |
+| `Unrevoked` | The broker could not end the approval, or has never issued it. Check that it is the right broker, and check its folder and disk. The approval still ends when it expires, when the user signs out of the broker, or when the broker is closed and opened again. The last two end every other approval as well. Until then its allowance is not free. The trial is recorded, unless this contains another error. |
 | `Stale` | Another attempt took this place, or the turn belongs to another run. Ask for a new turn. |
 | `Scope` | The approval belongs to another attempt, plan, worker or broker, has ended or is paused, or the route costs money. Approve the scope of this turn. |
 
@@ -111,7 +111,7 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 | | `setup.stamp` | `namespace` is random and names the run. `created_ms` is its start in Unix milliseconds. |
 | | `setup.worker_digest` | The bytes of the worker. |
 | | `setup.sandbox_digest` | How the sandbox is set up, without the limits. It does not cover the programs in `/usr`. |
-| | `setup.limits` | `memory_bytes`, `project_bytes`, `home_bytes`, `scratch_bytes`. `cpu_percent`, where 100 is one processor. `tasks`, a count of processes and threads. |
+| | `setup.limits` | `memory_bytes` for everything together. `project_bytes` and `home_bytes`, which a worker can add to the files of its arm. `scratch_bytes` for `/tmp`, and again for `/dev/shm`. `cpu_percent`, where 100 is one processor. `tasks`, a count of processes and threads. |
 | `trial-1` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |
 | | `end`, `detail` | [How it ended](#how-a-trial-ends), and a text for people or `null`. The text can contain names that the worker chose. |
 | | `duration_ms` | From the launch to the end of the conversation, in milliseconds. `null` if nobody measured it. |
@@ -128,7 +128,7 @@ A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. On
 
 ## Requirements
 
-Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user session, and Bubblewrap 0.8. `Runner::create` checks most of this before it makes a folder, and `Runner::run` checks it again before it records an attempt. They do not check the version of Bubblewrap, or whether user namespaces are allowed. If one of these is wrong, the sandbox does not start.
+Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user session, and Bubblewrap 0.8. The service manager of the user needs the `cpu`, `memory` and `pids` controllers, which it has unless someone changed `Delegate=` or the options of the kernel. `Runner::create` checks most of this before it makes a folder, and `Runner::run` checks it again before it records an attempt. They do not check the version of Bubblewrap, or whether user namespaces are allowed. If one of these is wrong, the sandbox does not start.
 
 ## Limits
 

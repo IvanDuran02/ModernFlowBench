@@ -189,8 +189,17 @@ fn a_report_has_to_be_consistent() {
         assert_eq!(refused(extreme, Some(&left)), expected);
     }
     // Without this evidence, somebody else could have ended the worker.
-    for end in [End::Exited, End::OutOfMemory] {
-        let guess = Report { end, ..report(0) };
+    for (end, code) in [
+        (End::Exited, None),
+        (End::Exited, Some(137)),
+        (End::Exited, Some(143)),
+        (End::OutOfMemory, Some(1)),
+    ] {
+        let guess = Report {
+            end,
+            exit_code: code,
+            ..report(0)
+        };
         assert_eq!(refused(guess, None), wrong);
     }
     let missing = refused(report(plan.schedule().len()), Some(&left));

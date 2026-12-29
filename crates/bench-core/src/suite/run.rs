@@ -17,14 +17,21 @@ use std::collections::BTreeMap;
 /// Requests for inference in one trial, so that its record always fits.
 pub const MAX_OPERATIONS: usize = 10_000;
 
+/// Status of a process after `SIGKILL` and `SIGTERM`. Anyone can send these, so
+/// they do not show that a worker ended on its own.
+pub const UNCLEAR_EXITS: [u64; 2] = [137, 143];
+
 /// What one trial may use. The same for every trial of a run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     /// Everything together, including the files, which stay in memory.
     pub memory_bytes: u64,
+    /// What a worker can add to the files of its arm in the project, and also
+    /// in its home folder.
     pub project_bytes: u64,
     pub home_bytes: u64,
+    /// Each folder for temporary files.
     pub scratch_bytes: u64,
     /// 100 is one processor.
     pub cpu_percent: u64,
@@ -304,7 +311,9 @@ impl Run {
         let collected = report.end == End::Collected;
         // Nobody may blame a worker without evidence that it was at fault.
         let founded = match report.end {
-            End::Exited => report.exit_code.is_some(),
+            End::Exited => report
+                .exit_code
+                .is_some_and(|code| !UNCLEAR_EXITS.contains(&code)),
             End::OutOfMemory => report.oom_kills.is_some_and(|kills| kills > 0),
             _ => true,
         };

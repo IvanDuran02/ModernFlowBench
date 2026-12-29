@@ -46,6 +46,8 @@ pub(super) struct Spec<'a> {
     pub worker: &'a [u8],
     pub start: &'a Start,
     pub limits: &'a Limits,
+    /// What is left of the memory limit after the files of the largest arm.
+    pub memory: u64,
     /// The worker cannot run longer, even if the coordinator is gone.
     pub seconds: u64,
 }
@@ -106,17 +108,37 @@ fn space(tree: &Tree) -> u64 {
         .sum()
 }
 
-/// The limit for the kernel. The coordinator writes the files of the arm, so
-/// the kernel does not count them towards the sandbox. `None` if they do not
-/// fit into the limits.
-pub(super) fn memory(start: &Start, limits: &Limits) -> Option<u64> {
-    let (project, home) = (space(&start.source), space(&start.home));
+/// Memory that the files of an arm take. The coordinator writes them, so the
+/// kernel does not count them towards the sandbox.
+pub(super) fn memory(start: &Start) -> u64 {
     let entries = entries(&start.source) + entries(&start.home);
     // Every file and folder needs about this much on its own.
-    let files = project + home + 1024 * entries as u64;
-    let fits = project <= limits.project_bytes && home <= limits.home_bytes;
-    let left = limits.memory_bytes.checked_sub(files);
-    left.filter(|left| fits && *left > 0)
+    space(&start.source) + space(&start.home) + 1024 * entries as u64
+}
+
+/// What this computer lacks for any sandbox, if anything. `shown` is what the
+/// service manager says about itself.
+fn lacking(shown: &str, groups: &Path) -> Option<&'static str> {
+    let field = |key| shown.lines().find_map(|line| line.strip_prefix(key));
+    // Some systems write `v254` or `254.1-2`.
+    let version = field("Version=").unwrap_or_default();
+    let mut version = version.split(|c: char| !c.is_ascii_digit());
+    let version = version.find_map(|part| part.parse::<u32>().ok());
+    if version.is_none_or(|version| version < 254) {
+        return Some("needs systemd 254");
+    }
+    let group = field("ControlGroup=").unwrap_or_default();
+    let group = groups.join(group.trim_start_matches('/'));
+    let Ok(controllers) = fs::read_to_string(group.join("cgroup.controllers")) else {
+        return Some("needs cgroup v2");
+    };
+    if !group.join("cgroup.kill").exists() {
+        return Some("needs Linux 5.14");
+    }
+    // Without one of these, a limit would have no effect.
+    let has = |name| controllers.split_whitespace().any(|one| one == name);
+    let all = ["cpu", "memory", "pids"].into_iter().all(has);
+    (!all).then_some("needs the cpu, memory and pids controllers")
 }
 
 fn arguments(name: &str, worker: &str, limits: &Limits, seconds: u64) -> Vec<String> {
@@ -224,7 +246,7 @@ impl Systemd {
 impl Host for Systemd {
     fn ready(&self) -> Result<()> {
         let missing = |what| Err(Error::Sandbox(what));
-        let show = ["--user", "show", "-p", "Version", "--value"];
+        let show = ["--user", "show", "-p", "Version,ControlGroup"];
         let shown = Self::command("/usr/bin/systemctl").args(show).output();
         let Ok(shown) = shown else {
             return missing("needs systemd");
@@ -232,17 +254,9 @@ impl Host for Systemd {
         if !shown.status.success() {
             return missing("needs a user session");
         }
-        let version = String::from_utf8_lossy(&shown.stdout);
-        let version = version.split(|c: char| !c.is_ascii_digit()).next();
-        if version.and_then(|v| v.parse().ok()).unwrap_or(0) < 254 {
-            return missing("needs systemd 254");
-        }
-        // Every group but the first has this file if the kernel knows it.
-        let group = fs::read_to_string("/proc/self/cgroup")?;
-        let group = group.trim_end().strip_prefix("0::/").unwrap_or("none");
-        let group = Path::new("/sys/fs/cgroup").join(group);
-        if !group.join("cgroup.kill").exists() {
-            return missing("needs cgroup v2 and Linux 5.14");
+        let shown = String::from_utf8_lossy(&shown.stdout);
+        if let Some(what) = lacking(&shown, Path::new("/sys/fs/cgroup")) {
+            return missing(what);
         }
         if !Path::new("/usr/bin/bwrap").exists() {
             return missing("needs Bubblewrap");
@@ -272,8 +286,10 @@ impl Host for Systemd {
         let (stream, inside) = UnixStream::pair()?;
         let (status, report) = UnixStream::pair()?;
         let mut limits = spec.limits.clone();
-        let memory = memory(spec.start, spec.limits);
-        limits.memory_bytes = memory.ok_or(Error::Sandbox("is too small for the files"))?;
+        limits.memory_bytes = spec.memory;
+        // Every arm gets the same free space, however many files it has.
+        limits.project_bytes += space(&spec.start.source);
+        limits.home_bytes += space(&spec.start.home);
         for socket in [&stream, &status] {
             socket.set_read_timeout(Some(TICK))?;
             socket.set_write_timeout(Some(TICK))?;
@@ -502,5 +518,32 @@ impl Drop for Unit {
         if self.project.is_some() {
             self.group.end(Instant::now() + PATIENCE);
         }
+    }
+}
+
+#[test]
+fn whatever_is_missing_has_a_name() {
+    let scratch = crate::broker::tests::Scratch::new();
+    let group = scratch.0.join("user");
+    fs::create_dir(&group).unwrap();
+    let shown = |version: &str| format!("Version={version}\nControlGroup=/user\n");
+    let now = |version| lacking(&shown(version), &scratch.0);
+    assert_eq!(now("254"), Some("needs cgroup v2"));
+    fs::write(group.join("cgroup.controllers"), "cpuset cpu memory pids\n").unwrap();
+    assert_eq!(now("254"), Some("needs Linux 5.14"));
+    fs::write(group.join("cgroup.kill"), "").unwrap();
+    for new in ["254", "254.1-2", "v255.4-1.fc40", "263-1-arch"] {
+        assert_eq!(now(new), None, "{new}");
+    }
+    for old in ["253", "v253.9", "25", "", "unknown"] {
+        assert_eq!(now(old), Some("needs systemd 254"), "{old}");
+    }
+    assert_eq!(lacking("", &scratch.0), Some("needs systemd 254"));
+    let nowhere = lacking("Version=254\n", &scratch.0);
+    assert_eq!(nowhere, Some("needs cgroup v2"));
+    for some in ["", "cpu memory", "cpuset memory pids", "cpu pids"] {
+        fs::write(group.join("cgroup.controllers"), some).unwrap();
+        let all = Some("needs the cpu, memory and pids controllers");
+        assert_eq!(now("254"), all, "{some}");
     }
 }

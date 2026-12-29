@@ -16,7 +16,7 @@ use crate::broker::{
 use files::Problem;
 use modernflowbench_core::suite::{
     Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, MAX_OPERATIONS, Namespace, Proof, Refusal,
-    Report, Run, Setup, Sha, Stamp, Tree, Trial,
+    Report, Run, Setup, Sha, Stamp, Tree, Trial, UNCLEAR_EXITS,
 };
 use rusqlite::Connection;
 use sandbox::{Host, Spec, Systemd};
@@ -34,6 +34,9 @@ pub use journal::Receipt;
 
 /// How much longer than its worker a sandbox may live without a coordinator.
 const GRACE_SECONDS: u64 = 60;
+/// Memory that a worker needs at least, besides its own file and those of its
+/// arm. The lab checks that this is enough for a script.
+const LEAST_MEMORY: u64 = 32 << 20;
 /// Requests in one trial. Tests cannot wait for that many.
 const MOST_REQUESTS: usize = if cfg!(test) { 20 } else { MAX_OPERATIONS };
 
@@ -51,7 +54,8 @@ pub enum Error {
     Busy,
     /// Too little space for what a worker could leave.
     Space,
-    /// The sandbox failed before the worker got its task.
+    /// This computer cannot start a sandbox, or cannot say whether an earlier
+    /// one has ended. The worker of this turn did not get its task.
     Sandbox(&'static str),
     /// Nobody can tell whether this service has ended.
     Stuck(String),
@@ -192,15 +196,7 @@ impl<'p> Runner<'p> {
             limits,
         };
         let run = Run::new(plan, setup)?;
-        // One arm must not fail halfway through the run because it has more.
-        let arms: BTreeSet<&str> = plan.schedule().iter().map(|cell| &*cell.arm_id).collect();
-        let fits = |arm: &str| {
-            let start = plan.start(arm);
-            start.is_some_and(|start| sandbox::memory(start, &run.setup().limits).is_some())
-        };
-        if !arms.into_iter().all(fits) {
-            return Err(Refusal::Config("limits").into());
-        }
+        memory(plan, &run.setup().limits, worker)?;
         let objects = run.objects().clone().with_blob(worker);
         // This makes a new folder or fails, so nothing in it can be older.
         let made = DirBuilder::new().mode(0o700).create(dir);
@@ -299,9 +295,10 @@ impl<'p> Runner<'p> {
         Ok(self.run.trial(self.plan, attempt, capture, object)?)
     }
 
-    /// Run one worker to its end. After an error it either never started, or
+    /// Run one worker to its end. After most errors it either never started, or
     /// nobody knows yet how it ended. Then its sandbox is stopped, and the next
-    /// call or [`Runner::open`] records that. The approval ends in any case.
+    /// call or [`Runner::open`] records that. The approval ends in any case, and
+    /// only [`Error::Unrevoked`] says that it could not.
     pub fn run(
         &mut self,
         turn: Turn,
@@ -350,6 +347,7 @@ impl<'p> Runner<'p> {
         let model = self.plan.draft().review()["expected"]["model_id"].as_str();
         let task = wire::task(&turn.attempt, model, prompt).ok_or(Refusal::Limit("prompt"))?;
         let setup = self.run.setup();
+        let memory = memory(self.plan, &setup.limits, &self.worker)?;
         let seconds = self.plan.timeout_seconds();
         let mut report = Report {
             attempt: turn.attempt.clone(),
@@ -372,6 +370,7 @@ impl<'p> Runner<'p> {
             worker: &self.worker,
             start,
             limits: &setup.limits,
+            memory,
             seconds: seconds + GRACE_SECONDS,
         });
         // Until the launch is written down, the worker has not got its task and
@@ -444,6 +443,9 @@ impl<'p> Runner<'p> {
                 (report.end, report.detail) = match report.exit_code {
                     _ if killed => (End::OutOfMemory, Some(detail)),
                     _ if left_early => (End::Protocol, Some("closed the conversation".into())),
+                    Some(code) if UNCLEAR_EXITS.contains(&code) => {
+                        (End::Interrupted, Some("killed by an unknown sender".into()))
+                    }
                     Some(_) => (End::Exited, Some(detail)),
                     None => (End::Interrupted, Some("ended from outside".into())),
                 };
@@ -514,6 +516,19 @@ impl<'p> Runner<'p> {
     fn point(&self, _: &str) -> Result<()> {
         Ok(())
     }
+}
+
+/// What is left of the memory limit for each worker. The same for every arm, as
+/// if all of them had the files of the largest one. Otherwise an arm could fail
+/// because it has more files.
+fn memory(plan: &Locked, limits: &Limits, worker: &[u8]) -> Result<u64> {
+    let arms: BTreeSet<&str> = plan.schedule().iter().map(|cell| &*cell.arm_id).collect();
+    let files = arms.into_iter().filter_map(|arm| plan.start(arm));
+    let files = files.map(sandbox::memory).max().unwrap_or(0);
+    let left = limits.memory_bytes.checked_sub(files);
+    let least = LEAST_MEMORY + worker.len() as u64;
+    let left = left.filter(|left| *left >= least);
+    Ok(left.ok_or(Refusal::Config("limits"))?)
 }
 
 /// Name of the service for one attempt. After a crash it leads to whatever

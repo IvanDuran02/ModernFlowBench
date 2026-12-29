@@ -517,7 +517,7 @@
       "allOf": [
         {
           "if": { "properties": { "end": { "const": "exited" } } },
-          "then": { "properties": { "exit_code": { "type": "integer" } } }
+          "then": { "properties": { "exit_code": { "type": "integer", "not": { "enum": [137, 143] } } } }
         },
         {
           "if": { "properties": { "end": { "const": "out_of_memory" } } },

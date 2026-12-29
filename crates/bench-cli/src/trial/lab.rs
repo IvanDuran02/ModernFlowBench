@@ -259,6 +259,7 @@ fn nobody_writes_after_the_end() {
         worker: &worker,
         start,
         limits,
+        memory: LEAST_MEMORY + worker.len() as u64,
         seconds: 60,
     };
     for drop_it in [false, true] {
@@ -309,14 +310,14 @@ time.sleep(60)
             source: Tree::new(files.collect()).unwrap(),
             home: Tree::default(),
         };
-        let mut limits = setup().limits;
-        limits.memory_bytes = 96 << 20;
+        let memory = (96 << 20) - sandbox::memory(&start);
         let name = unused();
         let room = Systemd.open(&Spec {
             name: &name,
             worker: &worker(body),
             start: &start,
-            limits: &limits,
+            limits: &setup().limits,
+            memory,
             seconds: 60,
         });
         let room = room.unwrap();
@@ -359,12 +360,14 @@ send(answer="done")
         Option<u64>,
     );
     let close = "socket.socket(fileno=1).shutdown(socket.SHUT_RDWR)";
-    let table: [Row; 11] = [
+    let signal = "os.kill(os.getpid(), signal.SIGTERM)";
+    let table: [Row; 12] = [
         (&long, "send(answer='done')", &nothing, End::Collected, None),
         (&long, full, &nothing, End::Unusable, None),
         (&long, "sys.exit(3)", &nothing, End::Exited, Some(3)),
         (&long, eater, &nothing, End::OutOfMemory, Some(137)),
         (&long, "", &stop, End::Interrupted, None),
+        (&long, signal, &nothing, End::Interrupted, Some(143)),
         (&long, "send(run='id')", &nothing, End::Protocol, None),
         (&long, close, &nothing, End::Protocol, None),
         // The sandbox itself still holds the other end.
@@ -493,15 +496,14 @@ answer({
     let processor = seen["processor"].as_f64().unwrap();
     assert!((0.1..1.5).contains(&processor), "{processor}");
     let sizes: [u64; 4] = serde_json::from_value(seen["sizes"].clone()).unwrap();
+    // The files that were there before do not take any of this.
     let allowed = [
         limits.project_bytes,
         limits.home_bytes,
         limits.scratch_bytes,
         limits.scratch_bytes,
     ];
-    for (size, allowed) in sizes.into_iter().zip(allowed) {
-        assert!((allowed / 2..=allowed).contains(&size), "{sizes:?}");
-    }
+    assert_eq!(sizes, allowed);
     assert_eq!(trial.report().end, End::Collected);
     // The kernel has killed one child, and the record shows it.
     assert_eq!(trial.report().oom_kills, Some(1));
@@ -584,6 +586,7 @@ fn a_sandbox_without_a_coordinator_ends_in_time() {
         worker: &worker,
         start: plan.start(&plan.schedule()[0].arm_id).unwrap(),
         limits: &setup().limits,
+        memory: setup().limits.memory_bytes,
         seconds: 3,
     });
     let room = room.unwrap();

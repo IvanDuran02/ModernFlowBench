@@ -78,6 +78,8 @@ struct Shared {
     exit: Mutex<(Option<u64>, Option<u64>)>,
     /// Workers go on after the conversation.
     lasting: AtomicBool,
+    /// What each worker got.
+    memory: Mutex<Vec<u64>>,
     /// Runs when a sandbox stops.
     stopping: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
@@ -109,6 +111,7 @@ impl Fake {
             missing: AtomicBool::new(false),
             exit: Mutex::new((Some(0), Some(0))),
             lasting: AtomicBool::new(false),
+            memory: Mutex::default(),
             stopping: Mutex::default(),
         };
         Self(Arc::new(shared), "fake-1")
@@ -156,7 +159,7 @@ impl Host for Fake {
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
         self.0.note("open");
         assert_eq!(spec.worker, WORKER);
-        assert_eq!(spec.limits, &setup().limits);
+        self.0.memory.lock().unwrap().push(spec.memory);
         if self.0.broken.swap(false, Ordering::Relaxed) {
             return Err(Error::Sandbox("did not start"));
         }
@@ -677,7 +680,10 @@ fn a_worker_is_not_blamed_for_what_others_did() {
     let silent: fn(&mut Inside) = |_| ();
     let table = [
         (silent, false, (Some(1), Some(0)), End::Exited),
-        (silent, false, (Some(137), None), End::Exited),
+        (silent, false, (Some(139), None), End::Exited),
+        // Anyone can send these signals.
+        (silent, false, (Some(137), None), End::Interrupted),
+        (silent, false, (Some(143), Some(0)), End::Interrupted),
         (silent, false, (Some(137), Some(1)), End::OutOfMemory),
         (silent, false, (None, Some(2)), End::OutOfMemory),
         (silent, false, (None, Some(0)), End::Interrupted),
@@ -1028,7 +1034,7 @@ fn a_journal_belongs_to_one_run() {
 }
 
 /// The coordinator writes the files of an arm, so they are taken off the limit
-/// for the rest. No run starts if one of its arms does not fit.
+/// for the rest. No run starts if too little is left for one of its arms.
 #[test]
 fn the_files_of_every_arm_fit_and_count() {
     let plan = locked();
@@ -1043,33 +1049,34 @@ fn the_files_of_every_arm_fit_and_count() {
         source: tree(&[("a", 1), ("b/c", page as usize + 1), ("b/empty", 0)]),
         home: tree(&[("d", page as usize)]),
     };
-    let with = |project, home, memory| {
-        let limits = Limits {
-            memory_bytes: memory,
-            project_bytes: project,
-            home_bytes: home,
-            ..limits.clone()
-        };
-        sandbox::memory(&start, &limits)
-    };
     // Three pages, one page, and five files and folders.
-    let used = 4 * page + 5 * 1024;
-    assert_eq!(with(3 * page, page, used + 7), Some(7));
-    assert_eq!(with(3 * page, page, used), None);
-    assert_eq!(with(3 * page - 1, page, 1 << 30), None);
-    assert_eq!(with(3 * page, page - 1, 1 << 30), None);
+    assert_eq!(sandbox::memory(&start), 4 * page + 5 * 1024);
 
-    let fake = Fake::new(|_, _| ());
-    // The smallest arm fits into this, but no larger one.
     let arms = plan.schedule().iter().map(|cell| &*cell.arm_id);
-    let sizes = arms.map(|arm| plan.start(arm).unwrap().source.files().len() as u64);
-    let tight = Limits {
-        project_bytes: sizes.min().unwrap() * page,
+    let sizes = arms.map(|arm| sandbox::memory(plan.start(arm).unwrap()));
+    let sizes: BTreeSet<u64> = sizes.collect();
+    let (smallest, largest) = (sizes.first().unwrap(), sizes.last().unwrap());
+    assert!(smallest < largest);
+    let least = LEAST_MEMORY + WORKER.len() as u64;
+    let with = |memory_bytes| Limits {
+        memory_bytes,
         ..limits.clone()
     };
-    let refused = fake.create_with(&plan, WORKER, tight).err();
-    assert_eq!(refused, Some(Refusal::Config("limits").into()));
-    assert!(!fake.dir().exists());
+    let fake = Fake::new(|inside, _| inside.answer());
+    for tight in [1, smallest + least, largest + least - 1] {
+        let refused = fake.create_with(&plan, WORKER, with(tight)).err();
+        assert_eq!(refused, Some(Refusal::Config("limits").into()));
+        assert!(!fake.dir().exists());
+    }
+    let mut runner = fake
+        .create_with(&plan, WORKER, with(largest + least))
+        .unwrap();
+    while runner.turn().unwrap().is_some() {
+        run_next(&mut runner).unwrap();
+    }
+    // No arm has less memory for its work than another one.
+    let given = std::mem::take(&mut *fake.0.memory.lock().unwrap());
+    assert_eq!(given, vec![least; plan.schedule().len()]);
 }
 
 /// A synthetic subscription that may use so many units in total.
@@ -1375,29 +1382,46 @@ fn a_request_that_was_never_sent_is_settled() {
 #[test]
 fn a_worker_is_not_blamed_for_the_broker() {
     let plan = locked();
-    for (signed_out, detail) in [(false, "Storage"), (true, "Revoked")] {
+    for (n, detail) in ["Storage", "Revoked", "Throttled"].into_iter().enumerate() {
         let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
         let mut runner = fake.create(&plan).unwrap();
-        let account = Account::new(1, 1);
+        let account = Account::new(2, 1);
         let turn = runner.turn().unwrap().unwrap();
+        // Another plan uses the same account.
+        let other = Scope {
+            plan: id(1),
+            attempt: id(1),
+            ..turn.scope(id(1), route(Billing::Subscription))
+        };
         let mut script = |_: &str| {
-            if signed_out {
-                account.broker.sign_out().unwrap();
-            } else {
+            if n == 0 {
                 let ledger = account.scratch.0.join("runner.sqlite3");
                 let broken = "CREATE TRIGGER broken BEFORE INSERT ON dispatch
                     BEGIN SELECT RAISE(ABORT,'broken'); END";
                 let ledger = Connection::open(ledger).unwrap();
                 ledger.execute(broken, []).unwrap();
+            } else if n == 1 {
+                account.broker.sign_out().unwrap();
+            } else {
+                let lease = account.lease(other).unwrap();
+                let request = Request {
+                    scope: other,
+                    request: id(1),
+                    request_cap: 1,
+                };
+                let retry_at_boot_ms = boot_ms() + 600_000;
+                let paused = Simulated::Throttled { retry_at_boot_ms };
+                account.broker.infer(&lease, request, paused).unwrap_err();
             }
             (demand(), "text".to_owned())
         };
         let inference = account.inference(&turn, &mut script).unwrap();
         let trial = runner.run(turn, Some(inference), &never()).unwrap();
         let report = trial.report();
-        let ended = (report.end, report.detail.as_deref());
-        assert_eq!(ended, (End::Interrupted, Some(detail)));
-        assert_eq!(account.broker.calls(), Ok(0));
+        assert_eq!(report.end, End::Interrupted);
+        assert!(report.detail.as_ref().unwrap().starts_with(detail));
+        // Only the other plan has sent anything.
+        assert_eq!(account.broker.calls(), Ok(u64::from(n == 2)));
     }
 }
 

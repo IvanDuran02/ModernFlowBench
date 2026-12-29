@@ -21,6 +21,7 @@ lab --exact admission::tests::real_measurements
 lab --exact admission::worker::tests::real_crashes
 lab --exact broker::tests::separate_worker_namespace
 lab --exact supervisor::tests::isolated_cold_warm_build
+lab --exact prepare::tests::rust_library
 lab trial::lab:: --skip trial::lab::pooled_recovery_keeps_exactly_one_receipt
 lab verifier::tests::
 lab trial::grading::

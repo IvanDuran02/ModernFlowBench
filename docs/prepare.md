@@ -1,0 +1,70 @@
+# Preparing a project offline
+
+[Controller](../crates/bench-cli/src/prepare/mod.rs) · [Record](../crates/bench-core/src/suite/prepared/mod.rs) · [Schema](../crates/bench-core/src/suite/prepared/schema.json) · [Example](../crates/bench-core/src/suite/prepared/example.json) · [Independent check](../scripts/check-prepared.py)
+
+The first preparation library builds a synthetic Rust library twice in separate sandboxes. A trusted Rust caller supplies the files. The `prepare` command, importing a [discovery inventory](preflight.md), fetching packages, running services and connecting the record to a [locked suite](suite.md) are still open. No model or harness participates.
+
+## Review a build
+
+1. Reserve one dedicated Linux runner with the [sandbox prerequisites](trials.md#requirements), system Python, GCC and an installed x86-64 Rust toolchain. Give `rust::installed` its trusted absolute sysroot outside the project. The host uses the system C compiler in `/` with an empty environment to locate support files. It never invokes rustup or inspects a user package cache.
+2. Start with `rust::library("units")` for a crate named `units`. Edit the working directory, argument list and expected output together. The default runs `/tools/bin/cargo build --frozen --lib --config profile.dev.incremental=false --jobs 1 --target-dir /tmp/out`. Supply the manifest bytes, [tree](suite.md#private-formats), lockfile paths, recipe and installation to `Proposal::new`. Only use synthetic inputs that you control. The caller is responsible for matching the tree to the manifest at this stage.
+3. Show the entire `Proposal::review()` privately. Confirm its digest only after checking the inputs, tools, unpinned files, arguments and limits. Give `Proposal::build` that confirmation, a private [suite store](suite.md#reopen-and-recheck) outside the project, and the available [capacity](supervisor.md#from-approval-to-release). A changed recipe needs a fresh confirmation. A decoded record carries no permission.
+4. Each build receives a fresh read-only copy in `/work`, read-only tools, no network and an empty `/tmp` for home and scratch. The host passes the argument list over standard input to a fixed helper inside Bubblewrap. The helper starts the program directly with no input and discards its output. Only a bounded file digest or a failure signal comes back. The two SHA-256 digests must match. A reproducible artifact alone gives no evidence of correctness. The project controls its contents.
+
+The service checks CPU, memory, swap and task limits before starting Bubblewrap. The user service manager stops the whole group after 30 seconds and the client gives up after 35 seconds. The caller holds the slot through teardown and must account separately for staging the source copy in the store. This path does not reserve a shared pool or enforce a separate inode quota.
+
+## Which tools are pinned
+
+The [Rust description](../crates/bench-cli/src/prepare/rust.rs) selects Cargo and rustc, compiler libraries, host target libraries, linker helpers, the system linker, C driver and selected support files. The [launcher](../crates/bench-cli/src/prepare/linux.rs) also uses pinned system tools, the loader and selected runtime libraries. See `tools` for the exact list. All other files under `/usr` remain visible and unpinned, including additional programs, Python modules and shared libraries. The kernel and service manager are trusted.
+
+Preparation streams at most 2 GiB of tools through SHA-256. `Installation::verify` checks the full list again from a supplied installation. A different host directory works if the same sandbox paths have the same contents and executable status. Within a session `Tools::check` checks device, inode, length and change time before and after each build. A missing or changed file stops preparation. The trusted installation must remain stable during use. The current trial runner has yet to call these checks.
+
+## What the lab measured
+
+On one Arch Linux x86-64 host with Rust 1.100.0, the release controller took 475 ms to resolve and hash 92 files (608,638,311 bytes) and construct the proposal. Checking their metadata took 68 µs on average over 100 calls in the same process. This was one run with no attempt to clear the filesystem cache.
+
+With the default development profile the same source gave different Rust archives in two clean builds. The template disables incremental compilation. Both fresh builds then produced the same archive. The synthetic build script checked the read-only work tree and created a marker that must be absent at the start of each build. Removing the required README caused a build failure. This library has no external packages.
+
+## Private prepared-environment-1
+
+All fields and file names are private. Keep them out of reports. Use the [suite encoding](suite.md#private-formats) and its path rules. `Record::read` requires canonical bytes and a trusted SHA-256. It rejects duplicates, extra or missing fields, other versions and documents over 1 MiB. This is a new sidecar. Earlier suites and plans have none and keep their original digests. No migration runs.
+
+| Field | Meaning |
+| --- | --- |
+| `format`, `platform` | `prepared-environment-1` and `linux-x86_64`. |
+| `manifest_digest`, `snapshot_digest` | SHA-256 of the manifest bytes and the complete source tree respectively. |
+| `lockfiles` | Up to 1,024 project-relative paths mapped to SHA-256 of the file bytes. |
+| `recipe.root` | Project-relative working directory. Empty means the project root. |
+| `recipe.argv` | 1 to 128 UTF-8 strings of at most 4,096 bytes each, without NUL. The first names a pinned executable. |
+| `recipe.artifact` | Path below `/tmp/out`. The build must produce a regular file of 1 byte to 16 MiB. |
+| `recipe.packages_digest`, `recipe.services_digest` | SHA-256 references to separate package and service inputs. Both must be null to build in this version of the controller. |
+| `tools` | Up to 4,096 absolute paths under `/usr` or `/tools`. Each names `sha256` of the exact contents, positive file size `bytes` and Boolean `executable`. |
+| `unpinned` | `["/usr"]`. The paths in `tools` are exceptions. |
+| `driver_digest` | SHA-256 of the launch and preparation code, helpers and limits. |
+| `limits` | `memory_bytes` 536870912 including scratch, no swap, `scratch_bytes` 268435456, `tasks` 48 processes and threads, `cpu_percent` 100 for one core and `timeout_seconds` 30 per build. |
+
+## When a build stops
+
+| Refusal | Next step |
+| --- | --- |
+| `Invalid`, `Limit` | Check the named path, argument, lock or size against the dictionary. |
+| `Unsupported` | Use an installed Linux x86-64 toolchain and a standalone library. |
+| `Tool` | Restore the named tool at the same sandbox path or review the updated installation. |
+| `Approval` | Review the current record and confirm its digest. |
+| `Capacity` | Supply the shortfall in the named pool or wait for capacity. |
+| `Storage` | Check the private store, space and [leftovers](suite.md#clean-up-leftovers). |
+| `Sandbox` | Check systemd, Bubblewrap and the limits. |
+| `Artifact` | Check the named output, its path under `/tmp/out` and its size. |
+| `Build` | The program returned a nonzero status. Check the lockfile, inputs and arguments. |
+| `Unstable` | Remove variable inputs from the build or use a reproducible output file. |
+
+## Reproduce
+
+Ordinary checks require no sandbox. The last command runs the opt-in synthetic lab on a trusted, disposable machine.
+
+```sh
+cargo test --locked -p modernflowbench-core --lib suite::prepared
+cargo test --locked -p modernflowbench --lib prepare::
+.venv/bin/python -I scripts/check-prepared.py
+cargo test --release --locked -p modernflowbench --lib prepare::tests::rust_library -- --exact --ignored --nocapture
+```

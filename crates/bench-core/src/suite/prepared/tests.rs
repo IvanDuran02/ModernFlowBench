@@ -97,3 +97,27 @@ fn prepared_inputs_must_be_canonical_and_bounded() {
         Err(Refusal::Limit("prepared environment"))
     );
 }
+
+#[test]
+fn prepared_limits_apply_before_writing_a_record() {
+    let record: Record = strict::typed(&example()["record"], "fixture").unwrap();
+    let limit = Err(Refusal::Limit("prepared environment"));
+    let mut many = record.clone();
+    for i in 0..4096 {
+        many.tools.insert(
+            format!("/tools/{i}"),
+            record.tools["/tools/bin/cargo"].clone(),
+        );
+    }
+    assert_eq!(many.check(), limit);
+    let mut many = record.clone();
+    for i in 0..1024 {
+        many.lockfiles
+            .insert(i.to_string(), record.lockfiles["Cargo.lock"].clone());
+    }
+    assert_eq!(many.check(), limit);
+    // Each argument fits, but its JSON escaping puts the document over 1 MiB.
+    let mut large = record;
+    large.recipe.argv.extend(vec!["\u{1}".repeat(4096); 50]);
+    assert_eq!(large.check(), limit);
+}

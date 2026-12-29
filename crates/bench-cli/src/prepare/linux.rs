@@ -1,0 +1,181 @@
+//! As in the M2 verifier, a transient user service owns the whole tree
+//! and dies on a hard deadline even if its client goes away.
+use super::*;
+use modernflowbench_core::inventory::digest;
+use serde_json::json;
+use std::{
+    fs::File,
+    io::{Read, Write},
+    process::{Command, Stdio},
+};
+
+const CHECK: &str = include_str!("limits.py");
+const BUILD: &str = include_str!("build.py");
+
+pub(super) fn identity() -> Sha {
+    digest(&json!([
+        CHECK,
+        BUILD,
+        include_str!("linux.rs"),
+        include_str!("mod.rs"),
+        include_str!("tools.rs"),
+        LIMITS
+    ]))
+    .try_into()
+    .expect("sha256")
+}
+
+pub(super) fn command(tools: &Tools, source: &Path, nonce: u128) -> Command {
+    let mut run = Command::new("/usr/bin/timeout");
+    run.args(["--kill-after=2", "35", "/usr/bin/systemd-run"])
+        .arg(format!("--unit=mfb-prepare-{nonce:032x}"))
+        .args([
+            "--user",
+            "--pipe",
+            "--wait",
+            "--collect",
+            "--quiet",
+            "--expand-environment=no",
+            "--working-directory=/",
+        ]);
+    for property in [
+        format!("MemoryMax={}", LIMITS.memory_bytes),
+        format!("TasksMax={}", LIMITS.tasks),
+        format!("RuntimeMaxSec={}", LIMITS.timeout_seconds),
+        format!("CPUQuota={}%", LIMITS.cpu_percent),
+        "MemorySwapMax=0".into(),
+        "OOMPolicy=kill".into(),
+        "LimitCORE=0".into(),
+        "TimeoutStopSec=1".into(),
+        "KillMode=control-group".into(),
+        "KeyringMode=private".into(),
+        "SystemCallFilter=~@keyring".into(),
+        "SystemCallErrorNumber=EPERM".into(),
+        "SystemCallArchitectures=native".into(),
+    ] {
+        run.arg("-p").arg(property);
+    }
+    run.args([
+        "/usr/bin/env",
+        "-i",
+        "/usr/bin/python3",
+        "-I",
+        "-S",
+        "-c",
+        CHECK,
+    ])
+    .arg(json!(LIMITS).to_string())
+    .args([
+        "/usr/bin/bwrap",
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/tools/bin:/usr/bin",
+        "--setenv",
+        "LANG",
+        "C.UTF-8",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib64",
+        "/lib64",
+        "--proc",
+        "/proc",
+        "--ro-bind",
+        "/dev/null",
+        "/proc/keys",
+        "--dev-bind",
+        "/dev/null",
+        "/dev/null",
+        "--size",
+    ])
+    .arg(LIMITS.scratch_bytes.to_string())
+    .args(["--tmpfs", "/tmp"])
+    .arg("--ro-bind")
+    .arg(source)
+    .arg("/work");
+    for (target, path) in tools.mounts() {
+        run.arg("--ro-bind").arg(path).arg(target);
+    }
+    run.args([
+        "--remount-ro",
+        "/",
+        "--chdir",
+        "/work",
+        "/usr/bin/python3",
+        "-I",
+        "-S",
+        "-c",
+        BUILD,
+    ])
+    .env_clear()
+    .current_dir("/")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    run
+}
+
+pub(super) fn build(tools: &Tools, source: &Path, recipe: &Recipe) -> Result<Sha> {
+    let mut random = [0; 16];
+    let failed = |_| Error::Sandbox;
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut random))
+        .map_err(failed)?;
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or(Error::Sandbox)?;
+    let mut run = command(tools, source, u128::from_be_bytes(random));
+    let mut child = run
+        .env("XDG_RUNTIME_DIR", runtime)
+        .spawn()
+        .map_err(failed)?;
+    // Only the fixed helper in Bubblewrap interprets the approved arguments.
+    let sent = child
+        .stdin
+        .take()
+        .expect("pipe")
+        .write_all(json!(recipe).to_string().as_bytes());
+    let mut answer = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .expect("pipe")
+        .take(65)
+        .read_to_end(&mut answer);
+    let status = child.wait().map_err(failed)?;
+    result(
+        status.success() && sent.is_ok() && read.is_ok(),
+        answer,
+        recipe,
+    )
+}
+
+pub(super) fn result(complete: bool, answer: Vec<u8>, recipe: &Recipe) -> Result<Sha> {
+    if !complete {
+        return Err(Error::Sandbox);
+    }
+    if answer == b"failed" {
+        return Err(Error::Build);
+    }
+    if answer == b"missing" {
+        return Err(Error::Artifact(recipe.artifact.clone()));
+    }
+    String::from_utf8(answer)
+        .map_err(|_| Error::Sandbox)?
+        .try_into()
+        .map_err(|_| Error::Sandbox)
+}

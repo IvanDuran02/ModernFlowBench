@@ -825,38 +825,50 @@ fn a_worker_is_not_blamed_for_what_others_did() {
     }
 }
 
-// A journal flush can stall the coordinator for the entire one-second trial.
-// Only a measured gap with this reason can take the place of a timeout.
-fn matches_end(expected: End, end: End, detail: Option<&str>, paused_ms: Option<u64>) -> bool {
-    if end == expected {
+// A long journal flush can hide a timeout or a closed socket. Only the
+// cleanup lab supplies the precise detail expected from a closed socket.
+fn matches_end(
+    expected: End,
+    exit_detail: Option<&str>,
+    end: End,
+    detail: Option<&str>,
+    paused_ms: Option<u64>,
+) -> bool {
+    if end == expected && exit_detail.is_none_or(|wanted| detail == Some(wanted)) {
         // A stall during shutdown is recorded after the verdict is known.
         // A cancellation or memory kill also keeps its own verdict.
         return matches!(paused_ms, Some(0 | 1_000..));
     }
-    expected == End::Timeout
+    (expected == End::Timeout || exit_detail.is_some())
         && end == End::Interrupted
         && detail == Some("nobody listened for a while")
         && matches!(paused_ms, Some(1_000..))
 }
 
-// Check every sample. A genuine stall cannot prove the ordinary outcome, so
-// take one fresh sample after a stall. A broken poll or heartbeat fails twice.
-pub(super) fn check_end(expected: End, case: impl std::fmt::Debug, run: impl Fn() -> Trial) {
-    let trial = run();
-    let report = trial.report();
-    let detail = report.detail.as_deref();
-    assert!(
-        matches_end(expected, report.end, detail, report.paused_ms),
-        "expected {expected:?} for {case:?}, got {report:?}"
-    );
-    if report.paused_ms != Some(0) {
-        let ordinary = run();
-        let report = ordinary.report();
-        assert_eq!(
-            (report.end, report.paused_ms),
-            (expected, Some(0)),
-            "second sample for {case:?} {report:?}"
+fn check_end(expected: End, case: impl std::fmt::Debug, run: impl Fn() -> Trial) {
+    check_end_with_detail(expected, None, case, run);
+}
+
+// A genuine stall cannot prove the ordinary outcome. Check the verdict and
+// detail on both samples, and require the second sample to be uninterrupted.
+pub(super) fn check_end_with_detail(
+    expected: End,
+    exit_detail: Option<&str>,
+    case: impl std::fmt::Debug,
+    run: impl Fn() -> Trial,
+) {
+    for sample in 1..=2 {
+        let trial = run();
+        let report = trial.report();
+        let detail = report.detail.as_deref();
+        assert!(
+            matches_end(expected, exit_detail, report.end, detail, report.paused_ms),
+            "expected {expected:?} {exit_detail:?} for {case:?}, got {report:?}"
         );
+        if report.paused_ms == Some(0) {
+            return;
+        }
+        assert_eq!(sample, 1, "second sample for {case:?} {report:?}");
     }
 }
 
@@ -865,22 +877,54 @@ fn only_a_measured_stall_can_replace_a_timeout() {
     use End::{Cancelled, Interrupted, OutOfMemory, Timeout};
     let gap = Some("nobody listened for a while");
     for end in [Timeout, OutOfMemory, Interrupted, Cancelled] {
-        assert!(matches_end(end, end, None, Some(0)));
-        assert!(matches_end(end, end, None, Some(1_000)));
-        assert!(matches_end(end, end, None, Some(1_205)));
-        assert!(!matches_end(end, end, None, Some(999)));
-        assert!(!matches_end(end, end, None, None));
+        assert!(matches_end(end, None, end, None, Some(0)));
+        assert!(matches_end(end, None, end, None, Some(1_000)));
+        assert!(matches_end(end, None, end, None, Some(1_205)));
+        assert!(!matches_end(end, None, end, None, Some(999)));
+        assert!(!matches_end(end, None, end, None, None));
     }
-    assert!(matches_end(Timeout, Interrupted, gap, Some(1_000)));
-    assert!(matches_end(Timeout, Interrupted, gap, Some(1_100)));
+    assert!(matches_end(Timeout, None, Interrupted, gap, Some(1_000)));
+    assert!(matches_end(Timeout, None, Interrupted, gap, Some(1_100)));
     for paused in [None, Some(0), Some(999)] {
-        assert!(!matches_end(Timeout, Interrupted, gap, paused));
+        assert!(!matches_end(Timeout, None, Interrupted, gap, paused));
     }
     for detail in [None, Some("Storage"), Some("nobody listened")] {
-        assert!(!matches_end(Timeout, Interrupted, detail, Some(1_000)));
+        assert!(!matches_end(
+            Timeout,
+            None,
+            Interrupted,
+            detail,
+            Some(1_000)
+        ));
     }
-    assert!(!matches_end(Cancelled, Interrupted, gap, Some(1_000)));
-    assert!(!matches_end(Timeout, Cancelled, gap, Some(1_000)));
+    assert!(!matches_end(Cancelled, None, Interrupted, gap, Some(1_000)));
+    assert!(!matches_end(Timeout, None, Cancelled, gap, Some(1_000)));
+}
+
+#[test]
+fn only_a_measured_stall_can_replace_an_exit() {
+    use End::{Exited, Interrupted, Protocol};
+    let gap = Some("nobody listened for a while");
+    for (end, reason) in [
+        (Protocol, "closed the conversation"),
+        (Interrupted, "ended from outside"),
+        (Interrupted, "ended by a signal"),
+        (Exited, "no answer"),
+    ] {
+        let matches = |actual, detail, ms| matches_end(end, Some(reason), actual, detail, ms);
+        for ms in [Some(0), Some(1_100)] {
+            assert!(matches(end, Some(reason), ms));
+            assert!(!matches(end, Some("wrong reason"), ms));
+            assert!(!matches(End::Timeout, Some(reason), ms));
+        }
+        for ms in [None, Some(0), Some(999)] {
+            assert!(!matches(Interrupted, gap, ms));
+        }
+        assert!(matches(Interrupted, gap, Some(1_000)));
+        assert!(!matches(Interrupted, Some("nobody listened"), Some(1_000)));
+    }
+    // A malformed message is unrelated to a closed socket.
+    assert!(!matches_end(Protocol, None, Interrupted, gap, Some(1_000)));
 }
 
 /// It may have waited for something that the kernel killed. The time of a
@@ -1598,7 +1642,8 @@ fn revocation_ends_the_conversation() {
     let mut request = request();
     request.config.timeout_seconds = 5;
     let plan = lock_plan(request);
-    let run = |action: &'static str| {
+    let run = |action: &'static str, delay_ms| {
+        let (send, wait) = mpsc::channel();
         let account = Arc::new(Account::new(2, 2));
         let other = account.clone();
         let fake = Fake::new(move |inside, _| {
@@ -1607,11 +1652,20 @@ fn revocation_ends_the_conversation() {
                 other.broker.sign_out().unwrap();
             }
             match action {
-                "wait" => assert_eq!(inside.line(), None),
+                "wait" => {
+                    // The stream closes before the sandbox finishes stopping.
+                    let start = Instant::now();
+                    assert_eq!(inside.line(), None);
+                    send.send(start.elapsed()).unwrap();
+                }
                 "ask" => assert_eq!(inside.ask(2), None),
                 _ => inside.answer(),
             }
         });
+        if delay_ms > 0 {
+            *fake.0.stopping.lock().unwrap() =
+                Some(Box::new(move || sleep(Duration::from_millis(delay_ms))));
+        }
         if action == "stopping" {
             let other = account.clone();
             *fake.0.stopping.lock().unwrap() =
@@ -1627,26 +1681,49 @@ fn revocation_ends_the_conversation() {
         let inference = account.inference(&turn, &mut script).unwrap();
         let trial = runner.run(turn, Some(inference), &never()).unwrap();
         let report = trial.report();
+        let waited = wait.try_recv().ok();
+        let context = format!("{action} waited {waited:?}, stop delay {delay_ms} ms, {report:?}");
         assert_eq!(
             (report.end, report.detail.as_deref()),
             (End::Interrupted, Some("Revoked")),
-            "{action} {report:?}"
+            "{context}"
         );
-        assert!(report.answer.is_none() && trial.result().is_none());
+        assert!(
+            report.answer.is_none() && trial.result().is_none(),
+            "{context}"
+        );
         assert_eq!(
             (report.operations.len(), calls, account.broker.calls()),
-            (1, 1, Ok(1))
+            (1, 1, Ok(1)),
+            "{context}"
         );
         if action == "wait" {
-            assert!(
-                report.duration_ms.unwrap() < 1000 + report.paused_ms.unwrap(),
-                "{report:?}"
+            let paused = report.paused_ms.unwrap();
+            assert!(delay_ms == 0 || paused >= 1000, "{context}");
+            // Only a measured stall can excuse a slow poll on the first try.
+            let limit = Duration::from_millis(1000 + paused.saturating_sub(delay_ms));
+            assert!(waited.is_some_and(|time| time < limit), "{context}");
+        }
+        (trial, waited)
+    };
+    // Require a prompt EOF even if every shutdown stalls. A pause after
+    // the worker saw EOF cannot cast doubt on the conversation poll.
+    for delay_ms in [0, 1100] {
+        for sample in 1..=2 {
+            let (trial, waited) = run("wait", delay_ms);
+            if waited.unwrap() < Duration::from_secs(1) {
+                break;
+            }
+            assert_eq!(
+                sample,
+                1,
+                "wait {waited:?}, stop delay {delay_ms} ms, {:?}",
+                trial.report()
             );
         }
-        trial
-    };
-    for action in ["answer", "ask", "wait", "stopping"] {
-        check_end(End::Interrupted, action, || run(action));
+    }
+    for action in ["answer", "ask", "stopping"] {
+        check_end(End::Interrupted, action, || run(action, 0).0);
     }
 }
 

@@ -1,7 +1,7 @@
 //! Hostile workers in the real sandbox. None of them uses the network or any
 //! account, and nothing here is started by ordinary tests.
 use super::{
-    tests::{Account, Fake, check_end, demand, hasty, never, setup},
+    tests::{Account, Fake, check_end_with_detail, demand, hasty, never, setup},
     *,
 };
 use crate::{broker::tests::Scratch, suite::tests::ran_one_test};
@@ -401,7 +401,14 @@ send(answer="done")
         for (plan, last, act, end, exit_code) in table {
             scope.spawn(move || {
                 let body = format!("{WRITERS}\n{last}\ntime.sleep(60)");
-                check_end(end, last, || {
+                let detail = match (end, exit_code) {
+                    (End::Protocol, _) if last == close => Some("closed the conversation"),
+                    (End::Exited, _) => Some("no answer"),
+                    (End::Interrupted, None) => Some("ended from outside"),
+                    (End::Interrupted, Some(129)) => Some("ended by a signal"),
+                    _ => None,
+                };
+                check_end_with_detail(end, detail, last, || {
                     let cancel = never();
                     let cancelled = |_: &str| cancel.store(true, Ordering::Relaxed);
                     let act = if end == End::Cancelled {
@@ -414,12 +421,13 @@ send(answer="done")
                     assert_eq!(report.exit_code, exit_code, "{report:?}");
                     let killed = report.oom_kills.is_some_and(|kills| kills > 0);
                     assert_eq!(killed, end == End::OutOfMemory, "{report:?}");
-                    let outside = report.detail.as_deref() == Some("ended from outside");
-                    assert_eq!(
-                        outside,
-                        (end, exit_code) == (End::Interrupted, None),
-                        "{report:?}"
-                    );
+                    if detail != Some("ended from outside") {
+                        assert_ne!(
+                            report.detail.as_deref(),
+                            Some("ended from outside"),
+                            "{report:?}"
+                        );
+                    }
                     trial
                 });
             });

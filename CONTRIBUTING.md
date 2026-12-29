@@ -32,10 +32,11 @@ PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
 .venv/bin/python -I scripts/check-demo.py
 .venv/bin/python -I scripts/check-routes.py
 .venv/bin/python -I scripts/check-ledger.py
+.venv/bin/python -I scripts/check-scan-memory.py
 .venv/bin/python -I scripts/check-preflight.py
 ```
 
-The preflight test uses synthetic repositories and a pseudo-terminal. Add `--large` for an optional 100,000-file test on disposable storage. It builds a Git index as well as a working tree. If your temporary directory has a small quota, select a larger trusted volume with `TMPDIR=/var/tmp .venv/bin/python -I scripts/check-preflight.py --large`. The Python ledger check uses the v1 design fixture with SQLite 3.37 or later. Workspace tests exercise the v2 Rust writer in private temporary directories. The [separate worker test](docs/broker.md#evidence-and-limits) needs an isolated Linux lab and is opt-in. The [M2.8 admission library](docs/admission.md) lets independent scripted runs share one Linux resource pool. The [supervisor tests](docs/supervisor.md#reproduce) require Linux procfs and a temporary filesystem supporting anonymous inodes, hard links, `RENAME_NOREPLACE` and a reported inode capacity. A filesystem reporting zero total inodes is unsupported. Set `TMPDIR` to a trusted compatible volume for these tests. The isolated GCC build, the [sandbox for trials](docs/trials.md#reproduce), [KVM probes](docs/vm-lab.md) and [two-stack lab](docs/environment-lab.md) are opt-in. Ordinary CI tests the environment graph and synthetic device slot without starting services. The optional [provider and VM lab](docs/roadmap/feasibility.md) is separate and never runs in setup or ordinary PR checks.
+The preflight test uses synthetic repositories and a pseudo-terminal. Add `--large` for an optional 100,000-file test on disposable storage. It builds a Git index as well as a working tree. Each large scan must stay below 256 MiB. The check samples the scanner’s own high-water mark in Linux procfs every five milliseconds. Memory used by Git or the Python driver is separate. If your temporary directory has a small quota, select a larger trusted volume with `TMPDIR=/var/tmp .venv/bin/python -I scripts/check-preflight.py --large`. The Python ledger check uses the v1 design fixture with SQLite 3.37 or later. Workspace tests exercise the v2 Rust writer in private temporary directories. The [separate worker test](docs/broker.md#evidence-and-limits) needs an isolated Linux lab and is opt-in. The [M2.8 admission library](docs/admission.md) lets independent scripted runs share one Linux resource pool. The [supervisor tests](docs/supervisor.md#reproduce) require Linux procfs and a temporary filesystem supporting anonymous inodes, hard links, `RENAME_NOREPLACE` and a reported inode capacity. A filesystem reporting zero total inodes is unsupported. Set `TMPDIR` to a trusted compatible volume for these tests. The isolated GCC build, the [sandbox for trials](docs/trials.md#reproduce), [KVM probes](docs/vm-lab.md) and [two-stack lab](docs/environment-lab.md) are opt-in. Ordinary CI tests the environment graph and synthetic device slot without starting services. The optional [provider and VM lab](docs/roadmap/feasibility.md) is separate and never runs in setup or ordinary PR checks.
 
 The Rust script checks formatting, runs Clippy with warnings denied, runs workspace tests and builds the release binary and libraries. Use `cargo fmt --all` to fix formatting and `cargo test --locked --workspace` for a quick test cycle. Commit Cargo.lock changes with dependency updates.
 
@@ -49,19 +50,23 @@ BENCH_TEST_BROWSER=google-chrome cargo test --locked --lib -p modernflowbench re
 
 The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. The suite check derives every record of the example suite and plans in Python and compares them. The [activity check](docs/roadmap/activity.md#private-activity-1) reconstructs the example documents and counts individual milliseconds in Python. Both implementations must match the same digests and hand calculations.
 
-Run `.venv/bin/python -I scripts/check-mutations.py` to check all known mistakes locally. This offline check puts mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test or check. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once. One share with four workers used about 2.3 GiB in `/var/tmp`. Allow extra space for larger builds. Set `TMPDIR` to use another disk.
+Run `.venv/bin/python -I scripts/check-mutations.py` to check all known mistakes locally. This offline check puts mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test or check. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once. One share with four workers peaked at about 3.8 GiB in `/var/tmp` when sampled every three seconds. Allow at least 6 GiB of free space there and more for larger builds. Set `TMPDIR` to use another disk.
 
-CI divides the full list among four jobs on every run, including release checks. To repeat one job locally, append `--shard 1`, `--shard 2`, `--shard 3` or `--shard 4`. Each job takes every fourth entry starting at its own position and reports the indices it caught. **Detection of known mistakes** requires all four jobs to succeed and every entry to appear exactly once. Setup checks the split and simulates incomplete results without rebuilding the mutations.
+CI divides the full list among six jobs, including on release checks. To repeat one job locally, append `--shard 1` through `--shard 6`. Each job takes every sixth entry starting at its own position and reports the indices it caught. **Detection of known mistakes** requires all six jobs to succeed and every entry to appear exactly once. Setup runs the final command with complete, incomplete and cancelled results without rebuilding the mutations.
+
+A push to a pull request cancels any older CI run for that same pull request. Runs on `main`, releases and the scheduled Linux labs keep running.
 
 ### Linux labs
 
-[Linux labs](.github/workflows/labs.yml) runs daily and on manual dispatch from `main` on a fresh Ubuntu 26.04 runner. It has read-only repository access, uses no secrets and runs separately from pull requests. Check the [latest results](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/labs.yml) or the Linux labs badge in the README.
+[Linux labs](.github/workflows/labs.yml) runs daily at 04:27 UTC and on manual dispatch from `main` on a fresh Ubuntu 26.04 runner. It has read-only repository access, uses no secrets and runs separately from pull requests. Check the [latest results](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/labs.yml) or the Linux labs badge in the README.
 
 Run `bash scripts/lab/linux.sh` only in a trusted checkout on a disposable x86-64 Linux host. It runs the real sandbox, broker, supervisor build, isolated grading, scripted pilots and most [admission tests](docs/admission.md#reproduce) in release mode. They intentionally trigger memory and task limits and kill disposable processes. Each memory measurement starts a fresh test process. A failed group or a filter that matches no tests fails the run.
 
 The labs need the [sandbox requirements](docs/trials.md#requirements), local storage in `/var/tmp`, cgroup v2 with peak counters, GCC 15 or newer, and system Python with SQLite and venv. The Ubuntu runner provides all of this without extra packages. It had GCC 15.2.0, systemd 259 and Bubblewrap 0.11.1 when this was written. Each run prints its versions.
 
-These labs cannot run on the hosted machine. The browser test runs in ordinary CI.
+The browser test runs in ordinary CI. The admission lab starts `crash_child` from `real_crashes`.
+
+The tests below need a different host. Commits `1e8cf03` and `e97b814` are on [PR #38](https://github.com/IvanDuran02/ModernFlowBench/pull/38).
 
 | Test | Why not | Where to run it | Last successful run (UTC) |
 | --- | --- | --- | --- |
@@ -71,7 +76,7 @@ These labs cannot run on the hosted machine. The browser test runs in ordinary C
 | `supervisor::tests::vm_resource_probes` and `supervisor::tests::vm_outlives_controller_then_expires` | Need KVM, one exact kernel and pinned archives | [VM lab](docs/vm-lab.md#reproduce-on-a-dedicated-host) | Arch Linux, 2026-12-29, `bc8097c` |
 | `supervisor::tests::stack_isolation_cold_and_warm` | Needs the same host and the pinned stack guest | [Environment lab](docs/environment-lab.md#reproduce) | Arch Linux, 2026-12-29, `bc8097c` |
 
-To switch a lab on, add it to [linux.sh](scripts/lab/linux.sh) or remove its `--skip` there, update the expected list in [check-linux-labs.py](scripts/check-linux-labs.py) and delete its row here. `./setup` fails if only one of the two files changes.
+To switch a lab on, add it to [linux.sh](scripts/lab/linux.sh) or remove its `--skip` there, update the expected list in [check-linux-labs.py](scripts/check-linux-labs.py) and delete its row here. `./setup` lists the ignored tests without running them and fails if any are missing from both CI and this table.
 
 Before a release, run the manual tests above on a suitable host and update the date and commit.
 

@@ -38,9 +38,11 @@ Outstanding means the claim less observed usage, with a floor of zero. For each 
 
 Linux charges the initial project and home files to the coordinator. Before the worker gets a task, the coordinator measures how many blocks the writes used on each private tmpfs. It also frees the temporary copy of the worker after Bubblewrap has copied it into the group. The pool credits the smaller of the bytes in the measured blocks and the claim minus the verified group limit. A one-byte file can use a whole page.
 
-Another controller can see the drop in free memory while a copy is in progress. On a memory shortage or pause, the pooled launcher retries with fresh readings for up to one second before refusing. An emergency stops the launch immediately. Directory entries use kernel memory that the block measurements miss. The allowance for them is an estimate and earns no credit. Leave extra room for many small files or a trial can still be refused even when the file contents fit. See [#48](https://github.com/IvanDuran02/ModernFlowBench/issues/48).
+Another controller can see the drop in free memory while a copy is in progress. On a memory shortage or pause, the pooled launcher retries with fresh readings for up to one second before refusing. An emergency stops the launch immediately.
 
 For example, with a 256 MiB claim and an 80 MiB group limit, an arm that uses 150 MiB of blocks gets 150 MiB of credit. An arm using 100 MiB gets 100 MiB. Both workers still have 80 MiB for their work. Deleting inputs cannot increase that limit, so the credit can safely stay until release. Only active attempts get credit. A crash before recording the blocks earns none. Every controller checks actual free memory for emergencies before applying credit.
+
+The worker’s memory limit covers files it creates, including [generated output omitted from the edit](trials.md#what-counts-as-the-edit). Capture counts logical lengths after the worker stops. Those counts never change the initial file credit. Leave extra room for directory entries in both the starting project and generated output. The pool gives no credit for their kernel memory, so a large cache of empty files can still cause a second trial to be refused. See [#48](https://github.com/IvanDuran02/ModernFlowBench/issues/48).
 
 ## Pressure and recovery
 

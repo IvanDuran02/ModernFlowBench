@@ -12,6 +12,7 @@ use modernflowbench_core::suite::{
 use serde_json::{Value, json};
 use std::{
     process::Command,
+    sync::atomic::AtomicU32,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -23,6 +24,13 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 
 fn worker(body: &str) -> Vec<u8> {
     format!("{WORKER}\n{body}").into_bytes()
+}
+
+/// A name that no other test has, not even one of another process.
+fn unused() -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let number = N.fetch_add(1, Ordering::Relaxed);
+    service(&format!("{:024x}{number:08x}", std::process::id()))
 }
 
 /// Run one worker with the limits of the fixture.
@@ -243,7 +251,7 @@ fn nobody_writes_after_the_end() {
         locked(),
         worker(&format!("{WRITERS}\nsend(answer='done')\ntime.sleep(60)")),
     );
-    let name = service(&"a".repeat(32));
+    let name = unused();
     let start = plan.start(&plan.schedule()[0].arm_id).unwrap();
     let limits = &setup().limits;
     let spec = Spec {
@@ -303,7 +311,7 @@ time.sleep(60)
         };
         let mut limits = setup().limits;
         limits.memory_bytes = 96 << 20;
-        let name = service(&format!("{megabytes:032x}"));
+        let name = unused();
         let room = Systemd.open(&Spec {
             name: &name,
             worker: &worker(body),
@@ -570,7 +578,7 @@ fn a_sandbox_without_a_coordinator_ends_in_time() {
         locked(),
         worker(&format!("{WRITERS}\nsend(answer='done')\ntime.sleep(60)")),
     );
-    let name = service(&"b".repeat(32));
+    let name = unused();
     let room = Systemd.open(&Spec {
         name: &name,
         worker: &worker,

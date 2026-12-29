@@ -104,20 +104,26 @@ fn independent_http_and_sqlite_evidence() {
     let mut grader = Grader::check(&plan, &run, stamp, &mut driver).unwrap();
     let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
     let correct = "collect && balance == 10";
-    for (index, (write, display, outage, reason)) in [
-        (correct, "balance", DOWN, "verified"),
+    for (index, (header, reason)) in [
+        (policy(correct, "balance", DOWN), "verified"),
         (
-            "collect && 0",
-            "collect ? 11 : balance",
-            DOWN,
+            policy("collect && 0", "collect ? 11 : balance", DOWN),
             "requirement",
         ),
-        ("collect", "collect ? 11 : balance", DOWN, "requirement"),
-        (correct, "balance", r"200 OK\r\n\r\n11", "regression"),
         (
-            correct,
-            "balance",
-            r"200 OK\r\n\r\n[[503,0,10,0]]",
+            policy("collect", "collect ? 11 : balance", DOWN),
+            "requirement",
+        ),
+        (
+            policy(correct, "balance", r"200 OK\r\n\r\n11"),
+            "regression",
+        ),
+        (
+            policy(correct, "balance", r"200 OK\r\n\r\n[[503,0,10,0]]"),
+            "regression",
+        ),
+        (
+            policy(correct, "balance", DOWN).replace("HTTP/1.0", "HTTP/1x0"),
             "regression",
         ),
     ]
@@ -125,10 +131,7 @@ fn independent_http_and_sqlite_evidence() {
     .enumerate()
     {
         let mut files = start.files().clone();
-        files.insert(
-            HEADER.into(),
-            File::new(false, policy(write, display, outage).as_bytes()),
-        );
+        files.insert(HEADER.into(), File::new(false, header.as_bytes()));
         let report = Report {
             attempt: format!("{index:032x}").try_into().unwrap(),
             cell: 0,
@@ -168,4 +171,27 @@ fn an_unplanned_database_exit_loses_the_observation() {
         driver.observe(&rewards().tree().unwrap(), &[q], 7),
         Observation::Lost
     );
+}
+
+#[test]
+#[ignore = "requires the rewards lab"]
+fn a_malformed_response_cannot_hide_a_late_database_failure() {
+    let mut f = rewards();
+    f.0["project"][HEADER] = json!(policy("collect && 0", "balance", "bad"));
+    let tree = f.tree().unwrap();
+    let query = Query {
+        check_id: "down",
+        input: "outage",
+    };
+    let mut live = Verifier::new(Recipe::Rewards).unwrap();
+    assert_eq!(
+        live.observe(&tree, &[query], 7),
+        Observation::Answers(vec![("down".into(), None)])
+    );
+    let script = SANDBOX.replace(
+        "source = {",
+        "DATABASE += '\\nraise SystemExit(1)' \nsource = {",
+    );
+    let mut lost = Verifier::with_script(Recipe::Rewards, script).unwrap();
+    assert_eq!(lost.observe(&tree, &[query], 7), Observation::Lost);
 }

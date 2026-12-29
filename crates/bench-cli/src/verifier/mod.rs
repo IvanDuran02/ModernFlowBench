@@ -64,7 +64,7 @@ impl Verifier {
             Recipe::Rewards => "rewards",
         };
         let script = format!("mode = '{mode}'\n{SERVICES}\n{script}");
-        let pin = json!({"format":"verifier-1","recipe":mode,"script_digest":digest(&json!([script,LIMITS])),
+        let pin = json!({"format":"verifier-1","recipe":mode,"script_digest":digest(&json!([script,LIMITS,include_str!("mod.rs"),include_str!("tools.rs")])),
             "toolchain_digest":tools.digest,"isolation":"bubblewrap","memory_bytes":256<<20,
             "tasks":32,"timeout_seconds":60,"cpu_percent":100});
         let identity = digest(&pin);

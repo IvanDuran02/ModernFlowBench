@@ -43,6 +43,11 @@ with closing(sqlite3.connect(":memory:")) as db:
 """
 
 
+def parse_response(response):
+    match = re.fullmatch(r"HTTP/1\.0 (200 OK|503 Unavailable)\r\n\r\n([0-9]{1,3})\n", response or "")
+    return None if match is None else (int(match[1][:3]), int(match[2]))
+
+
 def rewards(question, execute):
     # Each request starts the candidate afresh. Only the database survives
     # a reconnect. Separate socket pairs prevent replies crossing requests.
@@ -61,6 +66,7 @@ def rewards(question, execute):
                 verb = "GET /balance" if question == "balance" else "POST /collect"
                 request = verb + " HTTP/1.0\r\n\r\n"
                 transcript = []
+                malformed = False
                 for client in clients:
                     with client:
                         if question == "outage":
@@ -68,12 +74,15 @@ def rewards(question, execute):
                         response = execute(request, client)
                     # The program has stopped and its socket has closed.
                     balance, writes = json.loads(db.stdout.readline())
-                    match = re.fullmatch(r"HTTP/1.0 (200 OK|503 Unavailable)\r\n\r\n([0-9]{1,3})\n",
-                                         response or "")
-                    if match is None:
-                        return None
-                    transcript.append([int(match[1][:3]), int(match[2]), balance, writes])
+                    fields = parse_response(response)
+                    if fields is None:
+                        malformed = True
+                    else:
+                        transcript.append([*fields, balance, writes])
+                # Even a malformed response needs a complete, healthy audit.
                 assert db.wait(timeout=2) == 0
+                if malformed:
+                    return None
                 return json.dumps(transcript, separators=(",", ":"))
             finally:
                 if db.poll() is None:

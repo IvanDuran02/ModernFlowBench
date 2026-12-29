@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import runpy
 import subprocess
 from collections import Counter
 from copy import deepcopy
@@ -608,3 +609,12 @@ for name, changes in invalid.items():
         assert not private.is_valid(document), f"{name} accepted change {n}"
     assert not private.is_valid({**samples[name], "extra": 1}), name
 print("Every object of the suite, both plans, the run and its grades agrees with an independent derivation.")
+
+# Exercise the installed parser separately from the independent derivation.
+parse_response = runpy.run_path(str(ROOT / "crates/bench-cli/src/verifier/services.py"))["parse_response"]
+reply = "HTTP/1.0 503 Unavailable\r\n\r\n0\n"
+assert parse_response(reply) == (503, 0)
+assert parse_response("HTTP/1.0 200 OK\r\n\r\n11\n") == (200, 11)
+for malformed in [None, reply.replace("1.0", "1x0"), reply.replace("\r", ""), reply + "PASS", reply[:-1],
+                  reply.replace("0\n", "0000\n"), reply.replace("0\n", "[[503,0,10,0]]\n")]:
+    assert parse_response(malformed) is None, "malformed HTTP response accepted"

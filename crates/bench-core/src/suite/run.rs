@@ -239,10 +239,10 @@ impl Locked {
 /// One execution of a locked plan.
 pub struct Run {
     setup: Setup,
-    plan_digest: String,
+    pub(super) plan_digest: String,
     /// Digest of the `run-setup-1` document.
     digest: String,
-    record: String,
+    pub(super) record: String,
     objects: Objects,
 }
 

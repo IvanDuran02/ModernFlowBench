@@ -20,6 +20,8 @@ SHARDS = range(1, 5)
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
 CASES = [
+    ("cli", "trial/sandbox.rs", "fs::metadata(entry.path())", 'fs::metadata(handles.join("5"))',
+     "recovery_recognizes_a_pin_moved_by_the_shell"),
     ("cli", "admission/worker.rs", '"OOMPolicy=continue",', '"OOMPolicy=stop",',
      "probe_survives_its_child_running_out_of_memory"),
     ("cli", "admission/worker.rs", "pending || self.order()?", "self.order()?",

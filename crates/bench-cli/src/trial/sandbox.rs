@@ -447,6 +447,35 @@ fn line(mut stream: &UnixStream, end: Instant) -> Option<Vec<u8>> {
     None
 }
 
+// The shell may move the inherited lock to a different descriptor while
+// waiting for the sandbox. Handles can disappear during the scan.
+fn holds_pin(handles: &Path, dev: u64, ino: u64) -> bool {
+    fs::read_dir(handles).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| fs::metadata(entry.path()).is_ok_and(|m| (m.dev(), m.ino()) == (dev, ino)))
+    })
+}
+
+#[test]
+fn recovery_recognizes_a_pin_moved_by_the_shell() {
+    use std::os::unix::fs::symlink;
+    let dir = crate::broker::tests::Scratch::new();
+    let handles = dir.0.join("fd");
+    fs::create_dir(&handles).unwrap();
+    let lock = dir.0.join("pin");
+    let m = File::create(&lock).unwrap().metadata().unwrap();
+    symlink(dir.0.join("gone"), handles.join("3")).unwrap();
+    File::create(handles.join("5")).unwrap();
+    assert!(!holds_pin(&handles, m.dev(), m.ino()));
+    for fd in ["10", "41"] {
+        symlink(&lock, handles.join(fd)).unwrap();
+        assert!(holds_pin(&handles, m.dev(), m.ino()));
+        assert!(!holds_pin(&handles, m.dev() ^ 1, m.ino()));
+        fs::remove_file(handles.join(fd)).unwrap();
+    }
+}
+
 /// The manager may already have reused a unit name. Pin the group before
 /// checking for the private staging handle in its trusted waiting shell.
 pub(super) fn clear_pinned(path: &str, pin: &File) -> Result<Proof> {
@@ -464,8 +493,7 @@ pub(super) fn clear_pinned(path: &str, pin: &File) -> Result<Proof> {
             }
             if let Ok(pids) = fs::read_to_string(folder.join("cgroup.procs")) {
                 for pid in pids.lines().filter_map(|p| p.parse::<u32>().ok()) {
-                    let pin = fs::metadata(format!("/proc/{pid}/fd/5"));
-                    if pin.is_ok_and(|m| (m.dev(), m.ino()) == (dev, ino))
+                    if holds_pin(Path::new(&format!("/proc/{pid}/fd")), dev, ino)
                         && fs::read_to_string(format!("/proc/{pid}/cgroup"))
                             .is_ok_and(|s| s.trim_end() == format!("0::{path}"))
                         && group.end(end)

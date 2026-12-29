@@ -59,7 +59,7 @@ fn main() -> Result<()> {
         .iter()
         .position(|p| p.task_id == "heavy" && p.repetition == 3 && p.arm_id == "bare")
         .expect("unused place");
-    let run = json!({"unrun":cell(&run.unrun(&plan,unrun)?),"digest":run.digest(),"setup":run.setup(),"trials":trials,
+    let run = json!({"unrun":cell(&run.cells(&plan, vec![])?[unrun]),"digest":run.digest(),"setup":run.setup(),"trials":trials,
         "objects":texts(run.objects())});
 
     // The same project after its owner decided that nothing blocked matters.

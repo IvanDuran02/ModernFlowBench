@@ -19,6 +19,25 @@ use std::{
 const NAME: &str = "grades.sqlite3";
 const V2: &str = include_str!("v2.sql");
 
+/// Called only while holding the run lock. An incomplete or unfamiliar
+/// grade database must be recovered before dispatch can resume.
+pub(super) fn require_open(dir: &Path, run: &Run) -> Result<()> {
+    let path = dir.join(NAME);
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => (),
+    }
+    let db = storage::database(&path, V2)?;
+    if journal::setup(&db)? != run.digest() {
+        return Err(Refusal::Mismatch.into());
+    }
+    if db.prepare("SELECT 1 FROM cell")?.exists([])? {
+        return Err(Refusal::Config("closed run").into());
+    }
+    Ok(())
+}
+
 /// The private grade journal of a single run.
 pub struct Grades<'p> {
     dir: PathBuf,

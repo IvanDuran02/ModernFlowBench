@@ -292,14 +292,15 @@ fn cells_keep_the_schedule_and_never_mix_versions() {
     let dir = stored(&plan, 3);
     let grades = Grades::open(&dir.0, &plan).unwrap();
     let first = original(&grades);
-    assert!(grades.cells(None).is_err());
+    assert!(grades.close(None).is_err());
     let other = grades
         .check(stamp(4), &mut Parcel)
         .unwrap()
         .grade(&grades.receipts().unwrap()[2])
         .unwrap()
         .unwrap();
-    let rows = grades.cells(None).unwrap();
+    assert!(grades.cells(None).is_err());
+    let rows = grades.close(None).unwrap();
     assert_eq!(rows.len(), plan.schedule().len());
     for (index, row) in rows.iter().enumerate() {
         let record = row.record();
@@ -319,9 +320,13 @@ fn cells_keep_the_schedule_and_never_mix_versions() {
     let mut later = Later;
     let mut checked = grades.check(stamp(6), &mut later).unwrap();
     checked.regrade(first.digest()).unwrap();
-    assert!(grades.cells(Some(&driver)).is_err());
+    assert!(grades.close(Some(&driver)).is_err());
     checked.regrade(other.digest()).unwrap();
-    let again = grades.cells(Some(&driver)).unwrap();
+    let again = grades.close(Some(&driver)).unwrap();
+    assert_eq!(
+        grades.cells(Some(&driver)).unwrap()[0].digest(),
+        again[0].digest()
+    );
     assert_eq!(again[0].record()["outcome"]["status"], "fail");
     assert_eq!(again[0].record()["usage"], rows[0].record()["usage"]);
     assert_eq!(
@@ -485,5 +490,47 @@ fn a_regrade_crash_preserves_the_original() {
             .regrade(first.digest())
             .unwrap();
         assert_eq!(store.digests().unwrap(), [first.digest(), again.digest()]);
+    }
+}
+
+#[test]
+fn closing_is_atomic_and_cells_are_append_only() {
+    let plan = locked();
+    if let Some(path) = std::env::var_os("MFB_CLOSE_RUN") {
+        let store = Grades::open(Path::new(&path), &plan).unwrap();
+        store.close(None).unwrap();
+        panic!("missed crash point");
+    }
+    for step in ["cell", "closed"] {
+        let dir = stored(&plan, 3);
+        let store = Grades::open(&dir.0, &plan).unwrap();
+        let mut parcel = Parcel;
+        let mut batch = store.check(stamp(4), &mut parcel).unwrap();
+        for receipt in store.receipts().unwrap() {
+            batch.grade(&receipt).unwrap();
+        }
+        drop(store);
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "trial::grading::tests::closing_is_atomic_and_cells_are_append_only",
+            ])
+            .env("MFB_CLOSE_RUN", &dir.0)
+            .env("MFB_GRADE_CRASH", step)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(77));
+        let store = Grades::open(&dir.0, &plan).unwrap();
+        assert_eq!(store.cells(None).is_ok(), step == "closed");
+        assert_eq!(require_open(&dir.0, &store.run).is_ok(), step != "closed");
+        let rows = store.close(None).unwrap();
+        assert_eq!(store.close(None).unwrap()[0].digest(), rows[0].digest());
+        let db = store.database().unwrap();
+        assert!(db.execute("DELETE FROM cell", []).is_err());
+        assert!(db.execute("UPDATE cell SET digest=digest", []).is_err());
+        db.execute_batch("DROP TRIGGER cell_update; UPDATE cell SET selected=NULL;
+            CREATE TRIGGER cell_update BEFORE UPDATE ON cell BEGIN SELECT RAISE(ABORT,'append only'); END;").unwrap();
+        store.database().unwrap();
+        assert!(store.cells(None).is_err());
     }
 }

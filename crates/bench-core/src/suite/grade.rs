@@ -417,7 +417,14 @@ fn derive(
     let digest = objects.record(&checked.env.stamp, record.clone(), &parents, &blobs);
     objects.readable()?;
     Ok(Grade {
-        cell: CellRecord::graded(&checked.env.stamp, trial, &record, &digest)?,
+        cell: CellRecord::graded(
+            &checked.env.stamp,
+            run,
+            trial,
+            original.is_some(),
+            &record,
+            &digest,
+        )?,
         digest,
         record,
         objects: objects.with(checked.objects()),

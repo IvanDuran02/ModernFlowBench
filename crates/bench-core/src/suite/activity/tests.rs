@@ -1,0 +1,311 @@
+use super::*;
+use proptest::prelude::*;
+use serde_json::Value;
+
+fn examples() -> Vec<Value> {
+    serde_json::from_str(include_str!("examples.json")).unwrap()
+}
+
+fn attempt() -> Sha {
+    "a".repeat(64).try_into().unwrap()
+}
+
+fn record(case: &Value) -> Activity {
+    let seen = serde_json::from_value(case["observed"].clone()).unwrap();
+    let bytes = (!case["report"].is_null()).then(|| case["report"].to_string().into_bytes());
+    Activity::record(attempt(), seen, bytes.as_deref()).unwrap()
+}
+
+fn reopen(bytes: &[u8]) -> Result<Activity> {
+    Activity::reopen(bytes, &hash(bytes), &attempt(), &rules_digest())
+}
+
+fn measures(case: &Value) -> Value {
+    json!(record(case).summary())["checks"]["value"].take()
+}
+
+#[test]
+fn hand_calculated_timelines() {
+    for case in examples() {
+        let activity = record(&case);
+        let bytes = activity.bytes();
+        assert_eq!(case["activity_digest"], hash(&bytes));
+        let restored = reopen(&bytes).unwrap();
+        for item in [activity, restored] {
+            assert_eq!(json!(item.summary()), case["expected"], "{}", case["name"]);
+            assert_eq!(json!(item.observed()), case["observed"]);
+        }
+    }
+}
+
+#[test]
+fn commands_keep_only_recognized_words_and_exact_invocation_identity() {
+    let mut case = examples().remove(0);
+    let rows = &mut case["report"]["commands"];
+    rows[0]["steps"] = json!([["cargo", "testing", "private"]]);
+    rows[1]["steps"] = json!([["sh", "-c", "pytest"], ["cat", "private"]]);
+    rows[2]["steps"] = json!([["cargo", "test", "another-argument"]]);
+    rows[4]["cwd"] = json!("/another-folder");
+    let activity = record(&case);
+    let bytes = String::from_utf8(activity.bytes()).unwrap();
+    for text in ["private", "parcel", "another", "/work", "testing", "pytest"] {
+        assert!(!bytes.contains(text), "{text}");
+    }
+    let commands = activity.commands().unwrap();
+    assert_eq!(commands[0].group, Group::Unknown);
+    assert_eq!(commands[1].group, Group::OtherTools);
+    assert_eq!(commands[1].programs, [None, Some("cat".into())]);
+    assert_eq!(commands[2].programs, [Some("cargo test".into())]);
+    assert_ne!(commands[2].invocation, commands[5].invocation);
+    assert_ne!(commands[4].invocation, commands[5].invocation);
+    assert_eq!(measures(&case)["repeats"]["value"]["count"], 0);
+}
+
+#[test]
+fn invalid_or_forged_claims_cannot_change_observations() {
+    let case = examples().remove(0);
+    let observed = record(&case).observed().clone();
+    let baseline = Activity::record(attempt(), observed.clone(), None).unwrap();
+    let check = |bytes: &[u8], reason| {
+        let activity = Activity::record(attempt(), observed.clone(), Some(bytes)).unwrap();
+        assert_eq!(activity.commands(), Err(reason));
+        assert_eq!(activity.observed(), &observed);
+        assert_eq!(
+            json!(activity.summary().split),
+            json!(baseline.summary().split)
+        );
+        assert_eq!(reopen(&activity.bytes()).unwrap().commands(), Err(reason));
+    };
+    for (key, value) in [
+        ("invocation", json!(1)),
+        ("group", json!("checks")),
+        ("status", json!(0)),
+        ("start_ms", json!(45001)),
+        ("end_ms", json!(340001)),
+        ("cwd", json!("")),
+        ("start_ms", json!(0.1)),
+        ("start_state", json!(1_u64 << 53)),
+        ("steps", json!([])),
+        ("steps", json!([[]])),
+        ("steps", json!([["a\0b"]])),
+    ] {
+        let mut report = case["report"].clone();
+        report["commands"][0][key] = value;
+        check(report.to_string().as_bytes(), Reason::InvalidReport);
+    }
+    let mut forged = case["report"].clone();
+    forged["observed"] = json!({"duration_ms":1});
+    check(forged.to_string().as_bytes(), Reason::InvalidReport);
+    let mut missing = case["report"].clone();
+    missing["commands"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("end_ms");
+    check(missing.to_string().as_bytes(), Reason::InvalidReport);
+    let mut backward = case["report"].clone();
+    backward["commands"].as_array_mut().unwrap().swap(0, 1);
+    check(backward.to_string().as_bytes(), Reason::InvalidReport);
+    check(
+        br#"{"commands":[],"commands":[],"final_state":null}"#,
+        Reason::InvalidReport,
+    );
+    let mut big = case["report"].to_string().into_bytes();
+    big.resize(MAX_REPORT_BYTES + 1, b' ');
+    check(&big, Reason::Limit);
+    let row = case["report"]["commands"][0].clone();
+    let many = json!({"commands": vec![row;4097],"final_state":null});
+    check(many.to_string().as_bytes(), Reason::Limit);
+    let mut compound = case["report"].clone();
+    compound["commands"][0]["steps"] = json!(vec![["cat"]; 17]);
+    check(compound.to_string().as_bytes(), Reason::Limit);
+
+    // A well-formed lie can change the reported split, never the observations.
+    let mut lie = case.clone();
+    lie["report"]["commands"][0]["steps"] = json!([["pytest"]]);
+    let lied = record(&lie);
+    assert_eq!(lied.observed(), &observed);
+    assert_eq!(
+        lied.summary().between_calls_ms,
+        baseline.summary().between_calls_ms
+    );
+    assert_eq!(lied.summary().split.get().unwrap().checks_ms, 185000);
+}
+
+#[test]
+fn cutoff_requires_a_running_command_and_a_coordinator_stop() {
+    let mut case = examples().remove(2);
+    case["observed"]["value"]["cutoff_ms"] = json!(85);
+    assert_eq!(record(&case).commands().unwrap()[1].end_ms, 85);
+    case["report"]["commands"][1]["status"] = json!("passed");
+    assert_eq!(record(&case).commands(), Err(Reason::MissingEnd));
+    case["report"]["commands"][1]["status"] = json!("running");
+    case["observed"]["value"]["cutoff_ms"] = json!(null);
+    assert_eq!(record(&case).commands(), Err(Reason::MissingEnd));
+    case["observed"]["value"]["cutoff_ms"] = json!(49);
+    assert_eq!(record(&case).commands(), Err(Reason::InvalidReport));
+}
+
+#[test]
+fn inconsistent_coordinator_evidence_is_refused() {
+    let case = examples().remove(1);
+    let mut seen = record(&case).observed().get().unwrap().clone();
+    seen.duration_ms = 10000;
+    seen.file_states = (0..=10000).map(|ms| (ms, Reading::known(ms))).collect();
+    assert!(Activity::record(attempt(), Reading::known(seen), None).is_err());
+    for (key, value) in [
+        ("duration_ms", json!(1_u64 << 53)),
+        ("cutoff_ms", json!(60)),
+        ("cutoff_ms", json!(101)),
+        ("pauses", json!([[1, 6], [5, 8]])),
+        ("model", json!([[5, 4]])),
+        ("model", json!([[90, 101]])),
+        ("between_calls", json!([[9, 40]])),
+        ("model", json!(vec![[0, 0]; 10001])),
+        ("cpu_ms", json!({"value": 1_u64 << 53, "reason":null})),
+        ("cpu_ms", json!({"value":null,"reason":null})),
+        (
+            "peak_memory_bytes",
+            json!({"value":0,"reason":"unavailable"}),
+        ),
+        (
+            "file_states",
+            json!([[1,{"value":3,"reason":null}],[1,{"value":2,"reason":null}]]),
+        ),
+        ("file_states", json!([[101,{"value":2,"reason":null}]])),
+    ] {
+        let mut observed = case["observed"].clone();
+        observed["value"][key] = value;
+        assert!(
+            Activity::record(attempt(), serde_json::from_value(observed).unwrap(), None).is_err(),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn replay_checks_all_three_pins_and_the_exact_format() {
+    let bytes = record(&examples()[0]).bytes();
+    let wrong = "b".repeat(64);
+    let rules = rules_digest();
+    let digest = hash(&bytes);
+    for (pin, id, policy) in [
+        (&wrong, &*attempt(), &rules),
+        (&digest, &*wrong, &rules),
+        (&digest, &*attempt(), &wrong),
+    ] {
+        assert!(Activity::reopen(&bytes, pin, id, policy).is_err());
+    }
+    let mut padded = bytes.clone();
+    padded.push(b' ');
+    assert!(reopen(&padded).is_err());
+    for (key, value) in [
+        ("/format", json!("activity-2")),
+        ("/activity_rules_digest", json!(wrong)),
+        ("/observed/value/pauses", json!([[10, 5]])),
+        ("/reported/reason", json!("not_reported")),
+        ("/reported/value/commands/0/programs", json!(["private"])),
+        ("/reported/value/commands/0/group", json!("checks")),
+        ("/reported/value/commands/0/end_ms", json!(340001)),
+        ("/reported/value/commands/0/invocation", json!(0)),
+        ("/reported/value/commands/5/invocation", json!(1)),
+    ] {
+        let mut doc: Value = serde_json::from_slice(&bytes).unwrap();
+        *doc.pointer_mut(key).unwrap() = value;
+        let changed = doc.to_string();
+        assert!(reopen(changed.as_bytes()).is_err(), "{key}");
+        if key == "/activity_rules_digest" {
+            assert!(
+                Activity::reopen(
+                    changed.as_bytes(),
+                    &hash(changed.as_bytes()),
+                    &attempt(),
+                    &wrong
+                )
+                .is_err()
+            );
+        }
+    }
+    let absent = Reading::missing(Reason::NotApplicable);
+    let old = Activity::record(attempt(), absent, Some(&bytes)).unwrap();
+    assert_eq!(
+        reopen(&old.bytes()).unwrap().commands(),
+        Err(Reason::NotApplicable)
+    );
+}
+
+#[test]
+fn state_comparisons_require_matching_sources_and_compare_the_finish() {
+    let mut case = examples().remove(0);
+    case["report"]["commands"][4]["start_state"] = json!(3);
+    case["report"]["commands"][5]["status"] = json!("failed");
+    assert_eq!(measures(&case)["repeats"]["value"]["count"], 1);
+    assert_eq!(measures(&case)["final_version"]["value"], "failed");
+    case["report"]["commands"][4]["end_state"] = json!(null);
+    case["report"]["final_state"] = json!(null);
+    assert_eq!(measures(&case)["repeats"]["reason"], "missing_state");
+    assert_eq!(measures(&case)["final_version"]["reason"], "missing_state");
+    case["observed"]["value"]["file_states"] = json!([
+        [250000,{"value":2,"reason":null}], [340000,{"value":null,"reason":"limit"}]
+    ]);
+    assert_eq!(measures(&case)["repeats"]["reason"], "different_sources");
+    assert_eq!(measures(&case)["final_version"]["reason"], "limit");
+}
+
+#[test]
+fn concurrent_repeats_cost_their_union_and_ties_have_no_last_verdict() {
+    let mut overlapping = examples().remove(0);
+    overlapping["report"]["commands"][5]["start_ms"] = json!(240000);
+    assert_eq!(measures(&overlapping)["repeats"]["value"]["count"], 0);
+
+    let mut case = examples().remove(0);
+    let mut parallel = case["report"]["commands"][5].clone();
+    parallel["start_ms"] = json!(270000);
+    parallel["status"] = json!("failed");
+    case["report"]["commands"]
+        .as_array_mut()
+        .unwrap()
+        .push(parallel);
+    assert_eq!(
+        measures(&case)["repeats"]["value"],
+        json!({"count":2,"ms":60000})
+    );
+    assert_eq!(
+        measures(&case)["final_version"]["reason"],
+        "ambiguous_order"
+    );
+    case["report"]["commands"][6]["end_ms"] = json!(300000);
+    assert_eq!(measures(&case)["final_version"]["value"], "passed");
+    case["observed"]["value"]["pauses"] = json!([[0, 340000]]);
+    assert_eq!(measures(&case)["share"]["reason"], "no_active_time");
+}
+
+#[test]
+fn sub_millisecond_checks_are_not_their_own_repeat() {
+    let mut case = examples().remove(0);
+    case["report"]["commands"][2]["end_ms"] = json!(95000);
+    assert_eq!(measures(&case)["repeats"]["value"]["count"], 1);
+    case["report"]["commands"][4]["end_ms"] = json!(190000);
+    case["report"]["commands"][5]["start_ms"] = json!(190000);
+    assert_eq!(measures(&case)["repeats"]["reason"], "ambiguous_order");
+}
+
+proptest! {
+    #[test]
+    fn each_millisecond_has_one_owner(spans in prop::collection::vec((0_u64..101,0_u64..101,0_usize..4),0..30)) {
+        let mut case = examples().remove(1);
+        let mut rows = Vec::new();
+        for (a,b,i) in spans {
+            let mut row = case["report"]["commands"][[0_usize,1,2,4][i]].clone();
+            row["start_ms"] = json!(a.min(b));
+            row["end_ms"] = json!(a.max(b));
+            rows.push(row);
+        }
+        rows.sort_by_key(|c| c["start_ms"].as_u64());
+        case["report"]["commands"] = json!(rows);
+        let summary = record(&case).summary();
+        prop_assert!(summary.checks.get().is_ok());
+        let times = json!(summary.split.get().unwrap());
+        let total = times.as_object().unwrap().values().map(|n|n.as_u64().unwrap()).sum::<u64>();
+        prop_assert_eq!(total,100);
+    }
+}

@@ -4,14 +4,18 @@ use super::{Error, Installation, Recipe, Result};
 use std::{fs, path::Path, process::Command};
 
 const TARGET: &str = "lib/rustlib/x86_64-unknown-linux-gnu";
-const GCC: &str = "/usr/bin/gcc";
 
-/// Edit the returned arguments before proposing the build.
-#[must_use]
-pub fn library(name: &str) -> Recipe {
-    // The default "cc" can point outside /usr through /etc/alternatives.
-    // Keep GCC at its own path so it can find its support files.
-    let linker = format!(r#"target.x86_64-unknown-linux-gnu.linker="{GCC}""#);
+/// Resolve the installed tools and fill in an editable recipe together.
+/// The trusted controller supplies the absolute sysroot outside the checkout.
+pub fn library(root: &Path, name: &str) -> Result<(Recipe, Installation)> {
+    with_support(root, name, Path::new("/usr"), gcc_support)
+}
+
+pub(super) fn recipe(name: &str, compiler: &str) -> Recipe {
+    let linker = format!(
+        "target.x86_64-unknown-linux-gnu.linker={}",
+        serde_json::json!(compiler)
+    );
     let argv = [
         "/tools/bin/cargo",
         "build",
@@ -35,15 +39,12 @@ pub fn library(name: &str) -> Recipe {
     }
 }
 
-/// The trusted controller supplies the absolute sysroot outside the checkout.
-pub fn installed(root: &Path) -> Result<Installation> {
-    with_support(root, gcc_support)
-}
-
 pub(super) fn with_support(
     root: &Path,
-    locate: fn(&str) -> Result<String>,
-) -> Result<Installation> {
+    library_name: &str,
+    usr: &Path,
+    locate: fn(&str, &str) -> Result<String>,
+) -> Result<(Recipe, Installation)> {
     if !root.is_absolute() {
         return Err(Error::Tool("Rust sysroot".into()));
     }
@@ -71,7 +72,15 @@ pub(super) fn with_support(
             tools.0.insert(format!("/tools/{dir}/{name}"), file.path());
         }
     }
-    for path in [GCC, "/usr/bin/ld", "/usr/bin/as"] {
+    // cc may go through /etc/alternatives. Resolve the whole chain on
+    // the host, then use the real file under the sandbox's read-only /usr.
+    // Moving GCC to another prefix can hide its support files.
+    let missing = || Error::Tool("/usr/bin/cc".into());
+    let file = usr.join("bin/cc").canonicalize().map_err(|_| missing())?;
+    let relative = file.strip_prefix(usr).map_err(|_| missing())?;
+    let compiler = Path::new("/usr").join(relative);
+    let compiler = compiler.to_str().ok_or_else(missing)?;
+    for path in [compiler, "/usr/bin/ld", "/usr/bin/as"] {
         tools.host(path);
     }
     for name in [
@@ -82,18 +91,18 @@ pub(super) fn with_support(
         "libgcc_s.so",
         "liblto_plugin.so",
     ] {
-        tools.host(&locate(name)?);
+        tools.host(&locate(compiler, name)?);
     }
-    Ok(tools)
+    Ok((recipe(library_name, compiler), tools))
 }
 
-fn gcc_support(name: &str) -> Result<String> {
+fn gcc_support(compiler: &str, name: &str) -> Result<String> {
     let option = if name == "collect2" {
         "prog-name"
     } else {
         "file-name"
     };
-    let found = Command::new(GCC)
+    let found = Command::new(compiler)
         .arg(format!("-print-{option}={name}"))
         .env_clear()
         .current_dir("/")

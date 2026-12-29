@@ -21,7 +21,9 @@ fn main() {
     assert_eq!(std::env::current_dir().unwrap(), std::path::Path::new("/work"));
     assert!(std::fs::write("/work/probe", "no").is_err());
     assert!(!std::path::Path::new("/home").exists());
-    assert_eq!(std::env::var("RUSTC_LINKER").unwrap(), "/usr/bin/gcc");
+    let linker = std::path::PathBuf::from(std::env::var("RUSTC_LINKER").unwrap());
+    assert!(linker.is_file() && linker.starts_with("/usr"));
+    assert_eq!(linker.canonicalize().unwrap(), linker);
     for line in std::fs::read_to_string("/proc/net/dev").unwrap().lines().skip(2) {
         assert_eq!(line.split_once(':').unwrap().0.trim(), "lo");
     }
@@ -67,11 +69,11 @@ fn program(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn required_pins(record: &Record) {
+fn required_pins(record: &Record, compiler: &str) {
     for name in [
         "/tools/bin/cargo",
         "/tools/bin/rustc",
-        "/usr/bin/gcc",
+        compiler,
         "/usr/bin/ld",
         "/usr/bin/as",
         "/usr/bin/bwrap",
@@ -107,39 +109,50 @@ fn required_pins(record: &Record) {
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn rust_pins_include_a_linker_without_system_alternatives() {
+    use std::os::unix::fs::symlink;
+    const COMPILER: &str = "/usr/bin/x86_64-linux-gnu-gcc-15";
     let dir = Scratch::new();
     let root = dir.0.join("rust");
     let target = root.join("lib/rustlib/x86_64-unknown-linux-gnu");
     fs::create_dir_all(target.join("lib")).unwrap();
     fs::create_dir_all(target.join("bin/gcc-ld")).unwrap();
-    let mut installation =
-        rust::with_support(&root, |name| Ok(format!("/usr/lib/gcc/{name}"))).unwrap();
-    assert_eq!(installation.0["/usr/bin/gcc"], Path::new("/usr/bin/gcc"));
-    // Model an installed /usr whose cc needs the unmounted /etc. Exercise
-    // the actual pinning and linker selection on synthetic files only.
+    let usr = dir.0.canonicalize().unwrap().join("usr");
+    let bin = usr.join("bin");
+    let alternatives = dir.0.join("etc/alternatives");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&alternatives).unwrap();
+    symlink("../../etc/alternatives/cc", bin.join("cc")).unwrap();
+    let resolve = || {
+        rust::with_support(&root, "units", &usr, |compiler, name| {
+            assert_eq!(compiler, COMPILER);
+            Ok(format!("/usr/lib/gcc/{name}"))
+        })
+    };
+    // A final file outside the sandbox's /usr cannot be the linker.
+    program(&alternatives.join("cc"));
+    assert_eq!(resolve().err(), Some(Error::Tool("/usr/bin/cc".into())));
+    fs::remove_file(alternatives.join("cc")).unwrap();
+    symlink("../../usr/bin/gcc", alternatives.join("cc")).unwrap();
+    symlink("x86_64-linux-gnu-gcc-15", bin.join("gcc")).unwrap();
+    program(&bin.join("x86_64-linux-gnu-gcc-15"));
+    let (recipe, mut installation) = resolve().unwrap();
+    assert_eq!(installation.0[COMPILER], Path::new(COMPILER));
+    fs::remove_file(alternatives.join("cc")).unwrap();
+    assert!(!bin.join("cc").exists());
+    // Pin the returned selection using only the synthetic /usr.
     for path in installation.0.values_mut() {
         if let Ok(relative) = path.strip_prefix("/usr") {
-            *path = dir.0.join("usr").join(relative);
+            *path = usr.join(relative);
         }
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         program(path);
     }
-    let alias = dir.0.join("usr/bin/cc");
-    std::os::unix::fs::symlink("../../etc/alternatives/cc", &alias).unwrap();
-    assert!(!alias.exists());
-    let proposal = Proposal::new(
-        b"inventory",
-        project(),
-        &[],
-        rust::library("units"),
-        installation,
-    )
-    .unwrap();
-    required_pins(proposal.review());
+    let proposal = Proposal::new(b"inventory", project(), &[], recipe, installation).unwrap();
+    required_pins(proposal.review(), COMPILER);
     assert!(proposal.review().recipe.argv.windows(2).any(|args| {
         args == [
             "--config",
-            r#"target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc""#,
+            r#"target.x86_64-unknown-linux-gnu.linker="/usr/bin/x86_64-linux-gnu-gcc-15""#,
         ]
     }));
 }
@@ -191,8 +204,16 @@ fn approval_binds_manifest_and_driver_contents() {
     let dir = Scratch::new();
     let path = dir.0.join("tool");
     program(&path);
-    let make =
-        |bytes| Proposal::new(bytes, project(), &[], rust::library("units"), fake(&path)).unwrap();
+    let make = |bytes| {
+        Proposal::new(
+            bytes,
+            project(),
+            &[],
+            rust::recipe("units", "/usr/bin/gcc"),
+            fake(&path),
+        )
+        .unwrap()
+    };
     let proposal = make(b"inventory");
     let record = proposal.review();
     assert_eq!(
@@ -232,7 +253,7 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
             fake(&path),
         )
     };
-    let recipe = rust::library("units");
+    let recipe = rust::recipe("units", "/usr/bin/gcc");
     assert_eq!(
         recipe.argv,
         [
@@ -302,16 +323,12 @@ fn rust_library() {
     let cargo = std::env::var_os("CARGO").expect("installed Cargo");
     let root = Path::new(&cargo).parent().unwrap().parent().unwrap();
     let start = Instant::now();
-    let proposal = Proposal::new(
-        b"fixture",
-        project(),
-        &["Cargo.lock".into()],
-        rust::library("units"),
-        rust::installed(root).unwrap(),
-    )
-    .unwrap();
+    let (recipe, tools) = rust::library(root, "units").unwrap();
+    let proposal =
+        Proposal::new(b"fixture", project(), &["Cargo.lock".into()], recipe, tools).unwrap();
     let elapsed = start.elapsed();
-    required_pins(proposal.review());
+    let compiler = fs::canonicalize("/usr/bin/cc").unwrap();
+    required_pins(proposal.review(), compiler.to_str().unwrap());
     let pins = &proposal.review().tools;
     let bytes: u64 = pins.values().map(|tool| tool.bytes).sum();
     let repeat = Instant::now();
@@ -332,12 +349,13 @@ fn rust_library() {
     );
     let mut missing = project().files().clone();
     missing.remove("README.md");
+    let (recipe, tools) = rust::library(root, "units").unwrap();
     let without_readme = Proposal::new(
         b"without README",
         Tree::new(missing).unwrap(),
         &["Cargo.lock".into()],
-        rust::library("units"),
-        rust::installed(root).unwrap(),
+        recipe,
+        tools,
     )
     .unwrap();
     let confirm = without_readme.review().digest();
@@ -410,7 +428,7 @@ fn fresh_builds_disagree_or_lose_the_tool() {
             b"inventory",
             project(),
             &["Cargo.lock".into()],
-            rust::library("units"),
+            rust::recipe("units", "/usr/bin/gcc"),
             fake(&path),
         )
         .unwrap();
@@ -421,7 +439,7 @@ fn fresh_builds_disagree_or_lose_the_tool() {
         let mut count = 0;
         let result = proposal.build_with(&confirmed, &store, capacity(), |_, source, recipe| {
             count += 1;
-            assert_eq!(recipe, &rust::library("units"));
+            assert_eq!(recipe, &rust::recipe("units", "/usr/bin/gcc"));
             assert_eq!(
                 fs::read_to_string(source.join("README.md")).unwrap(),
                 "Apply seven points per unit."
@@ -452,7 +470,7 @@ fn fresh_builds_disagree_or_lose_the_tool() {
 
 #[test]
 fn preparation_requires_the_service_and_one_artifact() {
-    let recipe = rust::library("units");
+    let recipe = rust::recipe("units", "/usr/bin/gcc");
     let hash = "a".repeat(64);
     for (text, error) in [
         ("failed", Error::Build),

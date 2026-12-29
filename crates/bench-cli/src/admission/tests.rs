@@ -22,7 +22,7 @@ fn write(root: &Path, key: &str, value: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, value).unwrap();
 }
-fn group(root: &Path, key: &str, value: &str) {
+pub(crate) fn group(root: &Path, key: &str, value: &str) {
     write(root, &format!("{GROUPS}{PARENT}/{key}"), value);
 }
 fn fake(dir: &Path) -> Computer {
@@ -64,6 +64,18 @@ fn files() -> Scratch {
     }
     dir
 }
+pub(crate) fn pending_handoff() -> (Scratch, Controller, Id) {
+    let dir = setup();
+    let a = open(&dir.0);
+    let job = memory_job(&dir.0, 1);
+    a.reserve(&job).unwrap();
+    waiting(&a, job.attempt);
+    a.start(job.attempt).unwrap();
+    group(&dir.0, "memory.max", "115");
+    group(&dir.0, "memory.current", "85");
+    (dir, a, job.attempt)
+}
+
 fn waiting(a: &Controller, id: Id) {
     a.prepare(id, JOB).unwrap();
     group(&a.dir, "one/cgroup.events", "populated 1");
@@ -515,7 +527,7 @@ fn start_rechecks_headroom_and_requires_disjoint_populated_groups() {
 
 thread_local! {
     static DELAY: Cell<Option<(bool, i64)>> = const { Cell::new(None) };
-    static HOOK: Cell<Option<fn(&Controller)>> = const { Cell::new(None) };
+    pub(crate) static HOOK: Cell<Option<fn(&Controller)>> = const { Cell::new(None) };
 }
 pub fn delay(owner: &Controller, after: bool) {
     if let Some((phase, now)) = DELAY.get()
@@ -1619,7 +1631,10 @@ fn only_the_recorded_pool_and_group_can_prove_a_return() {
     owner.reserve(&claim).unwrap();
     assert_eq!(owner.verify_returned(pool, &[id]), Err(Running));
     assert!(owner.binding(pool, id, "one").unwrap().is_none());
+    let db = owner.db().unwrap();
+    let before = owner.measure(&db).unwrap();
     owner.stage(id, b"pin").unwrap();
+    assert_eq!(before.assess(&db, 10, Check::Pressure), Err(Busy));
     waiting(&owner, id);
     assert_eq!(
         owner.binding(pool, id, "elsewhere/one").unwrap_err(),
@@ -1629,11 +1644,13 @@ fn only_the_recorded_pool_and_group_can_prove_a_return() {
     let (job, file) = owner.binding(pool, id, "one").unwrap().unwrap();
     assert_eq!(job, JOB);
     assert!(storage::is_at(&file, &dir.0.join(staging::name(id))));
+    let published = owner.measure(&db).unwrap();
     owner
         .db()
         .unwrap()
         .execute("INSERT INTO removing VALUES(?)", [id.0])
         .unwrap();
+    assert_eq!(published.assess(&db, 10, Check::Pressure), Err(Busy));
     assert_eq!(owner.binding(pool, id, "one").unwrap_err(), Ownership);
     group(&dir.0, "one/cgroup.events", "populated 0");
     owner.release(id).unwrap();

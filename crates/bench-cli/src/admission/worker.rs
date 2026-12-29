@@ -262,7 +262,7 @@ impl Controller {
         fresh(|| self.observe(attempt, pending))
     }
 
-    fn observe(&self, attempt: Id, pending: bool) -> Result<Capture> {
+    pub(crate) fn observe(&self, attempt: Id, pending: bool) -> Result<Capture> {
         let mut db = self.db()?;
         let mut recovered = false;
         loop {

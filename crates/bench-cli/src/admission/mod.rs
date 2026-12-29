@@ -234,10 +234,14 @@ pub struct Controller {
 // can miss every gap until the reading expires, even during the opening
 // checks. Keep the five seconds of total sleep in one-millisecond steps.
 fn retry_lock(previous: i32) -> bool {
+    retry_lock_with(previous, std::thread::sleep)
+}
+
+fn retry_lock_with(previous: i32, sleep: impl FnOnce(std::time::Duration)) -> bool {
     if previous >= 5000 {
         return false;
     }
-    std::thread::sleep(std::time::Duration::from_millis(1));
+    sleep(std::time::Duration::from_millis(1));
     true
 }
 

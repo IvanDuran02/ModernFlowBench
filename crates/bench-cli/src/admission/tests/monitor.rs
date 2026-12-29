@@ -7,21 +7,14 @@ fn report_during_every_read(owner: &Controller) {
 
 #[test]
 fn running_jobs_survive_competing_pressure_reports() {
-    let dir = setup();
-    let a = open(&dir.0);
-    let job = memory_job(&dir.0, 1);
-    a.reserve(&job).unwrap();
-    waiting(&a, job.attempt);
-    a.start(job.attempt).unwrap();
-    group(&dir.0, "memory.max", "115");
-    group(&dir.0, "memory.current", "85");
+    let (dir, a, attempt) = pending_handoff();
     // Every time the monitor samples the pool another controller wins.
     HOOK.set(Some(report_during_every_read));
-    assert_eq!(a.monitor(job.attempt, false), Ok(Capture::Suppress));
+    assert_eq!(a.monitor(attempt, false), Ok(Capture::Suppress));
     assert_eq!(revision(&a.db().unwrap()).unwrap().pressure, 1);
     // Even a repeated emergency must still reach the newest job.
     group(&dir.0, "memory.current", "106");
-    assert_eq!(a.monitor(job.attempt, false), Err(Error::Interrupted));
+    assert_eq!(a.monitor(attempt, false), Err(Error::Interrupted));
     HOOK.take();
 }
 
@@ -76,10 +69,11 @@ fn a_monitor_remeasures_if_the_emergency_changed() {
 fn shedding_checks_again_after_recovering_a_lost_job() {
     let dir = setup();
     let a = open(&dir.0);
-    let old = memory_job(&dir.0, 1);
-    a.reserve(&old).unwrap();
-    let new = memory_job(&dir.0, 2);
-    open(&dir.0).reserve(&new).unwrap();
+    let lost = open(&dir.0);
+    lost.reserve(&memory_job(&dir.0, 1)).unwrap();
+    let newest = memory_job(&dir.0, 2);
+    a.reserve(&newest).unwrap();
+    drop(lost);
     group(&dir.0, "memory.max", "115");
     group(&dir.0, "memory.current", "106");
     HOOK.set(Some(|_| {
@@ -95,7 +89,23 @@ fn shedding_checks_again_after_recovering_a_lost_job() {
             group(&a.dir, "memory.current", "0");
         }));
     }));
-    assert_eq!(a.monitor(old.attempt, false), Ok(Capture::Keep));
+    // Even the newest job survives if recovery ends the emergency.
+    assert_eq!(a.monitor(newest.attempt, false), Ok(Capture::Keep));
+}
+
+#[test]
+fn a_slow_handoff_commit_requires_another_reading() {
+    for after in [false, true] {
+        let dir = setup();
+        let owner = open(&dir.0);
+        let mut job = memory_job(&dir.0, 1);
+        job.deadline_boot_ms = 5000;
+        owner.reserve(&job).unwrap();
+        DELAY.set(Some((after, 1201)));
+        assert_eq!(owner.observe(job.attempt, true), Err(Busy));
+        group(&dir.0, "memory.max", "9");
+        assert_eq!(owner.observe(job.attempt, true), Err(Error::Interrupted));
+    }
 }
 
 #[test]
@@ -204,7 +214,10 @@ fn pool_connections_use_bounded_short_lock_retries() {
         .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
         .unwrap();
     assert_eq!(timeout, 0);
-    assert!(retry_lock(0));
+    assert!(retry_lock_with(0, |d| assert_eq!(
+        d,
+        std::time::Duration::from_millis(1)
+    )));
     assert!(retry_lock(4999));
     assert!(!retry_lock(5000));
 }

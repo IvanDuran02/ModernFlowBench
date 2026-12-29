@@ -137,6 +137,8 @@ cargo test --locked --release -p modernflowbench --lib admission::worker::tests:
 
 ## Evidence and limits
 
+Two problems are known. On systems where `/bin/sh` is Dash, such as Ubuntu, recovery cannot stop a pooled worker that outlived its coordinator ([#36](https://github.com/IvanDuran02/ModernFlowBench/issues/36)). On any system, the probe job of the resource lab can be lost after one of its processes runs out of memory ([#37](https://github.com/IvanDuran02/ModernFlowBench/issues/37)).
+
 On one shared Linux host, three fresh release runs each drained four simultaneous streams of 512 MiB without line breaks. The mutation suite was running at the time. Elapsed time includes launch and cleanup. Controller peak RSS comes from `/proc/self/status` (`VmHWM`). Each worker group’s `memory.peak` includes its helpers. These measurements describe this lab only.
 
 | Run | Total bytes | Seconds | Controller peak KiB | Worker group peak range in bytes |

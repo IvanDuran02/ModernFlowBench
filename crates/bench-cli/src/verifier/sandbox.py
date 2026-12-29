@@ -39,7 +39,7 @@ def sandbox(command, files, stdin, seconds, limit, scratch, database=None):
         "--unshare-user", "--disable-userns", "--clearenv", "--setenv", "PATH", "/usr/bin",
         "--setenv", "TMPDIR", "/work", "--ro-bind", "/usr", "/usr",
         "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-        "--symlink", "usr/lib", "/lib64", "--dev-bind", "/dev/null", "/dev/null",
+        "--symlink", "usr/lib64", "/lib64", "--dev-bind", "/dev/null", "/dev/null",
         "--size", str(scratch), "--tmpfs", "/work",
     ]
     if command[0] == "/parcel":

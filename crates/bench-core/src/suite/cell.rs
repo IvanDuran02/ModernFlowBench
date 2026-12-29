@@ -17,6 +17,8 @@ struct Source {
     grade: String,
     driver: String,
     exploratory: bool,
+    paused_ms: Option<u64>,
+    pause_reason: Option<&'static str>,
 }
 
 impl CellRecord {
@@ -29,6 +31,21 @@ impl CellRecord {
     #[must_use]
     pub fn selected(&self) -> Option<&str> {
         self.source.as_ref().map(|source| source.grade.as_str())
+    }
+
+    /// Part of the frozen duration spent paused. Replayed from the trial.
+    #[must_use]
+    pub fn paused_ms(&self) -> Option<u64> {
+        self.source.as_ref()?.paused_ms
+    }
+
+    /// Why the pause total is unknown or does not apply.
+    #[must_use]
+    pub fn pause_reason(&self) -> Option<&'static str> {
+        match &self.source {
+            Some(source) => source.pause_reason,
+            None => Some("not_applicable"),
+        }
     }
 
     #[must_use]
@@ -78,6 +95,8 @@ impl CellRecord {
                 .ok_or(Refusal::Mismatch)?
                 .into(),
             exploratory,
+            paused_ms: trial.report().paused_ms,
+            pause_reason: trial.report().pause_reason(),
         });
         Ok(cell)
     }

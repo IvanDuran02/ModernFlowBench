@@ -513,7 +513,7 @@ fn abrupt_exit_reconciles_twice_without_replay() {
     let t = terms();
     let req = request(t, 1, 50);
     // A separate test process exits without unwinding, leaving the directory
-    // lock and the SQLite handle to the OS. No test hooks in the writer.
+    // lock and the SQLite handle to the OS.
     if let Some(dir) = std::env::var_os("MFB_TEST_BROKER_CHILD") {
         let b = Broker::create(Path::new(&dir), id(0)).unwrap();
         login(&b, t);
@@ -525,6 +525,12 @@ fn abrupt_exit_reconciles_twice_without_replay() {
                 b.infer(&lease, req, Simulated::Lost { units: 25 }),
                 Err(Error::Uncertain)
             ),
+            "before_reply" => {
+                b.state().unwrap().provider.before_reply =
+                    Some(Box::new(|| std::process::exit(73)));
+                b.infer(&lease, req, demand(1, 25)).unwrap();
+                panic!("provider returned");
+            }
             "settled" => {
                 b.infer(&lease, req, demand(1, 25)).unwrap();
             }
@@ -532,7 +538,7 @@ fn abrupt_exit_reconciles_twice_without_replay() {
         }
         std::process::exit(73);
     }
-    for stage in ["reserved", "intent", "sent", "settled"] {
+    for stage in ["reserved", "intent", "sent", "before_reply", "settled"] {
         let dir = Scratch::new();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -565,7 +571,7 @@ fn abrupt_exit_reconciles_twice_without_replay() {
         }
         let b = Broker::resume(&dir.0, id(0)).unwrap();
         login(&b, t);
-        if matches!(stage, "sent" | "intent") {
+        if matches!(stage, "sent" | "intent" | "before_reply") {
             b.reconcile(evidence(req, 1, Charge::Billed(25))).unwrap();
         }
         if stage != "reserved" {
@@ -933,7 +939,7 @@ fn issuer_caps_each_call_even_when_all_replies_are_lost() {
             Err(Error::Exhausted)
         );
         assert_eq!(b.calls(), Ok(8));
-        assert_eq!(b.state().unwrap().provider.consumed, 8);
+        assert_eq!(*b.state().unwrap().provider.consumed.lock().unwrap(), 8);
         let entries = b.journal(None).unwrap();
         assert_eq!(entries.len(), 8);
         assert!(
@@ -951,7 +957,7 @@ fn issuer_caps_each_call_even_when_all_replies_are_lost() {
             b.reconcile(evidence(request(t, 1, 1), 1, disputed)),
             Err(Error::Quarantined)
         );
-        assert_eq!(b.state().unwrap().provider.consumed, 8);
+        assert_eq!(*b.state().unwrap().provider.consumed.lock().unwrap(), 8);
     }
 }
 
@@ -1149,3 +1155,4 @@ fn only_like_units_can_exceed_a_request_cap() {
 }
 
 mod adapters;
+pub(crate) mod concurrent;

@@ -702,6 +702,16 @@ fn marked(what: &str) -> (End, String) {
     (End::Interrupted, detail)
 }
 
+impl broker::CallMonitor for Talk<'_> {
+    fn allowed(&self) -> bool {
+        self.valid().is_ok()
+    }
+
+    fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
+        self.watch.during(reply)
+    }
+}
+
 impl Talk<'_> {
     /// Returns the answer of the worker, or why there is none.
     fn run(&mut self, task: &[u8], inference: Option<&mut Inference<'_>>) -> Ended<String> {
@@ -784,8 +794,7 @@ impl Talk<'_> {
         journal::operation(self.db, self.session, &operation.hex())
             .map_err(|error| (End::Interrupted, format!("{error:?}")))?;
         // Both journals can take time as well, so the broker asks once more.
-        let valid = || self.valid().is_ok();
-        let result = to.broker.infer_while(&to.lease, request, simulated, &valid);
+        let result = to.broker.infer_while(&to.lease, request, simulated, self);
         let Err(error) = result else {
             return match self.plan.leaks(text.as_bytes()) {
                 true => Err(marked("reply")),

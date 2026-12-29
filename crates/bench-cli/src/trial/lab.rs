@@ -1444,7 +1444,7 @@ time.sleep(2)
             let pair = rows
                 .entry(arm.clone())
                 .or_insert_with(|| [Vec::new(), Vec::new()]);
-            pair[recording as usize].push((ms, elapsed));
+            pair[recording as usize].push(ms);
             if recording {
                 let activity = runner
                     .activity(&runner.receipts().unwrap()[index])
@@ -1478,12 +1478,18 @@ time.sleep(2)
         }
     }
     assert_eq!(rows.len(), 3);
-    for (arm, [mut off, mut on]) in rows {
-        off.sort_unstable();
-        on.sort_unstable();
+    for (arm, [off, on]) in rows {
         assert_eq!((off.len(), on.len()), (5, 5));
-        let change = 100. * (on[2].0 as f64 / off[2].0 as f64 - 1.);
-        println!("{arm} median duration change {change:.3}%");
+        // Compare adjacent runs before taking the median. If the host
+        // speeds up halfway through, sorting each mode loses the pairing.
+        let mut changes: Vec<_> = on
+            .into_iter()
+            .zip(off)
+            .map(|(on, off)| 100. * (on as f64 / off as f64 - 1.))
+            .collect();
+        changes.sort_unstable_by(f64::total_cmp);
+        let change = changes[2];
+        println!("{arm} median paired duration change {change:.3}%");
         assert!(change < 1.);
     }
 }

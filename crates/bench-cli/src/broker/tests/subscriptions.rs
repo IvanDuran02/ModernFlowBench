@@ -989,3 +989,78 @@ fn a_reused_refusal_receipt_is_quarantined() {
         [DisputeReason::ReusedReceipt]
     );
 }
+
+#[test]
+fn both_legacy_launch_checks_refuse_a_declared_lease() {
+    let p = plan();
+    let (_dir, b, lease) = start_plan(p);
+    assert_eq!(b.validate_lease(&lease), Ok(()));
+    assert_eq!(b.validate_new_lease(&lease, 1, 101), Err(Error::Denied));
+    assert_eq!(b.handoff_deadline(&lease, 1), Err(Error::Denied));
+
+    let peer = b.reserve_subscription(p, id(12)).unwrap();
+    assert_eq!(
+        b.infer(&peer, call(&peer, 1), rate(Some(10_100))),
+        Err(Error::RateLimit)
+    );
+    assert_eq!(b.validate_lease(&lease), Err(Error::RateLimit));
+    assert_eq!(b.handoff_deadline(&lease, 1), Err(Error::Denied));
+}
+
+#[test]
+fn handoff_cannot_skip_a_plan_or_window_stop_behind_a_throttle() {
+    let t = Terms {
+        scope: Scope {
+            route: plan().route,
+            ..terms().scope
+        },
+        allowance: 10,
+        ..terms()
+    };
+    let (_dir, b) = start(t);
+    let unused = reserve(&b, t).unwrap();
+    let peer = reserve(
+        &b,
+        Terms {
+            scope: Scope {
+                attempt: id(35),
+                ..t.scope
+            },
+            ..t
+        },
+    )
+    .unwrap();
+    let pause = Simulated::Throttled {
+        retry_at_boot_ms: 140,
+    };
+    assert_eq!(
+        b.infer(&peer, call(&peer, 1), pause),
+        Err(Error::Throttled(140))
+    );
+    assert_eq!(
+        b.validate_new_lease(&unused, 1, 101),
+        Err(Error::Throttled(140))
+    );
+    assert_eq!(b.handoff_deadline(&unused, 1), Ok(150));
+
+    // Only declared plans can write rate stops. Present one on this test
+    // connection to isolate the legacy handoff check for the same plan.
+    let execute = |sql| b.state().unwrap().store.db.execute_batch(sql).unwrap();
+    execute(
+        "CREATE TEMP VIEW rate_stop AS
+             SELECT account_pool,plan_digest FROM pause CROSS JOIN plan_binding",
+    );
+    assert_eq!(b.handoff_deadline(&unused, 1), Err(Error::RateLimit));
+    execute("DROP VIEW temp.rate_stop");
+
+    b.end_window(t.scope.route, t.window, Some(300)).unwrap();
+    assert_eq!(
+        b.handoff_deadline(&unused, 1),
+        Err(Error::Allowance(Some(300)))
+    );
+    assert_eq!(
+        b.validate_new_lease(&unused, 1, 101),
+        Err(Error::Allowance(Some(300)))
+    );
+    assert_eq!(b.calls(), Ok(1));
+}

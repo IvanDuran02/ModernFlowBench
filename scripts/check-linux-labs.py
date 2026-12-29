@@ -20,6 +20,7 @@ LABS = [
     "--exact admission::worker::tests::real_crashes",
     "--exact broker::tests::separate_worker_namespace",
     "--exact supervisor::tests::isolated_cold_warm_build",
+    "--exact prepare::tests::rust_library",
     "trial::lab::",
     "verifier::tests::",
     "trial::grading::",
@@ -28,6 +29,7 @@ LABS = [
 ]
 
 for name in [
+    "crates/bench-cli/src/prepare/linux.rs",
     "crates/bench-cli/src/verifier/sandbox.py",
     "crates/bench-cli/src/supervisor/lab.py",
     "crates/bench-cli/src/broker/tests.rs",
@@ -95,7 +97,7 @@ def ignored_tests(*targets):
     return re.findall(r"^(.+): test$", listing.stdout, re.MULTILINE)
 
 
-workspace = ignored_tests("--workspace", "--tests")
+workspace = ignored_tests("--workspace", "--all-targets", "--features", "fixture-tests")
 ignored = set(workspace)
 assert len(workspace) == len(ignored), "give each opt-in test a distinct path"
 cli = set(ignored_tests("-p", "modernflowbench", "--lib"))

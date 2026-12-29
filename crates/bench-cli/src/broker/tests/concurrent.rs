@@ -2,19 +2,40 @@
 use super::*;
 use std::{sync::mpsc, thread, time::Duration};
 
+pub(crate) fn with_pending_calls(
+    b: &Broker,
+    count: u8,
+    call: &(impl Fn(u8) + Sync),
+    peer: impl FnOnce(),
+) {
+    if count == 0 {
+        peer();
+    } else {
+        while_pending(
+            b,
+            || call(count),
+            || with_pending_calls(b, count - 1, call, peer),
+        );
+    }
+}
+
 pub(crate) fn while_pending<T: Send>(
     b: &Broker,
     call: impl FnOnce() -> T + Send,
     peer: impl FnOnce(),
 ) -> T {
     // Timeouts only guard against a broken test hanging the suite.
-    const LIMIT: Duration = Duration::from_secs(10);
+    const LIMIT: Duration = Duration::from_secs(60);
     thread::scope(|scope| {
         let (accepted, wait) = mpsc::channel();
         let (reply, pending) = mpsc::channel();
         b.state().unwrap().provider.before_reply = Some(Box::new(move || {
             accepted.send(()).unwrap();
-            pending.recv_timeout(LIMIT).unwrap();
+            // A failed peer drops the sender while unwinding.
+            assert_ne!(
+                pending.recv_timeout(LIMIT),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
         }));
         let caller = scope.spawn(call);
         wait.recv_timeout(LIMIT).unwrap();
@@ -227,27 +248,4 @@ fn a_late_throttle_belongs_to_the_original_account_window() {
     let mut next = t;
     next.scope.attempt = id(34);
     assert_eq!(reserve(&b, next).err(), Some(Error::Throttled(140)));
-}
-
-#[test]
-fn a_full_provider_refuses_before_dispatch_and_returns_each_slot() {
-    fn fill(b: &Broker, lease: &Lease, n: u8) {
-        let t = lease.terms;
-        let req = request(t, n, 1);
-        if usize::from(n) == SYNTHETIC_SLOTS {
-            assert_eq!(b.infer(lease, req, LOST), Err(Error::Busy));
-            assert_eq!(b.entry(req.operation()), Err(Error::Denied));
-            assert_eq!(b.calls(), Ok(SYNTHETIC_SLOTS as u64));
-            return;
-        }
-        let result = while_pending(b, || b.infer(lease, req, LOST), || fill(b, lease, n + 1));
-        assert_eq!(result, Err(Error::Uncertain));
-        b.reconcile(evidence(req, n, Charge::Billed(1))).unwrap();
-    }
-    let t = terms();
-    let (_dir, b) = start(t);
-    let lease = reserve(&b, t).unwrap();
-    fill(&b, &lease, 0);
-    b.infer(&lease, request(t, SYNTHETIC_SLOTS as u8, 1), demand(9, 1))
-        .unwrap();
 }

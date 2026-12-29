@@ -14,7 +14,9 @@ A trusted coordinator owns the broker and its private directory. Only the coordi
 
 ## Calls in progress
 
-The synthetic provider has four slots per broker, shared across logins. If all four are busy, a new request gets `Busy` before dispatch. The broker keeps its lock through the final approval check and handoff, then releases it while the provider answers. Other trials can make calls, check approval, cancel and reach their deadlines. Each caller still waits for its own reply.
+The synthetic provider enforces the approved call counts, budgets and account throttles. It has no separate limit on simultaneous requests. The broker keeps its lock through the final approval check and handoff, then releases it while the provider answers. Other trials can make calls, check approval, cancel and reach their deadlines. Each caller still waits for its own reply.
+
+A real provider may limit the number of simultaneous calls. Before enabling that route in M3.6, let a trial wait for capacity before dispatch without losing its place. Keep checking its deadline, cancellation and approval, and report that wait separately.
 
 Until a receipt arrives, the full request cap counts against the lease. `reconcile` returns `Busy` for that operation while the provider is answering. After the call returns, submit any separate evidence again. Receipts settle by operation in any order. If approval ends during a call, the broker still records its charge but withholds the answer. A throttle blocks new dispatches in the original account window. Calls already accepted can finish, and the latest retry time wins.
 
@@ -43,7 +45,7 @@ Use a dedicated, pre-provisioned 0700 directory on trusted local storage, outsid
 
 Run the [offline tests](../crates/bench-cli/src/broker/tests.rs) with `cargo test --locked -p modernflowbench --lib broker::`. They exercise simultaneous callers, rejected grants with zero calls, subscription fallback, renewal, disputed charges, migration, and exit after reservation, durable intent, simulated send and settlement. Recovery opens each interrupted ledger twice and verifies no new calls.
 
-The [concurrency tests](../crates/bench-cli/src/broker/tests/concurrent.rs) hold back a reply after the provider accepts the request. Run `cargo test --locked -p modernflowbench --lib a_pending_reply` to see three other approved trials finish, cancel and time out while the first is waiting.
+The [concurrency tests](../crates/bench-cli/src/broker/tests/concurrent.rs) hold back a reply after the provider accepts the request. Run `cargo test --locked -p modernflowbench --lib pending_replies_do_not` to see three other approved trials finish, cancel and time out while four replies are pending.
 
 The optional lab uses a trusted Linux host with Bubblewrap, GNU timeout and unprivileged namespaces. Run from a trusted checkout with a private temporary location outside `/usr`.
 

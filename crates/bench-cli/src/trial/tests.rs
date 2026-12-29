@@ -840,21 +840,27 @@ fn a_sandbox_that_does_not_start_leaves_the_place_free() {
 }
 
 #[test]
-fn a_pending_reply_does_not_block_another_trial_or_its_deadline_or_cancellation() {
-    let account = Account::new(4, 1);
-    let ask = || {
-        let plan = locked();
+fn pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation() {
+    let account = Account::new(6, 1);
+    let plan = locked();
+    let ask = |_| {
         let fake = Fake::new(|inside, _| {
-            inside.ask(1).unwrap();
-            inside.answer();
+            if inside.ask(1).is_some() {
+                inside.answer();
+            }
         });
         let mut runner = fake.create_for(&plan, &account).unwrap();
         let trial = run_asking(&mut runner, &account).unwrap();
-        assert_eq!(trial.report().end, End::Collected);
+        assert_eq!(
+            trial.report().end,
+            End::Collected,
+            "{:?}",
+            trial.report().detail
+        );
     };
-    broker::tests::concurrent::while_pending(&account.broker, ask, || {
-        ask();
-        assert_eq!(account.broker.calls(), Ok(2));
+    broker::tests::concurrent::with_pending_calls(&account.broker, 4, &ask, || {
+        ask(5);
+        assert_eq!(account.broker.calls(), Ok(5));
         let plan = hasty();
         for end in [End::Cancelled, End::Timeout] {
             let cancel = Arc::new(never());
@@ -871,7 +877,7 @@ fn a_pending_reply_does_not_block_another_trial_or_its_deadline_or_cancellation(
             assert_eq!(trial.report().end, end);
         }
     });
-    assert_eq!(account.broker.calls(), Ok(2));
+    assert_eq!(account.broker.calls(), Ok(5));
 }
 
 #[test]

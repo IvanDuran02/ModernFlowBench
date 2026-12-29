@@ -207,9 +207,6 @@ impl Request {
     }
 }
 
-/// Concurrent calls accepted by one synthetic provider, across all logins.
-pub const SYNTHETIC_SLOTS: usize = 4;
-
 #[derive(Default)]
 struct FakeProvider {
     calls: u64,
@@ -483,9 +480,6 @@ impl Broker {
             return Err(Error::Denied);
         }
         s.check(lease.terms, request.request_cap)?;
-        if s.provider.in_flight.len() >= SYNTHETIC_SLOTS {
-            return Err(Error::Busy);
-        }
         let op = request.operation();
         let now = s.now();
         s.store.dispatch(lease, request, now)?;

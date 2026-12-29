@@ -285,19 +285,37 @@ fn score(case: &Case, seen: &Observation) -> Result<Decision> {
 
 fn observe(
     suite: &Suite,
-    case: &Case,
+    entry: &super::freeze::Entry,
     tree: &super::Tree,
     driver: &mut dyn Driver,
 ) -> Result<(Decision, Vec<Call>, Objects)> {
     let mut session = Session::new(driver, &suite.env.identity, vec![], Objects::default())?;
+    let case = &entry.case;
     let queries = case.queries();
     // Trial::result applies the unmanaged delta to the complete project.
-    // Rebuild exactly that project without the delta after a broken build.
-    let mut run = || session.observe(&suite.env.tree, tree, &queries, suite.seed);
+    // Missing output and a broken build both need a contemporaneous
+    // unchanged control. It must reproduce the whole rechecked baseline.
+    let mut healthy = true;
+    let mut run = || -> Result<_> {
+        let seen = session.observe(&suite.env.tree, tree, &queries, suite.seed)?;
+        let missing = matches!(&seen.what, Observation::Answers(rows) if rows.iter().any(|(_, answer)| answer.is_none()));
+        if missing {
+            let base = session.call(&suite.env.tree, &queries, suite.seed)?;
+            healthy &= tree != &suite.env.tree
+                && base.digest == entry.noop
+                && matches!(base.what, Observation::Answers(rows) if rows.iter().all(|(_, answer)| answer.is_some()));
+        }
+        if seen.what == Observation::Broken {
+            healthy &= session
+                .calls
+                .last()
+                .is_some_and(|call| call.seen_digest == entry.noop);
+        }
+        Ok(seen)
+    };
     let (first, second) = (run()?, run()?);
     let calls = session.calls;
-    let unstable_base = calls.len() == 4 && calls[1].seen_digest != calls[3].seen_digest;
-    let decision = if first != second || unstable_base {
+    let decision = if first != second || !healthy {
         Decision::adjudicate("grader")
     } else {
         score(case, &first.what)?
@@ -334,7 +352,7 @@ fn derive(
                 .find(|e| *e.case.task == **task)
                 .ok_or(Refusal::Mismatch)?;
             let tree = trial.result().ok_or(Refusal::Mismatch)?;
-            let observed = driver.map(|d| observe(checked, &entry.case, tree, d));
+            let observed = driver.map(|d| observe(checked, entry, tree, d));
             match observed {
                 Some(Ok((decision, transcript, seen))) => {
                     calls = Some(transcript);

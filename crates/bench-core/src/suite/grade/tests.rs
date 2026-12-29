@@ -224,6 +224,12 @@ impl Driver for Probe<'_> {
         };
         match self.fault.get() {
             "lost" => return Observation::Lost,
+            "no_output" => answers.iter_mut().for_each(|row| row.1 = None),
+            "silent_edit" if n % 2 == 1 => answers[0].1 = None,
+            "dead_controls" if queries.first().is_some_and(|q| q.check_id == "over") => {
+                return Observation::Lost;
+            }
+            "changed_base" => answers[0].1 = Some("unexpected baseline".into()),
             "broken" => return Observation::Broken,
             "unstable" if n == 2 => answers[0].1 = Some("different".into()),
             "base" if n == 4 => answers[0].1 = Some("changed".into()),
@@ -263,8 +269,18 @@ fn malformed_or_unstable_observations_never_decide() {
         .record(&plan, report(&plan), Some(&left(&plan, "reference")))
         .unwrap();
     for bad in [
-        "lost", "identity", "unstable", "empty", "missing", "repeated", "extra", "order", "suffix",
-        "long", "print",
+        "lost",
+        "no_output",
+        "identity",
+        "unstable",
+        "empty",
+        "missing",
+        "repeated",
+        "extra",
+        "order",
+        "suffix",
+        "long",
+        "print",
     ] {
         fault.set(bad);
         count.set(0);
@@ -289,6 +305,8 @@ fn malformed_or_unstable_observations_never_decide() {
         ("", "build_break"),
         ("broken", "grader"),
         ("base", "grader"),
+        ("changed_base", "grader"),
+        ("no_output", "grader"),
     ] {
         fault.set(bad);
         count.set(0);
@@ -455,4 +473,40 @@ fn a_regrade_requires_the_original_of_that_trial() {
         })
         .unwrap();
     assert!(read(manifest).is_err());
+}
+
+#[test]
+fn only_a_healthy_baseline_can_blame_silence_on_the_edit() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let (fault, count) = (Cell::new(""), Cell::new(0));
+    let mut driver = Probe {
+        fault: &fault,
+        count: &count,
+    };
+    let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+    let trial = run
+        .record(&plan, report(&plan), Some(&left(&plan, "reference")))
+        .unwrap();
+    fault.set("silent_edit");
+    count.set(0);
+    let grade = grader.grade(&trial).unwrap().unwrap();
+    assert_eq!(count.get(), 4);
+    assert_eq!(grade.record()["outcome"]["status"], "fail");
+    reopened(&plan, &run, &trial, &grade);
+}
+
+#[test]
+fn unusable_controls_block_dispatch() {
+    let mut driver = Probe {
+        fault: &Cell::new("dead_controls"),
+        count: &Cell::new(0),
+    };
+    let draft = Fixture::load().propose(request(), &mut driver).unwrap();
+    let digest = draft.digest().to_owned();
+    let plan = draft.lock(&digest).unwrap();
+    assert!(matches!(
+        Run::new(&plan, setup()),
+        Err(Refusal::Unverified(_, "controls"))
+    ));
 }

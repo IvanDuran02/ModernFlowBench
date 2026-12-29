@@ -219,7 +219,7 @@ mod tests {
     use super::*;
     use crate::{broker::tests::Scratch, suite::write};
     use rustix::fs::{CWD, FileType, mknodat};
-    use std::os::unix::{ffi::OsStrExt, fs::symlink, net::UnixListener};
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
     use suite::{MAX_BYTES, MAX_FILES};
 
     #[test]
@@ -478,7 +478,11 @@ mod tests {
                 kind,
             ),
             (
-                &|root| drop(UnixListener::bind(root.join("s")).unwrap()),
+                &|root| {
+                    // Only the node matters. Even the name alone is too long to bind.
+                    let socket = root.join("s".repeat(108));
+                    mknodat(CWD, socket, FileType::Socket, Mode::RUSR, 0).unwrap();
+                },
                 kind,
             ),
             (

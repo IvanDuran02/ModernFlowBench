@@ -1282,6 +1282,8 @@ CASES = [
     ("cli", "trial/sandbox.rs", "version.find_map(|part| part.parse::<u32>().ok())",
      "version.next().and_then(|part| part.parse::<u32>().ok())", "whatever_is_missing_has_a_name"),
     ("cli", "trial/sandbox.rs", "[\"cpu\", \"memory\", \"pids\"]", "[\"cpu\", \"pids\"]", "whatever_is_missing_has_a_name"),
+    ("cli", "trial/files.rs", "mknodat(CWD, socket, FileType::Socket, Mode::RUSR, 0)",
+     "std::os::unix::net::UnixListener::bind(socket)", "a_folder_is_read_completely_or_not_at_all"),
     ("cli", "trial/files.rs", "from_mode(mode | needed)", "from_mode(0o700)", "a_folder_is_read_completely_or_not_at_all"),
     ("cli", "trial/files.rs", "entries(start) + MAX_ENTRIES", "MAX_ENTRIES", "a_folder_is_read_completely_or_not_at_all"),
     ("cli", "trial/files.rs", "root.metadata().and_then(|meta| readable(root, &meta))", "File::open(path(root))",

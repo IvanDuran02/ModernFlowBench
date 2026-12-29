@@ -35,7 +35,10 @@ fn unused() -> String {
 
 /// Run one worker with the limits of the fixture.
 fn trial(body: &str) -> Trial {
-    let scratch = Scratch::new();
+    trial_in(&Scratch::new(), body)
+}
+
+fn trial_in(scratch: &Scratch, body: &str) -> Trial {
     let plan = locked();
     let dir = scratch.0.join("run");
     let limits = setup().limits;
@@ -124,13 +127,15 @@ answer("done")
 #[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
 fn a_worker_finds_nothing_that_belongs_to_the_host() {
     let fixture = Fixture::load();
+    // The sandbox has its own /tmp. Look for the private run directory.
+    let scratch = Scratch::new();
     let secrets = [
         fixture.0["cases"][0]["oracle"]["canary"]
             .as_str()
             .unwrap()
             .to_owned(),
         std::env::var("HOME").unwrap(),
-        std::env::temp_dir().display().to_string(),
+        scratch.0.display().to_string(),
     ];
     // The worker must not find its own list.
     let secrets = secrets.map(|text| text.chars().rev().collect::<String>());
@@ -194,7 +199,7 @@ answer({
     "groups": errno(lambda: os.listdir("/sys/fs/cgroup")),
 })
 "#;
-    let trial = trial(&body);
+    let trial = trial_in(&scratch, &body);
     let seen = answer(&trial);
     let denied = "Operation not permitted";
     let expected = json!({
@@ -438,6 +443,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
     let session = name.strip_prefix("mfb-trial-").unwrap();
     let session = session.strip_suffix(".service").unwrap();
     let mut talk = Talk {
+        pool: None,
         db: &db,
         plan: &locked(),
         stream: room.stream(),
@@ -723,4 +729,219 @@ fn a_trial_needs_free_space() {
     let turn = runner.turn().unwrap().unwrap();
     assert_eq!(runner.run(turn, None, &never()).err(), Some(Error::Space));
     assert!(runner.receipts().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires a Linux user session, cgroups, local disk and Bubblewrap"]
+fn independent_runs_share_the_pool() {
+    use crate::admission::{Controller, worker::tests::pool};
+    use std::os::unix::fs::MetadataExt;
+    let scratch = pool();
+    let base = &scratch.0;
+    let observer = Controller::open(base).unwrap();
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for i in 0..2 {
+            let gate = &gate;
+            scope.spawn(move || {
+                let plan = locked();
+                let dir = base.join(format!("run-{i}"));
+                let script = worker("time.sleep(1)\nanswer('ready')");
+                let mut runner = Runner::create_pooled(
+                    base,
+                    &dir,
+                    &plan,
+                    setup().stamp,
+                    &script,
+                    setup().limits,
+                )
+                .unwrap();
+                let size = || fs::metadata(dir.join("run.sqlite3")).unwrap().blocks() * 512;
+                let before = size();
+                let turn = runner.turn().unwrap().unwrap();
+                let id = Id::bind(("trial", &*turn.attempt));
+                gate.wait();
+                let trial = runner.run(turn, None, &never()).unwrap();
+                assert_eq!(answer(&trial), "ready");
+                assert_eq!(trial.report().end, End::Collected);
+                drop(runner);
+                let after = size();
+                eprintln!("run {i}, journal before {before}, after {after} bytes");
+                assert!(after >= before);
+                assert!(matches!(Runner::open(&dir, &plan), Err(Error::Version)));
+                let other = pool();
+                assert!(matches!(
+                    Runner::open_pooled(&other.0, &dir, &plan),
+                    Err(Error::Version)
+                ));
+                let runner = Runner::open_pooled(base, &dir, &plan).unwrap();
+                assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+                let usage = Controller::open(base).unwrap().usage(id).unwrap().unwrap();
+                assert_eq!(usage.reclaimed, Some(usage.staged));
+                assert_eq!(usage.streamed, None);
+            });
+        }
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            let active = observer.order().unwrap();
+            if active.len() == 2
+                && active.iter().all(|id| {
+                    if crate::admission::worker::tests::active(&observer, *id).is_none() {
+                        return false;
+                    }
+                    let path = base.join(format!("stage-{}", id.hex()));
+                    File::open(path).is_ok_and(|file| {
+                        DirectoryLock::new(file)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+                    })
+                })
+            {
+                break;
+            }
+            assert!(Instant::now() < end, "no overlapping services");
+            sleep(Duration::from_millis(30));
+        }
+    });
+    assert!(observer.order().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires a Linux user session, cgroups, local disk and Bubblewrap"]
+fn a_conflicting_service_is_never_stopped() {
+    let pool = crate::admission::worker::tests::pool();
+    let plan = locked();
+    let limits = setup().limits;
+    let worker = worker("answer(1)");
+    let mut runner = Runner::create_pooled(
+        &pool.0,
+        &pool.0.join("run"),
+        &plan,
+        setup().stamp,
+        &worker,
+        limits.clone(),
+    )
+    .unwrap();
+    let turn = runner.turn().unwrap().unwrap();
+    let name = service(&turn.attempt);
+    let sentinel = Systemd
+        .open(&Spec {
+            name: &name,
+            worker: &worker,
+            start: runner.visible(&turn.place).unwrap().1,
+            limits: &limits,
+            memory: memory(&plan, &limits, &worker).unwrap(),
+            seconds: 30,
+        })
+        .unwrap();
+    let refused = runner.run(turn, None, &never());
+    assert!(matches!(
+        refused,
+        Err(Error::Admission(crate::admission::Error::Group))
+    ));
+    assert!(!sentinel.ended());
+    assert_eq!(sentinel.stop().unwrap().proof, Proof::Emptied);
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 0);
+}
+
+#[test]
+#[ignore = "requires a Linux user session, cgroups, local disk and Bubblewrap"]
+fn pooled_recovery_keeps_exactly_one_receipt() {
+    use crate::admission::{Controller, worker::tests::pool};
+    use std::os::unix::process::ExitStatusExt;
+    let plan = locked();
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = Path::new(&dir);
+        let mut runner = Runner::open_pooled(dir.parent().unwrap(), dir, &plan).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        runner.run(turn, None, &never()).unwrap();
+        panic!("coordinator survived");
+    }
+    let pool = pool();
+    let observer = Controller::open(&pool.0).unwrap();
+    for step in [
+        "leased",
+        "opened",
+        "launched",
+        "answered",
+        "stopped",
+        "collected",
+        "committed",
+    ] {
+        let dir = pool.0.join(step);
+        let script = worker("answer(1)\ntime.sleep(60)");
+        drop(
+            Runner::create_pooled(&pool.0, &dir, &plan, setup().stamp, &script, setup().limits)
+                .unwrap(),
+        );
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "trial::lab::pooled_recovery_keeps_exactly_one_receipt",
+            ])
+            .env(CHILD, &dir)
+            .env("MFB_POOL_KILL", step)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(9), "{step}");
+        let launched = !matches!(step, "leased" | "opened");
+        for _ in 0..2 {
+            let runner = Runner::open_pooled(&pool.0, &dir, &plan).unwrap();
+            let receipts = runner.receipts().unwrap();
+            assert_eq!(receipts.len(), 1);
+            let trial = runner.trial(&receipts[0]).unwrap();
+            let end = if step == "committed" {
+                End::Collected
+            } else if launched {
+                End::Interrupted
+            } else {
+                End::NotStarted
+            };
+            assert_eq!(trial.report().end, end);
+            assert_eq!(runner.turn().unwrap().unwrap().cell, usize::from(launched));
+            assert!(observer.order().unwrap().is_empty());
+            assert_eq!(
+                Systemd.clear(&service(&trial.report().attempt)),
+                Ok(Proof::Absent)
+            );
+        }
+        eprintln!("recovered {step}");
+    }
+}
+
+#[test]
+#[ignore = "requires a Linux user session, cgroups, local disk and Bubblewrap"]
+fn pooled_trials_preserve_synthetic_approvals_and_cancellation() {
+    let pool = crate::admission::worker::tests::pool();
+    let plan = locked();
+    let account = Account::new(2, 1);
+    let script = worker("answer(infer(1, 'input'))");
+    let mut runner = Runner::create_pooled(
+        &pool.0,
+        &pool.0.join("run"),
+        &plan,
+        setup().stamp,
+        &script,
+        account.limits(),
+    )
+    .unwrap();
+    let observer = crate::admission::Controller::open(&pool.0).unwrap();
+    for cancel in [true, false] {
+        let turn = runner.turn().unwrap().unwrap();
+        let mut reply = |_: &str| (demand(), "reply".to_owned());
+        let approval = account.inference(&turn, &mut reply).unwrap();
+        let trial = runner
+            .run(turn, Some(approval), &AtomicBool::new(cancel))
+            .unwrap();
+        assert_eq!(trial.report().cell, 0);
+        if cancel {
+            assert_eq!(trial.report().end, End::NotStarted);
+            assert!(trial.report().operations.is_empty());
+        } else {
+            assert_eq!(answer(&trial), "reply");
+            assert_eq!(trial.report().operations.len(), 1);
+        }
+        assert!(observer.order().unwrap().is_empty());
+    }
 }

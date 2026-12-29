@@ -6,6 +6,7 @@
 //! and only then reads what the worker left.
 mod files;
 mod journal;
+mod pooled;
 mod sandbox;
 mod wire;
 
@@ -46,6 +47,10 @@ const ABSENT_MS: i64 = 1000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
+    /// A shared pool refused the claim or could not prove cleanup.
+    Admission(crate::admission::Error),
+    /// The turn failed and its reservation could not be returned.
+    Cleanup(Box<Error>, Box<Error>),
     /// The plan or a stored record does not allow this.
     Refused(Refusal),
     /// The folder or database is missing, unsafe, damaged or full.
@@ -329,7 +334,15 @@ impl<'p> Runner<'p> {
         mut inference: Option<Inference<'_>>,
         cancel: &AtomicBool,
     ) -> Result<Trial> {
-        let result = self.carry_out(&turn, inference.as_mut(), cancel);
+        let mut result = self.carry_out(&turn, inference.as_mut(), cancel);
+        if let Some(pool) = self.host.pool()
+            && let Err(error) = pool.release()
+        {
+            result = Err(match result {
+                Err(prior) => Error::Cleanup(Box::new(prior), Box::new(error)),
+                Ok(_) => error,
+            });
+        }
         match inference.map(|own| own.broker.revoke(&own.lease)) {
             Some(Err(_)) => Err(Error::Unrevoked(result.err().map(Box::new))),
             _ => result,
@@ -394,6 +407,10 @@ impl<'p> Runner<'p> {
             proof: Proof::Absent,
         };
 
+        let pool = self.host.pool();
+        if let Some(pool) = pool {
+            pool.reserve(turn, &setup.limits, seconds + GRACE_SECONDS)?;
+        }
         journal::lease(&db, &turn.attempt, turn.cell, &boot()?)?;
         self.point("leased")?;
         let name = service(&turn.attempt);
@@ -424,11 +441,23 @@ impl<'p> Runner<'p> {
         self.point("opened")?;
         // The sandbox can take time to open. Leave the place free if consent
         // ended before the worker received its task.
+        if let Some(pool) = pool
+            && let Err((_, detail)) = pool.check(pooled::Phase::Handoff)
+        {
+            report.proof = room.stop()?.proof;
+            report.detail = Some(detail);
+            return self.finish(report, None);
+        }
         if let Some(approval) = &inference
             && let Err((_, detail)) = approval.valid()
         {
             report.proof = room.stop()?.proof;
             report.detail = Some(detail);
+            return self.finish(report, None);
+        }
+        if pool.is_some() && cancel.load(Ordering::Relaxed) {
+            report.proof = room.stop()?.proof;
+            report.detail = Some("cancelled".into());
             return self.finish(report, None);
         }
         journal::launch(&db, &turn.attempt)?;
@@ -437,6 +466,7 @@ impl<'p> Runner<'p> {
         let began = boot_ms();
         let deadline = began + 1000 * seconds as i64;
         let mut talk = Talk {
+            pool,
             db: &db,
             plan: self.plan,
             stream: room.stream(),
@@ -468,8 +498,11 @@ impl<'p> Runner<'p> {
             ended,
             Ok(_) | Err((End::Exited | End::Timeout | End::Protocol | End::Refused, _))
         ) {
+            let checked = pool.map(|p| p.check(pooled::Phase::Stopped));
             if cancel.load(Ordering::Relaxed) {
                 ended = Err((End::Cancelled, "cancelled".into()));
+            } else if let Some(Err(pressure)) = checked {
+                ended = Err(pressure);
             } else if let Some(approval) = inference
                 && let Err(reason) = approval.valid()
             {
@@ -539,6 +572,7 @@ impl<'p> Runner<'p> {
         self.point("collected")?;
         // The folder can be somewhere else by now.
         journal::finish(&mut self.database()?, &trial)?;
+        self.point("committed")?;
         Ok(trial)
     }
 
@@ -546,14 +580,16 @@ impl<'p> Runner<'p> {
     /// done anything, so its files do not count.
     fn recover(&self) -> Result<()> {
         let db = self.database()?;
+        let reconcile = || self.host.pool().map_or(Ok(()), |pool| pool.reconcile(&db));
         let Some(lease) = journal::unfinished(&db)? else {
-            return Ok(());
+            return reconcile();
         };
         let proof = if lease.boot == boot()? {
             self.host.clear(&service(&lease.attempt))?
         } else {
             Proof::Restarted
         };
+        reconcile()?;
         let report = Report {
             operations: journal::operations(&db, &lease.attempt)?,
             attempt: lease.attempt.try_into().map_err(Refusal::from)?,
@@ -576,6 +612,12 @@ impl<'p> Runner<'p> {
     /// Tests lose the coordinator here.
     #[cfg(test)]
     fn point(&self, name: &str) -> Result<()> {
+        if self.host.pool().is_some()
+            && std::env::var("MFB_POOL_KILL").is_ok_and(|step| step == name)
+        {
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
+                .unwrap();
+        }
         match self.crash {
             Some(crash) if crash == name => Err(Error::Stuck(name.into())),
             _ => Ok(()),
@@ -682,6 +724,7 @@ fn again(error: &io::Error) -> bool {
 /// The conversation with one worker. It ends at the first message that is not
 /// allowed, so a refused worker cannot keep asking.
 struct Talk<'a> {
+    pool: Option<&'a pooled::Pooled>,
     db: &'a Connection,
     plan: &'a Locked,
     stream: &'a UnixStream,
@@ -713,6 +756,9 @@ impl Talk<'_> {
         task: &[u8],
         mut inference: Option<&mut Inference<'_>>,
     ) -> Ended<String> {
+        if let Some(pool) = self.pool {
+            pool.check(pooled::Phase::Handoff)?;
+        }
         // The first line starts the worker.
         self.send(b"\n", inference.as_deref())?;
         self.send(task, inference.as_deref())?;
@@ -767,6 +813,9 @@ impl Talk<'_> {
         self.valid()?;
         // Only the provider may take its time.
         let (simulated, text) = self.watch.during(|| (to.script)(input));
+        if let Some(pool) = self.pool {
+            pool.check(pooled::Phase::Running)?;
+        }
         to.valid()?;
         // That can take time. Nothing is sent once the trial has to end.
         self.valid()?;
@@ -803,6 +852,9 @@ impl Talk<'_> {
 
     /// Fails as soon as this attempt has to end.
     fn valid(&self) -> Ended<()> {
+        if let Some(pool) = self.pool {
+            pool.unexpired()?;
+        }
         let now = self.watch.look();
         if self.cancel.load(Ordering::Relaxed) {
             return Err((End::Cancelled, "cancelled".into()));
@@ -845,6 +897,9 @@ impl Talk<'_> {
     // The broker holds its lock during the final dispatch check, so that
     // callback uses valid() alone. Socket I/O also checks the approval.
     fn check(&self, inference: Option<&Inference<'_>>) -> Ended<()> {
+        if let Some(pool) = self.pool {
+            pool.check(pooled::Phase::Running)?;
+        }
         if let Some(approval) = inference {
             approval.valid()?;
         }

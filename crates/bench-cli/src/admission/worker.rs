@@ -243,6 +243,36 @@ pub(crate) fn fresh<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
 }
 
 impl Controller {
+    // Never hand off a new task in an emergency. Running controllers
+    // shed the most recent job first and sample again before the next.
+    pub(crate) fn monitor(&self, attempt: Id, pending: bool) -> Result<Capture> {
+        let levels = fresh(|| self.pressure())?;
+        if levels
+            .iter()
+            .any(|(_, level)| *level == Pressure::Emergency)
+            && (pending || self.order()?.first() == Some(&attempt))
+        {
+            return Err(Error::Interrupted);
+        }
+        Ok(
+            if levels.iter().any(|(_, level)| *level != Pressure::Normal) {
+                Capture::Suppress
+            } else {
+                Capture::Keep
+            },
+        )
+    }
+
+    pub(crate) fn return_job(&self, attempt: Id) -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            match self.release(attempt) {
+                Err(Error::Running | Error::Busy) if Instant::now() < until => sleep(TICK),
+                result => return result,
+            }
+        }
+    }
+
     pub(crate) fn reserve_job(&self, claim: &Claim) -> Result<Levels> {
         match fresh(|| self.reserve(claim)) {
             Err(Error::Interrupted) => {
@@ -308,21 +338,17 @@ impl Controller {
                     .chain(&prepared)
                     .any(|(_, l)| *l != Pressure::Normal),
             );
+            let pending = std::cell::Cell::new(true);
             let mut check = || {
                 let now = boot_ms();
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(Capture::Cancel);
                 }
                 self.valid(attempt, deadline, now)?;
-                if now - last >= 100 {
-                    let levels = fresh(|| self.pressure())?;
-                    if levels.iter().any(|(_, l)| *l == Pressure::Emergency)
-                        && self.order()?.first() == Some(&attempt)
-                    {
-                        return Err(Error::Interrupted);
+                if pending.get() || now - last >= 100 {
+                    if self.monitor(attempt, pending.get())? == Capture::Suppress {
+                        suppress.set(true);
                     }
-                    suppress
-                        .set(suppress.get() || levels.iter().any(|(_, l)| *l != Pressure::Normal));
                     last = now;
                 }
                 self.valid(attempt, deadline, boot_ms())?;
@@ -350,6 +376,7 @@ impl Controller {
             }
             point("handoff", false);
             room.stream.write_all(b"G")?;
+            pending.set(false);
             point("handoff", true);
             let mut digest = [0; 32];
             room.receive(&mut digest, &mut check)?;
@@ -400,16 +427,7 @@ impl Controller {
         };
         let outcome = execute();
         // Drop the room and any launch handle before testing for quiescence.
-        let until = Instant::now() + Duration::from_secs(3);
-        loop {
-            match self.release(attempt) {
-                Err(Error::Running | Error::Busy) if Instant::now() < until => sleep(TICK),
-                result => {
-                    result?;
-                    break;
-                }
-            }
-        }
+        self.return_job(attempt)?;
         let (memory_peak, process_peak, oom_kills, throttled_periods) = outcome?;
         Ok(Observation {
             usage: self.usage(attempt)?.ok_or(Error::Storage)?,
@@ -422,7 +440,7 @@ impl Controller {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::broker::tests::Scratch;
     use std::os::unix::fs::DirBuilderExt;
@@ -451,7 +469,7 @@ mod tests {
         assert_eq!(verify_limits(&dir.0, 128, 32, 50), Err(Error::Group));
     }
 
-    fn pool() -> Scratch {
+    pub(crate) fn pool() -> Scratch {
         let dir = Scratch(PathBuf::from(format!(
             "/var/tmp/mfb-probe-{}",
             Id::of(&random().unwrap()).hex()
@@ -470,7 +488,7 @@ mod tests {
             cpu_millis: 4000,
             ram_bytes: 512 << 20,
             processes: 128,
-            scratch_bytes: 16 << 20,
+            scratch_bytes: 512 << 20,
             files: 128,
         };
         let emergency = Limits {
@@ -554,7 +572,7 @@ mod tests {
                 .is_empty()
         );
     }
-    fn active(a: &Controller, id: Id) -> Option<String> {
+    pub(crate) fn active(a: &Controller, id: Id) -> Option<String> {
         a.db()
             .unwrap()
             .query_row(

@@ -735,7 +735,7 @@ fn journal_rules_and_version_are_checked() {
     }
     db.execute_batch("PRAGMA user_version=1").unwrap();
     assert_eq!(a.order(), Err(Version));
-    db.execute_batch("PRAGMA user_version=5; DROP TRIGGER proof")
+    db.execute_batch("PRAGMA user_version=6; DROP TRIGGER proof")
         .unwrap();
     assert_eq!(a.order(), Err(Version));
 }
@@ -951,9 +951,10 @@ fn processes_share_the_last_slots_and_keep_a_killed_winners_claim() {
     observer.reserve(&c).unwrap();
 }
 
-fn state(db: &Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
+fn state(db: &Connection) -> HashMap<&'static str, Vec<Vec<rusqlite::types::Value>>> {
     [
         "pool",
+        "instance",
         "policy",
         "pressure",
         "lease",
@@ -969,10 +970,12 @@ fn state(db: &Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
             .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
             .unwrap();
         let n = q.column_count();
-        q.query_map([], |r| (0..n).map(|i| r.get(i)).collect())
+        let rows = q
+            .query_map([], |r| (0..n).map(|i| r.get(i)).collect())
             .unwrap()
             .collect::<rusqlite::Result<_>>()
-            .unwrap()
+            .unwrap();
+        (table, rows)
     })
     .into()
 }
@@ -1019,10 +1022,10 @@ fn sigkill_around_each_commit_recovers_twice() {
             drop(first);
             let second = open(&dir.0);
             if step == "link" {
-                assert_eq!(before[7].len(), usize::from(after));
+                assert_eq!(before["lost"].len(), usize::from(after));
             }
             // Only the session we just closed has been added to the loss history.
-            before[7].push(vec![previous.into()]);
+            before.get_mut("lost").unwrap().push(vec![previous.into()]);
             assert_eq!(state(&db), before, "{step} {after}");
             let count = |table: &str| {
                 db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
@@ -1362,4 +1365,60 @@ fn late_reservation_is_returned_before_launch() {
         Err(Error::Interrupted)
     );
     assert!(a.order().unwrap().is_empty());
+}
+
+#[test]
+fn only_the_recorded_pool_and_group_can_prove_a_return() {
+    let dir = disk_pool();
+    let owner = disk_owner(&dir.0);
+    let claim = disk_claim(&dir.0);
+    let id = claim.attempt;
+    let pool = instance(&owner.db().unwrap()).unwrap();
+    owner.reserve(&claim).unwrap();
+    assert_eq!(owner.verify_returned(pool, &[id]), Err(Running));
+    assert!(owner.binding(pool, id, "one").unwrap().is_none());
+    owner.stage(id, b"pin").unwrap();
+    waiting(&owner, id);
+    assert_eq!(
+        owner.binding(pool, id, "elsewhere/one").unwrap_err(),
+        Ownership
+    );
+    assert_eq!(owner.binding(id, id, "one").unwrap_err(), Error::Computer);
+    let (job, file) = owner.binding(pool, id, "one").unwrap().unwrap();
+    assert_eq!(job, JOB);
+    assert!(storage::is_at(&file, &dir.0.join(staging::name(id))));
+    owner
+        .db()
+        .unwrap()
+        .execute("INSERT INTO removing VALUES(?)", [id.0])
+        .unwrap();
+    assert_eq!(owner.binding(pool, id, "one").unwrap_err(), Ownership);
+    group(&dir.0, "one/cgroup.events", "populated 0");
+    owner.release(id).unwrap();
+    assert_eq!(owner.verify_returned(id, &[id]), Err(Error::Computer));
+    assert_eq!(owner.verify_returned(pool, &[pool]), Err(Running));
+    owner.verify_returned(pool, &[id]).unwrap();
+}
+
+#[test]
+fn emergency_blocks_every_handoff_and_sheds_running_jobs_in_order() {
+    let dir = setup();
+    let mut a = open(&dir.0);
+    let mut b = open(&dir.0);
+    let old = memory_job(&dir.0, 1);
+    let new = memory_job(&dir.0, 2);
+    a.reserve(&old).unwrap();
+    b.reserve(&new).unwrap();
+    assert_eq!(a.monitor(old.attempt, false), Ok(Capture::Keep));
+    a.computer.disk = Some((35, 1000));
+    assert_eq!(a.monitor(old.attempt, false), Ok(Capture::Suppress));
+    a.computer.disk = Some((9, 1000));
+    b.computer.disk = a.computer.disk;
+    assert_eq!(a.monitor(old.attempt, true), Err(Error::Interrupted));
+    assert_eq!(a.monitor(old.attempt, false), Ok(Capture::Suppress));
+    assert_eq!(b.monitor(new.attempt, false), Err(Error::Interrupted));
+    b.return_job(new.attempt).unwrap();
+    assert_eq!(a.monitor(old.attempt, false), Err(Error::Interrupted));
+    a.computer.disk = Some((1000, 1000));
+    assert_eq!(a.monitor(old.attempt, false), Ok(Capture::Keep));
 }

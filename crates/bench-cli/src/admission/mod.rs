@@ -2,7 +2,7 @@
 mod computer;
 mod output;
 mod staging;
-mod worker;
+pub(crate) mod worker;
 pub use output::{Capture, Output};
 pub use staging::Usage;
 pub use worker::Observation;
@@ -104,7 +104,9 @@ fn install(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("v3.sql"))?;
     db.execute_batch(include_str!("v4.sql"))?;
     db.execute_batch(include_str!("v5.sql"))?;
+    db.execute_batch(include_str!("v6.sql"))?;
     for table in [
+        "instance",
         "pool",
         "policy",
         "lease",
@@ -167,6 +169,7 @@ fn initialize(dir: &Path, policy: &Policy, computer: &Computer) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
     install(&tx)?;
     tx.execute("INSERT INTO pool VALUES(1,?,?)", (&machine, &policy.parent))?;
+    tx.execute("INSERT INTO instance VALUES(1,?)", [random()?])?;
     for (i, c, e, g) in values {
         tx.execute("INSERT INTO policy VALUES(?,?,?,?)", (i, c, e, g))?;
         tx.execute("INSERT INTO pressure VALUES(?,0,0)", [i])?;
@@ -219,7 +222,7 @@ fn connect(dir: &Path, computer: &Computer) -> Result<(Connection, String)> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let reference = Connection::open_in_memory()?;
     install(&reference)?;
-    if version != 5 || storage::schema(&db)? != storage::schema(&reference)? {
+    if version != 6 || storage::schema(&db)? != storage::schema(&reference)? {
         return Err(Error::Version);
     }
     let (machine, parent): (String, String) =
@@ -235,7 +238,93 @@ fn connect(dir: &Path, computer: &Computer) -> Result<(Connection, String)> {
     Ok((db, parent))
 }
 
+fn instance(db: &Connection) -> Result<Id> {
+    Ok(Id(db.query_row("SELECT nonce FROM instance", [], |r| {
+        r.get(0)
+    })?))
+}
+
+pub(crate) fn identity(dir: &Path, volume: &Path) -> Result<Id> {
+    if storage::protected(dir)?.metadata()?.dev() != volume.metadata()?.dev() {
+        return Err(Error::Volume);
+    }
+    instance(&connect(dir, &Computer::host())?.0)
+}
+
 impl Controller {
+    pub(crate) fn verify_returned(&self, pool: Id, attempts: &[Id]) -> Result<()> {
+        let db = self.db()?;
+        if instance(&db)? != pool {
+            return Err(Error::Computer);
+        }
+        let mut query = db.prepare("SELECT 1 FROM release WHERE attempt=?")?;
+        for id in attempts {
+            if !query.exists([id.0])? {
+                return Err(Error::Running);
+            }
+        }
+        Ok(())
+    }
+
+    // A name alone cannot identify a service. Pin its published inode
+    // before inspecting the processes in the recorded group.
+    pub(crate) fn binding(&self, pool: Id, id: Id, name: &str) -> Result<Option<(String, File)>> {
+        let job = self.job(pool, name)?;
+        let db = self.db()?;
+        let bound: Option<String> = db
+            .query_row(
+                "SELECT job FROM active WHERE attempt=? AND boot=?",
+                (id.0, &self.boot),
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(path) = bound else { return Ok(None) };
+        if job != path || !self.inside(&path) {
+            return Err(Error::Ownership);
+        }
+        if !self.computer.populated(&path)? {
+            return Ok(None);
+        }
+        let file = File::from(
+            linux::openat2(
+                &self.folder,
+                staging::name(id),
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                linux::ResolveFlags::NO_XDEV,
+            )
+            .map_err(|_| Error::Ownership)?,
+        );
+        let m = file.metadata()?;
+        if !m.is_file()
+            || m.nlink() != 1
+            || !db
+                .prepare(
+                    "SELECT 1 FROM stage JOIN published USING(attempt)
+             WHERE attempt=? AND device=? AND inode=? AND changed=? AND nanos=?
+             AND attempt NOT IN (SELECT attempt FROM removing)",
+                )?
+                .exists(params![
+                    id.0,
+                    m.dev().to_string(),
+                    m.ino().to_string(),
+                    m.ctime(),
+                    m.ctime_nsec()
+                ])?
+        {
+            return Err(Error::Ownership);
+        }
+        Ok(Some((job, file)))
+    }
+
+    pub(crate) fn job(&self, pool: Id, name: &str) -> Result<String> {
+        if instance(&self.db()?)? != pool {
+            return Err(Error::Computer);
+        }
+        Ok(format!("{}/{name}", self.parent))
+    }
+
     pub fn open(dir: &Path) -> Result<Self> {
         Self::on(dir, Computer::host())
     }

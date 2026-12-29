@@ -4,61 +4,55 @@ on:
   push:
     branches: [feat/m3-0b-portable-checks]
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   probes:
     runs-on: ubuntu-26.04
-    timeout-minutes: 3
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        probe: [handles, recovery, memory]
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      PROBE: ${{ matrix.probe }}
     steps:
-      - name: Identify extra sandbox descriptors using only a synthetic adapter
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the current code with one candidate change
         run: |
-          readlink -f /usr/bin/sh
-          cat > "$RUNNER_TEMP/worker" <<'PY'
-          #!/usr/bin/python3 -IS
-          import os, stat
-          for name in os.listdir("/proc/self/fd"):
-              fd = int(name)
-              if fd > 2:
-                  try:
-                      path = os.readlink("/proc/self/fd/" + name)
-                      mode = os.fstat(fd).st_mode
-                  except OSError:
-                      continue
-                  print("fd", fd, stat.filemode(mode), path if path.startswith(("/adapter","/dev/","/proc/","/memfd:","socket:","pipe:","anon_inode:")) else "other")
-                  print("same as adapter", os.path.samestat(os.fstat(fd), os.stat("/adapter")))
-          print("worker variables", sorted(os.environ))
+          /usr/bin/bwrap --version; systemctl --version | head -1; /usr/bin/python3 --version; readlink -f /usr/bin/sh
+          lab() { cargo test --locked --release -p modernflowbench --lib -- --ignored --exact --nocapture "$1" 2>&1 | grep -v Compiling || true; }
+          patch() { /usr/bin/python3 -I - "$@" <<'PY'
+          import sys
+          path, old, new = sys.argv[1:]
+          text = open(path).read()
+          assert text.count(old) == 1, (path, old, text.count(old))
+          open(path, "w").write(text.replace(old, new))
           PY
-          systemd-run --user --pipe --wait --collect --quiet --expand-environment=no \
-            -p KeyringMode=private -p 'SystemCallFilter=~@keyring' -p SystemCallErrorNumber=EPERM \
-            -p SystemCallArchitectures=native \
-            /usr/bin/sh -c 'cd / && exec 3>&2 2>/dev/null 4<"$1" && shift && /usr/bin/env -i "$@"
-          IFS=: read -r _ _ group </proc/self/cgroup && exec /usr/bin/cat "/sys/fs/cgroup$group/memory.events" >&3' \
-            sh "$RUNNER_TEMP/worker" /usr/bin/bwrap --json-status-fd 3 --die-with-parent --new-session \
-            --unshare-all --unshare-user --disable-userns --uid 1000 --gid 1000 --hostname sandbox \
-            --clearenv --setenv PATH /usr/bin --setenv HOME /home --setenv LANG C.UTF-8 \
-            --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/bin /sbin \
-            --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc --ro-bind /dev/null /proc/keys \
-            --dev /dev --tmpfs /work --tmpfs /home --tmpfs /tmp --tmpfs /dev/shm \
-            --perms 0555 --ro-bind-data 4 /adapter --remount-ro /dev --remount-ro / --chdir /work \
-            /usr/bin/sh -c 'echo ready && read -r _ && exec "$@"' sh /adapter --mfb-v2 \
-            <<<go
-      - name: Inspect the resource policy on a fresh scope
-        run: |
-          nproc
-          systemctl --user show -p DefaultOOMPolicy
-          systemd-run --user --scope --expand-environment=no -p MemoryMax=128M -p MemorySwapMax=0 -p TasksMax=32 -p CPUQuota=100% \
-            /usr/bin/sh -c 'g=$(cut -d: -f3 /proc/self/cgroup); cat "/sys/fs/cgroup$g/memory.oom.group"; systemctl --user show "${g##*/}" -p OOMPolicy'
-      - name: Check that the waiting shell retains a synthetic staging descriptor
-        run: |
-          for interpreter in /usr/bin/sh /usr/bin/bash; do
-            systemd-run --user --pipe --wait --collect --quiet --expand-environment=no \
-              "$interpreter" -c 'cd / && exec 5<&0 0<&1 3>&2 2>/dev/null 4<"$1" && shift && /usr/bin/env -i 5<&- "$@"
-            IFS=: read -r _ _ group </proc/self/cgroup && exec /usr/bin/cat "/sys/fs/cgroup$group/memory.events" >&3' \
-              sh /dev/null /usr/bin/python3 -ISc '
-          import os
-          for n in range(3,32):
-              if os.path.exists(f"/proc/{os.getppid()}/fd/{n}"):
-                  print("parent descriptor", n)
-          ' </dev/null
-          done
+          }
+          src=crates/bench-cli/src
+          case "$PROBE" in
+          handles)
+            patch $src/trial/lab.rs '"handles": HANDLES,' '"handles": HANDLES, "later": handles("self"),'
+            patch $src/trial/lab.rs '    // Bash counts how deep' '    eprintln!("{seen:#}");
+              // Bash counts how deep'
+            lab trial::lab::a_worker_finds_nothing_that_belongs_to_the_host
+            for module in ctypes glob json resource signal socket subprocess time traceback; do
+              /usr/bin/python3 -IS -c 'import os, sys
+          __import__(sys.argv[1])
+          for n in os.listdir("/proc/self/fd"):
+              if int(n) > 2 and os.path.exists("/proc/self/fd/" + n): print(sys.argv[1], n, os.readlink("/proc/self/fd/" + n))' $module 3>&- 4>&- </dev/null
+            done ;;
+          recovery)
+            echo "== unchanged"; lab trial::lab::pooled_recovery_keeps_exactly_one_receipt
+            patch $src/trial/sandbox.rs '/proc/{pid}/fd/5' '/proc/{pid}/fd/10'
+            echo "== looks at handle 10"; lab trial::lab::pooled_recovery_keeps_exactly_one_receipt ;;
+          memory)
+            echo "== unchanged"; for _ in 1 2 3; do lab admission::worker::tests::quotas_and_tree_shutdown; done
+            patch $src/admission/worker.rs '"RuntimeMaxSec=30s",' '"RuntimeMaxSec=30s", "-p", "OOMPolicy=continue",'
+            echo "== OOMPolicy=continue"; for _ in 1 2 3; do lab admission::worker::tests::quotas_and_tree_shutdown; done ;;
+          esac

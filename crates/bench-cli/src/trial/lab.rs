@@ -1562,3 +1562,92 @@ with open("cache.db", "w+b") as data:
         Reason::ConcurrentChange
     );
 }
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_subscription_resumes_in_a_clean_sandbox() {
+    use tests::subscriptions::{accepted, limited, login, next, principal};
+    const KEY: &str = "MFB_PLANTED_ACCOUNT";
+    // Plant an invented marker in the coordinator's environment without
+    // changing the environment shared with other tests.
+    let Ok(marker) = std::env::var(KEY) else {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.env(KEY, unused());
+        ran_one_test(child.args([
+            "--ignored",
+            "--exact",
+            "trial::lab::a_subscription_resumes_in_a_clean_sandbox",
+        ]));
+        return;
+    };
+    let scratch = Scratch::new();
+    let file = scratch.0.join("account-marker");
+    fs::write(&file, &marker).unwrap();
+    let script = worker(
+        &(format!("ACCOUNT_FILE = {}", json!(file))
+            + r#"
+assert not os.path.exists(ACCOUNT_FILE)
+assert 'MFB_PLANTED_ACCOUNT' not in os.environ
+with open('src/parcel.c', 'a') as source:
+    source.write(infer(1, 'edit'))
+with open('src/parcel.c') as source:
+    assert source.read().endswith('/* lab */')
+answer(infer(2, 'checked'))
+"#),
+    );
+    let mut request = suite::fixture::subscription_request();
+    request
+        .config
+        .subscription
+        .as_mut()
+        .unwrap()
+        .harness_build_digest = Id::of(&script).hex().try_into().unwrap();
+    let plan = tests::lock_plan(request);
+    let mut limits = setup().limits;
+    limits.inference = Some(Quota::calls(3));
+    let dir = scratch.0.join("run");
+    let mut runner = Runner::create(&dir, &plan, setup().stamp, &script, limits).unwrap();
+    let terms = runner.subscription(principal()).unwrap();
+    let ledger = Scratch::new();
+    let broker = Broker::create(&ledger.0, Id::of(b"lab")).unwrap();
+    broker.sign_in(login(terms, b"one")).unwrap();
+    broker.approve_subscription(terms, true, true).unwrap();
+    let first = next(&mut runner, &broker, |input| {
+        assert_eq!(input, "edit");
+        limited()
+    })
+    .unwrap();
+    assert_eq!(first.report().end, End::Interrupted);
+    assert!(matches!(
+        next(&mut runner, &broker, |_| panic!()),
+        Err(Error::Provider { .. })
+    ));
+    drop(runner);
+    drop(broker);
+    let broker = Broker::resume(&ledger.0, Id::of(b"lab")).unwrap();
+    broker.sign_in(login(terms, b"two")).unwrap();
+    let mut runner = Runner::open(&dir, &plan).unwrap();
+    let mut replies = [("edit", "/* lab */"), ("checked", "done")]
+        .into_iter()
+        .enumerate();
+    let second = next(&mut runner, &broker, |input| {
+        assert!(!input.contains(&marker));
+        let (n, (question, text)) = replies.next().unwrap();
+        assert_eq!(input, question);
+        (accepted(n as u8).0, text.into())
+    })
+    .unwrap();
+    assert_eq!(answer(&second), "done");
+    assert!(
+        second.result().unwrap().files()["src/parcel.c"]
+            .bytes()
+            .ends_with(b"/* lab */")
+    );
+    assert_eq!(
+        second.provider().unwrap().retry_of.as_ref(),
+        Some(&first.report().attempt)
+    );
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+    assert_eq!(runner.receipts().unwrap().len(), 2);
+    assert_eq!(fs::read_to_string(file).unwrap(), marker);
+}

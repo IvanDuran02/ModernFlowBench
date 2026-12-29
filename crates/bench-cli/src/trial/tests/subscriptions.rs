@@ -3,10 +3,10 @@ use super::*;
 use broker::{Error as Limit, Refusal as Declined, Subscription};
 use modernflowbench_core::suite::{CallOutcome, Measure, Missing, ProviderCall, ProviderLimit};
 
-fn principal() -> Id {
+pub(in crate::trial) fn principal() -> Id {
     Id::of(b"reviewer")
 }
-fn login(plan: Subscription, window: &[u8]) -> Session {
+pub(in crate::trial) fn login(plan: Subscription, window: &[u8]) -> Session {
     Session {
         route: plan.route,
         window: Id::of(window),
@@ -26,7 +26,7 @@ fn start<'p>(fake: &Fake, plan: &'p Locked) -> (Runner<'p>, Scratch, Broker, Sub
     broker.approve_subscription(terms, true, true).unwrap();
     (runner, dir, broker, terms)
 }
-fn limited() -> (Simulated, String) {
+pub(in crate::trial) fn limited() -> (Simulated, String) {
     (
         Simulated::Refused(Declined::Allowance {
             reset_boot_ms: Some(boot_ms() + 60_000),
@@ -42,7 +42,7 @@ fn pause() -> (Simulated, String) {
         String::new(),
     )
 }
-fn accepted(n: u8) -> (Simulated, String) {
+pub(in crate::trial) fn accepted(n: u8) -> (Simulated, String) {
     (
         Simulated::Demand {
             provider_key: Id::of(&[n]),
@@ -51,7 +51,7 @@ fn accepted(n: u8) -> (Simulated, String) {
         "answer".into(),
     )
 }
-fn next(
+pub(in crate::trial) fn next(
     runner: &mut Runner<'_>,
     broker: &Broker,
     mut script: impl FnMut(&str) -> (Simulated, String),

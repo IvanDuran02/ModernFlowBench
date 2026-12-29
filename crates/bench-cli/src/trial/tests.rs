@@ -279,7 +279,7 @@ fn another_plan() -> Locked {
     request.seed += 1;
     lock_plan(request)
 }
-fn lock_plan(request: modernflowbench_core::suite::Request) -> Locked {
+pub(super) fn lock_plan(request: modernflowbench_core::suite::Request) -> Locked {
     let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
     let digest = draft.digest().to_owned();
     draft.lock(&digest).unwrap()
@@ -3175,4 +3175,4 @@ mod activity {
     }
 }
 
-mod subscriptions;
+pub(super) mod subscriptions;

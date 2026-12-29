@@ -267,7 +267,9 @@ cargo test --locked -p modernflowbench --lib trial
 .venv/bin/python -I scripts/check-suite.py
 ```
 
-The lab needs what is listed under [requirements](#requirements), and Python 3. Scripted workers look for grader files, paths and variables of the user, sockets, keys and other processes. They fill memory, folders and the process table, and leave writers in sessions of their own. The coordinator is killed with `SIGKILL` at four different times. A separate test stops it with `SIGSTOP` for 1.5 seconds and resumes it with `SIGCONT`. Both an in-time answer and a missed deadline must retain the pause after reopening.
+The lab needs what is listed under [requirements](#requirements), and Python 3. In `a_subscription_resumes_in_a_clean_sandbox`, an exhausted allowance stops a scripted worker. The same plan resumes in a new synthetic window, edits a file and checks the edit before a second request. The coordinator plants an invented account marker in a host file and environment variable and checks that it stays out of the worker and the provider requests.
+
+Scripted workers look for grader files, paths and variables of the user, sockets, keys and other processes. They fill memory, folders and the process table, and leave writers in sessions of their own. The coordinator is killed with `SIGKILL` at four different times. A separate test stops it with `SIGSTOP` for 1.5 seconds and resumes it with `SIGCONT`. Both an in-time answer and a missed deadline must retain the pause after reopening.
 
 Run one test at a time in release mode. The [recording cost lab](roadmap/activity.md#recording-cost) measures elapsed time with large projects.
 

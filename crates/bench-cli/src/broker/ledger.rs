@@ -64,6 +64,16 @@ impl Lease {
             self.terms.scope.route.billing.unit()
         }
     }
+
+    fn check_window(&self, db: &Connection, subscriptions: bool, boot: &str) -> Result<()> {
+        if subscriptions {
+            let pool = subscription::account(self.scope().route, self.window());
+            if let Some(error) = subscription::stopped(db, &pool, self.scope().plan, boot)? {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn check_pool(
@@ -87,9 +97,6 @@ fn check_pool(
         .exists([id])?
     {
         return Err(Error::Quarantined);
-    }
-    if unit == "calls" {
-        subscription::available(db, id, boot)?;
     }
     if let Some((until, prior)) = db
         .query_row(
@@ -139,6 +146,7 @@ impl Store {
 
     pub(super) fn validate_lease(&self, lease: &Lease, now: i64) -> Result<()> {
         self.validate_active(lease, now)?;
+        lease.check_window(&self.db, self.subscriptions, &self.boot)?;
         for (pool, limit) in lease.terms.pools() {
             check_pool(&self.db, &pool, lease.unit(), limit, now, &self.boot)?;
         }
@@ -224,6 +232,7 @@ impl Store {
                 t.max_calls
             ],
         )?;
+        lease.check_window(&tx, self.subscriptions, &self.boot)?;
         let unit = lease.unit();
         for (pool, limit) in t.pools() {
             tx.execute(
@@ -274,8 +283,7 @@ impl Store {
             Err(Error::Throttled(until))
                 if lease.subscription.is_some() && until >= lease.terms.deadline_boot_ms =>
             {
-                subscription::stop(&self.db, &lease.terms.pools()[0].0, Some(until), &self.boot)?;
-                Err(Error::Allowance(Some(until)))
+                Err(subscription::stop_plan(&self.db, lease)?)
             }
             result => result,
         }
@@ -320,6 +328,7 @@ impl Store {
         if calls >= t.max_calls || used > t.allowance || request.request_cap > t.allowance - used {
             return Err(Error::Exhausted);
         }
+        lease.check_window(&tx, self.subscriptions, &self.boot)?;
         let pools = t.pools();
         let cap = if billing == Billing::Api {
             request.request_cap
@@ -343,6 +352,14 @@ impl Store {
                 }
             ],
         )?;
+        if lease.subscription.is_some() {
+            // Only a committed dispatch proves the prior wait elapsed on
+            // this boot. Never compare a pending wait across boots.
+            tx.execute(
+                "DELETE FROM pause WHERE account_pool=? AND boot_id=? AND until_boot_ms<=?",
+                params![pools[0].0, self.boot, now],
+            )?;
+        }
         for (pool, limit) in pools {
             check_pool(&tx, &pool, lease.unit(), limit, now, &self.boot)?;
             if tx.execute(
@@ -366,12 +383,12 @@ impl Store {
         &mut self,
         r: Receipt,
         limit: Refusal,
-        deadline: i64,
+        lease: &Lease,
         now: i64,
     ) -> Result<Error> {
         let tx = self.db.transaction_with_behavior(Immediate)?;
         let blocked = Self::record_receipt(&tx, r)?;
-        let decision = subscription::refused(&tx, r.operation, limit, deadline, now, &self.boot)?;
+        let decision = subscription::refused(&tx, r.operation, limit, lease, now, &self.boot)?;
         tx.commit()?;
         if blocked {
             return Err(Error::Quarantined);

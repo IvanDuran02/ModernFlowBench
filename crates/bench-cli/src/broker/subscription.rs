@@ -26,7 +26,7 @@ pub enum Refusal {
     Allowance { reset_boot_ms: Option<i64> },
 }
 
-/// Three waits per attempt, even for missing or zero Retry-After values.
+/// Three waits per streak of refusals, even for missing or zero Retry-After values.
 pub const RETRY_DELAYS_MS: [i64; 3] = [1_000, 2_000, 4_000];
 
 impl Subscription {
@@ -189,7 +189,7 @@ pub(super) fn granted(db: &Connection, plan: Id, binding: Id) -> Result<()> {
     }
 }
 
-pub(super) fn stop(db: &Connection, pool: &str, reset: Option<i64>, boot: &str) -> Result<()> {
+fn stop(db: &Connection, pool: &str, reset: Option<i64>, boot: &str) -> Result<()> {
     db.execute(
         "INSERT INTO window_stop VALUES (?,?,?) ON CONFLICT DO NOTHING",
         params![pool, reset, boot],
@@ -197,16 +197,35 @@ pub(super) fn stop(db: &Connection, pool: &str, reset: Option<i64>, boot: &str) 
     Ok(())
 }
 
-pub(super) fn available(db: &Connection, pool: &str, boot: &str) -> Result<()> {
-    let reset = db.query_row(
-        "SELECT CASE WHEN boot_id=? THEN reset_boot_ms END FROM window_stop WHERE account_pool=?",
-        (boot, pool),
-        |row| row.get::<_, Option<i64>>(0),
-    ).optional()?;
-    match reset {
-        Some(at) => Err(Error::Allowance(at)),
-        None => Ok(()),
+pub(super) fn stop_plan(db: &Connection, lease: &Lease) -> Result<Error> {
+    db.execute(
+        "INSERT INTO rate_stop VALUES (?,?) ON CONFLICT DO NOTHING",
+        (
+            account(lease.scope().route, lease.window()),
+            lease.scope().plan.hex(),
+        ),
+    )?;
+    Ok(Error::RateLimit)
+}
+
+/// A provider's exhaustion notice takes precedence over a local rate stop.
+/// A reset time is comparable only on the boot where we observed it.
+pub(super) fn stopped(db: &Connection, pool: &str, plan: Id, boot: &str) -> Result<Option<Error>> {
+    let reset = db
+        .query_row(
+            "SELECT max(CASE WHEN boot_id=? THEN reset_boot_ms END)
+         FROM window_stop WHERE account_pool=? GROUP BY account_pool",
+            (boot, pool),
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?;
+    if let Some(at) = reset {
+        return Ok(Some(Error::Allowance(at)));
     }
+    let limited = db
+        .prepare("SELECT 1 FROM rate_stop WHERE account_pool=? AND plan_digest=?")?
+        .exists((pool, plan.hex()))?;
+    Ok(limited.then_some(Error::RateLimit))
 }
 
 /// Commit proof of refusal with its receipt and the decision it caused.
@@ -215,40 +234,41 @@ pub(super) fn refused(
     db: &Connection,
     operation: Id,
     refusal: Refusal,
-    deadline: i64,
+    lease: &Lease,
     now: i64,
     boot: &str,
 ) -> Result<Error> {
-    let (pool, count): (String, usize) = db.query_row(
-        "SELECT account_pool, (SELECT count(*) FROM refusal r JOIN dispatch d USING(operation)
-            WHERE d.lease_id=outer_d.lease_id)
-         FROM dispatch outer_d WHERE operation=?",
-        [operation.hex()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let pool = account(lease.scope().route, lease.window());
     db.execute("INSERT INTO refusal VALUES (?)", [operation.hex()])?;
-    if let Err(error) = available(db, &pool, boot) {
-        return match error {
-            Error::Allowance(_) => Ok(error),
-            _ => Err(error),
-        };
-    }
-    let reset = match refusal {
-        Refusal::Allowance { reset_boot_ms } => reset_boot_ms,
-        Refusal::Rate { retry_at_boot_ms } => {
-            if let Some(delay) = RETRY_DELAYS_MS.get(count) {
-                let earliest = now.saturating_add(*delay);
-                let until =
-                    ledger::pause(db, &pool, earliest.max(retry_at_boot_ms.unwrap_or(0)), boot)?;
-                if until < deadline {
-                    return Ok(Error::Throttled(until));
-                }
-                Some(until)
-            } else {
-                retry_at_boot_ms
-            }
+    match refusal {
+        Refusal::Allowance { reset_boot_ms } => {
+            stop(db, &pool, reset_boot_ms, boot)?;
+            stopped(db, &pool, lease.scope().plan, boot)?.ok_or(Error::Storage)
         }
-    };
-    stop(db, &pool, reset, boot)?;
-    Ok(Error::Allowance(reset))
+        Refusal::Rate { retry_at_boot_ms } => {
+            // Dispatch is append-only and a declared lease has at most one
+            // outstanding operation. Count across inputs since its last
+            // accepted call, including a call with zero reported usage.
+            let streak: usize = db.query_row(
+                "SELECT count(*) FROM refusal r JOIN dispatch d USING(operation)
+                 WHERE d.lease_id=?1 AND d.rowid > coalesce((
+                     SELECT max(a.rowid) FROM dispatch a JOIN counted_call k USING(operation)
+                     WHERE a.lease_id=?1),0)",
+                [lease.id.hex()],
+                |row| row.get(0),
+            )?;
+            let delay = RETRY_DELAYS_MS.get(streak - 1);
+            // Even the final refusal can carry a retry time for peers.
+            let earliest = now.saturating_add(delay.copied().unwrap_or(RETRY_DELAYS_MS[0]));
+            let until =
+                ledger::pause(db, &pool, earliest.max(retry_at_boot_ms.unwrap_or(0)), boot)?;
+            if let Some(error) = stopped(db, &pool, lease.scope().plan, boot)? {
+                return Ok(error);
+            }
+            if delay.is_none() || until >= lease.terms.deadline_boot_ms {
+                return stop_plan(db, lease);
+            }
+            Ok(Error::Throttled(until))
+        }
+    }
 }

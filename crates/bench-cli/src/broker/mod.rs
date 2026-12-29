@@ -32,6 +32,9 @@ pub enum Error {
     Quarantined,
     Throttled(i64),
     NewWindowRequired,
+    /// Rate limits stopped this plan for this window. Other plans may
+    /// continue when the shared pause ends.
+    RateLimit,
     /// The provider stopped this account window. A reset time, if known,
     /// is for display only.
     Allowance(Option<i64>),
@@ -570,9 +573,7 @@ impl Broker {
         };
         if let Some(limit) = refusal {
             let now = s.now();
-            let error = s
-                .store
-                .refuse(receipt, limit, lease.terms.deadline_boot_ms, now)?;
+            let error = s.store.refuse(receipt, limit, lease, now)?;
             s.validate_active(lease, 1)?;
             return Err(error);
         }

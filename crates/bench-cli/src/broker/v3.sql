@@ -23,14 +23,28 @@ BEGIN SELECT RAISE(ABORT,'retain refusal'); END;
 -- This can precede the very first reservation in a window. The time is
 -- guidance only. Authority to resume comes from a new provider window.
 CREATE TABLE window_stop (
-    account_pool TEXT PRIMARY KEY,
+    account_pool TEXT NOT NULL,
     reset_boot_ms INTEGER,
     boot_id TEXT NOT NULL
 ) STRICT;
+-- Keep the first actual reset on each boot, even if an earlier notice
+-- lacked a time. No observation overwrites another.
+CREATE UNIQUE INDEX stop_observation ON window_stop(account_pool,boot_id,reset_boot_ms IS NULL);
 CREATE TRIGGER immutable_stop BEFORE UPDATE ON window_stop
 BEGIN SELECT RAISE(ABORT,'immutable stop'); END;
 CREATE TRIGGER retain_stop BEFORE DELETE ON window_stop
 BEGIN SELECT RAISE(ABORT,'retain stop'); END;
+
+-- A rate limit can end a plan without exhausting the account.
+CREATE TABLE rate_stop (
+    account_pool TEXT NOT NULL REFERENCES pool,
+    plan_digest TEXT NOT NULL REFERENCES subscription,
+    PRIMARY KEY(account_pool,plan_digest)
+) STRICT;
+CREATE TRIGGER immutable_rate_stop BEFORE UPDATE ON rate_stop
+BEGIN SELECT RAISE(ABORT,'immutable rate stop'); END;
+CREATE TRIGGER retain_rate_stop BEFORE DELETE ON rate_stop
+BEGIN SELECT RAISE(ABORT,'retain rate stop'); END;
 
 -- Count in model calls for declared plans. Their receipts retain the actual
 -- reported units, independently of the local call budget.

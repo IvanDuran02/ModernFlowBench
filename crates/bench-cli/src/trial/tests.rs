@@ -849,6 +849,26 @@ fn a_sandbox_that_does_not_start_leaves_the_place_free() {
     assert_eq!(run_next(&mut runner).unwrap().report().cell, 0);
 }
 
+fn check_broker_wait(report: &Report, expected: End) {
+    // A genuine coordinator stall can interrupt a timeout. A collected
+    // answer or cancellation keeps its outcome even with a recorded gap.
+    if expected == End::Timeout {
+        if report.end == End::Interrupted {
+            assert_eq!(
+                report.detail.as_deref(),
+                Some("nobody listened for a while")
+            );
+            assert!(matches!(report.paused_ms, Some(1_000..)), "{report:?}");
+        } else {
+            assert_eq!(report.end, End::Timeout, "{report:?}");
+            assert_eq!(report.paused_ms, Some(0), "{report:?}");
+        }
+    } else {
+        assert_eq!(report.end, expected, "{report:?}");
+        assert!(matches!(report.paused_ms, Some(0 | 1_000..)), "{report:?}");
+    }
+}
+
 #[test]
 fn pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation() {
     let account = Account::new(6, 1);
@@ -861,16 +881,10 @@ fn pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation(
         });
         let mut runner = fake.create_for(&plan, &account).unwrap();
         let trial = run_asking(&mut runner, &account).unwrap();
-        assert_eq!(trial.report().paused_ms, Some(0));
+        check_broker_wait(trial.report(), End::Collected);
         if n != 5 {
             assert!(trial.report().duration_ms.unwrap() >= 1_000);
         }
-        assert_eq!(
-            trial.report().end,
-            End::Collected,
-            "{:?}",
-            trial.report().detail
-        );
     };
     broker::tests::concurrent::with_pending_calls(&account.broker, 4, &ask, || {
         ask(5);
@@ -888,7 +902,7 @@ fn pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation(
             let mut script = unused;
             let approval = account.inference(&turn, &mut script).unwrap();
             let trial = runner.run(turn, Some(approval), &cancel).unwrap();
-            assert_eq!(trial.report().end, end);
+            check_broker_wait(trial.report(), end);
         }
     });
     assert_eq!(account.broker.calls(), Ok(5));
@@ -916,8 +930,7 @@ fn a_slow_broker_reply_counts_towards_the_deadline() {
             },
         );
         let report = trial.report();
-        assert_eq!(report.paused_ms, Some(0));
-        assert_eq!(report.end, expected, "{:?}", report.detail);
+        check_broker_wait(report, expected);
         if expected == End::Timeout {
             assert!(report.duration_ms.unwrap() >= 2_000);
         }

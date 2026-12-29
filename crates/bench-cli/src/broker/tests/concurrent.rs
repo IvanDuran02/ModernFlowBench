@@ -198,7 +198,10 @@ fn revocation_withholds_the_answer_but_settles_the_original_charge() {
 #[test]
 fn overlapping_throttles_keep_the_longest_pause_without_losing_a_reply() {
     for (slow, fast) in [(110, 140), (140, 110)] {
-        let t = terms();
+        let t = Terms {
+            allowance: 4,
+            ..terms()
+        };
         let (_dir, b) = start(t);
         let lease = reserve(&b, t).unwrap();
         let throttle = |n, retry_at_boot_ms| {
@@ -229,13 +232,29 @@ fn overlapping_throttles_keep_the_longest_pause_without_losing_a_reply() {
         assert_eq!(result, Ok(Charge::Billed(1)));
         assert_eq!(b.calls(), Ok(3));
         for n in [2, 3] {
+            let req = request(t, n, 1);
+            assert_eq!(b.entry(req.operation()).unwrap().status, Status::Uncertain);
+            // The reply ended the call. Its missing receipt can now arrive
+            // twice without charging twice or clearing the account pause.
+            let receipt = evidence(req, n, Charge::Billed(1));
+            b.reconcile(receipt).unwrap();
+            b.reconcile(receipt).unwrap();
             assert_eq!(
-                b.entry(request(t, n, 1).operation()).unwrap().status,
-                Status::Uncertain
+                b.entry(req.operation()).unwrap().status,
+                Status::Settled(Charge::Billed(1))
             );
         }
+        assert_eq!(
+            b.infer(&lease, request(t, 4, 1), LOST),
+            Err(Error::Throttled(140))
+        );
         b.state().unwrap().time = Some(140);
         b.infer(&lease, request(t, 4, 1), demand(4, 1)).unwrap();
+        assert_eq!(
+            b.infer(&lease, request(t, 5, 1), LOST),
+            Err(Error::Exhausted)
+        );
+        assert_eq!(b.calls(), Ok(4));
     }
 }
 

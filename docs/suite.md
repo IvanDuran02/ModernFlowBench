@@ -124,7 +124,7 @@ The private store is a folder of its own that only its owner can use. `Store::cr
 
 To back up a store, close it and copy the whole folder. Restore the whole copy to a new path, not single files into an old folder. A crash can leave a `suites.sqlite3-journal` there, and SQLite would apply it to the restored database and damage it.
 
-Each trial gets its own writable copy of the project and home files in `copies`. Its folder has the name `trial-` with a number, and the file `modernflowbench-trial` shows that it belongs to a trial. The trial does not get to see that file. The copy is deleted afterwards, or when the store opens again after a crash. If that fails, for example because the files belong to another user, saved suites and plans stay readable and current trials continue. New copies are refused until the old files are gone. Call `Store::tidy` after the last trial, because nothing else would report its leftovers.
+A sandbox with a disk of its own can get a writable copy of the project and home files in `copies`. Its folder has the name `trial-` with a number, and the file `modernflowbench-trial` shows that it belongs to a trial. The trial does not get to see that file. The copy is deleted afterwards, or when the store opens again after a crash. If that fails, for example because the files belong to another user, saved suites and plans stay readable and current trials continue. New copies are refused until the old files are gone. Call `Store::tidy` after the last trial, because nothing else would report its leftovers. The [current sandbox](trials.md#what-a-worker-has) keeps its files in memory and does not use `copies`.
 
 Every running trial locks its folder, so no store deletes it, wherever it was moved. Other folders in `copies` are deleted if they have that file or are empty. Everything else there stays and counts as leftovers, even if it appears while the store is open. Anything inside an old trial is deleted with it, except for another store. A store is never deleted, even if a trial made it, and neither is a folder whose `store` file cannot be checked. A deletion also stops at anything that is mounted there, and after five minutes, for example because a program keeps adding files. Both count as leftovers, and the next attempt continues. The file system has to support renames that never replace anything (`RENAME_NOREPLACE`), as ext4, XFS, Btrfs and tmpfs do.
 
@@ -226,7 +226,7 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 - **Leaks.** The marker finds exact copies of grader files. It misses encoded, partial or paraphrased copies.
 - **Trust.** A digest identifies a plan. It does not show who made it. Someone who can replace both the stored objects and the confirmed digest can invent evidence. Only `recheck` runs the project again.
 - **Drivers.** The in-process driver imitates one small C program. The lab builds that program, not arbitrary projects.
-- **Agents.** Edits to files that an arm lacks, protected paths during a run and trial files that belong to another user, for example after a rootless container, belong to M2.6. No suite here says anything about a real workflow.
+- **Agents.** [Trials](trials.md) apply the managed and protected paths to what a worker changed. Files of a trial that belong to another user, for example after a rootless container, are not supported. No suite here says anything about a real workflow.
 
 ## Reproduce
 

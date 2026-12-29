@@ -28,8 +28,8 @@ pub struct Query<'a> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Observation {
-    /// Exact standard output per query, in order. `None` means that the
-    /// project ran but gave no usable answer, for example after a crash.
+    /// Answers in query order. `None` means that the project built but gave
+    /// no usable answer, for example after a crash or a missing interface.
     Answers(Vec<(String, Option<String>)>),
     /// The project did not build.
     Broken,

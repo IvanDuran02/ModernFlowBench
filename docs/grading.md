@@ -22,7 +22,7 @@ In memory, use `Grader::check` with the locked plan and its run. Pass a reopened
 
 ## How a verdict is reached
 
-The driver gets the complete project with the unmanaged edit. It also gets the check IDs, inputs and suite seed. It builds twice from scratch. It must give the same observation both times. Each answer must carry the full check ID in the frozen order. A missing, repeated, extra or reordered ID invalidates the observation. An explicit `None` for a question means the program **ran** and gave no usable answer. That check failed.
+The driver gets the complete project with the unmanaged edit. It also gets the check IDs, inputs and suite seed. It builds twice from scratch. It must give the same observation both times. Each answer must carry the full check ID in the frozen order. A missing, repeated, extra or reordered ID invalidates the observation. An explicit `None` for a question means the project built but gave no usable answer. For example, the program may have crashed or the requested function may be missing. That check failed.
 
 `Trial::result` applies the edit to a fresh copy of the **complete** project. [Generated files](suite.md#reserve-build-folders) never enter the patch. The scorer checks the patch against the plan again during replay, before handing any source to the verifier. The verifier has no access to the worker's directory. Its limits still apply to the reconstructed source, including unexpected files outside the reserved folders.
 
@@ -190,7 +190,7 @@ cargo test --locked -p modernflowbench --lib trial::grading
 
 The [compiler check](../scripts/check-types.py) verifies that a caller cannot create a grader with an unchecked driver. The [independent check](../scripts/check-suite.py) derives the example records byte for byte. It rejects unknown versions, missing fields, malformed digests and impossible call counts. The journal tests lose a process during creation and append, then reopen twice. The offline test uses a run with no worker file or broker.
 
-The prepared Rust labs use the [preparation prerequisites](prepare.md#review-a-build). The library lab grades the original, an incomplete discount, two solutions, a regression and edits to tests and the manifest. The source probe lab runs twice on 20,000 entries totaling 96 MiB, with two relative links. The executable lab checks a crash after printing success, excessive output and a timeout. The library lab also checks a slow optional question and memory pressure during a build or a question. Two more labs cover Cargo profile settings and declared tests, and a task adding a new function. Run them in release mode.
+The prepared Rust labs use the [preparation prerequisites](prepare.md#review-a-build). The library lab grades the original, an incomplete discount, two solutions, a regression and edits to tests and the manifest. The source probe lab runs twice on 20,000 entries totaling 96 MiB, with two relative links. The executable lab checks a crash after printing success, excessive output and a timeout. The library lab also checks a slow optional question and memory pressure during a build or a question. Two more labs cover Cargo profile settings and declared tests, and a task adding a new function. All five passed on Arch Linux x86-64. Run them in release mode.
 
 ```sh
 cargo test --locked --release -p modernflowbench --lib verifier::tests::project -- --ignored --test-threads=1

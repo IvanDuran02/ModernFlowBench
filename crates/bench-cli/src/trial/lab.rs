@@ -623,6 +623,10 @@ fn a_killed_coordinator_leaves_nothing_behind() {
         assert_eq!(trial.report().paused_ms, None);
         let reason = ["not_applicable", "coordinator_lost"][launched];
         assert_eq!(trial.report().pause_reason(), Some(reason));
+        let activity = runner.activity(&receipts[round]).unwrap().unwrap();
+        assert_eq!(json!(activity.observed())["reason"], reason);
+        assert_eq!(json!(activity.commands().unwrap_err()), reason);
+        assert_eq!(json!(activity.summary().split)["reason"], reason);
         assert_eq!(runner.turn().unwrap().unwrap().cell, launches);
         assert!(table == "lease" || trial.report().proof == Proof::Emptied);
         // A sandbox that was still starting ends on its own.
@@ -684,6 +688,12 @@ fn a_paused_coordinator_does_not_blame_the_worker() {
         let trial = runner.trial(&runner.receipts().unwrap()[0]).unwrap();
         let report = trial.report();
         let paused = report.paused_ms.unwrap();
+        let receipt = runner.receipts().unwrap().remove(0);
+        let activity = runner.activity(&receipt).unwrap().unwrap();
+        let summary = activity.summary();
+        let split = summary.split.get().unwrap();
+        assert_eq!(split.paused_ms, paused);
+        assert_eq!(Some(paused + split.unknown_ms), report.duration_ms);
         assert!(
             (1_450..=report.duration_ms.unwrap()).contains(&paused),
             "{report:?}"
@@ -1178,10 +1188,7 @@ fn pooled_trials_preserve_synthetic_approvals_and_cancellation() {
 }
 
 /// Run alone in release mode so VmHWM measures just this coordinator.
-#[test]
-#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
-fn a_project_at_the_suite_limits() {
-    use suite::fixture::{Parcel, request};
+fn large_project() -> Fixture {
     let mut fixture = Fixture::load();
     let project = fixture.0["project"].as_object_mut().unwrap();
     let count = 20_000 - project.len();
@@ -1196,6 +1203,14 @@ fn a_project_at_the_suite_limits() {
         let text = format!("{i:08}{}", "x".repeat(size - 8));
         project.insert(format!("lib/{:04}/{i:05}.txt", i / 100), json!(text));
     }
+    fixture
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_project_at_the_suite_limits() {
+    use suite::fixture::{Parcel, request};
+    let fixture = large_project();
     let start = Instant::now();
     let draft = fixture.propose(request(), &mut Parcel).unwrap();
     drop(fixture);
@@ -1291,4 +1306,111 @@ answer("done")
     assert_eq!(files["bin/tool"].target(), Some(".././src/rates.def"));
     assert_eq!(files["pkg/target/tool"].bytes(), b"tracked");
     assert!(!files.contains_key("target/tool"));
+}
+
+/// Three paired measurements per arm. The two scripts, plans and worker
+/// limits are identical. Only the coordinator's recording is switched off.
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn activity_cost_at_the_suite_limits() {
+    use std::collections::BTreeMap;
+    use suite::fixture::{Parcel, request};
+    let draft = large_project().propose(request(), &mut Parcel).unwrap();
+    let id = draft.digest().to_owned();
+    let plan = draft.lock(&id).unwrap();
+    // Arms start with different amounts of context. Add disposable padding
+    // until the live project is exactly at both limits for both samples.
+    let script = worker(
+        r#"
+paths = [os.path.join(d, name) for d, _, names in os.walk(".") for name in names]
+extra = [f"pad{i}" for i in range(20000 - len(paths))]
+for name in extra:
+    open(name, "wb").close()
+data = "lib/0000/00000.txt"
+original = os.stat(data).st_size
+with open(data, "ab") as f:
+    f.write(b"x" * ((96 << 20) - sum(os.stat(path).st_size for path in paths)))
+assert len(paths + extra) == 20000
+assert sum(os.stat(path).st_size for path in paths + extra) == 96 << 20
+# The second walk can reuse old digests, including on coarse clocks.
+time.sleep(2)
+infer(1, "first")
+start = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+with open(data, "r+b") as f:
+    f.write(b"!")
+end = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+infer(2, "second")
+for name in extra:
+    os.unlink(name)
+os.truncate(data, original)
+with open("/tmp/mfb-activity-1.json", "w") as f:
+    json.dump(dict(format="activity-report-1",commands=[dict(start_ms=start,end_ms=end,
+        steps=["pytest"],cwd="/work",status="passed",start_state=1,end_state=2)],final_state=3),f)
+answer("done")
+time.sleep(2)
+"#,
+    );
+    let mut rows = BTreeMap::<String, [_; 2]>::new();
+    for recording in [false, true, true, false, false, true] {
+        let scratch = Scratch::new();
+        let account = Account::new(6, 2);
+        let mut runner = Runner::create(
+            &scratch.0.join("run"),
+            &plan,
+            setup().stamp,
+            &script,
+            account.limits(),
+        )
+        .unwrap();
+        for index in 0..3 {
+            let turn = runner.turn().unwrap().unwrap();
+            let arm = turn.place().arm_id.clone();
+            let mut respond = |_: &str| {
+                broker::tests::concurrent::before_reply(&account.broker, || {
+                    sleep(Duration::from_millis(800))
+                });
+                (demand(), "ok".into())
+            };
+            let inference = account.inference(&turn, &mut respond).unwrap();
+            let start = Instant::now();
+            let trial =
+                recording::recording(recording, || runner.run(turn, Some(inference), &never()))
+                    .unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(answer(&trial), "done", "{:?}", trial.report());
+            assert_eq!(trial.report().end, End::Collected);
+            let ms = trial.report().duration_ms.unwrap();
+            let pair = rows
+                .entry(arm.clone())
+                .or_insert_with(|| [Vec::new(), Vec::new()]);
+            pair[recording as usize].push((ms, elapsed));
+            if recording {
+                let activity = runner
+                    .activity(&runner.receipts().unwrap()[index])
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(activity.commands().unwrap().len(), 1);
+                let seen = activity.observed().get().unwrap();
+                let cost = recording::sampler::COST.get();
+                println!(
+                    "{arm}: {ms} ms enabled, {elapsed:?} end to end, samples {:?} elapsed {:?} coordinator CPU, group {:?} ms {:?} bytes, states {:?}",
+                    cost.elapsed, cost.cpu, seen.cpu_ms, seen.peak_memory_bytes, seen.file_states
+                );
+                assert_eq!(seen.file_states.len(), 2);
+                assert_eq!(seen.file_states[0].1.get(), Ok(&1));
+                assert_eq!(seen.file_states[1].1.get(), Ok(&2));
+            } else {
+                println!("{arm}: {ms} ms disabled, {elapsed:?} end to end");
+            }
+        }
+    }
+    assert_eq!(rows.len(), 3);
+    for (arm, [mut off, mut on]) in rows {
+        off.sort_unstable();
+        on.sort_unstable();
+        assert_eq!((off.len(), on.len()), (3, 3));
+        let change = 100. * (on[1].0 as f64 / off[1].0 as f64 - 1.);
+        println!("{arm} median duration change {change:.3}%");
+        assert!(change < 1.);
+    }
 }

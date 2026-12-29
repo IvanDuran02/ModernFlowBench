@@ -6,6 +6,8 @@ A [locked plan](suite.md) says which task runs in which arm, and in which order.
 
 This is a library for trusted Rust callers. No command starts a worker yet. Workers are scripts, projects are synthetic and inference comes from the [synthetic broker](broker.md). No account is used.
 
+Use [shared admission](admission.md) to run independent plans concurrently. Call `Runner::create_pooled` and `Runner::open_pooled` with the same pool. The sandbox digest binds the pool and launcher. Ordinary runs keep their original digest. Reopening in a different mode fails with `Version`. A pooled run can also return `Admission` with a [pool refusal](admission.md#refusals). `Cleanup` preserves both a trial error and an error returning its reservation. Restore the pool and reopen the run before continuing.
+
 ## One trial
 
 1. **Ask for a turn.** `Runner::turn` names the next place in the schedule and a random attempt. It allows nothing yet.
@@ -147,7 +149,7 @@ Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user s
 - **Disk.** One trial adds at most the changed files, up to 64 MiB, and its records. Nothing is deleted during a run.
 - **Time.** The deadline follows the clock of the computer, including sleep. A trial without an answer after a sleep is not held against the worker, but its place is used up. Pauses of less than a second count as its time, and so does a provider that is slow. A worker that shares the computer with other programs has less of it.
 - **Workers.** Only scripts have run here. No agent has, and nothing here says anything about a real workflow. Live checks belong to M2.6b.
-- **One at a time.** Parallel workers, retries and one budget for several runs belong to later milestones.
+- **Order.** Each locked plan still runs one worker at a time. Independent pooled runs can overlap. Provider budgets remain with the broker.
 
 ## Reproduce
 

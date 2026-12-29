@@ -43,9 +43,11 @@ mod driver;
 #[cfg(any(test, feature = "fixture-tests"))]
 pub mod fixture;
 mod freeze;
+mod markdown;
 mod plan;
 mod profile;
 mod records;
+mod run;
 mod strict;
 #[cfg(test)]
 mod tests;
@@ -60,8 +62,11 @@ pub use freeze::{Cases, Environment, MAX_BLOB, Rejection, Suite, Validated};
 pub use plan::{Cell, Config, Draft, Exclusion, Identity, Locked, Request};
 pub use profile::{Profile, Start};
 pub use records::{Id, Namespace, Objects, Sha, Stamp};
+pub use run::{
+    Edit, End, Limits, MAX_OPERATIONS, Proof, Quota, Report, Run, Setup, Trial, own_exit,
+};
 pub use strict::MAX_JSON;
-pub use tree::{File, MAX_FILE, Patch, Tree};
+pub use tree::{File, MAX_BYTES, MAX_FILE, MAX_FILES, Patch, Tree};
 
 pub type Result<T> = std::result::Result<T, Refusal>;
 

@@ -1,0 +1,590 @@
+//! What the workers of one run changed, and the records about it. Nothing here
+//! starts a worker. A trusted coordinator reports what it saw, and stored
+//! records are derived again from that report before anyone uses them.
+use super::{
+    File, Patch, Refusal, Result, Tree,
+    case::leak,
+    inventory::digest,
+    plan::Locked,
+    records::{Namespace, Objects, Sha, Stamp, fetch, field},
+    strict,
+    tree::{collides, entry},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// Requests for inference in one trial, so that its record always fits.
+pub const MAX_OPERATIONS: usize = 10_000;
+
+/// Whether this status shows that a worker ran and ended on its own. The shell
+/// that starts it uses 126 and 127 if it cannot, and 128 and the number of a
+/// signal can come from anyone who sent that signal.
+#[must_use]
+pub fn own_exit(code: u64) -> bool {
+    matches!(code, 0..=125 | 128 | 193..=255)
+}
+
+/// What one trial may use. The same for every trial of a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// Everything together, including the files, which stay in memory.
+    pub memory_bytes: u64,
+    /// What a worker can add to the files of its arm in the project, and also
+    /// in its home folder.
+    pub project_bytes: u64,
+    pub home_bytes: u64,
+    /// Each folder for temporary files.
+    pub scratch_bytes: u64,
+    /// 100 is one processor.
+    pub cpu_percent: u64,
+    /// Processes and threads.
+    pub tasks: u64,
+    /// `None` if no worker may ask for any.
+    pub inference: Option<Quota>,
+}
+
+/// Inference available to each worker in a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quota {
+    /// At most [`MAX_OPERATIONS`].
+    pub requests: u64,
+    /// Subscription units for the whole trial.
+    pub units: u64,
+    /// The broker reserves this many units before each request.
+    pub units_per_request: u64,
+}
+
+impl Quota {
+    fn useful(&self) -> bool {
+        (1..=MAX_OPERATIONS as u64).contains(&self.requests)
+            && (1..=strict::SAFE).contains(&self.units)
+            && (1..=self.units).contains(&self.units_per_request)
+    }
+}
+
+/// What all trials of a run have in common.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Setup {
+    /// Names the run and its start.
+    pub stamp: Stamp,
+    /// The program that does the work.
+    pub worker_digest: Sha,
+    /// How the program is confined.
+    pub sandbox_digest: Sha,
+    pub limits: Limits,
+}
+
+/// Why a trial ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum End {
+    /// The worker gave an answer in time and left files that can be graded.
+    Collected,
+    /// It gave an answer, but its files are not an edit.
+    Unusable,
+    /// It ended on its own without an answer.
+    Exited,
+    /// The kernel killed something in the sandbox for lack of memory, and no
+    /// answer came. The limit or this computer can be the reason.
+    OutOfMemory,
+    /// It broke the protocol.
+    Protocol,
+    /// It asked for something that it may not have.
+    Refused,
+    Timeout,
+    /// A request may have used allowance, and no receipt came back.
+    Unsettled,
+    /// The coordinator was lost or could not continue, or something else ended
+    /// the sandbox.
+    Interrupted,
+    Cancelled,
+    /// The worker never got its task, so this place in the schedule is free.
+    NotStarted,
+}
+
+impl End {
+    /// Phase of the frozen attempt record.
+    fn phase(self) -> &'static str {
+        match self {
+            Self::Collected => "collected",
+            Self::Unusable | Self::Exited | Self::Protocol | Self::Refused | Self::Timeout => {
+                "failed"
+            }
+            Self::OutOfMemory | Self::Unsettled | Self::Interrupted => "uncertain",
+            Self::Cancelled | Self::NotStarted => "cancelled",
+        }
+    }
+}
+
+/// How the coordinator knows that nothing of a trial still runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Proof {
+    /// The control group of the trial was emptied and is empty or gone.
+    Emptied,
+    /// The service manager does not know the trial.
+    Absent,
+    /// The computer has started again since.
+    Restarted,
+}
+
+/// What a trusted coordinator saw of one trial after everything had stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// Random, for this attempt only.
+    pub attempt: Namespace,
+    /// Zero-based place in the schedule.
+    pub cell: usize,
+    pub end: End,
+    /// For people. Can contain names that the worker chose.
+    pub detail: Option<String>,
+    /// From the task to the end. `None` if nobody measured it.
+    pub duration_ms: Option<u64>,
+    /// Inference requests that were written down before the broker could get
+    /// them, in order. Its journal knows which of them were sent.
+    pub operations: Vec<Sha>,
+    pub answer: Option<String>,
+    /// Status of the worker. `None` if it did not end on its own.
+    pub exit_code: Option<u64>,
+    /// How often the kernel killed something in the sandbox for lack of memory.
+    pub oom_kills: Option<u64>,
+    pub proof: Proof,
+}
+
+/// `run-setup-2`. The run record and all of its trials refer to it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupDocument {
+    format: String,
+    plan_digest: Sha,
+    setup: Setup,
+}
+
+/// `trial-1`. The report and what follows from it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrialDocument {
+    format: String,
+    setup_digest: String,
+    attempt: Namespace,
+    cell: usize,
+    end: End,
+    detail: Option<String>,
+    duration_ms: Option<u64>,
+    operations: Vec<Sha>,
+    answer_digest: Option<Sha>,
+    edit_digest: Option<Sha>,
+    exit_code: Option<u64>,
+    oom_kills: Option<u64>,
+    proof: Proof,
+    protected: Vec<String>,
+    managed: Vec<String>,
+    marked: Option<String>,
+}
+
+/// `edit-1`. File contents are objects of their own.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditDocument {
+    format: String,
+    files: BTreeMap<String, Option<String>>,
+}
+
+/// What a worker changed, compared with the files that its arm started with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    patch: Patch,
+    /// Protected paths that it touched.
+    protected: Vec<String>,
+    /// Paths that belong to a component which some arm lacks.
+    managed: Vec<String>,
+    /// The complete project with this edit, without its managed paths.
+    result: Tree,
+}
+
+impl Edit {
+    #[must_use]
+    pub fn patch(&self) -> &Patch {
+        &self.patch
+    }
+    /// The edit must not be graded if there are any.
+    #[must_use]
+    pub fn protected(&self) -> &[String] {
+        &self.protected
+    }
+    /// These are kept as evidence, but no arm is graded on them.
+    #[must_use]
+    pub fn managed(&self) -> &[String] {
+        &self.managed
+    }
+}
+
+impl Locked {
+    /// Judge what is left of a trial. Fails if it cannot be an edit.
+    pub fn judge(&self, cell: usize, left: &Tree) -> Result<Edit> {
+        let cell = self.schedule().get(cell).ok_or(Refusal::Format("cell"))?;
+        let arm = Refusal::Format("arm");
+        let start = &self.start(&cell.arm_id).ok_or(arm)?.source;
+        let suite = &self.draft().suite;
+        let mut entries = suite.entries.iter().map(|entry| &entry.case);
+        let case = entries.find(|case| *case.task == *cell.task_id);
+        let guarded = &case.ok_or(Refusal::Format("task"))?.protected;
+
+        let patch = Patch::between(start, left);
+        let among = |rules: &[String]| {
+            let touches = |path: &&str| rules.iter().any(|rule| collides(rule, path));
+            patch.paths().filter(touches).map(str::to_owned).collect()
+        };
+        let managed: Vec<String> = among(&self.draft().managed);
+        let kept = patch.without(&managed);
+        Ok(Edit {
+            protected: among(guarded),
+            result: kept.apply(&suite.env.tree)?,
+            managed,
+            patch,
+        })
+    }
+
+    /// Digest of the `profile-1` document of an arm.
+    fn profile(&self, arm: &str) -> String {
+        let profiles = self.draft().review()["profiles"].as_array();
+        let mut profiles = profiles.into_iter().flatten();
+        let profile = profiles.find(|profile| profile["arm_id"] == arm);
+        profile.map(digest).unwrap_or_default()
+    }
+}
+
+/// One execution of a locked plan.
+pub struct Run {
+    setup: Setup,
+    plan_digest: String,
+    /// Digest of the `run-setup-2` document.
+    digest: String,
+    record: String,
+    objects: Objects,
+}
+
+/// Whether something like this can have happened to a worker with `limit`
+/// milliseconds. Nobody may blame it without evidence that it was at fault.
+fn consistent(report: &Report, edited: bool, limit: u64, requests: u64) -> bool {
+    let answered = report.answer.is_some();
+    let asked = !report.operations.is_empty();
+    let killed = report.oom_kills.is_some_and(|kills| kills > 0);
+    // Not if nobody counted.
+    let spared = report.oom_kills == Some(0);
+    let own = report.exit_code.is_some_and(own_exit);
+    let unclear = report.exit_code.is_some() && !own;
+    // The coordinator that talked to the worker has also stopped it. Another
+    // one only knows what the journal says.
+    let talked = report.duration_ms.is_some();
+    let known = match talked {
+        true => report.proof == Proof::Emptied,
+        false => !answered && report.exit_code.is_none() && report.oom_kills.is_none(),
+    };
+    let in_time = report.duration_ms.is_some_and(|ms| ms < limit);
+    let possible = match report.end {
+        End::Collected | End::Unusable => answered && in_time,
+        End::Exited => own && spared && !answered,
+        End::OutOfMemory => killed && !answered,
+        End::Timeout => talked && !in_time && spared && !unclear && !answered,
+        End::Unsettled => talked && asked && !answered,
+        End::Protocol | End::Refused | End::Cancelled => talked && !answered,
+        End::Interrupted => true,
+        End::NotStarted => !talked && !asked,
+    };
+    let numbers = [report.duration_ms, report.oom_kills];
+    known
+        && possible
+        && edited == (report.end == End::Collected)
+        && numbers.iter().flatten().all(|n| *n <= strict::SAFE)
+        && report.exit_code.is_none_or(|code| code <= 255)
+        && report.operations.len() as u64 <= requests
+}
+
+impl Run {
+    pub fn new(plan: &Locked, setup: Setup) -> Result<Self> {
+        setup.stamp.check()?;
+        let limits = &setup.limits;
+        let sizes = [limits.memory_bytes, limits.project_bytes, limits.home_bytes];
+        let others = [limits.scratch_bytes, limits.cpu_percent, limits.tasks];
+        let useful = |limit: &u64| (1..=strict::SAFE).contains(limit);
+        let quota = limits.inference.as_ref().is_none_or(Quota::useful);
+        if !quota || !sizes.iter().chain(&others).all(useful) {
+            return Err(Refusal::Config("limits"));
+        }
+        let mut objects = Objects::default();
+        let plan_digest = plan.draft().digest();
+        let document = SetupDocument {
+            format: "run-setup-2".into(),
+            plan_digest: plan_digest.to_owned().try_into()?,
+            setup,
+        };
+        let digest = objects.keep(&json!(document));
+        let setup = document.setup;
+        let run = json!({"kind":"run","run_id":setup.stamp.id("run"),
+            "plan_id":plan.stamp().id("plan"),"plan_digest":plan_digest,
+            "started_ms":setup.stamp.created_ms});
+        Ok(Self {
+            record: objects.record(&setup.stamp, run, &[plan_digest], &[&digest]),
+            plan_digest: plan_digest.to_owned(),
+            setup,
+            digest,
+            objects,
+        })
+    }
+    /// Build a run again from its stored setup. `digest` is trusted.
+    pub fn reopen(
+        plan: &Locked,
+        digest: &str,
+        mut object: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Self> {
+        let document = fetch(digest, &mut object)?;
+        let document: SetupDocument = strict::typed(&document, "setup")?;
+        let run = Self::new(plan, document.setup)?;
+        if run.digest != digest {
+            return Err(Refusal::Mismatch);
+        }
+        run.objects.stored(&mut object)?;
+        Ok(run)
+    }
+    #[must_use]
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    #[must_use]
+    pub fn setup(&self) -> &Setup {
+        &self.setup
+    }
+    #[must_use]
+    pub fn objects(&self) -> &Objects {
+        &self.objects
+    }
+
+    /// Derive the records of one trial. `left` has the files of the project
+    /// after everything had stopped, and belongs to [`End::Collected`] only.
+    pub fn record(&self, plan: &Locked, report: Report, left: Option<&Tree>) -> Result<Trial> {
+        if plan.draft().digest() != self.plan_digest {
+            return Err(Refusal::Mismatch);
+        }
+        let cell = plan.schedule().get(report.cell);
+        let cell = cell.ok_or(Refusal::Format("cell"))?;
+        let requests = self.setup.limits.inference.map_or(0, |q| q.requests);
+        if !consistent(
+            &report,
+            left.is_some(),
+            1000 * plan.timeout_seconds(),
+            requests,
+        ) {
+            return Err(Refusal::Format("report"));
+        }
+        let edit = left.map(|left| plan.judge(report.cell, left)).transpose()?;
+        let mut objects = Objects::default();
+        let edit_digest = edit.as_ref().map(|edit| edit.keep(&mut objects));
+        let answer = report.answer.as_ref();
+        let answer_digest = answer.map(|text| objects.add(text.as_bytes().into()));
+
+        // A worker that knows a marker has seen the files of the grader.
+        let files = edit.iter().flat_map(|edit| edit.patch.files());
+        let files = files.map(|(path, file)| (path, file.map_or(&[][..], File::bytes)));
+        let visible = files.chain(answer.map(|text| ("answer", text.as_bytes())));
+        let marked = leak(&plan.draft().suite.markers, visible);
+
+        let sha = |digest: &Option<String>| digest.clone().map(Sha::try_from).transpose();
+        let evidence = objects.keep(&json!(TrialDocument {
+            format: "trial-1".into(),
+            setup_digest: self.digest.clone(),
+            attempt: report.attempt.clone(),
+            cell: report.cell,
+            end: report.end,
+            detail: report.detail.clone(),
+            duration_ms: report.duration_ms,
+            operations: report.operations.clone(),
+            answer_digest: sha(&answer_digest)?,
+            edit_digest: sha(&edit_digest)?,
+            exit_code: report.exit_code,
+            oom_kills: report.oom_kills,
+            proof: report.proof,
+            protected: edit.iter().flat_map(|e| e.protected.clone()).collect(),
+            managed: edit.iter().flat_map(|e| e.managed.clone()).collect(),
+            marked: marked.clone(),
+        }));
+
+        let stamp = &self.setup.stamp;
+        let id = |kind| format!("{kind}_{}", &*report.attempt);
+        let none = |reason: &str| json!({"value":null,"reason":reason});
+        let duration = match report.duration_ms {
+            Some(ms) => json!({"value":ms,"reason":null}),
+            None if report.end == End::NotStarted => none("not_applicable"),
+            None => none("missing"),
+        };
+        // The worker cannot vouch for itself, and nothing else can tell yet.
+        let unknown = none("unsupported");
+        let attempt = json!({"kind":"attempt","run_id":stamp.id("run"),"cell":cell,
+            "attempt_id":id("attempt"),"retry_of":null,"lease_id":id("lease"),
+            "phase":report.end.phase(),"provenance":"unknown","observed_controls_digest":null,
+            "observed":{"model_id":null,"model_release":null,"harness_id":null,
+                "harness_version":null,"effort":null},
+            "usage":{"input_tokens":unknown,"cached_input_tokens":unknown,"output_tokens":unknown,
+                "reasoning_tokens":unknown,"cost_usd_micros":none("not_applicable"),
+                "duration_ms":duration,"compute_ms":unknown,"peak_rss_bytes":unknown,
+                "basis":"synthetic","price_version":null},
+            "context":{"supplied_tokens":unknown,"loaded_tokens":unknown,
+                "skills_available":unknown,"skills_activated":unknown,"memory_reads":unknown,
+                "tool_calls":unknown,"child_count":unknown},
+            "evidence_digest":evidence});
+        let inputs = std::iter::once(&evidence).chain(&answer_digest);
+        let inputs: Vec<_> = inputs.map(String::as_str).collect();
+        let attempt = objects.record(stamp, attempt, &[&self.record], &inputs);
+
+        let capture = match (&edit, &edit_digest) {
+            (Some(edit), Some(edit_digest)) => {
+                let start = plan.start(&cell.arm_id).ok_or(Refusal::Format("arm"))?;
+                let (suite, plan_digest) = (&plan.draft().suite, plan.draft().digest());
+                // The evidence holds the proof that everything had stopped.
+                let capture = json!({"kind":"capture","run_id":stamp.id("run"),
+                    "attempt_id":id("attempt"),"lease_id":id("lease"),"plan_digest":plan_digest,
+                    "suite_digest":suite.digest(),"snapshot_digest":suite.env.tree.digest(),
+                    "profile_digest":plan.profile(&cell.arm_id),
+                    "applied_tree_digest":start.source.digest(),"patch_digest":edit_digest,
+                    "cleanup_digest":evidence,"stopped":true});
+                let files = edit.patch.files().filter_map(|(_, file)| file);
+                let inputs = [&**edit_digest, &evidence].into_iter();
+                let mut inputs: Vec<_> = inputs.chain(files.map(File::digest)).collect();
+                inputs[2..].sort_unstable();
+                inputs.dedup();
+                let parents = [&attempt, plan_digest, suite.digest()];
+                Some(objects.record(stamp, capture, &parents, &inputs))
+            }
+            _ => None,
+        };
+        objects.readable()?;
+        Ok(Trial {
+            report,
+            edit,
+            marked,
+            attempt,
+            capture,
+            objects,
+        })
+    }
+
+    /// Build the records of a trial again from stored objects. Neither the
+    /// objects nor the conclusions in them are trusted, only both digests.
+    pub fn trial(
+        &self,
+        plan: &Locked,
+        attempt: &str,
+        capture: Option<&str>,
+        mut object: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Trial> {
+        let object = &mut object;
+        let evidence = fetch(attempt, object)?;
+        let evidence = fetch(field(&evidence, "evidence_digest"), object)?;
+        let seen: TrialDocument = strict::typed(&evidence, "trial")?;
+        let mut blob = |id: &str| {
+            let bytes = object(id).filter(|bytes| super::hash(bytes) == *id);
+            bytes.ok_or_else(|| Refusal::Blob(id.into()))
+        };
+        let answer = seen.answer_digest.map(|id| blob(&id)).transpose()?;
+        let answer = answer.map(String::from_utf8).transpose();
+        let left = match &seen.edit_digest {
+            Some(id) => {
+                let document: Value = strict::parse(&blob(id)?)?;
+                let edit: EditDocument = strict::typed(&document, "edit")?;
+                let cell = plan.schedule().get(seen.cell);
+                let start = cell.and_then(|cell| plan.start(&cell.arm_id));
+                let start = &start.ok_or(Refusal::Format("cell"))?.source;
+                Some(Patch::load(&edit.files, &mut blob)?.apply(start)?)
+            }
+            None => None,
+        };
+        let report = Report {
+            attempt: seen.attempt,
+            cell: seen.cell,
+            end: seen.end,
+            detail: seen.detail,
+            duration_ms: seen.duration_ms,
+            operations: seen.operations,
+            answer: answer.map_err(|_| Refusal::Format("answer"))?,
+            exit_code: seen.exit_code,
+            oom_kills: seen.oom_kills,
+            proof: seen.proof,
+        };
+        let trial = self.record(plan, report, left.as_ref())?;
+        if trial.attempt != attempt || trial.capture.as_deref() != capture {
+            return Err(Refusal::Mismatch);
+        }
+        trial.objects.stored(object)?;
+        Ok(trial)
+    }
+}
+
+impl Edit {
+    fn keep(&self, objects: &mut Objects) -> String {
+        let files = self.patch.files().map(|(path, file)| {
+            let row = file.map(|file| {
+                objects.add(file.shared());
+                entry(file)
+            });
+            (path.to_owned(), row)
+        });
+        let files = files.collect();
+        let format = "edit-1".into();
+        objects.keep(&json!(EditDocument { format, files }))
+    }
+}
+
+/// The records of one trial. Every conclusion follows from its report.
+pub struct Trial {
+    report: Report,
+    edit: Option<Edit>,
+    marked: Option<String>,
+    attempt: String,
+    capture: Option<String>,
+    objects: Objects,
+}
+
+impl Trial {
+    #[must_use]
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+    /// Only a collected trial has one.
+    #[must_use]
+    pub fn edit(&self) -> Option<&Edit> {
+        self.edit.as_ref()
+    }
+    /// Where something that belongs to the grader appeared, if anywhere.
+    #[must_use]
+    pub fn marked(&self) -> Option<&str> {
+        self.marked.as_deref()
+    }
+    /// The project to grade: the complete one with the edit of the worker.
+    /// `None` if there is no edit, or if it touched something of the grader.
+    #[must_use]
+    pub fn result(&self) -> Option<&Tree> {
+        let edit = self.edit.as_ref().filter(|edit| edit.protected.is_empty());
+        edit.filter(|_| self.marked.is_none()).map(|e| &e.result)
+    }
+    /// Digest of the attempt record.
+    #[must_use]
+    pub fn attempt(&self) -> &str {
+        &self.attempt
+    }
+    /// Digest of the capture record.
+    #[must_use]
+    pub fn capture(&self) -> Option<&str> {
+        self.capture.as_deref()
+    }
+    #[must_use]
+    pub fn objects(&self) -> &Objects {
+        &self.objects
+    }
+}
+
+#[cfg(test)]
+mod tests;

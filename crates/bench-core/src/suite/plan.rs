@@ -9,7 +9,7 @@ use super::{
     profile::{Components, Profile, Start},
     records::{Id, Objects, Stamp, fetch, field},
     strict::{self, SAFE},
-    tree::Tree,
+    tree::{Tree, covers},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -275,7 +275,10 @@ impl Suite {
         let mut session = Session::new(driver, identity, vec![], Objects::default())?;
         let profiles = request.check()?;
         let components = Components::decode(components, &self.env.tree)?;
-        if let Some(path) = leak(&self.markers, components.home()) {
+        // The worker gets the name of the model along with its task.
+        let model = request.expected.model_id.as_deref().unwrap_or_default();
+        let model = [("expected.model_id", model.as_bytes())].into_iter();
+        if let Some(path) = leak(&self.markers, components.home().chain(model)) {
             return Err(Refusal::Leak(path));
         }
         let arms = select(&components, &self.env.tree, &profiles, request.portable)?;
@@ -284,10 +287,11 @@ impl Suite {
             return Err(Refusal::Limit("cells"));
         }
 
+        let managed = components.managed(&profiles);
+        let lacking = |path: &str| managed.iter().any(|rule| covers(rule, path));
         let mut excluded = Vec::new();
         for entry in &self.entries {
-            let managed = |path: &str| components.managed(path, &profiles);
-            let found = if entry.case.edited().any(managed) {
+            let found = if entry.case.edited().any(lacking) {
                 Some((None, "managed_path"))
             } else {
                 let found = unfit(entry, &self.env.tree, &arms, &mut session, self.seed)?;
@@ -379,6 +383,7 @@ impl Suite {
                 "profiles":profiles,"rejected":self.rejected()}),
             starts: arms.into_iter().map(|arm| (arm.id, arm.start)).collect(),
             suite: self.clone(),
+            managed,
             index,
             excluded,
             schedule,
@@ -391,6 +396,8 @@ impl Suite {
 /// A complete proposal. It cannot be scheduled before it is confirmed.
 pub struct Draft {
     pub(super) suite: Suite,
+    /// Files and folders of the project that some arm lacks.
+    pub(super) managed: Vec<String>,
     index: Index,
     starts: BTreeMap<&'static str, Start>,
     excluded: Vec<Exclusion>,
@@ -449,11 +456,25 @@ impl Locked {
     pub fn start(&self, arm: &str) -> Option<&Start> {
         self.draft.starts.get(arm)
     }
+    pub(super) fn stamp(&self) -> &Stamp {
+        &self.draft.index.request.stamp
+    }
+    /// Every trial gets the same time.
+    #[must_use]
+    pub fn timeout_seconds(&self) -> u64 {
+        self.draft.index.request.config.timeout_seconds
+    }
     #[must_use]
     pub fn prompt(&self, task: &str) -> Option<&str> {
         let mut entries = self.draft.suite.entries.iter();
         let entry = entries.find(|entry| *entry.case.task == *task)?;
         Some(&entry.case.prompt)
+    }
+    /// Whether this contains a grader marker, so that no worker may see it.
+    #[must_use]
+    pub fn leaks(&self, bytes: &[u8]) -> bool {
+        let one = [("", bytes)].into_iter();
+        leak(&self.draft.suite.markers, one).is_some()
     }
     /// Every record behind the plan and its suite, and everything `reopen` needs.
     #[must_use]

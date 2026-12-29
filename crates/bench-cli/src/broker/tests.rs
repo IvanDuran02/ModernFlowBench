@@ -24,8 +24,15 @@ impl Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let removed = fs::remove_dir_all(&self.0);
+        // Some tests have moved it.
+        let gone = !self.0.exists();
+        assert!(std::thread::panicking() || gone, "{removed:?}");
     }
+}
+/// The next request is written down and then never sent.
+pub(crate) fn expire_before_sending(b: &Broker) {
+    b.state().unwrap().after_commit = Some(i64::MAX);
 }
 fn id(n: u8) -> Id {
     Id::of(&[n])

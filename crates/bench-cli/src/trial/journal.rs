@@ -1,0 +1,159 @@
+//! What a coordinator has to know after a crash, in the order in which it
+//! happened.
+use super::{Error, Result};
+use crate::broker::storage::{self, DirectoryLock, connect};
+use modernflowbench_core::suite::{Objects, Refusal, Sha, Trial};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::{
+    fs::{self, File, OpenOptions},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+};
+
+const NAME: &str = "run.sqlite3";
+const V1: &str = include_str!("v1.sql");
+
+/// Digests of the records of one attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub attempt: String,
+    /// Only if the worker left an edit.
+    pub capture: Option<String>,
+}
+
+/// An attempt without a result.
+pub(super) struct Lease {
+    pub attempt: String,
+    pub cell: usize,
+    pub boot: String,
+    /// The worker may have got its task.
+    pub launched: bool,
+}
+
+/// Set up the journal in an empty folder.
+pub(super) fn install(dir: &Path, setup: &str, objects: &Objects) -> Result<DirectoryLock> {
+    let lock = storage::lock(dir)?;
+    let path = dir.join(NAME);
+    let mut new = OpenOptions::new();
+    let file = new.write(true).create_new(true).mode(0o600).open(&path)?;
+    let mut db = connect(&path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(V1)?;
+    keep(&tx, objects)?;
+    tx.execute("INSERT INTO run VALUES(1,?)", [setup])?;
+    tx.commit()?;
+    file.sync_all()?;
+    for folder in dir.ancestors().take(2) {
+        File::open(folder)?.sync_all()?;
+    }
+    Ok(lock)
+}
+
+/// Undo [`install`]. Anything else in the folder keeps it alive.
+pub(super) fn discard(dir: &Path) {
+    for name in [NAME, "run.sqlite3-journal"] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+pub(super) fn open(dir: &Path) -> Result<Connection> {
+    Ok(storage::database(&dir.join(NAME), V1)?)
+}
+
+pub(super) fn setup(db: &Connection) -> Result<String> {
+    Ok(db.query_row("SELECT setup FROM run", [], |row| row.get(0))?)
+}
+
+pub(super) fn object(db: &Connection, id: &str) -> Option<Vec<u8>> {
+    let sql = "SELECT bytes FROM object WHERE id=?";
+    let row = db.query_row(sql, [id], |row| row.get(0));
+    row.optional().ok().flatten()
+}
+
+fn keep(tx: &Transaction<'_>, objects: &Objects) -> Result<()> {
+    let mut insert = tx.prepare("INSERT INTO object VALUES(?,?) ON CONFLICT DO NOTHING")?;
+    let mut same = tx.prepare("SELECT 1 FROM object WHERE id=? AND bytes=?")?;
+    for (id, bytes) in objects.iter() {
+        if insert.execute(params![id, bytes])? == 0 && !same.exists(params![id, bytes])? {
+            return Err(Error::Storage);
+        }
+    }
+    Ok(())
+}
+
+/// The next place in the schedule. Every launch used one up.
+pub(super) fn launched(db: &Connection) -> Result<usize> {
+    let count: i64 = db.query_row("SELECT count(*) FROM launch", [], |row| row.get(0))?;
+    usize::try_from(count).map_err(|_| Error::Storage)
+}
+
+pub(super) fn lease(db: &Connection, attempt: &str, cell: usize, boot: &str) -> Result<()> {
+    let cell = i64::try_from(cell).map_err(|_| Error::Storage)?;
+    db.execute(
+        "INSERT INTO lease VALUES(?,?,?)",
+        params![attempt, cell, boot],
+    )?;
+    Ok(())
+}
+
+pub(super) fn launch(db: &Connection, attempt: &str) -> Result<()> {
+    let sql = "INSERT INTO launch SELECT cell,attempt FROM lease WHERE attempt=?";
+    match db.execute(sql, [attempt])? {
+        1 => Ok(()),
+        _ => Err(Error::Storage),
+    }
+}
+
+/// Write down a request before anything can send it.
+pub(super) fn operation(db: &Connection, attempt: &str, id: &str) -> Result<()> {
+    db.execute("INSERT INTO operation VALUES(?,?)", [id, attempt])?;
+    Ok(())
+}
+
+pub(super) fn operations(db: &Connection, attempt: &str) -> Result<Vec<Sha>> {
+    let mut rows = db.prepare("SELECT id FROM operation WHERE attempt=? ORDER BY rowid")?;
+    let ids = rows.query_map([attempt], |row| row.get::<_, String>(0))?;
+    ids.map(|id| Ok(Sha::try_from(id?).map_err(Refusal::from)?))
+        .collect()
+}
+
+/// The attempt that nobody finished, if any. There cannot be two.
+pub(super) fn unfinished(db: &Connection) -> Result<Option<Lease>> {
+    let sql = "SELECT attempt,cell,boot,EXISTS(SELECT 1 FROM launch WHERE attempt=lease.attempt)
+        FROM lease WHERE attempt NOT IN (SELECT attempt FROM result)";
+    let row = db.query_row(sql, [], |row| {
+        Ok((row.get(0)?, row.get::<_, i64>(1)?, row.get(2)?, row.get(3)?))
+    });
+    let Some((attempt, cell, boot, launched)) = row.optional()? else {
+        return Ok(None);
+    };
+    let cell = usize::try_from(cell).map_err(|_| Error::Storage)?;
+    Ok(Some(Lease {
+        attempt,
+        cell,
+        boot,
+        launched,
+    }))
+}
+
+/// Record how an attempt ended, together with everything behind it.
+pub(super) fn finish(db: &mut Connection, trial: &Trial) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    keep(&tx, trial.objects())?;
+    let row = params![&*trial.report().attempt, trial.attempt(), trial.capture()];
+    tx.execute("INSERT INTO result VALUES(?,?,?)", row)?;
+    Ok(tx.commit()?)
+}
+
+/// Every finished attempt in order, including those that never started.
+pub(super) fn receipts(db: &Connection) -> Result<Vec<Receipt>> {
+    let mut rows = db.prepare("SELECT record,capture FROM result ORDER BY rowid")?;
+    let rows = rows.query_map([], |row| {
+        Ok(Receipt {
+            attempt: row.get(0)?,
+            capture: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}

@@ -1,8 +1,9 @@
 //! The synthetic parcel project from `fixture.json`, with an in-process driver
 //! that imitates its C build. Nothing here runs project code.
 use super::{
-    Cases, Config, Draft, Driver, Environment, File, Id, Observation, Query, Request, Result,
-    Suite, Tree, hash,
+    Cases, Config, Draft, Driver, Environment, File, Id, Locked, Observation, Proof, Query, Report,
+    Request, Result, Run, Setup, Suite, Tree, Trial, hash,
+    tree::{Content, Patch},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -90,6 +91,36 @@ impl Fixture {
         rows.find(|row| row["component_id"] == id)
             .expect("component")
     }
+    /// Record the example trials. The plan needs three repetitions.
+    pub fn trials(&self, plan: &Locked, run: &Run) -> Result<Vec<Trial>> {
+        let trials = self.0["trials"].as_array().expect("trials").iter();
+        let trial = |trial: &Value| {
+            let field = |name: &str| trial[name].clone();
+            let places = plan.schedule();
+            let cell = places
+                .iter()
+                .position(|place| json!(place) == trial["place"]);
+            let cell = cell.expect("place");
+            let changes: Option<BTreeMap<_, Option<Content>>> =
+                serde_json::from_value(field("changes")).expect("changes");
+            let start = &plan.start(&places[cell].arm_id).expect("arm").source;
+            let left = changes.map(|files| Patch::decode(&files)?.apply(start));
+            let report = Report {
+                attempt: serde_json::from_value(field("attempt")).expect("attempt"),
+                cell,
+                end: serde_json::from_value(field("end")).expect("end"),
+                detail: serde_json::from_value(field("detail")).expect("detail"),
+                duration_ms: trial["duration_ms"].as_u64(),
+                operations: serde_json::from_value(field("operations")).expect("operations"),
+                answer: serde_json::from_value(field("answer")).expect("answer"),
+                exit_code: trial["exit_code"].as_u64(),
+                oom_kills: trial["oom_kills"].as_u64(),
+                proof: Proof::Emptied,
+            };
+            run.record(plan, report, left.transpose()?.as_ref())
+        };
+        trials.map(trial).collect()
+    }
     /// The current setup after its owner decided that nothing blocked matters.
     #[must_use]
     pub fn without_material_gaps(&self) -> Self {
@@ -109,6 +140,26 @@ pub fn request() -> Request {
         "expected":{"model_id":"model","model_release":"model_1","harness_id":"harness",
             "harness_version":"v1","effort":null}});
     serde_json::from_value(request).expect("request")
+}
+
+/// The plan for [`request`].
+#[must_use]
+pub fn locked() -> Locked {
+    let draft = Fixture::load().propose(request(), &mut Parcel);
+    let draft = draft.expect("draft");
+    let digest = draft.digest().to_owned();
+    draft.lock(&digest).expect("plan")
+}
+
+/// A run of any plan with a worker that does not exist.
+#[must_use]
+pub fn setup() -> Setup {
+    let setup = json!({"stamp":{"namespace":"d".repeat(32),"created_ms":3},
+        "worker_digest":hash(b"worker"),"sandbox_digest":hash(b"sandbox"),
+        "limits":{"memory_bytes":1 << 28,"project_bytes":1 << 26,"home_bytes":1 << 24,
+            "scratch_bytes":1 << 24,"cpu_percent":100,"tasks":32,
+            "inference":{"requests":10000,"units":10000,"units_per_request":1}}});
+    serde_json::from_value(setup).expect("setup")
 }
 
 /// Gives the answers that the compiled project would print.

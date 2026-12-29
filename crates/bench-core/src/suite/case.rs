@@ -132,6 +132,8 @@ pub(super) struct Case {
     pub(super) canary: String,
     requirements: Vec<Requirement>,
     regression: Vec<Id>,
+    /// Files or folders that no edit may touch.
+    pub(super) protected: Vec<String>,
     checks: Vec<Check>,
     controls: Vec<Control>,
 }
@@ -244,6 +246,7 @@ impl Case {
             prompt,
             requirements,
             regression,
+            protected: oracle.protected,
             controls,
         })
     }

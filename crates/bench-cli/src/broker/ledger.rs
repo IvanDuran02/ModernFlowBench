@@ -115,8 +115,12 @@ fn check_active(db: &Connection, lease: &Lease, now: i64, boot: &str, epoch: i64
 }
 
 impl Store {
+    pub(super) fn validate_active(&self, lease: &Lease, now: i64) -> Result<()> {
+        check_active(&self.db, lease, now, &self.boot, self.epoch)
+    }
+
     pub(super) fn validate_lease(&self, lease: &Lease, now: i64) -> Result<()> {
-        check_active(&self.db, lease, now, &self.boot, self.epoch)?;
+        self.validate_active(lease, now)?;
         for (pool, limit) in lease.terms.pools() {
             check_pool(
                 &self.db,
@@ -126,6 +130,15 @@ impl Store {
                 now,
                 &self.boot,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Fails if a request was sent with this lease, or could have been.
+    pub(super) fn unused(&self, lease: &Lease) -> Result<()> {
+        let mut request = self.db.prepare("SELECT 1 FROM dispatch WHERE lease_id=?")?;
+        if request.exists([lease.id.hex()])? {
+            return Err(Error::Duplicate);
         }
         Ok(())
     }
@@ -213,10 +226,18 @@ impl Store {
     }
 
     pub(super) fn revoke(&mut self, id: Option<Id>) -> Result<()> {
+        let id = id.map(Id::hex);
         let tx = self.db.transaction_with_behavior(Immediate)?;
+        if id.is_some()
+            && !tx
+                .prepare("SELECT 1 FROM lease WHERE id=?")?
+                .exists([&id])?
+        {
+            return Err(Error::Denied);
+        }
         tx.execute(
             "UPDATE lease SET revoked=1 WHERE revoked=0 AND (?1 IS NULL OR id=?1)",
-            [id.map(Id::hex)],
+            [id],
         )?;
         release(&tx)?;
         tx.commit()?;

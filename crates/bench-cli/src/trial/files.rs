@@ -1,0 +1,277 @@
+//! Read what a worker left, after everything that could write there has ended.
+use modernflowbench_core::suite::{self, MAX_BYTES, MAX_FILE, MAX_FILES, Tree};
+use rustix::fs::{Dir, Mode, OFlags, ResolveFlags, openat2};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::CString,
+    fs::{self, File, Metadata, Permissions},
+    io::{self, Read},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, PermissionsExt},
+    },
+    path::PathBuf,
+};
+
+/// Files and folders that a worker can add. Empty folders are no part of an
+/// edit, but there can be more of them than files.
+const MAX_ENTRIES: usize = 50_000;
+/// Paths of a tree cannot be deeper.
+const MAX_DEPTH: usize = 65;
+
+/// Why there is no edit. The text is for people.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Problem {
+    /// The worker left something that is not allowed.
+    Rule(String),
+    /// This computer could not read it. The worker is not to blame.
+    Host(String),
+}
+use Problem::{Host, Rule};
+
+/// A path that leads to an open file or folder, whatever its name is now.
+pub(super) fn path(file: &File) -> PathBuf {
+    format!("/proc/self/fd/{}", file.as_raw_fd()).into()
+}
+
+/// How many files and folders a tree becomes on disk.
+pub(super) fn entries(tree: &Tree) -> usize {
+    let mut folders = BTreeSet::new();
+    for mut path in tree.files().keys().map(String::as_str) {
+        while let Some((folder, _)) = path.rsplit_once('/') {
+            if !folders.insert(folder) {
+                break;
+            }
+            path = folder;
+        }
+    }
+    folders.len() + tree.files().len()
+}
+
+struct Folder {
+    handle: File,
+    /// Path from the root, empty or with a final `/`.
+    path: String,
+    names: Vec<CString>,
+}
+
+/// Read every file below `root`. This fails for anything that a [`Tree`]
+/// cannot hold, such as a link, instead of leaving it out. `start` was there
+/// before the worker, so it never counts as too much.
+pub(super) fn read(root: &File, start: &Tree) -> Result<Tree, Problem> {
+    let owner = rustix::process::geteuid().as_raw();
+    let mut free = entries(start) + MAX_ENTRIES;
+    let (mut files, mut bytes) = (BTreeMap::new(), 0);
+    let mut open = |handle: File, path: String| {
+        let names = names(&handle, &path, &mut free)?;
+        let folder = Folder {
+            handle,
+            path,
+            names,
+        };
+        Ok::<_, Problem>(folder)
+    };
+    let top = root.metadata().and_then(|meta| readable(root, &meta));
+    let top = top.map_err(|error| Host(error.to_string()))?;
+    let mut folders = vec![open(top, String::new())?];
+    while let Some(folder) = folders.last_mut() {
+        let Some(name) = folder.names.pop() else {
+            folders.pop();
+            continue;
+        };
+        let Ok(text) = name.to_str() else {
+            let folder = &folder.path;
+            return Err(Rule(format!("{folder}: a name is not UTF-8")));
+        };
+        let place = format!("{}{text}", folder.path);
+        let failed = |error: io::Error| Host(format!("{place}: {error}"));
+        // Look at it without opening it. A FIFO would wait for ever.
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let inside = ResolveFlags::BENEATH | ResolveFlags::NO_XDEV;
+        let handle = openat2(&folder.handle, &*name, flags, Mode::empty(), inside);
+        let handle = File::from(handle.map_err(|error| failed(error.into()))?);
+        let meta = handle.metadata().map_err(failed)?;
+        if meta.uid() != owner {
+            return Err(Rule(format!("{place}: belongs to another user")));
+        }
+        let (kind, mode) = (meta.file_type(), meta.mode());
+        if !kind.is_dir() && !kind.is_file() {
+            return Err(Rule(format!("{place}: neither a file nor a folder")));
+        }
+        let file = readable(&handle, &meta).map_err(failed)?;
+        if kind.is_dir() {
+            if folders.len() >= MAX_DEPTH {
+                return Err(Rule(format!("{place}: nested too deeply")));
+            }
+            folders.push(open(file, format!("{place}/"))?);
+            continue;
+        }
+        // A sparse file can claim to be larger than any memory.
+        bytes += usize::try_from(meta.len())
+            .unwrap_or(usize::MAX)
+            .min(MAX_FILE + 1);
+        if meta.len() > MAX_FILE as u64 || bytes > MAX_BYTES || files.len() >= MAX_FILES {
+            return Err(Rule(format!("{place}: too many files or bytes")));
+        }
+        let mut contents = Vec::new();
+        let read = file.take(MAX_FILE as u64).read_to_end(&mut contents);
+        read.map_err(failed)?;
+        files.insert(place, suite::File::new(mode & 0o100 != 0, &contents));
+    }
+    Tree::new(files).map_err(|refusal| Rule(format!("{refusal:?}")))
+}
+
+/// Open what a handle leads to, even if the worker has taken away its own
+/// permission. A file can have two names, so everything else has to stay.
+fn readable(handle: &File, meta: &Metadata) -> io::Result<File> {
+    let needed = if meta.is_dir() { 0o500 } else { 0o400 };
+    let mode = meta.mode() & 0o7777;
+    if mode & needed != needed {
+        fs::set_permissions(path(handle), Permissions::from_mode(mode | needed))?;
+    }
+    File::open(path(handle))
+}
+
+fn names(folder: &File, place: &str, free: &mut usize) -> Result<Vec<CString>, Problem> {
+    let mut found = Vec::new();
+    let failed = |error| Host(format!("{place}: {error}"));
+    for entry in Dir::read_from(folder).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        if [c".", c".."].contains(&entry.file_name()) {
+            continue;
+        }
+        let left = free.checked_sub(1);
+        *free = left.ok_or_else(|| Rule(format!("{place}: too many files and folders")))?;
+        found.push(entry.file_name().to_owned());
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{broker::tests::Scratch, suite::write};
+    use rustix::fs::{CWD, FileType, mknodat};
+    use std::os::unix::{ffi::OsStrExt, fs::symlink, net::UnixListener};
+
+    #[test]
+    fn a_folder_is_read_completely_or_not_at_all() {
+        let start = |change: &dyn Fn(&std::path::Path)| {
+            let scratch = Scratch::new();
+            let files = [("a", true), ("b/c", false), ("b/d/e", false)];
+            let files = files.map(|(path, exec)| (path.to_owned(), suite::File::new(exec, b"x")));
+            let tree = Tree::new(files.into()).unwrap();
+            write(&scratch.0, &tree).unwrap();
+            assert_eq!(entries(&tree), 5);
+            let root = File::open(&scratch.0).unwrap();
+            // The worker works in the folder after the coordinator opened it.
+            change(&scratch.0);
+            let found = read(&root, &tree);
+            for folder in ["", "b", "b/d"] {
+                let _ = fs::set_permissions(scratch.0.join(folder), Permissions::from_mode(0o700));
+            }
+            (tree, found)
+        };
+        let mode = |root: &std::path::Path, path: &str, mode| {
+            fs::set_permissions(root.join(path), Permissions::from_mode(mode)).unwrap();
+        };
+        // None of this changes any file.
+        for same in [
+            &(|_: &std::path::Path| ()) as &dyn Fn(&std::path::Path),
+            &|root| fs::create_dir_all(root.join("empty/folder")).unwrap(),
+            &|root| {
+                mode(root, "b/d/e", 0);
+                mode(root, "b/d", 0);
+                mode(root, "b", 0);
+                mode(root, "", 0);
+            },
+            &|root| mode(root, "a", 0o111),
+        ] {
+            let (tree, found) = start(same);
+            assert_eq!(found, Ok(tree));
+        }
+        let (_, found) = start(&|root| mode(root, "b/c", 0o700));
+        assert!(found.unwrap().files()["b/c"].exec());
+        let (_, found) = start(&|root| fs::hard_link(root.join("a"), root.join("f")).unwrap());
+        assert_eq!(found.unwrap().files().len(), 4);
+        // Reading a file under one name does not change it under the other.
+        for exec in [false, true] {
+            let (_, found) = start(&|root| {
+                fs::hard_link(root.join("a"), root.join("f")).unwrap();
+                mode(root, "a", if exec { 0o100 } else { 0 });
+            });
+            let found = found.unwrap();
+            assert_eq!(["a", "f"].map(|name| found.files()[name].exec()), [exec; 2]);
+        }
+        let folders = |root: &std::path::Path, count| {
+            for n in 0..count {
+                fs::create_dir(root.join(format!("n{n}"))).unwrap();
+            }
+        };
+        // What was there before does not count.
+        let (tree, found) = start(&|root| folders(root, MAX_ENTRIES));
+        assert_eq!(found, Ok(tree));
+
+        let sparse = |root: &std::path::Path, name: &str, len: usize| {
+            let file = File::create(root.join(name)).unwrap();
+            file.set_len(len as u64).unwrap();
+        };
+        let kind = "neither a file nor a folder";
+        type Row<'a> = (&'a dyn Fn(&std::path::Path), &'a str);
+        let table: [Row; 13] = [
+            (&|root| symlink("a", root.join("link")).unwrap(), kind),
+            (&|root| symlink("/usr", root.join("link")).unwrap(), kind),
+            (
+                &|root| {
+                    let mode = Mode::RUSR | Mode::WUSR;
+                    mknodat(CWD, root.join("fifo"), FileType::Fifo, mode, 0).unwrap();
+                },
+                kind,
+            ),
+            (
+                &|root| drop(UnixListener::bind(root.join("s")).unwrap()),
+                kind,
+            ),
+            (
+                &|root| {
+                    let name = std::ffi::OsStr::from_bytes(b"b/\xff");
+                    fs::write(root.join(name), "").unwrap();
+                },
+                "not UTF-8",
+            ),
+            (&|root| fs::write(root.join("a\nb"), "").unwrap(), "Path"),
+            (
+                &|root| {
+                    fs::create_dir(root.join(".git")).unwrap();
+                    fs::write(root.join(".git/config"), "").unwrap();
+                },
+                "Path",
+            ),
+            (&|root| sparse(root, "huge", MAX_FILE + 1), "too many"),
+            (&|root| sparse(root, "huge", 1 << 40), "too many"),
+            (
+                &|root| (0..4).for_each(|n| sparse(root, &format!("large{n}"), MAX_FILE)),
+                "too many",
+            ),
+            (
+                &|root| fs::create_dir_all(root.join("d/".repeat(MAX_DEPTH))).unwrap(),
+                "nested too deeply",
+            ),
+            (
+                &|root| (0..MAX_FILES).for_each(|n| sparse(root, &format!("n{n}"), 0)),
+                "too many files or bytes",
+            ),
+            (
+                &|root| folders(root, MAX_ENTRIES + 1),
+                "too many files and folders",
+            ),
+        ];
+        for (n, (change, problem)) in table.into_iter().enumerate() {
+            let found = start(change).1.unwrap_err();
+            assert!(
+                matches!(&found, Rule(text) if text.contains(problem)),
+                "{n}: {found:?}"
+            );
+        }
+    }
+}

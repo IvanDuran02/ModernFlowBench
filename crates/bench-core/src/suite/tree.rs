@@ -10,8 +10,8 @@ use std::{
 };
 
 pub const MAX_FILE: usize = 16 << 20;
-const MAX_FILES: usize = 10_000;
-const MAX_BYTES: usize = 64 << 20;
+pub const MAX_FILES: usize = 10_000;
+pub const MAX_BYTES: usize = 64 << 20;
 
 /// File contents with the executable bit. Copies share immutable bytes only.
 #[derive(Clone)]
@@ -46,10 +46,11 @@ impl File {
     pub(super) fn shared(&self) -> Arc<[u8]> {
         self.bytes.clone()
     }
-    /// The entry format of the discovery snapshot.
-    fn entry(&self) -> String {
-        format!("{} {}", u8::from(self.exec), self.digest)
-    }
+}
+
+/// The entry format of the discovery snapshot.
+pub(super) fn entry(file: &File) -> String {
+    format!("{} {}", u8::from(file.exec), file.digest)
 }
 
 impl PartialEq for File {
@@ -62,7 +63,7 @@ impl Eq for File {}
 // Private contents must not reach a panic message.
 impl fmt::Debug for File {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.entry())
+        f.write_str(&entry(self))
     }
 }
 
@@ -121,6 +122,11 @@ pub(super) fn covers(rule: &str, path: &str) -> bool {
     let rest = path.strip_prefix(rule.strip_suffix('/').unwrap_or(rule));
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
+/// Whether something at this path would change what a rule covers. A new file
+/// above it would leave no room for it.
+pub(super) fn collides(rule: &str, path: &str) -> bool {
+    covers(rule, path) || covers(path, rule)
+}
 pub(super) fn valid_rule(rule: &str) -> bool {
     valid_path(rule.strip_suffix('/').unwrap_or(rule))
 }
@@ -173,7 +179,7 @@ impl Tree {
         self.digest.get_or_init(|| digest(&json!(self.snapshot())))
     }
     pub(super) fn snapshot(&self) -> BTreeMap<String, String> {
-        let entry = |(path, file): (&String, &File)| (hash(path.as_bytes()), file.entry());
+        let entry = |(path, file): (&String, &File)| (hash(path.as_bytes()), entry(file));
         self.files.iter().map(entry).collect()
     }
 }
@@ -189,6 +195,20 @@ impl Patch {
             Ok((path.clone(), file))
         };
         files.iter().map(file).collect::<Result<_>>().map(Self)
+    }
+    /// Read an edit whose rows have the format of [`entry`].
+    pub(super) fn load(
+        rows: &BTreeMap<String, Option<String>>,
+        blob: &mut impl FnMut(&str) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let mut file = |row: &String| -> Result<File> {
+            let (exec, id) = row.split_once(' ').ok_or(Refusal::Format("edit"))?;
+            Ok(File::new(exec == "1", &blob(id)?))
+        };
+        let row = |(path, row): (&String, &Option<String>)| {
+            Ok((path.clone(), row.as_ref().map(&mut file).transpose()?))
+        };
+        rows.iter().map(row).collect::<Result<_>>().map(Self)
     }
     /// Capture an edit relative to the tree the worker actually started from.
     /// Files a profile removed beforehand are not part of the edit.
@@ -222,5 +242,16 @@ impl Patch {
     }
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.0.keys().map(String::as_str)
+    }
+    /// The new state of each path, or `None` for a deleted file.
+    pub fn files(&self) -> impl Iterator<Item = (&str, Option<&File>)> {
+        let files = self.0.iter();
+        files.map(|(path, file)| (path.as_str(), file.as_ref()))
+    }
+    /// Leave out these paths, which have to be sorted.
+    pub(super) fn without(&self, paths: &[String]) -> Self {
+        let mut files = self.0.clone();
+        files.retain(|path, _| paths.binary_search(path).is_err());
+        Self(files)
     }
 }

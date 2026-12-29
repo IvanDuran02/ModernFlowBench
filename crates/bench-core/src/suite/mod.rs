@@ -39,6 +39,7 @@
 //! }
 //! ```
 mod case;
+mod cell;
 mod driver;
 #[cfg(any(test, feature = "fixture-tests"))]
 pub mod fixture;
@@ -58,6 +59,7 @@ use crate::{context, inventory};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+pub use cell::CellRecord;
 pub use driver::{Driver, Observation, Query};
 pub use freeze::{Cases, Environment, MAX_BLOB, Rejection, Suite, Validated};
 pub use grade::{Grade, Grader};

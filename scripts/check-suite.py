@@ -331,7 +331,16 @@ def derive_run(fixture, plan, plan_objects, setup):
                 profile_digest=arm["profile_digest"], applied_tree_digest=start, patch_digest=edit_digest,
                 cleanup_digest=evidence, stopped=True)
         trials.append(dict(attempt=attempt, capture=capture, result=result, objects=dict(found)))
-    return dict(digest=root, setup=setup, trials=trials, objects=dict(objects))
+    place = dict(task_id="heavy", arm_id="bare", repetition=3)
+    assert place in record["schedule"] and all(row["place"] != place for row in fixture["trials"])
+    unused, zero, na = Objects(), dict(value=0, reason=None), missing("not_applicable")
+    cell = unused.record(ms, [parent], [], kind="cell", run_id=run, cell=place, attempt_ids=[], grade_id=None,
+                         outcome=dict(status="unrun", strict_pass=None, reason="cancelled", regression="unknown",
+                                      drift="unknown"),
+                         usage=dict(input_tokens=zero, cached_input_tokens=zero, output_tokens=zero,
+                                    reasoning_tokens=zero, cost_usd_micros=zero, duration_ms=na,
+                                    compute_ms=na, peak_rss_bytes=na, basis="synthetic", price_version=None))
+    return dict(digest=root, setup=setup, trials=trials, objects=dict(objects), unrun=dict(digest=cell, objects=unused))
 
 
 def derive_grades(fixture, run):
@@ -391,7 +400,12 @@ def derive_grades(fixture, run):
                 capture_digest=trial["capture"], verifier_digest=sha("parcel-in-process-1"),
                 build=True if checks else None, checks=[dict(c, evidence_digest=evidence) for c in checks],
                 adjudication_digest=None if checks else evidence, outcome=outcome, completion_ppm=completion)
-            trial["grades"].append(dict(digest=grade, objects=stored))
+            item = json.loads(trial["objects"][trial["attempt"]])
+            cells = Objects()
+            cell = cells.record(4, [trial["attempt"], grade], [], kind="cell", run_id=item["run_id"],
+                                cell=row["place"], attempt_ids=[item["attempt_id"]], grade_id="grade_" + evidence[:32],
+                                outcome=outcome, usage=item["usage"])
+            trial["grades"].append(dict(digest=grade, objects=stored, cell=dict(digest=cell, objects=cells)))
             parents.append(grade)
 
 
@@ -460,9 +474,12 @@ setup = dict(
                 cpu_percent=100, tasks=32))
 run = derive_run(fixture, bundles["portable"]["plan_digest"], bundles["portable"]["objects"], setup)
 derive_grades(fixture, run)
+validate(run["unrun"]["objects"])
 for trial, stored in zip(run["trials"], bundle["trials"], strict=True):
     for grade, actual in zip(trial["grades"], stored["grades"], strict=True):
         validate(grade["objects"])
+        validate(grade["cell"]["objects"])
+        assert grade["cell"] == actual["cell"], "Cell or manifest differs"
         for id, text in grade["objects"].items():
             assert actual["objects"].get(id) == text, f"Rust did not store {text}"
 for part in [run, *run["trials"]]:

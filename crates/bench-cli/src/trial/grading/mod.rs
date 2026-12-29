@@ -3,6 +3,8 @@
 //! No worker bytes, sandbox, broker or inference permission are needed.
 //! The run lock excludes dispatch for the lifetime of this handle.
 
+mod cells;
+
 use super::{Error, Receipt, Result, journal};
 use crate::broker::storage::{self, DirectoryLock};
 use modernflowbench_core::suite::{Driver, End, Grade, Grader, Locked, Refusal, Run, Stamp, Trial};

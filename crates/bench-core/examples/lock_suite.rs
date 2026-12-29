@@ -2,7 +2,7 @@
 //! print every object behind them. `scripts/check-suite.py` derives the same
 //! results on its own.
 use modernflowbench_core::suite::{
-    Grader, Locked, Objects, Profile, Request, Result, Run, Stamp,
+    CellRecord, Grader, Locked, Objects, Profile, Request, Result, Run, Stamp,
     fixture::{Fixture, Parcel, request, setup},
 };
 use serde_json::{Value, json};
@@ -22,6 +22,10 @@ fn lock(fixture: &Fixture, request: Request) -> Result<(Locked, Value)> {
     let bundle =
         json!({"plan_digest":plan.draft().digest(),"review":review,"objects":texts(&objects)});
     Ok((plan, bundle))
+}
+
+fn cell(row: &CellRecord) -> Value {
+    json!({"digest":row.digest(),"objects":texts(row.objects())})
 }
 
 fn main() -> Result<()> {
@@ -44,13 +48,18 @@ fn main() -> Result<()> {
         if let Some(first) = grader.grade(&trial)? {
             let again = grader.regrade(&trial, &first)?;
             for grade in [first, again] {
-                grades.push(json!({"digest":grade.digest(),"objects":texts(grade.objects())}));
+                grades.push(json!({"digest":grade.digest(),"objects":texts(grade.objects()),"cell":cell(grade.cell())}));
             }
         }
         trials.push(json!({"attempt":trial.attempt(),"capture":trial.capture(),
             "result":result,"objects":texts(trial.objects()),"grades":grades}));
     }
-    let run = json!({"digest":run.digest(),"setup":run.setup(),"trials":trials,
+    let unrun = plan
+        .schedule()
+        .iter()
+        .position(|p| p.task_id == "heavy" && p.repetition == 3 && p.arm_id == "bare")
+        .expect("unused place");
+    let run = json!({"unrun":cell(&run.unrun(&plan,unrun)?),"digest":run.digest(),"setup":run.setup(),"trials":trials,
         "objects":texts(run.objects())});
 
     // The same project after its owner decided that nothing blocked matters.

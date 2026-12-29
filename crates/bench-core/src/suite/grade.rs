@@ -20,7 +20,8 @@
 //! }
 //! ```
 use super::{
-    Driver, End, Locked, Objects, Observation, Refusal, Result, Run, Sha, Stamp, Suite, Trial,
+    CellRecord, Driver, End, Locked, Objects, Observation, Refusal, Result, Run, Sha, Stamp, Suite,
+    Trial,
     case::Case,
     driver::{Call, Replay, Session},
     records::{fetch, field},
@@ -117,6 +118,7 @@ fn bind(plan: &Locked, run: &Run, trial: &Trial) -> Result<()> {
 /// A frozen grade and the private objects it adds. Its attempt and any
 /// original grade stay in their own stores.
 pub struct Grade {
+    cell: CellRecord,
     digest: String,
     attempt: String,
     original: Option<String>,
@@ -125,6 +127,12 @@ pub struct Grade {
 }
 
 impl Grade {
+    /// The corresponding cell and its manifest, derived on every replay.
+    #[must_use]
+    pub fn cell(&self) -> &CellRecord {
+        &self.cell
+    }
+
     #[must_use]
     pub fn digest(&self) -> &str {
         &self.digest
@@ -361,6 +369,7 @@ fn derive(
     let digest = objects.record(&checked.env.stamp, record.clone(), &parents, &[&evidence]);
     objects.readable()?;
     Ok(Grade {
+        cell: CellRecord::graded(&checked.env.stamp, trial, &record, &digest)?,
         digest,
         record,
         objects: objects.with(checked.objects()),

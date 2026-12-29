@@ -273,3 +273,51 @@ fn a_process_lost_at_each_grade_step_leaves_all_or_nothing() {
         }
     }
 }
+
+#[test]
+fn cells_keep_the_schedule_and_never_mix_versions() {
+    let plan = locked();
+    let dir = stored(&plan, 3);
+    let grades = Grades::open(&dir.0, &plan).unwrap();
+    let first = original(&grades);
+    assert!(grades.cells(None).is_err());
+    let other = grades
+        .check(stamp(4), &mut Parcel)
+        .unwrap()
+        .grade(&grades.receipts().unwrap()[2])
+        .unwrap()
+        .unwrap();
+    let rows = grades.cells(None).unwrap();
+    assert_eq!(rows.len(), plan.schedule().len());
+    for (index, row) in rows.iter().enumerate() {
+        let record = row.record();
+        assert_eq!(record["cell"], serde_json::json!(plan.schedule()[index]));
+        if index >= 2 {
+            assert_eq!(record["outcome"]["status"], "unrun");
+            assert!(record["grade_id"].is_null());
+            assert_eq!(record["attempt_ids"], serde_json::json!([]));
+        } else {
+            assert_eq!(record["attempt_ids"].as_array().unwrap().len(), 1);
+            assert_eq!(record["usage"]["duration_ms"]["value"], 12);
+        }
+    }
+    assert_eq!(rows[0].digest(), first.cell().digest());
+    assert_eq!(rows[1].digest(), other.cell().digest());
+    let driver = Later.identity().try_into().unwrap();
+    let mut later = Later;
+    let mut checked = grades.check(stamp(6), &mut later).unwrap();
+    checked.regrade(first.digest()).unwrap();
+    assert!(grades.cells(Some(&driver)).is_err());
+    checked.regrade(other.digest()).unwrap();
+    let again = grades.cells(Some(&driver)).unwrap();
+    assert_eq!(again[0].record()["outcome"]["status"], "fail");
+    assert_eq!(again[0].record()["usage"], rows[0].record()["usage"]);
+    assert_eq!(
+        grades.cells(None).unwrap()[0].digest(),
+        first.cell().digest()
+    );
+    let db = journal::open(&dir.0).unwrap();
+    journal::lease(&db, &"f".repeat(32), 2, "test").unwrap();
+    journal::launch(&db, &"f".repeat(32)).unwrap();
+    assert!(grades.cells(None).is_err());
+}

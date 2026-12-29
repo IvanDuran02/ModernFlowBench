@@ -87,7 +87,8 @@ impl Run {
     /// Complete a confirmed launch prefix. Only the coordinator can establish
     /// which places launched. Scheduled places beyond it are cancelled.
     pub fn cells(&self, plan: &Locked, mut launched: Vec<CellRecord>) -> Result<Vec<CellRecord>> {
-        if self.plan_digest != plan.draft().digest() || launched.len() > plan.schedule().len() {
+        self.check_plan(plan)?;
+        if launched.len() > plan.schedule().len() {
             return Err(Refusal::Mismatch);
         }
         let mut version = None;

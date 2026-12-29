@@ -597,6 +597,7 @@ CASES = [
 
 # M2.7. A changed conclusion, missing parent or second dispatch is never a replay.
 GRADING = [
+    ("core", "suite/cell.rs", "self.check_plan(plan)?;", "", "an_empty_run_cannot_close_another_plan"),
     ("cli", "verifier/services.py", r"HTTP/1\.0", "HTTP/1.0", "check-suite.py"),
     ("core", "suite/grade.rs", "let checked = suite.recheck(stamp, driver)?;", "let checked = suite.clone();",
      "controls_include_each_edit_of_rejected_cases"),

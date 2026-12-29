@@ -360,6 +360,17 @@ fn controls_include_each_edit_of_rejected_cases() {
 }
 
 #[test]
+fn an_empty_run_cannot_close_another_plan() {
+    let run = Run::new(&locked(), setup()).unwrap();
+    let mut other = request();
+    other.seed += 1;
+    let draft = Fixture::load().propose(other, &mut Parcel).unwrap();
+    let digest = draft.digest().to_owned();
+    let plan = draft.lock(&digest).unwrap();
+    assert!(matches!(run.cells(&plan, vec![]), Err(Refusal::Mismatch)));
+}
+
+#[test]
 fn quarantine_and_foreign_trials_never_reach_the_driver() {
     let plan = locked();
     let run = Run::new(&plan, setup()).unwrap();

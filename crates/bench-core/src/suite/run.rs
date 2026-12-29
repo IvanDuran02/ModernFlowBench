@@ -239,7 +239,7 @@ impl Locked {
 /// One execution of a locked plan.
 pub struct Run {
     setup: Setup,
-    pub(super) plan_digest: String,
+    plan_digest: String,
     /// Digest of the `run-setup-1` document.
     digest: String,
     pub(super) record: String,
@@ -346,12 +346,17 @@ impl Run {
         &self.objects
     }
 
-    /// Derive the records of one trial. `left` has the files of the project
-    /// after everything had stopped, and belongs to [`End::Collected`] only.
-    pub fn record(&self, plan: &Locked, report: Report, left: Option<&Tree>) -> Result<Trial> {
+    pub(super) fn check_plan(&self, plan: &Locked) -> Result<()> {
         if plan.draft().digest() != self.plan_digest {
             return Err(Refusal::Mismatch);
         }
+        Ok(())
+    }
+
+    /// Derive the records of one trial. `left` has the files of the project
+    /// after everything had stopped, and belongs to [`End::Collected`] only.
+    pub fn record(&self, plan: &Locked, report: Report, left: Option<&Tree>) -> Result<Trial> {
+        self.check_plan(plan)?;
         let cell = plan.schedule().get(report.cell);
         let cell = cell.ok_or(Refusal::Format("cell"))?;
         if !consistent(&report, left.is_some(), 1000 * plan.timeout_seconds()) {

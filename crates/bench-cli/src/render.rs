@@ -24,7 +24,7 @@ pub fn plain(s: &str) -> String {
     text
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     plain(s)
         .replace('&', "&amp;")
         .replace('<', "&lt;")

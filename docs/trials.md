@@ -65,7 +65,7 @@ The [duration](../plan/m0/01-data.md#outcomes-and-units) and the deadline still 
 
 The [watch](../crates/bench-cli/src/trial/watch.rs) compares two Linux clocks from the start of the first write until the worker stops. The boot clock includes system sleep. The monotonic clock excludes it. The difference in their advances measures sleep, even below one second. A gap of at least one second of awake time between observations also counts in full. Sleep inside that gap counts once. The coordinator keeps checking during provider work and while waiting for the sandbox to empty.
 
-A positive pause total marks the time in the trial. The frozen attempt refers to it by `evidence_digest`. The [pilot](pilot.md) prints the sum as `trial_paused_ms` beside the dispatch and total timings. Those two timers use a monotonic clock and include work outside trials, so do not subtract the sum from them. Graded runs have no report yet. M3.5 must flag each time that includes a pause, including summaries, and distinguish unknown measurements from zero.
+A positive pause total marks the time in the trial. The frozen attempt refers to it by `evidence_digest`. The [pilot](pilot.md) prints the sum as `trial_paused_ms` beside the dispatch and total timings. Those two timers use a monotonic clock and include work outside trials, so do not subtract the sum from them. [Private reports](report.md) mark pauses on elapsed times, first checks and summaries. Unknown measurements keep their reason.
 
 ## What counts as the edit
 

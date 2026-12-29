@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 import signal
 import sqlite3
-import stat
 import subprocess
 import sys
 import time
@@ -48,16 +47,29 @@ def apply(path, expected, stage, end):
         data = stream.read(65537)
     if len(data) > 65536 or hashlib.sha256(data).hexdigest() != expected:
         raise RuntimeError("wrong SQL input")
+    # A file may contain its own transaction. Never append SQL that a
+    # trailing comment could swallow. Discard the whole scratch database
+    # on failure, before any application can see a partial migration.
+    script = data.decode()
+    if not sqlite3.complete_statement(script + "\n;"):
+        raise ProjectFailure(stage)
     with closing(sqlite3.connect(DATABASE, isolation_level=None)) as db:
         # Python can defer signal delivery during a long sqlite3_step.
         db.set_progress_handler(lambda: time.monotonic() >= end, 10000)
         try:
-            db.executescript("BEGIN;\n" + data.decode() + "\n;COMMIT;")
+            db.executescript(script)
         except sqlite3.Error as error:
-            if error.sqlite_errorcode & 255 not in (sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CONSTRAINT,
-                                                     sqlite3.SQLITE_INTERRUPT):
+            # The initial connection and storage errors are runner faults.
+            # A project statement can itself try to open a missing database.
+            if error.sqlite_errorcode & 255 not in (
+                sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_INTERRUPT,
+                sqlite3.SQLITE_MISMATCH, sqlite3.SQLITE_TOOBIG, sqlite3.SQLITE_CANTOPEN,
+                sqlite3.SQLITE_READONLY, sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT,
+            ):
                 raise
             raise ProjectFailure(stage) from error
+        if db.in_transaction:
+            raise ProjectFailure(stage + "-transaction")
 
 
 def children():
@@ -178,21 +190,11 @@ def committed(sql):
         raise RuntimeError("query before teardown")
     if len(sql.encode()) > 4096:
         raise ValueError("query limit")
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        path = Path(str(DATABASE) + suffix)
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            if suffix:
-                continue
-            raise ProjectFailure("database") from None
-        if not stat.S_ISREG(info.st_mode) or (not suffix and info.st_size < 100):
-            raise ProjectFailure("database")
     result = subprocess.run([sys.executable, "-I", "-S", "-c", QUERY], input=sql.encode(),
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             timeout=2, check=True)
     answer = json.loads(result.stdout)
-    if answer in ("database", "query-size", "query-columns", "query-rows"):
+    if answer in ("database", "query-size", "query-columns", "query-rows", "query-value"):
         raise ProjectFailure(answer)
     if not isinstance(answer, list):
         raise RuntimeError("missing query evidence")

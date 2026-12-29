@@ -221,6 +221,8 @@ pub(super) fn result(complete: bool, answer: Vec<u8>, recipe: &Recipe) -> Result
     for stage in [
         "migration",
         "seed",
+        "migration-transaction",
+        "seed-transaction",
         "readiness",
         "exited",
         "oversize",
@@ -229,6 +231,7 @@ pub(super) fn result(complete: bool, answer: Vec<u8>, recipe: &Recipe) -> Result
         "query-size",
         "query-rows",
         "query-columns",
+        "query-value",
     ] {
         if answer == stage.as_bytes() && recipe.services_digest.is_some() {
             return Err(Error::Service(stage));

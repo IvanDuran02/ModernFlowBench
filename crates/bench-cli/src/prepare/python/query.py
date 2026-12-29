@@ -1,6 +1,10 @@
 """Separate process inside Bubblewrap. Only run after the application stops."""
 import json
+from pathlib import Path
+import shutil
 import sqlite3
+import stat
+from tempfile import TemporaryDirectory
 import sys
 from contextlib import closing
 
@@ -22,16 +26,47 @@ def rows(db, sql):
     result = cursor.fetchmany(17)
     if len(result) > 16:
         return json.dumps("query-rows")
-    encoded = json.dumps(result, allow_nan=False, separators=(",", ":"))
+    try:
+        encoded = json.dumps(result, allow_nan=False, separators=(",", ":"))
+    except (ValueError, TypeError):
+        return json.dumps("query-value")
     if len(encoded) > 65536:
         return json.dumps("query-size")
     return encoded
 
 
+def snapshot(target):
+    # No writer remains. Copy the journal or WAL beside the database and
+    # let SQLite rebuild its transient shared-memory index on the copy.
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        path = Path("/tmp/service.sqlite3" + suffix)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if suffix:
+                continue
+            return False
+        if (not stat.S_ISREG(info.st_mode) or not info.st_mode & stat.S_IRUSR
+                or (not suffix and info.st_size < 100)):
+            return False
+        if suffix != "-shm":
+            shutil.copyfile(path, target + suffix)
+    return True
+
+
 def query(sql):
     try:
-        with closing(sqlite3.connect("file:/tmp/service.sqlite3?mode=ro", uri=True)) as connection:
-            return rows(connection, sql)
+        with TemporaryDirectory(dir="/tmp") as folder:
+            target = folder + "/copy.sqlite3"
+            if not snapshot(target):
+                return json.dumps("database")
+            # A hot rollback journal needs a writable connection. The
+            # supplied query only ever reaches the read-only connection.
+            with closing(sqlite3.connect("file:" + target + "?mode=rw", uri=True)) as recovery:
+                recovery.execute("PRAGMA trusted_schema=OFF")
+                recovery.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+            with closing(sqlite3.connect("file:" + target + "?mode=ro", uri=True)) as connection:
+                return rows(connection, sql)
     except sqlite3.Error as error:
         code = getattr(error, "sqlite_errorcode", 0) & 255
         if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CANTOPEN):

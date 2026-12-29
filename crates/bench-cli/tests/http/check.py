@@ -37,6 +37,40 @@ def fails(sql, reason):
 fails("SELECT zeroblob(65537)", "query-size")
 fails("SELECT * FROM wide", "query-columns")
 fails("VALUES " + ",".join(["(0)"] * 17), "query-rows")
+
+# Crash a writer after spilling uncommitted pages. The reader must see
+# the last commit and leave all original files byte-for-byte unchanged.
+def original():
+    return {p: hashlib.sha256(p.read_bytes()).digest() for p in DATABASE.parent.glob(DATABASE.name + "*")}
+
+
+for mode, suffix in [("DELETE", "-journal"), ("WAL", "-wal")]:
+    for path in original():
+        path.unlink()
+    crash = subprocess.run([sys.executable, "-I", "-S", "-c", """
+import os, signal, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("CREATE TABLE tally(n INTEGER, data BLOB)")
+db.execute("INSERT INTO tally VALUES(10, NULL)")
+db.commit()
+assert db.execute("PRAGMA journal_mode=" + sys.argv[2]).fetchone()[0] == sys.argv[2].lower()
+db.execute("PRAGMA cache_size=20")
+db.execute("UPDATE tally SET n=42")
+db.commit()
+db.execute("UPDATE tally SET n=99, data=zeroblob(12582912)")
+os.kill(os.getpid(), signal.SIGKILL)
+""", str(DATABASE), mode])
+    assert crash.returncode == -signal.SIGKILL
+    before = original()
+    assert Path(str(DATABASE) + suffix) in before
+    assert committed("SELECT n FROM tally") == [[42]]
+    assert original() == before
+    DATABASE.chmod(0)
+    fails("SELECT n FROM tally", "database")
+    DATABASE.chmod(0o600)
+
+for path in original():
+    path.unlink()
 DATABASE.write_bytes(b"invalid" * 100)
 fails("SELECT count(*) FROM sqlite_schema", "database")
 DATABASE.unlink()

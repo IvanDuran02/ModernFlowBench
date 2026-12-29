@@ -228,6 +228,8 @@ fn service_requires_matching_recipe_and_tools() {
     for stage in [
         "migration",
         "seed",
+        "migration-transaction",
+        "seed-transaction",
         "readiness",
         "exited",
         "oversize",
@@ -236,6 +238,7 @@ fn service_requires_matching_recipe_and_tools() {
         "query-size",
         "query-rows",
         "query-columns",
+        "query-value",
     ] {
         let bytes = stage.as_bytes().to_vec();
         assert_eq!(
@@ -270,16 +273,52 @@ fn python_api() {
         ("db/migrate.sql", "invalid", "migration"),
         (
             "db/migrate.sql",
+            "CREATE TABLE awards (token TEXT, amount INTEGER); /* note",
+            "migration",
+        ),
+        (
+            "db/migrate.sql",
+            "BEGIN; CREATE TABLE awards (token TEXT, amount INTEGER);",
+            "migration-transaction",
+        ),
+        (
+            "db/migrate.sql",
             "WITH RECURSIVE counter(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM counter WHERE n<1000000000) SELECT max(n) FROM counter;",
             "migration",
         ),
         ("db/seed.sql", "invalid", "seed"),
         (
             "db/seed.sql",
+            "INSERT INTO awards VALUES ('initial', 10); /* note",
+            "seed",
+        ),
+        (
+            "db/seed.sql",
+            "BEGIN; INSERT INTO awards VALUES ('initial', 10);",
+            "seed-transaction",
+        ),
+        (
+            "db/seed.sql",
+            "CREATE TABLE ids(id INTEGER PRIMARY KEY); INSERT INTO ids VALUES ('text');",
+            "seed",
+        ),
+        ("db/seed.sql", "SELECT zeroblob(2000000000);", "seed"),
+        (
+            "db/seed.sql",
+            "ATTACH '/absent/not-here.db' AS other;",
+            "seed",
+        ),
+        (
+            "db/seed.sql",
             "INSERT INTO awards VALUES ('start', 11);",
             "readiness",
         ),
         ("api/app.py", "raise SystemExit(1)", "exited"),
+        (
+            "api/app.py",
+            "import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\nraise SystemExit(1)",
+            "exited",
+        ),
         ("shared/rates.py", "raise SystemExit(1)", "exited"),
     ] {
         let mut files = project().files().clone();
@@ -296,13 +335,16 @@ fn python_api() {
 // Run the verifier-facing calls inside the same sandbox, replacing only
 // the final trusted build script. No project file is a host argument.
 fn transcript(store: &Store) {
-    use std::process::{Command, Stdio};
+    use std::{io::Write, process::Command};
     let mut files = project().files().clone();
     let initial = files.remove("db/migrate.sql").unwrap();
     files.insert("db/migrations/01.sql".into(), initial);
     files.insert(
         "db/migrations/02.sql".into(),
-        File::new(false, b"CREATE INDEX award_amount ON awards(amount);"),
+        File::new(
+            false,
+            b"BEGIN IMMEDIATE; CREATE INDEX award_amount ON awards(amount); COMMIT;",
+        ),
     );
     let tree = Tree::new(files).unwrap();
     let service = Service {
@@ -326,6 +368,34 @@ fn transcript(store: &Store) {
         None,
         std::process::id().into(),
     );
+    let (mut command, script) = lab_command(&launch, &document);
+    let mut child = command
+        .env(
+            "XDG_RUNTIME_DIR",
+            std::env::var_os("XDG_RUNTIME_DIR").unwrap(),
+        )
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"checked");
+    drop(copy);
+    store.tidy().unwrap();
+}
+
+// Python consumes the trusted lab script from stdin before running it.
+// Controller arguments can be visible to the project via procfs.
+fn lab_command(
+    launch: &std::process::Command,
+    document: &Value,
+) -> (std::process::Command, String) {
+    use std::process::{Command, Stdio};
     let mut args: Vec<_> = launch.get_args().collect();
     let helper = args
         .pop()
@@ -339,20 +409,24 @@ fn transcript(store: &Store) {
         document,
         include_str!("../../../tests/http/check.py")
     );
-    let output = Command::new(linux::TIMEOUT)
+    assert_eq!(args.pop().unwrap(), "-c");
+    let mut command = Command::new(linux::TIMEOUT);
+    command
         .args(args)
-        .arg(script)
+        .arg("-")
         .current_dir("/")
         .env_clear()
-        .env(
-            "XDG_RUNTIME_DIR",
-            std::env::var_os("XDG_RUNTIME_DIR").unwrap(),
-        )
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"checked");
-    drop(copy);
-    store.tidy().unwrap();
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    (command, script)
+}
+
+#[test]
+fn lab_checks_are_not_command_arguments() {
+    let mut launch = std::process::Command::new(linux::TIMEOUT);
+    launch.args(["python3", "-c", include_str!("../build.py")]);
+    let (command, script) = lab_command(&launch, &json!({"input":"sample"}));
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["python3", "-"]);
+    assert!(script.contains("sample") && script.contains("SELECT count(*)"));
 }

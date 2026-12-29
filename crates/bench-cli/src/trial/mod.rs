@@ -650,7 +650,15 @@ impl Talk<'_> {
         let ended = self.converse(task, inference);
         // It can also end right after a pause.
         self.watch.look();
-        ended
+        match ended {
+            // Nobody has looked at a message that is too long, late or cut off.
+            Err((End::Exited | End::Protocol | End::Refused | End::Timeout, _))
+                if self.plan.leaks(&self.received) =>
+            {
+                Err(marked("request"))
+            }
+            ended => ended,
+        }
     }
 
     fn converse(

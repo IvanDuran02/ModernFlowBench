@@ -1219,6 +1219,31 @@ fn no_grader_marker_reaches_a_worker() {
     assert_eq!(run_next(&mut runner).err(), leak);
     assert_eq!(runner.receipts(), Ok(vec![]));
 
+    // It does not matter whether a message was read, too long or cut off.
+    let spaces = " ".repeat(wire::MAX_FRAME);
+    let first = r#"{"id":1,"input":"question"}"#;
+    for (text, late) in [
+        (marker.clone(), false),
+        (format!("{marker}{spaces}"), false),
+        (format!("{marker}{spaces}\n"), false),
+        (format!("{first}\n{marker}\n"), false),
+        (marker.clone(), true),
+    ] {
+        let fake = Fake::new(move |inside, _| {
+            let session = &inside.session;
+            let infer = format!(r#"{{"version":2,"session":"{session}","infer":{first}}}"#);
+            inside.write(text.replace(first, &infer).as_bytes());
+            if late {
+                assert_eq!(inside.line(), None);
+            }
+        });
+        let plan = if late { hasty() } else { locked() };
+        let trial = run_next(&mut fake.create(&plan).unwrap()).unwrap();
+        assert_eq!(trial.report().end, End::Interrupted);
+        let detail = trial.report().detail.as_deref();
+        assert_eq!(detail, Some("the request has a grader marker"));
+    }
+
     // Whatever is wrong with a request, this comes first.
     let request = |id: u64, input: &str| json!({"id":id,"input":input});
     for request in [request(1, &marker), request(2, &marker), json!([marker])] {

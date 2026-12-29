@@ -1,6 +1,5 @@
 use super::{Grades, Result, journal};
 use modernflowbench_core::suite::{CellRecord, Refusal, Sha};
-use rusqlite::{OptionalExtension, params};
 
 impl Grades<'_> {
     /// Snapshot the whole schedule in order, treating the remaining places as
@@ -12,10 +11,6 @@ impl Grades<'_> {
             return Err(Refusal::Mismatch.into());
         }
         let grades = self.database()?;
-        let mut selected = grades.prepare(
-            "SELECT digest FROM grade WHERE attempt=? AND
-            ((?2 IS NULL AND original IS NULL) OR (?2=driver AND original IS NOT NULL))",
-        )?;
         let mut launches = trials.prepare(
             "SELECT launch.cell,result.record FROM launch LEFT JOIN result USING(attempt)
              ORDER BY launch.cell",
@@ -27,8 +22,7 @@ impl Grades<'_> {
             let index: usize = row.get(0)?;
             let attempt: Option<String> = row.get(1)?;
             let attempt = attempt.ok_or(Refusal::Mismatch)?;
-            let key = params![attempt, regrade.map(|id| &**id)];
-            let digest: Option<String> = selected.query_row(key, |r| r.get(0)).optional()?;
+            let digest = super::selected(&grades, &attempt, regrade.map(|id| &**id))?;
             let (trial, grade) = self.read(&digest.ok_or(Refusal::Mismatch)?)?;
             let driver = grade.record()["verifier_digest"].clone();
             if index != cells.len()

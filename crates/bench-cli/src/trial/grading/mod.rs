@@ -17,7 +17,7 @@ use std::{
 };
 
 const NAME: &str = "grades.sqlite3";
-const V1: &str = include_str!("v1.sql");
+const V2: &str = include_str!("v2.sql");
 
 /// The private grade journal of a single run.
 pub struct Grades<'p> {
@@ -59,7 +59,7 @@ impl<'p> Grades<'p> {
         let empty: bool = db.query_row(sql, [], |row| row.get(0))?;
         if empty {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute_batch(V1)?;
+            tx.execute_batch(V2)?;
             point("schema");
             tx.execute("INSERT INTO run VALUES(1,?)", [store.run.digest()])?;
             point("bound");
@@ -86,7 +86,7 @@ impl<'p> Grades<'p> {
         if !storage::is_at(self.lock.folder(), &self.dir) {
             return Err(Error::Storage);
         }
-        let db = storage::database(&self.dir.join(NAME), V1)?;
+        let db = storage::database(&self.dir.join(NAME), V2)?;
         if journal::setup(&db)? != self.run.digest() {
             return Err(Refusal::Mismatch.into());
         }
@@ -177,7 +177,15 @@ impl<'p> Grades<'p> {
         })
     }
 
-    fn append(&self, trial: &Trial, grade: &Grade) -> Result<()> {
+    /// Map a finished attempt to its original or latest exploratory version.
+    pub fn lookup(&self, receipt: &Receipt, driver: Option<&str>) -> Result<Option<Grade>> {
+        let trial = self.trial(receipt)?;
+        let db = self.database()?;
+        let id = selected(&db, trial.attempt(), driver)?;
+        id.map(|id| self.reopen(&id)).transpose()
+    }
+
+    fn append(&self, trial: &Trial, grade: &Grade, previous: Option<&str>) -> Result<()> {
         // Recheck membership after the driver returns. No transaction spans
         // an external call.
         let receipt = Receipt {
@@ -191,16 +199,16 @@ impl<'p> Grades<'p> {
         let driver = grade.record()["verifier_digest"]
             .as_str()
             .ok_or(Refusal::Mismatch)?;
-        let sql = "SELECT digest FROM grade WHERE attempt=? AND original IS ?
-            AND (original IS NULL OR driver=?)";
-        let key = params![trial.attempt(), grade.original(), driver];
-        let existing: Option<String> = tx.query_row(sql, key, |row| row.get(0)).optional()?;
-        if let Some(id) = existing {
-            if id != grade.digest() {
-                return Err(Refusal::Mismatch.into());
-            }
-            self.reopen(&id)?;
-            return Ok(());
+        let analysis = grade.original().map(|_| driver);
+        let current = selected(&tx, trial.attempt(), analysis)?;
+        if current.as_deref() != previous {
+            return Err(Refusal::Mismatch.into());
+        }
+        if tx
+            .prepare("SELECT 1 FROM cell WHERE analysis=?")?
+            .exists([analysis.unwrap_or("original")])?
+        {
+            return Err(Refusal::Mismatch.into());
         }
         journal::keep(&tx, grade.objects())?;
         point("objects");
@@ -209,14 +217,27 @@ impl<'p> Grades<'p> {
             trial.attempt(),
             trial.capture(),
             driver,
-            grade.original()
+            grade.original(),
+            previous
         ];
-        tx.execute("INSERT INTO grade VALUES(?,?,?,?,?)", row)?;
+        tx.execute("INSERT INTO grade VALUES(?,?,?,?,?,?)", row)?;
         point("indexed");
         tx.commit()?;
         point("committed");
         Ok(())
     }
+}
+
+fn selected(db: &Connection, attempt: &str, driver: Option<&str>) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT digest FROM grade WHERE attempt=?1 AND
+        ((?2 IS NULL AND original IS NULL) OR (?2=driver AND original IS NOT NULL))
+        AND NOT EXISTS(SELECT 1 FROM grade next WHERE next.previous=grade.digest)",
+            params![attempt, driver],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 /// A rechecked driver and its journal. Neither can be replaced between trials.
@@ -228,18 +249,71 @@ pub struct Checked<'a> {
 impl Checked<'_> {
     pub fn grade(&mut self, receipt: &Receipt) -> Result<Option<Grade>> {
         let trial = self.store.trial(receipt)?;
-        let grade = self.grader.grade(&trial)?;
-        if let Some(grade) = &grade {
-            self.store.append(&trial, grade)?;
+        if trial.report().end == End::NotStarted {
+            return Ok(None);
         }
-        Ok(grade)
+        let db = self.store.database()?;
+        if db
+            .prepare("SELECT 1 FROM grade WHERE original IS NULL AND driver<>?")?
+            .exists([self.grader.identity()])?
+        {
+            return Err(Refusal::Mismatch.into());
+        }
+        if let Some(id) = selected(&db, trial.attempt(), None)? {
+            return self.store.reopen(&id).map(Some);
+        }
+        let grade = self.grader.grade(&trial)?.ok_or(Refusal::Mismatch)?;
+        self.store.append(&trial, &grade, None)?;
+        Ok(Some(grade))
     }
 
     /// Derive a new version from an original in this journal only.
     pub fn regrade(&mut self, digest: &str) -> Result<Grade> {
         let (trial, original) = self.store.read(digest)?;
+        if original.original().is_some() {
+            return Err(Refusal::Mismatch.into());
+        }
+        if let Some(id) = selected(
+            &self.store.database()?,
+            trial.attempt(),
+            Some(self.grader.identity()),
+        )? {
+            return self.store.reopen(&id);
+        }
         let grade = self.grader.regrade(&trial, &original)?;
-        self.store.append(&trial, &grade)?;
+        self.store.append(&trial, &grade, None)?;
+        Ok(grade)
+    }
+
+    /// Explicitly retry a lost exploratory verifier. A conclusive answer,
+    /// a trial fault or a sealed analysis can never be retried.
+    pub fn retry(&mut self, digest: &str) -> Result<Grade> {
+        let (trial, prior) = self.store.read(digest)?;
+        let parent = prior.original().ok_or(Refusal::Mismatch)?;
+        let driver = self.grader.identity();
+        let db = self.store.database()?;
+        if prior.record()["outcome"]["reason"] != "grader"
+            || prior.record()["verifier_digest"] != driver
+            || db
+                .prepare("SELECT 1 FROM cell WHERE analysis=?")?
+                .exists([driver])?
+        {
+            return Err(Refusal::Mismatch.into());
+        }
+        if let Some(id) = db
+            .query_row(
+                "SELECT digest FROM grade WHERE previous=?",
+                [digest],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return self.store.reopen(&id);
+        }
+        let grade = self.grader.regrade(&trial, &self.store.reopen(parent)?)?;
+        if grade.digest() != digest {
+            self.store.append(&trial, &grade, Some(digest))?;
+        }
         Ok(grade)
     }
 }

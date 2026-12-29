@@ -31,6 +31,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// Evidence for one grade. The rechecked suite holds the control calls.
 /// A missing transcript means the driver could not supply trustworthy bytes.
@@ -45,6 +46,14 @@ struct Evidence {
 }
 
 impl Locked {
+    /// Private inputs for offline grading. The restored project includes
+    /// files no individual arm necessarily saw. Never send these to a worker.
+    #[must_use]
+    pub fn verifier_inputs(&self) -> Option<(&super::Tree, &Value)> {
+        let env = &self.draft().suite.env;
+        env.verifier.as_ref().map(|pin| (&env.tree, pin))
+    }
+
     /// Require a decidable suite before a new dispatch. Older runs can
     /// still reopen to record the end of an outstanding lease.
     pub fn check_controls(&self) -> Result<()> {
@@ -153,6 +162,7 @@ pub struct Grade {
     digest: String,
     attempt: String,
     original: Option<String>,
+    changed_manifests: Vec<String>,
     record: Value,
     objects: Objects,
 }
@@ -181,6 +191,13 @@ impl Grade {
     pub fn objects(&self) -> &Objects {
         &self.objects
     }
+    /// Mixed build and test configuration retained from the worker's edit,
+    /// including manifests reached through a changed link or destination.
+    #[must_use]
+    pub fn changed_manifests(&self) -> &[String] {
+        &self.changed_manifests
+    }
+
     #[must_use]
     pub fn original(&self) -> Option<&str> {
         self.original.as_deref()
@@ -401,6 +418,31 @@ fn observe(
     Ok((decision, calls, session.objects))
 }
 
+// Follow the original names. A change anywhere along a chain can redirect
+// a test target without touching the manifest link itself.
+fn changed_manifests(plan: &Locked, trial: &Trial) -> Vec<String> {
+    let changed: BTreeSet<_> = trial
+        .edit()
+        .into_iter()
+        .flat_map(|e| e.patch().paths())
+        .filter(|p| !plan.is_managed(p))
+        .collect();
+    let links = &plan.draft().suite.env.tree.links;
+    let manifest = |p: &str| p.rsplit('/').next() == Some("Cargo.toml");
+    let mut names: BTreeSet<_> = changed.iter().copied().filter(|p| manifest(p)).collect();
+    for path in links.keys().filter(|p| manifest(p)) {
+        let mut at = path;
+        while let Some(dest) = links.get(at) {
+            if changed.contains(dest.as_str()) {
+                names.insert(path.as_str());
+                break;
+            }
+            at = dest;
+        }
+    }
+    names.into_iter().map(str::to_owned).collect()
+}
+
 fn derive(
     plan: &Locked,
     run: &Run,
@@ -410,6 +452,15 @@ fn derive(
     driver: Option<&mut dyn Driver>,
     original: Option<&str>,
 ) -> Result<Grade> {
+    // Rechecks may use a different verifier for exploratory regrades.
+    // Every original must use the one approved with the plan.
+    let frozen = &plan.draft().suite.env;
+    let general = pin.filter(|p| p["format"] == "verifier-2");
+    if general != checked.env.verifier.as_ref()
+        || (original.is_none() && frozen.verifier.is_some() && frozen.verifier.as_ref() != general)
+    {
+        return Err(Refusal::Driver);
+    }
     let report = trial.report();
     let mut calls = Some(vec![]);
     let mut objects = Objects::default();
@@ -462,7 +513,12 @@ fn derive(
     for check in &mut checks {
         check["evidence_digest"] = json!(evidence);
         if pin.is_some() {
-            check["assurance"] = json!("external");
+            check["assurance"] =
+                if general.is_some() && check["check_id"] == super::verification::PROJECT_TESTS {
+                    json!("co_resident")
+                } else {
+                    json!("external")
+                };
         }
     }
     let record = json!({"schema_version":"1.0","kind":"grade","grade_id":format!("grade_{}", &evidence[..32]),
@@ -491,6 +547,7 @@ fn derive(
         objects: objects.with(checked.objects()),
         attempt: trial.attempt().into(),
         original: original.map(str::to_owned),
+        changed_manifests: changed_manifests(plan, trial),
     })
 }
 

@@ -43,7 +43,7 @@ pub trait Driver {
     /// SHA-256 that names the driver build, toolchain and limits. It is asked
     /// again after every call, and a different answer refuses the evidence.
     fn identity(&self) -> String;
-    /// Only an installed, trusted external verifier supplies a verifier-1
+    /// Only an installed, trusted external verifier supplies a verifier
     /// document. Its digest must be the identity used for all control calls.
     fn verifier(&self) -> Option<serde_json::Value> {
         None
@@ -202,6 +202,7 @@ impl<'a> Session<'a> {
 /// Gives back recorded observations, in order and for the same requests only.
 pub(super) struct Replay<'a> {
     identity: &'a str,
+    pub(super) verifier: Option<serde_json::Value>,
     calls: slice::Iter<'a, Call>,
     seen: BTreeMap<&'a str, Observation>,
 }
@@ -224,6 +225,7 @@ impl<'a> Replay<'a> {
         }
         Ok(Self {
             identity,
+            verifier: None,
             calls: calls.iter(),
             seen,
         })
@@ -233,6 +235,9 @@ impl<'a> Replay<'a> {
 impl Driver for Replay<'_> {
     fn identity(&self) -> String {
         self.identity.into()
+    }
+    fn verifier(&self) -> Option<serde_json::Value> {
+        self.verifier.clone()
     }
     fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
         let call = self.calls.next();

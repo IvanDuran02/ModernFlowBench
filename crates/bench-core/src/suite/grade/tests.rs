@@ -814,3 +814,245 @@ fn losing_one_baseline_answer_needs_a_working_reference() {
     assert_eq!(grade.record()["outcome"]["reason"], "grader");
     reopened(&plan, &run, &trial, &grade);
 }
+
+mod project {
+    use super::*;
+    use crate::suite::{
+        prepared::LIMITS,
+        verification::{PROJECT_TESTS, Probe, RustTests, Verification},
+    };
+    use std::rc::Rc;
+
+    // Scripted observations to exercise the scorer and replay without a host
+    // toolchain. The actual lower-assurance runner is exercised in the lab.
+    struct Script {
+        pin: Verification,
+        lost: Rc<Cell<bool>>,
+    }
+
+    impl Driver for Script {
+        fn identity(&self) -> String {
+            self.pin.digest()
+        }
+        fn verifier(&self) -> Option<Value> {
+            Some(json!(self.pin))
+        }
+        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+            let Observation::Answers(mut answers) = Parcel.observe(tree, queries, seed) else {
+                return Observation::Broken;
+            };
+            for row in &mut answers {
+                if row.0 == PROJECT_TESTS {
+                    row.1 = (!self.lost.get() && !tree.files().contains_key("Cargo.toml"))
+                        .then(|| "ok".into());
+                }
+            }
+            Observation::Answers(answers)
+        }
+    }
+
+    fn case() -> (Fixture, Script) {
+        let mut f = Fixture::load();
+        f.0["cases"].as_array_mut().unwrap().truncate(1);
+        f.case("heavy", "candidate")["regression_checks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(PROJECT_TESTS));
+        let oracle = f.case("heavy", "oracle");
+        oracle["checks"].as_array_mut().unwrap().push(json!({
+            "check_id":PROJECT_TESTS,"input":"","expected":"ok"
+        }));
+        let source = format!("// {}\nfn main() {{}}", oracle["canary"].as_str().unwrap());
+        let pin = Verification::new(
+            "a".repeat(64).try_into().unwrap(),
+            f.tree().unwrap().digest().to_owned().try_into().unwrap(),
+            "b".repeat(64).try_into().unwrap(),
+            LIMITS,
+            Probe::RustSource(source),
+            Some(RustTests {
+                target: "rates".into(),
+                names: ["small".into()].into(),
+            }),
+        )
+        .unwrap();
+        (
+            f,
+            Script {
+                pin,
+                lost: Rc::default(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_project_verifier_pins_limits_and_the_probe_before_launch() {
+        let (f, mut driver) = case();
+        let mut pin = json!(driver.pin);
+        // Keep scratch below even the undersized RAM case, so that only
+        // the lower memory bound can reject it.
+        pin["limits"]["scratch_bytes"] = json!(16 << 20);
+        Verification::read(&pin, &crate::inventory::digest(&pin)).unwrap();
+        assert!(Verification::read(&pin, &Parcel.identity()).is_err());
+        for (path, value) in [
+            ("/isolation", json!("none")),
+            ("/format", json!("verifier-3")),
+            ("/prepared_digest", json!("")),
+            ("/limits/memory_bytes", json!(32 << 20)),
+            ("/limits/scratch_bytes", json!(513 << 20)),
+            ("/limits/timeout_seconds", json!(0)),
+            ("/limits/tasks", json!(4097)),
+            ("/limits/cpu_percent", json!(0)),
+            ("/probe", json!({"rust_function":"f()"})),
+            ("/probe", json!({"rust_source":""})),
+            ("/regression/names", json!([])),
+            ("/regression/target", json!("--all")),
+            ("/regression/names", json!(["fake\npass"])),
+            ("/regression/names", json!(["x", "x"])),
+        ] {
+            let mut bad = pin.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(
+                Verification::read(&bad, &crate::inventory::digest(&bad)).is_err(),
+                "{path}"
+            );
+        }
+        driver.pin.limits.memory_bytes *= 2;
+        assert!(f.import(&mut driver).is_ok());
+        driver.pin.probe = Probe::RustSource("fn main() {}".into());
+        assert!(matches!(
+            f.import(&mut driver),
+            Err(Refusal::Config("probe marker"))
+        ));
+        driver.pin.snapshot_digest = "0".repeat(64).try_into().unwrap();
+        assert!(matches!(f.environment(&mut driver), Err(Refusal::Mismatch)));
+    }
+
+    #[test]
+    fn project_tests_can_only_veto_a_behavioral_pass() {
+        let (f, mut driver) = case();
+        for change in ["assign", "expect", "input", "absent"] {
+            let mut bad = f.clone();
+            let oracle = bad.case("heavy", "oracle")["checks"]
+                .as_array_mut()
+                .unwrap();
+            match change {
+                "assign" => {
+                    let case = bad.case("heavy", "candidate");
+                    case["regression_checks"].as_array_mut().unwrap().pop();
+                    case["requirements"][0]["checks"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!(PROJECT_TESTS));
+                }
+                "expect" => oracle.last_mut().unwrap()["expected"] = json!("failed"),
+                "input" => oracle.last_mut().unwrap()["input"] = json!("question"),
+                _ => driver.pin.regression = None,
+            }
+            assert!(
+                matches!(
+                    bad.import(&mut driver),
+                    Err(Refusal::Case(_, "project_tests"))
+                ),
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_changes_include_original_link_destinations() {
+        let (mut f, mut driver) = case();
+        f.0["links"] = json!({"nested/Cargo.toml": "../config", "config":"manifest"});
+        f.0["project"]["manifest"] = json!("before");
+        driver.pin.snapshot_digest = f.tree().unwrap().digest().to_owned().try_into().unwrap();
+        let draft = f.propose(request(), &mut driver).unwrap();
+        let id = draft.digest().to_owned();
+        let plan = draft.lock(&id).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let mut files = left(&plan, "reference").files().clone();
+        files.insert("manifest".into(), File::new(false, b"after"));
+        let tree = Tree::new(files).unwrap();
+        let trial = run.record(&plan, report(&plan), Some(&tree)).unwrap();
+        assert_eq!(changed_manifests(&plan, &trial), ["nested/Cargo.toml"]);
+    }
+
+    #[test]
+    fn project_assurance_survives_replay_and_only_a_regrade_can_change_the_pin() {
+        let (f, mut driver) = case();
+        let draft = f.propose(request(), &mut driver).unwrap();
+        let id = draft.digest().to_owned();
+        let objects = draft.lock(&id).unwrap().objects();
+        let plan = Locked::reopen(&id, |id| Some(objects.get(id)?.to_vec())).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let (base, pin) = plan.verifier_inputs().unwrap();
+        assert_eq!(base, &f.tree().unwrap());
+        assert_eq!(pin, &json!(driver.pin));
+        let Probe::RustSource(source) = &driver.pin.probe else {
+            unreachable!()
+        };
+        assert!(plan.leaks(source.as_bytes()));
+        for cell in plan.schedule() {
+            let start = plan.start(&cell.arm_id).unwrap();
+            for file in start
+                .source
+                .files()
+                .values()
+                .chain(start.home.files().values())
+            {
+                assert!(!plan.leaks(file.bytes()));
+            }
+        }
+        let mut changed = driver.pin.clone();
+        changed.limits.timeout_seconds += 1;
+        let mut other = Script {
+            pin: changed,
+            lost: Rc::default(),
+        };
+        let lost = driver.lost.clone();
+        let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+        let mut files = left(&plan, "reference").files().clone();
+        let mut other = Grader::check(&plan, &run, stamp(), &mut other).unwrap();
+        for (manifest, reason) in [(false, "verified"), (true, "regression")] {
+            if manifest {
+                files.insert("Cargo.toml".into(), File::new(false, b"autotests=false"));
+            }
+            let tree = Tree::new(files.clone()).unwrap();
+            let trial = run.record(&plan, report(&plan), Some(&tree)).unwrap();
+            let grade = grader.grade(&trial).unwrap().unwrap();
+            assert_eq!(grade.record()["outcome"]["reason"], reason);
+            let checks = grade.record()["checks"].as_array().unwrap();
+            assert_eq!(checks[0]["assurance"], "external");
+            assert_eq!(checks.last().unwrap()["assurance"], "co_resident");
+            assert_eq!(grade.changed_manifests().len(), usize::from(manifest));
+            reopened(&plan, &run, &trial, &grade);
+            assert!(matches!(other.grade(&trial), Err(Refusal::Driver)));
+            let approved = other.verifier.take();
+            assert!(matches!(
+                other.regrade(&trial, &grade),
+                Err(Refusal::Driver)
+            ));
+            other.verifier = approved;
+            let again = other.regrade(&trial, &grade).unwrap();
+            assert_ne!(again.digest(), grade.digest());
+            let saved = Grade::reopen(&plan, &run, &trial, again.digest(), |id| {
+                Some(
+                    again
+                        .objects()
+                        .get(id)
+                        .or_else(|| grade.objects().get(id))?
+                        .to_vec(),
+                )
+            })
+            .unwrap();
+            assert_eq!(saved.original(), Some(grade.digest()));
+        }
+        // If the same regression target now also fails on the original
+        // baseline, the edit cannot be blamed for a missing run.
+        lost.set(true);
+        let trial = run
+            .record(&plan, report(&plan), Some(&novel_edit(&plan)))
+            .unwrap();
+        let invalid = grader.grade(&trial).unwrap().unwrap();
+        assert_eq!(invalid.record()["outcome"]["reason"], "grader");
+        reopened(&plan, &run, &trial, &invalid);
+    }
+}

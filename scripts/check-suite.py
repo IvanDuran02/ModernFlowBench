@@ -566,6 +566,17 @@ samples["verifier-1"] = dict(format="verifier-1", recipe="rewards", script_diges
                              tasks=32, cpu_percent=100, timeout_seconds=60)
 private.validate(samples["isolated-grade-evidence-1"])
 private.validate(samples["verifier-1"])
+pin = dict(format="verifier-2", prepared_digest="a" * 64, snapshot_digest="b" * 64,
+           script_digest="c" * 64, isolation="bubblewrap", probe={"rust_function": "cost"},
+           regression={"target": "rates", "names": ["small", "zero"]},
+           limits=dict(memory_bytes=512 << 20, scratch_bytes=256 << 20, cpu_percent=100,
+                       tasks=48, timeout_seconds=30))
+samples["verifier-2"] = pin
+assert bundles["verifier"] == pin and bundles["verifier_digest"] == digest(pin)
+private.validate(pin)
+private.validate(dict(pin, regression=None, probe="executable"))
+private.validate(dict(pin, probe={"rust_source": "fn main() {}"}))
+private.validate(dict(samples["frozen-suite-1"], format="frozen-suite-2", verifier=pin))
 samples["profile-components-1"] = fixture["components"]
 samples["locked-plan-1"] = dict(samples["locked-plan-2"], format="locked-plan-1")
 del samples["locked-plan-1"]["generated_dirs"]
@@ -690,6 +701,13 @@ invalid = {
             dict(end="interrupted", pause_reason="not_applicable"), dict(end="interrupted", pause_reason=None),
             dict(end="interrupted", paused_ms=0, pause_reason="coordinator_lost"),
             dict(end="not_started", pause_reason="coordinator_lost")])],
+    "verifier-2": [
+        lambda d: d.update(format="verifier-3"), lambda d: d.update(isolation="none"),
+        lambda d: d.pop("prepared_digest"), lambda d: d.update(snapshot_digest="changed"),
+        lambda d: d.update(probe="rust_function"), lambda d: d["probe"].update(rust_function="cost()"),
+        lambda d: d["regression"].update(names=[]), lambda d: d["regression"].update(target="--all"),
+        lambda d: d["regression"].update(names=["same", "same"]), lambda d: d.pop("regression"),
+        *(lambda d, k=k: d["limits"].update({k: 0}) for k in pin["limits"])],
     "verifier-1": [
         lambda d: d.update(recipe="shell"), lambda d: d.update(isolation="none"),
         lambda d: d.update(tasks=0), lambda d: d.pop("script_digest"), lambda d: d.update(toolchain_digest="")],

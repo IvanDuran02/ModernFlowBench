@@ -1,11 +1,39 @@
 //! Observation is separate from deciding the outcome or recovering the edit.
 //! Only the activity reader ever follows the link from a trial to this data.
-use super::{End, File, Refusal, Report, Result, Trial, Watch, boot_ms, files, sandbox::Usage};
+pub(super) mod sampler;
+use super::{End, File, Refusal, Report, Result, Trial, Watch, boot_ms, files};
 use modernflowbench_core::suite::activity::{
     Activity, MAX_REPORT_BYTES, Observed, Reading, Reason,
 };
 use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+use sampler::Sampler;
 use std::{cell::RefCell, io::Read};
+
+// Only tests can make a comparison run without activity. The watch keeps
+// its trial-2 pause total in both cases.
+#[cfg(test)]
+thread_local! {
+    static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+pub(super) fn enabled() -> bool {
+    #[cfg(test)]
+    {
+        ENABLED.get()
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+pub(super) fn recording<T>(on: bool, run: impl FnOnce() -> T) -> T {
+    let previous = ENABLED.replace(on);
+    let value = run();
+    ENABLED.set(previous);
+    value
+}
 
 pub(super) const NAME: &str = "mfb-activity-1.json";
 const LIMIT: usize = 10_000;
@@ -46,17 +74,9 @@ fn harness(scratch: Option<File>) -> Measurement<Vec<u8>> {
     Ok(bytes)
 }
 
-fn counter(value: Option<u64>) -> Reading<u64> {
-    match value {
-        Some(n) if n < 1 << 53 => Reading::known(n),
-        Some(_) => Reading::missing(Reason::Limit),
-        None => Reading::missing(Reason::Unavailable),
-    }
-}
-
 pub(super) struct Recorder {
+    pub sampler: Option<Sampler>,
     began: i64,
-    cpu: Option<u64>,
     model: RefCell<Vec<[u64; 2]>>,
     between: Vec<[u64; 2]>,
     provider: Vec<[u64; 2]>,
@@ -65,10 +85,10 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
-    pub(super) fn new(began: i64, cpu: Option<u64>) -> Self {
+    pub(super) fn new(began: i64) -> Self {
         Self {
+            sampler: None,
             began,
-            cpu,
             model: RefCell::default(),
             between: Vec::new(),
             provider: Vec::new(),
@@ -105,9 +125,14 @@ impl Recorder {
     }
 
     pub(super) fn model<T>(&self, reply: impl FnOnce() -> T) -> T {
+        let stop = self
+            .sampler
+            .as_ref()
+            .and_then(|sampler| sampler.request(self.model.borrow().len()));
         let start = self.offset(boot_ms());
         let value = reply();
         let end = self.offset(boot_ms());
+        drop(stop);
         let mut spans = self.model.borrow_mut();
         if spans.len() <= LIMIT {
             spans.push([start, end]);
@@ -116,13 +141,16 @@ impl Recorder {
     }
 
     pub(super) fn finish(
-        self,
+        mut self,
         report: &Report,
         watch: &Watch,
-        usage: Usage,
         scratch: Option<File>,
     ) -> Evidence {
-        let seen = self.observations(report, watch, usage);
+        let mut seen = self.observations(report, watch);
+        if let Ok(observed) = &mut seen {
+            observed.file_states =
+                Sampler::collect(self.sampler.take(), self.began, &observed.model);
+        }
         Evidence {
             launch_ms: self.began as u64,
             seen,
@@ -130,7 +158,7 @@ impl Recorder {
         }
     }
 
-    fn observations(&self, report: &Report, watch: &Watch, usage: Usage) -> Measurement<Observed> {
+    fn observations(&self, report: &Report, watch: &Watch) -> Measurement<Observed> {
         let duration_ms = report.duration_ms.ok_or(Reason::Unavailable)?;
         let model = self.model.borrow().clone();
         if [self.provider.len(), self.between.len(), model.len()]
@@ -140,7 +168,6 @@ impl Recorder {
             return Err(Reason::Limit);
         }
         let forced = matches!(report.end, End::Timeout | End::Cancelled) && !self.in_request;
-        let cpu = usage.cpu_usec.and_then(|end| end.checked_sub(self.cpu?));
         Ok(Observed {
             duration_ms,
             pauses: watch.intervals(duration_ms).ok_or(Reason::Limit)?,
@@ -149,8 +176,10 @@ impl Recorder {
             between_calls: self.between.clone(),
             cutoff_ms: forced.then_some(duration_ms),
             file_states: vec![],
-            cpu_ms: counter(cpu.map(|n| n / 1000)),
-            peak_memory_bytes: counter(usage.peak_bytes),
+            // systemd can collect the group before we can prove it empty.
+            // Never report a live sample as the final total in any arm.
+            cpu_ms: Reading::missing(Reason::Unavailable),
+            peak_memory_bytes: Reading::missing(Reason::Unavailable),
         })
     }
 }
@@ -236,27 +265,20 @@ mod tests {
         for _ in 0..4 {
             watch.look();
         }
-        let mut recorder = Recorder::new(7000, Some(3200));
+        let mut recorder = Recorder::new(7000);
         recorder.request(7000);
         recorder.allowance_wait(7000, 7300);
         recorder.model.borrow_mut().push([300, 400]);
         recorder.delivered(7400);
         recorder.request(9000);
-        let usage = || Usage {
-            cpu_usec: Some(7899),
-            peak_bytes: Some(5000),
-        };
         assert_eq!(
-            recorder
-                .observations(&report, &watch, usage())
-                .unwrap()
-                .cutoff_ms,
+            recorder.observations(&report, &watch).unwrap().cutoff_ms,
             None
         );
         recorder.delivered(9100);
-        let seen = recorder.observations(&report, &watch, usage()).unwrap();
-        assert_eq!(seen.cpu_ms.get(), Ok(&4));
-        assert_eq!(seen.peak_memory_bytes.get(), Ok(&5000));
+        let seen = recorder.observations(&report, &watch).unwrap();
+        assert_eq!(seen.cpu_ms.get(), Err(Reason::Unavailable));
+        assert_eq!(seen.peak_memory_bytes.get(), Err(Reason::Unavailable));
         assert_eq!(seen.cutoff_ms, Some(3000));
         let bytes=json!({"format":"activity-report-1","commands":[
             {"start_ms":7450,"end_ms":8650,"status":"failed","start_state":1,"end_state":1,"steps":["pytest"],"cwd":"/"},
@@ -271,7 +293,24 @@ mod tests {
             7000,
         )
         .unwrap();
+        // Python independently checks the same timeline and digest.
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../bench-core/src/suite/activity/examples.json"
+        ))
+        .unwrap();
+        let hand = cases
+            .into_iter()
+            .find(|case| case["name"] == "scripted allowance, pause, overlap and coordinator stop")
+            .unwrap();
         let summary = activity.summary();
+        assert_eq!(json!(summary), hand["expected"]);
+        assert_eq!(
+            format!(
+                "{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(activity.bytes())
+            ),
+            hand["activity_digest"]
+        );
         assert_eq!(
             json!(summary.split.get().unwrap()),
             json!({"checks_ms":1000,"model_ms":100,"other_tools_ms":100,"provider_limit_ms":300,"paused_ms":1000,"mixed_ms":0,"unknown_ms":0,"idle_ms":500})
@@ -284,19 +323,9 @@ mod tests {
         report.paused_ms = Some(1000);
         report.duration_ms = Some(3001);
         assert!(verify(&activity, &report).is_err());
-        let broken = Usage {
-            cpu_usec: Some(3199),
-            peak_bytes: Some(1 << 53),
-        };
-        let seen = recorder.observations(&report, &watch, broken).unwrap();
-        assert_eq!(seen.cpu_ms.get(), Err(Reason::Unavailable));
-        assert_eq!(seen.peak_memory_bytes.get(), Err(Reason::Limit));
         for _ in 0..=LIMIT {
             recorder.allowance_wait(9200, 9201);
         }
-        assert_eq!(
-            recorder.observations(&report, &watch, usage()),
-            Err(Reason::Limit)
-        );
+        assert_eq!(recorder.observations(&report, &watch), Err(Reason::Limit));
     }
 }

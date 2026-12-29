@@ -49,6 +49,7 @@ struct Observations {
     last: Reading,
     paused_ns: i64,
     start: i64,
+    record: bool,
     // End of a gap and the cumulative pause at that point, in milliseconds.
     pauses: Vec<(u64, u64)>,
     absent: bool,
@@ -69,7 +70,10 @@ impl Observations {
             asleep
         };
         let total = ((self.paused_ns + NS_PER_MS / 2) / NS_PER_MS) as u64;
-        if total > self.pauses.last().map_or(0, |p| p.1) && self.pauses.len() <= 10_000 {
+        if self.record
+            && total > self.pauses.last().map_or(0, |p| p.1)
+            && self.pauses.len() <= 10_000
+        {
             self.pauses.push(((now.ms() - self.start) as u64, total));
         }
         // For an unanswered conversation the full gap counts, including sleep.
@@ -87,6 +91,7 @@ impl Watch {
             last: start,
             paused_ns: 0,
             start: start.ms(),
+            record: super::recording::enabled(),
             pauses: Vec::new(),
             absent: false,
             #[cfg(test)]

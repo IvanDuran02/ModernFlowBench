@@ -214,6 +214,9 @@ impl Host for Fake {
 }
 
 impl Room for FakeRoom {
+    fn sample_root(&self) -> Option<File> {
+        File::open(&self.project).ok()
+    }
     fn stream(&self) -> &UnixStream {
         &self.stream
     }
@@ -236,7 +239,6 @@ impl Room for FakeRoom {
             oom_kills,
             project: File::open(&self.project)?,
             scratch: File::open(self.project.with_file_name("tmp")).ok(),
-            usage: sandbox::Usage::default(),
             unread: sandbox::unread(&self.stream),
         })
     }
@@ -2515,6 +2517,81 @@ mod activity {
     }
 
     #[test]
+    fn background_lifetimes_remain_unknown_in_every_arm_even_at_a_cancelled_reply() {
+        let plan = locked();
+        for cancel_reply in [false, true] {
+            let account = Account::new(3, 1);
+            let fake = Fake::new(move |inside, _| {
+                let start = boot_ms();
+                sleep(Duration::from_millis(15));
+                let end = boot_ms();
+                let report = json!({"format":"activity-report-1","commands":[
+                    {"start_ms":start,"end_ms":end,"status":"passed","start_state":1,"end_state":1,"steps":["pytest"],"cwd":"/"},
+                    {"start_ms":end,"end_ms":null,"status":"running","start_state":1,"end_state":null,"steps":["serve"],"cwd":"/"}
+                ],"final_state":null});
+                fs::write(saved(inside), report.to_string()).unwrap();
+                sleep(Duration::from_millis(30));
+                if cancel_reply {
+                    assert!(inside.ask(1).is_none());
+                } else {
+                    inside.answer();
+                }
+            });
+            let mut runner = fake.create_for(&plan, &account).unwrap();
+            let mut arms = BTreeSet::new();
+            for i in 0..3 {
+                let turn = runner.turn().unwrap().unwrap();
+                arms.insert(turn.place().arm_id.clone());
+                let cancel = Arc::new(never());
+                if cancel_reply {
+                    let flag = cancel.clone();
+                    broker::tests::concurrent::before_reply(&account.broker, move || {
+                        flag.store(true, Ordering::Relaxed)
+                    });
+                }
+                let mut script = |_: &str| (demand(), "text".into());
+                let inference = account.inference(&turn, &mut script).unwrap();
+                let trial = runner.run(turn, Some(inference), &cancel).unwrap();
+                assert_eq!(
+                    trial.report().end,
+                    if cancel_reply {
+                        End::Cancelled
+                    } else {
+                        End::Collected
+                    }
+                );
+                let activity = runner
+                    .activity(&runner.receipts().unwrap()[i])
+                    .unwrap()
+                    .unwrap();
+                let seen = activity.observed().get().unwrap();
+                assert_eq!(seen.model.len(), usize::from(cancel_reply));
+                assert_eq!(seen.cutoff_ms, None);
+                assert_eq!(activity.commands().unwrap().len(), 1);
+                let finished = &activity.commands().unwrap()[0];
+                assert_eq!(activity.missing_end_from_ms(), Some(finished.end_ms));
+                let summary = activity.summary();
+                let split = summary.split.get().unwrap();
+                assert!(split.unknown_ms > 0);
+                assert_eq!(
+                    split.unknown_ms
+                        + split.model_ms
+                        + split.idle_ms
+                        + split.checks_ms
+                        + split.paused_ms,
+                    seen.duration_ms
+                );
+                assert_eq!(summary.checks.get().unwrap().passed, 1);
+                assert_eq!(
+                    summary.checks.get().unwrap().share.get(),
+                    Err(Reason::MissingEnd)
+                );
+            }
+            assert_eq!(arms.len(), 3);
+        }
+    }
+
+    #[test]
     fn a_lone_check_writing_a_file_between_model_calls_keeps_its_result() {
         let plan = locked();
         let account = Account::new(2, 2);
@@ -2541,6 +2618,9 @@ mod activity {
         let seen = activity.observed().get().unwrap();
         assert_eq!(seen.model.len(), 2);
         assert!(seen.model[0][1] - seen.model[0][0] >= 200);
+        let (ms, state) = &seen.file_states[0];
+        assert_eq!(state.get(), Ok(&1));
+        assert!(*ms >= seen.model[0][0] + 50 && *ms + 50 <= seen.model[0][1]);
         assert_eq!(seen.between_calls.len(), 1);
         let [from, to] = seen.between_calls[0];
         let check = &activity.commands().unwrap()[0];
@@ -2660,13 +2740,22 @@ mod activity {
         let run = |mode: usize| {
             let fake = Fake::new(move |inside, _| {
                 fs::write(inside.project.join("file"), "an edit").unwrap();
+                // An unsupported live entry. Remove it after the sample and
+                // before capture. The worker gets the same project each time.
+                // Keep the socket name short even under a long TMPDIR.
+                let root = File::open(&inside.project).unwrap();
+                let socket = files::path(&root).join("temporary");
+                let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+                inside.ask(1).unwrap();
+                drop(listener);
+                fs::remove_file(socket).unwrap();
                 let path = saved(inside);
                 match mode {
                     0 | 1 => (),
                     2 => fs::write(path, br#"{"observed":{"duration_ms":9}}"#).unwrap(),
                     3 => fs::File::create(path)
                         .unwrap()
-                        .set_len(MAX_REPORT_BYTES as u64 + 1)
+                        .set_len(MAX_REPORT_BYTES as u64 + 2)
                         .unwrap(),
                     4 => std::os::unix::fs::symlink(inside.project.join("file"), path).unwrap(),
                     5 => fs::create_dir(path).unwrap(),
@@ -2676,15 +2765,26 @@ mod activity {
                             {"start_ms":at,"end_ms":at,"steps":["pytest"],"cwd":"/","status":"passed","start_state":1,"end_state":1}
                         ],"final_state":1}).to_string()).unwrap();
                     }
+                    7 => {
+                        fs::write(&path, b"private").unwrap();
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+                    }
                     _ => unreachable!(),
                 }
                 inside.answer();
             });
-            let mut runner = fake.create(&plan).unwrap();
-            runner.disable_activity = mode == 0;
+            let account = Account::new(1, 1);
+            broker::tests::concurrent::before_reply(&account.broker, || {
+                sleep(Duration::from_millis(180))
+            });
+            let mut runner = fake.create_for(&plan, &account).unwrap();
             let mut turn = runner.turn().unwrap().unwrap();
             turn.attempt = "b".repeat(32).try_into().unwrap();
-            let trial = runner.run(turn, None, &never()).unwrap();
+            let mut script = |_: &str| (demand(), "text".to_owned());
+            let inference = account.inference(&turn, &mut script).unwrap();
+            let trial =
+                recording::recording(mode != 0, || runner.run(turn, Some(inference), &never()))
+                    .unwrap();
             assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
             let receipt = runner.receipts().unwrap().remove(0);
             assert_eq!(trial.report(), runner.trial(&receipt).unwrap().report());
@@ -2694,11 +2794,15 @@ mod activity {
                 assert_eq!(seen.cpu_ms.get(), Err(Reason::Unavailable));
                 assert_eq!(seen.peak_memory_bytes.get(), Err(Reason::Unavailable));
                 assert_eq!(Some(seen.duration_ms), trial.report().duration_ms);
-                assert!(seen.model.is_empty() && seen.provider_limit.is_empty());
+                assert_eq!(seen.model.len(), 1);
+                assert!(seen.provider_limit.is_empty());
+                assert_eq!(seen.file_states.len(), 1);
+                assert_eq!(seen.file_states[0].1.get(), Err(Reason::Unavailable));
                 match mode {
                     1 => assert_eq!(activity.commands(), Err(Reason::NotReported)),
                     3 => assert_eq!(activity.commands(), Err(Reason::Limit)),
                     6 => assert_eq!(activity.commands().unwrap().len(), 1),
+                    7 => assert_eq!(activity.commands(), Err(Reason::Unavailable)),
                     _ => assert_eq!(activity.commands(), Err(Reason::InvalidReport)),
                 }
             }
@@ -2727,7 +2831,7 @@ mod activity {
         let baseline = run(0);
         assert_eq!(baseline.0.end, End::Collected);
         assert!(baseline.1.is_some());
-        for mode in 1..=6 {
+        for mode in 1..=7 {
             assert_eq!(run(mode), baseline, "case {mode}");
         }
     }

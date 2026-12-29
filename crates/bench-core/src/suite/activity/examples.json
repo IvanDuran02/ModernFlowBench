@@ -470,6 +470,24 @@
         "repeats":{"value":{"count":0,"ms":0},"reason":null},"final_version":{"value":null,"reason":"concurrent_change"}},"reason":null}}
   },
   {
+    "name":"scripted allowance, pause, overlap and coordinator stop",
+    "observed":{"value":{
+      "duration_ms":3000,"pauses":[[500,1500]],"provider_limit":[[0,300]],"model":[[300,400]],"between_calls":[[400,2000]],
+      "cutoff_ms":3000,"file_states":[],"cpu_ms":{"value":null,"reason":"unavailable"},"peak_memory_bytes":{"value":null,"reason":"unavailable"}
+    },"reason":null},
+    "report":{"commands":[
+      {"start_ms":450,"end_ms":1650,"steps":["pytest"],"cwd":"/","status":"failed","start_state":1,"end_state":1},
+      {"start_ms":1600,"end_ms":1750,"steps":["ls"],"cwd":"/","status":"passed","start_state":1,"end_state":1},
+      {"start_ms":2200,"end_ms":null,"steps":["pytest"],"cwd":"/","status":"running","start_state":1,"end_state":null}
+    ],"final_state":null},
+    "activity_digest": "95445440b2c8a78812eec3954eccbb413c34b2317fc4db29eb43d103484c51ff",
+    "expected":{"between_calls_ms":{"value":600,"reason":null},
+      "split":{"value":{"paused_ms":1000,"checks_ms":1000,"mixed_ms":0,"other_tools_ms":100,"provider_limit_ms":300,"model_ms":100,"idle_ms":500,"unknown_ms":0},"reason":null},
+      "checks":{"value":{"passed":0,"failed":1,"unfinished":1,"unknown_outcome":0,"unrecognized_ms":0,
+        "share":{"value":[1000,1700],"reason":null},"first_check_ms":{"value":450,"reason":null},
+        "repeats":{"value":{"count":1,"ms":800},"reason":null},"final_version":{"value":null,"reason":"unfinished"}},"reason":null}}
+  },
+  {
     "name":"two finished checks and a background command with no evidence of its end",
     "observed":{"value":{
       "duration_ms":100,"pauses":[[75,80]],"provider_limit":[],"model":[[45,55]],"between_calls":[],

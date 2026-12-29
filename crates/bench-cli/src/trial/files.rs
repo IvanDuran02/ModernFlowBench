@@ -1,4 +1,5 @@
-//! Read what a worker left, after everything that could write there has ended.
+//! Descriptor walk for final capture and read-only live samples.
+pub(super) mod sampling;
 use modernflowbench_core::suite::{self, Locked, MAX_FILE, Omitted, Tree};
 use rustix::fs::{Dir, Mode, OFlags, ResolveFlags, openat2};
 use std::{
@@ -49,6 +50,7 @@ pub(super) fn entries(tree: &Tree) -> usize {
 }
 
 struct Folder {
+    stamp: Option<sampling::Stamp>,
     handle: File,
     /// Path from the root, empty or with a final `/`.
     path: String,
@@ -72,14 +74,34 @@ pub(super) fn capture(
     start: &Tree,
     plan: Option<&Locked>,
 ) -> Result<(Source, Omitted), Problem> {
-    let policy = plan.and_then(Locked::generated_dirs);
+    walk(
+        root,
+        start,
+        plan,
+        plan.and_then(Locked::generated_dirs),
+        None,
+    )
+}
+
+fn walk(
+    root: &File,
+    start: &Tree,
+    plan: Option<&Locked>,
+    policy: Option<&suite::GeneratedDirs>,
+    mut sample: Option<&mut sampling::Scan<'_>>,
+) -> Result<(Source, Omitted), Problem> {
+    let live = sample.is_some();
     let owner = rustix::process::geteuid().as_raw();
-    let mut free = entries(start) + MAX_ENTRIES;
+    let mut free = if live {
+        2 * MAX_ENTRIES
+    } else {
+        entries(start) + MAX_ENTRIES
+    };
     let mut output_free = Omitted::MAX_ENTRIES;
     let (mut files, mut bytes) = (BTreeMap::new(), 0);
     let mut omitted = Omitted::for_policy(policy);
     let mut before = (0, 0);
-    let mut open = |handle: File, path: String, generated| {
+    let mut open = |handle: File, path: String, generated, stamp| {
         let remaining = if generated {
             &mut output_free
         } else {
@@ -87,6 +109,7 @@ pub(super) fn capture(
         };
         let names = names(&handle, &path, remaining)?;
         let folder = Folder {
+            stamp,
             handle,
             path,
             names,
@@ -94,11 +117,28 @@ pub(super) fn capture(
         };
         Ok::<_, Problem>(folder)
     };
-    let top = root.metadata().and_then(|meta| readable(root, &meta));
+    let stamp = if live {
+        Some(sampling::Stamp::new(
+            &root.metadata().map_err(|e| Host(e.to_string()))?,
+        ))
+    } else {
+        None
+    };
+    let top = if live {
+        sampling::open(root)
+    } else {
+        root.metadata().and_then(|meta| readable(root, &meta))
+    };
     let top = top.map_err(|error| Host(error.to_string()))?;
-    let mut folders = vec![open(top, String::new(), false)?];
+    let mut folders = vec![open(top, String::new(), false, stamp)?];
     while let Some(folder) = folders.last_mut() {
+        if let Some(reader) = sample.as_deref_mut() {
+            reader.check()?
+        }
         let Some(name) = folder.names.pop() else {
+            if let Some(stamp) = &folder.stamp {
+                stamp.verify(&folder.handle)?;
+            }
             let done = folders.pop().expect("current folder");
             if done.generated && folders.last().is_some_and(|p| !p.generated) {
                 omitted.finish_root(done.path.trim_end_matches('/'), before);
@@ -140,9 +180,18 @@ pub(super) fn capture(
             if folders.len() >= MAX_DEPTH {
                 return Err(Rule(format!("{place}: nested too deeply")));
             }
-            let file = readable(&handle, &meta).map_err(failed)?;
             let generated = generated || policy.is_some_and(|dirs| dirs.matches(&place));
-            folders.push(open(file, format!("{place}/"), generated)?);
+            if live && generated {
+                continue;
+            }
+            let file = if live {
+                sampling::open(&handle)
+            } else {
+                readable(&handle, &meta)
+            }
+            .map_err(failed)?;
+            let stamp = live.then(|| sampling::Stamp::new(&meta));
+            folders.push(open(file, format!("{place}/"), generated, stamp)?);
             continue;
         }
         if place.contains('\0') {
@@ -155,6 +204,10 @@ pub(super) fn capture(
             )));
         }
         bytes += meta.len();
+        if let Some(reader) = sample.as_deref_mut() {
+            reader.file(place, &handle, &meta, bytes)?;
+            continue;
+        }
         if let Some(reason) = Tree::size_limit(files.len() + 1, bytes) {
             return Err(Rule(format!(
                 "{place}: {reason} Move build output to scratch space."

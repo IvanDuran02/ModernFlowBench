@@ -182,8 +182,6 @@ pub struct Runner<'p> {
     host: Box<dyn Host>,
     #[cfg(test)]
     crash: Option<&'static str>,
-    #[cfg(test)]
-    disable_activity: bool,
     lock: DirectoryLock,
 }
 
@@ -246,8 +244,6 @@ impl<'p> Runner<'p> {
             host,
             #[cfg(test)]
             crash: None,
-            #[cfg(test)]
-            disable_activity: false,
         })
     }
 
@@ -271,8 +267,6 @@ impl<'p> Runner<'p> {
             host,
             #[cfg(test)]
             crash: None,
-            #[cfg(test)]
-            disable_activity: false,
             lock,
         };
         runner.recover()?;
@@ -486,10 +480,12 @@ impl<'p> Runner<'p> {
         journal::launch(&db, &turn.attempt)?;
         self.point("launched")?;
 
-        let record = self.plan.activity_rules_digest().is_some();
-        #[cfg(test)]
-        let record = record && !self.disable_activity;
-        let cpu = record.then(|| room.initial_cpu()).flatten();
+        let record = self.plan.activity_rules_digest().is_some() && recording::enabled();
+        let sampler = if record && inference.is_some() {
+            recording::sampler::Sampler::start(room.sample_root(), self.plan.generated_dirs())
+        } else {
+            None
+        };
         let start_time = Reading::now();
         let began = start_time.ms();
         let deadline = began + 1000 * seconds as i64;
@@ -503,7 +499,11 @@ impl<'p> Runner<'p> {
             deadline,
             cancel,
             watch: Watch::new(start_time),
-            recorder: record.then(|| Recorder::new(began, cpu)),
+            recorder: record.then(|| {
+                let mut recorder = Recorder::new(began);
+                recorder.sampler = sampler;
+                recorder
+            }),
         };
         let mut ended = talk.run(&task, inference.as_deref_mut());
         let recorder = talk.recorder;
@@ -589,8 +589,7 @@ impl<'p> Runner<'p> {
             Err((end, detail)) => (report.end, report.detail) = (end, Some(detail)),
         }
         drop(project);
-        let evidence = recorder
-            .map(|recorder| recorder.finish(&report, &watch, stopped.usage, stopped.scratch));
+        let evidence = recorder.map(|recorder| recorder.finish(&report, &watch, stopped.scratch));
         self.finish(report, left.as_ref(), evidence)
     }
 
@@ -612,9 +611,10 @@ impl<'p> Runner<'p> {
         };
         self.point("collected")?;
         // The folder can be somewhere else by now.
-        let pin = self.plan.activity_rules_digest();
-        #[cfg(test)]
-        let pin = pin.filter(|_| !self.disable_activity);
+        let pin = self
+            .plan
+            .activity_rules_digest()
+            .filter(|_| recording::enabled());
         let activity = pin
             .map(|pin| recording::document(&trial, pin, evidence))
             .transpose()?;
@@ -784,7 +784,7 @@ impl Talk<'_> {
         self.send(task, inference.as_deref())?;
         for number in 1.. {
             let line = self.receive(inference.as_deref())?;
-            let received_at = boot_ms();
+            let received_at = self.recorder.as_ref().map(|_| boot_ms());
             let message = wire::message(self.session, &line);
             // Whoever knows a marker has seen something that it must not see.
             // That matters more than anything else about a request.
@@ -804,7 +804,7 @@ impl Talk<'_> {
             if id != number {
                 return Err(wrong());
             }
-            if let Some(recorder) = &mut self.recorder {
+            if let (Some(recorder), Some(received_at)) = (&mut self.recorder, received_at) {
                 recorder.request(received_at);
             }
             let refused = || (End::Refused, "inference was not approved".to_owned());

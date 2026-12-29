@@ -256,7 +256,7 @@ fn coverage(entries: &[Entry], lost: &BTreeSet<&str>) -> Value {
 
 /// A directory name is reserved for output at any depth, except where
 /// project files or case authors already use that particular directory.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GeneratedDirs {
     names: BTreeSet<String>,

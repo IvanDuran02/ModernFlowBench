@@ -17,6 +17,7 @@ fn report(cell: usize) -> Report {
         end: End::Collected,
         detail: None,
         duration_ms: Some(12),
+        paused_ms: Some(0),
         operations: vec!["a".repeat(64).try_into().unwrap()],
         answer: Some("done".into()),
         exit_code: None,
@@ -249,6 +250,7 @@ fn an_end_has_to_fit_what_was_seen() {
     // A successor only has the journal.
     let lost = Report {
         duration_ms: None,
+        paused_ms: None,
         oom_kills: None,
         proof: Proof::Absent,
         ..silent.clone()
@@ -376,6 +378,83 @@ fn an_end_has_to_fit_what_was_seen() {
 }
 
 #[test]
+fn pauses_are_part_of_the_measured_duration() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let left = after(&plan, 0, &[]);
+    for paused_ms in [None, Some(0), Some(7), Some(12), Some(13)] {
+        let row = Report {
+            paused_ms,
+            ..report(0)
+        };
+        let trial = run.record(&plan, row, Some(&left));
+        if matches!(paused_ms, None | Some(13)) {
+            assert_eq!(trial.err(), Some(Refusal::Format("report")));
+            continue;
+        }
+        let trial = trial.unwrap();
+        let attempt = document(trial.objects(), trial.attempt());
+        let seen = document(trial.objects(), field(&attempt, "evidence_digest"));
+        assert_eq!(attempt["usage"]["duration_ms"]["value"], 12);
+        assert_eq!(seen["format"], "trial-2");
+        assert_eq!(seen["duration_ms"], 12);
+        assert_eq!(seen["paused_ms"], json!(paused_ms));
+        assert_eq!(seen.get("pause_reason"), Some(&Value::Null));
+        let again = run
+            .trial(&plan, trial.attempt(), trial.capture(), |id| {
+                Some(trial.objects().get(id)?.to_vec())
+            })
+            .unwrap();
+        assert_eq!(again.report(), trial.report());
+    }
+    let mut lost = Report {
+        end: End::Interrupted,
+        answer: None,
+        duration_ms: None,
+        paused_ms: None,
+        oom_kills: None,
+        ..report(0)
+    };
+    let trial = run.record(&plan, lost.clone(), None).unwrap();
+    let attempt = document(trial.objects(), trial.attempt());
+    let seen = document(trial.objects(), field(&attempt, "evidence_digest"));
+    assert_eq!(seen.get("paused_ms"), Some(&Value::Null));
+    assert_eq!(seen["pause_reason"], "coordinator_lost");
+    lost.paused_ms = Some(0);
+    assert_eq!(
+        run.record(&plan, lost, None).err(),
+        Some(Refusal::Format("report"))
+    );
+}
+
+#[test]
+fn original_trials_reopen_without_inventing_a_pause_measurement() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let left = after(&plan, 0, &[]);
+    let old = Report {
+        paused_ms: None,
+        ..report(0)
+    };
+    let trial = run
+        .derive(&plan, old.clone(), Some(&left), TrialFormat::Legacy)
+        .unwrap();
+    let attempt = document(trial.objects(), trial.attempt());
+    let seen = document(trial.objects(), field(&attempt, "evidence_digest"));
+    assert_eq!(seen["format"], "trial-1");
+    assert!(seen.get("paused_ms").is_none() && seen.get("pause_reason").is_none());
+    let again = run
+        .trial(&plan, trial.attempt(), trial.capture(), |id| {
+            Some(trial.objects().get(id)?.to_vec())
+        })
+        .unwrap();
+    assert!(again.objects() == trial.objects());
+    assert_eq!(again.report(), &old);
+    assert_eq!(again.report().pause_reason(), Some("not_recorded"));
+    assert_eq!(again.result(), trial.result());
+}
+
+#[test]
 fn a_trial_reopens_from_its_digests_alone() {
     let plan = locked();
     let run = Run::new(&plan, setup()).unwrap();
@@ -456,7 +535,7 @@ fn a_forged_conclusion_is_noticed() {
     };
     assert_eq!(forge(&|_| ()), None);
     type Change<'a> = &'a dyn Fn(&mut Value);
-    let changes: [(Change, Refusal); 7] = [
+    let changes: &[(Change, Refusal)] = &[
         (&|d| d["protected"] = json!([]), Refusal::Mismatch),
         (&|d| d["managed"] = json!(["a"]), Refusal::Mismatch),
         (&|d| d["marked"] = json!("answer"), Refusal::Mismatch),
@@ -465,11 +544,30 @@ fn a_forged_conclusion_is_noticed() {
             &|d| d["edit_digest"] = json!(null),
             Refusal::Format("report"),
         ),
-        (&|d| d["format"] = json!("trial-2"), Refusal::Mismatch),
+        (
+            &|d| d["format"] = json!("trial-3"),
+            Refusal::Format("trial"),
+        ),
+        (
+            &|d| d["format"] = json!("trial-1"),
+            Refusal::Format("trial"),
+        ),
+        (&|d| d["paused_ms"] = json!(13), Refusal::Format("report")),
+        (&|d| d["paused_ms"] = json!(null), Refusal::Format("report")),
+        (
+            &|d| d["pause_reason"] = json!("not_applicable"),
+            Refusal::Mismatch,
+        ),
+        (
+            &|d| {
+                d.as_object_mut().unwrap().remove("pause_reason");
+            },
+            Refusal::Format("trial"),
+        ),
         (&|d| d["extra"] = json!(1), Refusal::Format("trial")),
     ];
-    for (n, (change, refusal)) in changes.into_iter().enumerate() {
-        assert_eq!(forge(change), Some(refusal), "{n}");
+    for (n, (change, refusal)) in changes.iter().enumerate() {
+        assert_eq!(forge(*change), Some(refusal.clone()), "{n}");
     }
 
     // Without a capture, only the attempt itself can show it.

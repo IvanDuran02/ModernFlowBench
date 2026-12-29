@@ -16,6 +16,8 @@ This is a Rust library for synthetic projects. It adds no command. The scripted 
 6. Call `Grades::close(None)` when dispatch is over. It stores a frozen [cell](../plan/m0/01-data.md) for each place in schedule order. **This cancels every remaining place and closes the run to further launches.** A pending attempt or a missing grade blocks closure. Recover the attempt with the runner or finish grading first.
 7. To keep a separate exploratory set, regrade every launched attempt and call `close(Some(&driver_digest))`. `Grades::cells` reads a closed set and checks its bytes against the launch journal and replayed grades. The usage and attempt IDs stay the same. Missing regrades never fall back to originals. These records do not select a winner.
 
+When reading a duration, check `CellRecord::paused_ms()` and `CellRecord::pause_reason()` alongside it. Both come from the [trial evidence](trials.md#time-and-pauses) on each replay. The frozen cell JSON still contains the full duration. A positive pause total means the duration includes a pause.
+
 In memory, use `Grader::check` with the locked plan and its run. Pass a reopened `Trial` to `grade`, or the trial and its original `Grade` to `regrade`. Keep the objects of each grade. `Grade::reopen` needs access to both sets for a regrade.
 
 ## How a verdict is reached

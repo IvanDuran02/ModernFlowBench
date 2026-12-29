@@ -466,6 +466,8 @@ impl Controller {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 l => l?,
             };
+            #[cfg(test)]
+            tests::after_lock(&path);
             let mut nonce = [0; 32];
             let meta = lock.folder().metadata()?;
             if !storage::is_at(lock.folder(), &path)
@@ -568,6 +570,8 @@ impl Controller {
             _ => return Err(Error::Running),
         };
         self.cleanup(&mut db, attempt)?;
+        #[cfg(test)]
+        tests::after_proof(self, attempt);
         let tx = self.begin(&mut db)?;
         if self.owned(&tx, attempt)?.1 != job {
             return Err(Error::Running);

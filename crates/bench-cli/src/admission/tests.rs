@@ -685,6 +685,147 @@ fn loss_fences_the_owner_and_orders_unusable_results_first() {
 }
 
 #[test]
+fn a_reading_from_the_future_is_stale() {
+    let dir = setup();
+    let a = open(&dir.0);
+    HOOK.set(Some(|a| a.clock.override_ms.set(Some(9))));
+    assert_eq!(a.pressure(), Err(Busy));
+}
+
+fn abandoned(dir: &Path) -> (Id, PathBuf) {
+    let a = open(dir);
+    let c = claim(dir, 1, 100);
+    a.reserve(&c).unwrap();
+    (c.attempt, dir.join(format!("controller-{}", a.id)))
+}
+
+#[test]
+fn recovery_skips_a_lock_with_an_extra_link() {
+    let dir = setup();
+    let (id, lock) = abandoned(&dir.0);
+    fs::hard_link(lock, dir.0.join("other")).unwrap();
+    assert_eq!(open(&dir.0).order().unwrap(), [id]);
+}
+
+#[test]
+fn recovery_skips_a_lock_with_trailing_bytes() {
+    let dir = setup();
+    let (id, lock) = abandoned(&dir.0);
+    OpenOptions::new()
+        .write(true)
+        .open(lock)
+        .unwrap()
+        .set_len(33)
+        .unwrap();
+    assert_eq!(open(&dir.0).order().unwrap(), [id]);
+}
+
+thread_local! {
+    static MOVE_LOCK: Cell<bool> = const { Cell::new(false) };
+    static BIND_JOB: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn after_lock(path: &Path) {
+    if MOVE_LOCK.take() {
+        fs::rename(path, path.with_file_name("moved")).unwrap();
+    }
+}
+
+#[test]
+fn recovery_skips_a_lock_moved_after_open() {
+    let dir = setup();
+    let b = open(&dir.0);
+    let (id, _) = abandoned(&dir.0);
+    MOVE_LOCK.set(true);
+    assert_eq!(b.order().unwrap(), [id]);
+    assert!(dir.0.join("moved").exists());
+}
+
+fn outside_job(a: &Controller) -> Id {
+    let c = claim(&a.dir, 1, 100);
+    a.reserve(&c).unwrap();
+    a.db()
+        .unwrap()
+        .execute(
+            "INSERT INTO start VALUES(?, '/user/jobs-other/one')",
+            [c.attempt.0],
+        )
+        .unwrap();
+    c.attempt
+}
+
+#[test]
+fn recovery_requires_a_job_inside_the_pool() {
+    let dir = setup();
+    let id = outside_job(&open(&dir.0));
+    assert_eq!(open(&dir.0).order().unwrap(), [id]);
+}
+
+#[test]
+fn only_reboot_recovery_can_return_a_claim_from_another_boot() {
+    let dir = setup();
+    let mut b = open(&dir.0);
+    let a = open(&dir.0);
+    let c = claim(&dir.0, 1, 100);
+    a.reserve(&c).unwrap();
+    let mut db = b.db().unwrap();
+    // Isolate ordinary reconciliation from the separate reboot pass.
+    b.boot = Id::of(b"other boot").hex();
+    b.reconcile(&mut db, &a.id).unwrap();
+    assert_eq!(a.order().unwrap(), [c.attempt]);
+}
+
+#[test]
+fn release_requires_a_job_inside_the_pool() {
+    let dir = setup();
+    let a = open(&dir.0);
+    assert_eq!(a.release(outside_job(&a)), Err(Running));
+}
+
+pub(super) fn after_proof(a: &Controller, id: Id) {
+    if BIND_JOB.take() {
+        waiting(a, id);
+    }
+}
+
+#[test]
+fn release_rechecks_the_job_before_committing() {
+    let dir = setup();
+    let a = open(&dir.0);
+    let c = claim(&dir.0, 1, 100);
+    a.reserve(&c).unwrap();
+    BIND_JOB.set(true);
+    assert_eq!(a.release(c.attempt), Err(Running));
+    assert_eq!(a.order().unwrap(), [c.attempt]);
+}
+
+#[test]
+fn a_controller_cannot_switch_parent_groups() {
+    let dir = setup();
+    let mut a = open(&dir.0);
+    a.parent = "/user/previous".into();
+    assert_eq!(a.order(), Err(Lost));
+}
+
+#[test]
+fn opening_a_pool_requires_a_deadline_for_every_active_claim() {
+    let dir = setup();
+    let a = open(&dir.0);
+    a.db()
+        .unwrap()
+        .execute(
+            "INSERT INTO lease(attempt,controller,boot,cpu,ram,processes,scratch,files)
+         VALUES(zeroblob(32),?,?,1,1,1,0,0)",
+            (&a.id, &a.boot),
+        )
+        .unwrap();
+    assert_eq!(
+        Controller::on(&dir.0, fake(&dir.0)).err(),
+        Some(Error::Storage)
+    );
+}
+
+#[test]
 fn missing_lock_is_no_proof_and_only_a_local_reboot_ends_every_job() {
     let dir = setup();
     let a = open(&dir.0);

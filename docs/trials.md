@@ -13,12 +13,14 @@ Use [shared admission](admission.md) to run independent plans concurrently. Call
 1. **Ask for a turn.** `Runner::turn` names the next place in the schedule and a random attempt. It allows nothing yet.
 2. **Approve inference.** `Turn::scope` describes what has to be approved in the broker. The run fixes one inference budget for every arm. With inference disabled, workers run without approval and the first request ends the trial. Otherwise every turn needs a fresh approval matching that budget.
 3. **Start.** `Runner::run` records the attempt, prepares the sandbox and copies the files of the arm into it. The worker does not run yet.
-4. **Launch.** The launch is recorded first. Then the worker gets its task. From here on, this place in the schedule is used up.
+4. **Launch.** Check that the whole trial still fits. Record the launch, then give the worker its task. The record uses the place in the schedule.
 5. **Talk.** The worker can ask for inference, one request after the other, until it gives an answer. Anything else ends the trial.
 6. **Stop.** The kernel kills every process of the sandbox at once, including those that left the session of the worker. This comes first, because the worker can change its files until then.
 7. **Capture.** Only a stopped sandbox gives access to its files. The coordinator counts generated output and compares the remaining files with the arm's starting files. It records the whole edit or none of it. At the end the approval is revoked.
 
-The launch record uses the place even if the coordinator crashes before sending the task. A pooled worker waits up to ten seconds for a current pressure reading. The coordinator measures again if the pool was busy or a group disappeared during the reading. Cancellation, loss of consent or an emergency stops the wait. Service, admission and approval deadlines must still leave the full plan time and 40 seconds for shutdown and collection. If time runs out before handoff, the end is `interrupted`. When the coordinator stops the waiting sandbox before the worker starts, it records zero work time and zero paused time.
+Before recording the launch, the coordinator checks that the service, pool reservation, lease and login still allow the full plan time plus 40 seconds for shutdown and collection. If time is short, the end is `not_started` and the place stays free. Opening the sandbox can use up the first 20 seconds of the 60-second allowance. In that case the record says how long opening took.
+
+After the launch record the place is used even if the coordinator crashes before sending the task. A pooled worker waits up to ten seconds for a current pressure reading. The coordinator measures again if the pool was busy or a group disappeared during the reading. Cancellation, loss of consent or an emergency stops the wait. The same time check applies throughout. If time runs out now, the end is `interrupted`. When the coordinator stops the waiting sandbox before the worker starts, it records zero work time and zero paused time.
 
 Every place is used once and in order. The code checks this, and so does the database. There are no retries.
 
@@ -118,7 +120,7 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 
 `Runner::run` refuses a lease for anything else, and a route that is billed per use, because a plan cannot limit money yet. The lease and the login must cover the plan timeout plus 60 seconds when checked before preparation. The coordinator checks the remaining time again during handoff. Every turn must match the saved request count, total units and per-request cap, even after reopening. A mismatch leaves the place free. The coordinator checks consent while reading and writing, before and after the provider callback and after stopping the worker. If approval ends early, the result cannot be graded.
 
-The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
+A temporary throttle that arrives while preparing or launching a worker leaves its existing approval in force. The broker still blocks new requests while the throttle lasts. The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
 
 The trial clock runs while the script prepares a simulated response and again while the broker waits for the provider. The second wait starts after handoff, once the broker has released its lock. It ends when the reply returns, before the broker takes the lock to record the receipt. The coordinator keeps checking the clock during both waits so a slow provider alone never counts as a pause.
 

@@ -186,13 +186,76 @@ impl Pooled {
     }
 }
 
-fn wait_until(now: i64, end: i64, needed: i64) -> i64 {
-    (end - needed).min(now + 10_000)
+// Keep 40 s of the 60 s grace period for shutdown (up to 30 s) and
+// collection. The service, pool, lease and login can expire at different
+// times. All must cover the full trial.
+const CLEANUP_MS: i64 = 40_000;
+
+fn latest_start(
+    pool: Option<&Pooled>,
+    approval: Option<&Inference<'_>>,
+    seconds: u64,
+    service_end: i64,
+) -> Ended<i64> {
+    let mut end = service_end;
+    if let Some(pool) = pool {
+        let slot = pool.slot.borrow();
+        end = end.min(
+            slot.as_ref()
+                .ok_or_else(|| interrupted(admission::Error::Lost))?
+                .deadline,
+        );
+    }
+    if let Some(a) = approval {
+        let covered = a
+            .broker
+            .handoff_deadline(&a.lease, a.request_cap)
+            .map_err(|error| (End::Interrupted, format!("{error:?}")))?;
+        end = end.min(covered);
+    }
+    Ok(end - 1000 * seconds as i64 - CLEANUP_MS)
 }
 
-// The durable launch uses up the cell. The worker clock only starts when
-// the machine is ready. Of the 60 s grace period, keep 40 s for shutdown
-// (up to 30 s) and collection, even if preparation was slow.
+fn check(cancel: &AtomicBool, now: i64, until: i64) -> Ended<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err((End::Cancelled, "cancelled".into()));
+    }
+    if now >= until {
+        return Err((End::Interrupted, "deadline before handoff".into()));
+    }
+    Ok(())
+}
+
+pub(super) fn before_launch(
+    pool: Option<&Pooled>,
+    approval: Option<&Inference<'_>>,
+    cancel: &AtomicBool,
+    seconds: u64,
+    service_end: i64,
+    open_ms: i64,
+) -> Ended<()> {
+    if let Some(pool) = pool {
+        pool.check(Phase::Handoff)?;
+    }
+    let until = latest_start(pool, approval, seconds, service_end)?;
+    check(cancel, boot_ms(), until).map_err(|(end, mut detail)| {
+        if end == End::Interrupted && open_ms >= 1000 * GRACE_SECONDS as i64 - CLEANUP_MS {
+            detail = format!(
+                "opening the sandbox took too long ({}.{:03} seconds)",
+                open_ms / 1000,
+                open_ms % 1000
+            );
+        }
+        (end, detail)
+    })
+}
+
+fn wait_until(began: i64, latest: i64) -> i64 {
+    latest.min(began + 10_000)
+}
+
+// The durable launch uses up the cell. Start the worker clock only
+// after the last uncontested reading, with consent still in force.
 pub(super) fn handoff(
     pool: Option<&Pooled>,
     approval: Option<&Inference<'_>>,
@@ -205,36 +268,11 @@ pub(super) fn handoff(
     #[cfg(test)]
     let pool = pool.or(waiting.as_ref());
 
-    let needed = 1000 * seconds as i64 + 40_000;
-    let mut end = service_end;
-    if let Some(pool) = pool {
-        let slot = pool.slot.borrow();
-        end = end.min(
-            slot.as_ref()
-                .ok_or_else(|| interrupted(admission::Error::Lost))?
-                .deadline,
-        );
-    }
-    if let Some(approval) = approval {
-        end = end.min(approval.lease.terms().deadline_boot_ms);
-    }
-    let until = wait_until(boot_ms(), end, needed);
-    let check = |now| {
-        if cancel.load(Ordering::Relaxed) {
-            return Err((End::Cancelled, "cancelled".into()));
-        }
-        if now >= until {
-            return Err((End::Interrupted, "deadline before handoff".into()));
-        }
-        Ok(())
-    };
+    let began = boot_ms();
     loop {
-        check(boot_ms())?;
-        if let Some(a) = approval {
-            a.broker
-                .validate_new_lease(&a.lease, a.request_cap, until + needed)
-                .map_err(|error| (End::Interrupted, format!("{error:?}")))?;
-        }
+        let latest = latest_start(pool, approval, seconds, service_end)?;
+        let until = wait_until(began, latest);
+        check(cancel, boot_ms(), until)?;
         if let Some(pool) = pool {
             match pool.observe(Phase::Handoff) {
                 Err(error) if admission::worker::retry_reading(error) => {
@@ -246,7 +284,7 @@ pub(super) fn handoff(
             }
         }
         let start = Reading::now();
-        check(start.ms())?;
+        check(cancel, start.ms(), until)?;
         return Ok(start);
     }
 }
@@ -386,6 +424,7 @@ mod tests {
         assert_eq!(r.end, End::Interrupted);
         assert_eq!(r.detail.as_deref(), Some("deadline before handoff"));
         assert_eq!((r.duration_ms, r.paused_ms), (Some(0), Some(0)));
+        assert_eq!(r.pause_reason(), None);
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
         assert_eq!(
             runner
@@ -427,8 +466,8 @@ mod tests {
         let account = Account::new(100, 10);
         let mut script = |_: &str| unreachable!();
         let a = account.inference(&turn, &mut script).unwrap();
-        assert_eq!(wait_until(100, 200_000, 41_000), 10_100);
-        assert_eq!(wait_until(100, 43_000, 41_000), 2_000);
+        assert_eq!(wait_until(100, 159_000), 10_100);
+        assert_eq!(wait_until(100, 2_000), 2_000);
         let deadline = a.lease.terms().deadline_boot_ms;
         let err = Some((End::Interrupted, "deadline before handoff".into()));
         assert_eq!(
@@ -450,6 +489,26 @@ mod tests {
             err
         );
         HOOK.take();
+    }
+
+    #[test]
+    fn the_launch_requires_a_current_reading_and_enough_pool_time() {
+        let (_dir, pool) = waiting();
+        let cancel = AtomicBool::new(false);
+        let ready = || before_launch(Some(&pool), None, &cancel, 1, boot_ms() + 61_000, 0);
+        // A competing report can keep a running worker going. It cannot
+        // authorize a launch. The check must read again.
+        HOOK.set(Some(|owner| {
+            owner.pressure().unwrap();
+            HOOK.set(Some(|_| REPORTS.set(2)));
+        }));
+        ready().unwrap();
+        assert_eq!(REPORTS.get(), 2);
+        pool.slot.borrow_mut().as_mut().unwrap().deadline = boot_ms() + 40_500;
+        assert_eq!(
+            ready(),
+            Err((End::Interrupted, "deadline before handoff".into()))
+        );
     }
 
     #[test]

@@ -448,26 +448,39 @@ impl Broker {
     /// For the controller that exclusively holds the lease. Login changes
     /// revoke all leases even when no further inference request is made.
     pub(crate) fn validate_lease(&self, lease: &Lease) -> Result<()> {
-        self.valid_lease(lease, 1).map(drop)
+        self.valid_lease(lease, 1, false).map(drop)
     }
     /// The same for a controller that has not used the lease yet. Each of its
     /// requests may use up to `cap`.
     pub(crate) fn validate_new_lease(&self, lease: &Lease, cap: i64, through: i64) -> Result<()> {
-        let s = self.valid_lease(lease, cap)?;
-        if lease.terms.deadline_boot_ms < through
-            || s.session.ok_or(Error::Denied)?.expires_boot_ms < through
-        {
+        if self.unused_deadline(lease, cap, false)? < through {
             return Err(Error::Expired);
         }
-        s.store.unused(lease)
+        Ok(())
     }
-    fn valid_lease(&self, lease: &Lease, cap: i64) -> Result<MutexGuard<'_, State>> {
+    /// A throttle during preparation blocks new requests, but does not
+    /// shorten the time covered by an existing, unused approval.
+    pub(crate) fn handoff_deadline(&self, lease: &Lease, cap: i64) -> Result<i64> {
+        self.unused_deadline(lease, cap, true)
+    }
+    fn unused_deadline(&self, lease: &Lease, cap: i64, allow_throttle: bool) -> Result<i64> {
+        let s = self.valid_lease(lease, cap, allow_throttle)?;
+        s.store.unused(lease)?;
+        let login = s.session.ok_or(Error::Denied)?.expires_boot_ms;
+        Ok(lease.terms.deadline_boot_ms.min(login))
+    }
+    fn valid_lease(
+        &self,
+        lease: &Lease,
+        cap: i64,
+        allow_throttle: bool,
+    ) -> Result<MutexGuard<'_, State>> {
         let s = self.state()?;
         if Some(lease.login) != s.login {
             return Err(Error::Revoked);
         }
         s.check(lease.terms, cap)?;
-        s.store.validate_lease(lease, s.now())?;
+        s.store.validate_lease(lease, s.now(), allow_throttle)?;
         Ok(s)
     }
 

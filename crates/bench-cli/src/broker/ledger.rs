@@ -119,17 +119,26 @@ impl Store {
         check_active(&self.db, lease, now, &self.boot, self.epoch)
     }
 
-    pub(super) fn validate_lease(&self, lease: &Lease, now: i64) -> Result<()> {
+    pub(super) fn validate_lease(
+        &self,
+        lease: &Lease,
+        now: i64,
+        allow_throttle: bool,
+    ) -> Result<()> {
         self.validate_active(lease, now)?;
         for (pool, limit) in lease.terms.pools() {
-            check_pool(
+            match check_pool(
                 &self.db,
                 &pool,
                 lease.terms.scope.route.billing.unit(),
                 limit,
                 now,
                 &self.boot,
-            )?;
+            ) {
+                // Still check the plan pool if the account is paused.
+                Err(Error::Throttled(_)) if allow_throttle => continue,
+                result => result?,
+            }
         }
         Ok(())
     }

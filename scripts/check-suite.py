@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive every object behind the example suite, three example plans and a run without the Rust code."""
+"""Derive every object behind the example suite, four example plans and a run without the Rust code."""
 import hashlib
 import json
 import re
@@ -11,6 +11,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from jsonschema import Draft202012Validator as Validator
+from referencing import Registry, Resource
 
 if not __debug__:
     raise SystemExit("Run without -O so assertions are checked.")
@@ -103,7 +104,7 @@ class Objects(dict):
 
     def record(self, created_ms, inputs, blobs, **fields):
         """A frozen record, and the manifest that names its direct parents and inputs."""
-        id = self.keep({**fields, "schema_version": "1.0"})
+        id = self.keep({"schema_version": "1.0", **fields})
         self.keep(dict(schema_version="1.0", kind="manifest", producer="authored_1", created_ms=created_ms,
                        artifact_kind=fields["kind"], artifact_digest=id, inputs=inputs, blobs=blobs))
         return id
@@ -242,12 +243,19 @@ def derive(fixture, request):
                             ".svelte-kit", ".tox", ".turbo", ".venv",
                             "__pycache__", "build", "dist", "node_modules", "target", "venv"], source_dirs=[])
     rules = objects.keep(json.loads((SUITE / "activity/rules.json").read_text(), object_pairs_hook=unique))
-    index = objects.keep(dict(format="locked-plan-2", suite_digest=suite, components=fixture["components"],
+    declaration = config.get("subscription")
+    revision = "subscription-1" if declaration else "1.0"
+    retries = declaration["max_retries"] if declaration else 0
+    index = objects.keep(dict(format="locked-plan-3" if declaration else "locked-plan-2", suite_digest=suite, components=fixture["components"],
                               request=request, calls=calls, generated_dirs=generated, activity_rules_digest=rules))
     policy = dict(
         format="plan-policy-1", approvals=[], config=config, portable=portable, order="order-1", seed=request["seed"],
         timeout="equal_deadline", holdout=None, max_retries=0, resource="synthetic", matched_blockers=unknown,
         index_digest=index)
+    if declaration:
+        attempts = len(kept) * len(arms) * config["repetitions"] * (1 + retries)
+        policy.update(format="plan-policy-2", max_retries=retries,
+                      max_attempts=attempts, max_calls=attempts * declaration["calls_per_attempt"])
     preflight = dict(format="preflight-1", driver_digest=driver, seed=seed, excluded=excluded,
                      coverage=[dict(stratum=stratum, **coverage[stratum]) for stratum in sorted(coverage)])
     workflow, policy_digest, preflight_digest = map(
@@ -268,14 +276,16 @@ def derive(fixture, request):
     schedule = list(order(request["seed"], kept, arms, config["repetitions"]))
     plan = objects.record(
         request["stamp"]["created_ms"], [suite], [policy_digest, index, preflight_digest, workflow, rules, *digests],
-        kind="plan", plan_id=f"plan_{request['stamp']['namespace']}", suite_id=name("suite"), protocol="1.0",
-        reducer="paired-1", design="tasks", purpose="pilot", primary=primary, arms=[dict(
+        kind="plan", plan_id=f"plan_{request['stamp']['namespace']}", suite_id=name("suite"),
+        schema_version=revision, protocol=revision,
+        reducer="paired-subscription-1" if declaration else "paired-1", design="tasks", purpose="pilot", primary=primary, arms=[dict(
             arm_id=arm, profile="ablation" if arm == "portable_current" else p,
             treatment="other" if arm == "portable_current" else "none", expected=identity, profile_digest=profile,
             workflow_digest=workflow, isolation="synthetic") for (arm, p), profile in zip(arms.items(), digests)],
         tasks=tasks, repetitions=config["repetitions"], schedule=schedule, budget="deadline",
-        cell_limit=1000 * config["timeout_seconds"], global_usd_micros=0, timeout_seconds=config["timeout_seconds"],
-        max_workers=config["max_workers"], max_retries=0, fail_on_new_regression=config["fail_on_new_regression"],
+        cell_limit=1000 * config["timeout_seconds"], global_usd_micros=config["max_spend_usd_micros"],
+        timeout_seconds=config["timeout_seconds"],
+        max_workers=config["max_workers"], max_retries=retries, fail_on_new_regression=config["fail_on_new_regression"],
         policy_digest=policy_digest, preflight_digest=preflight_digest)
     # Every task in every arm and repetition, exactly once.
     cells = {(c["task_id"], c["arm_id"], c["repetition"]) for c in schedule}
@@ -454,6 +464,8 @@ def derive_grades(fixture, run):
 
 
 frozen = validator(ROOT / "plan/m0/schemas/local.schema.json")
+registry = Registry().with_resource("urn:mfb:local:1.0", Resource.from_contents(frozen.schema))
+subscription_record = Validator(validator(SUITE / "subscription-plan.schema.json").schema, registry=registry)
 private = validator(SUITE / "schema.json")
 snapshots = validator(ROOT / "crates/bench-cli/src/preflight/schema.json")
 fixture = json.loads((SUITE / "fixture.json").read_text(), object_pairs_hook=unique)
@@ -493,7 +505,13 @@ def validate(objects):
     documents = {id: json.loads(text) for id, text in objects.items() if text.startswith('{"')}
     manifests = {}
     for id, value in documents.items():
-        if "kind" in value:
+        if value.get("schema_version") == "subscription-1":
+            subscription_record.validate(value)
+            assert not frozen.is_valid(value)
+            for change in [dict(global_usd_micros=0), dict(reducer="paired-1"), dict(max_retries=2),
+                           dict(protocol="1.0"), dict(schema_version="1.0"), dict(max_workers=2)]:
+                assert not subscription_record.is_valid({**value, **change})
+        elif "kind" in value:
             frozen.validate(value)
         if value.get("format") == "activity-rules-1":
             validator(SUITE / "activity/schema.json").validate(value)
@@ -508,6 +526,13 @@ def validate(objects):
 
 
 portable = check(bundles["portable"], fixture, dict(request, config=dict(request["config"], repetitions=3)))
+declaration = dict(billing="subscription", provider_digest=sha("provider"), account_digest=sha("account"),
+                   destination_digest=sha("destination"), harness_build_digest=sha("worker"),
+                   settings_digest=sha("settings"), repository="none", calls_per_attempt=3, max_retries=1)
+subscription_request = dict(request, expected=dict(request["expected"], effort="low"),
+                            config=dict(request["config"], config_version="subscription-1",
+                                        max_spend_usd_micros=None, subscription=declaration))
+assert check(bundles["subscription"], fixture, subscription_request) == portable
 # The same project after its owner decided that nothing blocked matters.
 settled = deepcopy(fixture)
 for row in settled["components"]["components"]:
@@ -628,6 +653,20 @@ invalid = {
         lambda d: d["config"].update(max_spend_usd_micros=1),
         lambda d: d["config"].update(profiles=["bare", "current"]),
         lambda d: d.update(matched_blockers=["expected.luck"])],
+    "plan-policy-2": [
+        lambda d: d.update(approvals=["consume"]), lambda d: d.update(max_retries=2),
+        lambda d: d.pop("max_attempts"), lambda d: d.update(max_calls=0),
+        lambda d: d["config"].update(max_spend_usd_micros=0),
+        lambda d: d["config"]["subscription"].update(repository="commit"),
+        lambda d: d["config"]["subscription"].update(billing="metered"),
+        lambda d: d["config"]["subscription"].update(calls_per_attempt=10001),
+        lambda d: d["config"]["subscription"].update(max_retries=2)],
+    "locked-plan-3": [
+        lambda d: d.pop("activity_rules_digest"), lambda d: d.update(format="locked-plan-2"),
+        lambda d: d["request"]["config"].pop("subscription"),
+        lambda d: d["request"]["config"]["subscription"].pop("settings_digest"),
+        lambda d: d["request"]["config"]["subscription"].update(account_digest="account"),
+        lambda d: d["request"]["expected"].update(effort=None)],
     "locked-plan-1": [
         lambda d: d["request"].pop("portable"), lambda d: d.update(suite_digest="0"),
         lambda d: d.update(generated_dirs={})],
@@ -723,7 +762,7 @@ for name, changes in invalid.items():
         change(document)
         assert not private.is_valid(document), f"{name} accepted change {n}"
     assert not private.is_valid({**samples[name], "extra": 1}), name
-print("Every object of the suite, three plans, the run and its grades agrees with an independent derivation.")
+print("Every object of the suite, four plans, the run and its grades agrees with an independent derivation.")
 
 # Exercise the installed parser separately from the independent derivation.
 parse_response = runpy.run_path(str(ROOT / "crates/bench-cli/src/verifier/services.py"))["parse_response"]

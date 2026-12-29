@@ -4,7 +4,7 @@
 use modernflowbench_core::suite::{
     CellRecord, Driver, Grader, Locked, Objects, Observation, Profile, Query, Request, Result, Run,
     Stamp, Tree,
-    fixture::{Fixture, Parcel, request, setup},
+    fixture::{Fixture, Parcel, request, setup, subscription_request},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -99,9 +99,10 @@ fn main() -> Result<()> {
     linked.0["links"] = json!({"CLAUDE.md":"./AGENTS.md"});
     linked.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
     let (_, linked) = lock(&linked, request())?;
+    let (_, subscription) = lock(&fixture, subscription_request())?;
     println!(
         "{}",
-        json!({"portable":portable,"full":full,"run":run,"linked":linked})
+        json!({"portable":portable,"full":full,"run":run,"linked":linked,"subscription":subscription})
     );
     Ok(())
 }

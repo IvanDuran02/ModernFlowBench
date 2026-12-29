@@ -19,6 +19,8 @@
     { "$ref": "#/$defs/policy" },
     { "$ref": "#/$defs/plan" },
     { "$ref": "#/$defs/plan2" },
+    { "$ref": "#/$defs/plan3" },
+    { "$ref": "#/$defs/policy2" },
     { "$ref": "#/$defs/setup" },
     { "$ref": "#/$defs/trial" },
     { "$ref": "#/$defs/trial2" },
@@ -570,6 +572,91 @@
             "source_dirs": { "type": "array", "items": { "$ref": "#/$defs/path" }, "uniqueItems": true }
           }
         }
+      }
+    },
+    "subscription": {
+      "type": "object", "additionalProperties": false,
+      "required": ["billing", "provider_digest", "account_digest", "destination_digest", "harness_build_digest",
+                   "settings_digest", "repository", "calls_per_attempt", "max_retries"],
+      "properties": {
+        "billing": { "const": "subscription" },
+        "provider_digest": { "$ref": "#/$defs/sha" },
+        "account_digest": { "$ref": "#/$defs/sha" },
+        "destination_digest": { "$ref": "#/$defs/sha" },
+        "harness_build_digest": { "$ref": "#/$defs/sha" },
+        "settings_digest": { "$ref": "#/$defs/sha" },
+        "repository": { "const": "none" },
+        "calls_per_attempt": { "type": "integer", "minimum": 1, "maximum": 10000 },
+        "max_retries": { "enum": [0, 1] }
+      }
+    },
+    "subscriptionConfig": {
+      "type": "object", "additionalProperties": false,
+      "required": ["config_version", "profiles", "repetitions", "timeout_seconds", "max_workers",
+                   "max_spend_usd_micros", "fail_on_new_regression", "subscription"],
+      "properties": {
+        "config_version": { "const": "subscription-1" },
+        "profiles": { "$ref": "#/$defs/config/properties/profiles" },
+        "repetitions": { "$ref": "#/$defs/config/properties/repetitions" },
+        "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 86340 },
+        "max_workers": { "const": 1 },
+        "max_spend_usd_micros": { "type": "null" },
+        "fail_on_new_regression": { "type": "boolean" },
+        "subscription": { "$ref": "#/$defs/subscription" }
+      }
+    },
+    "policy2": {
+      "type": "object", "additionalProperties": false,
+      "required": ["format", "approvals", "config", "portable", "order", "seed", "timeout", "holdout",
+                   "max_retries", "resource", "matched_blockers", "index_digest", "max_attempts", "max_calls"],
+      "properties": {
+        "format": { "const": "plan-policy-2" },
+        "approvals": { "const": [] },
+        "config": { "$ref": "#/$defs/subscriptionConfig" },
+        "portable": { "type": "boolean" },
+        "order": { "const": "order-1" },
+        "seed": { "$ref": "#/$defs/count" },
+        "timeout": { "const": "equal_deadline" },
+        "holdout": { "type": "null" },
+        "max_retries": { "enum": [0, 1] },
+        "max_attempts": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "max_calls": { "type": "integer", "minimum": 1, "maximum": 1000000000 },
+        "resource": { "const": "synthetic" },
+        "matched_blockers": { "$ref": "#/$defs/policy/properties/matched_blockers" },
+        "index_digest": { "$ref": "#/$defs/sha" }
+      }
+    },
+    "plan3": {
+      "type": "object", "additionalProperties": false,
+      "required": ["format", "suite_digest", "components", "request", "calls", "generated_dirs", "activity_rules_digest"],
+      "properties": {
+        "format": { "const": "locked-plan-3" },
+        "suite_digest": { "$ref": "#/$defs/sha" },
+        "components": { "$ref": "#/$defs/components" },
+        "request": {
+          "type": "object", "additionalProperties": false,
+          "required": ["stamp", "config", "seed", "expected", "portable"],
+          "properties": {
+            "stamp": { "$ref": "#/$defs/stamp" },
+            "config": { "$ref": "#/$defs/subscriptionConfig" },
+            "seed": { "$ref": "#/$defs/count" },
+            "expected": {
+              "$ref": "#/$defs/plan/properties/request/properties/expected",
+              "properties": {
+                "model_id": { "$ref": "#/$defs/id" },
+                "harness_id": { "$ref": "#/$defs/id" },
+                "effort": { "$ref": "#/$defs/id" }
+              }
+            },
+            "portable": { "type": "boolean" }
+          }
+        },
+        "calls": { "$ref": "#/$defs/calls" },
+        "generated_dirs": {
+          "$ref": "#/$defs/plan2/properties/generated_dirs",
+          "properties": { "names": { "contains": { "const": ".git" } } }
+        },
+        "activity_rules_digest": { "$ref": "#/$defs/sha" }
       }
     },
     "setup": {

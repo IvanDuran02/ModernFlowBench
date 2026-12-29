@@ -154,6 +154,38 @@ pub fn request() -> Request {
     serde_json::from_value(request).expect("request")
 }
 
+/// Same three arms, with a synthetic subscription declaration.
+#[must_use]
+pub fn subscription_request() -> Request {
+    let mut request = request();
+    request.expected.effort = Some("low".to_owned().try_into().unwrap());
+    let config = &mut request.config;
+    config.config_version = "subscription-1".into();
+    config.max_spend_usd_micros = None;
+    let pin = |name: &[u8]| hash(name).try_into().unwrap();
+    config.subscription = Some(super::Subscription {
+        billing: super::Billing::Subscription,
+        provider_digest: pin(b"provider"),
+        account_digest: pin(b"account"),
+        destination_digest: pin(b"destination"),
+        harness_build_digest: pin(b"worker"),
+        settings_digest: pin(b"settings"),
+        repository: super::Repository::None,
+        calls_per_attempt: 3,
+        max_retries: 1,
+    });
+    request
+}
+
+#[must_use]
+pub fn subscription_plan() -> Locked {
+    let draft = Fixture::load()
+        .propose(subscription_request(), &mut Parcel)
+        .unwrap();
+    let digest = draft.digest().to_owned();
+    draft.lock(&digest).unwrap()
+}
+
 /// The plan for [`request`].
 #[must_use]
 pub fn locked() -> Locked {

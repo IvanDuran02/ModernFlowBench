@@ -10,27 +10,24 @@ permissions:
 jobs:
   labs:
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: 30
     steps:
-      - name: Inspect the hosted runner before checkout
+      - name: Check the hosted runner before checkout
         run: |
           uname -sr
           /usr/bin/gcc -dumpfullversion
+          test "$(/usr/bin/gcc -dumpversion)" -ge 15
           /usr/bin/python3 -I -c 'import sqlite3, venv; print(sqlite3.sqlite_version)'
-          systemctl --version
-          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns || echo "No AppArmor userns setting"
-          cat /proc/self/attr/current
-          if unshare --user --map-root-user --mount true; then echo 'Mount namespace available'; fi
-          if command -v bwrap; then
-            /usr/bin/bwrap --version
-            /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --ro-bind /usr /usr \
-              --symlink usr/lib /lib --symlink usr/lib64 /lib64 /usr/bin/true || echo 'Bubblewrap failed'
-          else
-            apt-cache policy bubblewrap
-          fi
-          echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-unset}"
-          loginctl show-user "$(id -u)" -p State -p Linger || echo 'No login session'
-          systemctl show "user@$(id -u).service" -p ActiveState -p DelegateControllers
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           systemctl --user show -p Version,ControlGroup
           cat "/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value)/cgroup.controllers"
+          sysctl kernel.apparmor_restrict_unprivileged_userns
+          /usr/bin/bwrap --version
+          /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --ro-bind /usr /usr \
+            --symlink usr/lib /lib --symlink usr/lib64 /lib64 /usr/bin/true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the synthetic Linux labs
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: bash scripts/lab/linux.sh

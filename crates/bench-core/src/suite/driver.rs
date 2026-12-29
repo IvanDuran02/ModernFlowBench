@@ -59,7 +59,7 @@ struct Document {
 #[serde(deny_unknown_fields)]
 pub(super) struct Call {
     request_digest: String,
-    seen_digest: String,
+    pub(super) seen_digest: String,
 }
 
 /// An observation and the digest of its document.

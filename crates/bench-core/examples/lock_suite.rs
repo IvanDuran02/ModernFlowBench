@@ -2,7 +2,7 @@
 //! print every object behind them. `scripts/check-suite.py` derives the same
 //! results on its own.
 use modernflowbench_core::suite::{
-    Locked, Objects, Profile, Request, Result, Run,
+    Grader, Locked, Objects, Profile, Request, Result, Run, Stamp,
     fixture::{Fixture, Parcel, request, setup},
 };
 use serde_json::{Value, json};
@@ -31,11 +31,24 @@ fn main() -> Result<()> {
     let (plan, portable) = lock(&fixture, three)?;
 
     let run = Run::new(&plan, setup())?;
+    let stamp = Stamp {
+        namespace: "c".repeat(32).try_into()?,
+        created_ms: 4,
+    };
+    let mut parcel = Parcel;
+    let mut grader = Grader::check(&plan, &run, stamp, &mut parcel)?;
     let mut trials = Vec::new();
     for trial in fixture.trials(&plan, &run)? {
         let result = trial.result().map(|tree| tree.digest());
+        let mut grades = Vec::new();
+        if let Some(first) = grader.grade(&trial)? {
+            let again = grader.regrade(&trial, &first)?;
+            for grade in [first, again] {
+                grades.push(json!({"digest":grade.digest(),"objects":texts(grade.objects())}));
+            }
+        }
         trials.push(json!({"attempt":trial.attempt(),"capture":trial.capture(),
-            "result":result,"objects":texts(trial.objects())}));
+            "result":result,"objects":texts(trial.objects()),"grades":grades}));
     }
     let run = json!({"digest":run.digest(),"setup":run.setup(),"trials":trials,
         "objects":texts(run.objects())});

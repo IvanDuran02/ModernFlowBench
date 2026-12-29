@@ -43,6 +43,7 @@ mod driver;
 #[cfg(any(test, feature = "fixture-tests"))]
 pub mod fixture;
 mod freeze;
+mod grade;
 mod markdown;
 mod plan;
 mod profile;
@@ -59,6 +60,7 @@ use std::collections::BTreeSet;
 
 pub use driver::{Driver, Observation, Query};
 pub use freeze::{Cases, Environment, MAX_BLOB, Rejection, Suite, Validated};
+pub use grade::{Grade, Grader};
 pub use plan::{Cell, Config, Draft, Exclusion, Identity, Locked, Request};
 pub use profile::{Profile, Start};
 pub use records::{Id, Namespace, Objects, Sha, Stamp};

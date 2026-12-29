@@ -280,7 +280,7 @@ impl Case {
         }
     }
     /// Checks with a wrong answer, or `None` without a complete set.
-    fn failed(&self, seen: &Observation) -> Option<BTreeSet<&str>> {
+    pub(super) fn failed(&self, seen: &Observation) -> Option<BTreeSet<&str>> {
         let Observation::Answers(answers) = seen else {
             return None;
         };
@@ -289,13 +289,27 @@ impl Case {
         Some(wrong.map(|(check, _)| &*check.check_id).collect())
     }
     /// Every check of a requirement has to pass. Optional ones never decide.
-    fn complete(&self, failed: &BTreeSet<&str>) -> bool {
+    pub(super) fn complete(&self, failed: &BTreeSet<&str>) -> bool {
         let met = |r: &Requirement| !r.checks.iter().any(|c| failed.contains(&**c));
         self.requirements.iter().filter(|r| r.mandatory).all(met)
     }
-    fn preserved(&self, failed: &BTreeSet<&str>) -> bool {
+    pub(super) fn preserved(&self, failed: &BTreeSet<&str>) -> bool {
         !self.regression.iter().any(|c| failed.contains(&**c))
     }
+    /// Count even optional requirements, once each. At most 1,000 weights
+    /// of at most 2^53 - 1, so the scaled numerator fits in i128.
+    pub(super) fn completion(&self, failed: &BTreeSet<&str>) -> Result<i64> {
+        let (mut met, mut total) = (0, 0);
+        for requirement in &self.requirements {
+            let weight = i128::from(requirement.weight);
+            total += weight;
+            if requirement.checks.iter().all(|id| !failed.contains(&**id)) {
+                met += weight;
+            }
+        }
+        crate::score::round(met * 1_000_000, total).map_err(|_| Refusal::Limit("weight"))
+    }
+
     fn status(&self, runs: &Runs<'_>) -> &'static str {
         if runs[0].digest != runs[1].digest || runs[0].lost {
             return "invalid";

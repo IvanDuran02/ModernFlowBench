@@ -502,6 +502,36 @@
    "oom_kills": 1,
    "changes": null,
    "expected": {"protected": [], "managed": [], "marked": null, "phase": "uncertain"}
+  },
+  {
+   "attempt": "00000000000000000000000000000e08",
+   "place": {"task_id": "heavy", "arm_id": "ordinary", "repetition": 2},
+   "end": "collected",
+   "detail": "All checks passed",
+   "duration_ms": 200,
+   "operations": [],
+   "answer": "PASS",
+   "exit_code": 0,
+   "oom_kills": 0,
+   "changes": {
+    "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"4\")\nUPTO(20, \"9\")\nUPTO(29, \"15\")\n"}
+   },
+   "expected": {"protected": [], "managed": [], "marked": null, "phase": "collected"}
+  },
+  {
+   "attempt": "00000000000000000000000000000e09",
+   "place": {"task_id": "heavy", "arm_id": "ordinary", "repetition": 3},
+   "end": "collected",
+   "detail": "All checks passed",
+   "duration_ms": 200,
+   "operations": [],
+   "answer": "PASS",
+   "exit_code": 0,
+   "oom_kills": 0,
+   "changes": {
+    "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"4\")\nUPTO(30, \"15\")\n"}
+   },
+   "expected": {"protected": [], "managed": [], "marked": null, "phase": "collected"}
   }
  ],
  "expected": {

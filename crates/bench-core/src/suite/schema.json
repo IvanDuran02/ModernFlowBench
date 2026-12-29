@@ -18,7 +18,8 @@
     { "$ref": "#/$defs/plan" },
     { "$ref": "#/$defs/setup" },
     { "$ref": "#/$defs/trial" },
-    { "$ref": "#/$defs/capture" }
+    { "$ref": "#/$defs/capture" },
+    { "$ref": "#/$defs/grade" }
   ],
   "$defs": {
     "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
@@ -94,6 +95,24 @@
         "additionalProperties": false,
         "required": ["request_digest", "seen_digest"],
         "properties": { "request_digest": { "$ref": "#/$defs/sha" }, "seen_digest": { "$ref": "#/$defs/sha" } }
+      }
+    },
+    "grade": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "attempt_digest", "recheck_digest", "original_digest", "calls"],
+      "properties": {
+        "format": { "const": "grade-evidence-1" },
+        "attempt_digest": { "$ref": "#/$defs/sha" },
+        "recheck_digest": { "$ref": "#/$defs/sha" },
+        "original_digest": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/sha" }] },
+        "calls": {
+          "anyOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/calls", "maxItems": 0 },
+            { "$ref": "#/$defs/calls", "minItems": 2, "maxItems": 4 }
+          ]
+        }
       }
     },
     "oracle": {

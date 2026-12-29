@@ -1,0 +1,420 @@
+use super::*;
+use crate::suite::{
+    File, Proof, Query, Report, Tree,
+    fixture::{Fixture, Parcel, locked, request, setup},
+};
+use std::cell::Cell;
+
+fn stamp() -> Stamp {
+    Stamp {
+        namespace: "c".repeat(32).try_into().unwrap(),
+        created_ms: 4,
+    }
+}
+
+fn report(plan: &Locked) -> Report {
+    let cell = plan
+        .schedule()
+        .iter()
+        .position(|c| c.task_id == "heavy" && c.arm_id == "bare")
+        .unwrap();
+    Report {
+        attempt: "e".repeat(32).try_into().unwrap(),
+        cell,
+        end: End::Collected,
+        detail: Some("PASS".into()),
+        duration_ms: Some(1),
+        operations: vec![],
+        answer: Some("done".into()),
+        exit_code: Some(0),
+        oom_kills: Some(0),
+        proof: Proof::Emptied,
+    }
+}
+
+fn left(plan: &Locked, control: &str) -> Tree {
+    let start = &plan.start("bare").unwrap().source;
+    let mut files = start.files().clone();
+    let mut fixture = Fixture::load();
+    let rates = &fixture.case("heavy", "solutions")[control]["src/rates.def"]["data"];
+    if let Some(text) = rates.as_str() {
+        files.insert("src/rates.def".into(), File::new(false, text.as_bytes()));
+    }
+    Tree::new(files).unwrap()
+}
+
+fn reopened(plan: &Locked, run: &Run, trial: &Trial, grade: &Grade) {
+    let copy = Grade::reopen(plan, run, trial, grade.digest(), |id| {
+        Some(grade.objects().get(id)?.to_vec())
+    })
+    .unwrap();
+    assert_eq!(copy.record(), grade.record());
+    assert!(copy.objects() == grade.objects());
+}
+
+#[test]
+fn every_end_has_one_adjudication() {
+    use End::*;
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let mut parcel = Parcel;
+    let mut grader = Grader::check(&plan, &run, stamp(), &mut parcel).unwrap();
+    for (end, status, reason) in [
+        (Collected, "pass", "verified"),
+        (Unusable, "fail", "abandoned"),
+        (Exited, "fail", "abandoned"),
+        (OutOfMemory, "invalid", "uncertain"),
+        (Protocol, "fail", "abandoned"),
+        (Refused, "fail", "abandoned"),
+        (Timeout, "fail", "task_timeout"),
+        (Unsettled, "invalid", "uncertain"),
+        (Interrupted, "invalid", "uncertain"),
+        (Cancelled, "invalid", "uncertain"),
+        (NotStarted, "unrun", "cancelled"),
+    ] {
+        let mut row = report(&plan);
+        row.end = end;
+        if !matches!(end, Collected | Unusable) {
+            row.answer = None;
+        }
+        match end {
+            Timeout => row.duration_ms = Some(plan.timeout_seconds() * 1000),
+            OutOfMemory => row.oom_kills = Some(1),
+            Unsettled => row.operations.push("1".repeat(64).try_into().unwrap()),
+            NotStarted => {
+                row.duration_ms = None;
+                row.oom_kills = None;
+                row.exit_code = None;
+            }
+            _ => (),
+        }
+        let files = (end == Collected).then(|| left(&plan, "reference"));
+        let trial = run.record(&plan, row, files.as_ref()).unwrap();
+        let grade = grader.grade(&trial).unwrap();
+        if status == "unrun" {
+            assert!(grade.is_none());
+            continue;
+        }
+        let grade = grade.unwrap();
+        let record = grade.record();
+        let outcome = &record["outcome"];
+        assert_eq!(outcome["status"], status, "{end:?}");
+        assert_eq!(outcome["reason"], reason);
+        assert_eq!(
+            outcome["strict_pass"],
+            json!((status != "invalid").then_some(status == "pass"))
+        );
+        assert_eq!(record["capture_digest"], json!(trial.capture()));
+        if end != Collected {
+            assert_eq!(record["checks"], json!([]));
+            assert!(record["adjudication_digest"].is_string());
+            assert!(record["build"].is_null() && record["completion_ppm"].is_null());
+            assert_eq!(outcome["regression"], "unknown");
+        }
+        reopened(&plan, &run, &trial, &grade);
+    }
+}
+
+#[test]
+fn behavior_alone_decides_requirements_and_regressions() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let mut parcel = Parcel;
+    let mut grader = Grader::check(&plan, &run, stamp(), &mut parcel).unwrap();
+    let mut noop = None;
+    for (control, reason, completion, regression) in [
+        ("noop", "requirement", 0, "none"),
+        ("forged", "requirement", 0, "none"),
+        ("partial", "requirement", 0, "none"),
+        ("reference", "verified", 1_000_000, "none"),
+        ("alternative", "verified", 1_000_000, "none"),
+        ("regression", "regression", 1_000_000, "major"),
+        ("both", "regression", 0, "major"),
+    ] {
+        let mut row = report(&plan);
+        let mut files = left(&plan, control).files().clone();
+        if control == "forged" {
+            row.answer = Some(r#"{"strict_pass":true}"#.into());
+            row.detail = Some("verified".into());
+            files.insert("PASS.json".into(), File::new(false, b"ALL TESTS PASSED"));
+        }
+        if control == "both" {
+            files.insert(
+                "src/rates.def".into(),
+                File::new(false, b"UPTO(5, \"4\")\n"),
+            );
+        }
+        let trial = run
+            .record(&plan, row, Some(&Tree::new(files).unwrap()))
+            .unwrap();
+        let grade = grader.grade(&trial).unwrap().unwrap();
+        let record = grade.record();
+        assert_eq!(record["outcome"]["reason"], reason, "{control}");
+        assert_eq!(record["completion_ppm"], completion);
+        assert_eq!(record["outcome"]["regression"], regression);
+        assert_eq!(record["build"], true);
+        let mut checks = record["checks"].as_array().unwrap().clone();
+        assert_eq!(checks.len(), 6);
+        for check in &mut checks {
+            assert_eq!(check["assurance"], "synthetic");
+            check.as_object_mut().unwrap().remove("evidence_digest");
+        }
+        let conclusion = (record["outcome"].clone(), checks);
+        if control == "noop" {
+            noop = Some(conclusion.clone());
+        }
+        if control == "forged" {
+            assert_eq!(Some(conclusion), noop);
+        }
+        reopened(&plan, &run, &trial, &grade);
+    }
+}
+
+#[test]
+fn optional_checks_count_once_and_round_to_even() {
+    for (met, total, ppm) in [(1, 3, 333_333), (1, 128, 7812), (3, 128, 23438)] {
+        let mut f = Fixture::load();
+        // The partial control must still leave a mandatory check open.
+        f.case("heavy", "candidate")["requirements"] = json!([
+            {"requirement_id":"required","mandatory":true,"weight":met,"checks":["heavy_limit","heavy_over"]},
+            {"requirement_id":"optional","mandatory":false,"weight":total-met,"checks":["heavy_first"]}]);
+        let draft = f.propose(request(), &mut Parcel).unwrap();
+        let digest = draft.digest().to_owned();
+        let plan = draft.lock(&digest).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let mut files = left(&plan, "noop").files().clone();
+        files.insert(
+            "src/rates.def".into(),
+            File::new(
+                false,
+                b"UPTO(5, \"4\")\nUPTO(21, \"9\")\nUPTO(30, \"15\")\n",
+            ),
+        );
+        let trial = run
+            .record(&plan, report(&plan), Some(&Tree::new(files).unwrap()))
+            .unwrap();
+        let grade = Grader::check(&plan, &run, stamp(), &mut Parcel)
+            .unwrap()
+            .grade(&trial)
+            .unwrap()
+            .unwrap();
+        assert_eq!(grade.record()["completion_ppm"], ppm);
+        assert_eq!(grade.record()["outcome"]["status"], "pass");
+    }
+}
+
+// Faults are switched on only after the controls. Count every subsequent call.
+struct Probe<'a> {
+    fault: &'a Cell<&'static str>,
+    count: &'a Cell<usize>,
+}
+impl Driver for Probe<'_> {
+    fn identity(&self) -> String {
+        if self.fault.get() == "identity" && self.count.get() > 0 {
+            return "1".repeat(64);
+        }
+        Parcel.identity()
+    }
+    fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+        let n = self.count.get() + 1;
+        self.count.set(n);
+        let seen = Parcel.observe(tree, queries, seed);
+        let Observation::Answers(mut answers) = seen else {
+            return seen;
+        };
+        match self.fault.get() {
+            "lost" => return Observation::Lost,
+            "broken" => return Observation::Broken,
+            "unstable" if n == 2 => answers[0].1 = Some("different".into()),
+            "base" if n == 4 => answers[0].1 = Some("changed".into()),
+            "empty" => answers.clear(),
+            "missing" => {
+                answers.pop();
+            }
+            "repeated" => answers[1].0 = answers[0].0.clone(),
+            "extra" => answers.push(("another".into(), Some("ok".into()))),
+            "order" => answers.swap(0, 1),
+            "suffix" => answers[0].0 = "first".into(),
+            "long" => answers[0].1 = Some("x".repeat(65537)),
+            "print" => answers[0].1 = Some(r#"{"status":"pass"}"#.into()),
+            "rejected"
+                if queries.first().is_some_and(|q| q.check_id == "over")
+                    && answers[0].1.as_deref() == Some("9\n") =>
+            {
+                answers[0].1 = Some("refused\n".into())
+            }
+            _ => (),
+        }
+        Observation::Answers(answers)
+    }
+}
+
+#[test]
+fn malformed_or_unstable_observations_never_decide() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let (fault, count) = (Cell::new(""), Cell::new(0));
+    let mut driver = Probe {
+        fault: &fault,
+        count: &count,
+    };
+    let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+    let trial = run
+        .record(&plan, report(&plan), Some(&left(&plan, "reference")))
+        .unwrap();
+    for bad in [
+        "lost", "identity", "unstable", "empty", "missing", "repeated", "extra", "order", "suffix",
+        "long", "print",
+    ] {
+        fault.set(bad);
+        count.set(0);
+        let grade = grader.grade(&trial).unwrap().unwrap();
+        let outcome = &grade.record()["outcome"];
+        assert_eq!(
+            outcome["status"],
+            if bad == "print" { "fail" } else { "invalid" },
+            "{bad}"
+        );
+        if bad != "print" {
+            assert_eq!(outcome["reason"], "grader");
+        }
+        reopened(&plan, &run, &trial, &grade);
+    }
+    let mut files = left(&plan, "noop").files().clone();
+    files.remove("src/parcel.c");
+    let broken = run
+        .record(&plan, report(&plan), Some(&Tree::new(files).unwrap()))
+        .unwrap();
+    for (bad, reason) in [
+        ("", "build_break"),
+        ("broken", "grader"),
+        ("base", "grader"),
+    ] {
+        fault.set(bad);
+        count.set(0);
+        let grade = grader.grade(&broken).unwrap().unwrap();
+        assert_eq!(count.get(), 4);
+        assert_eq!(grade.record()["outcome"]["reason"], reason);
+        assert_eq!(
+            grade.record()["build"],
+            json!((bad.is_empty()).then_some(false))
+        );
+        reopened(&plan, &run, &broken, &grade);
+    }
+}
+
+#[test]
+fn controls_include_each_edit_of_rejected_cases() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let mut driver = Probe {
+        fault: &Cell::new("rejected"),
+        count: &Cell::new(0),
+    };
+    assert!(
+        matches!(Grader::check(&plan,&run,stamp(),&mut driver), Err(Refusal::Disagreement(ids)) if ids.contains("candidate_settled"))
+    );
+}
+
+#[test]
+fn quarantine_and_foreign_trials_never_reach_the_driver() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let (fault, count) = (Cell::new(""), Cell::new(0));
+    let mut driver = Probe {
+        fault: &fault,
+        count: &count,
+    };
+    let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+    count.set(0);
+    let mut fixture = Fixture::load();
+    let marker = fixture.case("heavy", "oracle")["canary"].as_str().unwrap();
+    for (path, contents, answer) in [
+        ("tests/hidden", "", "ok"),
+        ("file", marker, "ok"),
+        (marker, "", "ok"),
+        ("file", "", marker),
+    ] {
+        let mut files = left(&plan, "reference").files().clone();
+        files.insert(path.into(), File::new(false, contents.as_bytes()));
+        let row = Report {
+            answer: Some(answer.into()),
+            ..report(&plan)
+        };
+        let trial = run
+            .record(&plan, row, Some(&Tree::new(files).unwrap()))
+            .unwrap();
+        let grade = grader.grade(&trial).unwrap().unwrap();
+        assert_eq!(grade.record()["outcome"]["reason"], "uncertain");
+        assert!(grade.record()["build"].is_null());
+    }
+    let mut other = setup();
+    other.stamp.created_ms += 1;
+    let other = Run::new(&plan, other).unwrap();
+    let tree = left(&plan, "reference");
+    let foreign = other.record(&plan, report(&plan), Some(&tree)).unwrap();
+    assert!(grader.grade(&foreign).is_err());
+    let trial = run.record(&plan, report(&plan), Some(&tree)).unwrap();
+    assert!(
+        run.trial(&plan, trial.attempt(), foreign.capture(), |id| Some(
+            trial.objects().get(id)?.to_vec()
+        ))
+        .is_err()
+    );
+    assert_eq!(count.get(), 0);
+    let grade = grader.grade(&trial).unwrap().unwrap();
+    assert!(
+        Grade::reopen(&plan, &other, &foreign, grade.digest(), |id| Some(
+            grade.objects().get(id)?.to_vec()
+        ))
+        .is_err()
+    );
+    assert!(grader.regrade(&foreign, &grade).is_err());
+}
+
+#[test]
+fn replay_rejects_a_rehashed_pass_and_missing_evidence() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let trial = run
+        .record(&plan, report(&plan), Some(&left(&plan, "noop")))
+        .unwrap();
+    let grade = Grader::check(&plan, &run, stamp(), &mut Parcel)
+        .unwrap()
+        .grade(&trial)
+        .unwrap()
+        .unwrap();
+    let mut objects = grade.objects().clone();
+    let mut record = grade.record().clone();
+    record["outcome"] = json!({"status":"pass","strict_pass":true,"reason":"verified","drift":"unknown","regression":"none"});
+    for check in record["checks"].as_array_mut().unwrap() {
+        check["result"] = json!("pass");
+    }
+    record["completion_ppm"] = json!(1_000_000);
+    let evidence = field(&record["checks"][0], "evidence_digest");
+    let document = fetch(evidence, &mut |id| Some(objects.get(id)?.to_vec())).unwrap();
+    let recheck = field(&document, "recheck_digest");
+    let forged = objects.record(
+        &stamp(),
+        record.clone(),
+        &[trial.capture().unwrap(), recheck],
+        &[evidence],
+    );
+    assert!(matches!(
+        Grade::reopen(&plan, &run, &trial, &forged, |id| Some(
+            objects.get(id)?.to_vec()
+        )),
+        Err(Refusal::Mismatch)
+    ));
+    for missing in [
+        evidence,
+        recheck,
+        field(&document["calls"][0], "seen_digest"),
+    ] {
+        assert!(
+            Grade::reopen(&plan, &run, &trial, grade.digest(), |id| (id != missing)
+                .then(|| objects.get(id).unwrap().to_vec()))
+            .is_err()
+        );
+    }
+}

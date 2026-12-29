@@ -88,7 +88,7 @@ pub fn total(values: impl IntoIterator<Item = Option<u64>>) -> Result<Option<u64
     Ok(complete.then_some(sum))
 }
 
-fn round(n: i128, d: i128) -> Result<i64, Error> {
+pub(crate) fn round(n: i128, d: i128) -> Result<i64, Error> {
     debug_assert!(d > 0);
     let (q, r) = (n.div_euclid(d), n.rem_euclid(d));
     let value = q + i128::from(r > d - r || (r == d - r && q % 2 != 0));

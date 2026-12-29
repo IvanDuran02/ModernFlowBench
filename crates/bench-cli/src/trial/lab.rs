@@ -839,6 +839,75 @@ fn independent_runs_share_the_pool() {
 
 #[test]
 #[ignore = "requires a Linux user session, cgroups, local disk and Bubblewrap"]
+fn pooled_memory_refusal_leaves_the_same_cell_free_after_release() {
+    use crate::{admission::Error::Short, supervisor::Pool::RamBytes};
+    let pool = crate::admission::worker::tests::pool();
+    let plan = locked();
+    let create = |name, body, limits| {
+        Runner::create_pooled(
+            &pool.0,
+            &pool.0.join(name),
+            &plan,
+            setup().stamp,
+            &worker(body),
+            limits,
+        )
+        .unwrap()
+    };
+    // Use the pool's 512 MiB ceiling to force a 32 MiB shortage regardless
+    // of how much memory this kernel uses for the worker's output names.
+    let account = Account::new(1, 1);
+    let mut limits = account.limits();
+    limits.memory_bytes = 288 << 20;
+    let mut first = create(
+        "first",
+        r#"
+os.mkdir("target")
+with open("target/object", "wb") as f:
+    f.write(b"x" * (8 << 20))
+for i in range(99999):
+    open("target/" + str(i), "wb").close()
+answer(infer(1, "ready"))
+"#,
+        limits,
+    );
+    let mut second = create("second", "answer('retried')", setup().limits);
+    let mut reply = |_: &str| {
+        let turn = second.turn().unwrap().unwrap();
+        assert_eq!(turn.cell, 0);
+        let refused = second.run(turn, None, &never()).err();
+        assert!(
+            matches!(refused, Some(Error::Admission(Short(RamBytes, n))) if n >= 32 << 20),
+            "{refused:?}"
+        );
+        assert!(second.receipts().unwrap().is_empty());
+        let db = second.database().unwrap();
+        assert!(
+            !db.prepare("SELECT 1 FROM lease")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        (demand(), "done".to_owned())
+    };
+    let turn = first.turn().unwrap().unwrap();
+    let approval = account.inference(&turn, &mut reply).unwrap();
+    let trial = first.run(turn, Some(approval), &never()).unwrap();
+    assert_eq!(answer(&trial), "done");
+    let omitted = trial.report().omitted.as_ref().unwrap();
+    assert_eq!((omitted.files, omitted.bytes), (100_000, 8 << 20));
+
+    let retry = second.turn().unwrap().unwrap();
+    assert_eq!(retry.cell, 0);
+    let trial = second.run(retry, None, &never()).unwrap();
+    assert_eq!(trial.report().end, End::Collected);
+    assert_eq!(trial.report().cell, 0);
+    assert_eq!(answer(&trial), "retried");
+    assert_eq!(second.receipts().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "requires a Linux user session, cgroups, local disk and Bubblewrap"]
 fn two_large_inputs_share_the_pool_even_after_the_workers_delete_them() {
     use std::io::{BufRead, BufReader};
     use std::sync::mpsc::{Receiver, Sender, channel};

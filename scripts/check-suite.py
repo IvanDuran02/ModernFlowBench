@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import runpy
+import sqlite3
 import subprocess
 from collections import Counter
 from copy import deepcopy
@@ -456,6 +457,115 @@ def subscription_run(bundle, setup, fixture):
     return result
 
 
+def subscription_journal(run):
+    """Feed independently derived trials to the private journal in dispatch order."""
+    def fresh():
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        db.executescript("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA recursive_triggers=ON;")
+        for version in range(1, 4):
+            db.executescript((ROOT / f"crates/bench-cli/src/trial/v{version}.sql").read_text())
+        return db
+
+    db = fresh()
+    assert db.execute("PRAGMA user_version").fetchone() == (3,)
+
+    def store(objects):
+        db.executemany("INSERT INTO object VALUES(?,?)", [(id, txt.encode()) for id, txt in objects.items()])
+
+    def next_turn():
+        return db.execute("SELECT cell,retry_of FROM next_turn").fetchall()
+
+    def blocked(statement, params=()):
+        try:
+            db.execute(statement, params)
+        except sqlite3.IntegrityError:
+            return
+        raise AssertionError(f"journal accepted {statement}")
+
+    store(run["objects"])
+    db.execute("INSERT INTO run VALUES(1,?,1)", [run["digest"]])
+    lease = "INSERT INTO lease VALUES(?,?,?,?,?)"
+    launch = "INSERT INTO launch VALUES(?,?)"
+    result = "INSERT INTO result VALUES(?,?,?,?,?,?)"
+    operation = "INSERT INTO operation VALUES(?,?)"
+    receipt = "INSERT INTO provider_call VALUES(?,?)"
+    assert next_turn() == [(0, None)]
+    for ordinal, trial in enumerate(run["trials"]):
+        store(trial["objects"])
+        attempt = json.loads(trial["objects"][trial["attempt"]])
+        row = json.loads(trial["objects"][attempt["evidence_digest"]])
+        name, window = row["attempt"], row["window_digest"]
+        if ordinal:
+            assert next_turn() == [(0, "1" * 32)], "lost the repeat"
+            blocked(lease, [name, 1, "boot", window, row["retry_of"]])
+            blocked(lease, [name, 1, "boot", window, None])
+            blocked(lease, [name, 0, "boot", window, None])
+            blocked(lease, [name, 0, "boot", "7" * 64, row["retry_of"]])
+            # A pre-handoff abort leaves the same repeat available.
+            pending = "3" * 32
+            key = sha("not started")
+            store({key: "not started"})
+            db.execute(lease, [pending, 0, "boot", window, row["retry_of"]])
+            db.execute("SAVEPOINT no_launch")
+            db.execute(result, [pending, key, None, 0, None, None])
+            blocked(launch, [0, pending])
+            db.execute("ROLLBACK TO no_launch")
+            db.execute("RELEASE no_launch")
+            db.execute(launch, [0, pending])
+            blocked("DELETE FROM launch WHERE attempt=?", [pending])
+            db.execute(result, [pending, key, None, 0, None, None])
+            assert next_turn() == [(0, "1" * 32)], "lost the repeat"
+        db.execute(lease, [name, 0, "boot", window, row["retry_of"]])
+        blocked(lease, ["f" * 32, 0, "boot", window, row["retry_of"]])
+        blocked(result, [name, trial["attempt"], None, 1, 0, None])
+        db.execute(launch, [0, name])
+        blocked(launch, [0, name])
+        blocked(result, [name, trial["attempt"], None, 1, None, "rate"])
+        blocked(result, [name, trial["attempt"], None, 1, 42, "timeout"])
+        blocked(result, [name, trial["attempt"], None, 0, 42, None])
+        for call in row["calls"]:
+            db.execute(operation, [call["operation"], name])
+            blocked(operation, ["0" * 64, name])
+            db.execute(receipt, [call["operation"], encode(call).encode()])
+        blocked(result, [name, trial["attempt"], None, 0, None, None])
+        if ordinal:
+            db.execute("SAVEPOINT another_limit")
+            db.execute(result, [name, trial["attempt"], None, 1, 65000, "rate"])
+            assert next_turn() == [(1, None)], "unexpected third launch"
+            db.execute("ROLLBACK TO another_limit")
+            db.execute("RELEASE another_limit")
+        db.execute(result, [name, trial["attempt"], None, 1, 65000 if ordinal else 2000, row["provider_limit"]])
+        blocked(operation, ["0" * 64, name])
+    assert next_turn() == [(1, None)], "unexpected third launch"
+    blocked(lease, ["f" * 32, 0, "boot", "9" * 64, "2" * 32])
+    # Loss after writing the intent. Late receipts cannot change the decision.
+    pending = "4" * 32
+    key = sha("lost")
+    store({key: "lost"})
+    db.execute(lease, [pending, 1, "boot", "8" * 64, None])
+    db.execute(launch, [1, pending])
+    db.execute(operation, ["0" * 64, pending])
+    blocked(result, [pending, key, None, 1, 1234, "rate"])
+    db.execute(result, [pending, key, None, 1, None, None])
+    blocked(receipt, ["0" * 64, b"late"])
+    assert next_turn() == [(2, None)]
+    for table in ("result", "lease", "launch", "provider_call"):
+        blocked(f"DELETE FROM {table}")
+        blocked(f"UPDATE {table} SET rowid=rowid")
+    # A run with no retry budget advances after the original interruption.
+    assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    db.close()
+    db = fresh()
+    store(run["objects"])
+    store(run["trials"][0]["objects"])
+    db.execute("INSERT INTO run VALUES(1,?,0)", [run["digest"]])
+    db.execute(lease, ["1" * 32, 0, "boot", "7" * 64, None])
+    db.execute(launch, [0, "1" * 32])
+    db.execute(result, ["1" * 32, run["trials"][0]["attempt"], None, 1, 2000, "rate"])
+    assert next_turn() == [(1, None)], "ignored the zero repeat budget"
+    db.close()
+
+
 def derive_grades(fixture, run, regrade=True):
     """Repeat the controls in a new namespace. Grade each started trial."""
     checked = deepcopy(fixture)
@@ -649,6 +759,7 @@ for part, stored in zip([run, *run["trials"]], [bundle, *bundle["trials"]], stri
 assert bundle == run
 
 subscribed = subscription_run(bundles["subscription"], setup, fixture)
+subscription_journal(subscribed)
 validate(subscribed["combined"]["objects"])
 for trial in subscribed["trials"]:
     for grade in trial["grades"]:

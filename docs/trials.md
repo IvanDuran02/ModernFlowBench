@@ -198,6 +198,12 @@ A measurement has a `value` and a `reason`. Exactly one is null. A missing value
 
 For example, a confirmed exhausted allowance ends an attempt with `end=interrupted` and `provider_limit=allowance`. It receives `invalid/infra` and can qualify for the one planned repeat. A worker that waits 1,000 ms for the provider, resumes and then misses the deadline has `end=timeout`, `allowance_wait_ms.value=1000` and a null `provider_limit`. It also receives `invalid/infra`, without a repeat. A timeout with no provider wait remains a loss.
 
+### Subscription run journal
+
+[Version 3](../crates/bench-cli/src/trial/v3.sql) is for a new subscription run only. The schema starts with empty version 1 and 2 tables. Opening an existing journal never upgrades it. Alongside the setup digest the run keeps the locked `max_retries`. Each lease keeps its `window_digest` and optional `retry_of` attempt. Each launch records the intent to hand over a task. An operation without a `provider_call` receipt after a crash has unknown outcome. Its receipt cannot be added after the result.
+
+The result records `started`, the observed stop time `stopped_ms` on the boot clock when known, and the terminal `provider_limit`. These fields commit with the frozen attempt and its activity. The `next_turn` view takes the last started attempt in journal order. After a qualifying first limit it gives the same place with the original attempt ID. After a repeat, even a second limit, it advances. A coordinator that stops preparation before handing over the task can record `started=0`. That leaves the place and its repeat budget alone. If the coordinator vanished after the launch intent it cannot prove that the worker stayed idle. Recovery counts that launch and cannot issue a repeat.
+
 ### Earlier formats and edits
 
 Unchanged links have no row. Deleting a link or replacing it with a regular file still uses `edit-1` unless another row records link text. Existing edits keep their original bytes. Readers without link support cannot reopen linked suites. A reader that supports both revisions checks the row kinds, target bytes and resulting tree again on replay.

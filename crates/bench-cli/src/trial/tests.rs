@@ -853,7 +853,7 @@ fn a_sandbox_that_does_not_start_leaves_the_place_free() {
 fn pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation() {
     let account = Account::new(6, 1);
     let plan = locked();
-    let ask = |_| {
+    let ask = |n| {
         let fake = Fake::new(|inside, _| {
             if inside.ask(1).is_some() {
                 inside.answer();
@@ -861,6 +861,10 @@ fn pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation(
         });
         let mut runner = fake.create_for(&plan, &account).unwrap();
         let trial = run_asking(&mut runner, &account).unwrap();
+        assert_eq!(trial.report().paused_ms, Some(0));
+        if n != 5 {
+            assert!(trial.report().duration_ms.unwrap() >= 1_000);
+        }
         assert_eq!(
             trial.report().end,
             End::Collected,
@@ -912,6 +916,7 @@ fn a_slow_broker_reply_counts_towards_the_deadline() {
             },
         );
         let report = trial.report();
+        assert_eq!(report.paused_ms, Some(0));
         assert_eq!(report.end, expected, "{:?}", report.detail);
         if expected == End::Timeout {
             assert!(report.duration_ms.unwrap() >= 2_000);
@@ -1168,6 +1173,7 @@ fn a_pause_is_not_the_time_of_a_provider() {
         stop,
     );
     let report = trial.report();
+    assert!(report.paused_ms.unwrap() >= 1_000);
     assert_eq!(report.end, End::Interrupted);
     assert_eq!(
         report.detail.as_deref(),

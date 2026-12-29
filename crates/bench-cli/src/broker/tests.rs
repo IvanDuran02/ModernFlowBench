@@ -613,7 +613,7 @@ fn private_storage_rejects_rebinding_and_schema_drift() {
     };
     change("PRAGMA user_version=900");
     assert!(matches!(Broker::resume(&dir.0, id(0)), Err(Error::Version)));
-    change("PRAGMA user_version=2; DROP TRIGGER fence_lease");
+    change("PRAGMA user_version=3; DROP TRIGGER fence_lease");
     assert!(matches!(Broker::resume(&dir.0, id(0)), Err(Error::Version)));
 }
 
@@ -1156,3 +1156,4 @@ fn only_like_units_can_exceed_a_request_cap() {
 
 mod adapters;
 pub(crate) mod concurrent;
+mod subscriptions;

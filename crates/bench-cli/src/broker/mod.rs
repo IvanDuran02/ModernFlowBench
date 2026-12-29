@@ -4,6 +4,7 @@
 //! A worker may request only a scoped inference through its supervisor.
 mod ledger;
 pub(crate) mod storage;
+mod subscription;
 
 pub use ledger::{Dispute, DisputeReason, Entry, Status};
 use serde::Serialize;
@@ -14,6 +15,7 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 use storage::{Access, Store};
+pub use subscription::{RETRY_DELAYS_MS, Refusal, Subscription};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -30,6 +32,9 @@ pub enum Error {
     Quarantined,
     Throttled(i64),
     NewWindowRequired,
+    /// The provider stopped this account window. A reset time, if known,
+    /// is for display only.
+    Allowance(Option<i64>),
 }
 impl From<rusqlite::Error> for Error {
     fn from(error: rusqlite::Error) -> Self {
@@ -151,6 +156,7 @@ pub struct Session {
 }
 
 pub struct Lease {
+    subscription: Option<Id>,
     login: Id,
     id: Id,
     terms: Terms,
@@ -159,6 +165,9 @@ impl Lease {
     /// What was approved. It says nothing about whether the lease is active.
     pub fn scope(&self) -> Scope {
         self.terms.scope
+    }
+    pub fn window(&self) -> Id {
+        self.terms.window
     }
     pub(crate) fn terms(&self) -> Terms {
         self.terms
@@ -182,23 +191,20 @@ pub struct Receipt {
 }
 pub enum Simulated {
     /// Synthetic demand before the issuer applies the request cap.
-    Demand {
-        provider_key: Id,
-        units: u64,
-    },
+    Demand { provider_key: Id, units: u64 },
     /// Apply the same capped demand, then drop the reply.
-    Lost {
-        units: u64,
-    },
-    Throttled {
-        retry_at_boot_ms: i64,
-    },
+    Lost { units: u64 },
+    /// A positive acknowledgement of zero work and no charge.
+    Refused(Refusal),
+    /// A throttle with no such evidence. Never safe to resend.
+    Throttled { retry_at_boot_ms: i64 },
 }
 #[derive(Clone, Copy)]
 pub struct Request {
     pub scope: Scope,
     pub request: Id,
-    /// Positive request-specific hard limit in the route's native units.
+    /// One call for declared subscriptions. For earlier leases, a positive
+    /// request-specific hard limit in the route's native units.
     pub request_cap: i64,
 }
 impl Request {
@@ -228,7 +234,12 @@ struct FakeCall {
 impl FakeProvider {
     // Immediate handoff under the same lock as the final consent check.
     // From here on the provider owns the call, even on sign-out.
-    fn accept(&mut self, request: Request) -> FakeCall {
+    fn accept(&mut self, mut request: Request, declared: bool) -> FakeCall {
+        // Report the full simulated quota consumption. Only the number
+        // of calls is bounded on the declared route.
+        if declared {
+            request.request_cap = i64::MAX;
+        }
         self.in_flight.push(request.operation());
         self.calls += 1;
         FakeCall {
@@ -250,6 +261,7 @@ impl FakeCall {
                 units,
             } => (Ok(provider_key), units),
             Simulated::Lost { units } => (Err(Error::Uncertain), units),
+            Simulated::Refused(_) => (Ok(Id::bind(("refused", request.operation()))), 0),
             Simulated::Throttled { retry_at_boot_ms } => {
                 (Err(Error::Throttled(retry_at_boot_ms)), 0)
             }
@@ -294,7 +306,7 @@ impl State {
         if Some(lease.login) != self.login {
             return Err(Error::Revoked);
         }
-        self.check(lease.terms, cap)?;
+        self.check(lease.terms, cap, lease.subscription.is_some())?;
         self.store.validate_active(lease, self.now())
     }
 
@@ -306,7 +318,7 @@ impl State {
         boot_ms()
     }
 
-    fn check(&self, t: Terms, bound: i64) -> Result<()> {
+    fn check(&self, t: Terms, bound: i64, declared: bool) -> Result<()> {
         let now = self.now();
         let session = self.session.ok_or(Error::Denied)?;
         if t.scope.route != session.route || t.window != session.window {
@@ -314,6 +326,12 @@ impl State {
         }
         if now >= t.deadline_boot_ms || now >= session.expires_boot_ms {
             return Err(Error::Expired);
+        }
+        if declared {
+            if bound != 1 {
+                return Err(Error::Unenforceable);
+            }
+            return session.subscription();
         }
         if bound <= 0
             || t.settle_by_boot_ms < t.deadline_boot_ms
@@ -430,7 +448,7 @@ impl Broker {
             return Err(Error::Denied);
         }
         let s = self.state()?;
-        s.check(terms, 1)?;
+        s.check(terms, 1, false)?;
         Ok(Consent {
             terms,
             login: s.login.ok_or(Error::Denied)?,
@@ -441,9 +459,9 @@ impl Broker {
         if terms != consent.terms || Some(consent.login) != s.login {
             return Err(Error::Denied);
         }
-        s.check(terms, 1)?;
+        s.check(terms, 1, false)?;
         let now = s.now();
-        s.store.reserve(terms, now, consent.login)
+        s.store.reserve(terms, now, consent.login, None)
     }
     /// For the controller that exclusively holds the lease. Login changes
     /// revoke all leases even when no further inference request is made.
@@ -453,6 +471,10 @@ impl Broker {
     /// The same for a controller that has not used the lease yet. Each of its
     /// requests may use up to `cap`.
     pub(crate) fn validate_new_lease(&self, lease: &Lease, cap: i64, through: i64) -> Result<()> {
+        // Existing trials require the older included-only contract.
+        if lease.subscription.is_some() {
+            return Err(Error::Denied);
+        }
         let s = self.valid_lease(lease, cap)?;
         if lease.terms.deadline_boot_ms < through
             || s.session.ok_or(Error::Denied)?.expires_boot_ms < through
@@ -466,7 +488,7 @@ impl Broker {
         if Some(lease.login) != s.login {
             return Err(Error::Revoked);
         }
-        s.check(lease.terms, cap)?;
+        s.check(lease.terms, cap, lease.subscription.is_some())?;
         s.store.validate_lease(lease, s.now())?;
         Ok(s)
     }
@@ -502,7 +524,13 @@ impl Broker {
         if request.scope != lease.terms.scope {
             return Err(Error::Denied);
         }
-        s.check(lease.terms, request.request_cap)?;
+        let declared = lease.subscription.is_some();
+        let refusal = match response {
+            Simulated::Refused(limit) if declared => Some(limit),
+            Simulated::Refused(_) => return Err(Error::Denied),
+            _ => None,
+        };
+        s.check(lease.terms, request.request_cap, declared)?;
         let op = request.operation();
         let now = s.now();
         s.store.dispatch(lease, request, now)?;
@@ -510,7 +538,7 @@ impl Broker {
         if let Some(now) = s.after_commit.take() {
             s.time = Some(now);
         }
-        let valid = s.check(lease.terms, request.request_cap);
+        let valid = s.check(lease.terms, request.request_cap, declared);
         if let Err(error) =
             valid.and_then(|()| monitor.allowed().then_some(()).ok_or(Error::Expired))
         {
@@ -522,7 +550,7 @@ impl Broker {
             })?;
             return Err(error);
         }
-        let call = s.provider.accept(request);
+        let call = s.provider.accept(request, declared);
         drop(s);
         let result = monitor.during_reply(|| call.reply(response));
 
@@ -533,10 +561,21 @@ impl Broker {
         let receipt = match result {
             Err(Error::Throttled(until)) => {
                 let until = s.store.pause(lease.terms, until)?;
+                if declared {
+                    return Err(Error::Uncertain);
+                }
                 return Err(Error::Throttled(until));
             }
             other => other?,
         };
+        if let Some(limit) = refusal {
+            let now = s.now();
+            let error = s
+                .store
+                .refuse(receipt, limit, lease.terms.deadline_boot_ms, now)?;
+            s.validate_active(lease, 1)?;
+            return Err(error);
+        }
         s.store.record(receipt)?;
         s.validate_active(lease, request.request_cap)?;
         Ok(receipt.charge)

@@ -69,38 +69,32 @@ Keep a private evidence record for each field with source, version, scope, obser
 
 ### Metering and limits
 
-**The user sets up the provider, and ModernFlowBench uses it as it is.** A subscription is the normal case. ModernFlowBench does not manage accounts, credits or top-ups, and it does not ask the provider for proof that a subscription can never cost more. Those settings belong to the user.
+**The user chooses how the provider bills calls.** A subscription draws on included usage. A per-use route bills each call. Either can use a key to sign in. ModernFlowBench never changes the account, buys credit or switches routes. M3 starts with subscriptions. Per-use execution still needs an enforceable spending limit and remains outside M3.
 
-Before a run, one screen shows the provider, the model, whether the user declared a subscription or an API key, the number of attempts and the largest possible number of model calls. For a subscription it also says that the settings of the provider decide what happens at its limit. The user approves two things separately there, sending the data and using the allowance. Both approvals hold for one locked plan.
+A subscription can cost extra. For example, [OpenCode Go](https://opencode.ai/docs/console/go/#usage-beyond-limits) can draw on a paid balance after the included usage ends. Go Teams starts with **Use balance** on (checked 2026-12-29). Warn the user before approval. A provider can keep accepting calls without reporting the change. Do not promise free usage. If the provider identifies a per-use route, refuse it. If a bill contradicts the declaration, keep the evidence, quarantine the affected pools and stop sending. Never turn that bill into included usage.
 
-Every attempt has its own limit on time and on model calls. Reaching one of these counts for the agent, as before. Reaching the limit of the provider does not.
+Show the provider, destination, model, effort, data in scope, time and call limits per attempt, repeats per place (0 or 1), and the maximum attempts and model calls including repeats. The user declares subscription billing and separately approves disclosure and use of the allowance for this plan. Check both grants on resume and before dispatch. Give each attempt a new short-lived lease. A change of account, provider, destination, model, harness or scope requires a new plan and both approvals.
 
-For subscription usage set basis `subscription` and the dollar cost to null with that reason. Unknown extra charges are never reported as zero.
+Report subscription usage with basis `subscription` and `cost_usd_micros` null, reason `unsupported` when there is no attributable price. Use `disputed` for conflicting evidence. Do not report unknown charges as zero. Show window, reset and quota units when available. An account-wide change of 12 units is an account observation. Attribute only traceable usage to the run.
 
-**No dollar limit for subscriptions.** The frozen rules allow only [provably free execution](../../plan/m0/01-data.md#outcomes-and-units) under the default spending limit of zero. Subscriptions depart from that on purpose, because nobody can prove that they stay free. That needs a new plan version with a migration note, which is part of M3.4. Such a plan says that the user declared a subscription and that no dollar limit applies. [G05](../../plan/m0/02-laws.md) then checks that the limits on time and calls hold across tools, retries and child agents, and that an API key without an enforceable limit is still refused. Existing plans keep their limit of zero and stay with the synthetic provider.
+#### Migration to subscription plans
 
-**The [offline broker](../broker.md) is stricter today.** It demands a guarantee from its simulated provider, and it ties a plan to one allowance window, so the same plan is refused after a reset. For subscriptions, M3.4 replaces the guarantee with the declaration of the user and the limit on calls. It also lets a plan go on in the next window of the same account.
+The [synthetic broker](../broker.md#declared-subscriptions) can exercise these rules independently. The following plan and trial changes are still to come in M3.4.
+
+- Use an explicit new private `locked-plan-3` with subscription billing and a null dollar ceiling. Do not reinterpret zero. Existing plans keep their original bytes, the zero spending ceiling, synthetic execution, proof of included-only usage, approval per attempt, one window and no retries. Reopen them as written. To use the new rules, lock and approve a new plan.
+- This changes two [frozen rules](../../plan/m0/01-data.md#outcomes-and-units). The user accepts an unknown dollar cost. Also, `timeout_seconds` bounds **each attempt**. A repeat gets the full time and call allowance. Add the time and calls of both attempts to the scheduled place. Record the gap between attempts separately. Hours waiting for a reset are nobody’s working time. Within an attempt, keep the full elapsed duration including pauses and rate limits.
+- All of [G05](../../plan/m0/02-laws.md) still applies. Keep protected grants out of untrusted PRs. Refuse unenforceable hard budgets. Count calls across tools, retries and children. Exceeding the attempt’s own call limit or ordinary deadline loses the task. A global stop before launch leaves the place missing. A publication failure cannot change a local verdict.
 
 #### When the allowance runs out
 
-1. Start no further attempt. Never switch the provider, the model or the billing route, and never buy anything.
-2. Record the interrupted attempt as `invalid/infra`. Keep every finished result. The blocked places stay open, and the report shows them as missing. They become `unrun` only when the user closes the run.
-3. Tell the user which limit was reached, when it resets if the provider says so, how many attempts are missing and how to continue.
-4. Continue later with the same locked plan. The open places run then. The new plan version can also allow one repeat of an attempt that a provider limit interrupted. Without it, that pair stays incomplete, because plans have no retries today.
+1. Stop new calls and launches on that account window. A reported exhaustion stops them immediately, even before the first call or after a successful last call. Keep accepted replies and conclusive results. A launched attempt ended by the limit is `invalid/infra`. Untouched places stay open until the user closes the run, when they become `unrun`.
+2. Say which limit stopped the run, when it resets if known, how many places remain and how to continue. For example, “Subscription allowance used up. Two places remain. Resume this plan on the same account after the reset.”
+3. Resume in locked order after the trusted adapter observes a new window on the same account. Keep the window of each attempt, previous receipts, outstanding reservations and both plan approvals. A timer or account balance alone cannot grant more usage.
+4. Only if the coordinator itself observed the provider limit **end** the attempt may the plan give that place one fresh attempt before moving on. Keep both attempts and their usage. Without a repeat the pair stays incomplete. Never replace a conclusive failure, retry a cancellation or replay a call of uncertain outcome.
 
-This needs a provider that stops at its limit. Some subscriptions can go on with a paid balance if the user turned that on, for example with [Use balance in OpenCode](https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/console/go.mdx). Then the run goes on as well.
+**Short rate limits.** A proven refusal costs no model call. Before trying the same input again, wait until the provider permits it. Wait at least 1, 2 and 4 seconds on the first three refusals of the attempt, including when a delay is missing or zero. Use a new operation ID each time. The fourth refusal, or a retry time at or beyond the attempt deadline, counts as exhaustion. Stop the run instead of using up the remaining places. A throttle without proof of refusal leaves the call uncertain and its reservation held for reconciliation.
 
-**Short rate limits.** The run waits visibly before its next call. The wait is part of the frozen `duration_ms`, and the [activity record](activity.md#what-to-record) shows it as a group of its own. If an attempt with such a wait misses its deadline, record `invalid/infra`. Never attribute a delay of the provider to the agent.
-
-Test all of this with a fake provider. Let the allowance run out before, during and after a call, and continue after a reset. Also test a short rate limit, a deadline during the wait, an expired sign-in and a changed account.
-
-| Situation | Required behavior |
-| --- | --- |
-| Subscription | Use it after the approvals above. Show quota units, window and reset if the provider reports them. |
-| Shared subscription or background traffic | An account-wide change of 12 units during a run is an account observation. Attribute only traceable per-request usage. Show unknown for the rest. |
-| API key | Not part of M3. The frozen rules apply. The default spending limit is zero, so the user sets one first. If it cannot be enforced across hidden calls, tools, retries and children, return `2 budget_unenforceable` before sending anything. |
-| Used-up allowance or rate limit | See [above](#when-the-allowance-runs-out). Preserve conclusive outcomes. Retry only a proven infrastructure failure, and only if the locked plan allows it. |
-| Missing or delayed receipt | Keep the reservation outstanding. Reconcile with authoritative evidence. Do not count uncertainty as free, repeat a possible charge automatically or erase a failed attempt. |
+Keep checking cancellation, approval and the deadline during each wait. Show the wait as it happens and pass its start and end to the [activity recorder](activity.md#what-to-record) as `allowance_wait`. A deadline during this wait ends the attempt for a provider limit. A timeout **after** such a wait is also `invalid/infra`, but earns no repeat. Show the actual total wait alongside the timeout, even if it was one second in an hour. A slow reply alone never excuses a timeout.
 
 Example in USD millionths. With a 500,000 ceiling, 180,000 settled and 200,000 reserved, only 120,000 remains. Refuse a new 150,000 reservation. If the outstanding request settles at 130,000, 190,000 becomes available. Reserve atomically across controllers sharing the allowance. A spending limit shared with unrelated work needs independent attribution and a bound for this run. Keep authoring and pilot probes separately authorized and accounted.
 

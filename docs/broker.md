@@ -1,10 +1,12 @@
-# M2.2 offline provider broker
+# Offline provider broker
 
 The [Rust broker](../crates/bench-cli/src/broker/mod.rs) exercises consent, budgeting and crash recovery against a synchronous synthetic provider. It accepts no credentials or prompts. It has no network transport, launcher bridge or user-facing command. The demo, doctor and discovery never open a runner ledger. Real account access and project execution remain subject to the [M2 gates](roadmap/README.md#m2-work-packages).
 
 ## Who controls a request
 
 A trusted coordinator owns the broker and its private directory. Only the coordinator supplies simulated issuer assertions, approval decisions, limits, the locked scope and authoritative receipts. These are inputs to a testable contract. The library cannot authenticate a real user or verify a provider signature. Never expose the Rust administration API, a database handle or writable runner state to workers.
+
+The following steps describe the original contract, still used by existing plans and trials. [Declared subscriptions](#declared-subscriptions) change approval, reservations and responses to provider limits.
 
 1. **Sign in.** Bind a simulated session to the provider, account, billing mode, destination, harness build, model controls and allowance window. Only opaque references enter the broker. A same-binding refresh can restore expired access. A different route or account signs out and revokes outstanding leases.
 2. **Approve.** The trusted caller reviews exact terms and separately approves disclosure and consumption. The resulting single-use consent is bound to this login, purpose, principal, plan, data scope, attempt, route, deadlines, call count and budgets. Preflight declarations confer no rights. Installation, dependency access, grading and publication have no grant path here.
@@ -22,6 +24,8 @@ Until a receipt arrives, the full request cap counts against the lease. `reconci
 
 ## Units and uncertainty
 
+These guarantees apply to the original contract.
+
 | Route | Enforced by the synthetic issuer | Journal result |
 | --- | --- | --- |
 | API | A positive per-request bound in USD millionths, at most the issuer limit. | Billed USD millionths, or unknown if evidence is missing. |
@@ -33,14 +37,48 @@ The issuer advertises the largest request cap it can enforce in the selected uni
 
 The provider contract must cover the entire settlement horizon, which can extend beyond the launch deadline. All deadlines use Linux boot time in milliseconds including suspend. Reset or elapsed wall time never grants more capacity. After reboot an old throttle returns `NewWindowRequired` and permanently blocks that window because its retry time cannot be compared to the new boot clock. Even settlement cannot lift this pause. A new issuer window needs fresh approval and a new plan. An account balance alone cannot authorize usage. The simulation assumes one trusted source of window IDs and limits. Independent clients and unrelated account traffic require separate provider evidence before live support.
 
-These are the rules of the offline broker. [M3.4 changes them for subscriptions](roadmap/providers.md#metering-and-limits).
+## Declared subscriptions
+
+This [separate broker path](../crates/bench-cli/src/broker/subscription.rs) tests the [subscription rules](roadmap/providers.md#metering-and-limits) with a simulated account. No live route is enabled. Existing trials still require single-use consent and included-only proof. Their unconfirmed throttle ends as `unsettled`, graded `invalid/uncertain`. The new plan, runner waits, `invalid/infra` verdict and repeat are the next step.
+
+1. The trusted caller signs in to a synthetic session. The declaration concerns billing, regardless of the sign-in method. There is no dollar limit or guarantee of free usage. Refuse a per-use route or evidence of metered billing. Keep a contradictory bill as a dispute and block the affected pools.
+2. Call `approve_subscription` with the exact terms and separate decisions for sending the data and using the allowance. Both must be positive. The private grant binds the principal, purpose, data, plan, route, model controls, harness and limits. `withdraw_subscription` permanently revokes the grant and all its leases.
+3. Call `reserve_subscription` once per attempt. It requires an active session on that route and an unused attempt ID. The broker starts the lease clock at reservation. Pass a request cap of **one call** to `infer`. The attempt can have one unresolved request at a time. Other attempts can run concurrently. Check each receipt in its original window, available through `Lease::window`. Revoke the lease at stop.
+4. An accepted call counts once even when the reported quota use is zero. A confirmed refusal or a proven unsent request costs no call. The plan reserves a full attempt before launch. After revocation, settled calls count against the plan across all windows. An unresolved operation continues to hold the whole claim. Never replay it.
+5. After a trusted reset, sign out and sign in to the new window of the same account. Reuse the exact plan grant. This also works after reopening the ledger. A different account, destination or model needs a new plan with its own approvals. A same-window token renewal can still use `refresh`.
+
+### Respond to a provider limit
+
+| Observation | Broker result and next action |
+| --- | --- |
+| `end_window` before launch, during an accepted call or after the last answer | Stop new reservations and sends in that account window. Keep accepted replies. An optional reset time is for display only. |
+| `Simulated::Refused(Refusal::Allowance { .. })` | The provider declined without doing work. Return `Allowance` and stop immediately. |
+| `Simulated::Refused(Refusal::Rate { .. })` | The first three refusals of the attempt set minimum waits of 1, 2 and 4 seconds. Use the later of that time and the provider’s retry time, even when the provider omits a time or says zero. The longest account pause wins. A retry at or after the deadline, or a fourth refusal, stops the window with `Allowance`. |
+| `Throttled` error | Check the journal. Only `Status::Refused` or absence of a dispatch after a known pre-dispatch pause permits a fresh operation. Wait visibly until the supplied time. Continue to check cancellation, approval and deadline. The broker itself never sleeps or resends. |
+| `Simulated::Throttled` without positive proof, or a lost reply | The broker and journal both say `Uncertain`. Stop and reconcile. No automatic retry. |
+| Attempt call cap reached | Return `Exhausted` before sending. The attempt used its own budget. |
+
+For example, a one-call attempt starts at boot millisecond 100 and ends at 10,100. A refusal at 100 with no retry time permits another send at 1,100. A second refusal then asking to retry at 10,100 stops the window. Neither used a call. If the second send instead succeeded with 300 reported quota units, the attempt used one call and its dollar cost is unknown. `Broker::calls` counts handoffs to the fake service including refusals, which is useful for detecting duplicate sends.
+
+### Private ledger version 3
+
+[Version 3](../crates/bench-cli/src/broker/v3.sql) builds on v2. All identifiers below are private digests. No field is a credential. Existing declarations of `Terms`, legacy units, throttle uncertainty and dispute handling keep their meanings on the original path.
+
+| Field | Meaning |
+| --- | --- |
+| `plan_binding.binding`, `subscription.plan_digest`, `subscription.revoked` | Digest of the exact subscription terms, approved plan and withdrawal bit. The row records both approvals together. Neither attempt ID nor window is in the binding. |
+| `pool.unit = calls` | Reserve model calls locally. The plan ceiling includes permitted repeats. The account pool shares stops and disputes, with the maximum signed integer as a sentinel for no local quota ceiling. |
+| `dispatch.max_units`, `receipt.units` | The same sentinel for uncapped reported quota units and the observed quota units respectively. Each dispatch reserves one call. A refusal has a zero-unit receipt and a matching `refusal.operation`. |
+| `pause.until_boot_ms`, `window_stop.account_pool`, `reset_boot_ms`, `boot_id` | A temporary pause or a permanent stop for that account window. Times are absolute Linux boot milliseconds. An unknown reset is null. Suppress reset guidance after a reboot. |
+
+The [subscription tests](../crates/bench-cli/src/broker/tests/subscriptions.rs) use a controlled clock. They reopen prior ledgers, try altered grants and changed accounts, hold a reply during withdrawal, compare zero usage with a refusal and continue after a reset without asking again.
 
 ## Persistence and recovery
 
 Use a dedicated, pre-provisioned 0700 directory on trusted local storage, outside all checkouts. One coordinator holds an exclusive directory lock for its lifetime and serializes changes to the ledger. All controllers sharing a pool must use it. Separate directories or machines do not coordinate. Private SQLite files are 0600. Links, mounted files and files that others can use are refused in their place. Never copy the ledger into an execution environment or publish it.
 
-- `Broker::create` initializes a new [v2 ledger](../crates/bench-cli/src/broker/v2.sql). `resume` requires a matching runner identity and intact schema. The [v1 design](../crates/bench-cli/src/broker/v1.sql) had no live writer. Only an exact empty v1 bootstrap can migrate using `migrate_empty_v1`. The migration checks a staged copy, records the source digest and atomically replaces the original. Populated or unknown versions require separate review. Preserve abandoned staging files for inspection.
-- A restart fences old leases and drops the simulated session and grants. The coordinator must establish a new simulated session. Use `journal` on a quiescent ledger to read pages of up to 128 operations in ID order, or `entry` for one stable operation. Neither path sends a request. An interrupted attempt stays recorded. Never treat a missing receipt as free or automatically retry it.
+- `Broker::create` initializes a new v3 ledger. `resume` requires a matching runner identity and intact schema. It opens existing [v2 ledgers](../crates/bench-cli/src/broker/v2.sql) without upgrading them. Start declared plans in a new ledger. Keep the old ledger for reconciliation. Never split one shared account window between two ledgers. The [v1 design](../crates/bench-cli/src/broker/v1.sql) had no live writer. Only an exact empty v1 bootstrap can migrate using `migrate_empty_v1`. The migration checks a staged copy, records the source digest and atomically replaces the original. Populated or unknown versions require separate review. Preserve abandoned staging files for inspection.
+- A restart fences old leases and drops the simulated session and single-use consents. Subscription grants survive. The coordinator must establish a new simulated session. Use `journal` on a quiescent ledger to read pages of up to 128 operations in ID order, or `entry` for one stable operation. Neither path sends a request. An interrupted attempt stays recorded. Never treat a missing receipt as free or automatically retry it.
 - `revoke` ends an attempt. It refuses a lease that this broker has never issued. Released claims count only settled usage against future admissions. A lease with an unresolved charge conservatively holds its full claim. Use `dispute(operation, offset)` to read quarantine reasons and up to 128 reported charges or quota amounts in receipt order. Increase the offset by the number returned. Never sum these competing observations. Quarantine has no automatic override. Stop on storage errors and inspect the journal before any further action. Keep M1.1 per-run journals separate.
 
 ## Evidence and limits

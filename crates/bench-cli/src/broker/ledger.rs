@@ -6,6 +6,8 @@ pub enum Status {
     Uncertain,
     Quarantined,
     Settled(Charge),
+    /// A confirmed refusal, with no model work or charge.
+    Refused,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,11 +48,21 @@ impl Terms {
         let route = self.scope.route;
         [
             (
-                Id::bind(("account", route.provider, route.account, self.window)).hex(),
+                subscription::account(route, self.window),
                 self.account_limit,
             ),
             (Id::bind(("plan", self.scope.plan)).hex(), self.plan_limit),
         ]
+    }
+}
+
+impl Lease {
+    fn unit(&self) -> &'static str {
+        if self.subscription.is_some() {
+            "calls"
+        } else {
+            self.terms.scope.route.billing.unit()
+        }
     }
 }
 
@@ -76,6 +88,9 @@ fn check_pool(
     {
         return Err(Error::Quarantined);
     }
+    if unit == "calls" {
+        subscription::available(db, id, boot)?;
+    }
     if let Some((until, prior)) = db
         .query_row(
             "SELECT until_boot_ms,boot_id FROM pause WHERE account_pool=?",
@@ -95,6 +110,9 @@ fn check_pool(
 }
 
 fn check_active(db: &Connection, lease: &Lease, now: i64, boot: &str, epoch: i64) -> Result<()> {
+    if let Some(binding) = lease.subscription {
+        subscription::granted(db, lease.scope().plan, binding)?;
+    }
     let active = db
         .prepare(
             "SELECT 1 FROM lease JOIN coordinator USING(epoch)
@@ -122,14 +140,7 @@ impl Store {
     pub(super) fn validate_lease(&self, lease: &Lease, now: i64) -> Result<()> {
         self.validate_active(lease, now)?;
         for (pool, limit) in lease.terms.pools() {
-            check_pool(
-                &self.db,
-                &pool,
-                lease.terms.scope.route.billing.unit(),
-                limit,
-                now,
-                &self.boot,
-            )?;
+            check_pool(&self.db, &pool, lease.unit(), limit, now, &self.boot)?;
         }
         Ok(())
     }
@@ -143,7 +154,13 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn reserve(&mut self, t: Terms, now: i64, login: Id) -> Result<Lease> {
+    pub(super) fn reserve(
+        &mut self,
+        t: Terms,
+        now: i64,
+        login: Id,
+        subscription: Option<Id>,
+    ) -> Result<Lease> {
         if t.allowance <= 0 || t.max_calls <= 0 || t.plan_limit <= 0 || t.account_limit <= 0 {
             return Err(Error::Unenforceable);
         }
@@ -165,23 +182,33 @@ impl Store {
             return Err(Error::Duplicate);
         }
         let scope = t.scope;
-        let binding = Id::bind((
-            scope.principal,
-            scope.route,
-            scope.data,
-            scope.purpose,
-            t.window,
-        ))
-        .hex();
-        tx.execute(
-            "INSERT INTO plan_binding VALUES (?,?) ON CONFLICT(plan_digest) DO NOTHING",
-            (scope.plan.hex(), &binding),
-        )?;
-        if !tx
-            .prepare("SELECT 1 FROM plan_binding WHERE plan_digest=? AND binding=?")?
-            .exists((scope.plan.hex(), binding))?
-        {
-            return Err(Error::Denied);
+        let lease = Lease {
+            id,
+            terms: t,
+            login,
+            subscription,
+        };
+        if let Some(binding) = subscription {
+            subscription::granted(&tx, scope.plan, binding)?;
+        } else {
+            let binding = Id::bind((
+                scope.principal,
+                scope.route,
+                scope.data,
+                scope.purpose,
+                t.window,
+            ))
+            .hex();
+            tx.execute(
+                "INSERT INTO plan_binding VALUES (?,?) ON CONFLICT(plan_digest) DO NOTHING",
+                (scope.plan.hex(), &binding),
+            )?;
+            if !tx
+                .prepare("SELECT 1 FROM plan_binding WHERE plan_digest=? AND binding=?")?
+                .exists((scope.plan.hex(), binding))?
+            {
+                return Err(Error::Denied);
+            }
         }
         tx.execute(
             "INSERT INTO lease(id,attempt,plan_digest,grant_digest,epoch,boot_id,deadline_boot_ms,max_calls)
@@ -197,7 +224,7 @@ impl Store {
                 t.max_calls
             ],
         )?;
-        let unit = t.scope.route.billing.unit();
+        let unit = lease.unit();
         for (pool, limit) in t.pools() {
             tx.execute(
                 "INSERT INTO pool VALUES (?,?,?,0) ON CONFLICT(id) DO NOTHING",
@@ -218,11 +245,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(Lease {
-            id,
-            terms: t,
-            login,
-        })
+        Ok(lease)
     }
 
     pub(super) fn revoke(&mut self, id: Option<Id>) -> Result<()> {
@@ -245,6 +268,20 @@ impl Store {
     }
 
     pub(super) fn dispatch(&mut self, lease: &Lease, request: Request, now: i64) -> Result<()> {
+        // A longer attempt can have received a retry time that leaves this
+        // one no time to run. Roll back the unsent operation before stopping.
+        match self.try_dispatch(lease, request, now) {
+            Err(Error::Throttled(until))
+                if lease.subscription.is_some() && until >= lease.terms.deadline_boot_ms =>
+            {
+                subscription::stop(&self.db, &lease.terms.pools()[0].0, Some(until), &self.boot)?;
+                Err(Error::Allowance(Some(until)))
+            }
+            result => result,
+        }
+    }
+
+    fn try_dispatch(&mut self, lease: &Lease, request: Request, now: i64) -> Result<()> {
         let tx = self.db.transaction_with_behavior(Immediate)?;
         let t = lease.terms;
         let key = lease.id.hex();
@@ -257,12 +294,29 @@ impl Store {
         {
             return Err(Error::Duplicate);
         }
-        let (calls, used): (i64, i64) = tx.query_row(
-            "SELECT count(*),coalesce(sum(coalesce(s.units,d.max_units)),0)
+        let (calls, used): (i64, i64) = if lease.subscription.is_some() {
+            // One request at a time per declared attempt. A co-tenant's
+            // attempts remain independent while this one awaits a receipt.
+            if tx
+                .prepare("SELECT 1 FROM unresolved WHERE lease_id=?")?
+                .exists([&key])?
+            {
+                return Err(Error::Uncertain);
+            }
+            let n = tx.query_row(
+                "SELECT count(*) FROM counted_call WHERE lease_id=?",
+                [&key],
+                |r| r.get(0),
+            )?;
+            (n, n)
+        } else {
+            tx.query_row(
+                "SELECT count(*),coalesce(sum(coalesce(s.units,d.max_units)),0)
             FROM dispatch d LEFT JOIN settlement s USING(operation) WHERE lease_id=?",
-            [&key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        };
         if calls >= t.max_calls || used > t.allowance || request.request_cap > t.allowance - used {
             return Err(Error::Exhausted);
         }
@@ -282,11 +336,15 @@ impl Store {
                 cap,
                 pools[0].0,
                 billing.mode(),
-                request.request_cap
+                if lease.subscription.is_some() {
+                    i64::MAX
+                } else {
+                    request.request_cap
+                }
             ],
         )?;
         for (pool, limit) in pools {
-            check_pool(&tx, &pool, billing.unit(), limit, now, &self.boot)?;
+            check_pool(&tx, &pool, lease.unit(), limit, now, &self.boot)?;
             if tx.execute(
                 "INSERT INTO dispatch_claim SELECT ?,lease_id,pool_id FROM claim
                 WHERE lease_id=? AND pool_id=? AND amount=? AND release_proof IS NULL",
@@ -301,18 +359,38 @@ impl Store {
     }
 
     pub(super) fn pause(&mut self, t: Terms, until: i64) -> Result<i64> {
-        // Replies can arrive out of order. A shorter pause never lifts a longer one.
-        Ok(self.db.query_row(
-            "INSERT INTO pause VALUES(?,?,?) ON CONFLICT(account_pool)
-            DO UPDATE SET until_boot_ms=max(until_boot_ms,excluded.until_boot_ms)
-            RETURNING until_boot_ms",
-            params![t.pools()[0].0, until, self.boot],
-            |row| row.get(0),
-        )?)
+        pause(&self.db, &t.pools()[0].0, until, &self.boot)
+    }
+
+    pub(super) fn refuse(
+        &mut self,
+        r: Receipt,
+        limit: Refusal,
+        deadline: i64,
+        now: i64,
+    ) -> Result<Error> {
+        let tx = self.db.transaction_with_behavior(Immediate)?;
+        let blocked = Self::record_receipt(&tx, r)?;
+        let decision = subscription::refused(&tx, r.operation, limit, deadline, now, &self.boot)?;
+        tx.commit()?;
+        if blocked {
+            return Err(Error::Quarantined);
+        }
+        Ok(decision)
     }
 
     pub(super) fn record(&mut self, r: Receipt) -> Result<()> {
         let tx = self.db.transaction_with_behavior(Immediate)?;
+        let blocked = Self::record_receipt(&tx, r)?;
+        tx.commit()?;
+        if blocked {
+            Err(Error::Quarantined)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn record_receipt(tx: &Connection, r: Receipt) -> Result<bool> {
         let op = r.operation.hex();
         if !tx
             .prepare("SELECT 1 FROM dispatch WHERE operation=? AND route_digest=?")?
@@ -359,13 +437,8 @@ impl Store {
         let blocked = tx
             .prepare("SELECT 1 FROM blocked WHERE operation=?")?
             .exists([&op])?;
-        release(&tx)?;
-        tx.commit()?;
-        if blocked {
-            Err(Error::Quarantined)
-        } else {
-            Ok(())
-        }
+        release(tx)?;
+        Ok(blocked)
     }
 
     pub(super) fn dispute(&self, operation: Id, offset: u32) -> Result<Option<Dispute>> {
@@ -433,7 +506,8 @@ impl Store {
         let (mode, reserved_units): (String, i64) = self
             .db
             .query_row(
-                "SELECT mode,max_units FROM dispatch WHERE operation=?",
+                "SELECT mode,CASE WHEN unit='calls' THEN 1 ELSE max_units END
+                FROM dispatch JOIN pool ON pool.id=account_pool WHERE operation=?",
                 [&op],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -453,6 +527,15 @@ impl Store {
             )
             .optional()?;
         let status = match result {
+            Some(_)
+                if self.subscriptions
+                    && self
+                        .db
+                        .prepare("SELECT 1 FROM refusal WHERE operation=?")?
+                        .exists([&op])? =>
+            {
+                Status::Refused
+            }
             Some((basis, n)) => Status::Settled(match basis.as_str() {
                 "subscription" => Charge::Included(n),
                 "billed" => Charge::Billed(n),
@@ -477,7 +560,18 @@ impl Store {
     }
 }
 
-fn release(db: &Connection) -> Result<()> {
+pub(super) fn pause(db: &Connection, pool: &str, until: i64, boot: &str) -> Result<i64> {
+    // Replies can arrive out of order. A shorter pause never lifts a longer one.
+    Ok(db.query_row(
+        "INSERT INTO pause VALUES(?,?,?) ON CONFLICT(account_pool)
+            DO UPDATE SET until_boot_ms=max(until_boot_ms,excluded.until_boot_ms)
+            RETURNING until_boot_ms",
+        params![pool, until, boot],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn release(db: &Connection) -> Result<()> {
     db.execute(
         "UPDATE claim SET release_proof='reconciled' WHERE release_proof IS NULL
         AND lease_id IN (SELECT id FROM lease WHERE revoked=1)

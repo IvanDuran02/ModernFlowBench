@@ -16,7 +16,7 @@ def isolated(binary, mode, args=()):
     subprocess.run([
         "/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all",
         "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
-        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
+        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
         "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
         "--dir", "/work", "--dir", "/home/lab", "--dir", "/settings",
         "--ro-bind", str(binary), "/codex",

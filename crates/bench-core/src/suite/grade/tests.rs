@@ -576,6 +576,48 @@ fn a_verifier_needs_the_pinned_recipe_limits_and_identity() {
 }
 
 #[test]
+fn replay_keeps_the_verifier_pin_from_before_the_loader_change() {
+    // The Parcel script digest at a94739c, with synthetic tool and observation data.
+    struct Previous(Value);
+    impl Driver for Previous {
+        fn identity(&self) -> String {
+            crate::inventory::digest(&self.0)
+        }
+        fn verifier(&self) -> Option<Value> {
+            Some(self.0.clone())
+        }
+        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+            Parcel.observe(tree, queries, seed)
+        }
+    }
+    let mut old = Previous(json!({
+        "format":"verifier-1", "recipe":"parcel",
+        "script_digest":"056caecddd75a72dd2ddf031549a912d2c81c20cff77b4095cf7d33f62f84e08",
+        "toolchain_digest":"b".repeat(64), "isolation":"bubblewrap",
+        "memory_bytes":256<<20, "tasks":32, "timeout_seconds":60, "cpu_percent":100
+    }));
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let trial = run
+        .record(&plan, report(&plan), Some(&left(&plan, "reference")))
+        .unwrap();
+    let grade = Grader::check(&plan, &run, stamp(), &mut old)
+        .unwrap()
+        .grade(&trial)
+        .unwrap()
+        .unwrap();
+    assert_eq!(grade.record()["verifier_digest"], old.identity());
+    assert_eq!(
+        fetch(&old.identity(), &mut |id| Some(
+            grade.objects().get(id)?.to_vec()
+        ))
+        .unwrap(),
+        old.0
+    );
+    reopened(&plan, &run, &trial, &grade);
+}
+
+#[test]
 fn a_rehashed_assurance_claim_is_not_a_verifier() {
     let plan = locked();
     let run = Run::new(&plan, setup()).unwrap();

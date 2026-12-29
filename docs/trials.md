@@ -89,7 +89,7 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 
 | Refusal | Next step |
 | --- | --- |
-| `Refused` | See the [reasons of the planner](suite.md#when-something-is-refused). `Limit("worker")` means an empty worker file or one above 16 MiB. `Config("limits")` means a limit below 1, or too little memory. After the files of the largest arm, 32 MiB and the size of the worker have to be left. `Mismatch` means another plan, or a journal or records that do not belong to this run. |
+| `Refused` | See the [reasons of the planner](suite.md#when-something-is-refused). `Limit("worker")` means an empty worker file or one above 16 MiB. `Config("limits")` means a limit below 1, a size that is not a multiple of the memory page of this computer (usually 4,096 bytes), or too little memory. After the files of the largest arm, 32 MiB and the size of the worker have to be left. `Mismatch` means another plan, or a journal or records that do not belong to this run. |
 | `Storage` | The folder or journal is missing, damaged, moved, linked or open to other users, or the disk is full. Put the folder back where it was, or restore a complete copy. |
 | `Exists` | There is something at this path. Open it if it is a run, or choose another path. |
 | `Version` | Another build started this run, with another journal or sandbox. Finish it with that build, or start a new run. |
@@ -111,7 +111,7 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 | | `setup.stamp` | `namespace` is random and names the run. `created_ms` is its start in Unix milliseconds. |
 | | `setup.worker_digest` | The bytes of the worker. |
 | | `setup.sandbox_digest` | How the sandbox is set up, without the limits. It does not cover the programs in `/usr`. |
-| | `setup.limits` | `memory_bytes` for everything together. `project_bytes` and `home_bytes`, which a worker can add to the files of its arm. `scratch_bytes` for `/tmp`, and again for `/dev/shm`. `cpu_percent`, where 100 is one processor. `tasks`, a count of processes and threads. |
+| | `setup.limits` | `memory_bytes` for everything together. `project_bytes` and `home_bytes`, which a worker can add to the files of its arm. `scratch_bytes` for `/tmp`, and again for `/dev/shm`. `cpu_percent`, where 100 is one processor. `tasks`, a count of processes and threads. All sizes are multiples of the memory page. |
 | `trial-1` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |
 | | `end`, `detail` | [How it ended](#how-a-trial-ends), and a text for people or `null`. The text can contain names that the worker chose. |
 | | `duration_ms` | From the launch to the end of the conversation, in milliseconds. `null` if nobody measured it. |

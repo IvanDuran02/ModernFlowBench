@@ -1060,27 +1060,41 @@ fn the_files_of_every_arm_fit_and_count() {
         home: tree(&[("d", page as usize)]),
     };
     // Three pages, one page, and five files and folders.
-    assert_eq!(sandbox::memory(&start), 4 * page + 5 * 1024);
+    let own = (5 * 1024_u64).next_multiple_of(page);
+    assert_eq!(sandbox::memory(&start), 4 * page + own);
 
     let arms = plan.schedule().iter().map(|cell| &*cell.arm_id);
     let sizes = arms.map(|arm| sandbox::memory(plan.start(arm).unwrap()));
     let sizes: BTreeSet<u64> = sizes.collect();
     let (smallest, largest) = (sizes.first().unwrap(), sizes.last().unwrap());
     assert!(smallest < largest);
-    let least = LEAST_MEMORY + WORKER.len() as u64;
+    // The first whole page that is enough.
+    let least = (LEAST_MEMORY + WORKER.len() as u64).next_multiple_of(page);
     let with = |memory_bytes| Limits {
         memory_bytes,
         ..limits.clone()
     };
     let fake = Fake::new(|inside, _| inside.answer());
-    for tight in [1, smallest + least, largest + least - 1] {
-        let refused = fake.create_with(&plan, WORKER, with(tight)).err();
+    let tight = [page, smallest + least, largest + least - page].map(with);
+    let fine = || with(largest + least);
+    let odd = |change: &dyn Fn(&mut Limits)| {
+        let mut limits = fine();
+        change(&mut limits);
+        limits
+    };
+    // The kernel would round these up without telling anyone.
+    let odd = [
+        odd(&|limits| limits.memory_bytes += 1),
+        odd(&|limits| limits.project_bytes = 1),
+        odd(&|limits| limits.home_bytes += page / 2),
+        odd(&|limits| limits.scratch_bytes = page - 1),
+    ];
+    for limits in tight.into_iter().chain(odd) {
+        let refused = fake.create_with(&plan, WORKER, limits).err();
         assert_eq!(refused, Some(Refusal::Config("limits").into()));
         assert!(!fake.dir().exists());
     }
-    let mut runner = fake
-        .create_with(&plan, WORKER, with(largest + least))
-        .unwrap();
+    let mut runner = fake.create_with(&plan, WORKER, fine()).unwrap();
     while runner.turn().unwrap().is_some() {
         run_next(&mut runner).unwrap();
     }

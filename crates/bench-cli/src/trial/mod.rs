@@ -528,7 +528,15 @@ fn memory(plan: &Locked, limits: &Limits, worker: &[u8]) -> Result<u64> {
     let files = files.map(sandbox::memory).max().unwrap_or(0);
     let left = limits.memory_bytes.checked_sub(files);
     let least = LEAST_MEMORY + worker.len() as u64;
-    let left = left.filter(|left| *left >= least);
+    // The kernel would silently round anything else.
+    let sizes = [
+        limits.project_bytes,
+        limits.home_bytes,
+        limits.scratch_bytes,
+    ];
+    let whole = |size: &u64| size.is_multiple_of(sandbox::page());
+    let whole = sizes.iter().chain([&limits.memory_bytes]).all(whole);
+    let left = left.filter(|left| whole && *left >= least);
     Ok(left.ok_or(Refusal::Config("limits"))?)
 }
 

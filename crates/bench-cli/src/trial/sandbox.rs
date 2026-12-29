@@ -99,13 +99,15 @@ IFS=: read -r _ _ group </proc/self/cgroup && exec /usr/bin/cat \"/sys/fs/cgroup
 /// The worker takes the place of this shell when the first line arrives.
 const WAIT: &str = "echo ready && read -r _ && exec \"$@\"";
 
+/// The kernel only gives out memory in these.
+pub(super) fn page() -> u64 {
+    rustix::param::page_size() as u64
+}
+
 /// Space that the contents of these files take in a folder in memory.
 fn space(tree: &Tree) -> u64 {
-    let page = rustix::param::page_size() as u64;
-    let files = tree.files().values();
-    files
-        .map(|file| (file.bytes().len() as u64).next_multiple_of(page))
-        .sum()
+    let sizes = tree.files().values().map(|file| file.bytes().len() as u64);
+    sizes.map(|size| size.next_multiple_of(page())).sum()
 }
 
 /// Memory that the files of an arm take. The coordinator writes them, so the
@@ -113,7 +115,8 @@ fn space(tree: &Tree) -> u64 {
 pub(super) fn memory(start: &Start) -> u64 {
     let entries = entries(&start.source) + entries(&start.home);
     // Every file and folder needs about this much on its own.
-    space(&start.source) + space(&start.home) + 1024 * entries as u64
+    let own = (1024 * entries as u64).next_multiple_of(page());
+    space(&start.source) + space(&start.home) + own
 }
 
 /// What this computer lacks for any sandbox, if anything. `shown` is what the

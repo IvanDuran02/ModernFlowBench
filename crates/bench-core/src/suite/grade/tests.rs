@@ -418,3 +418,41 @@ fn replay_rejects_a_rehashed_pass_and_missing_evidence() {
         );
     }
 }
+
+#[test]
+fn a_regrade_requires_the_original_of_that_trial() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let trial = run
+        .record(&plan, report(&plan), Some(&left(&plan, "reference")))
+        .unwrap();
+    let other = run
+        .record(&plan, report(&plan), Some(&left(&plan, "partial")))
+        .unwrap();
+    let mut parcel = Parcel;
+    let mut grader = Grader::check(&plan, &run, stamp(), &mut parcel).unwrap();
+    let original = grader.grade(&trial).unwrap().unwrap();
+    assert!(grader.regrade(&other, &original).is_err());
+    let again = grader.regrade(&trial, &original).unwrap();
+    assert!(grader.regrade(&trial, &again).is_err());
+    let objects = original.objects().clone().with(again.objects());
+    let read = |missing: &str| {
+        Grade::reopen(&plan, &run, &trial, again.digest(), |id| {
+            if id == missing {
+                None
+            } else {
+                Some(objects.get(id)?.to_vec())
+            }
+        })
+    };
+    assert_eq!(read("").unwrap().record(), again.record());
+    assert!(read(original.digest()).is_err());
+    let (manifest, _) = objects
+        .iter()
+        .find(|(_, bytes)| {
+            serde_json::from_slice::<Value>(bytes)
+                .is_ok_and(|v| v["artifact_digest"] == again.digest())
+        })
+        .unwrap();
+    assert!(read(manifest).is_err());
+}

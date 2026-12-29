@@ -408,3 +408,5 @@ fn a_sandbox_without_a_report_is_never_evidence() {
     let found = Fixture::load().propose(request(), &mut driver).err();
     assert_eq!(found, Some(Refusal::Unverified("bulk".into(), "bare")));
 }
+
+mod grading;

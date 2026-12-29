@@ -284,44 +284,76 @@ fn service(tools: &Tools, source: &Path, pin: &Verification, mut job: Value) -> 
     serde_json::from_slice(&reply).ok()
 }
 
-fn test_input(tree: &Tree, path: &str) -> bool {
+fn test_input(base: &Tree, tree: &Tree, path: &str) -> bool {
     if [".cargo/config", ".cargo/config.toml"].iter().any(|name| {
         path.strip_suffix(name)
             .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
     }) {
         return true;
     }
-    // A path dependency can itself live under tests/. Its manifest and
-    // implementation are build inputs. Its own tests are still test inputs.
+    // Restore all original helpers, including their manifests. Only a
+    // newly added crate can contribute new build inputs under tests/.
     let mut tests = false;
     for (i, _) in path.match_indices('/') {
         let dir = &path[..i];
         if Path::new(dir).ends_with("tests") {
             tests = true;
-        } else if tests && tree.files().contains_key(&format!("{dir}/Cargo.toml")) {
-            tests = false;
+        } else if tests {
+            let manifest = format!("{dir}/Cargo.toml");
+            if tree.files().contains_key(&manifest) && !base.files().contains_key(&manifest) {
+                tests = false;
+            }
         }
     }
     tests
 }
 
-fn cargo_target(base: &Tree, edited: &Tree, path: &str) -> bool {
-    // Cargo resolves every [[test]] without a path, even for --test other.
-    // Preserve only the name of an added target, never its source.
-    let (manifest, tail) = if let Some((dir, name)) = path.rsplit_once("/tests/") {
-        (format!("{dir}/Cargo.toml"), name)
+fn cargo_target(
+    base: &Tree,
+    edited: &Tree,
+    path: &str,
+    file: &mut modernflowbench_core::suite::File,
+) -> bool {
+    let (root, tail) = if let Some((dir, name)) = path.rsplit_once("/tests/") {
+        (format!("{dir}/"), name)
     } else if let Some(name) = path.strip_prefix("tests/") {
-        ("Cargo.toml".to_owned(), name)
+        (String::new(), name)
     } else {
         return false;
     };
-    let name = tail
+    let manifest = format!("{root}Cargo.toml");
+    if !edited.files().contains_key(&manifest)
+        || (!edited.is_link(&manifest)
+            && edited.files().get(&manifest) == base.files().get(&manifest))
+    {
+        return false;
+    }
+    // Cargo builds helper binaries for integration tests. Retain new
+    // helpers under tests/bin/ but never replace an original one.
+    if tail.starts_with("bin/")
+        && tail.ends_with(".rs")
+        && !matches!(tail, "bin/main.rs" | "bin/mod.rs")
+    {
+        return true;
+    }
+    // Cargo resolves every pathless [[test]], even for --test other.
+    // Keep an empty file only if the original module or target does not
+    // already occupy that name in one of Rust's other layouts.
+    let Some(name) = tail
         .strip_suffix("/main.rs")
-        .or_else(|| tail.strip_suffix(".rs"));
-    name.is_some_and(|s| !s.contains('/'))
-        && edited.files().contains_key(&manifest)
-        && (edited.is_link(&manifest)
-            || edited.files().get(&manifest) != base.files().get(&manifest))
+        .or_else(|| tail.strip_suffix(".rs"))
+        .filter(|s| !s.contains('/'))
+    else {
+        return false;
+    };
+    if [".rs", "/main.rs", "/mod.rs"].iter().any(|suffix| {
+        base.files()
+            .contains_key(&format!("{root}tests/{name}{suffix}"))
+    }) {
+        return false;
+    }
+    *file = modernflowbench_core::suite::File::new(false, b"");
+    true
 }
 
 /// Select original test files by name and their entire original link chain.
@@ -329,7 +361,7 @@ fn cargo_target(base: &Tree, edited: &Tree, path: &str) -> bool {
 fn restored(base: &Tree, edited: &Tree) -> Option<Tree> {
     let edges = links::inspect(base.files(), |f| f.target(), |_| false).ok()?;
     let mut restore = BTreeSet::new();
-    for path in base.files().keys().filter(|p| test_input(base, p)) {
+    for path in base.files().keys().filter(|p| test_input(base, base, p)) {
         let mut name = path.as_str();
         while restore.insert(name) {
             let Some(Some(dest)) = edges.get(name) else {
@@ -346,14 +378,10 @@ fn restored(base: &Tree, edited: &Tree) -> Option<Tree> {
         {
             return false;
         }
-        if !test_input(edited, path) {
+        if !test_input(base, edited, path) {
             return true;
         }
-        if !base.files().contains_key(path) && cargo_target(base, edited, path) {
-            *file = modernflowbench_core::suite::File::new(false, b"");
-            return true;
-        }
-        false
+        !base.files().contains_key(path) && cargo_target(base, edited, path, file)
     });
     for name in restore {
         for (i, _) in name.match_indices('/') {

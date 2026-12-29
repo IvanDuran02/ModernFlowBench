@@ -91,6 +91,56 @@ fn keep_path_dependencies_and_cargo_target_names_without_added_test_code() {
     assert_eq!(clean.files(), &expected);
 }
 
+#[test]
+fn restore_original_helper_crates_and_avoid_alternate_module_paths() {
+    let original = File::new(false, b"original");
+    let edit = File::new(false, b"edit");
+    let mut files = std::collections::BTreeMap::new();
+    for path in [
+        "Cargo.toml",
+        "tests/rates.rs",
+        "tests/detail/main.rs",
+        "tests/common/mod.rs",
+        "tests/support/Cargo.toml",
+        "tests/support/src/lib.rs",
+        "other/Cargo.toml",
+        "linked/manifest",
+    ] {
+        files.insert(path.into(), original.clone());
+    }
+    files.insert("linked/Cargo.toml".into(), File::link("manifest"));
+    let base = Tree::new(files.clone()).unwrap();
+    let mut expected = files.clone();
+    for path in ["Cargo.toml", "linked/manifest", "tests/bin/helper.rs"] {
+        files.insert(path.into(), edit.clone());
+        expected.insert(path.into(), edit.clone());
+    }
+    for path in [
+        "tests/rates/main.rs",
+        "tests/detail.rs",
+        "tests/bin/main.rs",
+        "tests/bin/.cargo/config",
+        "tests/bin/mod.rs",
+        "tests/common.rs",
+        "tests/support/src/lib.rs",
+        "tests/support/src/new.rs",
+        "other/tests/extra.rs",
+        "other/tests/bin/helper.rs",
+        "linked/tests/extra.rs",
+    ] {
+        files.insert(path.into(), edit.clone());
+    }
+    files.insert("tests/support/Cargo.toml".into(), edit.clone());
+    files.remove("tests/rates.rs");
+    files.remove("tests/common/mod.rs");
+    expected.insert("tests/bin/main.rs".into(), File::new(false, b""));
+    expected.insert("linked/tests/extra.rs".into(), File::new(false, b""));
+    assert_eq!(
+        restored(&base, &Tree::new(files).unwrap()).unwrap().files(),
+        &expected
+    );
+}
+
 fn example() -> (Record, Tree) {
     let example: Value = serde_json::from_str(include_str!(
         "../../../../bench-core/src/suite/prepared/example.json"

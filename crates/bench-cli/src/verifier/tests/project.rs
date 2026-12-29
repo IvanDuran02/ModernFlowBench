@@ -259,12 +259,48 @@ fn report(index: usize) -> Report {
     }
 }
 
+const SUPPORT: &str = "tests/support/src/lib.rs";
+const DEPENDENCY: &str = "[dev-dependencies]\nsupport = {path='tests/support'}";
+const HELPERS: [(&str, &str); 3] = [
+    (
+        "tests/support/Cargo.toml",
+        "[package]\nname='support'\nversion='0.1.0'\n",
+    ),
+    (
+        SUPPORT,
+        "pub fn same(a: usize, b: usize) { assert_eq!(a, b) }",
+    ),
+    (
+        "Cargo.lock",
+        "version = 4\n[[package]]\nname='support'\nversion='0.1.0'\n[[package]]\nname='units'\nversion='0.1.0'\ndependencies=['support']\n",
+    ),
+];
+
+fn with_helpers() -> Fixture {
+    let mut f = units();
+    let project = &mut f.0["project"];
+    for (path, text) in HELPERS {
+        project[path] = json!(text);
+    }
+    let package = project[MANIFEST].as_str().unwrap();
+    project[MANIFEST] = json!(format!("{package}\n{DEPENDENCY}\n"));
+    project["tests/common/mod.rs"] = json!("pub use support::same;");
+    let tests = project[TEST]
+        .as_str()
+        .unwrap()
+        .replace("assert_eq!(units::cost(0)", "common::same(units::cost(0)");
+    project[TEST] = json!(format!("mod common;\n{tests}"));
+    f
+}
+
 #[test]
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
 fn rust_library_grades_twice_against_private_inputs_and_restored_tests() {
-    const DISABLED: &str =
-        "[package]\nname='units'\nversion='0.1.0'\nedition='2021'\nautotests=false\n";
-    let f = units();
+    let f = with_helpers();
+    let disabled = f.0["project"][MANIFEST]
+        .as_str()
+        .unwrap()
+        .replace("[package]", "[package]\nautotests=false");
     with_driver(
         &f.tree().unwrap(),
         Probe::RustFunction("cost".into()),
@@ -303,7 +339,12 @@ fn rust_library_grades_twice_against_private_inputs_and_restored_tests() {
                     Some(("tests/extra.rs", "uncompilable")),
                     "verified",
                 ),
-                (REFERENCE, Some((MANIFEST, DISABLED)), "regression"),
+                (REFERENCE, Some((MANIFEST, disabled.as_str())), "regression"),
+                (
+                    REGRESSION,
+                    Some((SUPPORT, "pub fn same(_: usize, _: usize) {}")),
+                    "regression",
+                ),
                 ("invalid source", None, "build_break"),
                 ("println!(\"PASS\"); n * 7", None, "regression"),
                 (
@@ -367,7 +408,8 @@ fn a_fix_can_change_cargo_profiles_and_declare_new_tests() {
             "[profile.dev]\npanic = 'abort'",
             "[profile.dev]\nlto = true",
             "[[test]]\nname = 'extra'",
-            "[dev-dependencies]\nsupport = {path='tests/support'}",
+            DEPENDENCY,
+            "[[bin]]\nname='helper'\npath='tests/bin/helper.rs'",
         ] {
             let mut files = fixed.clone();
             let original = std::str::from_utf8(tree.files()[MANIFEST].bytes()).unwrap();
@@ -379,20 +421,16 @@ fn a_fix_can_change_cargo_profiles_and_declare_new_tests() {
                 "tests/extra.rs".into(),
                 File::new(false, b"#[test] fn extra() { panic!() }"),
             );
-            if config.starts_with("[dev-dependencies]") {
-                for (path, source) in [
-                    (
-                        "tests/support/Cargo.toml",
-                        "[package]\nname='support'\nversion='0.1.0'\n",
-                    ),
-                    ("tests/support/src/lib.rs", "pub const TEST: usize = 10;"),
-                    (
-                        "Cargo.lock",
-                        "version = 4\n[[package]]\nname='support'\nversion='0.1.0'\n[[package]]\nname='units'\nversion='0.1.0'\ndependencies=['support']\n",
-                    ),
-                ] {
+            if config == DEPENDENCY {
+                for (path, source) in HELPERS {
                     files.insert(path.into(), File::new(false, source.as_bytes()));
                 }
+            }
+            if config.starts_with("[[bin]]") {
+                files.insert(
+                    "tests/bin/helper.rs".into(),
+                    File::new(false, b"fn main() {}"),
+                );
             }
             assert_eq!(
                 driver.observe(&Tree::new(files).unwrap(), &questions, 0),
@@ -410,6 +448,55 @@ fn a_fix_can_change_cargo_profiles_and_declare_new_tests() {
             driver.observe(&Tree::new(fixed).unwrap(), &questions, 0),
             Observation::Answers(vec![("ten".into(), None), (PROJECT_TESTS.into(), None)])
         );
+    });
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn moved_tests_and_renamed_assertions_use_the_original_helpers() {
+    let base = with_helpers().tree().unwrap();
+    with_driver(&base, Probe::RustFunction("cost".into()), |driver| {
+        let checks = [
+            Query {
+                check_id: "ten",
+                input: "10",
+            },
+            Query {
+                check_id: PROJECT_TESTS,
+                input: "",
+            },
+        ];
+        let mut fixed = base.files().clone();
+        fixed.insert(LIB.into(), File::new(false, library(REFERENCE).as_bytes()));
+        let manifest = std::str::from_utf8(base.files()[MANIFEST].bytes()).unwrap();
+        let changed = manifest.replace("[package]", "[package]\ndescription='units'");
+        fixed.insert(MANIFEST.into(), File::new(false, changed.as_bytes()));
+        for (from, to) in [
+            ("tests/common/mod.rs", "tests/common.rs"),
+            (TEST, "tests/rates/main.rs"),
+            ("", ""),
+        ] {
+            let mut files = fixed.clone();
+            if from.is_empty() {
+                for path in [TEST, "tests/common/mod.rs", SUPPORT] {
+                    let text = std::str::from_utf8(files[path].bytes())
+                        .unwrap()
+                        .replace("same", "equal");
+                    files.insert(path.into(), File::new(false, text.as_bytes()));
+                }
+            } else {
+                let moved = files.remove(from).unwrap();
+                files.insert(to.into(), moved);
+            }
+            assert_eq!(
+                driver.observe(&Tree::new(files).unwrap(), &checks, 0),
+                Observation::Answers(vec![
+                    ("ten".into(), Some("63".into())),
+                    (PROJECT_TESTS.into(), Some("ok".into()))
+                ]),
+                "{from} -> {to}"
+            );
+        }
     });
 }
 

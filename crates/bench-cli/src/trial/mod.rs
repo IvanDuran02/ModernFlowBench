@@ -926,4 +926,6 @@ impl Talk<'_> {
 #[cfg(test)]
 mod lab;
 #[cfg(test)]
+mod pilot;
+#[cfg(test)]
 mod tests;

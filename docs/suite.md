@@ -248,4 +248,4 @@ The lab needs user systemd with cgroup limits, Bubblewrap, user namespaces and G
 cargo test --locked -p modernflowbench --lib suite::lab -- --ignored
 ```
 
-All four lab tests passed on Arch Linux with GCC 16.2.1, Bubblewrap 0.13.1 and systemd 263.
+All lab tests passed on Arch Linux with GCC 16.2.1, Bubblewrap 0.13.1 and systemd 263. On Ubuntu 26.04 all but the one that mounts folders [run daily](../CONTRIBUTING.md#linux-labs).

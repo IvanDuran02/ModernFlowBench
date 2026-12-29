@@ -976,11 +976,39 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "if: ${{ always() }}", "if: ${{ success() }}",
      "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "--verify-shards", "--help", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "toJSON(needs.shards)", "toJSON(needs)", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py",
+     "continue-on-error: true\n        run: python3 -I scripts/check-mutations.py", "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'verify_shards(json.loads(' 'os.environ["MUTATION_JOBS"]))',
+     "pass", "check-mutation-shards.py"),
+    ("cli", "verifier/sandbox.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("cli", "supervisor/lab.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("cli", "broker/tests.rs", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("repo", "scripts/lab/probe-codex.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "workflow_dispatch:", "pull_request:", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "refs/heads/main", "refs/heads/other", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "contents: read", "contents: write", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "actions/checkout@", "actions/checkout@v7 #", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "persist-credentials: false", "persist-credentials: true",
+     "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "RUSTUP_TOOLCHAIN: stable", "TOKEN: ${{ secrets.EXAMPLE }}",
+     "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "-ge 15", "-ge 14", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "bash scripts/lab/linux.sh", "true", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "set -euo pipefail", "set -eu", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "--release", "", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "[1-9][0-9]*", "[0-9]+", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "lab verifier::tests::", "", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "--skip suite::lab::a_mounted_folder_is_never_emptied", "--skip a_",
+     "check-linux-labs.py"),
 ]
 
 
 # M2.7. A changed conclusion, missing parent or second dispatch is never a replay.
 GRADING = [
+    ("core", "suite/grade.rs", 'Some(fetch(field(record, "verifier_digest"), object)?)', "None",
+     "replay_keeps_the_verifier_pin_from_before_the_loader_change"),
     ("core", "suite/cell.rs", "self.check_plan(plan)?;", "", "an_empty_run_cannot_close_another_plan"),
     ("cli", "verifier/services.py", r"HTTP/1\.0", "HTTP/1.0", "check-suite.py"),
     ("core", "suite/grade.rs", "let checked = suite.recheck(stamp, driver)?;", "let checked = suite.clone();",
@@ -1151,7 +1179,8 @@ def prepare(base):
     for folder in ["crates", "plan", "scripts", ".github"]:
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)
     for crate, test in [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"),
-                        ("core", "check-suite.py"), ("repo", "check-mutation-shards.py")]:
+                        ("core", "check-suite.py"), ("repo", "check-mutation-shards.py"),
+                        ("repo", "check-linux-labs.py")]:
         baseline = run(base, crate, test)
         if baseline.returncode:
             raise RuntimeError(baseline.stdout)

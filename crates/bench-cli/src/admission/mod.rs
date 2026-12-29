@@ -453,6 +453,7 @@ struct Reading {
     at: i64,
     revision: i64,
     free: Limits,
+    total: Limits,
     used: HashMap<i64, Limits>,
 }
 
@@ -473,13 +474,13 @@ impl Controller {
             if !self.inside(job) {
                 return Err(Error::Storage);
             }
-            used.insert(*number, self.computer.used(job));
+            used.insert(*number, self.computer.used(job)?);
         }
         #[cfg(test)]
         tests::during_measure(self);
-        let free = self.computer.available(&self.folder, &self.parent)?;
+        let (free, total) = self.computer.available(&self.folder, &self.parent)?;
         for (number, job) in jobs {
-            let after = self.computer.used(&job);
+            let after = self.computer.used(&job)?;
             let before = used.get_mut(&number).unwrap();
             before.ram_bytes = before.ram_bytes.min(after.ram_bytes);
             before.processes = before.processes.min(after.processes);
@@ -488,6 +489,7 @@ impl Controller {
             at,
             revision,
             free,
+            total,
             used,
         })
     }
@@ -676,9 +678,13 @@ impl Reading {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
             let margin = reserve.checked_add(growth).ok_or(Error::Storage)?;
-            let gone = cap.saturating_sub(free.saturating_sub(margin));
+            // Reconcile only our own consumption. Neither asynchronous samples
+            // nor an oversized child counter can raise an ancestor's limit.
+            let credit = held[i] - outstanding[i];
+            let supply = free.saturating_add(credit).min(self.total.fields()[i].1);
+            let gone = cap.saturating_sub(supply.saturating_sub(margin));
             let at = |percent: u128| u128::from(gone) * 100 >= u128::from(cap) * percent;
-            let level = if free < reserve || (old == 3 && at(90)) {
+            let level = if free < reserve || (old == 3 && free <= margin + cap / 10) {
                 emergency.get_or_insert(Error::Emergency(pool, margin + cap / 10 + 1 - free));
                 Pressure::Emergency
             } else if at(90) || (old >= 2 && at(80)) {
@@ -705,13 +711,13 @@ impl Reading {
                 .ok_or(Error::Storage)?
                 .saturating_sub(cap);
             let live = margin
-                .checked_add(outstanding[i])
+                .checked_add(held[i])
                 .and_then(|n| n.checked_add(extra))
                 .ok_or(Error::Storage)?
-                .saturating_sub(free);
+                .saturating_sub(supply);
             let short = ceiling.max(live);
             if !starting && level == Pressure::Pause {
-                refusal = Some(Error::Paused(pool, margin + cap / 5 + 1 - free));
+                refusal = Some(Error::Paused(pool, margin + cap / 5 + 1 - supply));
             } else if short > 0 {
                 refusal = Some(Error::Short(pool, short));
             }

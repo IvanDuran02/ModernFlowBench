@@ -24,11 +24,11 @@ Use one user, one stable machine ID, one host cgroup v2 hierarchy, one parent gr
 
 For each positive demand, add it to all active reservations and compare with the ceiling. Separately add it to emergency space, fixed growth and outstanding amounts and compare with live availability. Report the larger deficit in the first affected resource. Start already has a reservation, so it adds nothing. All five claims commit together.
 
-Outstanding means the claim less observed usage, with a floor of zero. For each started job, read active plus inactive anonymous pages in bytes and the current task count before and after measuring availability. Credit the smaller observation for each. Give no credit for unreadable usage. CPU and disk get no credit. Written files can therefore count twice until release. Samples cannot prevent changes between reads or replace hard quotas.
+Outstanding means the claim less observed usage, with a floor of zero. For each populated group, including one waiting to start, read active plus inactive anonymous pages in bytes and the current task count before and after measuring availability. Credit the smaller observation for each. Refuse unreadable usage. Credit at most the claim. Never raise available capacity above total host memory, task limits or any ancestor limit. CPU and disk get no credit. Written files can therefore count twice until release. Samples cannot prevent changes between reads or replace hard quotas.
 
 ## Pressure and recovery
 
-The [roadmap](roadmap/resources.md#enforcement-and-measurement) proposes per-attempt storage thresholds. For shared admission we apply those percentages to the share of each ceiling the computer can no longer supply. This leaves the last slot usable on a healthy computer. Subtract emergency space and growth from availability. Clamp the remainder to zero through the ceiling. The missing fraction of the ceiling determines the level.
+The [roadmap](roadmap/resources.md#enforcement-and-measurement) proposes per-attempt storage thresholds. For shared admission we apply those percentages to the share of each ceiling the computer can no longer supply. This leaves the last slot usable on a healthy computer. Add the same bounded usage credit before measuring lost capacity. Use raw free space for the emergency check and its recovery threshold. Subtract emergency space and growth from availability. Clamp the remainder to zero through the ceiling. The missing fraction of the ceiling determines the level.
 
 | Level | Enter | Leave |
 | --- | --- | --- |

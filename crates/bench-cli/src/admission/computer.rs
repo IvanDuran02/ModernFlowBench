@@ -45,7 +45,7 @@ fn parse_field(s: &str, key: &'static str) -> Result<u64> {
         .skip(1);
     let n = number(words.next().ok_or(Unmeasured(key))?, key)?;
     if lines.next().is_some()
-        || (key == "MemAvailable:" && words.next() != Some("kB"))
+        || (matches!(key, "MemAvailable:" | "MemTotal:") && words.next() != Some("kB"))
         || words.next().is_some()
     {
         return Err(Unmeasured(key));
@@ -76,7 +76,7 @@ fn limit(s: &str, name: &'static str) -> Result<u64> {
     }
 }
 
-fn constrain(path: &Path, free: &mut Limits) -> Result<()> {
+fn constrain(path: &Path, free: &mut Limits, total: &mut Limits) -> Result<()> {
     let get = |name: &'static str| read(&path.join(name), name);
     let controllers = get("cgroup.controllers")?;
     if controllers
@@ -91,6 +91,7 @@ fn constrain(path: &Path, free: &mut Limits) -> Result<()> {
             .min(limit(&get("memory.high")?, "memory.high")?);
         let current = number(&get("memory.current")?, "memory.current")?;
         let inactive = field(&path.join("memory.stat"), "inactive_file")?;
+        total.ram_bytes = total.ram_bytes.min(cap);
         free.ram_bytes = free
             .ram_bytes
             .min(cap.saturating_sub(current.saturating_sub(inactive)));
@@ -98,6 +99,7 @@ fn constrain(path: &Path, free: &mut Limits) -> Result<()> {
     if has("pids") {
         let cap = limit(&get("pids.max")?, "pids.max")?;
         let used = number(&get("pids.current")?, "pids.current")?;
+        total.processes = total.processes.min(cap);
         free.processes = free.processes.min(cap.saturating_sub(used));
     }
     if has("cpuset") {
@@ -184,7 +186,10 @@ impl Computer {
         }
     }
 
-    pub fn used(&self, job: &str) -> Limits {
+    pub fn used(&self, job: &str) -> Result<Limits> {
+        if !self.populated(job)? {
+            return Ok(Limits::default());
+        }
         let path = self.root.join("sys/fs/cgroup").join(&job[1..]);
         let stat = path.join("memory.stat");
         let memory = read(&stat, "memory.stat").and_then(|s| {
@@ -194,11 +199,11 @@ impl Computer {
         });
         let pids = read(&path.join("pids.current"), "pids.current")
             .and_then(|s| number(&s, "pids.current"));
-        Limits {
-            ram_bytes: memory.unwrap_or(0),
-            processes: pids.unwrap_or(0),
+        Ok(Limits {
+            ram_bytes: memory?,
+            processes: pids?,
             ..Limits::default()
-        }
+        })
     }
 
     fn space(&self, folder: &File) -> Result<(u64, u64)> {
@@ -211,7 +216,12 @@ impl Computer {
     }
 
     pub fn disk_space(dev: u64, stat: &rustix::fs::StatVfs) -> Result<(u64, u64)> {
-        if rustix::fs::major(dev) == 0 || stat.f_files == 0 || stat.f_frsize == 0 {
+        if rustix::fs::major(dev) == 0
+            || stat.f_files == 0
+            || stat.f_frsize == 0
+            || stat.f_favail > stat.f_files
+            || stat.f_bavail > stat.f_blocks
+        {
             return Err(Unmeasured("scratch"));
         }
         Ok((
@@ -222,7 +232,7 @@ impl Computer {
         ))
     }
 
-    pub fn available(&self, folder: &File, parent: &str) -> Result<Limits> {
+    pub fn available(&self, folder: &File, parent: &str) -> Result<(Limits, Limits)> {
         let proc = self.root.join("proc");
         let kernel =
             |name: &'static str| number(&read(&proc.join("sys/kernel").join(name), name)?, name);
@@ -237,22 +247,30 @@ impl Computer {
             return Err(Unmeasured("loadavg"));
         }
         let (scratch_bytes, files) = self.space(folder)?;
+        let processes = kernel("pid_max")?.min(kernel("threads-max")?);
+        let memory = read(&proc.join("meminfo"), "MemAvailable:")?;
+        let bytes = |key| {
+            parse_field(&memory, key)?
+                .checked_mul(1024)
+                .ok_or(Unmeasured(key))
+        };
         let mut free = Limits {
             cpu_millis: cpus(&self.root.join("sys/devices/system/cpu/online"), "online")?,
-            ram_bytes: field(&proc.join("meminfo"), "MemAvailable:")?
-                .checked_mul(1024)
-                .ok_or(Unmeasured("MemAvailable:"))?,
-            processes: kernel("pid_max")?
-                .min(kernel("threads-max")?)
-                .saturating_sub(tasks),
+            ram_bytes: bytes("MemAvailable:")?,
+            processes: processes.saturating_sub(tasks),
             scratch_bytes,
             files,
+        };
+        let mut total = Limits {
+            ram_bytes: bytes("MemTotal:")?,
+            processes,
+            ..free
         };
         let mut group = self.groups()?;
         for part in parent[1..].split('/') {
             group.push(part);
-            constrain(&group, &mut free)?;
+            constrain(&group, &mut free, &mut total)?;
         }
-        Ok(free)
+        Ok((free, total))
     }
 }

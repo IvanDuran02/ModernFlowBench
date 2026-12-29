@@ -32,7 +32,7 @@ fn files() -> Scratch {
     for (key, value) in [
         (BOOT, "00000000-0000-0000-0000-000000000001\n"),
         (MACHINE, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"),
-        ("proc/meminfo", "MemAvailable: 2 kB\n"),
+        ("proc/meminfo", "MemTotal: 4 kB\nMemAvailable: 2 kB\n"),
         ("proc/sys/kernel/pid_max", "2100"),
         ("proc/sys/kernel/threads-max", "2000"),
         ("proc/loadavg", "0.0 0.1 1.2 2/20 50"),
@@ -53,6 +53,8 @@ fn files() -> Scratch {
         ("pids.max", "max"),
         ("pids.current", "0"),
         ("one/cgroup.events", "populated 0"),
+        ("one/memory.stat", "active_anon 0\ninactive_anon 0"),
+        ("one/pids.current", "0"),
     ] {
         group(&dir.0, key, value)
     }
@@ -209,7 +211,7 @@ fn invalid_vectors_and_large_numbers() {
 fn ancestor_limits_and_bad_measurements() {
     let dir = setup();
     let a = open(&dir.0);
-    let free = || a.computer.available(&a.folder, PARENT);
+    let free = || a.computer.available(&a.folder, PARENT).map(|v| v.0);
     assert_eq!(
         free().unwrap(),
         Limits {
@@ -407,6 +409,12 @@ fn start_rechecks_headroom_and_requires_disjoint_populated_groups() {
     assert_eq!(a.prepare(other.attempt, JOB), Err(Group));
     a.prepare(other.attempt, "/user/jobs/two/child").unwrap();
     group(&dir.0, "two/child/cgroup.events", "populated 1");
+    group(
+        &dir.0,
+        "two/child/memory.stat",
+        "active_anon 0\ninactive_anon 0",
+    );
+    group(&dir.0, "two/child/pids.current", "0");
     a.start(other.attempt).unwrap();
     group(&dir.0, "two/cgroup.events", "populated 0");
     let third = claim(&dir.0, 3, 5);
@@ -480,8 +488,10 @@ fn running_usage_counts_once_and_only_up_to_the_claim() {
     a.reserve(&c).unwrap();
     waiting(&a, c.attempt);
     a.start(c.attempt).unwrap();
-    group(&dir.0, "memory.max", "65");
-    group(&dir.0, "pids.max", "65");
+    group(&dir.0, "memory.max", "115");
+    group(&dir.0, "memory.current", "50");
+    group(&dir.0, "pids.max", "115");
+    group(&dir.0, "pids.current", "50");
     let next = claim(&dir.0, 2, 41);
     assert_eq!(b.reserve(&next), Err(Short(RamBytes, 31)));
     usage(&dir.0, 20, 10, 29);
@@ -491,11 +501,46 @@ fn running_usage_counts_once_and_only_up_to_the_claim() {
     usage(&dir.0, 20, 11, 31);
     HOOK.set(Some(|a| usage(&a.dir, 2, 1, 0)));
     assert_eq!(b.reserve(&next), Err(Short(RamBytes, 28)));
-    HOOK.set(Some(|a| usage(&a.dir, 100, 100, 100)));
+    HOOK.set(Some(|a| usage(&a.dir, 25, 25, 50)));
     assert_eq!(b.reserve(&next), Err(Short(RamBytes, 28)));
     assert_eq!(b.reserve(&claim(&dir.0, 3, 51)), Err(Short(RamBytes, 1)));
     b.reserve(&next).unwrap();
     assert_eq!(b.reserve(&claim(&dir.0, 4, 20)), Err(Short(CpuMillis, 1)));
+}
+
+#[test]
+fn waiting_usage_cannot_inflate_capacity_or_hide_an_emergency() {
+    let dir = setup();
+    let a = open(&dir.0);
+    let c = claim(&dir.0, 1, 90);
+    let next = claim(&dir.0, 2, 10);
+    group(&dir.0, "memory.max", "115");
+    group(&dir.0, "pids.max", "115");
+    a.reserve(&c).unwrap();
+    waiting(&a, c.attempt);
+    group(&dir.0, "memory.current", "90");
+    group(&dir.0, "pids.current", "90");
+    usage(&dir.0, 60, 30, 90);
+    assert_eq!(a.start(c.attempt).unwrap()[1].1, Pressure::Normal);
+    let b = open(&dir.0);
+    b.reserve(&next).unwrap();
+    b.release(next.attempt).unwrap();
+    group(&dir.0, "memory.current", "106");
+    assert_eq!(
+        b.reserve(&claim(&dir.0, 3, 1)),
+        Err(Emergency(RamBytes, 17))
+    );
+    group(&dir.0, "memory.current", "0");
+    group(&dir.0, "pids.current", "0");
+    group(&dir.0, "memory.max", "110");
+    group(&dir.0, "pids.max", "110");
+    assert_eq!(b.reserve(&claim(&dir.0, 3, 10)), Err(Short(RamBytes, 5)));
+    group(&dir.0, "memory.max", "115");
+    assert_eq!(b.reserve(&claim(&dir.0, 3, 10)), Err(Short(Processes, 5)));
+    group(&dir.0, "one/pids.current", "bad");
+    assert_eq!(b.pressure(), Err(Unmeasured("pids.current")));
+    usage(&dir.0, u64::MAX, 1, 1);
+    assert_eq!(b.pressure(), Err(Unmeasured("anon")));
 }
 
 #[test]
@@ -912,6 +957,9 @@ fn disk_requires_a_device_and_an_inode_count() {
     stat.f_frsize = 4096;
     assert_eq!(Computer::disk_space(dev, &stat), Ok((28672, 11)));
     assert_eq!(Computer::disk_space(0, &stat), Err(Unmeasured("scratch")));
+    stat.f_favail = u64::MAX;
+    assert_eq!(Computer::disk_space(dev, &stat), Err(Unmeasured("scratch")));
+    stat.f_favail = 0;
     stat.f_files = 0;
     assert_eq!(Computer::disk_space(dev, &stat), Err(Unmeasured("scratch")));
 }

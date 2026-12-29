@@ -233,9 +233,9 @@ impl Components {
         Tree::new(files.collect())?;
         for (path, row) in &owners {
             let owner = &rows[*row];
-            let bytes = tree.files()[path].bytes();
+            let text = std::str::from_utf8(tree.files()[path].bytes()).unwrap_or("\0");
             let loaded = owner.custom() && owner.state == State::Available;
-            if loaded && !only_text(&String::from_utf8_lossy(bytes)) {
+            if loaded && (text.contains('\0') || !only_text(text)) {
                 return Err(Refusal::Component(
                     owner.component_id.to_string(),
                     "settings",

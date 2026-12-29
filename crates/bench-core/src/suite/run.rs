@@ -104,8 +104,8 @@ pub struct Report {
     pub detail: Option<String>,
     /// From the task to the end. `None` if nobody measured it.
     pub duration_ms: Option<u64>,
-    /// Inference requests that the broker got, in order. Its journal knows
-    /// which of them were sent.
+    /// Inference requests that were written down before the broker could get
+    /// them, in order. Its journal knows which of them were sent.
     pub operations: Vec<Sha>,
     pub answer: Option<String>,
     pub proof: Proof,
@@ -215,6 +215,7 @@ impl Locked {
 /// One execution of a locked plan.
 pub struct Run {
     setup: Setup,
+    plan_digest: String,
     /// Digest of the `run-setup-1` document.
     digest: String,
     record: String,
@@ -245,6 +246,7 @@ impl Run {
             "started_ms":setup.stamp.created_ms});
         Ok(Self {
             record: objects.record(&setup.stamp, run, &[plan_digest], &[&digest]),
+            plan_digest: plan_digest.to_owned(),
             setup,
             digest,
             objects,
@@ -281,10 +283,14 @@ impl Run {
     /// Derive the records of one trial. `left` has the files of the project
     /// after everything had stopped, and belongs to [`End::Collected`] only.
     pub fn record(&self, plan: &Locked, report: Report, left: Option<&Tree>) -> Result<Trial> {
+        if plan.draft().digest() != self.plan_digest {
+            return Err(Refusal::Mismatch);
+        }
         let cell = plan.schedule().get(report.cell);
         let cell = cell.ok_or(Refusal::Format("cell"))?;
         let collected = report.end == End::Collected;
-        if collected != left.is_some() || collected && report.answer.is_none() {
+        let endless = report.duration_ms.is_some_and(|ms| ms > strict::SAFE);
+        if collected != left.is_some() || collected && report.answer.is_none() || endless {
             return Err(Refusal::Format("report"));
         }
         let edit = left.map(|left| plan.judge(report.cell, left)).transpose()?;

@@ -166,6 +166,13 @@ fn a_report_has_to_be_consistent() {
         let limits = Refusal::Config("limits");
         assert_eq!(Run::new(&plan, setup).err(), Some(limits));
     }
+    for (ms, expected) in [((1 << 53) - 1, None), (1 << 53, wrong.clone())] {
+        let endless = Report {
+            duration_ms: Some(ms),
+            ..report(0)
+        };
+        assert_eq!(refused(endless, Some(&left)), expected);
+    }
     let missing = refused(report(plan.schedule().len()), Some(&left));
     assert_eq!(missing, Some(Refusal::Format("cell")));
 
@@ -238,6 +245,10 @@ fn a_trial_reopens_from_its_digests_alone() {
     let digest = two.digest().to_owned();
     let two = two.lock(&digest).unwrap();
     let foreign = Run::reopen(&two, run.digest(), get);
+    assert_eq!(foreign.err(), mismatch);
+    // A run cannot change its plan either, even if both have this place.
+    let left = after(&two, 0, &[]);
+    let foreign = run.record(&two, report(0), Some(&left));
     assert_eq!(foreign.err(), mismatch);
 }
 

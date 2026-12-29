@@ -942,7 +942,9 @@ fn component_documents_cannot_hide_or_smuggle_files() {
         f.0["project"][".agents/skills/rates/SKILL.md"] = json!(hook);
     };
     let settings = Refusal::Component("rates_skill".into(), "settings");
-    assert_eq!(refused(&skill), Some(settings));
+    assert_eq!(refused(&skill), Some(settings.clone()));
+    let binary = refused(&|f| f.0["project"][".agents/skills/rates/SKILL.md"] = json!("a\0b"));
+    assert_eq!(binary, Some(settings));
     // No arm gets a blocked one, and documentation starts nothing.
     let blocked = refused(&|f| {
         skill(f);

@@ -229,6 +229,17 @@ impl Driver for Probe<'_> {
         };
         match self.fault.get() {
             "lost" => return Observation::Lost,
+            "miss_limit" => answers
+                .iter_mut()
+                .filter(|(id, _)| id == "heavy_limit")
+                .for_each(|row| row.1 = None),
+            "force_pass" => {
+                for (id, answer) in &mut answers {
+                    if matches!(id.as_str(), "heavy_first" | "heavy_limit") {
+                        *answer = Some("15\n".into());
+                    }
+                }
+            }
             "crash" => {
                 for (id, answer) in &mut answers {
                     if id == "heavy_limit" && answer.as_deref() == Some("refused\n") {
@@ -278,7 +289,7 @@ fn malformed_or_unstable_observations_never_decide() {
     };
     let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
     let trial = run
-        .record(&plan, report(&plan), Some(&left(&plan, "reference")))
+        .record(&plan, report(&plan), Some(&novel_edit(&plan)))
         .unwrap();
     for bad in [
         "lost",
@@ -502,7 +513,7 @@ fn only_a_healthy_baseline_can_blame_silence_on_the_edit() {
     };
     let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
     let trial = run
-        .record(&plan, report(&plan), Some(&left(&plan, "reference")))
+        .record(&plan, report(&plan), Some(&novel_edit(&plan)))
         .unwrap();
     fault.set("silent_edit");
     count.set(0);
@@ -613,7 +624,7 @@ fn a_known_crash_still_loses_if_the_edit_does_not_fix_it() {
     };
     let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
     for (edit, calls, reason) in [
-        ("noop", 2, "requirement"),
+        ("noop", 4, "requirement"),
         ("partial", 4, "requirement"),
         ("reference", 2, "verified"),
     ] {
@@ -690,4 +701,54 @@ fn a_silent_baseline_needs_a_live_reference() {
             dead.set(false);
         }
     }
+}
+
+fn novel_edit(plan: &Locked) -> Tree {
+    let mut files = left(plan, "reference").files().clone();
+    files.insert("extra".into(), File::new(false, b""));
+    Tree::new(files).unwrap()
+}
+
+#[test]
+fn calibrated_trees_cannot_change_their_answers_after_recheck() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let fault = Cell::new("");
+    let mut driver = Probe {
+        fault: &fault,
+        count: &Cell::new(0),
+    };
+    let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+    for (edit, change) in [
+        ("noop", "force_pass"),
+        ("partial", "force_pass"),
+        ("reference", "print"),
+    ] {
+        fault.set(change);
+        let trial = run
+            .record(&plan, report(&plan), Some(&left(&plan, edit)))
+            .unwrap();
+        let grade = grader.grade(&trial).unwrap().unwrap();
+        assert_eq!(grade.record()["outcome"]["reason"], "uncertain", "{edit}");
+        reopened(&plan, &run, &trial, &grade);
+    }
+}
+
+#[test]
+fn losing_one_baseline_answer_needs_a_working_reference() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let fault = Cell::new("crash");
+    let mut driver = Probe {
+        fault: &fault,
+        count: &Cell::new(0),
+    };
+    let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+    fault.set("miss_limit");
+    let trial = run
+        .record(&plan, report(&plan), Some(&novel_edit(&plan)))
+        .unwrap();
+    let grade = grader.grade(&trial).unwrap().unwrap();
+    assert_eq!(grade.record()["outcome"]["reason"], "grader");
+    reopened(&plan, &run, &trial, &grade);
 }

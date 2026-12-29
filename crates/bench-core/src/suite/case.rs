@@ -276,7 +276,7 @@ impl Case {
         Shown {
             digest: seen.digest.clone(),
             lost: seen.what == Observation::Lost,
-            silent: matches!(&seen.what, Observation::Answers(rows) if rows.iter().all(|(_, answer)| answer.is_none())),
+            missing: matches!(&seen.what, Observation::Answers(rows) if rows.iter().any(|(_, answer)| answer.is_none())),
             failed: self.failed(&seen.what),
         }
     }
@@ -325,14 +325,17 @@ impl Case {
     pub(super) fn prove(&self, base: &Tree, session: &mut Session<'_>, seed: u64) -> Result<Proof> {
         let queries = self.queries();
         let mut runs = BTreeMap::new();
+        let mut calibrated = BTreeMap::new();
         let mut rows = Vec::new();
         for control in &self.controls {
             let tree = control.patch.apply(base)?;
             let mut run = || session.observe(base, &tree, &queries, seed);
             let seen = [self.shown(&run()?), self.shown(&run()?)];
+            let tree_digest = tree.digest();
+            calibrated.insert(tree_digest.to_owned(), seen[0].digest.clone());
             let evidence = session.objects.keep(&json!({"format":"control-evidence-1",
                 "candidate_id":self.id,"control_id":control.id,"seed":seed,
-                "driver_digest":session.identity,"tree_digest":tree.digest(),
+                "driver_digest":session.identity,"tree_digest":tree_digest,
                 "runs":[seen[0].digest,seen[1].digest]}));
             rows.push(
                 json!({"control_id":control.id,"observed":self.status(&seen),
@@ -342,7 +345,8 @@ impl Case {
         }
         Ok(Proof {
             reason: self.rejection(&runs),
-            silent: runs["noop"][0].silent,
+            calibrated,
+            missing: runs["noop"][0].missing,
             noop: runs["noop"][0].digest.clone(),
             reference: runs["reference"][0].digest.clone(),
             rows,
@@ -398,7 +402,7 @@ impl Case {
 struct Shown<'a> {
     digest: String,
     lost: bool,
-    silent: bool,
+    missing: bool,
     failed: Option<BTreeSet<&'a str>>,
 }
 /// Two runs of one control with the same seed.
@@ -409,7 +413,8 @@ pub(super) struct Proof {
     pub(super) rows: Vec<Value>,
     /// Why the case has to stay out. `None` makes it eligible.
     pub(super) reason: Option<&'static str>,
-    pub(super) silent: bool,
+    pub(super) calibrated: BTreeMap<String, String>,
+    pub(super) missing: bool,
     /// Digests of what the preflight has to see again.
     pub(super) noop: String,
     pub(super) reference: String,

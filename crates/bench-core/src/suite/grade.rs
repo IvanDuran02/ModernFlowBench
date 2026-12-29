@@ -95,6 +95,12 @@ impl<'a> Grader<'a> {
         &self.checked.env.identity
     }
 
+    /// Identity of the complete control transcript, including its stamp.
+    #[must_use]
+    pub fn recheck_digest(&self) -> &str {
+        self.checked.digest()
+    }
+
     /// A place that never started has no grade.
     pub fn grade(&mut self, trial: &Trial) -> Result<Option<Grade>> {
         bind(self.plan, self.run, trial)?;
@@ -142,6 +148,7 @@ fn bind(plan: &Locked, run: &Run, trial: &Trial) -> Result<()> {
 /// A frozen grade and the private objects it adds. Its attempt and any
 /// original grade stay in their own stores.
 pub struct Grade {
+    recheck: String,
     cell: CellRecord,
     digest: String,
     attempt: String,
@@ -151,6 +158,11 @@ pub struct Grade {
 }
 
 impl Grade {
+    #[must_use]
+    pub fn recheck_digest(&self) -> &str {
+        &self.recheck
+    }
+
     /// The corresponding cell and its manifest, derived on every replay.
     #[must_use]
     pub fn cell(&self) -> &CellRecord {
@@ -351,21 +363,14 @@ fn observe(
     let mut run = || -> Result<_> {
         let seen = session.observe(&suite.env.tree, tree, &queries, suite.seed)?;
         let missing = matches!(&seen.what, Observation::Answers(rows) if rows.iter().any(|(_, answer)| answer.is_none()));
-        if missing && entry.silent {
-            // No unchanged answer can show that output collection still
-            // works. Use the known-good reference from this recheck.
+        if missing && entry.missing {
+            // An incomplete baseline cannot demonstrate collection on
+            // every input. The reference must answer all of them.
             let reference = case.reference().apply(&suite.env.tree)?;
             healthy &= session.call(&reference, &queries, suite.seed)?.digest == entry.reference;
         } else if missing {
-            // A case may ask for a crash to be fixed. The corresponding
-            // missing baseline answer is expected. Require a live witness.
-            let base = if tree == &suite.env.tree {
-                &seen
-            } else {
-                &session.call(&suite.env.tree, &queries, suite.seed)?
-            };
-            healthy &= base.digest == entry.noop
-                && matches!(&base.what, Observation::Answers(rows) if rows.iter().any(|(_, answer)| answer.is_some()));
+            let base = session.call(&suite.env.tree, &queries, suite.seed)?;
+            healthy &= base.digest == entry.noop;
         }
         if seen.what == Observation::Broken {
             healthy &= session
@@ -377,10 +382,16 @@ fn observe(
     };
     let (first, second) = (run()?, run()?);
     let calls = session.calls;
+    // A repeated answer can still contradict the same request during
+    // calibration. This includes an edit that changed nothing.
+    let changed = entry
+        .calibrated
+        .get(tree.digest())
+        .is_some_and(|expected| *expected != first.digest);
     let decision =
         if !healthy || first.what == Observation::Lost || second.what == Observation::Lost {
             Decision::adjudicate("grader")
-        } else if first != second {
+        } else if first != second || changed {
             // Two complete but different results are not evidence that the
             // verifier failed. Retrying could select a lucky pass.
             Decision::adjudicate("uncertain")
@@ -466,6 +477,7 @@ fn derive(
     let digest = objects.record(&checked.env.stamp, record.clone(), &parents, &blobs);
     objects.readable()?;
     Ok(Grade {
+        recheck: checked.digest().into(),
         cell: CellRecord::graded(
             &checked.env.stamp,
             run,

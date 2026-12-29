@@ -92,6 +92,11 @@ fn every_end_has_one_adjudication() {
         let trial = run.record(&plan, row, files.as_ref()).unwrap();
         let grade = grader.grade(&trial).unwrap();
         if status == "unrun" {
+            let cells = run.cells(&plan, vec![]).unwrap();
+            assert_eq!(
+                cells[trial.report().cell].record()["attempt_ids"],
+                json!([])
+            );
             assert!(grade.is_none());
             continue;
         }

@@ -11,18 +11,28 @@ Use [shared admission](admission.md) to run independent plans concurrently. Call
 ## One trial
 
 1. **Ask for a turn.** `Runner::turn` names the next place in the schedule and a random attempt. It allows nothing yet.
-2. **Approve inference.** `Turn::scope` describes what has to be approved in the broker. The run fixes one inference budget for every arm. With inference disabled, workers run without approval and the first request ends the trial. Otherwise every turn needs a fresh approval matching that budget.
-3. **Start.** `Runner::run` records the attempt, prepares the sandbox and copies the files of the arm into it. The worker does not run yet.
-4. **Launch.** Check that the whole trial still fits. Record the launch, then give the worker its task. The record uses the place in the schedule.
+2. **Approve inference.** `Turn::scope` describes what has to be approved in the broker. The run fixes one inference budget for every arm. With inference disabled, workers run without approval and the first request ends the trial. Plans 1 and 2 need a fresh approval for each turn with inference. A [subscription plan](#running-a-declared-subscription) uses two approvals for the whole plan and a fresh lease for each turn.
+3. **Start.** `Runner::run` or `Runner::run_subscription` records the attempt, prepares the sandbox and copies the files of the arm into it. The worker does not run yet.
+4. **Launch.** Check that the whole trial still fits. Record the launch, then give the worker its task. After a crash this record is enough to count the place as used.
 5. **Talk.** The worker can ask for inference, one request after the other, until it gives an answer. Anything else ends the trial.
 6. **Stop.** The kernel kills every process of the sandbox at once, including those that left the session of the worker. This comes first, because the worker can change its files until then.
-7. **Capture.** Only a stopped sandbox gives access to its files. The coordinator counts generated output and compares the remaining files with the arm's starting files. It records the whole edit or none of it. At the end the approval is revoked.
+7. **Capture.** Only a stopped sandbox gives access to its files. The coordinator counts generated output and compares the remaining files with the arm's starting files. It records the whole edit or none of it. At the end the lease is revoked.
 
 Before recording the launch, the coordinator checks that the service, pool reservation, lease and login still allow the full plan time plus 40 seconds for shutdown and collection. If time is short, the end is `not_started` and the place stays free. Opening the sandbox can use up the first 20 seconds of the 60-second allowance. In that case the record says how long opening took.
 
-After the launch record the place is used even if the coordinator crashes before sending the task. A pooled worker waits up to ten seconds for a current pressure reading. The coordinator measures again if the pool was busy or a group disappeared during the reading. Cancellation, loss of consent or an emergency stops the wait. The same time check applies throughout. If time runs out now, the end is `interrupted`. When the coordinator stops the waiting sandbox before the worker starts, it records zero work time and zero paused time.
+After the launch record the place is used even if the coordinator crashes before sending the task. A pooled worker waits up to ten seconds for a current pressure reading. The coordinator measures again if the pool was busy or a group disappeared during the reading. Cancellation, loss of consent or an emergency stops the wait. The same time check applies throughout. If time runs out now, the end is `interrupted`. When the coordinator stops the waiting sandbox before the worker starts, it records zero work time and zero paused time. A provider pause before launch leaves the place free. After launch, a worker can finish its work. The coordinator observes the pause if the worker needs another call.
 
-The current runner and its database use each place once and in order. The [subscription journal](#subscription-run-journal) has a separate rule for a repeat after a provider limit.
+The code and database both enforce the locked order. Plans 1 and 2 use each place once. A subscription plan may allow one repeat after a provider limit.
+
+### Running a declared subscription
+
+The coordinator uses the [declared subscription route](broker.md#declared-subscriptions). Give each arm `Quota::calls(calls_per_attempt)` and the same pinned worker. Review the terms returned by `Runner::subscription(principal)`. The route binds the provider, account, destination and harness build to the plan. Its model controls digest binds the expected identity and effort, the settings digest and the initial repository state. The broker checks the matching session and both approvals before it issues a lease. The worker never receives them.
+
+Call `Runner::run_subscription` with the turn, broker, principal, synthetic provider script, cancellation flag and a function to announce waits. The callback receives the retry time in milliseconds on the Linux boot clock. A pause before launch consumes no place or attempt time. Once the worker starts, the coordinator counts the elapsed wait inside the deadline and records an `allowance_wait` in [private activity](roadmap/activity.md). It checks cancellation, consent and the window during the wait. Only a proven refusal or a proven unsent request allows another send, under a new operation ID. The allowance counts accepted calls and holds open calls against the cap.
+
+A terminal limit after handoff appears in the [trial](#subscription-trials). Show its detail and check the next turn. If the limit stopped the plan or the whole account, the next call returns `Error::Provider` before starting a worker. Show the message. Wait for a confirmed new window on the same account. Reopen the same broker and run, establish the matching session and ask for a turn again. The plan and its approvals survive a reset. A changed account or route needs a new plan and approvals. A displayed reset time alone grants nothing.
+
+A lost reply ends the attempt as `unsettled`. Recovery never sends an open operation or retries a launch just because a rate limit appears in the broker journal. Only the coordinator's committed result can grant a repeat. Closing a run leaves untouched places `unrun`.
 
 ## What a worker has
 
@@ -49,9 +59,9 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | `unsettled` | A request may have used allowance, and no receipt came back, also if the time was over by then. [Reconcile it](broker.md) before the allowance is free again. | `uncertain` |
 | `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The worker gave no answer, and for a second or more nobody listened to it, because the computer slept, the coordinator was paused or another program blocked a journal. The time of a provider does not count as that. It ended by a signal, and nobody knows who sent it. Nobody could tell whether the kernel killed something for lack of memory. Its status was 126 or 127, which can mean that it never started, for example because its interpreter is not in `/usr`. A reply contained a grader marker, or a message from the worker that is not its answer, also one that was too long or not finished. The approval ended early, the broker failed before it sent a request, or the provider returned a text that the protocol cannot carry. The `detail` of the record says which it was, except after a lost coordinator. | `uncertain` |
 | `cancelled` | The coordinator saw a cancellation after launch or at its final check after stopping the worker. An unsettled dispatch still counts as `unsettled`. | `cancelled` |
-| `not_started` | The worker never got its task. The place stays free, and the next turn gets it. | `cancelled` |
+| `not_started` | No launch was recorded. The place stays free for the next turn. | `cancelled` |
 
-The phase is `failed` only if the evidence points to the worker. A worker can cause some of the uncertain ends itself, for example with a signal to itself. Many of them in one arm are therefore a finding of their own, and no reason to leave those trials out.
+A `failed` phase normally points to the worker. A subscription timeout after a measured provider wait keeps that phase and receives [the grade `invalid/infra`](grading.md#how-a-verdict-is-reached). A worker can cause some of the uncertain ends itself, for example with a signal to itself. Many of them in one arm are therefore a finding of their own, and no reason to leave those trials out.
 
 **Incomplete messages.** Before recording a worker failure, the coordinator checks the unfinished message for literal grader markers. After stopping the sandbox it also checks up to another 524,288 bytes queued in the socket, including markers split across the two buffers. It cannot detect bytes beyond this bound or bytes the worker never wrote.
 
@@ -124,11 +134,11 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 
 `Runner::run` refuses a lease for anything else, and a route that is billed per use, because a plan cannot limit money yet. The lease and the login must cover the plan timeout plus 60 seconds when checked before preparation. The coordinator checks the remaining time again during handoff. Every turn must match the saved request count, total units and per-request cap, even after reopening. A mismatch leaves the place free. The coordinator checks consent while reading and writing, before and after the provider callback and after stopping the worker. If approval ends early, the result cannot be graded.
 
-A temporary throttle that arrives while preparing or launching a worker leaves its existing approval in force. The broker still blocks new requests while the throttle lasts. The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
+On plans 1 and 2 a temporary throttle during preparation leaves the worker’s existing approval in force. The broker still blocks new requests while the throttle lasts. The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
 
 The trial clock runs while the script prepares a simulated response and again while the broker waits for the provider. The second wait starts after handoff, once the broker has released its lock. It ends when the reply returns, before the broker takes the lock to record the receipt. The coordinator keeps checking the clock during both waits so a slow provider alone never counts as a pause.
 
-Other trials can cancel or time out during either wait. This trial checks its own cancellation and deadline when each wait ends, before passing anything on. The worker can go on for at most about one minute after the deadline, but nothing it does then counts. Interrupting the provider itself is still open for M3.4.
+Other trials can cancel or time out during either wait. This trial checks its own cancellation and deadline when each wait ends, before passing anything on. The worker can go on for at most about one minute after the deadline, but nothing it does then counts. The synthetic callback runs to completion. A live transport will need its own cancellation support.
 
 ## When something is refused
 
@@ -142,13 +152,15 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 | `Space` | Free at least 128 MiB where the run is stored. |
 | `Sandbox` | This computer cannot start a sandbox, so this place is still free. A text with `needs` names what is [missing](#requirements). `needs a user session` means that the service manager of the user does not answer. Log in as that user, or run `loginctl enable-linger`. `did not start` can mean that user namespaces are forbidden, or that the memory limit is too low. If opening a run gives this, the last attempt has no result yet. It gets one as soon as opening works again. |
 | `Stuck` | Look at the named service with `systemctl --user status`. End it, then open the run again. |
-| `Unrevoked` | The broker could not end the approval, or has never issued it. Check that it is the right broker, and check its folder and disk. The approval still ends when it expires, when the user signs out of the broker, or when the broker is closed and opened again. The last two end every other approval as well. Until then its allowance is not free. The trial is recorded, unless this contains another error. |
+| `Provider` | No worker started. Show the plan or window stop message. The remaining places stay open. |
+| `Cancelled` | The user cancelled before lease issue. The turn stays open. |
+| `Unrevoked` | The broker could not end the lease, or has never issued it. Check that it is the right broker, and check its folder and disk. The lease still ends when it expires, when the user signs out of the broker, or when the broker is closed and opened again. The last two end every other lease as well. Plan approvals survive. Until then its allowance is not free. The trial is recorded, unless this contains another error. |
 | `Stale` | Another attempt took this place, or the turn belongs to another run. Ask for a new turn. |
-| `Scope` | The approval belongs to another attempt, plan, worker or broker, has ended or is paused, or the route costs money. Or it was already used for a request, or one request may use more than was approved or than the provider can enforce. Match the inference settings of the run and approve this turn with enough time on both the lease and the login. |
+| `Scope` | The approval belongs to another attempt, plan, worker or broker, has ended or is paused, or the route costs money. Or it was already used for a request, or one request may use more than was approved or than the provider can enforce. Match the inference settings and approvals of the run. Allow enough time on both the lease and the login. On a subscription plan, confirm the principal and account are unchanged. |
 
 ## Private formats
 
-**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. The private subscription setup, trial and journal below remain open to corrections until the subscription runner merges in M3.4b part 2b. Earlier records keep their original bytes and digests.
+**All fields are private.** A changed field in a fixed format needs a new format name. This includes the subscription setup, trial and journal below. Earlier records keep their original bytes and digests.
 
 The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting.
 
@@ -182,7 +194,7 @@ The conventions are those of the [suite formats](suite.md#private-formats), and 
 
 ### Subscription trials
 
-The core and the [independent example](../scripts/check-suite.py) exercise these records offline. The current runner cannot start a subscription plan or write the new journal.
+The [runner tests](../crates/bench-cli/src/trial/tests/subscriptions.rs) and the [independent example](../scripts/check-suite.py) exercise these records offline.
 
 Only a `locked-plan-3` can use `run-setup-3` and `trial-3`. The setup keeps the fields above. Its worker digest must equal the pinned build, `requests` and `units` both equal the plan's call limit and `units_per_request` is 1. The trial keeps the fields of `trial-2` except `operations`, which the ordered call rows replace.
 
@@ -202,7 +214,7 @@ A measurement has a `value` and a `reason`. Exactly one is null. A missing value
 
 Sum each token field over accepted and uncertain calls. Refused and unsent calls contribute zero. An attempt with no calls used zero tokens. If just some values are known, the total is unknown with reason `partial`. If none are known, use the shared reason, or `missing` when the reasons differ. Keep the individual reasons on the calls.
 
-The journal has room for four sends per allowed call plus 4,096 extra rows per attempt, at most 44,096 rows. A peer can pause the broker after the coordinator writes an operation and before it sends anything. These unsent operations take rows without consuming calls or resetting the refusal count. For example, a one-call attempt can record an unsent operation, three refusals and an accepted call. Before writing another operation, check `Subscription::operation_limit()`. If the record is full, stop with `interrupted`, preserve the rows and leave `provider_limit` null. This is an infrastructure interruption with no repeat.
+The journal has room for four sends per allowed call plus 4,096 extra rows per attempt, at most 44,096 rows. A peer can pause the broker after the coordinator writes an operation and before it sends anything. These unsent operations take rows without consuming calls or resetting the refusal count. For example, a one-call attempt can record an unsent operation, three refusals and an accepted call. Before writing another operation, check `Subscription::operation_limit()`. If the record is full, stop with `interrupted`, preserve the rows and leave `provider_limit` null. The grade is `invalid/uncertain` with no repeat.
 
 For example, a confirmed exhausted allowance ends an attempt with `end=interrupted` and `provider_limit=allowance`. It receives `invalid/infra` and can qualify for the one planned repeat. A worker that waits 1,000 ms for the provider, resumes and then misses the deadline has `end=timeout`, `allowance_wait_ms.value=1000` and a null `provider_limit`. It also receives `invalid/infra`, without a repeat. A timeout with no provider wait remains a loss.
 

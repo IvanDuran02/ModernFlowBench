@@ -1424,3 +1424,17 @@ fn a_cancelled_controller_settles_the_refusal_without_stopping_the_plan() {
     at(&b, 15_000);
     b.reserve_subscription(p, id(22)).unwrap();
 }
+
+#[test]
+fn a_pause_cannot_land_between_the_last_check_and_the_launch_record() {
+    let (_dir, b, lease) = start_plan(plan());
+    let held = b.record_launch(&lease, || b.0.try_lock().is_err()).unwrap();
+    assert!(held);
+    assert!(b.0.try_lock().is_ok());
+    b.end_window(lease.scope().route, lease.window(), None)
+        .unwrap();
+    assert_eq!(
+        b.record_launch(&lease, || panic!()),
+        Err(Error::Allowance(None))
+    );
+}

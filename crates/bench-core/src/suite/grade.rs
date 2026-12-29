@@ -48,11 +48,6 @@ impl Locked {
     /// Require a decidable suite before a new dispatch. Older runs can
     /// still reopen to record the end of an outstanding lease.
     pub fn check_controls(&self) -> Result<()> {
-        // The current runner only knows the original lease and journal.
-        // Keep subscription examples and replay separate from dispatch.
-        if self.subscription().is_some() {
-            return Err(Refusal::Config("subscription runner"));
-        }
         let suite = &self.draft().suite;
         suite.check_controls(suite)
     }

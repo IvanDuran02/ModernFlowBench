@@ -207,10 +207,12 @@ fn latest_start(
         );
     }
     if let Some(a) = approval {
-        let covered = a
-            .broker
-            .handoff_deadline(&a.lease, a.request_cap)
-            .map_err(|error| (End::Interrupted, format!("{error:?}")))?;
+        let covered = if a.lease.declared() {
+            a.broker.subscription_deadline(&a.lease)
+        } else {
+            a.broker.handoff_deadline(&a.lease, a.request_cap)
+        }
+        .map_err(|error| (End::Interrupted, format!("{error:?}")))?;
         end = end.min(covered);
     }
     Ok(end - 1000 * seconds as i64 - CLEANUP_MS)
@@ -511,6 +513,10 @@ mod tests {
             deadline: 10,
             cancel: &AtomicBool::new(false),
             watch: Watch::scripted(&[(10, 10)]),
+            timing: Default::default(),
+            on_wait: &mut |_| {},
+            remaining: 0,
+            operations: 0,
             recorder: None,
         };
         assert_eq!(talk.run(b"task\n", None).unwrap_err().0, End::Interrupted);

@@ -307,6 +307,14 @@ struct State {
     time: Option<i64>,
 }
 impl State {
+    fn lease_status(&self, lease: &Lease, cap: i64, allow_throttle: bool) -> Result<()> {
+        if Some(lease.login) != self.login {
+            return Err(Error::Revoked);
+        }
+        self.check(lease.terms, cap, lease.subscription.is_some())?;
+        self.store.validate_lease(lease, self.now(), allow_throttle)
+    }
+
     fn validate_active(&self, lease: &Lease, cap: i64) -> Result<()> {
         if Some(lease.login) != self.login {
             return Err(Error::Revoked);
@@ -503,11 +511,7 @@ impl Broker {
         allow_throttle: bool,
     ) -> Result<MutexGuard<'_, State>> {
         let s = self.state()?;
-        if Some(lease.login) != s.login {
-            return Err(Error::Revoked);
-        }
-        s.check(lease.terms, cap, lease.subscription.is_some())?;
-        s.store.validate_lease(lease, s.now(), allow_throttle)?;
+        s.lease_status(lease, cap, allow_throttle)?;
         Ok(s)
     }
 

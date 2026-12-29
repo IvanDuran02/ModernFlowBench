@@ -28,6 +28,10 @@ pub(super) struct Grant {
 }
 
 impl Lease {
+    pub(crate) fn declared(&self) -> bool {
+        self.subscription.is_some()
+    }
+
     /// Only the trusted runner sets this, at handoff before the first write.
     /// For direct broker calls the attempt starts when the lease is reserved.
     pub(crate) fn begin_attempt(&mut self, began: i64) {
@@ -182,6 +186,39 @@ impl Broker {
             settle_by_boot_ms: deadline,
         };
         s.store.reserve(t, now, login, Some(grant))
+    }
+
+    /// Consent and login must cover handoff. The controller checks the
+    /// window separately before launch and again at each dispatch.
+    pub(crate) fn subscription_deadline(&self, lease: &Lease) -> Result<i64> {
+        if lease.subscription.is_none() {
+            return Err(Error::Denied);
+        }
+        let s = self.state()?;
+        s.validate_active(lease, 1)?;
+        s.store.unused(lease)?;
+        let login = s.session.ok_or(Error::Denied)?.expires_boot_ms;
+        if login < lease.terms.deadline_boot_ms {
+            return Err(Error::Expired);
+        }
+        Ok(lease.terms.deadline_boot_ms)
+    }
+
+    /// Order the launch record against peer pauses and window stops. The
+    /// caller writes only the launch row here and never calls back into us.
+    pub(crate) fn record_launch<T>(&self, lease: &Lease, record: impl FnOnce() -> T) -> Result<T> {
+        let _ready = self.valid_lease(lease, 1, false)?;
+        Ok(record())
+    }
+
+    /// Check a peer's pause against the live worker's deadline before
+    /// preparing a reply. The final dispatch repeats this under the lock.
+    pub(crate) fn subscription_ready(&self, lease: &Lease) -> Result<()> {
+        let s = self.state()?;
+        let status = s.lease_status(lease, 1, false);
+        let now = s.now();
+        lease.in_time(now)?;
+        s.store.dispatch_status(lease, now, status)
     }
 
     /// Trusted observation before launch or between calls. Accepted replies

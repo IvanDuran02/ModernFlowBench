@@ -220,7 +220,7 @@ The folder that `Leftovers` names can hold files that are still needed. Do not d
 
 **All fields are private.** None may appear in a report, telemetry or publication. A worker may see its prompt and the files of its own arm, nothing else. Changing a field in a fixed format requires a new format name.
 
-`locked-plan-2` is fixed. The private [subscription formats](#subscription-plans) remain open to corrections until the subscription runner merges in M3.4b part 2b. Readers still check earlier plans under their original rules and digests. See also the [trial format](trials.md#private-formats).
+Both `locked-plan-2` and the [subscription formats](#subscription-plans) are fixed. Readers still check earlier plans under their original rules and digests. See also the [trial format](trials.md#private-formats).
 
 Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1. Digests are lowercase SHA-256 over those bytes. For a tree without links the digest covers a map from the SHA-256 of each path to `<0 or 1 for executable> <SHA-256 of contents>`. With links the digest covers the `tree-2` object. The snapshot, exclusions and context index of the frozen inventory use the [formats of discovery](preflight.md). The frozen recipe digest covers the `recipe` map below.
 
@@ -260,7 +260,7 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 
 ### Subscription plans
 
-The core can lock a subscription plan, replay it and derive results from synthetic examples. The current runner refuses these plans with `Config("subscription runner")` before creating a run or handing a worker its task. The runner still uses its original approvals and journal.
+The [subscription runner](trials.md#running-a-declared-subscription) uses a synthetic provider and scripted worker. The core can replay the plan and derive results from its records.
 
 A subscription needs a new proposal and confirmation. Every field below is private. No declaration or stored object authorizes disclosure or a call. Review the [billing warning](roadmap/providers.md#metering-and-limits), including possible paid overage, before granting either permission. Keep sign-in details out of the plan.
 

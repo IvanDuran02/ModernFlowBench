@@ -512,6 +512,10 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         received: Vec::new(),
         deadline: boot_ms() + 30_000,
         cancel: &cancel,
+        timing: Default::default(),
+        on_wait: &mut |_| {},
+        remaining: 0,
+        operations: 0,
         recorder: None,
         watch: Watch::new(Reading::now()),
     };

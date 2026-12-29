@@ -20,7 +20,7 @@ fn stored(plan: &Locked, n: u64) -> Scratch {
     let mut setup = setup();
     setup.stamp = stamp(n);
     let run = Run::new(plan, setup).unwrap();
-    let _lock = journal::install(&dir.0, run.digest(), run.objects()).unwrap();
+    let _lock = journal::install(&dir.0, run.digest(), run.objects(), None).unwrap();
     let mut db = journal::open(&dir.0).unwrap();
     for (i, end) in [
         (0_usize, End::NotStarted),
@@ -66,7 +66,7 @@ fn stored(plan: &Locked, n: u64) -> Scratch {
             Tree::new(files).unwrap()
         });
         let trial = run.record(plan, report, left.as_ref()).unwrap();
-        journal::finish(&mut db, &trial, None).unwrap();
+        journal::finish(&mut db, &trial, None, None).unwrap();
     }
     dir
 }

@@ -61,7 +61,7 @@ impl<'p> Grades<'p> {
     /// the grade journal on first use, in the same private folder.
     pub fn open(dir: &Path, plan: &'p Locked) -> Result<Self> {
         let lock = storage::lock(dir)?;
-        let db = journal::open(dir)?;
+        let db = journal::open_for(dir, plan)?;
         let run = Run::reopen(plan, &journal::setup(&db)?, |id| journal::object(&db, id))?;
         let store = Self {
             dir: dir.into(),
@@ -101,7 +101,7 @@ impl<'p> Grades<'p> {
         if !storage::is_at(self.lock.folder(), &self.dir) {
             return Err(Error::Storage);
         }
-        let db = journal::open(&self.dir)?;
+        let db = journal::open_for(&self.dir, self.plan)?;
         if journal::setup(&db)? != self.run.digest() {
             return Err(Refusal::Mismatch.into());
         }
@@ -153,6 +153,10 @@ impl<'p> Grades<'p> {
             receipt.capture.as_deref(),
             |id| journal::object(&db, id),
         )?;
+        if trial.provider().is_some() {
+            journal::provider::verify(&db, &trial)?;
+            return Ok(trial);
+        }
         let report = trial.report();
         let sql = "SELECT 1 FROM result JOIN lease USING(attempt)
             WHERE record=? AND capture IS ? AND attempt=? AND cell=?

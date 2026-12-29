@@ -286,9 +286,19 @@ impl Store {
     }
 
     pub(super) fn dispatch(&mut self, lease: &Lease, request: Request, now: i64) -> Result<()> {
+        let status = self.try_dispatch(lease, request, now);
+        self.dispatch_status(lease, now, status)
+    }
+
+    pub(super) fn dispatch_status(
+        &self,
+        lease: &Lease,
+        now: i64,
+        status: Result<()>,
+    ) -> Result<()> {
         // A peer's pause can outlast this attempt even when it leaves
         // time for the peer. The unsent operation has been rolled back.
-        match (self.try_dispatch(lease, request, now), lease.subscription) {
+        match (status, lease.subscription) {
             (Err(Error::Throttled(until)), Some(grant)) if until >= grant.deadline => {
                 if until.saturating_sub(now) >= grant.timeout_ms {
                     return Err(subscription::stop_plan(&self.db, lease)?);

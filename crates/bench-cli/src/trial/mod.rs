@@ -10,6 +10,7 @@ mod journal;
 mod pooled;
 mod recording;
 mod sandbox;
+mod subscription;
 mod watch;
 mod wire;
 
@@ -72,6 +73,13 @@ pub enum Error {
     /// The broker could not end the approval. The trial is recorded, unless
     /// this names another error.
     Unrevoked(Option<Box<Error>>),
+    /// A new attempt was cancelled before reservation.
+    Cancelled,
+    /// No new task may start in this provider window.
+    Provider {
+        reason: broker::Error,
+        message: String,
+    },
     /// Another attempt took this turn.
     Stale,
     /// This permission belongs to something else or has ended, or the plan
@@ -111,6 +119,7 @@ pub struct Turn {
     cell: usize,
     place: Cell,
     attempt: Namespace,
+    retry_of: Option<Namespace>,
     /// Digest of the setup, because another run can have the same plan.
     run: String,
     plan: Id,
@@ -234,7 +243,12 @@ impl<'p> Runner<'p> {
             io::ErrorKind::AlreadyExists => Error::Exists,
             _ => Error::Storage,
         })?;
-        let lock = journal::install(dir, run.digest(), &objects);
+        let lock = journal::install(
+            dir,
+            run.digest(),
+            &objects,
+            plan.subscription().map(|r| r.max_retries),
+        );
         Ok(Self {
             lock: lock.inspect_err(|_| journal::discard(dir))?,
             dir: dir.into(),
@@ -249,7 +263,7 @@ impl<'p> Runner<'p> {
 
     fn open_on(host: Box<dyn Host>, dir: &Path, plan: &'p Locked) -> Result<Self> {
         let lock = lock(dir)?;
-        let db = journal::open(dir)?;
+        let db = journal::open_for(dir, plan)?;
         let object = |id: &str| journal::object(&db, id);
         let run = Run::reopen(plan, &journal::setup(&db)?, object)?;
         grading::require_open(dir, &run)?;
@@ -279,7 +293,7 @@ impl<'p> Runner<'p> {
         if !is_at(self.lock.folder(), &self.dir) {
             return Err(Error::Storage);
         }
-        let db = journal::open(&self.dir)?;
+        let db = journal::open_for(&self.dir, self.plan)?;
         // A file of another run can have the same name.
         if journal::setup(&db)? != self.run.digest() {
             return Err(Refusal::Mismatch.into());
@@ -289,18 +303,45 @@ impl<'p> Runner<'p> {
 
     /// The next place in the schedule, or `None` after the last one.
     pub fn turn(&self) -> Result<Option<Turn>> {
-        let cell = journal::launched(&self.database()?)?;
+        let cell = self.next(&self.database()?)?;
         let mut nonce = [0; 16];
         File::open("/dev/urandom")?.read_exact(&mut nonce)?;
         let attempt = format!("{:032x}", u128::from_be_bytes(nonce));
         Ok(self.at(cell, attempt.try_into().map_err(Refusal::from)?))
     }
-    fn at(&self, cell: usize, attempt: Namespace) -> Option<Turn> {
+    fn next(&self, db: &Connection) -> Result<(usize, Option<Namespace>)> {
+        if self.plan.subscription().is_none() {
+            return Ok((journal::launched(db)?, None));
+        }
+        let (cell, previous) = journal::provider::next(db)?;
+        if let Some(id) = &previous {
+            let prior: String =
+                db.query_row("SELECT record FROM result WHERE attempt=?", [&**id], |r| {
+                    r.get(0)
+                })?;
+            let trial = self
+                .run
+                .trial(self.plan, &prior, None, |id| journal::object(db, id))?;
+            journal::provider::verify(db, &trial)?;
+            if trial.report().cell != cell
+                || &trial.report().attempt != id
+                || trial
+                    .provider()
+                    .is_none_or(|p| p.provider_limit.is_none() || p.retry_of.is_some())
+            {
+                return Err(Refusal::Mismatch.into());
+            }
+        }
+        Ok((cell, previous))
+    }
+
+    fn at(&self, (cell, retry_of): (usize, Option<Namespace>), attempt: Namespace) -> Option<Turn> {
         let plan = self.plan.draft().digest();
         let worker = &self.run.setup().worker_digest;
         Some(Turn {
             cell,
             place: self.plan.schedule().get(cell)?.clone(),
+            retry_of,
             attempt,
             run: self.run.digest().to_owned(),
             plan: Id::bind(("plan", plan)),
@@ -335,7 +376,9 @@ impl<'p> Runner<'p> {
         let db = self.database()?;
         let object = |id: &str| journal::object(&db, id);
         let (attempt, capture) = (&receipt.attempt, receipt.capture.as_deref());
-        Ok(self.run.trial(self.plan, attempt, capture, object)?)
+        let trial = self.run.trial(self.plan, attempt, capture, object)?;
+        journal::provider::verify(&db, &trial)?;
+        Ok(trial)
     }
 
     /// Run one worker to its end. After most errors it either never started, or
@@ -345,10 +388,23 @@ impl<'p> Runner<'p> {
     pub fn run(
         &mut self,
         turn: Turn,
-        mut inference: Option<Inference<'_>>,
+        inference: Option<Inference<'_>>,
         cancel: &AtomicBool,
     ) -> Result<Trial> {
-        let mut result = self.carry_out(&turn, inference.as_mut(), cancel);
+        if self.plan.subscription().is_some() {
+            return Err(Error::Scope);
+        }
+        self.run_with(turn, inference, cancel, &mut |_| {})
+    }
+
+    fn run_with(
+        &mut self,
+        turn: Turn,
+        mut inference: Option<Inference<'_>>,
+        cancel: &AtomicBool,
+        on_wait: &mut dyn FnMut(i64),
+    ) -> Result<Trial> {
+        let mut result = self.carry_out(&turn, inference.as_mut(), cancel, on_wait);
         if let Some(pool) = self.host.pool()
             && let Err(error) = pool.release()
         {
@@ -368,13 +424,14 @@ impl<'p> Runner<'p> {
         turn: &Turn,
         mut inference: Option<&mut Inference<'_>>,
         cancel: &AtomicBool,
+        on_wait: &mut dyn FnMut(i64),
     ) -> Result<Trial> {
         self.recover()?;
         self.plan.check_controls()?;
         clean(self.plan, &self.worker)?;
         let db = self.database()?;
         // A turn of another run can have the same number.
-        let next = self.at(journal::launched(&db)?, turn.attempt.clone());
+        let next = self.at(self.next(&db)?, turn.attempt.clone());
         if next.as_ref() != Some(turn) {
             return Err(Error::Stale);
         }
@@ -393,11 +450,18 @@ impl<'p> Runner<'p> {
                 return Err(Error::Scope);
             }
             let (lease, cap) = (&inference.lease, inference.request_cap);
-            let valid = inference.broker.validate_new_lease(lease, cap, through);
-            valid.map_err(|error| match error {
-                broker::Error::Storage => Error::Storage,
-                _ => Error::Scope,
-            })?;
+            if self.plan.subscription().is_some() {
+                inference
+                    .broker
+                    .subscription_deadline(lease)
+                    .map_err(|error| self.provider_stop(error, turn))?;
+            } else {
+                let valid = inference.broker.validate_new_lease(lease, cap, through);
+                valid.map_err(|error| match error {
+                    broker::Error::Storage => Error::Storage,
+                    _ => Error::Scope,
+                })?;
+            }
         }
         let space = rustix::fs::fstatvfs(self.lock.folder()).map_err(io::Error::from)?;
         if space.f_bavail.saturating_mul(space.f_frsize) < 2 * MAX_BYTES as u64 {
@@ -428,7 +492,12 @@ impl<'p> Runner<'p> {
         if let Some(pool) = pool {
             pool.reserve(turn, &setup.limits, seconds + GRACE_SECONDS)?;
         }
-        journal::lease(&db, &turn.attempt, turn.cell, &boot()?)?;
+        if self.plan.subscription().is_some() {
+            let window = inference.as_ref().ok_or(Error::Scope)?.lease.window();
+            journal::provider::lease(&db, turn, &boot()?, &window.hex())?;
+        } else {
+            journal::lease(&db, &turn.attempt, turn.cell, &boot()?)?;
+        }
         self.point("leased")?;
         let name = service(&turn.attempt);
         let opening = boot_ms();
@@ -474,7 +543,26 @@ impl<'p> Runner<'p> {
             report.detail = Some(detail);
             return self.finish(report, None, None);
         }
-        journal::launch(&db, &turn.attempt)?;
+        // A pause during preparation leaves this place free. After launch
+        // it blocks only new sends, including the very first one.
+        if let Some(a) = inference.as_deref()
+            && a.lease.declared()
+        {
+            let record = || journal::launch(&db, &turn.attempt);
+            match a.broker.record_launch(&a.lease, record) {
+                Ok(written) => written?,
+                Err(reason) => {
+                    report.proof = room.stop(None)?.proof;
+                    report.detail = Some(subscription::notice(
+                        reason,
+                        self.plan.schedule().len() - turn.cell,
+                    ));
+                    return self.finish(report, None, None);
+                }
+            }
+        } else {
+            journal::launch(&db, &turn.attempt)?;
+        }
         self.point("launched")?;
 
         let start_time =
@@ -482,14 +570,18 @@ impl<'p> Runner<'p> {
                 Ok(start) => start,
                 Err((end, detail)) => {
                     let stopped = room.stop(None)?;
-                    report.end = end;
                     report.detail = Some(detail);
                     report.proof = stopped.proof;
+                    report.end = end;
                     // The coordinator was present but the worker never started.
                     report.duration_ms = Some(0);
                     report.paused_ms = Some(0);
                     (report.exit_code, report.oom_kills) = (stopped.exit_code, stopped.oom_kills);
-                    return self.finish(report, None, None);
+                    let timing = journal::provider::Timing {
+                        stopped_ms: Some(stopped.at),
+                        ..Default::default()
+                    };
+                    return self.finish_timed(report, None, None, timing);
                 }
             };
         // Activity, the watch and the deadline share one origin. Waiting
@@ -515,13 +607,27 @@ impl<'p> Runner<'p> {
             deadline,
             cancel,
             watch: Watch::new(start_time),
+            timing: Default::default(),
+            on_wait,
+            operations: 0,
+            remaining: self.plan.schedule().len()
+                - turn.cell
+                - usize::from(
+                    turn.retry_of.is_some()
+                        || self.plan.subscription().is_none_or(|p| p.max_retries == 0),
+                ),
             recorder: record.then(|| {
                 let mut recorder = Recorder::new(began);
                 recorder.sampler = sampler;
                 recorder
             }),
         };
+        #[cfg(test)]
+        {
+            talk.operations = tests::UNSENT_ROWS.take();
+        }
         let mut ended = talk.run(&task, inference.as_deref_mut());
+        let mut timing = talk.timing;
         let recorder = talk.recorder;
         let watch = talk.watch;
         let absent = watch.absent();
@@ -606,22 +712,43 @@ impl<'p> Runner<'p> {
         }
         drop(project);
         let evidence = recorder.map(|recorder| recorder.finish(&report, &watch, stopped.scratch));
-        self.finish(report, left.as_ref(), evidence)
+        timing.stopped_ms = Some(stopped.at);
+        self.finish_timed(report, left.as_ref(), evidence, timing)
     }
 
     /// Record how an attempt ended. Nothing of it runs any more.
     fn finish(
         &self,
-        mut report: Report,
+        report: Report,
         left: Option<&files::Source>,
         evidence: Option<recording::Evidence>,
     ) -> Result<Trial> {
-        let trial = match self.run.record_files(self.plan, report.clone(), left) {
+        self.finish_timed(report, left, evidence, journal::provider::Timing::default())
+    }
+
+    fn finish_timed(
+        &self,
+        mut report: Report,
+        left: Option<&files::Source>,
+        evidence: Option<recording::Evidence>,
+        timing: journal::provider::Timing,
+    ) -> Result<Trial> {
+        let record = |report: Report, files| {
+            if self.plan.subscription().is_some() {
+                let provider = journal::provider::evidence(&self.database()?, &report, &timing)?;
+                Ok(self
+                    .run
+                    .record_subscription(self.plan, report, files, provider)?)
+            } else {
+                Ok(self.run.record_files(self.plan, report, files)?)
+            }
+        };
+        let trial = match record(report.clone(), left) {
             // The files are too much for the project, or do not fit into it.
-            Err(refusal) if left.is_some() => {
+            Err(Error::Refused(refusal)) if left.is_some() => {
                 report.omitted = None;
                 (report.end, report.detail) = (End::Unusable, Some(format!("{refusal:?}")));
-                self.run.record(self.plan, report, None)?
+                record(report, None)?
             }
             other => other?,
         };
@@ -634,7 +761,12 @@ impl<'p> Runner<'p> {
         let activity = pin
             .map(|pin| recording::document(&trial, pin, evidence))
             .transpose()?;
-        journal::finish(&mut self.database()?, &trial, activity.as_ref())?;
+        journal::finish(
+            &mut self.database()?,
+            &trial,
+            activity.as_ref(),
+            timing.stopped_ms,
+        )?;
         self.point("committed")?;
         Ok(trial)
     }
@@ -760,6 +892,10 @@ struct Talk<'a> {
     cancel: &'a AtomicBool,
     watch: Watch,
     recorder: Option<Recorder>,
+    timing: journal::provider::Timing,
+    on_wait: &'a mut dyn FnMut(i64),
+    remaining: usize,
+    operations: u64,
 }
 
 type Ended<T> = std::result::Result<T, (End, String)>;
@@ -853,6 +989,9 @@ impl Talk<'_> {
     }
 
     fn infer(&mut self, to: &mut Inference<'_>, number: u64, input: &str) -> Ended<String> {
+        if self.plan.subscription().is_some() {
+            return self.subscribed(to, number, input);
+        }
         let request = Request {
             scope: to.lease.scope(),
             request: Id::bind((number, input)),

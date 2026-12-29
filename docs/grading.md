@@ -51,7 +51,7 @@ Completion counts the weight of each fully met requirement once, including optio
 
 ## One grade per scheduled place
 
-The core checks [subscription trial records](trials.md#subscription-trials) in offline examples. The private formats and `paired-subscription-1` remain open to corrections until the subscription runner merges in M3.4b part 2b.
+The subscription runner keeps [each attempt](trials.md#subscription-trials) in the run journal. The private formats and `paired-subscription-1` are fixed.
 
 A subscription run allows one repeat of a place when the plan permits it and a provider limit observed by the coordinator ended the original attempt. Both launches need grades. Each keeps its own trial, window, usage and activity. If the allowance ran out, the repeat must belong to a new window of the same account. Closing before a repeat leaves the original `invalid/infra` result. A later place cannot take the repeat's turn.
 

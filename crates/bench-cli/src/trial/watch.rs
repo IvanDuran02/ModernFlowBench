@@ -339,6 +339,10 @@ mod tests {
             received: Vec::new(),
             deadline: i64::MAX,
             cancel: &AtomicBool::new(false),
+            timing: Default::default(),
+            on_wait: &mut |_| {},
+            remaining: 0,
+            operations: 0,
             recorder: None,
             watch: Watch::new(start),
         };

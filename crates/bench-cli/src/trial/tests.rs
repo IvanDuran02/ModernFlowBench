@@ -23,6 +23,7 @@ use std::{
 const WORKER: &[u8] = b"worker";
 
 thread_local! {
+    pub(super) static UNSENT_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static OPENING_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     static ON_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static LAUNCHED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
@@ -1340,6 +1341,10 @@ fn a_pause_during_the_final_read_is_seen() {
         received: Vec::new(),
         deadline: boot_ms() + 10_000,
         cancel: &never(),
+        timing: Default::default(),
+        on_wait: &mut |_| {},
+        remaining: 0,
+        operations: 0,
         recorder: None,
         watch: Watch::new(Reading::now()),
     };
@@ -1907,7 +1912,7 @@ fn no_grader_marker_reaches_a_worker() {
     let old = Run::new(&plan, old).unwrap();
     let objects = old.objects().clone().with_blob(worker);
     DirBuilder::new().mode(0o700).create(fake.dir()).unwrap();
-    drop(journal::install(&fake.dir(), old.digest(), &objects).unwrap());
+    drop(journal::install(&fake.dir(), old.digest(), &objects, None).unwrap());
     let mut runner = fake.open(&plan).unwrap();
     assert_eq!(run_next(&mut runner).err(), leak);
     assert_eq!(runner.receipts(), Ok(vec![]));
@@ -2843,11 +2848,11 @@ mod activity {
             BEGIN SELECT RAISE(ABORT,'interrupted insert'); END;",
         )
         .unwrap();
-        assert!(journal::finish(&mut db, &trial, Some(&activity)).is_err());
+        assert!(journal::finish(&mut db, &trial, Some(&activity), None).is_err());
         assert!(journal::receipts(&db).unwrap().is_empty());
         assert!(journal::unfinished(&db).unwrap().unwrap().launched);
         db.execute_batch("DROP TRIGGER stop_activity").unwrap();
-        journal::finish(&mut db, &trial, Some(&activity)).unwrap();
+        journal::finish(&mut db, &trial, Some(&activity), None).unwrap();
         assert_eq!(first(&other).bytes(), activity.bytes());
     }
 
@@ -2879,7 +2884,7 @@ mod activity {
             let attempt = &trial.report().attempt;
             journal::lease(&db, attempt, 0, "boot").unwrap();
             journal::launch(&db, attempt).unwrap();
-            journal::finish(&mut db, &trial, Some(&activity)).unwrap();
+            journal::finish(&mut db, &trial, Some(&activity), None).unwrap();
             let row = other.receipts().unwrap().remove(0);
             let read = other.activity(&row);
             if observed.get().is_ok() {
@@ -3169,3 +3174,5 @@ mod activity {
         }
     }
 }
+
+mod subscriptions;

@@ -81,10 +81,10 @@ impl Grades<'_> {
              ORDER BY result.rowid",
         )?;
         let mut rows = statements.query([])?;
+        let mut index = 0;
         while let Some(row) = rows.next()? {
             let attempt: String = row.get(0)?;
             let launched: Option<usize> = row.get(2)?;
-            let index = cells.len();
             if launched.is_none() {
                 let trial = self.trial(&Receipt {
                     attempt,
@@ -103,6 +103,16 @@ impl Grades<'_> {
                 || grade.original().is_some() != regrade.is_some()
             {
                 return Err(Refusal::Mismatch.into());
+            }
+            if !trial.provider().is_some_and(|p| {
+                p.provider_limit.is_some()
+                    && p.retry_of.is_none()
+                    && self
+                        .plan
+                        .subscription()
+                        .is_some_and(|route| route.max_retries == 1)
+            }) {
+                index += 1;
             }
             cells.push(grade.cell().clone());
         }

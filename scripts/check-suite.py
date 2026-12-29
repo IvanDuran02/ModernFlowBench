@@ -501,25 +501,22 @@ def subscription_journal(run):
             blocked(lease, [name, 1, "boot", window, None])
             blocked(lease, [name, 0, "boot", window, None])
             blocked(lease, [name, 0, "boot", "7" * 64, row["retry_of"]])
-            # A pre-handoff abort leaves the same repeat available.
+            # A preparation stopped before launch leaves the repeat available.
             pending = "3" * 32
             key = sha("not started")
             store({key: "not started"})
             db.execute(lease, [pending, 0, "boot", window, row["retry_of"]])
-            db.execute("SAVEPOINT no_launch")
+            blocked(result, [pending, key, None, 0, 42, None])
             db.execute(result, [pending, key, None, 0, None, None])
             blocked(launch, [0, pending])
-            db.execute("ROLLBACK TO no_launch")
-            db.execute("RELEASE no_launch")
-            db.execute(launch, [0, pending])
-            blocked("DELETE FROM launch WHERE attempt=?", [pending])
-            db.execute(result, [pending, key, None, 0, None, None])
             assert next_turn() == [(0, "1" * 32)], "lost the repeat"
         db.execute(lease, [name, 0, "boot", window, row["retry_of"]])
         blocked(lease, ["f" * 32, 0, "boot", window, row["retry_of"]])
         blocked(result, [name, trial["attempt"], None, 1, 0, None])
         db.execute(launch, [0, name])
         blocked(launch, [0, name])
+        blocked("DELETE FROM launch WHERE attempt=?", [name])
+        blocked(result, [name, trial["attempt"], None, 0, None, None])
         blocked(result, [name, trial["attempt"], None, 1, None, "rate"])
         blocked(result, [name, trial["attempt"], None, 1, 42, "timeout"])
         blocked(result, [name, trial["attempt"], None, 0, 42, None])
@@ -544,6 +541,12 @@ def subscription_journal(run):
     store({key: "lost"})
     db.execute(lease, [pending, 1, "boot", "8" * 64, None])
     db.execute(launch, [1, pending])
+    # Even loss before the first request consumes the launch.
+    db.execute("SAVEPOINT launched")
+    db.execute(result, [pending, key, None, 1, None, None])
+    assert next_turn() == [(2, None)], "reused a recorded launch"
+    db.execute("ROLLBACK TO launched")
+    db.execute("RELEASE launched")
     db.execute(operation, ["0" * 64, pending])
     blocked(result, [pending, key, None, 1, 1234, "rate"])
     db.execute(result, [pending, key, None, 1, None, None])

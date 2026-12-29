@@ -51,7 +51,9 @@ Completion counts the weight of each fully met requirement once, including optio
 
 ## One grade per scheduled place
 
-In a subscription run the coordinator can repeat a place once when the locked plan allows it and an observed provider limit ended the original attempt. Both launches need grades. Each keeps its own trial, window, usage and activity. If the allowance ran out, the repeat must belong to a new window of the same account. Closing before a repeat leaves the original `invalid/infra` result. A later place cannot take the repeat's turn.
+The core checks [subscription trial records](trials.md#subscription-trials) in offline examples. The private formats and `paired-subscription-1` remain open to corrections until the subscription runner merges in M3.4b part 2b.
+
+A subscription run allows one repeat of a place when the plan permits it and a provider limit observed by the coordinator ended the original attempt. Both launches need grades. Each keeps its own trial, window, usage and activity. If the allowance ran out, the repeat must belong to a new window of the same account. Closing before a repeat leaves the original `invalid/infra` result. A later place cannot take the repeat's turn.
 
 `paired-subscription-1` keeps both attempt IDs in order, uses the repeat's grade and adds both attempts' durations and token totals. A missing part keeps the total unknown. In the [independent example](../scripts/check-suite.py), the original attempt lasts 2 seconds including 1 second of waiting. After 60 seconds away, the repeat takes 3 seconds and fails. This is **one scheduled failure lasting 5 seconds**. The 60-second gap remains in `trial-3`. Counting the wait again would charge it twice.
 

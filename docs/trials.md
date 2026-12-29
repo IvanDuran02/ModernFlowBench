@@ -22,7 +22,7 @@ Before recording the launch, the coordinator checks that the service, pool reser
 
 After the launch record the place is used even if the coordinator crashes before sending the task. A pooled worker waits up to ten seconds for a current pressure reading. The coordinator measures again if the pool was busy or a group disappeared during the reading. Cancellation, loss of consent or an emergency stops the wait. The same time check applies throughout. If time runs out now, the end is `interrupted`. When the coordinator stops the waiting sandbox before the worker starts, it records zero work time and zero paused time.
 
-Every place is used once and in order. The code checks this, and so does the database. There are no retries.
+The current runner and its database use each place once and in order. The [subscription journal](#subscription-run-journal) has a separate rule for a repeat after a provider limit.
 
 ## What a worker has
 
@@ -146,7 +146,7 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 
 ## Private formats
 
-**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` becomes fixed when all of M3.0 and M3.1 have merged. Until then we can add fields under this name because no user command writes these trials yet. Earlier records keep their original bytes and digests.
+**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. The private subscription setup, trial and journal below remain open to corrections until the subscription runner merges in M3.4b part 2b. Earlier records keep their original bytes and digests.
 
 The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting.
 
@@ -180,6 +180,8 @@ The conventions are those of the [suite formats](suite.md#private-formats), and 
 
 ### Subscription trials
 
+The core and the [independent example](../scripts/check-suite.py) exercise these records offline. The current runner cannot start a subscription plan or write the new journal.
+
 Only a `locked-plan-3` can use `run-setup-3` and `trial-3`. The setup keeps the fields above. Its worker digest must equal the pinned build, `requests` and `units` both equal the plan's call limit and `units_per_request` is 1. The trial keeps the fields of `trial-2` except `operations`, which the ordered call rows replace.
 
 A measurement has a `value` and a `reason`. Exactly one is null. A missing value uses the frozen reasons `missing`, `unsupported`, `partial`, `redacted`, `disputed` or `not_applicable`. Zero records a measured zero.
@@ -192,7 +194,7 @@ A measurement has a `value` and a `reason`. Exactly one is null. A missing value
 | `allowance_wait_ms` | Milliseconds spent waiting for the broker's provider pause during this attempt, already inside `duration_ms`. Use `missing` for lost timing and `not_applicable` before launch. |
 | `provider_limit` | `rate` or `allowance` only if the coordinator saw that limit end the attempt. Otherwise null, including a timeout after a completed wait. |
 | `observed` | Separate measurements of `harness_build_digest`, `settings_digest`, `model_id`, `model_release` and `effort`. Never substitute the requested values. A reported model name alone leaves provenance unknown. |
-| `calls` | One row for each journalled request in order. `operation` is its unique digest. The broker supplies the `outcome` of `accepted`, `refused`, `unsent` or `uncertain`. Nothing follows an uncertain send. |
+| `calls` | One row per journalled operation in order, at most four times the call limit. `operation` is its unique digest. The broker supplies the `outcome` of `accepted`, `refused`, `unsent` or `uncertain`. Nothing follows an uncertain send. |
 | `calls[].model` | Model name reported for that call, measured separately from the identity of the agent. |
 | `calls[].input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`, `quota_units` | Per-call measurements. Cached input is part of input, reasoning is part of output. Each attempt token total remains unknown if any part is unknown. The cost in dollars is unsupported. |
 
@@ -200,9 +202,11 @@ For example, a confirmed exhausted allowance ends an attempt with `end=interrupt
 
 ### Subscription run journal
 
-[Version 3](../crates/bench-cli/src/trial/v3.sql) is for a new subscription run only. The schema starts with empty version 1 and 2 tables. Opening an existing journal never upgrades it. Alongside the setup digest the run keeps the locked `max_retries`. Each lease keeps its `window_digest` and optional `retry_of` attempt. Each launch records the intent to hand over a task. An operation without a `provider_call` receipt after a crash has unknown outcome. Its receipt cannot be added after the result.
+[Version 3](../crates/bench-cli/src/trial/v3.sql) is for a new subscription run only. The schema starts with empty version 1 and 2 tables. Opening an existing journal never upgrades it. Alongside the setup digest the run keeps the locked `max_retries`. Each lease keeps its `window_digest` and optional `retry_of` attempt. Each recorded launch uses its place even if the coordinator stops before writing the first line. An operation without a `provider_call` receipt after a crash has unknown outcome. Its receipt cannot be added after the result.
 
-The result records `started`, the observed stop time `stopped_ms` on the boot clock when known, and the terminal `provider_limit`. These fields commit with the frozen attempt and its activity. The `next_turn` view takes the last started attempt in journal order. After a qualifying first limit it gives the same place with the original attempt ID. After a repeat, even a second limit, it advances. A coordinator that stops preparation before handing over the task can record `started=0`. That leaves the place and its repeat budget alone. If the coordinator vanished after the launch intent it cannot prove that the worker stayed idle. Recovery counts that launch and cannot issue a repeat.
+The result records `started` (1 exactly when a launch exists), the observed stop time `stopped_ms` in boot milliseconds when known, and the terminal `provider_limit`. These fields belong in the same commit as the frozen attempt and its activity. The `next_turn` view takes the last launched attempt with a result in journal order. After a qualifying first limit it gives the same place with the original attempt ID. After a repeat, even a second limit, it advances.
+
+Before launch, waiting for a peer’s pause takes no place. A preparation that stops there records `started=0` and leaves the repeat budget intact. After launch, a peer’s pause allows handoff to proceed. The worker waits visibly at its first model request if the pause is still in force. Losing the coordinator after launch consumes the place and cannot authorize a repeat.
 
 ### Earlier formats and edits
 

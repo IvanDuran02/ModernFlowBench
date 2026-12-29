@@ -1469,7 +1469,11 @@ mod subscriptions {
     fn subscription_setup_matches_the_locked_program_and_calls() {
         let plan = subscription_plan();
         let mut settings = setup_for_plan();
-        let run = Run::new(&plan, settings.clone()).unwrap();
+        assert_eq!(
+            Run::new(&plan, settings.clone()).err(),
+            Some(Refusal::Config("subscription runner"))
+        );
+        let run = Run::restore(&plan, settings.clone()).unwrap();
         assert_eq!(
             document(run.objects(), run.digest())["format"],
             "run-setup-3"
@@ -1477,11 +1481,11 @@ mod subscriptions {
         let stored = |id: &str| Some(run.objects().get(id)?.to_vec());
         Run::reopen(&plan, run.digest(), stored).unwrap();
         settings.worker_digest = "a".repeat(64).try_into().unwrap();
-        assert!(Run::new(&plan, settings).is_err());
+        assert!(Run::restore(&plan, settings).is_err());
         for quota in [None, Some(Quota::calls(4)), Some(Quota::calls(2))] {
             let mut settings = setup_for_plan();
             settings.limits.inference = quota;
-            assert!(Run::new(&plan, settings).is_err());
+            assert!(Run::restore(&plan, settings).is_err());
         }
         let (row, provider) = attempted();
         assert!(run.record(&plan, row.clone(), None).is_err());
@@ -1497,7 +1501,7 @@ mod subscriptions {
     #[test]
     fn only_an_observed_limit_can_end_a_trial_for_a_repeat() {
         let plan = subscription_plan();
-        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
         let stamp = Stamp {
             namespace: "c".repeat(32).try_into().unwrap(),
             created_ms: 4,
@@ -1549,7 +1553,7 @@ mod subscriptions {
     #[test]
     fn subscription_evidence_is_bounded_and_cannot_excuse_an_unknown_send() {
         let plan = subscription_plan();
-        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
         let reject = |change: fn(&mut Report, &mut ProviderReport)| {
             let (mut r, mut p) = attempted();
             change(&mut r, &mut p);
@@ -1603,7 +1607,7 @@ mod subscriptions {
         let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
         let digest = draft.digest().to_owned();
         let plan = draft.lock(&digest).unwrap();
-        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
         let (r, mut p) = attempted();
         assert!(
             run.record_subscription(&plan, r.clone(), None, p.clone())
@@ -1618,7 +1622,7 @@ mod subscriptions {
     fn subscription_calls_stop_at_the_first_terminal_event() {
         use CallOutcome::{Accepted as A, Refused as R, Uncertain as U, Unsent as N};
         let plan = subscription_plan();
-        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
         let record = |outcomes: &[CallOutcome], end, limit| {
             let (mut r, mut p) = attempted();
             r.end = end;
@@ -1654,7 +1658,7 @@ mod subscriptions {
     #[test]
     fn subscription_timing_distinguishes_missing_and_inapplicable() {
         let plan = subscription_plan();
-        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
         let (mut report, mut provider) = attempted();
         provider.retry_of = Some("1".repeat(32).try_into().unwrap());
         provider.gap_ms = Measure::unknown(Missing::Missing);
@@ -1682,7 +1686,7 @@ mod subscriptions {
     #[test]
     fn one_place_keeps_both_attempts_and_excludes_the_reset_gap() {
         let plan = subscription_plan();
-        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
         let stamp = Stamp {
             namespace: "c".repeat(32).try_into().unwrap(),
             created_ms: 4,
@@ -1788,7 +1792,7 @@ mod subscriptions {
     #[test]
     fn per_call_totals_keep_unknown_parts_and_the_original_attempt() {
         let plan = subscription_plan();
-        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
         let (mut r, mut p) = attempted();
         r.end = End::Refused;
         p.retry_of = Some("1".repeat(32).try_into().unwrap());

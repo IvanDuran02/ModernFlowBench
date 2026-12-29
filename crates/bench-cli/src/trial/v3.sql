@@ -9,8 +9,8 @@ ALTER TABLE result ADD COLUMN stopped_ms INTEGER CHECK(stopped_ms IS NULL OR (st
 ALTER TABLE result ADD COLUMN provider_limit TEXT
     CHECK(provider_limit IS NULL OR (provider_limit IN ('rate','allowance') AND stopped_ms IS NOT NULL AND capture IS NULL));
 
--- A launch is durable intent. A coordinator that never handed the task over
--- can still record not_started. A lost coordinator cannot make that claim.
+-- A durable launch consumes the place even before the first worker line.
+-- A repeat needs a new attempt ID and may use the same cell exactly once.
 DROP TRIGGER lease_order;
 DROP TABLE launch;
 CREATE TABLE launch(
@@ -43,8 +43,7 @@ WHEN NOT EXISTS(SELECT 1 FROM next_turn WHERE cell=NEW.cell AND retry_of IS NEW.
               AND provider_limit='allowance' AND window_digest=NEW.window_digest)
 BEGIN SELECT RAISE(ABORT,'one at a time, in order'); END;
 CREATE TRIGGER result_start BEFORE INSERT ON result
-WHEN (NEW.started=1 AND NOT EXISTS(SELECT 1 FROM launch WHERE attempt=NEW.attempt))
-    OR (NEW.started=0 AND (NEW.capture IS NOT NULL OR EXISTS(SELECT 1 FROM operation WHERE attempt=NEW.attempt)))
+WHEN NEW.started<>EXISTS(SELECT 1 FROM launch WHERE attempt=NEW.attempt)
 BEGIN SELECT RAISE(ABORT,'inconsistent launch'); END;
 
 -- Retain confirmed receipts across a crash. A final operation without a row

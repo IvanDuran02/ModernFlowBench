@@ -239,7 +239,12 @@ mod tests {
         let output = scratch.0.join("target");
         fs::create_dir(&output).unwrap();
         let _socket = UnixListener::bind(path(&root).join("target/socket")).unwrap();
+        // Even listing this folder would fail. A live sample skips it at
+        // the root, before opening the directory or any of its contents.
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(read(&mut cache), Ok(original));
+        assert_eq!(fs::metadata(&output).unwrap().mode() & 0o777, 0);
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(&file, b"cd").unwrap();
         let edited = read(&mut cache).unwrap();
         assert_ne!(edited, original);
@@ -254,9 +259,9 @@ mod tests {
         fs::remove_file(&link).unwrap();
         symlink("alias", &link).unwrap();
         let looping = read(&mut cache).unwrap();
-        fs::rename(&file, scratch.0.join("renamed")).unwrap();
+        fs::rename(&file, scratch.0.join("rename")).unwrap();
         assert_ne!(read(&mut cache).unwrap(), looping);
-        fs::rename(scratch.0.join("renamed"), &file).unwrap();
+        fs::rename(scratch.0.join("rename"), &file).unwrap();
         let locked = scratch.0.join("locked");
         fs::create_dir(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();

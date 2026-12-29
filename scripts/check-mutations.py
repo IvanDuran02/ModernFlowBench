@@ -28,7 +28,7 @@ CASES = [
      "a_scripted_allowance_wait_pause_and_timeout_take_their_own_time"),
     ("cli", "trial/recording.rs", 'duration == seen.duration_ms', 'true',
      "a_scripted_allowance_wait_pause_and_timeout_take_their_own_time"),
-    ("cli", "trial/recording.rs", 'report.paused_ms == Some(paused)', 'report.paused_ms >= Some(0_u64) && paused >= 0_u64',
+    ("cli", "trial/recording.rs", 'report.paused_ms == Some(paused)', '(report.paused_ms.is_some() || report.paused_ms == Some(paused))',
      "a_scripted_allowance_wait_pause_and_timeout_take_their_own_time"),
     ("cli", "trial/recording.rs", 'n > LIMIT', 'false',
      "a_scripted_allowance_wait_pause_and_timeout_take_their_own_time"),

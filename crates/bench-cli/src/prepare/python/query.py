@@ -18,16 +18,28 @@ def rows(db, sql):
     db.set_authorizer(authorize)
     cursor = db.execute(sql)
     if len(cursor.description) > 16:
-        raise ValueError("column limit")
+        return json.dumps("query-columns")
     result = cursor.fetchmany(17)
     if len(result) > 16:
-        raise ValueError("row limit")
+        return json.dumps("query-rows")
     encoded = json.dumps(result, allow_nan=False, separators=(",", ":"))
-    if len(encoded) > 4096:
-        raise ValueError("answer limit")
+    if len(encoded) > 65536:
+        return json.dumps("query-size")
     return encoded
 
 
+def query(sql):
+    try:
+        with closing(sqlite3.connect("file:/tmp/service.sqlite3?mode=ro", uri=True)) as connection:
+            return rows(connection, sql)
+    except sqlite3.Error as error:
+        code = getattr(error, "sqlite_errorcode", 0) & 255
+        if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CANTOPEN):
+            return json.dumps("database")
+        if code == sqlite3.SQLITE_TOOBIG:
+            return json.dumps("query-size")
+        raise
+
+
 if __name__ == "__main__":
-    with closing(sqlite3.connect("file:/tmp/service.sqlite3?mode=ro", uri=True)) as connection:
-        sys.stdout.write(rows(connection, sys.stdin.read(4097)))
+    sys.stdout.write(query(sys.stdin.read(4097)))

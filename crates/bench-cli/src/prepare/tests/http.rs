@@ -43,7 +43,7 @@ fn service_pins_inputs_startup_and_settings() {
     for key in [
         "format",
         "startup",
-        "migration_digest",
+        "migration_digests",
         "seed_digest",
         "unknown",
     ] {
@@ -97,6 +97,60 @@ fn service_pins_inputs_startup_and_settings() {
                 Err(Error::Invalid(Refusal::Blob(path.into())))
             );
         }
+    }
+}
+
+#[test]
+fn migration_folder_binds_the_ordered_scripts_and_excludes_the_seed() {
+    let service = Service {
+        migration: "db".into(),
+        ..Service::default()
+    };
+    let mut files = project().files().clone();
+    let original = files["db/migrate.sql"].digest().to_owned();
+    files.insert("db/README".into(), File::new(false, b"notes"));
+    let tree = Tree::new(files.clone()).unwrap();
+    let doc = service.document(&tree).unwrap();
+    assert_eq!(
+        doc["migration_digests"],
+        json!({"db/migrate.sql": original})
+    );
+    let extra = File::new(false, b"SELECT 1;");
+    files.insert("db/new.sql".into(), extra.clone());
+    let edited = Tree::new(files.clone()).unwrap();
+    let next = service.document(&edited).unwrap();
+    assert_eq!(next["seed_digest"], doc["seed_digest"]);
+    assert_eq!(
+        next["migration_digests"],
+        json!({"db/migrate.sql": original, "db/new.sql": extra.digest()})
+    );
+    assert!(Service::read(&doc, &edited, &service.digest(&tree).unwrap()).is_err());
+    let same = Service {
+        migration: service.seed.clone(),
+        ..service.clone()
+    };
+    assert_eq!(
+        same.document(&tree).err(),
+        Some(Error::Unsupported("separate migration and seed"))
+    );
+    files.insert("db/nested/extra.sql".into(), extra);
+    assert_eq!(
+        service.document(&Tree::new(files).unwrap()).err(),
+        Some(Error::Invalid(Refusal::Path("db/nested/extra.sql".into())))
+    );
+    for (count, size) in [(128, 1), (16, 65536)] {
+        let mut set = project().files().clone();
+        set.remove("db/migrate.sql");
+        let script = File::new(false, &vec![b'x'; size]);
+        for i in 0..count {
+            set.insert(format!("db/{i}.sql"), script.clone());
+        }
+        assert!(service.document(&Tree::new(set.clone()).unwrap()).is_ok());
+        set.insert("db/next.sql".into(), File::new(false, b"z"));
+        assert_eq!(
+            service.document(&Tree::new(set).unwrap()).err(),
+            Some(Error::Limit("migration files"))
+        );
     }
 }
 
@@ -178,6 +232,10 @@ fn service_requires_matching_recipe_and_tools() {
         "exited",
         "oversize",
         "truncated",
+        "database",
+        "query-size",
+        "query-rows",
+        "query-columns",
     ] {
         let bytes = stage.as_bytes().to_vec();
         assert_eq!(
@@ -239,8 +297,20 @@ fn python_api() {
 // the final trusted build script. No project file is a host argument.
 fn transcript(store: &Store) {
     use std::process::{Command, Stdio};
-    let tree = project();
-    let (_, installation) = python::api(&tree).unwrap();
+    let mut files = project().files().clone();
+    let initial = files.remove("db/migrate.sql").unwrap();
+    files.insert("db/migrations/01.sql".into(), initial);
+    files.insert(
+        "db/migrations/02.sql".into(),
+        File::new(false, b"CREATE INDEX award_amount ON awards(amount);"),
+    );
+    let tree = Tree::new(files).unwrap();
+    let service = Service {
+        migration: "db/migrations".into(),
+        ..Service::default()
+    };
+    let document = service.document(&tree).unwrap();
+    let (_, installation) = service.api(&tree).unwrap();
     let tools = installation.inspect().unwrap();
     let copy = store
         .copy(&Start {
@@ -266,25 +336,8 @@ fn transcript(store: &Store) {
         .unwrap();
     let script = format!(
         "{helper}\ndocument = {}\n{}",
-        include_str!("../python/example.json"),
-        r#"
-service = document["document"]
-service["service"]["start"][-1] = "app.py"
-post = ("POST", "/award", b"once")
-answers = run_api("api", service, [post, post, ("GET", "/balance", b"")])
-assert answers == [(201, b""), (409, b""), (200, b"17")], answers
-assert committed("SELECT count(*), sum(amount) FROM awards") == [[2, 17]]
-with closing(sqlite3.connect(DATABASE)) as db:
-    db.execute("CREATE TABLE wide (" + ",".join(f"c{i}" for i in range(17)) + ")")
-assert committed("SELECT count(*) FROM wide") == [[0]]
-for sql in ("DELETE FROM awards", "ATTACH ':memory:' AS other", "SELECT zeroblob(65537)", "SELECT * FROM wide"):
-    try:
-        committed(sql)
-    except subprocess.CalledProcessError:
-        continue
-    raise AssertionError(sql)
-print("checked", end="")
-"#
+        document,
+        include_str!("../../../tests/http/check.py")
     );
     let output = Command::new(linux::TIMEOUT)
         .args(args)

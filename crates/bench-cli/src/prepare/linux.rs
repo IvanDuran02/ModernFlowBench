@@ -225,6 +225,10 @@ pub(super) fn result(complete: bool, answer: Vec<u8>, recipe: &Recipe) -> Result
         "exited",
         "oversize",
         "truncated",
+        "database",
+        "query-size",
+        "query-rows",
+        "query-columns",
     ] {
         if answer == stage.as_bytes() && recipe.services_digest.is_some() {
             return Err(Error::Service(stage));

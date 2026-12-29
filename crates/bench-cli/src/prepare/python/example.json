@@ -30,8 +30,10 @@
         4000
       ]
     ],
-    "migration_digest": "fcd2112ee123b9770371052c6f56c0044031597ec00d6765015211d671d72b97",
-    "seed_digest": "7053af8f05f3fd81b945ef0e9bfb9651d88b37952c48851f27b85ffd401d4ac9"
+    "seed_digest": "7053af8f05f3fd81b945ef0e9bfb9651d88b37952c48851f27b85ffd401d4ac9",
+    "migration_digests": {
+      "db/migrate.sql": "fcd2112ee123b9770371052c6f56c0044031597ec00d6765015211d671d72b97"
+    }
   },
-  "digest": "e8c41e38e48f528fde207e866297195f4b2dd19209866896f58f2e9943dd43d2"
+  "digest": "138377f2cd6b9ca4fcd308b22ee2e29de7317ca0f4ed9d1023d74e51f5ec86e8"
 }

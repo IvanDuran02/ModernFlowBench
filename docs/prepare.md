@@ -20,10 +20,16 @@ The user service manager stops the whole group after 30 seconds and the client g
 Use the same dedicated runner and approval process with system Python 3.11+ and SQLite. No packages or Rust toolchain are needed by the application. The [example](../crates/bench-cli/tests/http) has separate API, database and shared library directories.
 
 1. Call [`python::api(&tree)`](../crates/bench-cli/src/prepare/python.rs) for an editable recipe and installation. The default compiles `api/app.py` to checked-hash bytecode at `/tmp/out/app.pyc`. It starts `/usr/bin/python3 -I -S -B /tmp/out/app.pyc` from `/work/api`. For different settings, edit `python::Service::default()`, call its `api(&tree)` method, then supply those settings as `Some(service)` to `Proposal::configured`. For the defaults use `Proposal::new`.
-2. Review both `Proposal::review()` and `Proposal::service()` before confirming the record digest. Keep the service document returned by `Prepared::service()` with the record. A change to either SQL file or any setting changes the approval.
-3. In each fresh sandbox the [controller](../crates/bench-cli/src/prepare/python/service.py) creates `/tmp/service.sqlite3` and commits migration and seed scripts in order. Supply plain SQL without transaction wrappers. The program gets the path through `DATABASE_PATH` and port 8080 through `PORT`. Bind to `127.0.0.1` and run in the foreground. The controller retries `GET /health` until it sees 200 or reaches the startup deadline. It stops the process, checks for surviving children and asks a [separate sandboxed reader](../crates/bench-cli/src/prepare/python/query.py) to count the schema objects. No project database reaches the host.
+2. Review both `Proposal::review()` and `Proposal::service()` before confirming the record digest. Keep the service document returned by `Prepared::service()` with the record. An added migration or a change to any SQL file or setting changes the approval.
+3. In each fresh sandbox the [controller](../crates/bench-cli/src/prepare/python/service.py) creates `/tmp/service.sqlite3` and commits each migration in order, then the seed. Supply plain SQL without transaction wrappers. Set `service.migration` to one file or to a folder like `db/migrations`. For a folder, the controller applies direct `.sql` files in bytewise filename order. Use names like `001_create.sql` and `002_index.sql`. It skips the seed and files with other suffixes, and refuses nested folders. The program gets the path through `DATABASE_PATH` and port 8080 through `PORT`. Bind to `127.0.0.1` and run in the foreground. The controller retries `GET /health` until it sees 200 or reaches the startup deadline. It sends SIGKILL to the application and its workers in the private PID namespace, waits briefly for teardown and asks a [separate sandboxed reader](../crates/bench-cli/src/prepare/python/query.py) to count the schema objects. No project database reaches the host.
 
-Preparation checks readiness. The verifier can send up to eight ordered HTTP requests in one start before shutdown. Each has a 1.5 second deadline, a method of 1–16 ASCII letters, a path of up to 1,024 visible ASCII characters starting with `/` and up to 4,096 body bytes each way. Every HTTP status is an answer. Standard output and error from the program are discarded. After shutdown the caller can supply one read-only SELECT of up to 4,096 UTF-8 bytes. The reader has two seconds and returns at most 16 rows of 16 columns and 4,096 characters of ASCII JSON. Use numbers, text or null. Missing evidence, a failed reader or a surviving child stops the check. Keep hidden queries and expected answers out of the startup document and the program's arguments.
+The preparation controller shares a sandbox with the unchanged project. **Readiness alone provides no evidence for a grade.** For verification, keep the approved service settings and restore the original seed. Call `Service::document` on that tree with the candidate's migrations, including added files. Keep hidden queries and expected answers out of the startup document and the program's arguments.
+
+The controller accepts up to 32 ordered requests in one start as `(method, path, headers, body)`. Each has a 1.5 second deadline, a method of 1–16 ASCII letters, a path of up to 1,024 visible ASCII characters starting with `/` and up to 64 KiB of body bytes each way. Every HTTP status is an answer. Standard output and error from the program are discarded.
+
+Pass an empty dictionary or up to 32 headers totaling at most 16 KiB including the colon, space and line ending per pair. Use distinct HTTP field names ignoring case, printable ASCII values and only synthetic credentials. The HTTP client manages `Content-Length` and `Transfer-Encoding`.
+
+After shutdown the caller can supply one read-only SELECT of up to 4,096 UTF-8 bytes. The reader has two seconds and returns at most 16 rows of 16 columns and 64 KiB of ASCII JSON. Use numbers, text or null. A missing, irregular or corrupt database and excessive query output are project failures. Missing evidence, an unexpected reader failure or a process that survives cleanup stops the check as a runner fault.
 
 ## Local registry archives
 
@@ -60,7 +66,7 @@ A second case on Arch Linux compiled a synthetic dependency from a local registr
 
 The build script also checked Cargo's choice of GCC and saw only loopback interfaces. Separate synthetic programs linked the output directory to `/usr/bin`, used up the task allowance and filled the scratch disk. The controller refused the linked output and identified each exhausted resource.
 
-On Arch Linux the API lab built the same bytecode twice. A separate start returned 201 then 409 for the same POST and 200 with a balance of 17 for the GET. The reader saw two committed rows totaling 17 and refused writes. The lab also exercised broken migration, seed, readiness, application and shared module cases.
+On Arch Linux the API lab built the same bytecode twice. A [separate start](../crates/bench-cli/tests/http/check.py) used two migrations and sent 32 requests, including a 64 KiB JSON body with synthetic headers. The same POST returned 201 then 409. A GET returned 200 with a balance of 17. After the server and a detached worker stopped, the reader saw two committed rows totaling 17 and refused writes. The lab also exercised a long migration, failed startup, damaged database files and excessive query output.
 
 ## Private prepared-environment-1
 
@@ -91,10 +97,10 @@ All fields and files are private. Use the same canonical encoding as the prepare
 | `format` | Exactly `http-sqlite-1`. |
 | `service.start` | 1–128 arguments, each at most 4,096 UTF-8 bytes without NUL. First is `/usr/bin/python3`. No shell. |
 | `service.port_env`, `service.database_env` | Distinct variable names, up to 64 ASCII letters, digits or underscores, starting with a letter or underscore. Exclude `PATH`, `HOME`, `LANG` and the prefix `LD_`. |
-| `service.migration`, `service.seed` | Paths in the source tree to regular SQL files with nonblank UTF-8 text, no NUL and at most 65,536 bytes each. |
-| `migration_digest`, `seed_digest` | SHA-256 of the corresponding file bytes. |
+| `service.migration`, `service.seed` | Project-relative paths. The migration names one file or a flat folder containing 1–128 migration scripts with at most 1 MiB in total. The seed names a separate file. Each script must be a regular file with nonblank UTF-8 text, no NUL and at most 65,536 bytes. |
+| `migration_digests`, `seed_digest` | Map of full project-relative migration paths to SHA-256 of their bytes, and SHA-256 of the seed bytes. |
 | `service.ready_path`, `service.ready_status` | A GET path as above and the required integer HTTP status, 200–599. |
-| `startup` | Ordered stage and deadline pairs from the environment graph. Migration and seed each have 3,000 milliseconds and readiness has 4,000. The outer service deadline still applies. |
+| `startup` | Ordered stage and deadline pairs from the environment graph. All migrations together have 3,000 milliseconds. The seed has 3,000 and readiness has 4,000. The outer service deadline still applies. |
 
 ## When a build stops
 
@@ -110,7 +116,7 @@ All fields and files are private. Use the same canonical encoding as the prepare
 | `Capacity` | Supply the shortfall in the named pool or wait for capacity. |
 | `CacheOwner` | The nonempty folder lacks the expected ownership marker. This can happen after an interrupted first open or with another trust scope. Leave the files alone and choose a fresh private folder. If the folder is still empty after a failed open, fix its permissions and those of its parents and retry in place. |
 | `Storage` | Check ownership, scope and exclusive access to the private cache or store, space and [leftovers](suite.md#clean-up-leftovers). |
-| `Service` | Check the named SQL stage, application exit, readiness path and status or size and completeness of the response. |
+| `Service` | Check the named SQL stage, application exit, readiness path and status, response, database file or query result limit. |
 | `Sandbox` | Check systemd, Bubblewrap and the limits. Creating many small files can exhaust memory before the helper can report a shortage of inodes. |
 | `Artifact` | Check the named output, its path under `/tmp/out` and its size. |
 | `Build` | The program returned a nonzero status. Check resource use, lockfile, inputs and arguments. |

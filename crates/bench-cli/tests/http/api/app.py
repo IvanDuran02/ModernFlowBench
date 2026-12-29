@@ -28,6 +28,12 @@ class API(BaseHTTPRequestHandler):
             self.reply(404)
 
     def do_POST(self):
+        if self.path == "/echo":
+            if self.headers.get("Content-Type") != "application/json" or self.headers.get("Authorization") != "Fixture":
+                self.reply(400)
+            else:
+                self.reply(200, self.rfile.read(int(self.headers["Content-Length"])))
+            return
         if self.path != "/award":
             self.reply(404)
             return

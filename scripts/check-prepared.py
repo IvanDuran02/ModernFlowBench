@@ -165,7 +165,7 @@ service = dict(start=["/usr/bin/python3", "-I", "-S", "-B", "/tmp/out/app.pyc"],
                seed="db/seed.sql", ready_path="/health", ready_status=200)
 document = dict(format="http-sqlite-1", service=service,
                 startup=[["migration", 3000], ["seed", 3000], ["ready", 4000]],
-                migration_digest=sha256((sample / service["migration"]).read_bytes()).hexdigest(),
+                migration_digests={service["migration"]: sha256((sample / service["migration"]).read_bytes()).hexdigest()},
                 seed_digest=sha256((sample / service["seed"]).read_bytes()).hexdigest())
 schema = json.loads((api / "schema.json").read_text())
 Validator.check_schema(schema)
@@ -176,7 +176,7 @@ for name in document:
     bad = document.copy()
     del bad[name]
     assert not validator.is_valid(bad), f"missing {name}"
-for key, value in [("format", "http-sqlite-2"), ("startup", []), ("migration_digest", "bad"), ("host", "/")]:
+for key, value in [("format", "http-sqlite-2"), ("startup", []), ("migration_digests", {}), ("host", "/")]:
     assert not validator.is_valid({**document, key: value}), f"invalid service {key}"
 for key, value in [("start", ["/bin/sh"]), ("database_env", "LD_PRELOAD"), ("port_env", "DB=1"),
                    ("ready_path", "http://other"), ("ready_status", 600), ("seed", "../other")]:
@@ -209,9 +209,11 @@ controller = runpy.run_path(str(api / "service.py"))
 run_api = controller["run_api"]
 scope = run_api.__globals__
 failure = controller["ProjectFailure"]
-post = ("POST", "/add", b"item")
+headers = {"Content-Type": "application/json", "Authorization": "Fixture"}
+post = ("POST", "/add", headers, b"item")
 with patch.object(Path, "touch") as touch, patch.dict(scope, QUERY="reader"), \
-        patch("os.listdir", return_value=["1", str(os.getpid())]) as processes, \
+        patch("os.kill") as kill, patch("os.getpid", return_value=2), patch("os.getppid", return_value=1), \
+        patch.object(Path, "read_bytes", return_value=b"bwrap\n"), patch("os.listdir", return_value=["1", "2"]), \
         patch("subprocess.Popen") as start, patch("time.sleep") as sleep, \
         patch("signal.setitimer") as timer:
     app = start.return_value.__enter__.return_value
@@ -219,20 +221,23 @@ with patch.object(Path, "touch") as touch, patch.dict(scope, QUERY="reader"), \
     hooks = MagicMock()
     with patch.dict(scope, apply=hooks.apply, request=hooks.request):
         hooks.request.side_effect = [(503, b""), (200, b""), (201, b"one"), (409, b"two"), (500, b"three")]
-        answers = run_api("api", document, [post, post, ("GET", "/", b"")])
+        batch = {**document, "migration_digests": {"z.sql": digest("z"), "a.sql": digest("a")}}
+        answers = run_api("api", batch, [post, post, ("GET", "/", {}, b"")])
         assert answers == [(201, b"one"), (409, b"two"), (500, b"three")], "ordered replies"
         assert hooks.mock_calls == [
-            call.apply("db/migrate.sql", document["migration_digest"], "migration", ANY),
+            call.apply("a.sql", digest("a"), "migration", ANY),
+            call.apply("z.sql", digest("z"), "migration", ANY),
             call.apply("db/seed.sql", document["seed_digest"], "seed", ANY),
-            call.request("GET", "/health", None), call.request("GET", "/health", None),
-            call.request(*post), call.request(*post), call.request("GET", "/", b"")], "order and readiness"
+            call.request("GET", "/health", {}, None), call.request("GET", "/health", {}, None),
+            call.request(*post), call.request(*post), call.request("GET", "/", {}, b"")], "order and readiness"
         assert touch.call_args == call(exist_ok=False), "fresh database"
         assert sleep.call_count == 1 and timer.call_count == 12, "stage and request timers"
         assert start.call_count == 1 and start.call_args.args == (service["start"],), "one start"
         launch = start.call_args.kwargs
         assert launch["env"]["PORT"] == "8080" and launch["env"]["DATABASE_PATH"] == "/tmp/service.sqlite3", "service env"
         assert all(launch.get(fd) == -3 for fd in ("stdin", "stdout", "stderr")), "project streams"
-        assert app.kill.called and app.wait.called, "stop before query"
+        assert kill.call_args_list == [call(-1, controller["signal"].SIGKILL)], "kill all project processes"
+        assert app.wait.call_args == call(timeout=1), "stop before query"
         hooks.request.side_effect = [(200, b""), TimeoutError()]
         refused(failure, "late", run_api, "api", document, [post])
         hooks.request.side_effect = controller["Expired"]
@@ -240,12 +245,30 @@ with patch.object(Path, "touch") as touch, patch.dict(scope, QUERY="reader"), \
         app.poll.return_value = 1
         refused(failure, "exited", run_api, "api", document, [])
         with patch.dict(scope, serve=MagicMock()):
-            refused(ValueError, "request count", run_api, "api", document, [post] * 9)
-            for bad in [("GET", "bad", b""), ("GET", "/\n", b""), ("POST", "/", b"z" * 4097)]:
+            refused(ValueError, "request count", run_api, "api", document, [post] * 33)
+            for bad in [("GET", "bad", {}, b""), ("GET", "/\n", {}, b""), ("POST", "/", {}, b"z" * 65537)]:
                 refused(ValueError, "request format or size", run_api, "api", document, [bad])
+            for bad in [{"x": "a" * 16380}, {"X": "a", "x": "b"}, {"content-length": "42"},
+                        {"Transfer-Encoding": "chunked"}, {"bad:": "x"}, {"x": "bad\n"},
+                        {str(i): "a" for i in range(33)}]:
+                refused(ValueError, "request headers", run_api, "api", document, [("GET", "/", bad, b"")])
             assert not scope["serve"].called, "request validation before launch"
-        processes.return_value += ["99999999"]
-        refused(RuntimeError, "live descendants", controller["alone"])
+            run_api("api", document, [("POST", "/", {"x": "a" * 16379}, b"x" * 65536)] * 32)
+            assert scope["serve"].called, "maximum request"
+            with patch.dict(scope, stop=MagicMock(), children=MagicMock(return_value=True)):
+                run_api("api", document, [])
+                assert scope["stop"].called, "stop remaining build processes"
+    with patch("os.listdir", side_effect=[["1", "2", "3"], ["1", "2"]]), patch("time.sleep") as wait:
+        controller["stop"]()
+        assert wait.called, "allow namespace init to reap workers"
+    with patch("os.listdir", return_value=["1", "2", "3"]), patch("time.monotonic", side_effect=[0, 1]):
+        refused(RuntimeError, "live descendants", controller["stop"])
+    kill.reset_mock()
+    for changed in [patch("os.getpid", return_value=3), patch("os.getppid", return_value=2),
+                    patch.object(Path, "read_bytes", return_value=b"init\n")]:
+        with changed:
+            refused(RuntimeError, "unexpected PID namespace", controller["stop"])
+    assert not kill.called, "no broadcast outside the private namespace"
 
 with patch.dict(scope, HTTPConnection=MagicMock()) as client:
     reply = client["HTTPConnection"].return_value.getresponse.return_value.__enter__.return_value
@@ -253,10 +276,11 @@ with patch.dict(scope, HTTPConnection=MagicMock()) as client:
     reply.read.return_value = b"error"
     assert controller["request"](*post) == (500, b"error"), "status is an answer"
     assert client["HTTPConnection"].call_args == call("127.0.0.1", 8080, timeout=1), "loopback only"
-    assert reply.read.call_args == call(4097), "bounded HTTP read"
+    assert client["HTTPConnection"].return_value.request.call_args == call("POST", "/add", body=b"item", headers=headers), "forward headers"
+    assert reply.read.call_args == call(65537), "bounded HTTP read"
     reply.length = 1
     refused(failure, "truncated", controller["request"], *post)
-    reply.read.return_value = b"x" * 4097
+    reply.read.return_value = b"x" * 65537
     refused(failure, "oversize", controller["request"], *post)
 
 with patch.object(Path, "open", return_value=io.BytesIO(b"other")), patch("sqlite3.connect"):
@@ -271,21 +295,38 @@ with patch.object(Path, "open", return_value=io.BytesIO(b"fixture")), patch("sql
         assert interval == 10000 and not expired() and expired(), "SQL deadline"
 with patch.dict(scope, run_api=MagicMock(), committed=MagicMock(side_effect=RuntimeError("missing evidence"))):
     refused(RuntimeError, "missing evidence", controller["check_api"], "api", document)
+    scope["committed"].side_effect = failure("database")
+    assert controller["check_api"]("api", document) == "database", "database failure"
     scope["run_api"].side_effect = failure("exited")
     assert controller["check_api"]("api", document) == "exited", "project failure"
-    assert scope["committed"].call_count == 1, "do not query after failed start"
+    assert scope["committed"].call_count == 2, "do not query after failed start"
 
-with patch.dict(scope, QUERY="reader", alone=MagicMock()), patch("subprocess.run") as child, \
-        patch.object(Path, "lstat") as info, patch("os.path.lexists", return_value=False):
+with patch.dict(scope, QUERY="reader", children=MagicMock(return_value=False)), \
+        patch("subprocess.run") as child, patch.object(Path, "lstat") as info:
     child.return_value.stdout = b"[[10]]"
     info.return_value.st_mode = 0o100600
+    info.return_value.st_size = 1024
     assert controller["committed"]("query") == [[10]], "query result"
-    assert scope["alone"].called, "query after teardown"
+    scope["children"].return_value = True
+    refused(RuntimeError, "query before teardown", controller["committed"], "query")
+    scope["children"].return_value = False
     assert child.call_args.args[0][1:] == ["-I", "-S", "-c", "reader"], "separate query process"
     assert child.call_args.kwargs["input"] == b"query" and child.call_args.kwargs["check"], "checked query"
+    info.side_effect = FileNotFoundError
+    refused(failure, "database", controller["committed"], "query")
+    info.side_effect = None
     info.return_value.st_mode = 0o120777
-    refused(RuntimeError, "irregular database", controller["committed"], "query")
+    refused(failure, "database", controller["committed"], "query")
     info.return_value.st_mode = 0o100600
+    info.return_value.st_size = 0
+    refused(failure, "database", controller["committed"], "query")
+    info.return_value.st_size = 1024
+    for reason in ["database", "query-size", "query-columns", "query-rows"]:
+        child.return_value.stdout = json.dumps(reason)
+        refused(failure, reason, controller["committed"], "query")
+    child.return_value.stdout = "{}"
+    refused(RuntimeError, "missing query evidence", controller["committed"], "query")
+    child.return_value.stdout = "[]"
     refused(ValueError, "query limit", controller["committed"], "q" * 4097)
 
 with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query")), patch("sys.stdout", io.StringIO()), \
@@ -308,10 +349,21 @@ with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query"
         assert authorize(action) == sql.SQLITE_DENY, "unsafe query"
     assert cursor.fetchmany.call_args == call(17), "bounded row count"
     cursor.description = ["field"] * 17
-    refused(ValueError, "column limit", reader["rows"], db, "query")
+    assert reader["rows"](db, "query") == '"query-columns"', "column limit"
     cursor.description = ["field"]
     cursor.fetchmany.return_value = [(0,)] * 17
-    refused(ValueError, "row limit", reader["rows"], db, "query")
-    cursor.fetchmany.return_value = [("x" * 4096,)]
-    refused(ValueError, "answer limit", reader["rows"], db, "query")
+    assert reader["rows"](db, "query") == '"query-rows"', "row limit"
+    cursor.fetchmany.return_value = [("x" * 65530,)]
+    assert len(reader["rows"](db, "query")) == 65536, "answer boundary"
+    cursor.fetchmany.return_value = [("x" * 65531,)]
+    assert reader["rows"](db, "query") == '"query-size"', "answer limit"
+    for code, expected in [(11, "database"), (26, "database"), (14, "database"), (18, "query-size")]:
+        error = sql.DatabaseError()
+        error.sqlite_errorcode = code
+        db.execute.side_effect = error
+        try:
+            result = reader["query"]("query")
+        except sql.Error as error:
+            raise AssertionError("unclassified database failure") from error
+        assert json.loads(result) == expected, "database failure classification"
 print("HTTP service settings, startup, bounded replies and read-only query checks passed.")

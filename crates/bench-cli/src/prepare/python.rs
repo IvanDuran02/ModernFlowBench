@@ -5,7 +5,7 @@ use modernflowbench_core::{inventory::digest, suite::Refusal};
 use modernflowbench_environment::{Condition, Node, Plan, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::Path, process::Command};
+use std::{collections::BTreeMap, path::Path, process::Command};
 
 const PYTHON: &str = "/usr/bin/python3";
 const COMPILE: &str = "import py_compile; py_compile.compile('app.py', cfile='/tmp/out/app.pyc', doraise=True, invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)";
@@ -78,8 +78,8 @@ fn variable(name: &str) -> bool {
 }
 
 impl Service {
-    /// A complete document can be rederived from its settings and the
-    /// frozen base tree. Never substitute a candidate's SQL files.
+    /// Reopen against the frozen tree. For grading, derive a new document
+    /// from the candidate's migrations and the original seed.
     pub fn document(&self, tree: &Tree) -> Result<Value> {
         if self.start.first().map(String::as_str) != Some(PYTHON)
             || self.start.len() > 128
@@ -115,9 +115,38 @@ impl Service {
                 .map(|f| f.digest())
                 .ok_or_else(|| Error::Invalid(Refusal::Blob(path.clone())))
         };
+        let mut migrations = BTreeMap::new();
+        if self.migration == self.seed {
+            return Err(Error::Unsupported("separate migration and seed"));
+        }
+        if tree.files().contains_key(&self.migration) {
+            migrations.insert(&self.migration, sql(&self.migration)?);
+        } else {
+            let prefix = format!("{}/", self.migration);
+            let mut bytes = 0;
+            for (path, file) in tree.files().range(prefix.clone()..) {
+                let Some(name) = path.strip_prefix(&prefix) else {
+                    break;
+                };
+                if name.contains('/') {
+                    return Err(Error::Invalid(Refusal::Path(path.clone())));
+                }
+                if !name.ends_with(".sql") || path == &self.seed {
+                    continue;
+                }
+                bytes += file.bytes().len();
+                if migrations.len() == 128 || bytes > 1 << 20 {
+                    return Err(Error::Limit("migration files"));
+                }
+                migrations.insert(path, sql(path)?);
+            }
+            if migrations.is_empty() {
+                return Err(Error::Invalid(Refusal::Blob(self.migration.clone())));
+            }
+        }
         Ok(json!({
             "format": "http-sqlite-1", "service": self, "startup": startup(),
-            "migration_digest": sql(&self.migration)?, "seed_digest": sql(&self.seed)?,
+            "migration_digests": migrations, "seed_digest": sql(&self.seed)?,
         }))
     }
 

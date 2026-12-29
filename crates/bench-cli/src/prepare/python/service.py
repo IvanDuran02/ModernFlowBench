@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import sqlite3
 import stat
@@ -15,7 +16,7 @@ import time
 
 DATABASE = Path("/tmp/service.sqlite3")
 PORT = 8080  # Each launch has its own network namespace.
-BODY = 4096
+BODY = 65536
 
 
 class ProjectFailure(Exception):
@@ -59,17 +60,46 @@ def apply(path, expected, stage, end):
             raise ProjectFailure(stage) from error
 
 
-def alone():
-    # PID 1 is Bubblewrap's init. A surviving child (even a detached one)
-    # invalidates the observation. The outer service owns final cleanup.
-    if any(name.isdecimal() and int(name) not in (1, os.getpid()) for name in os.listdir("/proc")):
-        raise RuntimeError("live descendants")
+def children():
+    return any(name.isdecimal() and int(name) not in (1, os.getpid()) for name in os.listdir("/proc"))
 
 
-def request(method, path, body):
+def stop(app=None):
+    # The controller is the sole payload under Bubblewrap's namespace init.
+    # Never broadcast in the caller's namespace or under an unknown init.
+    if os.getpid() != 2 or os.getppid() != 1 or Path("/proc/1/comm").read_bytes() != b"bwrap\n":
+        raise RuntimeError("unexpected PID namespace")
+    try:
+        os.kill(-1, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if app is not None:
+        app.wait(timeout=1)
+    end = time.monotonic() + 0.5
+    while children():
+        if time.monotonic() >= end:
+            raise RuntimeError("live descendants")
+        time.sleep(0.01)
+
+
+def validate_headers(headers):
+    if not isinstance(headers, dict) or len(headers) > 32:
+        raise ValueError("request headers")
+    seen = set()
+    size = 0
+    for key, value in headers.items():
+        size += len(key) + len(value) + 4  # colon, space and CRLF
+        if (size > 16384 or not re.fullmatch(r"[!#$%&'*+.^_\x60|~a-zA-Z0-9-]+", key)
+                or not all(" " <= ch <= "~" for ch in value)
+                or key.lower() in seen or key.lower() in ("content-length", "transfer-encoding")):
+            raise ValueError("request headers")
+        seen.add(key.lower())
+
+
+def request(method, path, headers, body):
     connection = HTTPConnection("127.0.0.1", PORT, timeout=1)
     with closing(connection):
-        connection.request(method, path, body=body)
+        connection.request(method, path, body=body, headers=headers)
         with connection.getresponse() as reply:
             data = reply.read(BODY + 1)
             if len(data) > BODY:
@@ -82,7 +112,7 @@ def request(method, path, body):
 def ready(app, service):
     while app.poll() is None:
         try:
-            status, _ = request("GET", service["ready_path"], None)
+            status, _ = request("GET", service["ready_path"], {}, None)
             if status == service["ready_status"]:
                 return
         except (ConnectionError, TimeoutError, HTTPException):
@@ -100,10 +130,10 @@ def serve(root, service, timeout, requests):
             with deadline(timeout, "readiness"):
                 ready(app, service)
             answers = []
-            for method, path, body in requests:
+            for method, path, headers, body in requests:
                 with deadline(1500, "late"):
                     try:
-                        answers.append(request(method, path, body))
+                        answers.append(request(method, path, headers, body))
                     except TimeoutError as error:
                         raise ProjectFailure("late") from error
                     except (ConnectionError, HTTPException) as error:
@@ -112,51 +142,67 @@ def serve(root, service, timeout, requests):
                 raise ProjectFailure("exited")
             return answers
         finally:
-            app.kill()
-            app.wait()
-            alone()
+            stop(app)
 
 
 def run_api(root, document, requests):
-    """One fresh database and API for up to eight (method, path, bytes) triples."""
-    if len(requests) > 8:
+    """One fresh database and API for (method, path, headers, bytes) requests."""
+    if len(requests) > 32:
         raise ValueError("request count")
-    for method, path, body in requests:
+    for method, path, headers, body in requests:
+        validate_headers(headers)
         if (not 1 <= len(method) <= 16 or not method.isascii() or not method.isalpha()
                 or not path.startswith("/") or len(path) > 1024
                 or not all("!" <= ch <= "~" for ch in path)
                 or not isinstance(body, bytes) or len(body) > BODY):
             raise ValueError("request format or size")
-    alone()
+    if children():
+        stop()
     DATABASE.touch(exist_ok=False)
     service = document["service"]
     for stage, timeout in document["startup"]:
         if stage == "ready":
             return serve(root, service, timeout, requests)
         with deadline(timeout, stage) as end:
-            apply(service[stage], document[stage + "_digest"], stage, end)
+            if stage == "migration":
+                for path, expected in sorted(document["migration_digests"].items()):
+                    apply(path, expected, stage, end)
+            else:
+                apply(service["seed"], document["seed_digest"], stage, end)
     raise RuntimeError("missing service")
 
 
 def committed(sql):
     """Send one read-only check to a separate process only after teardown."""
-    alone()
+    if children():
+        raise RuntimeError("query before teardown")
     if len(sql.encode()) > 4096:
         raise ValueError("query limit")
     for suffix in ("", "-journal", "-wal", "-shm"):
         path = Path(str(DATABASE) + suffix)
-        if (not suffix or os.path.lexists(path)) and not stat.S_ISREG(path.lstat().st_mode):
-            raise RuntimeError("irregular database")
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if suffix:
+                continue
+            raise ProjectFailure("database") from None
+        if not stat.S_ISREG(info.st_mode) or (not suffix and info.st_size < 100):
+            raise ProjectFailure("database")
     result = subprocess.run([sys.executable, "-I", "-S", "-c", QUERY], input=sql.encode(),
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             timeout=2, check=True)
-    return json.loads(result.stdout)
+    answer = json.loads(result.stdout)
+    if answer in ("database", "query-size", "query-columns", "query-rows"):
+        raise ProjectFailure(answer)
+    if not isinstance(answer, list):
+        raise RuntimeError("missing query evidence")
+    return answer
 
 
 def check_api(root, document):
     try:
         run_api(root, document, [])
+        committed("SELECT count(*) FROM sqlite_schema")
     except ProjectFailure as error:
         return str(error)
-    committed("SELECT count(*) FROM sqlite_schema")
     return None

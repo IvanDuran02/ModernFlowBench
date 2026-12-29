@@ -2,10 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
-  "required": ["format", "service", "startup", "migration_digest", "seed_digest"],
+  "required": ["format", "service", "startup", "migration_digests", "seed_digest"],
   "properties": {
     "format": {"const": "http-sqlite-1"},
-    "migration_digest": {"$ref": "#/$defs/digest"},
+    "migration_digests": {
+      "type": "object", "minProperties": 1, "maxProperties": 128,
+      "propertyNames": {"$ref": "#/$defs/path"},
+      "additionalProperties": {"$ref": "#/$defs/digest"}
+    },
     "seed_digest": {"$ref": "#/$defs/digest"},
     "startup": {"const": [["migration", 3000], ["seed", 3000], ["ready", 4000]]},
     "service": {

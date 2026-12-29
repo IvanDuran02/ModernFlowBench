@@ -26,6 +26,7 @@ After setup, run the following checks from the checkout root. For a manual setup
 PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
 .venv/bin/python -I scripts/check-types.py
 .venv/bin/python -I scripts/check-mutation-shards.py
+.venv/bin/python -I scripts/check-linux-labs.py
 .venv/bin/python -I scripts/check-suite.py
 .venv/bin/python -I scripts/check-demo.py
 .venv/bin/python -I scripts/check-routes.py

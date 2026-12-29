@@ -929,6 +929,10 @@ CASES = [
      "continue-on-error: true\n        run: python3 -I scripts/check-mutations.py", "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'verify_shards(json.loads(' 'os.environ["MUTATION_JOBS"]))',
      "pass", "check-mutation-shards.py"),
+    ("cli", "verifier/sandbox.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("cli", "supervisor/lab.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("cli", "broker/tests.rs", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("repo", "scripts/lab/probe-codex.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
 ]
 
 
@@ -1100,7 +1104,8 @@ def prepare(base):
     for folder in ["crates", "plan", "scripts", ".github"]:
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)
     for crate, test in [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"),
-                        ("core", "check-suite.py"), ("repo", "check-mutation-shards.py")]:
+                        ("core", "check-suite.py"), ("repo", "check-mutation-shards.py"),
+                        ("repo", "check-linux-labs.py")]:
         baseline = run(base, crate, test)
         if baseline.returncode:
             raise RuntimeError(baseline.stdout)

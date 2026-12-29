@@ -400,6 +400,7 @@ impl<'p> Runner<'p> {
             detail: None,
             duration_ms: None,
             paused_ms: None,
+            omitted: None,
             operations: Vec::new(),
             answer: None,
             exit_code: None,
@@ -524,12 +525,13 @@ impl<'p> Runner<'p> {
                 report.answer = Some(answer);
                 // The worker may have used the time for more changes.
                 let files = if stopped.at < deadline {
-                    files::read(&project, &start.source)
+                    files::capture(&project, &start.source, self.plan.generated_dirs())
                 } else {
                     Err(Problem::Host("stopped after the deadline".into()))
                 };
                 let (end, problem) = match files {
-                    Ok(tree) => {
+                    Ok((tree, omitted)) => {
+                        report.omitted = self.plan.generated_dirs().map(|_| omitted);
                         left = Some(tree);
                         (End::Collected, None)
                     }
@@ -567,6 +569,7 @@ impl<'p> Runner<'p> {
         let trial = match self.run.record(self.plan, report.clone(), left) {
             // The files are too much for the project, or do not fit into it.
             Err(refusal) if left.is_some() => {
+                report.omitted = None;
                 (report.end, report.detail) = (End::Unusable, Some(format!("{refusal:?}")));
                 self.run.record(self.plan, report, None)?
             }
@@ -605,6 +608,7 @@ impl<'p> Runner<'p> {
             detail: None,
             duration_ms: None,
             paused_ms: None,
+            omitted: None,
             answer: None,
             exit_code: None,
             oom_kills: None,

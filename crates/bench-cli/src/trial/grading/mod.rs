@@ -124,6 +124,18 @@ impl<'p> Grades<'p> {
         journal::receipts(&self.trials()?)
     }
 
+    /// Read the private evidence separately. Plans locked without rules have none.
+    pub fn activity(
+        &self,
+        receipt: &Receipt,
+    ) -> Result<Option<modernflowbench_core::suite::activity::Activity>> {
+        journal::activity(
+            &self.trials()?,
+            &self.trial(receipt)?,
+            self.plan.activity_rules_digest(),
+        )
+    }
+
     /// Digests of all versions, in the order in which they were appended.
     pub fn digests(&self) -> Result<Vec<String>> {
         let db = self.database()?;

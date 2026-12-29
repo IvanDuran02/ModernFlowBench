@@ -369,6 +369,10 @@ impl Activity {
                 mark([cmd.start_ms, cmd.end_ms], Repeat);
             }
         }
+        let partial = self.missing_end_from_ms();
+        if let Some(start) = partial {
+            events.push((start, 0, 0));
+        }
         events.push((seen.duration_ms, 0, 0));
         events.sort_unstable();
         let mut active = [0_i32; Repeat as usize + 1];
@@ -399,7 +403,10 @@ impl Activity {
                     split.provider_limit_ms += ms;
                 } else if on(Model) {
                     split.model_ms += ms;
-                } else if report.is_ok() && !on(Unrecognized) {
+                } else if report.is_ok()
+                    && !on(Unrecognized)
+                    && partial.is_none_or(|start| at <= start)
+                {
                     split.idle_ms += ms;
                 } else {
                     split.unknown_ms += ms;
@@ -412,23 +419,38 @@ impl Activity {
         // contributes to both numerator and denominator.
         let eligible = seen.duration_ms - split.paused_ms - split.provider_limit_ms;
         let count = |status| checks.iter().filter(|r| r.command.status == status).count();
-        let measures = report.map(|report| Checks {
-            passed: count(Status::Passed),
-            failed: count(Status::Failed),
-            unfinished: count(Status::Unfinished),
-            unknown_outcome: count(Status::Unknown),
-            unrecognized_ms: unrecognized,
-            share: reading(
-                (eligible > 0)
-                    .then_some([split.checks_ms, eligible])
-                    .ok_or(Reason::NoActiveTime),
-            ),
-            first_check_ms: reading(first_check(commands)),
-            repeats: reading(repeats.map(|rows| Repeats {
-                count: rows.len(),
-                ms: repeated,
-            })),
-            final_version: reading(states.final_version(&checks, commands, report.final_state)),
+        let measures = report.map(|report| {
+            let complete = partial.map_or(Ok(()), |_| Err(Reason::MissingEnd));
+            let first = match partial {
+                Some(start) => first_check(commands)
+                    .ok()
+                    .filter(|ms| *ms <= start)
+                    .ok_or(Reason::MissingEnd),
+                None => first_check(commands),
+            };
+            Checks {
+                passed: count(Status::Passed),
+                failed: count(Status::Failed),
+                unfinished: count(Status::Unfinished),
+                unknown_outcome: count(Status::Unknown),
+                unrecognized_ms: unrecognized,
+                share: reading(
+                    complete.and(
+                        (eligible > 0)
+                            .then_some([split.checks_ms, eligible])
+                            .ok_or(Reason::NoActiveTime),
+                    ),
+                ),
+                first_check_ms: reading(first),
+                repeats: reading(complete.and(repeats).map(|rows| Repeats {
+                    count: rows.len(),
+                    ms: repeated,
+                })),
+                final_version: reading(
+                    complete
+                        .and_then(|()| states.final_version(&checks, commands, report.final_state)),
+                ),
+            }
         });
         Summary {
             between_calls_ms: Reading::known(between),

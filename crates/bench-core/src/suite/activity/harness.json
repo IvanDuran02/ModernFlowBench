@@ -1,0 +1,9 @@
+{
+  "format":"activity-report-1",
+  "commands":[
+    {"start_ms":7010,"end_ms":7020,"steps":["pytest"],"cwd":"/src","status":"failed","start_state":1,"end_state":1},
+    {"start_ms":7040,"end_ms":null,"steps":["cargo test"],"cwd":"/src","status":"background","start_state":1,"end_state":null},
+    {"start_ms":7060,"end_ms":7070,"steps":["pytest"],"cwd":"/src","status":"passed","start_state":1,"end_state":1}
+  ],
+  "final_state":1
+}

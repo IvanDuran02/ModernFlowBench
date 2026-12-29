@@ -1,4 +1,12 @@
 [
+  ["cargo test 2>&1|tail", "passed", "checks", "unknown", ["cargo test"]],
+  ["cargo test 2>&1;echo done", "passed", "checks", "unknown", ["cargo test"]],
+  ["cargo test 2>&1&&echo done", "passed", "checks", "unknown", ["cargo test"]],
+  ["pytest 2>&1>log", "passed", "checks", "passed", ["pytest"]],
+  ["pytest 2>&1<input", "failed", "checks", "unknown", ["pytest"]],
+  ["pytest 0</dev/null", "failed", "checks", "failed", ["pytest"]],
+  ["pytest 1>>log", "failed", "checks", "unknown", ["pytest"]],
+  ["pytest > out/dev/null", "failed", "checks", "unknown", ["pytest"]],
   ["cd app && cargo test 2>&1 | tail -20", "passed", "checks", "unknown", ["cargo test"]],
   ["cargo test | head -n 5 | grep 'failed' | tee log", "failed", "checks", "unknown", ["cargo test"]],
   ["cargo test || true", "passed", "checks", "unknown", ["cargo test"]],

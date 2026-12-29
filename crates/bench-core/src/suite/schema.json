@@ -553,6 +553,7 @@
       "required": ["format", "suite_digest", "components", "request", "calls", "generated_dirs"],
       "properties": {
         "format": { "const": "locked-plan-2" },
+        "activity_rules_digest": { "$ref": "#/$defs/sha", "description": "Absent on earlier plans without activity recording." },
         "suite_digest": { "$ref": "#/$defs/sha" },
         "components": { "$ref": "#/$defs/components" },
         "request": { "$ref": "#/$defs/plan/properties/request" },

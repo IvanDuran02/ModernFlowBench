@@ -81,6 +81,7 @@ fn invalid_or_forged_claims_cannot_change_observations() {
         ("group", json!("checks")),
         ("status", json!(0)),
         ("start_ms", json!(45001)),
+        ("end_ms", json!(39999)),
         ("end_ms", json!(340001)),
         ("cwd", json!("")),
         ("cwd", json!("/work\0project")),
@@ -153,10 +154,10 @@ fn cutoff_requires_a_running_command_and_a_coordinator_stop() {
     case["report"]["commands"][1]["status"] = json!("running");
     case["observed"]["value"]["cutoff_ms"] = json!(null);
     let missing = record(&case);
-    assert_eq!(missing.commands(), Err(Reason::MissingEnd));
+    assert_eq!(missing.commands().unwrap().len(), 1);
     assert_eq!(
-        reopen(&missing.bytes()).unwrap().commands(),
-        Err(Reason::MissingEnd)
+        reopen(&missing.bytes()).unwrap().missing_end_from_ms(),
+        Some(50)
     );
     case["observed"]["value"]["cutoff_ms"] = json!(49);
     assert_eq!(record(&case).commands(), Err(Reason::InvalidReport));
@@ -768,5 +769,114 @@ proptest! {
         let times = json!(summary.split.get().unwrap());
         let total = times.as_object().unwrap().values().map(|n|n.as_u64().unwrap()).sum::<u64>();
         prop_assert_eq!(total,100);
+    }
+}
+
+#[test]
+fn a_partial_report_preserves_only_bounded_commands() {
+    let mut case = examples().pop().unwrap();
+    let cmd = &mut case["report"]["commands"];
+    cmd.as_array_mut().unwrap().swap(0, 1);
+    cmd[0]["start_ms"] = json!(5);
+    let partial = record(&case);
+    assert_eq!(partial.missing_end_from_ms(), Some(5));
+    assert_eq!(partial.commands().unwrap()[0].invocation, 1);
+    assert_eq!(measures(&case)["first_check_ms"]["reason"], "missing_end");
+    let mut doc: Value = serde_json::from_slice(&partial.bytes()).unwrap();
+    // The omitted start consumes at least one of the 4096 command slots.
+    let mut full = doc.clone();
+    let rows = full["reported"]["value"]["commands"]
+        .as_array_mut()
+        .unwrap();
+    *rows = vec![rows[0].clone(); 4095];
+    assert!(reopen(full.to_string().as_bytes()).is_ok());
+    let rows = full["reported"]["value"]["commands"]
+        .as_array_mut()
+        .unwrap();
+    rows.push(rows[0].clone());
+    assert!(reopen(full.to_string().as_bytes()).is_err());
+    full["reported"]["value"]
+        .as_object_mut()
+        .unwrap()
+        .remove("missing_end_from_ms");
+    assert!(reopen(full.to_string().as_bytes()).is_ok());
+    let mut excessive = doc.clone();
+    for row in excessive["reported"]["value"]["commands"]
+        .as_array_mut()
+        .unwrap()
+    {
+        row["programs"] = json!(vec!["pytest"; 17]);
+    }
+    assert!(reopen(excessive.to_string().as_bytes()).is_err());
+    let mut reversed = doc.clone();
+    reversed["reported"]["value"]["commands"][1]["start_ms"] = json!(9);
+    assert!(reopen(reversed.to_string().as_bytes()).is_err());
+    doc["reported"]["value"]["missing_end_from_ms"] = json!(101);
+    assert!(reopen(doc.to_string().as_bytes()).is_err());
+    doc["reported"]["value"]["missing_end_from_ms"] = json!(5);
+    doc["reported"]["value"]["commands"] = json!([]);
+    assert!(reopen(doc.to_string().as_bytes()).is_err());
+    for (key, bad) in [
+        ("start_ms", json!(11)),
+        ("steps", json!([])),
+        ("cwd", json!("relative")),
+    ] {
+        let mut invalid = case.clone();
+        invalid["report"]["commands"][0][key] = bad;
+        assert_eq!(record(&invalid).commands(), Err(Reason::InvalidReport));
+    }
+    case["report"]["commands"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    assert_eq!(
+        reopen(&record(&case).bytes()).unwrap().commands(),
+        Err(Reason::MissingEnd)
+    );
+    assert_eq!(record(&case).commands(), Err(Reason::MissingEnd));
+    case["report"]["commands"][0]["start_ms"] = json!(101);
+    assert_eq!(record(&case).commands(), Err(Reason::InvalidReport));
+}
+
+#[test]
+fn harness_times_must_be_absolute_and_within_the_trial() {
+    let case = examples().pop().unwrap();
+    let seen = record(&case).observed().clone();
+    let read = |raw: &Value| {
+        Activity::from_harness(
+            attempt(),
+            seen.clone(),
+            Ok(raw.to_string().as_bytes()),
+            &rules_digest(),
+            7000,
+        )
+        .unwrap()
+    };
+    let mut raw: Value = serde_json::from_str(include_str!("harness.json")).unwrap();
+    assert_eq!(read(&raw).bytes(), record(&case).bytes());
+    for (path, forged) in [
+        ("/format", json!("activity-1")),
+        ("/commands/0/start_ms", json!(6999)),
+        ("/commands/0/end_ms", json!(6999)),
+        ("/commands/2/end_ms", json!(7101)),
+    ] {
+        let mut invalid = raw.clone();
+        *invalid.pointer_mut(path).unwrap() = forged;
+        assert_eq!(read(&invalid).commands(), Err(Reason::InvalidReport));
+    }
+    raw.as_object_mut().unwrap().remove("format");
+    assert_eq!(read(&raw).commands(), Err(Reason::InvalidReport));
+    let failed =
+        |why| Activity::from_harness(attempt(), seen.clone(), Err(why), &rules_digest(), 7000);
+    assert!(failed(Reason::CoordinatorLost).is_err());
+    for why in [
+        Reason::Unavailable,
+        Reason::NotReported,
+        Reason::InvalidReport,
+        Reason::Limit,
+    ] {
+        let read = reopen(&failed(why).unwrap().bytes()).unwrap();
+        assert_eq!(read.observed(), &seen);
+        assert_eq!(read.commands(), Err(why));
     }
 }

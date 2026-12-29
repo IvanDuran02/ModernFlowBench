@@ -179,7 +179,7 @@ CASES = [
      "names_are_classified_by_what_an_agent_does_with_them"),
     ("core", "context.rs", " && !skill(n)", "", "names_are_classified_by_what_an_agent_does_with_them"),
     ("core", "context.rs", " && n + 1 < parts.len()", "", "names_are_classified_by_what_an_agent_does_with_them"),
-    ("core", "suite/profile.rs", "|| !text ||", "||", "component_documents_cannot_hide_or_smuggle_files"),
+    ("core", "suite/profile.rs", "|| text.contains('\\0') ||", "||", "component_documents_cannot_hide_or_smuggle_files"),
     ("core", "suite/profile.rs", "|| file.exec()", "", "component_documents_cannot_hide_or_smuggle_files"),
     ("core", "suite/profile.rs", "Tree::new(files.collect())?;", "drop(files);",
      "component_documents_cannot_hide_or_smuggle_files"),
@@ -373,6 +373,15 @@ CASES = [
      "trials_share_no_files_with_each_other_or_the_plan"),
     ("cli", "suite/mod.rs", "OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW", "OFlags::PATH | OFlags::DIRECTORY",
      "trials_share_no_files_with_each_other_or_the_plan"),
+    ("core", "suite/profile.rs", "if !only_text(text) {", "if false {", "component_documents_cannot_hide_or_smuggle_files"),
+    ("core", "suite/profile.rs", "if loaded && ", "if false && ", "component_documents_cannot_hide_or_smuggle_files"),
+    ("core", "suite/profile.rs", "owner.custom() && owner.state == State::Available;", "owner.custom();",
+     "component_documents_cannot_hide_or_smuggle_files"),
+    ("core", "suite/markdown.rs", "is_none_or(char::is_whitespace)", "is_some_and(char::is_whitespace)",
+     "settings_are_told_apart_from_text"),
+    ("core", "suite/markdown.rs", "known && line.starts_with", "line.starts_with", "settings_are_told_apart_from_text"),
+    ("core", "suite/markdown.rs", ".trim_start_matches('\\u{feff}')", "", "settings_are_told_apart_from_text"),
+    ("core", "suite/markdown.rs", "if !known {", "if false {", "settings_are_told_apart_from_text"),
 ]
 
 

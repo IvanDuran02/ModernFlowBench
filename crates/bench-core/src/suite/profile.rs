@@ -2,6 +2,7 @@
 use super::{
     File, Refusal, Result,
     context::{AGENT_DIRS, Context, classify, private_key_header, sensitive_name},
+    markdown::only_text,
     records::Id,
     strict,
     tree::{Content, Tree, covers, valid_path, valid_rule},
@@ -216,9 +217,12 @@ impl Components {
                 }
                 // Settings, hooks and shell profiles could start programs.
                 let known = home_kind(path) == Some(component.kind);
-                let text = std::str::from_utf8(file.bytes()).is_ok_and(|t| !t.contains('\0'));
-                if !known || !text || file.exec() {
+                let text = std::str::from_utf8(file.bytes()).unwrap_or("\0");
+                if !known || text.contains('\0') || file.exec() {
                     return Err(refuse("home_file"));
+                }
+                if !only_text(text) {
+                    return Err(refuse("settings"));
                 }
                 if home.insert(path.clone(), (row, file)).is_some() {
                     return Err(refuse("claimed_twice"));
@@ -230,6 +234,17 @@ impl Components {
             .iter()
             .map(|(p, (_, f)): (&String, &(usize, File))| (p.clone(), f.clone()));
         Tree::new(files.collect())?;
+        for (path, row) in &owners {
+            let owner = &rows[*row];
+            let bytes = tree.files()[path].bytes();
+            let loaded = owner.custom() && owner.state == State::Available;
+            if loaded && !only_text(&String::from_utf8_lossy(bytes)) {
+                return Err(Refusal::Component(
+                    owner.component_id.to_string(),
+                    "settings",
+                ));
+            }
+        }
         // Someone has to decide about every file that an agent might load.
         for path in tree.files().keys() {
             let Some(context) = classify(path) else {

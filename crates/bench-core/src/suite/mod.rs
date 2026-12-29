@@ -43,6 +43,7 @@ mod driver;
 #[cfg(any(test, feature = "fixture-tests"))]
 pub mod fixture;
 mod freeze;
+mod markdown;
 mod plan;
 mod profile;
 mod records;

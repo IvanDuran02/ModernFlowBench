@@ -1006,7 +1006,7 @@ CASES = [
     ("core", "suite/run.rs", "TrialFormat::Legacy => (None, None),", "TrialFormat::Legacy => (Some(0), None),",
      "original_trials_reopen_without_inventing_a_pause_measurement"),
     ("core", "suite/run.rs", "self.derive(plan, report, left.as_ref(), TrialFormat::Legacy)?",
-     "self.record(plan, report, left.as_ref())?", "original_trials_reopen_without_inventing_a_pause_measurement"),
+     "self.record_files(plan, report, left.as_ref())?", "original_trials_reopen_without_inventing_a_pause_measurement"),
     ("core", "suite/run.rs", "=> (*paused_ms, omitted.clone()),",
      "=> (Some(0), omitted.clone()),", "pauses_are_part_of_the_measured_duration"),
     ("core", "suite/run.rs", "run.objects.stored(&mut object)?;", "", "a_trial_reopens_from_its_digests_alone"),

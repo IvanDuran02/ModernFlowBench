@@ -1611,7 +1611,7 @@ fn the_files_of_every_arm_fit_and_count() {
 
 /// A synthetic subscription that may use so many units in total.
 pub(super) struct Account {
-    broker: Broker,
+    pub(super) broker: Broker,
     limit: i64,
     /// Of these, one attempt gets so many.
     each: i64,

@@ -7,6 +7,9 @@ pub mod supervisor;
 use ids::Namespace;
 mod records;
 pub mod render;
+#[cfg(test)]
+#[path = "verifier/fixture.rs"]
+mod rewards;
 mod store;
 pub mod suite;
 pub mod trial;

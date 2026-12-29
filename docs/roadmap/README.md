@@ -51,7 +51,7 @@ Each row is a reviewable outcome, divisible into smaller PRs. Develop adapters a
 | M2.6b | Live checks on authorized synthetic inputs after confinement passes | Complete the [route evidence checks](providers.md#evidence-before-enabling-a-route) for the core adapter. Record blocked and untested alternatives. |
 | M2.7 | [Independent grading and offline regrade](../grading.md) | Exercise controls and real cross-service assertions. Reject forged passes. Regrade without inference, preserving the original verdict. |
 | M2.8 | Concurrent admission, pressure handling, bounded reporting and restart reconciliation | Race two controllers, stream gigabytes, exhaust each resource separately and repeat the crash matrix at concurrency. Demonstrate retained bytes and actual reclamation. |
-| M2.9 | End-to-end pilot, compatibility report and independent audit | Reproduce the exit evidence below and resolve core blocking findings before M3. Track independent capability gates separately. |
+| M2.9 | [Offline pilot, compatibility report and audit scope](../pilot.md) | Reproduce the exit evidence below and resolve core blocking findings before M3. Track independent capability gates separately. |
 
 ### M2.1 command output
 

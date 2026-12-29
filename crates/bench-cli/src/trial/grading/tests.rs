@@ -37,6 +37,7 @@ fn stored(plan: &Locked, n: u64) -> Scratch {
             answer: None,
             exit_code: None,
             duration_ms: None,
+            paused_ms: None,
             oom_kills: None,
             operations: vec![],
             proof: Proof::Emptied,
@@ -45,6 +46,7 @@ fn stored(plan: &Locked, n: u64) -> Scratch {
         if end != End::NotStarted {
             journal::launch(&db, &report.attempt).unwrap();
             report.duration_ms = Some(12);
+            report.paused_ms = Some(if end == End::Collected { 7 } else { 0 });
             report.exit_code = Some(1);
             report.oom_kills = Some(0);
         }
@@ -306,12 +308,16 @@ fn cells_keep_the_schedule_and_never_mix_versions() {
         let record = row.record();
         assert_eq!(record["cell"], serde_json::json!(plan.schedule()[index]));
         if index >= 2 {
+            assert_eq!(row.paused_ms(), None);
+            assert_eq!(row.pause_reason(), Some("not_applicable"));
             assert_eq!(record["outcome"]["status"], "unrun");
             assert!(record["grade_id"].is_null());
             assert_eq!(record["attempt_ids"], serde_json::json!([]));
         } else {
             assert_eq!(record["attempt_ids"].as_array().unwrap().len(), 1);
             assert_eq!(record["usage"]["duration_ms"]["value"], 12);
+            assert_eq!(row.paused_ms(), Some([7, 0][index]));
+            assert_eq!(row.pause_reason(), None);
         }
     }
     assert_eq!(rows[0].digest(), first.cell().digest());
@@ -329,6 +335,7 @@ fn cells_keep_the_schedule_and_never_mix_versions() {
     );
     assert_eq!(again[0].record()["outcome"]["status"], "fail");
     assert_eq!(again[0].record()["usage"], rows[0].record()["usage"]);
+    assert_eq!(grades.cells(Some(&driver)).unwrap()[0].paused_ms(), Some(7));
     assert_eq!(
         grades.cells(None).unwrap()[0].digest(),
         first.cell().digest()

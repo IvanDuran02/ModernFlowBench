@@ -9,6 +9,7 @@ pub mod grading;
 mod journal;
 mod pooled;
 mod sandbox;
+mod watch;
 mod wire;
 
 use crate::broker::{
@@ -29,12 +30,9 @@ use std::{
     io::{self, Read, Write},
     os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, AtomicI64, Ordering},
-        mpsc::{self, RecvTimeoutError},
-    },
-    thread::Builder,
+    sync::atomic::{AtomicBool, Ordering},
 };
+use watch::{Reading, Watch};
 
 pub use journal::Receipt;
 
@@ -401,6 +399,7 @@ impl<'p> Runner<'p> {
             end: End::NotStarted,
             detail: None,
             duration_ms: None,
+            paused_ms: None,
             operations: Vec::new(),
             answer: None,
             exit_code: None,
@@ -428,7 +427,7 @@ impl<'p> Runner<'p> {
         let room = match opened {
             Ok(room) if !cancel.load(Ordering::Relaxed) => room,
             Ok(room) => {
-                report.proof = room.stop()?.proof;
+                report.proof = room.stop(None)?.proof;
                 report.detail = Some("cancelled".into());
                 return self.finish(report, None);
             }
@@ -445,26 +444,27 @@ impl<'p> Runner<'p> {
         if let Some(pool) = pool
             && let Err((_, detail)) = pool.check(pooled::Phase::Handoff)
         {
-            report.proof = room.stop()?.proof;
+            report.proof = room.stop(None)?.proof;
             report.detail = Some(detail);
             return self.finish(report, None);
         }
         if let Some(approval) = &inference
             && let Err((_, detail)) = approval.valid()
         {
-            report.proof = room.stop()?.proof;
+            report.proof = room.stop(None)?.proof;
             report.detail = Some(detail);
             return self.finish(report, None);
         }
         if pool.is_some() && cancel.load(Ordering::Relaxed) {
-            report.proof = room.stop()?.proof;
+            report.proof = room.stop(None)?.proof;
             report.detail = Some("cancelled".into());
             return self.finish(report, None);
         }
         journal::launch(&db, &turn.attempt)?;
         self.point("launched")?;
 
-        let began = boot_ms();
+        let start_time = Reading::now();
+        let began = start_time.ms();
         let deadline = began + 1000 * seconds as i64;
         let mut talk = Talk {
             pool,
@@ -475,16 +475,17 @@ impl<'p> Runner<'p> {
             received: Vec::new(),
             deadline,
             cancel,
-            watch: Watch::new(began),
+            watch: Watch::new(start_time),
         };
         let mut ended = talk.run(&task, inference.as_deref_mut());
-        let absent = talk.watch.absent.into_inner();
+        let watch = talk.watch;
+        let absent = watch.absent();
         let mut received = talk.received;
         self.point("answered")?;
         // A worker can close the conversation and go on.
-        let left_early = matches!(ended, Err((End::Exited, _))) && !room.ended();
+        let left_early = matches!(ended, Err((End::Exited, _))) && !room.ended(&watch);
         // Everything else can take time, so it has to wait.
-        let stopped = room.stop()?;
+        let stopped = room.stop(Some(&watch))?;
         // A worker may have written while the provider was busy. Look for
         // markers across the boundary between the partial line and the socket.
         if let Err((End::Exited | End::Protocol | End::Refused | End::Timeout, _)) = ended {
@@ -513,6 +514,7 @@ impl<'p> Runner<'p> {
         report.operations = journal::operations(&db, &turn.attempt)?;
         report.proof = stopped.proof;
         report.duration_ms = u64::try_from(stopped.at - began).ok();
+        report.paused_ms = report.duration_ms.map(|ms| watch.paused_ms(ms));
         (report.exit_code, report.oom_kills) = (stopped.exit_code, stopped.oom_kills);
         let project = stopped.project;
         self.point("stopped")?;
@@ -602,6 +604,7 @@ impl<'p> Runner<'p> {
             },
             detail: None,
             duration_ms: None,
+            paused_ms: None,
             answer: None,
             exit_code: None,
             oom_kills: None,
@@ -658,50 +661,6 @@ fn clean(plan: &Locked, worker: &[u8]) -> Result<()> {
         return Err(Refusal::Leak("worker".into()).into());
     }
     Ok(())
-}
-
-/// Notices when nobody looked after a worker for so long that it may have lost
-/// time, because this process was paused, busy or the computer slept.
-struct Watch {
-    looked: AtomicI64,
-    absent: AtomicBool,
-}
-
-impl Watch {
-    fn new(now: i64) -> Self {
-        let absent = AtomicBool::new(false);
-        Self {
-            looked: now.into(),
-            absent,
-        }
-    }
-
-    /// Returns the time. No moment may be missing between two looks.
-    fn look(&self) -> i64 {
-        let now = boot_ms();
-        if now - self.looked.swap(now, Ordering::Relaxed) >= ABSENT_MS {
-            self.absent.store(true, Ordering::Relaxed);
-        }
-        now
-    }
-
-    /// Do something that may take its time. Only a process that stands still
-    /// counts as absent meanwhile.
-    fn during<T>(&self, work: impl FnOnce() -> T) -> T {
-        std::thread::scope(|scope| {
-            // The other end is gone as soon as the work ends, in any way.
-            let (working, ended) = mpsc::channel::<()>();
-            // If this does not start, all of the time counts.
-            let _ = Builder::new().spawn_scoped(scope, move || {
-                while ended.recv_timeout(sandbox::TICK) == Err(RecvTimeoutError::Timeout) {
-                    self.look();
-                }
-            });
-            let result = work();
-            drop(working);
-            result
-        })
-    }
 }
 
 /// Name of the service for one attempt. After a crash it leads to whatever

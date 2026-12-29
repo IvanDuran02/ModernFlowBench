@@ -1,0 +1,221 @@
+//! The boot clock keeps running through suspend. The monotonic clock stops.
+//! Only differences within this trial count, including between provider ticks.
+use super::{ABSENT_MS, sandbox};
+use rustix::time::{ClockId, clock_gettime};
+use std::{
+    sync::{
+        Mutex,
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread::Builder,
+};
+
+const NS_PER_MS: i64 = 1_000_000;
+
+#[derive(Clone, Copy)]
+pub(super) struct Reading {
+    boot: i64,
+    before: i64,
+    after: i64,
+}
+
+impl Reading {
+    pub(super) fn now() -> Self {
+        Self::read(|clock| {
+            let t = clock_gettime(clock);
+            t.tv_sec * 1_000_000_000 + t.tv_nsec
+        })
+    }
+
+    fn read(ns: impl Fn(ClockId) -> i64) -> Self {
+        // Bracket the boot reading. Even a deschedule between clock reads
+        // must not look like sleep. Compare before rounding to milliseconds.
+        let before = ns(ClockId::Monotonic);
+        let boot = ns(ClockId::Boottime);
+        let after = ns(ClockId::Monotonic);
+        Self {
+            boot,
+            before,
+            after,
+        }
+    }
+
+    pub(super) fn ms(self) -> i64 {
+        self.boot / NS_PER_MS
+    }
+}
+
+struct Observations {
+    last: Reading,
+    paused_ns: i64,
+    absent: bool,
+}
+
+impl Observations {
+    fn observe(&mut self, now: Reading) {
+        let elapsed = now.boot - self.last.boot;
+        let awake = now.after - self.last.before;
+        let asleep = (elapsed - awake).max(0);
+        // A long gap while awake counts in full, including any sleep within
+        // it. Otherwise count only the sleep, even if shorter than a tick.
+        self.paused_ns += if elapsed - asleep >= ABSENT_MS * NS_PER_MS {
+            elapsed
+        } else {
+            asleep
+        };
+        // Preserve the original rule for an unanswered conversation.
+        self.absent |= now.ms() - self.last.ms() >= ABSENT_MS;
+        self.last = now;
+    }
+}
+
+/// The coordinator and the provider heartbeat share one ordered timeline.
+pub(super) struct Watch(Mutex<Observations>);
+
+impl Watch {
+    pub(super) fn new(start: Reading) -> Self {
+        Self(Mutex::new(Observations {
+            last: start,
+            paused_ns: 0,
+            absent: false,
+        }))
+    }
+
+    pub(super) fn look(&self) -> i64 {
+        let mut log = self.0.lock().unwrap();
+        let now = Reading::now();
+        log.observe(now);
+        now.ms()
+    }
+
+    pub(super) fn absent(&self) -> bool {
+        self.0.lock().unwrap().absent
+    }
+
+    pub(super) fn paused_ms(&self, duration_ms: u64) -> u64 {
+        let ns = self.0.lock().unwrap().paused_ns;
+        // Round once. The duration uses truncated boot timestamps, so it
+        // can be one millisecond shorter than the rounded interval.
+        duration_ms.min(((ns + NS_PER_MS / 2) / NS_PER_MS) as u64)
+    }
+
+    /// Do something that may take its time. Only a process that stands still
+    /// counts as absent meanwhile.
+    pub(super) fn during<T>(&self, work: impl FnOnce() -> T) -> T {
+        std::thread::scope(|scope| {
+            // The other end is gone as soon as the work ends, in any way.
+            let (working, ended) = mpsc::channel::<()>();
+            // If this does not start, all of the time counts.
+            let _ = Builder::new().spawn_scoped(scope, move || {
+                while ended.recv_timeout(sandbox::TICK) == Err(RecvTimeoutError::Timeout) {
+                    self.look();
+                }
+            });
+            let result = work();
+            drop(working);
+            result
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    // The boot clock advances through each simulated sleep. The monotonic
+    // clock advances through a process stop but not a system sleep.
+    #[test]
+    fn sleep_and_gaps_count_once_across_the_whole_trial() {
+        let sample = |boot, awake| {
+            Reading::read(|id| match id {
+                ClockId::Boottime => boot * NS_PER_MS,
+                ClockId::Monotonic => awake * NS_PER_MS,
+                _ => panic!("unexpected trial clock"),
+            })
+        };
+        let watch = Watch::new(sample(5_000, 200));
+        for (boot, awake, paused) in [
+            (5_999, 1_199, 0),      // 999 ms is below the threshold.
+            (6_999, 2_199, 1_000),  // Exactly one second away.
+            (7_249, 2_249, 1_200),  // Slept 200 ms between ticks.
+            (10_299, 2_299, 4_200), // Another sleep, not the 50 ms awake.
+            (12_099, 3_599, 6_000), // A gap with 500 ms of sleep inside it.
+            (12_149, 3_649, 6_000),
+        ] {
+            watch.0.lock().unwrap().observe(sample(boot, awake));
+            assert_eq!(watch.paused_ms((boot - 5_000) as u64), paused);
+        }
+    }
+
+    #[test]
+    fn fractional_sleeps_round_once_and_fit_the_duration() {
+        let watch = Watch::new(Reading {
+            boot: 0,
+            before: 0,
+            after: 0,
+        });
+        for boot in [400_000, 800_000, 1_200_000] {
+            watch.0.lock().unwrap().observe(Reading {
+                boot,
+                before: 0,
+                after: 0,
+            });
+        }
+        assert_eq!(watch.paused_ms(1), 1);
+        watch.0.lock().unwrap().observe(Reading {
+            boot: 1_600_000,
+            before: 0,
+            after: 0,
+        });
+        assert_eq!(watch.paused_ms(1), 1);
+    }
+
+    #[test]
+    fn time_between_clock_reads_is_not_sleep() {
+        let watch = Watch::new(Reading {
+            boot: 999_990,
+            before: 99_990,
+            after: 100_000,
+        });
+        for reading in [
+            Reading {
+                boot: 1_000_010,
+                before: 100_001,
+                after: 100_020,
+            },
+            // The coordinator lost 60 ms between the two reads.
+            Reading {
+                boot: 61_000_010,
+                before: 100_020,
+                after: 60_100_020,
+            },
+            Reading {
+                boot: 61_000_040,
+                before: 60_100_030,
+                after: 60_100_050,
+            },
+        ] {
+            watch.0.lock().unwrap().observe(reading);
+        }
+        assert_eq!(watch.paused_ms(61), 0);
+    }
+
+    #[test]
+    fn no_moment_is_missing_next_to_a_provider() {
+        for takes in [0, 200] {
+            // This happened just before the provider was asked.
+            let mut earlier = Reading::now();
+            earlier.boot -= ABSENT_MS * NS_PER_MS;
+            let watch = Watch::new(earlier);
+            watch.during(|| sleep(Duration::from_millis(takes)));
+            watch.look();
+            assert!(watch.absent(), "{takes}");
+            let watch = Watch::new(Reading::now());
+            watch.during(|| sleep(Duration::from_millis(takes)));
+            watch.look();
+            assert!(!watch.absent(), "{takes}");
+        }
+    }
+}

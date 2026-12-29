@@ -24,6 +24,7 @@ fn report(plan: &Locked) -> Report {
         end: End::Collected,
         detail: Some("PASS".into()),
         duration_ms: Some(1),
+        paused_ms: Some(0),
         operations: vec![],
         answer: Some("done".into()),
         exit_code: Some(0),
@@ -78,11 +79,13 @@ fn every_end_has_one_adjudication() {
             row.answer = None;
         }
         match end {
+            Collected => row.paused_ms = Some(1),
             Timeout => row.duration_ms = Some(plan.timeout_seconds() * 1000),
             OutOfMemory => row.oom_kills = Some(1),
             Unsettled => row.operations.push("1".repeat(64).try_into().unwrap()),
-            NotStarted => {
+            NotStarted | Interrupted => {
                 row.duration_ms = None;
+                row.paused_ms = None;
                 row.oom_kills = None;
                 row.exit_code = None;
             }
@@ -101,6 +104,10 @@ fn every_end_has_one_adjudication() {
             continue;
         }
         let grade = grade.unwrap();
+        assert_eq!(grade.cell().paused_ms(), trial.report().paused_ms);
+        if end == Interrupted {
+            assert_eq!(grade.cell().pause_reason(), Some("coordinator_lost"));
+        }
         let record = grade.record();
         let outcome = &record["outcome"];
         assert_eq!(outcome["status"], status, "{end:?}");

@@ -1,7 +1,7 @@
 //! Hostile workers in the real sandbox. None of them uses the network or any
 //! account, and nothing here is started by ordinary tests.
 use super::{
-    tests::{Account, Fake, demand, hasty, never, setup},
+    tests::{Account, Fake, check_end, demand, hasty, never, setup},
     *,
 };
 use crate::{broker::tests::Scratch, suite::tests::ran_one_test};
@@ -362,8 +362,6 @@ send(answer="done")
     let eater = "data = [bytes([1]) * (1 << 20) for _ in range(1 << 12)]";
     let (long, short) = (locked(), hasty());
     let nothing = |_: &str| ();
-    let cancel = never();
-    let cancelled = |_: &str| cancel.store(true, Ordering::Relaxed);
     let stop = |name: &str| {
         let stop = ["--user", "stop", name];
         let status = Command::new("/usr/bin/systemctl").args(stop).status();
@@ -397,29 +395,33 @@ send(answer="done")
         ),
         (&long, "infer(1, 'text')", &nothing, End::Refused, None),
         (&short, "", &nothing, End::Timeout, None),
-        (&long, "", &cancelled, End::Cancelled, None),
+        (&long, "", &nothing, End::Cancelled, None),
     ];
     std::thread::scope(|scope| {
         for (plan, last, act, end, exit_code) in table {
-            let cancel = if end == End::Cancelled {
-                &cancel
-            } else {
-                &NEVER
-            };
             scope.spawn(move || {
                 let body = format!("{WRITERS}\n{last}\ntime.sleep(60)");
-                let trial = trial_of(plan, &body, cancel, act);
-                let report = trial.report();
-                assert_eq!(
-                    (report.end, report.exit_code),
-                    (end, exit_code),
-                    "{report:?}"
-                );
-                assert_eq!(report.paused_ms, Some(0), "{report:?}");
-                let killed = report.oom_kills.is_some_and(|kills| kills > 0);
-                assert_eq!(killed, end == End::OutOfMemory, "{report:?}");
-                let outside = report.detail.as_deref() == Some("ended from outside");
-                assert_eq!(outside, (end, exit_code) == (End::Interrupted, None));
+                check_end(end, last, || {
+                    let cancel = never();
+                    let cancelled = |_: &str| cancel.store(true, Ordering::Relaxed);
+                    let act = if end == End::Cancelled {
+                        &cancelled
+                    } else {
+                        act
+                    };
+                    let trial = trial_of(plan, &body, &cancel, act);
+                    let report = trial.report();
+                    assert_eq!(report.exit_code, exit_code, "{report:?}");
+                    let killed = report.oom_kills.is_some_and(|kills| kills > 0);
+                    assert_eq!(killed, end == End::OutOfMemory, "{report:?}");
+                    let outside = report.detail.as_deref() == Some("ended from outside");
+                    assert_eq!(
+                        outside,
+                        (end, exit_code) == (End::Interrupted, None),
+                        "{report:?}"
+                    );
+                    trial
+                });
             });
         }
     });

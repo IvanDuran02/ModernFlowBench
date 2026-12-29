@@ -49,6 +49,8 @@ struct Observations {
     last: Reading,
     paused_ns: i64,
     absent: bool,
+    #[cfg(test)]
+    readings: std::collections::VecDeque<Reading>,
 }
 
 impl Observations {
@@ -78,12 +80,25 @@ impl Watch {
             last: start,
             paused_ns: 0,
             absent: false,
+            #[cfg(test)]
+            readings: Default::default(),
         }))
+    }
+
+    /// Start at zero and advance both clocks to each supplied millisecond.
+    #[cfg(test)]
+    pub(super) fn scripted(times: &[i64]) -> Self {
+        let sample = |ms| Reading::read(|_| ms * NS_PER_MS);
+        let watch = Self::new(sample(0));
+        watch.0.lock().unwrap().readings = times.iter().copied().map(sample).collect();
+        watch
     }
 
     pub(super) fn look(&self) -> i64 {
         let mut log = self.0.lock().unwrap();
         let now = Reading::now();
+        #[cfg(test)]
+        let now = log.readings.pop_front().unwrap_or(now);
         log.observe(now);
         now.ms()
     }

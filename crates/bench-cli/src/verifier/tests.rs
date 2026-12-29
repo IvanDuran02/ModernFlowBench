@@ -24,7 +24,9 @@ fn rewards() -> Fixture {
     f.0["cases"].as_array_mut().unwrap().truncate(1);
     let case = &mut f.0["cases"][0];
     case["prompt"] = json!(
-        "Collect the reward once, even after a reconnect. Preserve balance reads and outage handling."
+        "Collect the reward once, even after a reconnect. Preserve balance reads and outage handling. \
+         Use HTTP/1.0 with 200 OK or 503 Unavailable, CRLF, no headers, a blank CRLF line, \
+         then one to three ASCII decimal digits and LF."
     );
     let candidate = &mut case["candidate"];
     candidate["candidate_id"] = json!("candidate_rewards");

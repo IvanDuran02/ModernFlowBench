@@ -24,6 +24,9 @@ impl Tools {
     pub(super) fn load() -> io::Result<Self> {
         let mut paths: Vec<_> = [
             "gcc",
+            "sh",
+            "env",
+            "cat",
             "as",
             "ld",
             "bwrap",
@@ -56,6 +59,9 @@ impl Tools {
             let before = pin(&path)?;
             let mut hash = Sha256::new();
             io::copy(&mut fs::File::open(&path)?, &mut hash)?;
+            if pin(&path)? != before {
+                return Err(io::Error::other("verifier tool changed while hashing"));
+            }
             hashes.push(format!("{:x}", hash.finalize()));
             files.push((path, before));
         }

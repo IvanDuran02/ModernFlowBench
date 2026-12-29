@@ -9,7 +9,7 @@ This is a Rust library for synthetic projects. It adds no command. The scripted 
 ## Grade a run
 
 1. Close the runner. Open `trial::grading::Grades` with the private run folder and the confirmed [plan](suite.md). `receipts` lists finished attempts in order. An unfinished one stays where it is until the runner recovers it.
-2. Call `Grades::check` with a new stamp and a driver. This repeats the suite controls. The driver must reach the same verdict for every scripted edit, even on rejected cases, and leave out the same cases for the same reasons. An unstable or lost control cannot qualify a driver. This step leaves the locked plan and schedule alone.
+2. Call `Grades::check` with a new stamp and a driver. This repeats the suite controls. The driver must reach the same verdict for every scripted edit, even on rejected cases, and leave out the same cases for the same reasons. An unstable or lost control cannot qualify a driver. Such a plan cannot start a run or launch another worker. An older run still opens for recovery. This step leaves the locked plan and schedule alone.
 3. Call `Checked::grade` for each receipt. It checks the attempt against the run journal, including its place, launch and requests. It derives the capture and the complete project again. Only the driver that passed the controls can grade these files.
 4. Keep the grade digest. `Grades::lookup` maps a receipt to the original or to the latest version for a specified regrade driver. `Grades::digests` lists all saved versions. `Grades::reopen` needs only the digest after the store is open. It replays the controls and trial observations and checks the derived records, including the manifests. It runs nothing.
 5. For another version, call `Grades::check` again, then `Checked::regrade` with the **original** digest. A regrade is exploratory. It cannot replace the original or become the parent of another regrade. Offline grading has no runner, worker program, broker handle or inference permission.
@@ -22,7 +22,7 @@ In memory, use `Grader::check` with the locked plan and its run. Pass a reopened
 
 The driver gets the complete project with the unmanaged edit. It also gets the check IDs, inputs and suite seed. It builds twice from scratch. It must give the same observation both times. Each answer must carry the full check ID in the frozen order. A missing, repeated, extra or reordered ID invalidates the observation. An explicit `None` for a question means the program **ran** and gave no usable answer. That check failed.
 
-After a broken build or any missing output the driver also builds the unchanged **complete** project each time. Its answers must reproduce the whole baseline observed during the recheck. If the control fails, the grade is invalid. This is the tree to which `Trial::result` applied the edit. Using an arm that lacks files would change two things at once. Disagreement between runs is invalid even if neither run passed.
+After a broken build or any missing output the driver checks the unchanged **complete** project each time. A no-op is already that control. A known crash can leave one answer missing if the control still gives at least one usable answer. Its answers must reproduce the whole baseline observed during the recheck. If the control fails, the grade is invalid. This is the tree to which `Trial::result` applied the edit. Using an arm that lacks files would change two things at once. Disagreement between complete runs is invalid even if neither run passed. It cannot be retried to obtain a better score.
 
 | Status | Reason | Evidence |
 | --- | --- | --- |
@@ -32,7 +32,8 @@ After a broken build or any missing output the driver also builds the unchanged 
 | `fail` | `build_break` | The edit breaks the build twice. Both unchanged builds succeed and agree. |
 | `fail` | `task_timeout` | The trial timed out. |
 | `fail` | `abandoned` | The trial ended as `exited`, `protocol`, `refused` or `unusable`. This follows the recorded `failed` phase. Even a request without prior approval ends as `refused`. Check the grants before launch. |
-| `invalid` | `grader` | The driver was lost, changed identity, exceeded the answer limits, returned malformed checks or disagreed with itself. Check the driver and its tools. |
+| `invalid` | `grader` | The driver was lost, changed identity, exceeded the answer limits, returned malformed checks or could not reproduce a healthy baseline. Check the driver and its tools. |
+| `invalid` | `uncertain` | The driver returned different complete observations with a healthy baseline. Inspect the edit for instability. |
 | `invalid` | `uncertain` | The trial ended as `out_of_memory`, `unsettled`, `interrupted` or `cancelled` after launch. Review the [trial evidence](trials.md#how-a-trial-ends). |
 | `invalid` | `uncertain` | The capture touched a protected path or exposed a grader marker. Quarantine it for independent review under [C10](../plan/m0/02-laws.md) and the [scoring contract](../plan/protocol.md#scoring-contract). The driver never sees this edit. |
 | `unrun` | `cancelled` | A place still free at close has no grade, attempts or spend. A `not_started` receipt leaves its place free. |
@@ -47,7 +48,7 @@ Only run this lab on an approved, disposable host. Use the [compiler lab prerequ
 
 [Bubblewrap](../crates/bench-cli/src/verifier/sandbox.py) gives the compiler a read-only project, read-only `/usr`, private scratch space and no outside network. Each question starts a new sandbox with just the program and its input. The controller requires a launch and exit report. It collects at most 4 MiB of executable and 64 KiB of answer per question. A malformed response or an absent service report is lost evidence. The build has 20 seconds and each program has 2 seconds, 96 MiB of address space per process and 16 MiB of scratch. The whole service shares the limits below. The client uses a 65 second deadline and a reply limit of 8 MiB. A unit named `mfb-verify-<random>.service` expires even if its caller dies.
 
-The recipes accept at most 256 files, 8 MiB of source, 64 KiB per input and 14 program starts per call. A repeated request uses two starts. Larger inputs lose the observation. Keep the tools and system image fixed. The pin covers the named tools and selected headers, not every file under `/usr`, the kernel or the entire system image. This lab does not authorize arbitrary projects or provide isolation for hosted workloads.
+The recipes accept at most 256 files, 8 MiB of source, 64 KiB per input and 14 program starts per call. A repeated request uses two starts. Larger inputs lose the observation. Keep the tools and system image fixed. The pin covers the named tools and selected headers, not every file under `/usr`, the kernel or the entire system image. The Python standard library, libpython, SQLite, the dynamic loader, GCC’s collect2 and the C startup objects are outside the pin. This lab does not authorize arbitrary projects or provide isolation for hosted workloads.
 
 The [rewards fixture](../crates/bench-cli/src/verifier/tests.rs) uses [a fresh database](../crates/bench-cli/src/verifier/services.py) per question. The handler reads one HTTP/1.0 request on standard input and writes the response on standard output. A connected socket on descriptor 2 accepts up to eight `read` or `award` messages. It accepts no SQL. The verifier reads each committed balance and write count through a separate pipe. Each answer is an array of rows with HTTP status, integer response body, balance in points and number of writes.
 
@@ -85,7 +86,9 @@ The frozen [grade](../plan/m0/schemas/local.schema.json) points to this document
 
 The [version 2 journal](../crates/bench-cli/src/trial/grading/v2.sql) is a separate `grades.sqlite3` in the locked run folder. This preserves the trial schema. The unpublished version 1 is refused. One transaction appends the objects and index row for a grade. Another writes all cells for one analysis, with their positions and selected grade digests. Original grades use one driver for the whole run. Each launched attempt has a single original. A later driver gets a separate regrade for that original. The original remains readable even after an invalid verdict.
 
-After a crash, reopen and repeat. A new control stamp is fine. A saved grade reopens without testing the capture again. To retry an exploratory `invalid/grader` verdict, use `Checked::retry` with its digest and the same driver before closing that set. The new version points back to the original and the index keeps the previous digest. Conclusive results cannot be retried. Close the handles and copy the whole folder for backup. Restore both journals together.
+If the original toolchain disappears partway through a run, call `Grades::unavailable` for the remaining receipts. It needs one saved original from the run. It replays that verifier’s stored controls without executing code. An untested capture gets `invalid/grader` and `calls: null`. Worker faults still get their recorded adjudication. Close the originals and regrade the entire run with the replacement driver.
+
+After a crash, reopen and repeat. A new control stamp is fine. A saved grade reopens without testing the capture again. To retry an exploratory `invalid/grader` verdict, use `Checked::retry` with its digest and the same driver before closing that set. The new version points back to the original and the index keeps the previous digest. Conclusive results cannot be retried. Close the handles and copy the whole folder for backup. Restore both journals together. Deleting the grade database also removes the dispatch guard. Do not move or delete it separately.
 
 ## When something is refused
 
@@ -95,11 +98,11 @@ After a crash, reopen and repeat. A new control stamp is fine. A saved grade reo
 | `Busy` | Close the runner or the other grade journal first. |
 | `Storage` | Check free space, owner, permissions and the location of the folder and both databases. Restore a complete trusted backup if damaged. |
 | `Version` | Open the journal with the build that wrote it. |
-| `Refused(Mismatch)` | Check the locked plan, run, receipt and grade digest. Use the original digest for a regrade. For a conflicting write, inspect the saved grade first. A changed verifier needs its own identity. |
+| `Refused(Mismatch)` | For closure, recover any unfinished attempt and grade every launch. Otherwise check the locked plan, run, receipt and grade digest. Use the original digest for a regrade. For a conflicting write, inspect the saved grade first. A changed verifier needs its own identity. |
 | `Refused(Disagreement)`, `Refused(Unverified)`, `Refused(Unhealthy)`, `Refused(Driver)` | Compare the controls, restore a working driver and repeat the recheck. |
 | `Refused(Format)`, `Refused(Blob)`, `Refused(Limit)`, other planner refusals | Check the [suite rules](suite.md#when-something-is-refused) and the schema. For missing or changed evidence, restore the whole folder from a trusted copy. |
 
-Replay checks conclusions against observations. It cannot prove that a trusted driver told the truth or that the host kept every grade. Keep trusted digests separately. The caller supplies the driver and must trust its implementation and its identity. Nothing here confines an arbitrary Rust driver.
+Replay checks conclusions against observations. It cannot prove that a trusted driver told the truth or that the host kept every grade. Keep trusted digests separately. The caller supplies the driver and must trust its implementation and its identity. The caller also trusts the driver to claim external assurance only when it supplies the stated isolation. Nothing here confines an arbitrary Rust driver. Reading a set replays the control evidence for each grade, so its cost grows with the suite size and number of cells.
 
 ## Reproduce
 

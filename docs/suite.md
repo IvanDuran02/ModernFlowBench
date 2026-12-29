@@ -89,13 +89,21 @@ The [filename rules](../crates/bench-core/src/context.rs) shared with discovery 
 
 ## Reserve build folders
 
-The plan reserves directories named `.cache`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.venv`, `__pycache__`, `build`, `dist`, `node_modules`, `target` or `venv` for temporary output. Names match exactly, at any depth. A file named `build` and a directory named `build-tools` are ordinary source. Ignore files have no say.
+The plan reserves these directory names for output. Names match exactly at any depth. A file named `build`, a directory named `build-tools` and folders such as `bin`, `out`, `vendor` and `coverage` stay in the edit. Ignore files have no say.
+
+| Use | Names |
+| --- | --- |
+| Builds and dependencies | `build`, `dist`, `node_modules`, `target`, `venv` |
+| Git metadata | `.git` |
+| Python environments and caches | `.venv`, `__pycache__`, `.mypy_cache`, `.pytest_cache`, [`.ruff_cache`](https://docs.astral.sh/ruff/settings/#cache-dir), [`.tox`](https://tox.wiki/en/stable/reference/config.html), [`.nox`](https://nox.thea.codes/en/stable/tutorial.html), [`.hypothesis`](https://hypothesis.readthedocs.io/en/latest/database.html) |
+| Web builds and caches | [`.next`](https://nextjs.org/docs/app/api-reference/config/next-config-js/distDir), [`.nuxt`](https://nuxt.com/docs/4.x/directory-structure/nuxt), [`.svelte-kit`](https://svelte.dev/docs/kit/project-structure), [`.turbo`](https://turborepo.dev/docs/reference/configuration#cachedir), [`.parcel-cache`](https://parceljs.org/features/development/) |
+| Other tool data | `.cache`, `.dart_tool`, [`.gradle`](https://docs.gradle.org/current/userguide/directory_layout.html) |
 
 The review lists exceptions as exact project-relative paths. Each matching directory on the path of a project file, a scripted edit or a protected rule stays source. The planner decides once for all tasks and arms, including files that a profile hides. Reopening derives the same exceptions again.
 
 Tracking `a/dist/index.js` keeps edits to it and new files beside it visible. A new `b/dist/` or `a/dist/node_modules/` still counts as output. Protecting `tests/` still quarantines changes to test source while allowing a new `tests/__pycache__/`. If the project already contains a file there, or a rule explicitly names that cache, it stays source too.
 
-A new source file in a reserved folder would be left out along with the build products. Check these paths before locking. If a task needs such a directory, include it in the snapshot or a scripted solution, or leave that task out. See [capture](trials.md#what-counts-as-the-edit).
+Keep new source out of reserved folders. A worker that creates `src/build/rates.def` can compile it locally, but the verifier will lack that file. The [private trial record](trials.md#what-counts-as-the-edit) helps explain the failure. Check the exceptions before locking. If a task needs such a directory, include it in the snapshot or a scripted solution, or leave that task out.
 
 ## Exclude symmetrically
 
@@ -233,7 +241,7 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 | | `request.stamp`, `config`, `seed`, `portable` | Name and time of the plan, and the settings repeated in its policy. |
 | `locked-plan-2` only | `generated_dirs.names`, `generated_dirs.source_dirs` | Sorted lists of reserved directory names and exact exceptions, without trailing slashes. Each nested directory is checked separately. |
 
-New proposals use `locked-plan-2`. A `locked-plan-1` index keeps the original whole-tree capture rules. It has no reserved folders. Reopen old plans, trials and grades under their original digests. Making a new proposal for the same project requires a fresh confirmation.
+New proposals use `locked-plan-2`. Its first list reserved only `.cache`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.venv`, `__pycache__` and the five names in the first row [above](#reserve-build-folders). The reader rebuilds that list or the expanded one and checks the entire digest. A `locked-plan-1` index keeps the original whole-tree capture rules. It has no reserved folders. Reopen old plans, trials and grades under their original digests. Making a new proposal for the same project requires a fresh confirmation.
 
 ## Limits
 

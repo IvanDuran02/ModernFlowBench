@@ -75,7 +75,8 @@ pub(super) fn capture(
     let mut free = entries(start) + MAX_ENTRIES;
     let mut output_free = Omitted::MAX_ENTRIES;
     let (mut files, mut bytes) = (BTreeMap::new(), 0);
-    let mut omitted = Omitted::default();
+    let mut omitted = Omitted::for_policy(policy);
+    let mut before = (0, 0);
     let mut open = |handle: File, path: String, generated| {
         let remaining = if generated {
             &mut output_free
@@ -96,13 +97,21 @@ pub(super) fn capture(
     let mut folders = vec![open(top, String::new(), false)?];
     while let Some(folder) = folders.last_mut() {
         let Some(name) = folder.names.pop() else {
-            folders.pop();
+            let done = folders.pop().expect("current folder");
+            if done.generated && folders.last().is_some_and(|p| !p.generated) {
+                omitted.finish_root(done.path.trim_end_matches('/'), before);
+                before = (omitted.files, omitted.bytes);
+            }
             continue;
         };
         let text = match name.to_str() {
             Ok(text) => text,
             // Only used for diagnostics. Lookup always uses the exact bytes.
             Err(_) if folder.generated => "<non-UTF-8>",
+            // A directory with an undecodable name may contain only output.
+            // NUL cannot alias a real name. Neither a source file nor a
+            // diagnostic path with this component can pass path validation.
+            Err(_) if !folder.generated && omitted.folders.is_some() => "\0",
             Err(_) => return Err(Rule(format!("{}: a name is not UTF-8", folder.path))),
         };
         let place = format!("{}{text}", folder.path);
@@ -136,6 +145,9 @@ pub(super) fn capture(
             let generated = generated || policy.is_some_and(|dirs| dirs.matches(&place));
             folders.push(open(file, format!("{place}/"), generated)?);
             continue;
+        }
+        if place.contains('\0') {
+            return Err(Rule("a source name is not UTF-8".into()));
         }
         // A sparse file can claim to be larger than any memory.
         bytes += usize::try_from(meta.len())
@@ -209,13 +221,7 @@ mod tests {
         let (source, omitted) = collect().unwrap();
         assert_eq!(source.files().len(), left.len());
         assert!(left.iter().all(|name| source.files().contains_key(*name)));
-        assert_eq!(
-            omitted,
-            Omitted {
-                files: 5,
-                bytes: (1 << 40) + 11 + 4 + 2
-            }
-        );
+        assert_eq!((omitted.files, omitted.bytes), (5, (1 << 40) + 11 + 4 + 2));
         // An old plan never skipped the link, even below a known name.
         assert!(matches!(read(&root, &Tree::default()), Err(Rule(_))));
         // A workspace package can be hard-linked into node_modules.
@@ -233,6 +239,47 @@ mod tests {
         }
         fs::create_dir_all(output.join("d/".repeat(MAX_DEPTH))).unwrap();
         assert!(matches!(collect(), Err(Rule(s)) if s.contains("nested too deeply")));
+    }
+
+    #[test]
+    fn only_outermost_output_roots_get_private_rows() {
+        let plan = suite::fixture::locked();
+        let scratch = Scratch::new();
+        let root = File::open(&scratch.0).unwrap();
+        let collect = || capture(&root, &Tree::default(), plan.generated_dirs());
+        let write = |path: &str, text: &str| {
+            let file = scratch.0.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        for i in 0..300 {
+            write(&format!("{i}/__pycache__/x"), "xy");
+        }
+        write("src/build/node_modules/one", "abc");
+        write("src/build/two", "d");
+        write("src/.git/config", "data");
+        write("src/kept", "source");
+        write("bad\nname/target/x", "a");
+        write("very \"odd\"/dist/out", "ef");
+        let odd = scratch.0.join(std::ffi::OsStr::from_bytes(b"\xff"));
+        fs::create_dir_all(odd.join("build")).unwrap();
+        fs::write(odd.join("build/x"), "b").unwrap();
+        let (source, total) = collect().unwrap();
+        assert_eq!(source.files().keys().collect::<Vec<_>>(), ["src/kept"]);
+        assert_eq!(
+            serde_json::json!(total),
+            serde_json::json!({
+                "files":306, "bytes":612,
+                "folders":{"unlisted":2,
+                    "paths":{"src/build":{"files":2,"bytes":4},"very \"odd\"/dist":{"files":1,"bytes":2}},
+                    "caches":{"__pycache__":{"files":300,"bytes":600},".git":{"files":1,"bytes":4}}}
+            })
+        );
+        fs::write(odd.join("source"), "c").unwrap();
+        assert!(matches!(collect(), Err(Rule(s)) if s.contains("not UTF-8")));
+        fs::remove_file(odd.join("source")).unwrap();
+        write(".git", "gitdir: ../other");
+        assert!(matches!(collect(), Err(Rule(_))));
     }
 
     #[test]

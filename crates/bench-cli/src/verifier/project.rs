@@ -102,7 +102,7 @@ impl<'a> Project<'a> {
             return Err(Error::Approval);
         }
         let tools = installation.verify(&prepared.tools)?;
-        Ok(Self {
+        let project = Self {
             store,
             base,
             recipe: &prepared.recipe,
@@ -110,7 +110,14 @@ impl<'a> Project<'a> {
             pin,
             identity,
             capacity,
-        })
+        };
+        qualify(project.pin.regression.as_ref(), |target| {
+            let job = json!({"recipe":project.recipe,"qualify":target});
+            project.run(base, |path| {
+                service(&project.tools, path, &project.pin, job)
+            })
+        })?;
+        Ok(project)
     }
 
     fn run(&self, tree: &Tree, launch: impl FnOnce(&Path) -> Option<Response>) -> Option<Response> {
@@ -144,6 +151,28 @@ impl<'a> Project<'a> {
     }
 }
 
+// Only named Cargo tests need the original package graph and a readable
+// manifest. Hidden questions alone can use projects outside this layout.
+fn qualify(
+    tests: Option<&RustTests>,
+    inspect: impl FnOnce(&str) -> Option<Response>,
+) -> Result<()> {
+    let Some(tests) = tests else { return Ok(()) };
+    match inspect(&tests.target) {
+        Some(Response::Ready) => Ok(()),
+        Some(Response::TestPackage) => Err(Error::Unsupported(
+            "project_tests cannot restore Cargo packages under the selected tests/ folder",
+        )),
+        Some(Response::ManifestSyntax) => Err(Error::Unsupported(
+            "project_tests requires a Cargo.toml readable by Python tomllib",
+        )),
+        Some(Response::TestTarget) => Err(Error::Unsupported(
+            "project_tests requires a named integration target in the selected tests/ folder",
+        )),
+        _ => Err(Error::Sandbox),
+    }
+}
+
 fn collect(
     base: &Tree,
     recipe: &Recipe,
@@ -172,26 +201,22 @@ fn collect(
     };
     let mut local = None;
     if let Some(tests) = tests {
-        // An edit can make the restored tree invalid, for example by
-        // linking a new source file to an added test that we remove.
-        if let Some(clean) = restored(base, tree) {
-            let mut job = json!({"recipe":recipe,"tests":tests});
-            if let Some((_, original)) = manifest(base, &recipe.root)
-                && let Some((path, edited)) = manifest(&clean, &recipe.root)
-                && original != edited
-            {
-                // The observer passes this only to a separate, read-only
-                // sandbox that runs before the regression build.
-                job["manifest"] = json!({
-                    "original": std::str::from_utf8(original).ok()?,
-                    "path": format!("/work/{path}")
-                });
-            }
-            let Response::Tests(passed) = run(&clean, job)? else {
-                return None;
-            };
-            local = passed.then(|| "ok".to_owned());
+        // A tree that cannot be reconstructed or loaded is lost verifier
+        // evidence. The project has already built with its own files.
+        let clean = restored(base, tree, &recipe.root)?;
+        let mut job = json!({"recipe":recipe,"tests":tests});
+        let (_, original) = manifest(base, &recipe.root)?;
+        let (path, edited) = manifest(&clean, &recipe.root)?;
+        if original != edited {
+            job["manifest"] = json!({
+                "original": std::str::from_utf8(original).ok()?,
+                "path": format!("/work/{path}")
+            });
         }
+        let Response::Tests(passed) = run(&clean, job)? else {
+            return None;
+        };
+        local = passed.then(|| "ok".to_owned());
     }
     let mut answers = answers.into_iter();
     let rows = queries.iter().map(|q| {
@@ -234,6 +259,10 @@ impl Driver for Project<'_> {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Response {
+    Ready,
+    TestPackage,
+    ManifestSyntax,
+    TestTarget,
     Broken,
     Answers(Vec<Option<String>>),
     Tests(bool),
@@ -298,32 +327,12 @@ fn service(tools: &Tools, source: &Path, pin: &Verification, mut job: Value) -> 
     serde_json::from_slice(&reply).ok()
 }
 
-fn test_input(base: &Tree, tree: &Tree, path: &str) -> bool {
-    if [".cargo/config", ".cargo/config.toml"].iter().any(|name| {
-        path.strip_suffix(name)
-            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
-    }) {
-        return true;
-    }
-    // Cargo resolves the edited lockfile against all edited manifests,
-    // including versions of helper crates under tests/.
-    if Path::new(path).ends_with("Cargo.toml") {
-        return false;
-    }
-    // Restore original helpers. Keep new crates as build dependencies.
-    let mut tests = false;
-    for (i, _) in path.match_indices('/') {
-        let dir = &path[..i];
-        if Path::new(dir).ends_with("tests") {
-            tests = true;
-        } else if tests {
-            let manifest = format!("{dir}/Cargo.toml");
-            if tree.files().contains_key(&manifest) && !base.files().contains_key(&manifest) {
-                tests = false;
-            }
-        }
-    }
-    tests
+fn test_input(tests: &Path, path: &str) -> bool {
+    let path = Path::new(path);
+    path.starts_with(tests)
+        || [".cargo/config", ".cargo/config.toml"]
+            .iter()
+            .any(|name| path.ends_with(name))
 }
 
 /// A manifest can be a link. Mount over its resolved file in the
@@ -343,10 +352,11 @@ fn manifest<'a>(tree: &'a Tree, root: &str) -> Option<(&'a str, &'a [u8])> {
 
 /// Select original test files by name and their entire original link chain.
 /// A changed link never gets to choose which production files to restore.
-fn restored(base: &Tree, edited: &Tree) -> Option<Tree> {
+fn restored(base: &Tree, edited: &Tree, root: &str) -> Option<Tree> {
+    let tests = Path::new(root).join("tests");
     let edges = links::inspect(base.files(), |f| f.target(), |_| false).ok()?;
     let mut restore = BTreeSet::new();
-    for path in base.files().keys().filter(|p| test_input(base, base, p)) {
+    for path in base.files().keys().filter(|p| test_input(&tests, p)) {
         let mut name = path.as_str();
         while restore.insert(name) {
             let Some(Some(dest)) = edges.get(name) else {
@@ -357,7 +367,7 @@ fn restored(base: &Tree, edited: &Tree) -> Option<Tree> {
     }
     let mut files = edited.files().clone();
     files.retain(|path, _| {
-        !test_input(base, edited, path)
+        !test_input(&tests, path)
             && !path
                 .match_indices('/')
                 .any(|(i, _)| restore.contains(&path[..i]))

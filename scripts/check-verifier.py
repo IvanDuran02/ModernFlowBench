@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check the service protocol with synthetic subprocesses, never project code."""
+import datetime
 import io
 import json
 import os
@@ -38,30 +39,26 @@ profile = ["--config", 'profile.dev.panic="unwind"', "--config", 'profile.dev.lt
            "--config", 'profile.release.panic="unwind"', "--config", 'profile.release.lto="off"']
 
 
-def regression(command, data, bound, manifest=None):
-    assert manifest is None, "unchanged manifest"
-    assert command == ["--chdir", "/work/sub", "/tools/bin/cargo", "test", "--frozen", "--jobs", "1",
-                       "--target-dir", "/tmp/out", "--test", "rates", "--config", "setting", *profile,
-                       "--", "--test-threads=1", "--color", "never", "--format", "pretty"], "fixed test runner"
-    assert data == b"" and bound == 1 << 20, "test process has no question"
-    return body.encode()
-
-
-assert collect(job, regression) == {"tests": True}, "named project tests"
-assert collect(job, lambda *_, **kwargs: None) == {"tests": False}, "unsuccessful runner"
-
-
 def manifests():
-    effective = runpy.run_path(str(helpers / "manifest.py"))["effective"]
+    helper = runpy.run_path(str(helpers / "manifest.py"))
+    effective = helper["effective"]
+    toml = helper["toml"]
+    assert toml(datetime.date(2020, 7, 1)) == "2020-07-01", "date metadata"
+    assert toml(datetime.time(14, 20)) == "14:20:00", "time metadata"
+    assert toml(float("inf")) == "inf" and toml(float("nan")) == "nan", "special float metadata"
+    assert toml("\x7f") == r'"\u007f"', "escape DEL"
+    old = dict(project=dict(autotests=False))
+    assert effective(old, {"project": {}}) == b'"project" = {"autotests" = false}\n', "old package spelling"
     original = dict(package=dict(autotests=False), test=[dict(name="rates", path="tests/rates.rs")],
                     bin=[dict(name="helper", path="tests/helpers/helper.rs")])
     edited = deepcopy(original)
     edited["package"].update(version="2.0.0", metadata={"a.b": [True, 2, "α\n\"β\""]})
-    edited["bin"].append(dict(name="server", path="src/bin/server.rs"))
+    edited["bin"].insert(0, dict(name="server", path="src/tests/server.rs"))
     expected = deepcopy(edited)
     assert effective(original, edited) == b"", "no overlay for unrelated edits"
     del edited["package"]["autotests"]
     edited["test"] = [dict(name="rates", path="tests/rates/main.rs"), dict(name="extra")]
+    edited["bin"][-1]["path"] = "tests/bin/helper.rs"
     for key, path in [("bin", "tests/tools/main.rs"), ("example", "./tests/ex.rs"), ("bench", "src/../tests/b.rs")]:
         edited.setdefault(key, []).append(dict(name="added", path=path))
     result = effective(original, edited)
@@ -70,25 +67,69 @@ def manifests():
         import tomllib
         assert tomllib.loads(result.decode()) == expected, "round trip nested Cargo metadata"
     assert effective({}, edited) and "test" not in edited and "autotests" not in edited["package"], "restore defaults"
+    for kind in ("bin", "example", "bench"):
+        original = {kind: [dict(name="helper", path="tests/helper.rs")]}
+        edited = {}
+        assert effective(original, edited) and edited == original, "reinstate removed helper"
 
 
 manifests()
 source = dict(original="old", path="/work/edited")
-for content in [None, b"", b"normalized"]:
-    calls = []
+helper = ["--chdir", "/work/sub", "/usr/bin/python3", "-I", "-S", "-c", "manifest helper"]
+metadata = ["--chdir", "/work/sub", "--setenv", "RUSTC", "/tools/bin/rustc",
+            "--setenv", "RUSTC_WRAPPER", "", "--setenv", "RUSTC_WORKSPACE_WRAPPER", "",
+            "/tools/bin/cargo", "metadata", "--frozen", "--format-version", "1",
+            "--manifest-path", "Cargo.toml", "--config", "setting", *profile]
+runner = ["--chdir", "/work/sub", "/tools/bin/cargo", "test", "--frozen", "--jobs", "1",
+          "--target-dir", "/tmp/out", "--package", "units", "--test", "rates", "--config", "setting", *profile,
+          "--", "--test-threads=1", "--color", "never", "--format", "pretty"]
+package = dict(name="units", manifest_path="/work/sub/Cargo.toml",
+               targets=[dict(name="rates", kind=["test"], src_path="/work/sub/tests/rates.rs")])
+member = dict(name="other", manifest_path="/work/member/tests/kit/Cargo.toml", targets=[])
+graph = json.dumps(dict(packages=[member, package])).encode()
 
-    def prepare(command, data, bound, manifest=None):
-        calls.append(command)
-        if len(calls) == 1:
-            assert command == ["--chdir", "/work/sub", "/usr/bin/python3", "-I", "-S", "-c",
-                               "manifest helper"], "isolated manifest helper"
-            assert data == b"old" and bound == 16 << 20 and manifest is None, "only original manifest as input"
-            return content
-        assert manifest == ((source["path"], content) if content else None), "mount only a changed manifest"
-        return regression(command, data, bound)
 
-    assert collect(dict(job, manifest=source), prepare) == {"tests": content is not None}, "failed helper"
-    assert len(calls) == (1 if content is None else 2), "no build after a failed helper"
+def regression(request, steps):
+    def run(command, data, bound, manifest=None):
+        assert steps, "unexpected build after a verifier fault"
+        args, stdin, limit, overlay, output = steps.pop(0)
+        assert command == args, "fixed runner, metadata or manifest command"
+        assert data == stdin and bound == limit, "bounded helper or test with no hidden question"
+        assert manifest == overlay, "mount the same manifest for metadata and test"
+        return output
+
+    try:
+        result = collect(request, run)
+    except RuntimeError:
+        result = "lost"
+    assert not steps, "each required phase executes"
+    return result
+
+
+qualify = dict(recipe=recipe, qualify="rates")
+parse = (helper + ["check"], b"", 6, None, b"parsed")
+assert regression(qualify, [(*parse[:-1], None)]) == "manifest_syntax", "refuse unreadable original manifest"
+for pkgs, result in [
+        ([member, package], "ready"),
+        ([package, dict(manifest_path="/work/sub/tests/kit/Cargo.toml")], "test_package"),
+        ([member], "test_target"),
+        ([dict(package, targets=[dict(package["targets"][0], name="other")])], "test_target"),
+        ([dict(package, targets=[dict(package["targets"][0], kind=["bin"])])], "test_target"),
+        ([dict(package, targets=[dict(package["targets"][0], src_path="/work/sub/tests/../other.rs")])], "test_target")]:
+    encoded = json.dumps(dict(packages=pkgs)).encode()
+    assert regression(qualify, [parse, (metadata, b"", 16 << 20, None, encoded)]) == result, "original package graph"
+
+load = (metadata, b"", 16 << 20, None, graph)
+assert regression(job, [load, (runner, b"", 1 << 20, None, None)]) == {"tests": False}, "unsuccessful test"
+assert regression(job, [(*load[:-1], None)]) == "lost", "cannot load restored tree"
+changed = dict(job, manifest=source)
+assert regression(changed, [(helper, b"old", 16 << 20, None, None)]) == "lost", "cannot parse changed manifest"
+for content in [b"", b"normalized"]:
+    overlay = (source["path"], content) if content else None
+    assert regression(changed, [(helper, b"old", 16 << 20, None, content),
+                                (metadata, b"", 16 << 20, overlay, graph),
+                                (runner, b"", 1 << 20, overlay, body.encode())]) == {"tests": True}, "named project tests"
+
 
 seen = []
 binary = b"\x7fELFprogram"
@@ -250,7 +291,11 @@ def regression_timeout():
 
     with patch.dict(observe.__globals__, launch_target=launch), patch("time.monotonic", lambda: clock), \
             patch.object(Path, "read_text", return_value="1"):
-        assert observe(Path("unit"), [], dict(job, manifest=source), 7, 2) == {"tests": False}, "no time for Cargo"
+        try:
+            observe(Path("unit"), [], dict(job, manifest=source), 7, 2)
+        except RuntimeError:
+            return
+        raise AssertionError("metadata ran out of time")
 
 
 regression_timeout()

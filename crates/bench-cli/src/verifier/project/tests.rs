@@ -30,106 +30,96 @@ fn restore_only_the_original_test_and_runner_inputs() {
     files.remove("pkg/.cargo/config");
     files.insert("pkg/.cargo".into(), new.clone());
     files.insert(".cargo/config".into(), new.clone());
-    files.insert("tests/foo.rs".into(), new.clone());
+    files.insert("pkg/tests/foo.rs".into(), new.clone());
     let candidate = Tree::new(files).unwrap();
     let mut expected = base.files().clone();
     for path in ["pkg/Cargo.toml", "build.rs", "src/lib.rs", "contests/x"] {
         expected.insert(path.into(), new.clone());
     }
-    assert_eq!(restored(&base, &candidate).unwrap().files(), &expected);
-    assert_eq!(candidate.files()["tests/foo.rs"], new);
-    let mut files = candidate.files().clone();
-    files.insert("alias".into(), File::link("tests/foo.rs"));
-    assert!(restored(&base, &Tree::new(files).unwrap()).is_none());
-}
-
-#[test]
-fn keep_new_path_dependencies_without_added_test_code() {
-    let file = File::new(false, b"source");
-    let base = Tree::new(
-        [
-            ("Cargo.toml".into(), File::new(false, b"old")),
-            ("sub/Cargo.toml".into(), File::new(false, b"old")),
-            ("tests/rates.rs".into(), File::new(false, b"original")),
-        ]
-        .into(),
-    )
-    .unwrap();
-    let mut files = base.files().clone();
-    for path in [
-        "Cargo.toml",
-        "sub/Cargo.toml",
-        "tests/rates.rs",
-        "tests/extra.rs",
-        "tests/support/Cargo.toml",
-        "tests/support/src/lib.rs",
-        "tests/support/tests/extra.rs",
-        "tests/support/.cargo/config",
-        "tests/fixture.txt",
-        "sub/tests/more/main.rs",
-        "sub/tests/more/helper.rs",
-    ] {
-        files.insert(path.into(), file.clone());
-    }
-    let clean = restored(&base, &Tree::new(files).unwrap()).unwrap();
-    let mut expected = base.files().clone();
-    for path in [
-        "Cargo.toml",
-        "sub/Cargo.toml",
-        "tests/support/Cargo.toml",
-        "tests/support/src/lib.rs",
-    ] {
-        expected.insert(path.into(), file.clone());
-    }
-    assert_eq!(clean.files(), &expected);
-}
-
-#[test]
-fn restore_original_helper_sources_and_keep_edited_manifests() {
-    let original = File::new(false, b"original");
-    let edit = File::new(false, b"edit");
-    let mut files = std::collections::BTreeMap::new();
-    for path in [
-        "Cargo.toml",
-        "tests/rates.rs",
-        "tests/detail/main.rs",
-        "tests/common/mod.rs",
-        "tests/support/Cargo.toml",
-        "tests/support/src/lib.rs",
-        "other/Cargo.toml",
-        "linked/manifest",
-    ] {
-        files.insert(path.into(), original.clone());
-    }
-    files.insert("linked/Cargo.toml".into(), File::link("manifest"));
-    let base = Tree::new(files.clone()).unwrap();
-    let mut expected = files.clone();
-    for path in ["Cargo.toml", "linked/manifest", "tests/support/Cargo.toml"] {
-        files.insert(path.into(), edit.clone());
-        expected.insert(path.into(), edit.clone());
-    }
-    for path in [
-        "tests/rates/main.rs",
-        "tests/detail.rs",
-        "tests/bin/main.rs",
-        "tests/bin/helper.rs",
-        "tests/bin/.cargo/config",
-        "tests/bin/mod.rs",
-        "tests/common.rs",
-        "tests/support/src/lib.rs",
-        "tests/support/src/new.rs",
-        "other/tests/extra.rs",
-        "other/tests/bin/helper.rs",
-        "linked/tests/extra.rs",
-    ] {
-        files.insert(path.into(), edit.clone());
-    }
-    files.remove("tests/rates.rs");
-    files.remove("tests/common/mod.rs");
     assert_eq!(
-        restored(&base, &Tree::new(files).unwrap()).unwrap().files(),
+        restored(&base, &candidate, "pkg").unwrap().files(),
         &expected
     );
+    assert_eq!(candidate.files()["pkg/tests/foo.rs"], new);
+    let mut files = candidate.files().clone();
+    files.insert("alias".into(), File::link("pkg/tests/foo.rs"));
+    assert!(restored(&base, &Tree::new(files).unwrap(), "pkg").is_none());
+}
+
+#[test]
+fn restore_the_selected_folder_including_manifest_fixtures() {
+    let original = File::new(false, b"original");
+    let edit = File::new(false, b"edit");
+    for root in ["", "pkg"] {
+        let prefix = if root.is_empty() { "" } else { "pkg/" };
+        let fixture = format!("{prefix}tests/fixtures/Cargo.toml");
+        let case = format!("{prefix}tests/rates.rs");
+        let member = format!("{prefix}crates/foo/tests/other.rs");
+        let base = Tree::new(
+            [
+                (fixture.clone(), original.clone()),
+                (case.clone(), original.clone()),
+                (member.clone(), original.clone()),
+            ]
+            .into(),
+        )
+        .unwrap();
+        let mut files = base.files().clone();
+        files.remove(&case);
+        files.remove(&member);
+        let mut expected = base.files().clone();
+        expected.remove(&member);
+        files.insert(fixture, edit.clone());
+        for path in [
+            "tests/extra.rs",
+            "tests/kit/Cargo.toml",
+            "tests/kit/src/lib.rs",
+        ] {
+            files.insert(format!("{prefix}{path}"), edit.clone());
+        }
+        for path in [
+            "src/tests/other.rs",
+            "contests/x",
+            "tests_more/test.rs",
+            "member/tests/new.rs",
+        ] {
+            files.insert(format!("{prefix}{path}"), edit.clone());
+            expected.insert(format!("{prefix}{path}"), edit.clone());
+        }
+        assert_eq!(
+            restored(&base, &Tree::new(files).unwrap(), root)
+                .unwrap()
+                .files(),
+            &expected
+        );
+    }
+}
+
+#[test]
+fn only_named_tests_require_a_supported_original_package() {
+    let tests = RustTests {
+        target: "rates".into(),
+        names: ["small".into()].into(),
+    };
+    qualify(None, |_| panic!("hidden-only project")).unwrap();
+    qualify(Some(&tests), |target| {
+        assert_eq!(target, "rates");
+        Some(Response::Ready)
+    })
+    .unwrap();
+    for (response, reason) in [
+        (Response::TestPackage, "Cargo packages"),
+        (Response::TestTarget, "integration target"),
+        (Response::ManifestSyntax, "tomllib"),
+    ] {
+        let Err(Error::Unsupported(message)) = qualify(Some(&tests), |_| Some(response)) else {
+            panic!("unsupported regression layout");
+        };
+        assert!(message.contains(reason));
+    }
+    for reply in [None, Some(Response::Tests(true))] {
+        assert_eq!(qualify(Some(&tests), |_| reply), Err(Error::Sandbox));
+    }
 }
 
 fn example() -> (Record, Tree) {
@@ -327,6 +317,9 @@ fn regression_manifest_comes_from_the_original_at_the_recipe_root() {
 #[test]
 fn collector_keeps_check_names_private_and_never_trusts_a_report() {
     let (record, base) = example();
+    let mut files = base.files().clone();
+    files.insert("Cargo.toml".into(), File::new(false, b"manifest"));
+    let base = Tree::new(files).unwrap();
     let mut pin = review(&record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
     let tests = RustTests {
         target: "rates".into(),

@@ -97,6 +97,56 @@ def launch_target(group, args, until, command, data, bound, binary=None, manifes
         return output if code == 0 and before == after else None
 
 
+def regressions(job, profile, run):
+    recipe = job["recipe"]
+    root = Path("/work") / recipe["root"]
+    inside = ["--chdir", str(root)]
+    helper = [*inside, "/usr/bin/python3", "-I", "-S", "-c", MANIFEST]
+    overlay = None
+    if "qualify" in job:
+        if run([*helper, "check"], b"", 6) != b"parsed":
+            return "manifest_syntax"
+    elif "manifest" in job:
+        source = job["manifest"]
+        content = run(helper, source["original"].encode(), 16 << 20)
+        if content is None:
+            raise RuntimeError("cannot restore the test declarations")
+        if content:
+            overlay = source["path"], content
+
+    config = []
+    for index, arg in enumerate(recipe["argv"]):
+        if arg == "--config":
+            config += [arg, recipe["argv"][index + 1]]
+    # Ask Cargo itself, before any build script or test. Do not invoke a
+    # project's compiler wrappers while resolving the package graph.
+    metadata = [*inside, "--setenv", "RUSTC", "/tools/bin/rustc",
+                "--setenv", "RUSTC_WRAPPER", "", "--setenv", "RUSTC_WORKSPACE_WRAPPER", "",
+                "/tools/bin/cargo", "metadata", "--frozen", "--format-version", "1",
+                "--manifest-path", "Cargo.toml", *config, *profile]
+    graph = run(metadata, b"", 16 << 20, manifest=overlay)
+    if graph is None:
+        raise RuntimeError("cannot load the regression project")
+    packages = json.loads(graph)["packages"]
+    folder = root / "tests"
+    if any(Path(pkg["manifest_path"]).is_relative_to(folder) for pkg in packages):
+        return "test_package"
+    package = next((pkg for pkg in packages if Path(pkg["manifest_path"]) == root / "Cargo.toml"), None)
+    target = job["qualify"] if "qualify" in job else job["tests"]["target"]
+    if not package or not any(t["name"] == target and "test" in t["kind"]
+                              and Path(os.path.normpath(t["src_path"])).is_relative_to(folder)
+                              for t in package["targets"]):
+        return "test_target"
+    if "qualify" in job:
+        return "ready"
+
+    command = ["/tools/bin/cargo", "test", "--frozen", "--jobs", "1", "--target-dir", "/tmp/out",
+               "--package", package["name"], "--test", target, *config, *profile,
+               "--", "--test-threads=1", "--color", "never", "--format", "pretty"]
+    output = run([*inside, *command], b"", 1 << 20, manifest=overlay)
+    return {"tests": output is not None and checked_tests(output.decode(errors="replace"), job["tests"]["names"])}
+
+
 def collect(job, run):
     recipe = job["recipe"]
     # The probe is a separate Rust consumer. Its dependency must supply
@@ -104,26 +154,8 @@ def collect(job, run):
     profile = [arg for name in ("dev", "release")
                for setting in ('panic="unwind"', 'lto="off"')
                for arg in ("--config", f"profile.{name}.{setting}")]
-    if "tests" in job:
-        tests = job["tests"]
-        command = ["/tools/bin/cargo", "test", "--frozen", "--jobs", "1", "--target-dir", "/tmp/out",
-                   "--test", tests["target"]]
-        for index, arg in enumerate(recipe["argv"]):
-            if arg == "--config":
-                command += [arg, recipe["argv"][index + 1]]
-        command += [*profile, "--", "--test-threads=1", "--color", "never", "--format", "pretty"]
-        root = str(Path("/work") / recipe["root"])
-        overlay = None
-        if "manifest" in job:
-            source = job["manifest"]
-            content = run(["--chdir", root, "/usr/bin/python3", "-I", "-S", "-c", MANIFEST],
-                          source["original"].encode(), 16 << 20)
-            if content is None:
-                return {"tests": False}
-            if content:
-                overlay = source["path"], content
-        output = run(["--chdir", root, *command], b"", 1 << 20, manifest=overlay)
-        return {"tests": output is not None and checked_tests(output.decode(errors="replace"), tests["names"])}
+    if "tests" in job or "qualify" in job:
+        return regressions(job, profile, run)
 
     inputs = job.pop("inputs")
     command = ["/usr/bin/python3", "-I", "-S", "-c", BUILD]
@@ -186,8 +218,6 @@ def main():
         sys.exit(1)
     signal.signal(signal.SIGALRM, deadline)
     job = json.load(sys.stdin)
-    if "tests" in job and sys.version_info < (3, 11):
-        raise RuntimeError("Cargo regressions require tomllib")
     seconds = job.pop("stage_seconds")
     per_question = job.pop("question_seconds")
     json.dump(observe(group, sys.argv[2:], job, seconds, per_question), sys.stdout)

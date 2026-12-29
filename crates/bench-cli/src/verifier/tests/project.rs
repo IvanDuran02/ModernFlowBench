@@ -143,6 +143,20 @@ fn with_limits(
     question: u64,
     run: impl FnOnce(&mut Project<'_>),
 ) {
+    let regression = (!matches!(probe, Probe::Executable)).then(tests);
+    open_project(tree, probe, regression, limits, question, |project| {
+        run(&mut project.unwrap())
+    });
+}
+
+fn open_project(
+    tree: &Tree,
+    probe: Probe,
+    regression: Option<RustTests>,
+    limits: ServiceLimits,
+    question: u64,
+    run: impl FnOnce(crate::prepare::Result<Project<'_>>),
+) {
     let dir = Scratch::new();
     let store = Store::create(&dir.0.join("grading")).unwrap();
     let cargo = std::env::var_os("CARGO").unwrap();
@@ -163,16 +177,9 @@ fn with_limits(
     .unwrap();
     let confirmed = proposal.review().digest();
     let prepared = proposal.build(&confirmed, &store, capacity()).unwrap();
-    let pin = review(
-        prepared.record(),
-        probe,
-        (!executable).then(tests),
-        limits,
-        question,
-    )
-    .unwrap();
+    let pin = review(prepared.record(), probe, regression, limits, question).unwrap();
     let confirmed = pin.digest();
-    let mut driver = Project::open(
+    let driver = Project::open(
         &store,
         tree,
         prepared.record(),
@@ -180,9 +187,8 @@ fn with_limits(
         pin,
         &confirmed,
         capacity(),
-    )
-    .unwrap();
-    run(&mut driver);
+    );
+    run(driver);
     store.tidy().unwrap();
 }
 
@@ -385,7 +391,7 @@ fn path_dependencies_in_the_original_library_and_the_edit() {
     }
 }
 
-const SUPPORT: &str = "tests/support/src/lib.rs";
+const SUPPORT: &str = "tests/common/mod.rs";
 const DEPENDENCY: &str = "[dev-dependencies]\nsupport = {path='tests/support'}";
 const HELPERS: [(&str, &str); 3] = [
     (
@@ -393,7 +399,7 @@ const HELPERS: [(&str, &str); 3] = [
         "[package]\nname='support'\nversion='0.1.0'\n",
     ),
     (
-        SUPPORT,
+        "tests/support/src/lib.rs",
         "pub fn same(a: usize, b: usize) { assert_eq!(a, b) }",
     ),
     (
@@ -405,12 +411,7 @@ const HELPERS: [(&str, &str); 3] = [
 fn with_helpers() -> Fixture {
     let mut f = units();
     let project = &mut f.0["project"];
-    for (path, text) in HELPERS {
-        project[path] = json!(text);
-    }
-    let package = project[MANIFEST].as_str().unwrap();
-    project[MANIFEST] = json!(format!("{package}\n{DEPENDENCY}\n"));
-    project["tests/common/mod.rs"] = json!("pub use support::same;");
+    project[SUPPORT] = json!("pub fn same(a: usize, b: usize) { assert_eq!(a, b) }");
     let tests = project[TEST]
         .as_str()
         .unwrap()
@@ -541,7 +542,6 @@ fn a_fix_can_change_cargo_profiles_and_declare_new_tests() {
             "[build]\nrustflags=['-Cpanic=abort']",
             "[build]\ntarget='x86_64-unknown-linux-gnu'",
             "[[test]]\nname = 'extra'",
-            DEPENDENCY,
             "[[bin]]\nname='helper'\npath='tests/helpers/echo.rs'",
             "[[bench]]\nname='bench'\npath='tests/helpers/echo.rs'",
             "[[example]]\nname='example'\npath='tests/helpers/echo.rs'",
@@ -563,11 +563,6 @@ fn a_fix_can_change_cargo_profiles_and_declare_new_tests() {
                 "tests/extra.rs".into(),
                 File::new(false, b"#[test] fn extra() { panic!() }"),
             );
-            if config == DEPENDENCY {
-                for (path, source) in HELPERS {
-                    files.insert(path.into(), File::new(false, source.as_bytes()));
-                }
-            }
             if config.contains("tests/helpers/") {
                 files.insert(
                     "tests/helpers/echo.rs".into(),
@@ -613,7 +608,7 @@ fn moved_tests_and_renamed_assertions_use_the_original_helpers() {
         let manifest = std::str::from_utf8(base.files()[MANIFEST].bytes()).unwrap();
         let changed = manifest.replace("[package]", "[package]\ndescription='units'");
         fixed.insert(MANIFEST.into(), File::new(false, changed.as_bytes()));
-        for kind in ["module", "target", "explicit", "version", "rename"] {
+        for kind in ["module", "target", "explicit", "rename"] {
             let mut files = fixed.clone();
             match kind {
                 "module" => {
@@ -630,18 +625,8 @@ fn moved_tests_and_renamed_assertions_use_the_original_helpers() {
                         files.insert(MANIFEST.into(), File::new(false, declared.as_bytes()));
                     }
                 }
-                "version" => {
-                    for path in ["tests/support/Cargo.toml", "Cargo.lock"] {
-                        let new = std::str::from_utf8(files[path].bytes()).unwrap().replace(
-                            "name='support'\nversion='0.1.0'",
-                            "name='support'\nversion='0.2.0'",
-                        );
-                        assert!(new.contains("0.2.0"));
-                        files.insert(path.into(), File::new(false, new.as_bytes()));
-                    }
-                }
                 "rename" => {
-                    for path in [TEST, "tests/common/mod.rs", SUPPORT] {
+                    for path in [TEST, SUPPORT] {
                         let text = std::str::from_utf8(files[path].bytes())
                             .unwrap()
                             .replace("same", "equal");
@@ -804,6 +789,262 @@ fn an_absent_function_is_a_missed_requirement_on_a_healthy_project() {
                 assert_eq!(grade.record()["build"], true);
                 assert_eq!(grade.record()["outcome"]["reason"], reason);
             }
+        },
+    );
+}
+
+const NEW_SYNTAX: &str = "[package.metadata]\ninner = {\n path = \"inner\",\n }\n";
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn named_tests_refuse_original_test_packages_and_unreadable_manifests() {
+    for reason in ["Cargo packages", "tomllib"] {
+        let mut f = units();
+        let source = &mut f.0["project"];
+        let extra = if reason == "tomllib" {
+            NEW_SYNTAX
+        } else {
+            for (path, text) in HELPERS {
+                source[path] = json!(text);
+            }
+            DEPENDENCY
+        };
+        source[MANIFEST] = json!(format!("{}\n{extra}", source[MANIFEST].as_str().unwrap()));
+        let base = f.tree().unwrap();
+        for named in [true, false] {
+            open_project(
+                &base,
+                Probe::RustFunction("cost".into()),
+                named.then(tests),
+                LIMITS,
+                2,
+                |project| {
+                    if named {
+                        let Err(crate::prepare::Error::Unsupported(message)) = project else {
+                            panic!("expected refusal for {reason}");
+                        };
+                        assert!(message.contains(reason), "{message}");
+                    } else {
+                        assert_eq!(
+                            project.unwrap().observe(
+                                &base,
+                                &[Query {
+                                    check_id: "ten",
+                                    input: "10"
+                                }],
+                                0
+                            ),
+                            Observation::Answers(vec![("ten".into(), Some("70".into()))])
+                        );
+                    }
+                },
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn workspace_restoration_keeps_test_data_and_leaves_other_members_alone() {
+    const DATA: &str = "tests/fixtures/free/Cargo.toml";
+    const BINARY: &str = "tests/helpers/echo.rs";
+    const CLI: &str = "crates/cli/Cargo.toml";
+    const ENTRY: &str = "crates/cli/src/main.rs";
+    const OTHER: &str = "crates/cli/tests/old.rs";
+    const CLI_LOCK: &str = "[[package]]\nname='cli'\nversion='0.1.0'\n";
+    const KEEP_LOCK: &str = "[[package]]\nname='keep'\nversion='0.1.0'\n";
+    const DEV: &str = "[dev-dependencies]\nkeep={path='crates/keep'}\n";
+    let mut f = units();
+    let project = &mut f.0["project"];
+    let root = format!(
+        "{}\n[workspace]\nmembers=['crates/*']\n[[bin]]\nname='helper'\npath='{BINARY}'\n{DEV}",
+        project[MANIFEST].as_str().unwrap()
+    );
+    let cli = "[package]\nname='cli'\nversion='0.1.0'\n";
+    let lock = format!(
+        "{}dependencies=['keep']\n{CLI_LOCK}{KEEP_LOCK}",
+        project["Cargo.lock"].as_str().unwrap()
+    );
+    project[MANIFEST] = json!(root);
+    project["Cargo.lock"] = json!(lock);
+    project[CLI] = json!(cli);
+    project[ENTRY] = json!("fn main() {}");
+    project[OTHER] = json!("#[test] fn present() {}");
+    project["crates/keep/Cargo.toml"] = json!("[package]\nname='keep'\nversion='0.1.0'\n");
+    project["crates/keep/src/lib.rs"] = json!("pub fn keep() {}");
+    project[BINARY] = json!("fn main() {}");
+    project[DATA] = json!("version='0.0.0'");
+    let rates = project[TEST].as_str().unwrap().replace(
+        "assert_eq!(units::cost(0), 0);",
+        r#"
+        keep::keep();
+        assert!(std::path::Path::new(env!("CARGO_BIN_EXE_helper")).exists());
+        let rate = include_str!("fixtures/free/Cargo.toml").as_bytes()[9] - b'0';
+        assert_eq!(units::cost(0), rate as usize);
+    "#,
+    );
+    project[TEST] = json!(rates);
+    let base = f.tree().unwrap();
+    with_driver(&base, Probe::RustFunction("cost".into()), |driver| {
+        let draft = f.propose(request(), driver).unwrap();
+        let id = draft.digest().to_owned();
+        let plan = draft.lock(&id).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
+        let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+        for (index, (case, status, reason)) in [
+            ("weaken fixture", "fail", "regression"),
+            ("rewrite fixture", "pass", "verified"),
+            ("remove fixture", "pass", "verified"),
+            ("member test", "pass", "verified"),
+            ("rename member", "pass", "verified"),
+            ("remove member", "pass", "verified"),
+            ("move helper", "pass", "verified"),
+            ("src/tests binary", "pass", "verified"),
+            ("remove dev dependency", "fail", "regression"),
+            ("added crate", "invalid", "grader"),
+            ("default-run", "invalid", "grader"),
+            ("manifest syntax", "invalid", "grader"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut files = start.files().clone();
+            let implementation = if case == "weaken fixture" {
+                REGRESSION
+            } else {
+                REFERENCE
+            };
+            let file = |s: &str| File::new(false, s.as_bytes());
+            files.insert(LIB.into(), file(&library(implementation)));
+            match case {
+                "weaken fixture" | "rewrite fixture" => {
+                    files.insert(DATA.into(), file("version='1.0.0'"));
+                    if case == "rewrite fixture" {
+                        files.insert(
+                            TEST.into(),
+                            file(&rates.replace("rate as usize", "(rate-1) as usize")),
+                        );
+                    }
+                }
+                "remove fixture" => {
+                    files.remove(DATA);
+                    files.remove(TEST);
+                }
+                "member test" => {
+                    files.insert(
+                        CLI.into(),
+                        file(&format!("{cli}[[test]]\nname='smoke'\nharness=false\n")),
+                    );
+                    files.insert("crates/cli/tests/smoke.rs".into(), file("fn main() {}"));
+                }
+                "rename member" | "remove member" => {
+                    for path in [CLI, ENTRY, OTHER] {
+                        let original = files.remove(path).unwrap();
+                        if case == "rename member" {
+                            files.insert(path.replace("/cli/", "/renamed/"), original);
+                        }
+                    }
+                    if case == "remove member" {
+                        files.insert("Cargo.lock".into(), file(&lock.replace(CLI_LOCK, "")));
+                    }
+                }
+                "move helper" => {
+                    let moved = "tests/bin/echo.rs";
+                    let original = files.remove(BINARY).unwrap();
+                    files.insert(moved.into(), original);
+                    files.insert(MANIFEST.into(), file(&root.replace(BINARY, moved)));
+                }
+                "src/tests binary" => {
+                    files.insert(
+                        MANIFEST.into(),
+                        file(&format!(
+                            "{root}\n[[bin]]\nname='extra'\npath='src/tests/bin.rs'\n"
+                        )),
+                    );
+                    files.insert("src/tests/bin.rs".into(), file("fn main() {}"));
+                }
+                "remove dev dependency" => {
+                    files.insert(MANIFEST.into(), file(&root.replace(DEV, "")));
+                    files.insert(
+                        "Cargo.lock".into(),
+                        file(&lock.replace("dependencies=['keep']\n", "")),
+                    );
+                    files.insert(TEST.into(), file(&rates.replace("keep::keep();", "")));
+                }
+                "added crate" => {
+                    files.insert(
+                        MANIFEST.into(),
+                        file(&format!("{root}support={{path='tests/support'}}\n")),
+                    );
+                    for (path, contents) in HELPERS {
+                        files.insert(path.into(), file(contents));
+                    }
+                    let added = HELPERS[2].1.replace("['support']", "['keep','support']");
+                    files.insert(
+                        "Cargo.lock".into(),
+                        file(&format!("{added}{CLI_LOCK}{KEEP_LOCK}")),
+                    );
+                }
+                "default-run" => {
+                    let package = root.replace("[package]", "[package]\ndefault-run='extra'");
+                    files.insert(
+                        MANIFEST.into(),
+                        file(&format!(
+                            "{package}\n[[bin]]\nname='extra'\npath='tests/tools/extra.rs'\n"
+                        )),
+                    );
+                    files.insert("tests/tools/extra.rs".into(), file("fn main() {}"));
+                }
+                "manifest syntax" => {
+                    files.insert(MANIFEST.into(), file(&format!("{root}\n{NEW_SYNTAX}")));
+                }
+                _ => unreachable!(),
+            }
+            let trial = run
+                .record(&plan, report(index), Some(&Tree::new(files).unwrap()))
+                .unwrap();
+            let grade = grader.grade(&trial).unwrap().unwrap();
+            let outcome = &grade.record()["outcome"];
+            assert_eq!(outcome["reason"], reason, "{case}");
+            assert_eq!(outcome["status"], status, "{case}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn qualification_rejects_an_unlinkable_macro_with_explicit_target() {
+    let mut f = units();
+    let project = &mut f.0["project"];
+    let manifest = project[MANIFEST].as_str().unwrap();
+    project[MANIFEST] = json!(format!(
+        "{manifest}\n[dependencies]\nderive_rate={{path='derive_rate'}}"
+    ));
+    project["derive_rate/Cargo.toml"] = json!(
+        "[package]\nname='derive_rate'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true"
+    );
+    project["derive_rate/src/lib.rs"] = json!(
+        "#[proc_macro_attribute] pub fn keep(_:proc_macro::TokenStream, item:proc_macro::TokenStream) -> proc_macro::TokenStream { item }"
+    );
+    project["Cargo.lock"] = json!(
+        "version=4\n[[package]]\nname='derive_rate'\nversion='0.1.0'\n[[package]]\nname='units'\nversion='0.1.0'\ndependencies=['derive_rate']\n"
+    );
+    let using_macro = |body| format!("pub use derive_rate::keep;\n#[keep]\n{}", library(body));
+    project[LIB] = json!(using_macro(ORIGINAL));
+    let reference = &mut f.0["cases"][0]["solutions"]["reference"];
+    reference[LIB] = text(&using_macro(REFERENCE));
+    reference[".cargo/config.toml"] = text("[build]\ntarget='x86_64-unknown-linux-gnu'\n");
+    with_driver(
+        &f.tree().unwrap(),
+        Probe::RustFunction("cost".into()),
+        |driver| {
+            let Err(modernflowbench_core::suite::Refusal::NoEligibleCase(rows)) = f.suite(driver)
+            else {
+                panic!("the unsupported solution must stop qualification");
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].reason, "reference_rejected");
         },
     );
 }

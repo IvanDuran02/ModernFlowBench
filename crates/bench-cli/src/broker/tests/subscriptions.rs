@@ -657,6 +657,69 @@ fn old_ledgers_reopen_without_granting_the_new_route() {
 }
 
 #[test]
+fn original_handoff_checks_the_account_even_during_a_pause() {
+    // Both ledgers must support original leases. Only v3 has window stops.
+    for original in [true, false] {
+        let dir = if original {
+            v2_ledger()
+        } else {
+            Scratch::new()
+        };
+        let b = if original {
+            Broker::resume(&dir.0, id(0))
+        } else {
+            Broker::create(&dir.0, id(0))
+        }
+        .unwrap();
+        let t = Terms {
+            allowance: 10,
+            ..terms()
+        };
+        login(&b, t);
+        let lease = reserve(&b, t).unwrap();
+        assert_eq!(b.validate_lease(&lease), Ok(()));
+        let peer = Terms {
+            scope: Scope {
+                plan: id(34),
+                attempt: id(35),
+                ..t.scope
+            },
+            ..t
+        };
+        let other = reserve(&b, peer).unwrap();
+        let req = request(peer, 2, 1);
+        let pause = Simulated::Throttled {
+            retry_at_boot_ms: 140,
+        };
+        assert_eq!(b.infer(&other, req, pause), Err(Error::Throttled(140)));
+        assert_eq!(b.validate_lease(&lease), Err(Error::Throttled(140)));
+        assert_eq!(
+            b.validate_new_lease(&lease, 1, 101),
+            Err(Error::Throttled(140))
+        );
+        assert_eq!(b.handoff_deadline(&lease, 1), Ok(150));
+
+        // The peer's dispute freezes the account and its own plan only.
+        assert_eq!(
+            b.reconcile(evidence(req, 3, Charge::Billed(2))),
+            Err(Error::Quarantined)
+        );
+        let own_plan = Id::bind(("plan", t.scope.plan)).hex();
+        assert!(
+            !b.state()
+                .unwrap()
+                .store
+                .db
+                .prepare("SELECT 1 FROM frozen_pool WHERE pool_id=?")
+                .unwrap()
+                .exists([own_plan])
+                .unwrap()
+        );
+        assert_eq!(b.handoff_deadline(&lease, 1), Err(Error::Quarantined));
+    }
+}
+
+#[test]
 fn a_peer_pause_past_the_deadline_stops_without_a_new_dispatch() {
     let p = plan();
     let (_dir, b, lease) = start_plan(p);

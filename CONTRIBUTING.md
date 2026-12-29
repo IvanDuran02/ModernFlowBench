@@ -25,6 +25,7 @@ After setup, run the following checks from the checkout root. For a manual setup
 ./scripts/check-rust.sh
 PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
 .venv/bin/python -I scripts/check-types.py
+.venv/bin/python -I scripts/check-mutation-shards.py
 .venv/bin/python -I scripts/check-suite.py
 .venv/bin/python -I scripts/check-demo.py
 .venv/bin/python -I scripts/check-routes.py
@@ -46,7 +47,9 @@ BENCH_TEST_BROWSER=google-chrome cargo test --locked --lib -p modernflowbench re
 
 The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. The suite check derives every record of the example suite and plans in Python and compares them.
 
-CI also runs `.venv/bin/python -I scripts/check-mutations.py`. This offline check puts known mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test or check. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once and needs up to 2 GB in `/var/tmp`. Set `TMPDIR` to use another disk.
+Run `.venv/bin/python -I scripts/check-mutations.py` to check all known mistakes locally. This offline check puts mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test or check. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once and needs up to 2 GB in `/var/tmp`. Set `TMPDIR` to use another disk.
+
+CI divides the full list among four jobs on every run, including release checks. To repeat one job locally, append `--shard 1`, `--shard 2`, `--shard 3` or `--shard 4`. Each job takes every fourth entry starting at its own position and reports the indices it caught. **Detection of known mistakes** requires all four jobs to succeed and every entry to appear exactly once. Setup checks the split and simulates incomplete results without rebuilding the mutations.
 
 ### Journal compatibility
 

@@ -42,9 +42,10 @@ pub(super) fn only_text(text: &str) -> bool {
     !runs_command(text) && describes(text)
 }
 
-/// Some programs also skip a byte order mark, wherever it is.
+/// Some programs also skip a byte order mark or a control character, wherever
+/// it is.
 fn blank(c: char) -> bool {
-    c.is_whitespace() || c == '\u{feff}'
+    c.is_whitespace() || c.is_control() || c == '\u{feff}'
 }
 
 /// Agents replace these with the output of the command before anyone reads the
@@ -128,7 +129,9 @@ fn settings_are_told_apart_from_text() {
         "\u{feff}---\nhooks: {}\n---\n",
         " \u{feff}---\nhooks: {}\n---\n",
         "\u{feff}\n\u{feff} ---\nhooks: {}\n---\n",
+        "\u{1c}---\nhooks: {}\n---\n",
         "Today is\u{feff}!`date`.\n",
+        "Today is\u{1}!`date`.\n",
         "Text\n\u{feff}```!\nnode --version\n```\n",
         "---\n\"hooks\": {}\n---\n",
         "---\n? hooks\n: {}\n---\n",

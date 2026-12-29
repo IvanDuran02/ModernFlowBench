@@ -105,13 +105,13 @@ impl Receipt {
 }
 
 #[derive(Default)]
-struct Clock {
+pub(crate) struct Clock {
     #[cfg(test)]
-    override_ms: std::cell::Cell<Option<i64>>,
+    pub(crate) override_ms: std::cell::Cell<Option<i64>>,
 }
 
 impl Clock {
-    fn now(&self) -> i64 {
+    pub(crate) fn now(&self) -> i64 {
         #[cfg(test)]
         if let Some(now) = self.override_ms.get() {
             return now;

@@ -1029,6 +1029,7 @@ fn a_pause_during_the_final_read_is_seen() {
         sleep(Duration::from_millis(ABSENT_MS as u64 + 200));
     });
     let mut talk = Talk {
+        pool: None,
         db: &db,
         plan: &plan,
         stream: &stream,

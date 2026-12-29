@@ -54,6 +54,9 @@ pub(super) struct Spec<'a> {
 
 /// Whatever confines workers. Tests replace it.
 pub(super) trait Host {
+    fn pool(&self) -> Option<&super::pooled::Pooled> {
+        None
+    }
     /// Fails if this computer lacks something that every sandbox needs.
     fn ready(&self) -> Result<()>;
     /// Changes with everything that a worker could notice, except for limits.
@@ -294,38 +297,7 @@ impl Host for Systemd {
     }
 
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
-        let mut worker =
-            File::from(memfd_create("worker", MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?);
-        worker.write_all(spec.worker)?;
-        worker.rewind()?;
-        let handle = format!("/proc/{}/fd/{}", std::process::id(), worker.as_raw_fd());
-        let (stream, inside) = UnixStream::pair()?;
-        let (status, report) = UnixStream::pair()?;
-        let mut limits = spec.limits.clone();
-        limits.memory_bytes = spec.memory;
-        // Every arm gets the same free space, however many files it has.
-        limits.project_bytes += space(&spec.start.source);
-        limits.home_bytes += space(&spec.start.home);
-        for socket in [&stream, &status] {
-            socket.set_read_timeout(Some(TICK))?;
-            socket.set_write_timeout(Some(TICK))?;
-        }
-        let client = Self::command("/usr/bin/systemd-run")
-            .args(arguments(spec.name, &handle, &limits, spec.seconds))
-            .stdin(Stdio::from(OwnedFd::from(inside.try_clone()?)))
-            .stdout(Stdio::from(OwnedFd::from(inside)))
-            .stderr(Stdio::from(OwnedFd::from(report)))
-            .spawn();
-        let client = Client(client.map_err(|_| Error::Sandbox("needs systemd"))?);
-        let (group, project) = enter(spec, &stream, &status)?;
-        Ok(Box::new(Unit {
-            name: spec.name.to_owned(),
-            stream,
-            group,
-            project: Some(project),
-            client,
-            status,
-        }))
+        Self::launch(spec, None)
     }
 
     fn clear(&self, name: &str) -> Result<Proof> {
@@ -357,8 +329,70 @@ impl Host for Systemd {
     }
 }
 
+// systemd inherits the staging lock on stdin. Keep it in the trusted
+// shell only. Restore the conversation from the full duplex socket on fd 1.
+pub(super) fn pinned_start() -> String {
+    START
+        .replace("exec 3>", "exec 5<&0 0<&1 3>")
+        .replace("env -i", "env -i 5<&-")
+}
+
+impl Systemd {
+    pub(super) fn launch(spec: &Spec<'_>, pin: Option<(File, &str)>) -> Result<Box<dyn Room>> {
+        let mut worker =
+            File::from(memfd_create("worker", MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?);
+        worker.write_all(spec.worker)?;
+        worker.rewind()?;
+        let handle = format!("/proc/{}/fd/{}", std::process::id(), worker.as_raw_fd());
+        let (stream, inside) = UnixStream::pair()?;
+        let (status, report) = UnixStream::pair()?;
+        let mut limits = spec.limits.clone();
+        limits.memory_bytes = spec.memory;
+        // Every arm gets the same free space, however many files it has.
+        limits.project_bytes += space(&spec.start.source);
+        limits.home_bytes += space(&spec.start.home);
+        for socket in [&stream, &status] {
+            socket.set_read_timeout(Some(TICK))?;
+            socket.set_write_timeout(Some(TICK))?;
+        }
+        let mut args = arguments(spec.name, &handle, &limits, spec.seconds);
+        let stdin = match &pin {
+            Some((file, _)) => {
+                let start = args
+                    .iter_mut()
+                    .find(|arg| *arg == START)
+                    .ok_or(Error::Version)?;
+                *start = pinned_start();
+                Stdio::from(file.try_clone()?)
+            }
+            None => Stdio::from(OwnedFd::from(inside.try_clone()?)),
+        };
+        let client = Self::command("/usr/bin/systemd-run")
+            .args(args)
+            .stdin(stdin)
+            .stdout(Stdio::from(OwnedFd::from(inside)))
+            .stderr(Stdio::from(OwnedFd::from(report)))
+            .spawn();
+        let client = Client(client.map_err(|_| Error::Sandbox("needs systemd"))?);
+        let (group, project) = enter(spec, &stream, &status, pin.map(|(_, group)| group))?;
+        Ok(Box::new(Unit {
+            name: spec.name.to_owned(),
+            stream,
+            group,
+            project: Some(project),
+            client,
+            status,
+        }))
+    }
+}
+
 /// Wait until the sandbox is ready, then give it its files.
-fn enter(spec: &Spec<'_>, stream: &UnixStream, status: &UnixStream) -> Result<(Group, File)> {
+fn enter(
+    spec: &Spec<'_>,
+    stream: &UnixStream,
+    status: &UnixStream,
+    expected: Option<&str>,
+) -> Result<(Group, File)> {
     let end = Instant::now() + PATIENCE;
     let report = line(status, end).ok_or(Error::Sandbox("did not start"))?;
     let report: serde_json::Value =
@@ -370,6 +404,17 @@ fn enter(spec: &Spec<'_>, stream: &UnixStream, status: &UnixStream) -> Result<(G
     let process = format!("/proc/{}", pid.ok_or(Error::Sandbox("gave no process"))?);
     let group = fs::read_to_string(format!("{process}/cgroup"))?;
     let group = group.trim_end().strip_prefix("0::").unwrap_or_default();
+    if let Some(expected) = expected {
+        if group != expected {
+            return Err(Error::Sandbox("unexpected pool group"));
+        }
+        crate::admission::worker::verify_limits(
+            &Path::new("/sys/fs/cgroup").join(&group[1..]),
+            spec.memory,
+            spec.limits.tasks,
+            spec.limits.cpu_percent,
+        )?;
+    }
     let folder = |name| File::open(format!("{process}/root/{name}"));
     let (project, home) = (folder("work")?, folder("home")?);
     let opened = Group::open(group)?;
@@ -400,6 +445,39 @@ fn line(mut stream: &UnixStream, end: Instant) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// The manager may already have reused a unit name. Pin the group before
+/// checking for the private staging handle in its trusted waiting shell.
+pub(super) fn clear_pinned(path: &str, pin: &File) -> Result<Proof> {
+    let m = pin.metadata()?;
+    let (dev, ino) = (m.dev(), m.ino());
+    let end = Instant::now() + Duration::from_secs(3);
+    let folder = Path::new("/sys/fs/cgroup").join(&path[1..]);
+    while Instant::now() < end {
+        if !folder.try_exists()? {
+            return Ok(Proof::Absent);
+        }
+        if let Ok(group) = Group::open(path) {
+            if group.empty(Instant::now()) {
+                return Ok(Proof::Absent);
+            }
+            if let Ok(pids) = fs::read_to_string(folder.join("cgroup.procs")) {
+                for pid in pids.lines().filter_map(|p| p.parse::<u32>().ok()) {
+                    let pin = fs::metadata(format!("/proc/{pid}/fd/5"));
+                    if pin.is_ok_and(|m| (m.dev(), m.ino()) == (dev, ino))
+                        && fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                            .is_ok_and(|s| s.trim_end() == format!("0::{path}"))
+                        && group.end(end)
+                    {
+                        return Ok(Proof::Emptied);
+                    }
+                }
+            }
+        }
+        sleep(TICK);
+    }
+    Err(Error::Stuck(path.into()))
 }
 
 /// The control group of a service. No process can leave it.

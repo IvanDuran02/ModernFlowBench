@@ -32,8 +32,13 @@ pub enum Error {
     NewWindowRequired,
 }
 impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
-        Self::Storage
+    fn from(error: rusqlite::Error) -> Self {
+        match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                Self::Busy
+            }
+            _ => Self::Storage,
+        }
     }
 }
 impl From<std::io::Error> for Error {
@@ -45,7 +50,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Opaque reference to non-secret metadata. Never derive one from an access token.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Debug)]
-pub struct Id([u8; 32]);
+pub struct Id(pub(crate) [u8; 32]);
 impl Id {
     pub fn of(input: &[u8]) -> Self {
         Self(Sha256::digest(input).into())

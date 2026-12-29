@@ -1,5 +1,24 @@
 //! Independent grading of stopped trials. Only a successful recheck lends a
 //! driver to the scorer. Replay has no live driver at all.
+//!
+//! A frozen suite alone cannot vouch for a new driver.
+//!
+//! ```compile_fail,E0451
+//! use modernflowbench_core::suite::*;
+//! fn unchecked(plan: &Locked, run: &Run, checked: Suite, driver: &mut dyn Driver, trial: &Trial)
+//!     -> Result<Option<Grade>>
+//! {
+//!     Grader { plan, run, checked, driver }.grade(trial)
+//! }
+//! ```
+//! ```
+//! use modernflowbench_core::suite::*;
+//! fn checked(plan: &Locked, run: &Run, stamp: Stamp, driver: &mut dyn Driver, trial: &Trial)
+//!     -> Result<Option<Grade>>
+//! {
+//!     Grader::check(plan, run, stamp, driver)?.grade(trial)
+//! }
+//! ```
 use super::{
     Driver, End, Locked, Objects, Observation, Refusal, Result, Run, Sha, Stamp, Suite, Trial,
     case::Case,

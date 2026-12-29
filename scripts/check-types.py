@@ -23,6 +23,7 @@ library, = [
 examples = []
 for module, codes in {
     "inventory.rs": ["E0599", "", "E0599", "E0451"],
+    "suite/grade.rs": ["E0451", ""],
     "suite/mod.rs": ["E0599", "", "E0599", "", "E0451"],
 }.items():
     docs = (root / "crates/bench-core/src" / module).read_text()

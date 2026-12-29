@@ -1,41 +1,18 @@
 //! Repeat the frozen decisions with a real compiler inside a sandbox.
 use super::*;
 use crate::broker::tests::Scratch;
-use modernflowbench_core::{
-    inventory::digest,
-    suite::{
-        Driver, Observation, Query, Stamp,
-        fixture::{Fixture, Parcel, request, text},
-    },
+use crate::verifier::{Recipe, SANDBOX as LAB, Verifier};
+use modernflowbench_core::suite::{
+    Driver, Observation, Query, Stamp,
+    fixture::{Fixture, Parcel, request, text},
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
-use std::process::{Command, Stdio};
-
-const LAB: &str = include_str!("lab.py");
-const LIMITS: [&str; 7] = [
-    "MemoryMax=256M",
-    "MemorySwapMax=0",
-    // The script decides what it means that a process ran out of memory.
-    "OOMPolicy=continue",
-    "TasksMax=32",
-    "RuntimeMaxSec=60",
-    "TimeoutStopSec=1",
-    "KillMode=control-group",
-];
+use std::process::Command;
 
 struct Lab {
-    identity: String,
-    script: String,
-    /// Compare each observation with the in-process driver.
+    verifier: Verifier,
     compare: bool,
     calls: usize,
-}
-
-#[derive(Deserialize)]
-struct Reply {
-    built: bool,
-    answers: Vec<Option<String>>,
 }
 
 impl Lab {
@@ -43,64 +20,21 @@ impl Lab {
         Self::with(LAB.into(), compare)
     }
     fn with(script: String, compare: bool) -> Self {
-        let version = |tool: &str| {
-            let output = Command::new(tool).arg("--version").output().unwrap();
-            assert!(output.status.success());
-            String::from_utf8(output.stdout).unwrap()
-        };
-        let tools = [version("/usr/bin/gcc"), version("/usr/bin/bwrap")];
         Self {
-            identity: digest(&json!(["parcel-lab-1", script, LIMITS, tools])),
-            script,
+            verifier: Verifier::with_script(Recipe::Parcel, script).unwrap(),
             compare,
             calls: 0,
         }
-    }
-
-    fn run(&self, tree: &Tree, inputs: &[&str], seed: u64) -> Option<Reply> {
-        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let files = tree.files().iter();
-        let files = files.map(|(path, file)| {
-            let row = json!({"exec":file.exec(),"data":hex(file.bytes())});
-            (path.clone(), row)
-        });
-        let job =
-            json!({"files":files.collect::<serde_json::Map<_, _>>(),"inputs":inputs,"seed":seed});
-        let mut child = Command::new("/usr/bin/systemd-run")
-            .args(["--user", "--pipe", "--wait", "--collect", "--quiet"])
-            .args(["--expand-environment=no", "--working-directory=/"])
-            .args(LIMITS.iter().flat_map(|limit| ["-p", limit]))
-            .args(["/usr/bin/env", "-i", "PATH=/usr/bin", "/usr/bin/python3"])
-            .args(["-I", "-S", "-c", &self.script])
-            .env_clear()
-            .env("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")?)
-            .current_dir("/")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .ok()?;
-        let sent = child.stdin.take()?.write_all(job.to_string().as_bytes());
-        let output = child.wait_with_output().ok()?;
-        (sent.is_ok() && output.status.success()).then_some(())?;
-        serde_json::from_slice(&output.stdout).ok()
     }
 }
 
 impl Driver for Lab {
     fn identity(&self) -> String {
-        self.identity.clone()
+        self.verifier.identity()
     }
     fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
         self.calls += 1;
-        let inputs: Vec<_> = queries.iter().map(|query| query.input).collect();
-        let seen = match self.run(tree, &inputs, seed) {
-            Some(reply) if !reply.built => Observation::Broken,
-            Some(reply) if reply.answers.len() == queries.len() => {
-                let names = queries.iter().map(|query| query.check_id.to_owned());
-                Observation::Answers(names.zip(reply.answers).collect())
-            }
-            _ => Observation::Lost,
-        };
+        let seen = self.verifier.observe(tree, queries, seed);
         if self.compare {
             assert_eq!(seen, Parcel.observe(tree, queries, seed));
         }
@@ -188,7 +122,7 @@ int main(void) {
         break;
     case 'k': kill(-1, SIGKILL); break; // Every process it can reach.
     case 'c': raise(SIGSEGV); break;
-    case 'a': for (char *more; (more = malloc(1 << 20));) memset(more, 1, 1 << 20); break;
+    case 'a': for (char *more; (more = malloc(1 << 20));) memset(more, 1, 1 << 20); return 1;
     case 'l': for (;;) pause();
     case 'o': for (;;) puts("PASS");
     case 'b': putchar(0xff); return 0;

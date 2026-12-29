@@ -3,6 +3,8 @@
 
 Works on throwaway copies of the sources. Every worker has its own copy."""
 
+import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -13,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
+SHARDS = range(1, 5)
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
@@ -225,6 +228,10 @@ CASES = [
      "measurement_is_unlocked_and_expires"),
     ("cli", "admission/mod.rs", "if tx\n            .prepare(\"SELECT 1 FROM lost", "if false && tx\n            .prepare(\"SELECT 1 FROM lost",
      "a_fence_during_measurement_prevents_a_commit"),
+    ("cli", "admission/mod.rs", "MAX_LEASE_SECONDS as i64 * 1000", "MAX_LEASE_SECONDS as i64 * 500",
+     "the_longest_trial_and_shutdown_fit_one_lease"),
+    ("cli", "admission/mod.rs", "MAX_LEASE_SECONDS as i64 * 1000", "MAX_LEASE_SECONDS as i64 * 1001",
+     "the_longest_trial_and_shutdown_fit_one_lease"),
     ("cli", "admission/mod.rs", "!self.computer.populated(&job)?", "false",
      "start_rechecks_headroom_and_requires_disjoint_populated_groups"),
     ("cli", "admission/mod.rs", "Path::new(&other).starts_with(job)", "false",
@@ -368,6 +375,39 @@ CASES = [
      "true", "forged_frozen"),
     ("core", "inventory.rs", 'if run(&original, driver.unchanged).is_some() {',
      "if false {", "same_missing_report"),
+    ("cli", "trial/mod.rs", "self.watch.during(reply)", "reply()",
+     "a_slow_broker_reply_counts_towards_the_deadline"),
+    ("cli", "broker/mod.rs", "let call = s.provider.accept(request);",
+     "drop(s); let mut s = self.state()?; let call = s.provider.accept(request);",
+     "approval_and_handoff_share_one_lock"),
+    ("cli", "broker/mod.rs", "drop(s);\n        let result = monitor.during_reply(|| call.reply(response));",
+     "let result = monitor.during_reply(|| call.reply(response));\n        drop(s);",
+     "pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation"),
+    ("cli", "broker/mod.rs", "s.store.dispatch(lease, request, now)?;",
+     "if s.provider.in_flight.len() >= 4 { return Err(Error::Busy); }\n        s.store.dispatch(lease, request, now)?;",
+     "pending_calls_do_not_end_an_adapter_attempt"),
+    ("cli", "broker/mod.rs", "self.in_flight.push(request.operation());", "",
+     "pending_caps_count_until_their_own_receipts_arrive"),
+    ("cli", "broker/mod.rs", "s.provider.in_flight.retain(|id| *id != op);", "",
+     "pending_caps_count_until_their_own_receipts_arrive"),
+    ("cli", "broker/mod.rs", "s.provider.in_flight.retain(|id| *id != op);", "s.provider.in_flight.clear();",
+     "pending_caps_count_until_their_own_receipts_arrive"),
+    ("cli", "broker/mod.rs", "s.provider.in_flight.contains(&receipt.operation)", "false",
+     "pending_caps_count_until_their_own_receipts_arrive"),
+    ("cli", "broker/ledger.rs", "coalesce(s.units,d.max_units)", "coalesce(s.units,0)",
+     "pending_caps_count_until_their_own_receipts_arrive"),
+    ("cli", "broker/mod.rs", "s.validate_active(lease, request.request_cap)?;", "",
+     "revocation_withholds_the_answer_but_settles_the_original_charge"),
+    ("cli", "broker/mod.rs", "s.validate_active(lease, request.request_cap)?;", "s.validate_active(lease, 1)?;",
+     "a_weaker_refresh_cannot_authorize_a_pending_answer"),
+    ("cli", "broker/mod.rs", "s.store.record(receipt)?;\n        s.validate_active(lease, request.request_cap)?;",
+     "s.validate_active(lease, request.request_cap)?;\n        s.store.record(receipt)?;",
+     "revocation_withholds_the_answer_but_settles_the_original_charge"),
+    ("cli", "broker/ledger.rs", "max(until_boot_ms,excluded.until_boot_ms)", "excluded.until_boot_ms",
+     "overlapping_throttles_keep_the_longest_pause_without_losing_a_reply"),
+    ("cli", "broker/mod.rs", "let until = s.store.pause(lease.terms, until)?;",
+     "if s.login == Some(lease.login) { s.store.pause(lease.terms, until)?; }",
+     "a_late_throttle_belongs_to_the_original_account_window"),
     ("cli", "broker/mod.rs", ".min(request.request_cap)", "",
      "issuer_caps_each_call_even_when_all_replies_are_lost"),
     ("cli", "broker/mod.rs", "let valid = s.check(lease.terms, request.request_cap);", "let valid = Ok(());", "expiry_during_commit_records_unsent_before_any_call"),
@@ -513,6 +553,76 @@ CASES = [
     ("core", "suite/tree.rs", "f.bytes.len() > MAX_FILE", "f.bytes.len() > MAX_FILE + 1",
      "project_limits_count_every_name_and_target_byte"),
     # Profiles, exclusions and locked plans.
+    ("core", "suite/plan.rs", "project.chain(edits)", "project",
+     "generated_folders_are_reserved_from_the_complete_suite"),
+    ("core", "suite/plan.rs", ".chain(rules)", "",
+     "generated_folders_are_reserved_from_the_complete_suite"),
+    ("core", "suite/plan.rs", "for dir in folders(path).chain([path])", "for dir in folders(path)",
+     "generated_folders_are_reserved_from_the_complete_suite"),
+    ("core", "suite/plan.rs", "policy.source_dirs.insert(dir.to_owned());", "policy.source_dirs.insert(dir.to_owned()); break;",
+     "generated_folders_are_reserved_from_the_complete_suite"),
+    ("core", "suite/plan.rs", "&& !self.source_dirs.contains(dir)", "",
+     "generated_folders_are_reserved_from_the_complete_suite"),
+    ("core", "suite/plan.rs", "!self.source_dirs.contains(dir)",
+     "!folders(dir).chain([dir]).any(|p| self.source_dirs.contains(p))",
+     "generated_folders_are_reserved_from_the_complete_suite"),
+    ("core", "suite/plan.rs", "matches!(index.format, Format::Current) != index.generated_dirs.is_some()", "false",
+     "a_consistent_forgery_does_not_survive_the_rebuild"),
+    ("core", "suite/plan.rs", "request, driver, self.format)", "request, driver, Format::Current)",
+     "original_plans_capture_all_files_and_reproduce_the_original_grade"),
+    ("core", "suite/plan.rs", '"generated_dirs":index.generated_dirs,', "",
+     "generated_folders_are_reserved_from_the_complete_suite"),
+    ("core", "suite/run.rs", ".any(|dir| policy.matches(dir))", ".any(|_| false)",
+     "a_submitted_edit_cannot_reintroduce_generated_output"),
+    ("core", "suite/run.rs", "self.files >= Self::MAX_ENTRIES as u64 || ", "",
+     "sparse_output_counters_never_wrap"),
+    ("core", "suite/run.rs", " || total > strict::SAFE {", " {",
+     "sparse_output_counters_never_wrap"),
+    ("core", "suite/run.rs", "filtered && matches!(format, TrialFormat::Legacy)", "false",
+     "counts_belong_to_captures_with_a_policy"),
+    ("core", "suite/run.rs", "report.omitted.is_some() != (filtered && report.end == End::Collected)", "false",
+     "counts_belong_to_captures_with_a_policy"),
+    ("core", "suite/run.rs", "n.files > Omitted::MAX_ENTRIES as u64", "false",
+     "counts_belong_to_captures_with_a_policy"),
+    ("core", "suite/run.rs", "n.bytes > strict::SAFE", "false",
+     "counts_belong_to_captures_with_a_policy"),
+    ("core", "suite/run.rs", "(n.files == 0 && n.bytes != 0)", "false",
+     "counts_belong_to_captures_with_a_policy"),
+    ("core", "suite/run.rs", "omitted: report.omitted,", "omitted: None,",
+     "counts_belong_to_captures_with_a_policy"),
+    ("core", "suite/run.rs", "=> (paused_ms, omitted),", "=> (paused_ms, None),",
+     "counts_belong_to_captures_with_a_policy"),
+    ("core", "suite/run.rs", 'Some("legacy_plan")', "None",
+     "original_plans_capture_all_files_and_reproduce_the_original_grade"),
+    ("core", "suite/run.rs", 'Some("no_capture")', "None",
+     "a_missing_capture_explains_why_there_are_no_counts"),
+    ("core", "suite/run.rs", "self.record_current(plan, report, left, true)",
+     "self.record_current(plan, report, left, false)", "a_missing_capture_explains_why_there_are_no_counts"),
+    ("core", "suite/run.rs", "if include_reason {", "if true {",
+     "original_plans_capture_all_files_and_reproduce_the_original_grade"),
+    ("core", "suite/run.rs", "plan.generated_dirs().is_some() || omitted_reason.is_some()", "omitted_reason.is_some()",
+     "a_missing_capture_explains_why_there_are_no_counts"),
+    ("core", "suite/run.rs", " || omitted_reason.is_some()", "",
+     "original_plans_capture_all_files_and_reproduce_the_original_grade"),
+    ("cli", "trial/mod.rs", "report.omitted = None;", "",
+     "an_edit_that_does_not_fit_the_project_is_unusable"),
+    ("cli", "trial/mod.rs", "self.plan.generated_dirs().map(|_| omitted)", "Some(Default::default())",
+     "capture_uses_the_plan_even_if_the_worker_rewrites_ignore_rules"),
+    ("cli", "trial/mod.rs", "&start.source, self.plan.generated_dirs()", "&start.source, None",
+     "capture_uses_the_plan_even_if_the_worker_rewrites_ignore_rules"),
+    ("cli", "trial/files.rs", "generated || policy.is_some_and", "policy.is_some_and",
+     "only_generated_directories_are_counted_without_opening_files"),
+    ("cli", "trial/files.rs", "let mut output_free = Omitted::MAX_ENTRIES;", "let mut output_free = usize::MAX;",
+     "caches_share_one_limit_apart_from_source"),
+    ("cli", "trial/files.rs", "&mut output_free", "&mut free",
+     "caches_share_one_limit_apart_from_source"),
+    ("cli", "trial/files.rs", "if !kind.is_dir() && !kind.is_file()",
+     "if !kind.is_dir() && (!kind.is_file() || meta.nlink() != 1)",
+     "only_generated_directories_are_counted_without_opening_files"),
+    ("cli", "trial/files.rs", ".add(meta.len())", ".add(0)",
+     "only_generated_directories_are_counted_without_opening_files"),
+    ("cli", "trial/files.rs", "Err(_) if folder.generated", "Err(_) if false",
+     "only_generated_directories_are_counted_without_opening_files"),
     ("core", "suite/profile.rs", "return Err(Refusal::Unreviewed(path.clone()));", "continue;",
      "component_documents_cannot_hide_or_smuggle_files"),
     ("core", "suite/profile.rs", 'Context::Runtime if documentation || owner.custom() => "runtime_file",', "",
@@ -558,6 +668,12 @@ CASES = [
      "preflight_faults_refuse_the_plan_instead_of_dropping_tasks"),
     ("core", "suite/plan.rs", "if (rank + round) % 2 == 1 {", "if false {",
      "schedules_are_complete_and_balanced"),
+    ("core", "suite/plan.rs", "MAX_LEASE_SECONDS - TRIAL_GRACE_SECONDS", "MAX_LEASE_SECONDS",
+     "new_locks_require_settings_the_runner_can_honor"),
+    ("core", "suite/plan.rs", "if config.max_workers != 1", "if false",
+     "new_locks_require_settings_the_runner_can_honor"),
+    ("core", "suite/plan.rs", ".confirm(confirmed)?", ".lock(confirmed)?",
+     "new_locks_require_settings_the_runner_can_honor"),
     ("core", "suite/plan.rs", "if confirmed == self.digest {", "if true {",
      "a_consistent_forgery_does_not_survive_the_rebuild"),
     ("core", "suite/plan.rs", '"expected":request.expected,"primary":primary,', '"primary":primary,',
@@ -780,6 +896,21 @@ CASES = [
     ("core", "suite/run.rs", "trial.attempt != attempt || ", "", "a_forged_conclusion_is_noticed"),
     ("core", "suite/run.rs", "if run.digest != digest {", "if false {", "a_trial_reopens_from_its_digests_alone"),
     ("core", "suite/run.rs", "trial.objects.stored(object)?;", "", "a_trial_reopens_from_its_digests_alone"),
+    ("core", "suite/run.rs", "if paused <= total", "if true", "pauses_are_part_of_the_measured_duration"),
+    ("core", "suite/run.rs", "(None, None) => (),", "(_, None) => (),",
+     "pauses_are_part_of_the_measured_duration"),
+    ("core", "suite/run.rs", "(None, None) => (),", "(None, _) => (),",
+     "pauses_are_part_of_the_measured_duration"),
+    ("core", "suite/run.rs", "paused_ms: report.paused_ms,", "paused_ms: Some(0),",
+     "pauses_are_part_of_the_measured_duration"),
+    ("core", "suite/run.rs", 'Some("coordinator_lost")', 'Some("not_applicable")',
+     "pauses_are_part_of_the_measured_duration"),
+    ("core", "suite/run.rs", "TrialFormat::Legacy => (None, None),", "TrialFormat::Legacy => (Some(0), None),",
+     "original_trials_reopen_without_inventing_a_pause_measurement"),
+    ("core", "suite/run.rs", "self.derive(plan, report, left.as_ref(), TrialFormat::Legacy)?",
+     "self.record(plan, report, left.as_ref())?", "original_trials_reopen_without_inventing_a_pause_measurement"),
+    ("core", "suite/run.rs", "=> (paused_ms, omitted),",
+     "=> (Some(0), omitted),", "pauses_are_part_of_the_measured_duration"),
     ("core", "suite/run.rs", "run.objects.stored(&mut object)?;", "", "a_trial_reopens_from_its_digests_alone"),
     ("core", "suite/run.rs", '"applied_tree_digest":start.source.digest()', '"applied_tree_digest":suite.env.tree.digest()',
      "check-suite.py"),
@@ -837,13 +968,21 @@ CASES = [
     ("cli", "trial/sandbox.rs", "size.next_multiple_of(page())", "size", "the_files_of_every_arm_fit_and_count"),
     ("cli", "trial/mod.rs", "files.map(sandbox::memory).max()", "files.map(sandbox::memory).min()",
      "the_files_of_every_arm_fit_and_count"),
-    ("cli", "trial/mod.rs", "let stopped = room.stop()?;",
-     "std::thread::sleep(std::time::Duration::from_millis(1100)); let stopped = room.stop()?;",
+    ("cli", "trial/mod.rs", "let stopped = room.stop(Some(&watch))?;",
+     "std::thread::sleep(std::time::Duration::from_millis(1100)); let stopped = room.stop(Some(&watch))?;",
      "changes_after_the_deadline_do_not_count"),
+    ("cli", "trial/mod.rs", "room.stop(Some(&watch))?", "room.stop(None)?",
+     "changes_after_the_deadline_do_not_count"),
+    ("cli", "trial/sandbox.rs", "self.empty(end, watch)", "self.empty(end, None)",
+     "polling_a_live_group_is_not_a_pause"),
+    ("cli", "trial/sandbox.rs", "self.group.end(end, watch)", "self.group.end(end, None)",
+     "polling_a_live_group_is_not_a_pause"),
+    ("cli", "trial/sandbox.rs", "Instant::now() + LINGER, Some(watch)", "Instant::now() + LINGER, None",
+     "polling_a_live_group_is_not_a_pause"),
     ("cli", "trial/mod.rs", "if stopped.at < deadline {", "if true {", "changes_after_the_deadline_do_not_count"),
     ("cli", "trial/mod.rs", "Err(Problem::Host(text)) => (End::Interrupted,", "Err(Problem::Host(text)) => (End::Unusable,",
      "a_worker_is_not_blamed_if_its_files_cannot_be_read"),
-    ("cli", "trial/mod.rs", "let valid = || self.valid().is_ok();", "let valid = || true;",
+    ("cli", "trial/mod.rs", "self.valid().is_ok()", "true",
      "nothing_is_sent_while_a_journal_is_busy"),
     ("cli", "trial/mod.rs", "        }\n        Err((End::Interrupted, detail))", "        }\n        Err((End::Refused, detail))",
      "a_worker_is_not_blamed_for_the_broker"),
@@ -894,14 +1033,34 @@ CASES = [
     ("core", "suite/run.rs", "report.oom_kills == Some(0)", "!killed", "an_end_has_to_fit_what_was_seen"),
     ("cli", "trial/mod.rs", "_ if report.oom_kills.is_none() => other(\"may have lacked memory\"),", "",
      "a_worker_is_not_blamed_for_what_others_did"),
-    ("cli", "trial/mod.rs", "now - self.looked.swap(now, Ordering::Relaxed) >= ABSENT_MS", "now < 0",
+    ("cli", "trial/watch.rs", "self.absent |= elapsed >= ABSENT_MS * NS_PER_MS;", "self.absent |= false;",
      "nothing_is_sent_while_a_journal_is_busy"),
-    ("cli", "trial/mod.rs", "                    self.look();\n", "", "a_late_worker_is_not_always_to_blame"),
-    ("cli", "trial/mod.rs", "                    self.look();", "self.looked.store(boot_ms(), Ordering::Relaxed);",
-     "a_pause_is_not_the_time_of_a_provider"),
-    ("cli", "trial/mod.rs", "let (working, ended) =",
-     "self.looked.store(boot_ms(), Ordering::Relaxed); let (working, ended) =",
+    ("cli", "trial/watch.rs", "self.absent |= elapsed >= ABSENT_MS * NS_PER_MS;",
+     "self.absent |= now.ms() - self.last.ms() >= ABSENT_MS;",
+     "absence_and_pause_share_the_exact_second_boundary"),
+    ("cli", "trial/watch.rs", "                    self.look();\n", "", "a_late_worker_is_not_always_to_blame"),
+    ("cli", "trial/watch.rs", "                    self.look();", "self.0.lock().unwrap().last = Reading::now();",
+     "the_provider_heartbeat_records_a_gap"),
+    ("cli", "trial/watch.rs", "let (working, ended) =",
+     "self.0.lock().unwrap().last = Reading::now(); let (working, ended) =",
      "no_moment_is_missing_next_to_a_provider"),
+    ("cli", "trial/watch.rs", "elapsed - asleep >= ABSENT_MS * NS_PER_MS", "elapsed - asleep > ABSENT_MS * NS_PER_MS",
+     "sleep_and_gaps_count_once_across_the_whole_trial"),
+    ("cli", "trial/watch.rs", "let boot = ns(ClockId::Boottime);", "let boot = ns(ClockId::Monotonic);",
+     "sleep_and_gaps_count_once_across_the_whole_trial"),
+    ("cli", "trial/watch.rs", "elapsed - asleep >= ABSENT_MS * NS_PER_MS", "elapsed >= ABSENT_MS * NS_PER_MS",
+     "sleep_and_gaps_count_once_across_the_whole_trial"),
+    ("cli", "trial/watch.rs", "self.paused_ns +=", "self.paused_ns =",
+     "sleep_and_gaps_count_once_across_the_whole_trial"),
+    ("cli", "trial/watch.rs", "            elapsed\n", "            elapsed + asleep\n",
+     "sleep_and_gaps_count_once_across_the_whole_trial"),
+    ("cli", "trial/watch.rs", "now.after - self.last.before", "now.before - self.last.before",
+     "time_between_clock_reads_is_not_sleep"),
+    ("cli", "trial/watch.rs", "now.after - self.last.before", "now.after - self.last.after",
+     "time_between_clock_reads_is_not_sleep"),
+    ("cli", "trial/watch.rs", "duration_ms.min(", "u64::MAX.min(",
+     "fractional_sleeps_round_once_and_fit_the_duration"),
+    ("cli", "trial/mod.rs", "watch.paused_ms(ms)", "0", "a_pause_is_not_held_against_a_worker"),
     ("cli", "trial/mod.rs", "        self.watch.look();", "", "a_pause_during_the_final_read_is_seen"),
     ("cli", "trial/mod.rs", "received.extend(stopped.unread);", "", "no_grader_marker_reaches_a_worker"),
     ("cli", "trial/mod.rs", "if self.plan.leaks(&received) {", "if false {",
@@ -958,11 +1117,50 @@ CASES = [
     ("cli", "trial/wire.rs", "frame.version != VERSION ||", "", "executable_v2_is_closed"),
     ("cli", "trial/wire.rs", "shape.is_object() &&", "", "executable_v2_is_closed"),
     ("core", "suite/run.rs", "if !quota || !sizes.iter().chain(&others).all(useful)", "if false", "a_report_has_to_be_consistent"),
+    # Split literals keep each mutation target unique in this file.
+    ("repo", "scripts/check-mutations.py", "indices[shard - 1" "::len(SHARDS)]", "indices[shard::len(SHARDS)]",
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'jobs["result"] ' '!= "success"', "False",
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'jobs["outputs"] ' '!= expected', "False",
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", "if caught " "!= indices:", "if False:",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "if: ${{ always() }}", "if: ${{ success() }}",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "--verify-shards", "--help", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "toJSON(needs.shards)", "toJSON(needs)", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py",
+     "continue-on-error: true\n        run: python3 -I scripts/check-mutations.py", "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'verify_shards(json.loads(' 'os.environ["MUTATION_JOBS"]))',
+     "pass", "check-mutation-shards.py"),
+    ("cli", "verifier/sandbox.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("cli", "supervisor/lab.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("cli", "broker/tests.rs", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("repo", "scripts/lab/probe-codex.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "workflow_dispatch:", "pull_request:", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "refs/heads/main", "refs/heads/other", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "contents: read", "contents: write", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "actions/checkout@", "actions/checkout@v7 #", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "persist-credentials: false", "persist-credentials: true",
+     "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "RUSTUP_TOOLCHAIN: stable", "TOKEN: ${{ secrets.EXAMPLE }}",
+     "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "-ge 15", "-ge 14", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "bash scripts/lab/linux.sh", "true", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "set -euo pipefail", "set -eu", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "--release", "", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "[1-9][0-9]*", "[0-9]+", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "lab verifier::tests::", "", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "--skip suite::lab::a_mounted_folder_is_never_emptied", "--skip a_",
+     "check-linux-labs.py"),
 ]
 
 
 # M2.7. A changed conclusion, missing parent or second dispatch is never a replay.
 GRADING = [
+    ("core", "suite/grade.rs", 'Some(fetch(field(record, "verifier_digest"), object)?)', "None",
+     "replay_keeps_the_verifier_pin_from_before_the_loader_change"),
     ("core", "suite/cell.rs", "self.check_plan(plan)?;", "", "an_empty_run_cannot_close_another_plan"),
     ("cli", "verifier/services.py", r"HTTP/1\.0", "HTTP/1.0", "check-suite.py"),
     ("core", "suite/grade.rs", "let checked = suite.recheck(stamp, driver)?;", "let checked = suite.clone();",
@@ -1059,6 +1257,10 @@ GRADING = [
      "a_closed_schedule_never_launches_again"),
     ("core", "suite/cell.rs", '"attempt_ids":[]', '"attempt_ids":["fake"]',
      "every_end_has_one_adjudication"),
+    ("core", "suite/cell.rs", "pause_reason: trial.report().pause_reason(),", "pause_reason: None,",
+     "every_end_has_one_adjudication"),
+    ("core", "suite/cell.rs", "paused_ms: trial.report().paused_ms,", "paused_ms: Some(0),",
+     "every_end_has_one_adjudication"),
     ("core", "suite/grade.rs", "first != second || changed", "first != second",
      "calibrated_trees_cannot_change_their_answers_after_recheck"),
     ("core", "suite/case.rs", "rows.iter().any(|(_, answer)| answer.is_none())", "rows.iter().all(|(_, answer)| answer.is_none())",
@@ -1082,7 +1284,25 @@ GRADING = [
     ("cli", "trial/grading/cells.rs", "FROM result LEFT JOIN launch", "FROM result JOIN launch",
      "a_missing_launch_cannot_turn_a_failure_into_an_unrun_cell"),
 ]
-CASES = GRADING if sys.argv[1:] == ["--grading"] else CASES + GRADING
+
+CASES += GRADING
+
+
+def select(cases, shard):
+    indices = list(range(len(cases)))
+    return indices if shard is None else indices[shard - 1::len(SHARDS)]
+
+
+def verify_shards(jobs):
+    if jobs["result"] != "success":
+        raise RuntimeError(f"Mutation jobs did not succeed: {jobs['result']}")
+    # Derive the expected job for each entry independently of the runner's slices.
+    expected = {f"shard_{n}": [] for n in SHARDS}
+    for i in range(len(CASES)):
+        expected[f"shard_{1 + i % len(SHARDS)}"].append(str(i))
+    expected = {name: ",".join(entries) for name, entries in expected.items()}
+    if jobs["outputs"] != expected:
+        raise RuntimeError("Missing or incorrect mutation results. Check each share's completed indices.")
 
 
 def run(work, crate, test):
@@ -1108,17 +1328,21 @@ def prepare(base):
     (base / "tmp").mkdir(mode=0o700)
     for filename in ["Cargo.toml", "Cargo.lock"]:
         shutil.copy(ROOT / filename, base)
-    for folder in ["crates", "plan", "scripts"]:
+    for folder in ["crates", "plan", "scripts", ".github"]:
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)
-    for crate, test in [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"), ("core", "check-suite.py")]:
+    for crate, test in [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"),
+                        ("core", "check-suite.py"), ("repo", "check-mutation-shards.py"),
+                        ("repo", "check-linux-labs.py")]:
         baseline = run(base, crate, test)
         if baseline.returncode:
             raise RuntimeError(baseline.stdout)
 
 
-def replay(work, cases):
-    for crate, filename, old, new, test in cases:
-        path = work / f"crates/bench-{crate}/src/{filename}"
+def replay(work, cases, indices):
+    caught = []
+    for i in indices:
+        crate, filename, old, new, test = cases[i]
+        path = work / filename if crate == "repo" else work / f"crates/bench-{crate}/src/{filename}"
         if not path.resolve().is_relative_to(work):
             raise RuntimeError("mutation target escaped the temporary workspace")
         original = path.read_text()
@@ -1131,19 +1355,50 @@ def replay(work, cases):
             if not result.returncode or sign not in result.stdout:
                 raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}")
             print(f"{test} caught the regression in {filename}", flush=True)
+            caught.append(i)
         finally:
             path.write_text(original)
+    return caught
 
 
-# On disk, because /tmp is often kept in memory.
-with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/var/tmp")) as directory:
-    base = Path(directory).resolve() / "base"
-    prepare(base)
-    copies = [base.with_name(f"copy{n}") for n in range(WORKERS)]
-    for copy in copies:
-        shutil.copytree(base, copy, symlinks=True)
-    with ThreadPoolExecutor(WORKERS) as pool:
-        shares = [pool.submit(replay, copy, CASES[n::WORKERS]) for n, copy in enumerate(copies)]
-    for share in shares:
-        share.result()
-print(f"All {len(CASES)} regressions were caught")
+def completed(indices, shares):
+    caught = sorted(i for share in shares for i in share)
+    if caught != indices:
+        raise RuntimeError("Workers did not catch each assigned mutation exactly once")
+    return ",".join(map(str, caught))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--grading", action="store_true", help="run the grading cases only")
+    mode.add_argument("--shard", type=int, choices=SHARDS, help="run one CI share")
+    mode.add_argument("--verify-shards", action="store_true", help="check CI results in MUTATION_JOBS")
+    args = parser.parse_args()
+    if args.verify_shards:
+        verify_shards(json.loads(os.environ["MUTATION_JOBS"]))
+        print(f"All {len(CASES)} regressions were caught across {len(SHARDS)} jobs")
+        return
+
+    cases = GRADING if args.grading else CASES
+    indices = select(cases, args.shard)
+    # On disk, because /tmp is often kept in memory.
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/var/tmp")) as directory:
+        base = Path(directory).resolve() / "base"
+        prepare(base)
+        copies = [base.with_name(f"copy{n}") for n in range(WORKERS)]
+        for copy in copies:
+            shutil.copytree(base, copy, symlinks=True)
+        with ThreadPoolExecutor(WORKERS) as pool:
+            shares = [pool.submit(replay, copy, cases, indices[n::WORKERS]) for n, copy in enumerate(copies)]
+        result = completed(indices, (share.result() for share in shares))
+    if args.shard is not None:
+        print(f"Share {args.shard} caught indices {result}")
+        if "GITHUB_OUTPUT" in os.environ:
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print(f"shard_{args.shard}={result}", file=output)
+    print(f"All {len(indices)} assigned regressions were caught")
+
+
+if __name__ == "__main__":
+    main()

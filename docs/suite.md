@@ -19,7 +19,7 @@ Each step consumes the proof from the one before it. Skipping a step does not co
 | `Draft` | Every kept task works in every selected arm. A task that fails in one arm leaves all arms. |
 | `Locked` | A person confirmed the digest of this exact draft. Only now does a schedule exist. |
 
-Show `Draft::review` before asking for confirmation. It shows what is compared, the requested agent, the settings, the tasks, open questions, rejected cases, lost coverage and what happens to each component in each arm.
+Show `Draft::review` before asking for confirmation. It shows what is compared, the requested agent, the settings, the tasks, open questions, rejected cases, lost coverage, what happens to each component in each arm and [which folders are for output](#reserve-build-folders).
 
 ## Write a case
 
@@ -95,6 +95,16 @@ For `CLAUDE.md -> AGENTS.md`, list **both names** in the same instructions compo
 
 If a protected path is a link, protect its target too, all the way to the regular file. Otherwise an edit at the destination would change the protected input.
 
+## Reserve build folders
+
+The plan reserves directories named `.cache`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.venv`, `__pycache__`, `build`, `dist`, `node_modules`, `target` or `venv` for temporary output. Names match exactly, at any depth. A file named `build` and a directory named `build-tools` are ordinary source. Ignore files have no say.
+
+The review lists exceptions as exact project-relative paths. Each matching directory on the path of a project file, a scripted edit or a protected rule stays source. The planner decides once for all tasks and arms, including files that a profile hides. Reopening derives the same exceptions again.
+
+Tracking `a/dist/index.js` keeps edits to it and new files beside it visible. A new `b/dist/` or `a/dist/node_modules/` still counts as output. Protecting `tests/` still quarantines changes to test source while allowing a new `tests/__pycache__/`. If the project already contains a file there, or a rule explicitly names that cache, it stays source too.
+
+A new source file in a reserved folder would be left out along with the build products. Check these paths before locking. If a task needs such a directory, include it in the snapshot or a scripted solution, or leave that task out. See [capture](trials.md#what-counts-as-the-edit).
+
 ## Exclude symmetrically
 
 Before a plan exists, the driver tries each eligible task in one selected arm after the other. The unchanged files and the reference solution must give the same answers as in the complete project. The first arm that fails decides, so the driver does not try the others for that task.
@@ -121,6 +131,10 @@ The schedule holds every kept task, arm and repetition exactly once. `order-1` d
 The arms of one task therefore run next to each other. For any two arms in one repetition, the number of tasks where each goes first differs by at most one. Repetitions 1 and 2 use opposite arm orders for each task, and so do 3 and 4.
 
 `ordinary` is always the baseline. It is compared with `current` or `portable_current` if selected, otherwise with `bare`. All plans are pilots without retries. Nothing can enforce a spending limit yet, so only 0 is accepted.
+
+When locking a new plan, set `timeout_seconds` to 1 through 86,340 and `max_workers` to 1. A [shared pool](admission.md) grants at most 24 hours, including 60 seconds for shutdown. The same limit applies without a pool. Each plan runs one worker at a time. A pool can run several independent plans together. A refusal names the setting to change.
+
+Older plans with up to 86,400 seconds or 64 workers still reopen with their original settings and digest. To use those settings in a new plan, first reduce them to the limits above.
 
 ## Reopen and recheck
 
@@ -225,10 +239,13 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 | | `approvals`, `holdout`, `max_retries` | Always `[]`, `null` and 0. |
 | | `order`, `seed`, `timeout`, `resource` | `order-1` and its seed, the same deadline for every arm, and `synthetic`. |
 | | `portable`, `matched_blockers` | Whether missing parts were accepted, and what prevents a matched claim. |
-| | `index_digest` | The `locked-plan-1` document. |
-| `locked-plan-1` | `suite_digest`, `components`, `calls` | The suite, the complete component list and every driver call of the preflight. |
+| | `index_digest` | The locked plan index, including its capture policy when present. |
+| `locked-plan-1`, `locked-plan-2` | `suite_digest`, `components`, `calls` | The suite, the complete component list and every driver call of the preflight. |
 | | `request.expected` | The requested model, release, harness, version and effort. `null` means unknown. |
 | | `request.stamp`, `config`, `seed`, `portable` | Name and time of the plan, and the settings repeated in its policy. |
+| `locked-plan-2` only | `generated_dirs.names`, `generated_dirs.source_dirs` | Sorted lists of reserved directory names and exact exceptions, without trailing slashes. Each nested directory is checked separately. |
+
+New proposals use `locked-plan-2`. A `locked-plan-1` index keeps the original whole-tree capture rules. It has no reserved folders. Reopen old plans, trials and grades under their original digests. Making a new proposal for the same project requires a fresh confirmation.
 
 An older reader can still open plain suites. It refuses a linked suite. Use a reader that understands both revisions to reopen linked plans. There is no conversion of older records. Unknown revisions, a link in revision 1 and a revision 2 suite without a link are refused.
 
@@ -268,7 +285,7 @@ The lab needs user systemd with cgroup limits, Bubblewrap, user namespaces and G
 cargo test --locked -p modernflowbench --lib suite::lab -- --ignored
 ```
 
-All four suite lab tests passed on Arch Linux with GCC 16.2.1, Bubblewrap 0.13.1 and systemd 263.
+All lab tests passed on Arch Linux with GCC 16.2.1, Bubblewrap 0.13.1 and systemd 263. On Ubuntu 26.04 all but the one that mounts folders [run daily](../CONTRIBUTING.md#linux-labs).
 
 To repeat the size measurement with the [trial lab](trials.md#requirements), run the test alone so the coordinator's memory high-water mark belongs to this test.
 

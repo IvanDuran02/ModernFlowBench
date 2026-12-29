@@ -4,7 +4,7 @@
 
 How much of a run does an agent spend on tests and builds, and how much on the change itself? Does more checking lead to more correct changes, and when does it stop paying off?
 
-M2 cannot answer this. It records one duration per attempt and the order of the model calls, without their times. The commands in between leave no trace. Nobody can add this to a finished run, so recording has to start with the first real comparison.
+M2 could not answer this. It recorded one duration per attempt and the order of the model calls, without their times. [M3.0](../trials.md#time-and-pauses) adds the pause total. The commands in between leave no trace. Nobody can add this to a finished run, so recording has to start with the first real comparison.
 
 ## Plan
 
@@ -18,7 +18,9 @@ M2 cannot answer this. It records one duration per attempt and the order of the 
 
 Activity never changes a grade. Strict success and the `paired-1` reducer stay as they are.
 
-**Fix [issue 17](https://github.com/IvanDuran02/ModernFlowBench/issues/17) first.** Today the files that a build or a test leaves behind can turn a correct change into a failure. The numbers would then say that testing does harm. [Issue 26](https://github.com/IvanDuran02/ModernFlowBench/issues/26) comes next. A computer that sleeps during an attempt makes it look slow, and no record shows that.
+New plans [reserve build folders](../suite.md#reserve-build-folders) so ordinary output in them cannot lower a grade ([#17](https://github.com/IvanDuran02/ModernFlowBench/issues/17)). The [trial record](../trials.md#what-counts-as-the-edit) gives the omitted file and byte counts. Neither count tells us how much time a worker spent checking the change.
+
+Use the private `trial-2` value `paused_ms` for the Paused group. The watch will also need to supply intervals so that pauses take precedence over concurrent activity. An older trial has no pause measurement.
 
 ## What to record
 
@@ -30,11 +32,12 @@ Every millisecond of an attempt belongs to exactly one group.
 | Checks | Tests, builds, type checks and linters |
 | Mixed | One command that combines a check with other work, such as an edit, a test run and a commit |
 | Other tools | Reading, searching, editing and all other commands |
+| Provider limit | Waiting because the provider allows no call at the moment, for example during a rate limit |
 | Model | Waiting for the model while no command runs |
 | Idle | Nothing known was running |
 | Unknown | The evidence is missing |
 
-If several things run at once, the time goes to the group that comes first in this table. Together the groups add up to the `duration_ms` of the attempt. Shares leave out paused time, so a sleeping laptop never looks like testing.
+If several things run at once, the time goes to the group that comes first in this table. Together the groups add up to the `duration_ms` of the attempt. Shares leave out paused time and provider limits, so a sleeping laptop or a rate limit never looks like work.
 
 The closest thing to actual work is the time for other tools and the model. It includes thinking about a failed test, because nothing tells that apart from thinking about the change.
 

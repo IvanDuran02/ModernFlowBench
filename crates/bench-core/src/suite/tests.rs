@@ -1292,6 +1292,33 @@ fn settings_outside_the_contract_are_refused() {
 }
 
 #[test]
+fn new_locks_require_settings_the_runner_can_honor() {
+    let fixture = alone("heavy");
+    let draft = |timeout, workers| {
+        let mut request = request();
+        request.config.timeout_seconds = timeout;
+        request.config.max_workers = workers;
+        propose(&fixture, request).unwrap()
+    };
+    assert_eq!(lock(draft(86_340, 1)).timeout_seconds(), 86_340);
+    for (timeout, workers, field) in [
+        (86_341, 1, "timeout_seconds"),
+        (86_400, 1, "timeout_seconds"),
+        (86_340, 2, "max_workers"),
+        (900, 64, "max_workers"),
+    ] {
+        let draft = draft(timeout, workers);
+        let digest = draft.digest().to_owned();
+        // These exact documents could already be locked by the previous build.
+        let objects = draft.suite.objects().clone().with(&draft.objects);
+        assert_eq!(draft.lock(&digest).err(), Some(Refusal::Config(field)));
+        let old = Locked::reopen(&digest, |id| objects.get(id).map(<[u8]>::to_vec)).unwrap();
+        assert_eq!(old.timeout_seconds(), timeout);
+        assert!(old.objects() == objects);
+    }
+}
+
+#[test]
 fn a_matrix_larger_than_the_contract_is_refused_before_any_preflight() {
     let fixture = repeated(167);
     let components = fixture.0["components"].to_string();
@@ -1466,6 +1493,78 @@ fn a_plan_digest_covers_every_input() {
 }
 
 #[test]
+fn generated_folders_are_reserved_from_the_complete_suite() {
+    let mut fixture = Fixture::load();
+    fixture.0["project"]["a/dist/tracked"] = json!("original");
+    fixture.0["project"]["build/lib/dist/tracked"] = json!("nested");
+    // Bare never sees this file. It must still get the same policy.
+    fixture.0["project"]["docs/target/manual"] = json!("read me");
+    fixture.case("zero", "oracle")["protected"] =
+        json!(["api/build/tests/", "tests/", "x/target/"]);
+    fixture.case("heavy", "solutions")["alternative"]["lib/target/new"] = text("needed");
+    let draft = propose(&fixture, request()).unwrap();
+    let generated = &draft.review()["generated_dirs"];
+    assert_eq!(
+        generated["source_dirs"],
+        json!([
+            "a/dist",
+            "api/build",
+            "build",
+            "build/lib/dist",
+            "docs/target",
+            "lib/target",
+            "x/target"
+        ])
+    );
+    let index = documents(&draft.objects, "locked-plan-2");
+    assert_eq!(&index[0]["generated_dirs"], generated);
+    let plan = lock(draft);
+    let objects = plan.objects();
+    let plan = Locked::reopen(plan.draft().digest(), |id| Some(objects.get(id)?.to_vec())).unwrap();
+    let policy = plan.generated_dirs().unwrap();
+    assert!(
+        !plan
+            .start("bare")
+            .unwrap()
+            .source
+            .files()
+            .contains_key("docs/target/manual")
+    );
+    for dir in [
+        "a/dist",
+        "api/build",
+        "build",
+        "build/lib/dist",
+        "docs/target",
+        "lib/target",
+        "x/target",
+        "targeted",
+        "pkg/DIST",
+        "pkg/dist.old",
+    ] {
+        assert!(!policy.matches(dir), "{dir}");
+    }
+    for dir in [
+        "dist",
+        "a/dist/target",
+        "b/dist",
+        "build/__pycache__",
+        "build/node_modules",
+        "test/target",
+        "tests/dist",
+        "tests/__pycache__",
+        "tests/e2e/node_modules",
+        "tests/.mypy_cache",
+        "venv",
+        "tests2/dist",
+        "src/pkg/__pycache__",
+        "a/node_modules",
+    ] {
+        assert!(policy.matches(dir), "{dir}");
+    }
+}
+
+#[test]
 fn a_locked_plan_reopens_from_its_digest_alone() {
     let plan = lock(propose(&Fixture::load(), request()).unwrap());
     let digest = plan.draft().digest();
@@ -1553,6 +1652,24 @@ fn a_consistent_forgery_does_not_survive_the_rebuild() {
     let mismatch = Some(Refusal::Mismatch);
     assert_eq!(forge("plan", |_, _, _| ()), None);
     assert_eq!(forge("suite", |_, _, _| ()), None);
+    for field in ["source_dirs", "names"] {
+        assert_eq!(
+            forge("plan", |index, _, _| index["generated_dirs"][field] =
+                json!(["src"])),
+            mismatch
+        );
+    }
+    assert_eq!(
+        forge("plan", |index, _, _| index["format"] =
+            json!("locked-plan-1")),
+        Some(Refusal::Format("plan"))
+    );
+    assert_eq!(
+        forge("plan", |index, _, _| {
+            index.as_object_mut().unwrap().remove("generated_dirs");
+        }),
+        Some(Refusal::Format("plan"))
+    );
 
     // Conclusions are derived again, so an edited one never matches.
     let schedule: [fn(&mut Vec<Value>); 4] = [
@@ -1642,7 +1759,7 @@ fn a_consistent_forgery_does_not_survive_the_rebuild() {
         Some(Refusal::Incomplete(missing))
     );
     for (kind, field, value) in [
-        ("plan", "format", json!("locked-plan-2")),
+        ("plan", "format", json!("locked-plan-3")),
         ("plan", "calls", json!({})),
         ("plan", "extra", json!(1)),
         ("suite", "format", json!("frozen-suite-2")),

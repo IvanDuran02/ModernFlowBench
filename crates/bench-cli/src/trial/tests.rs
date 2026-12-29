@@ -15,7 +15,7 @@ use modernflowbench_core::suite::{
 use serde_json::{Value, json};
 use std::{
     os::unix::fs::PermissionsExt,
-    sync::{Arc, Mutex, atomic::AtomicU64},
+    sync::{Arc, Mutex, atomic::AtomicU64, mpsc},
     thread::{JoinHandle, sleep, spawn},
     time::{Duration, Instant},
 };
@@ -216,17 +216,17 @@ impl Room for FakeRoom {
     fn stream(&self) -> &UnixStream {
         &self.stream
     }
-    fn ended(&self) -> bool {
+    fn ended(&self, _: &Watch) -> bool {
         !self.fake.0.lasting.load(Ordering::Relaxed)
     }
-    fn stop(mut self: Box<Self>) -> Result<Stopped> {
+    fn stop(mut self: Box<Self>, watch: Option<&Watch>) -> Result<Stopped> {
         self.fake.0.note("stop");
         self.stream.shutdown(std::net::Shutdown::Both)?;
         if let Some(check) = &*self.fake.0.stopping.lock().unwrap() {
             check();
         }
         self.worker.take().unwrap().join().expect("worker");
-        let at = boot_ms();
+        let at = watch.map_or_else(boot_ms, Watch::look);
         let (exit_code, oom_kills) = *self.fake.0.exit.lock().unwrap();
         Ok(Stopped {
             proof: Proof::Emptied,
@@ -271,6 +271,39 @@ fn lock_plan(request: modernflowbench_core::suite::Request) -> Locked {
 }
 
 #[test]
+fn capture_uses_the_plan_even_if_the_worker_rewrites_ignore_rules() {
+    let mut fixture = Fixture::load();
+    fixture.0["project"]["a/dist/tracked"] = json!("old");
+    let draft = fixture.propose(request(), &mut Parcel).unwrap();
+    let digest = draft.digest().to_owned();
+    let plan = draft.lock(&digest).unwrap();
+    let fake = Fake::new(|inside, _| {
+        let root = &inside.project;
+        fs::write(root.join(".gitignore"), "*\n!b/dist/\n").unwrap();
+        fs::write(root.join("a/dist/tracked"), "edited").unwrap();
+        fs::create_dir_all(root.join("b/dist")).unwrap();
+        fs::write(root.join("b/dist/planted"), "poison").unwrap();
+        std::os::unix::fs::symlink("/usr", root.join("b/dist/link")).unwrap();
+        inside.answer();
+    });
+    let mut runner = fake.create(&plan).unwrap();
+    for _ in plan.schedule() {
+        let trial = run_next(&mut runner).unwrap();
+        let patch = trial.edit().unwrap().patch();
+        assert_eq!(
+            patch.paths().collect::<Vec<_>>(),
+            [".gitignore", "a/dist/tracked"]
+        );
+        assert!(trial.objects().iter().all(|(_, bytes)| bytes != b"poison"));
+        let omitted = trial.report().omitted.unwrap();
+        assert_eq!((omitted.files, omitted.bytes), (2, 10));
+        let result = trial.result().unwrap().files();
+        assert_eq!(result["a/dist/tracked"].bytes(), b"edited");
+        assert!(!result.contains_key("b/dist/planted"));
+    }
+}
+
+#[test]
 fn every_place_is_used_once_and_in_order() {
     let plan = locked();
     let tasks = Arc::new(Mutex::new(Vec::new()));
@@ -293,6 +326,8 @@ fn every_place_is_used_once_and_in_order() {
         let ended = (report.cell, report.end, report.proof);
         assert_eq!(ended, (cell, End::Collected, Proof::Emptied));
         assert!(report.duration_ms.is_some() && report.detail.is_none());
+        assert_eq!(report.paused_ms, Some(0));
+        assert_eq!(report.pause_reason(), None);
         let edit = trial.edit().unwrap();
         assert_eq!(edit.patch().paths().collect::<Vec<_>>(), ["new"]);
         // The launch is in the journal before the worker starts, and nothing
@@ -395,6 +430,13 @@ fn a_lost_coordinator_repeats_nothing() {
                 End::NotStarted
             };
             assert_eq!((report.end, report.cell), (end, 1), "{point}");
+            assert_eq!((report.duration_ms, report.paused_ms), (None, None));
+            let reason = if launched {
+                "coordinator_lost"
+            } else {
+                "not_applicable"
+            };
+            assert_eq!(report.pause_reason(), Some(reason));
             assert_eq!((&report.attempt, report.proof), (&attempt, Proof::Absent));
             assert!(trial.edit().is_none() && report.answer.is_none());
             // What it asked for is known, and the broker knows the rest.
@@ -803,6 +845,7 @@ fn a_late_worker_is_not_always_to_blame() {
         let inference = account.inference(&turn, &mut slow).unwrap();
         let trial = runner.run(turn, Some(inference), &never()).unwrap();
         assert_eq!(trial.report().end, end);
+        assert_eq!(trial.report().paused_ms, Some(0));
     }
 }
 
@@ -837,6 +880,86 @@ fn a_sandbox_that_does_not_start_leaves_the_place_free() {
     let trial = runner.trial(receipt).unwrap();
     assert_eq!(trial.report().end, End::NotStarted);
     assert_eq!(run_next(&mut runner).unwrap().report().cell, 0);
+}
+
+#[test]
+fn pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation() {
+    let account = Account::new(6, 1);
+    let plan = locked();
+    let ask = |n| {
+        let fake = Fake::new(|inside, _| {
+            if inside.ask(1).is_some() {
+                inside.answer();
+            }
+        });
+        let mut runner = fake.create_for(&plan, &account).unwrap();
+        let trial = run_asking(&mut runner, &account).unwrap();
+        assert_eq!(trial.report().paused_ms, Some(0));
+        if n != 5 {
+            assert!(trial.report().duration_ms.unwrap() >= 1_000);
+        }
+        assert_eq!(
+            trial.report().end,
+            End::Collected,
+            "{:?}",
+            trial.report().detail
+        );
+    };
+    broker::tests::concurrent::with_pending_calls(&account.broker, 4, &ask, || {
+        ask(5);
+        assert_eq!(account.broker.calls(), Ok(5));
+        let plan = hasty();
+        for end in [End::Cancelled, End::Timeout] {
+            let cancel = Arc::new(never());
+            let worker = cancel.clone();
+            let fake = Fake::new(move |inside, _| {
+                worker.store(end == End::Cancelled, Ordering::Relaxed);
+                assert_eq!(inside.line(), None);
+            });
+            let mut runner = fake.create_for(&plan, &account).unwrap();
+            let turn = runner.turn().unwrap().unwrap();
+            let mut script = unused;
+            let approval = account.inference(&turn, &mut script).unwrap();
+            let trial = runner.run(turn, Some(approval), &cancel).unwrap();
+            assert_eq!(trial.report().end, end);
+        }
+    });
+    assert_eq!(account.broker.calls(), Ok(5));
+}
+
+#[test]
+fn a_slow_broker_reply_counts_towards_the_deadline() {
+    let plan = hasty();
+    for expected in [End::Timeout, End::Cancelled] {
+        let account = Account::new(1, 1);
+        let cancel = never();
+        let trial = broker::tests::concurrent::while_pending(
+            &account.broker,
+            || {
+                let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
+                let mut runner = fake.create_for(&plan, &account).unwrap();
+                let turn = runner.turn().unwrap().unwrap();
+                let mut script = |_: &str| (demand(), "text".to_owned());
+                let approval = account.inference(&turn, &mut script).unwrap();
+                runner.run(turn, Some(approval), &cancel).unwrap()
+            },
+            || match expected {
+                End::Timeout => sleep(Duration::from_secs(2)),
+                _ => cancel.store(true, Ordering::Relaxed),
+            },
+        );
+        let report = trial.report();
+        assert_eq!(report.paused_ms, Some(0));
+        assert_eq!(report.end, expected, "{:?}", report.detail);
+        if expected == End::Timeout {
+            assert!(report.duration_ms.unwrap() >= 2_000);
+        }
+        assert_eq!(account.broker.calls(), Ok(1));
+        assert_eq!(
+            account.broker.journal(None).unwrap()[0].status,
+            Status::Settled(broker::Charge::Included(1))
+        );
+    }
 }
 
 #[test]
@@ -998,21 +1121,10 @@ fn a_pause_is_not_held_against_a_worker() {
         let inference = account.inference(&turn, &mut script).unwrap();
         let trial = runner.run(turn, Some(inference), &never()).unwrap();
         assert_eq!(trial.report().end, end);
-    }
-}
-
-#[test]
-fn no_moment_is_missing_next_to_a_provider() {
-    for takes in [0, 200] {
-        // This happened just before the provider was asked.
-        let watch = Watch::new(boot_ms() - ABSENT_MS);
-        watch.during(|| sleep(Duration::from_millis(takes)));
-        watch.look();
-        assert!(watch.absent.into_inner(), "{takes}");
-        let watch = Watch::new(boot_ms());
-        watch.during(|| sleep(Duration::from_millis(takes)));
-        watch.look();
-        assert!(!watch.absent.into_inner(), "{takes}");
+        let report = trial.report();
+        assert!((1_000..=report.duration_ms.unwrap()).contains(&report.paused_ms.unwrap()));
+        let receipt = &runner.receipts().unwrap()[0];
+        assert_eq!(runner.trial(receipt).unwrap().report(), report);
     }
 }
 
@@ -1037,11 +1149,11 @@ fn a_pause_during_the_final_read_is_seen() {
         received: Vec::new(),
         deadline: boot_ms() + 10_000,
         cancel: &never(),
-        watch: Watch::new(boot_ms()),
+        watch: Watch::new(Reading::now()),
     };
     assert_eq!(talk.run(b"x", None).unwrap_err().0, End::Exited);
     child.join().unwrap();
-    assert!(talk.watch.absent.into_inner());
+    assert!(talk.watch.absent());
 }
 
 /// Only a process of its own can stand still without disturbing others. It does
@@ -1060,7 +1172,7 @@ fn a_pause_is_not_the_time_of_a_provider() {
     let account = Account::new(1, 1);
     let mut runner = fake.create_for(&plan, &account).unwrap();
     let turn = runner.turn().unwrap().unwrap();
-    let mut paused = |_: &str| {
+    let stop = || {
         let process = std::process::id();
         let wake = format!("sleep 1.3; kill -CONT {process}");
         let mut waker = std::process::Command::new("/bin/sh");
@@ -1068,16 +1180,39 @@ fn a_pause_is_not_the_time_of_a_provider() {
         let signal = rustix::process::Signal::STOP;
         rustix::process::kill_process(rustix::process::getpid(), signal).unwrap();
         waker.wait().unwrap();
+    };
+    let mut paused = |_: &str| {
+        stop();
         (demand(), "text".to_owned())
     };
     let inference = account.inference(&turn, &mut paused).unwrap();
     let trial = runner.run(turn, Some(inference), &never()).unwrap();
+    assert!(trial.report().paused_ms >= Some(1_000));
     let ended = (trial.report().end, trial.report().detail.as_deref());
     assert_eq!(
         ended,
         (End::Interrupted, Some("nobody listened for a while"))
     );
     assert_eq!(account.broker.calls(), Ok(0));
+
+    // Now stop the coordinator after the handoff, during the broker's wait.
+    let trial = broker::tests::concurrent::while_pending(
+        &account.broker,
+        || {
+            let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
+            let mut runner = fake.create_for(&plan, &account).unwrap();
+            run_asking(&mut runner, &account).unwrap()
+        },
+        stop,
+    );
+    let report = trial.report();
+    assert!(report.paused_ms.unwrap() >= 1_000);
+    assert_eq!(report.end, End::Interrupted);
+    assert_eq!(
+        report.detail.as_deref(),
+        Some("nobody listened for a while")
+    );
+    assert_eq!(account.broker.calls(), Ok(1));
 }
 
 /// Somebody else uses this journal for more than a second, and may leave one
@@ -1122,6 +1257,7 @@ fn changes_after_the_deadline_do_not_count() {
         assert_eq!(report.end, end);
         assert!(report.answer.is_some());
         assert_eq!(report.duration_ms.unwrap() >= 1000, late);
+        assert_eq!(report.paused_ms.unwrap() >= 1000, late);
         assert_eq!(trial.edit().is_some(), !late);
     }
 }

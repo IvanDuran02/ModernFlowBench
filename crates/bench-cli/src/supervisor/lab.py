@@ -82,7 +82,7 @@ try:
         "--unshare-user", "--disable-userns", "--clearenv", "--setenv", "PATH", "/usr/bin",
         "--setenv", "HOME", "/work", "--ro-bind", "/usr", "/usr",
         "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-        "--symlink", "usr/lib", "/lib64", "--dev-bind", "/dev/null", "/dev/null",
+        "--symlink", "usr/lib64", "/lib64", "--dev-bind", "/dev/null", "/dev/null",
         "--dir", "/dep", "--ro-bind-data", str(read_fd), "/dep/fixture.h",
         "--size", "4194304", "--tmpfs", "/work", "--symlink", "work", "/tmp",
         "--remount-ro", "/", "--chdir", "/work",

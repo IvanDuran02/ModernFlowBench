@@ -1,4 +1,5 @@
 //! Opt-in synthetic pilot. No external service, repository or credentials.
+mod output;
 use super::{
     grading::Grades,
     tests::{Account, demand, never},
@@ -105,13 +106,14 @@ fn inventory(tree: &Tree) -> serde_json::Value {
     )
 }
 
-fn dispatch(base: &Path, dir: &Path, plan: &Locked, source: &Tree, run: u64) -> u64 {
+fn dispatch(base: &Path, dir: &Path, plan: &Locked, source: &Tree, run: u64) -> (u64, u64) {
     let count = plan.schedule().len();
     let account = Account::new(count as i64, 1);
     let mut runner =
         Runner::create_pooled(base, dir, plan, stamp(run), WORKER, account.limits()).unwrap();
     let controller = Controller::open(base).unwrap();
     let mut reclaimed = 0;
+    let mut paused_ms = 0;
     let mut operations = BTreeSet::new();
     for (index, cell) in plan.schedule().iter().enumerate() {
         let turn = runner.turn().unwrap().unwrap();
@@ -136,6 +138,7 @@ fn dispatch(base: &Path, dir: &Path, plan: &Locked, source: &Tree, run: u64) -> 
         assert_eq!(report.cell, index);
         assert_eq!(report.end, End::Collected, "{:?}", report.detail);
         assert_eq!(report.proof, Proof::Emptied);
+        paused_ms += report.paused_ms.unwrap();
         assert_eq!(report.operations.len(), 1);
         assert!(operations.insert(report.operations[0].to_string()));
         assert_eq!(report.answer.as_deref(), Some("PASS"));
@@ -170,7 +173,7 @@ fn dispatch(base: &Path, dir: &Path, plan: &Locked, source: &Tree, run: u64) -> 
     assert_eq!(operations.len(), count);
     reconcile(&broker.journal(None).unwrap(), &operations);
     broker.sign_out().unwrap();
-    reclaimed
+    (reclaimed, paused_ms)
 }
 
 fn digests(rows: &[CellRecord]) -> Vec<&str> {
@@ -277,7 +280,7 @@ fn exercise(fixture: Fixture, recipe: Recipe, tasks: &[&str]) {
         );
         let began = Instant::now();
         let dir = scratch.0.join(format!("run-{cycle}"));
-        let reclaimed = dispatch(&scratch.0, &dir, &plan, &source, n);
+        let (reclaimed, paused_ms) = dispatch(&scratch.0, &dir, &plan, &source, n);
         let dispatch_ms = began.elapsed().as_millis();
         verify(&dir, &plan, &mut driver, n + 1);
         assert!(matches!(
@@ -295,7 +298,7 @@ fn exercise(fixture: Fixture, recipe: Recipe, tasks: &[&str]) {
             .find(|line| line.starts_with("VmHWM:"))
             .unwrap();
         eprintln!(
-            "controller {peak} cycle={cycle} cells={} dispatch_ms={dispatch_ms} total_ms={} journal_bytes={bytes} reclaimed_bytes={reclaimed}",
+            "controller {peak} cycle={cycle} cells={} dispatch_ms={dispatch_ms} total_ms={} trial_paused_ms={paused_ms} journal_bytes={bytes} reclaimed_bytes={reclaimed}",
             plan.schedule().len(),
             began.elapsed().as_millis()
         );

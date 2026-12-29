@@ -16,7 +16,7 @@ Use [shared admission](admission.md) to run independent plans concurrently. Call
 4. **Launch.** The launch is recorded first. Then the worker gets its task. From here on, this place in the schedule is used up.
 5. **Talk.** The worker can ask for inference, one request after the other, until it gives an answer. Anything else ends the trial.
 6. **Stop.** The kernel kills every process of the sandbox at once, including those that left the session of the worker. This comes first, because the worker can change its files until then.
-7. **Capture.** Only a stopped sandbox gives access to its files. They are read completely or not at all, compared with the files that the arm started with, and recorded. At the end the approval is revoked.
+7. **Capture.** Only a stopped sandbox gives access to its files. The coordinator counts generated output and compares the remaining files with the arm's starting files. It records the whole edit or none of it. At the end the approval is revoked.
 
 Every place is used once and in order. The code checks this, and so does the database. There are no retries.
 
@@ -36,7 +36,7 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | End | Meaning | Phase |
 | --- | --- | --- |
 | `collected` | An answer in time, and files that can be compared. | `collected` |
-| `unusable` | An answer, but a file is not a plain file with a [valid path](suite.md#when-something-is-refused), or there are too many files or bytes. A worker can add 50,000 files and folders, and the [size limits](suite.md#limits) of a project apply to the result. | `failed` |
+| `unusable` | An answer, but source includes a link or another special file, a path fails the [path rules](suite.md#when-something-is-refused), or the result exceeds the [capture limits](#limits). | `failed` |
 | `exited` | The worker ended without an answer, with a status that only it can have chosen. | `failed` |
 | `out_of_memory` | The worker ended without an answer or was too late, and the kernel killed something in the sandbox for lack of memory. The worker, the limit or other programs on this computer can be the reason. | `uncertain` |
 | `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow, or a worker that shut the connection down and went on. | `failed` |
@@ -53,9 +53,21 @@ The phase is `failed` only if the evidence points to the worker. A worker can ca
 
 **After a crash,** `Runner::open` first stops whatever is left of the last attempt. Then it records it as `interrupted` or `not_started` and continues with the next free place. If the service manager cannot say whether everything has stopped, opening fails and nothing is recorded. A sandbox also ends on its own about one minute after the deadline, even if nobody comes back. If the coordinator is lost while a sandbox still starts, its worker finds nobody at the other end and does not run.
 
+## Time and pauses
+
+The [duration](../plan/m0/01-data.md#outcomes-and-units) and the deadline still include gaps. Read `Trial::report().paused_ms` alongside `duration_ms`. For example, a trial lasting 1,500 ms with 1,200 ms paused still took 1,500 ms. Its answer counts if it arrived and the sandbox stopped in time. Pauses change no grade.
+
+The [watch](../crates/bench-cli/src/trial/watch.rs) compares two Linux clocks from launch until the worker stops. The boot clock includes system sleep. The monotonic clock excludes it. The difference in their advances measures sleep, even below one second. A gap of at least one second of awake time between observations also counts in full. Sleep inside that gap counts once. The coordinator keeps checking during provider work and while waiting for the sandbox to empty.
+
+A positive pause total marks the time in the trial. The frozen attempt refers to it by `evidence_digest`. The [pilot](pilot.md) prints the sum as `trial_paused_ms` beside the dispatch and total timings. Those two timers use a monotonic clock and include work outside trials, so do not subtract the sum from them. Graded runs have no report yet. M3.5 must flag each time that includes a pause, including summaries, and distinguish unknown measurements from zero.
+
 ## What counts as the edit
 
-An edit is the difference between the files that the arm started with and those that are left. Empty folders and permissions other than the executable bit are no part of it.
+An edit is the difference between the arm's starting files and the source left in `/work`. Empty folders and permissions other than the executable bit are no part of it.
+
+The [locked list of build folders](suite.md#reserve-build-folders) applies at every depth and in every arm. Inside them the coordinator counts entries using metadata only. It never opens a file for reading or follows a link. Only the totals survive. As with scratch space, the contents are unavailable for later inspection, including for grader markers. An unexpected file elsewhere stays in the edit, even if a build produced it or the worker added it to `.gitignore`.
+
+The coordinator refuses a symbolic link in place of a build folder. If a tool hard-links a source file into a cache, the coordinator still reads and checks the bytes at the source path. It counts the cache name as output. The [verifier](grading.md#isolated-verifier) rebuilds from the complete snapshot with the source edit applied. It gets independent files. The scorer rejects a submitted patch under a reserved folder, including when it reopens a trial.
 
 - **Managed paths** belong to a component that some arm lacks, such as `AGENTS.md` or a README that the bare arm does not have. Changes there are kept as evidence, but no arm is graded on them. Otherwise an arm could win or lose because of a file that others never had.
 - **Protected paths** are named by the author of the case. An edit that touches one is kept and must not be graded.
@@ -93,7 +105,9 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 
 The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
 
-The script of the provider runs to its end before the coordinator notices that. Until then the worker can go on, for at most about one minute after the deadline, but nothing that it does then counts. Live providers need a way to be interrupted, which belongs to M2.6b.
+The trial clock runs while the script prepares a simulated response and again while the broker waits for the provider. The second wait starts after handoff, once the broker has released its lock. It ends when the reply returns, before the broker takes the lock to record the receipt. The coordinator keeps checking the clock during both waits so a slow provider alone never counts as a pause.
+
+Other trials can cancel or time out during either wait. This trial checks its own cancellation and deadline when each wait ends, before passing anything on. The worker can go on for at most about one minute after the deadline, but nothing it does then counts. Interrupting the provider itself is still open for M3.4.
 
 ## When something is refused
 
@@ -123,17 +137,25 @@ The script of the provider runs to its end before the coordinator notices that. 
 | | `setup.sandbox_digest` | How the sandbox is set up, without the limits. It does not cover the programs in `/usr`. |
 | | `setup.limits` | `memory_bytes` for everything together. `project_bytes` and `home_bytes`, which a worker can add to the files of its arm. `scratch_bytes` for `/tmp`, and again for `/dev/shm`. `cpu_percent`, where 100 is one processor. `tasks`, a count of processes and threads. All sizes are multiples of the memory page. |
 | | `setup.limits.inference` | `null` disables inference. Otherwise `requests` allows 1 to 10,000 calls per trial. `units` is the total subscription allowance per trial. Each call needs at least `units_per_request` remaining, from 1 to `units`. |
-| `trial-1` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |
+| `trial-2` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |
 | | `end`, `detail` | [How it ended](#how-a-trial-ends), and a text for people or `null`. The text can contain names that the worker chose. |
 | | `duration_ms` | From the launch until nothing of the worker ran any more, in milliseconds. `null` if nobody measured it. |
+| | `paused_ms` | Milliseconds of [pauses](#time-and-pauses) within `duration_ms`, rounded once. 0 for no pause, at most the duration, or `null` if there is no duration. |
+| | `pause_reason` | `null` when measured. Otherwise `coordinator_lost` after launch or `not_applicable` if the worker never started. |
 | | `exit_code` | Status of the worker, 0 to 255. After a signal it is 128 and the number of the signal. 126 and 127 can come from the shell that starts the worker. `null` if the worker did not end on its own. |
 | | `oom_kills` | How many processes of the sandbox the kernel killed for lack of memory. `null` if nobody counted them. |
 | | `operations` | Requests, in order, at most 10,000. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |
 | | `answer_digest`, `edit_digest` | The bytes of the answer and the `edit-1` document. `null` if there is none. |
+| | `omitted.files`, `omitted.bytes` | Required for a collected edit under `locked-plan-2`. Count every non-directory entry once per name. Sum logical lengths in bytes, including holes in sparse files and each symbolic link's own text. Zero files means the coordinator checked and found no output. |
+| | `omitted_reason` | In place of the counts, `no_capture` if there is no edit to inspect or `legacy_plan` if the plan captured the whole project. Absent when the counts are present. |
 | | `proof` | Why nothing runs any more. `emptied` if the control group was killed and is empty or gone, `absent` if the service manager does not know the service, `restarted` if the computer has started again since. |
 | | `protected`, `managed` | Changed paths of each kind. |
 | | `marked` | A path with a grader marker, `answer` for the answer, or `null`. |
 | `edit-1` | `files` | Per changed path the executable flag and content digest, or `null` if it was deleted. |
+
+Earlier `trial-1` records lack both pause fields. They reopen without rewriting any object or digest. For an old measured duration, `Report::paused_ms` is `None` and `Report::pause_reason()` returns `Some("not_recorded")`. For a missing duration the same reasons apply as in `trial-2`. New trials in an old run use `trial-2`.
+
+Both `trial-1` and the first `trial-2` records predate the output policy. They have neither `omitted` nor `omitted_reason`. Only `locked-plan-1` can reopen that combination. `Report::omitted_reason()` supplies the reason on read, preserving the original bytes and digests.
 
 A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
 
@@ -146,15 +168,15 @@ Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user s
 - **Trust.** The kernel, systemd, Bubblewrap and the user account of the coordinator are trusted. A bug in the kernel could let a worker out. For projects that you do not trust, a [virtual machine](vm-lab.md) is the stronger boundary, and it is not connected yet.
 - **Visible.** A worker can see which programs are installed in `/usr`, and what the kernel tells everyone about the computer. An update of the system between two trials changes the tools of the later one. Nothing notices that yet.
 - **Memory.** All files count towards the memory limit. A dependency cache or a large build can need more than fits.
-- **Build output.** Files that a worker's own build or test leaves in the project count as part of its result. A symbolic link or too many files make the trial `unusable`, even if the change is correct. [Issue 17](https://github.com/IvanDuran02/ModernFlowBench/issues/17) tracks this.
+- **Capture.** The worker can add 50,000 files and folders, including the roots of output directories. Inside those directories, new plans allow another 100,000 entries in total. The entire walk allows 64 levels of directories and counters up to 2^53 − 1. The [project size limits](suite.md#limits) apply to the remaining files. A larger source tree can still exceed the [verifier's limits](grading.md#isolated-verifier) and give `invalid/grader`. For larger caches, point the tool directly at scratch space. A symbolic link from `target` to `/tmp/target` makes the trial `unusable`.
 - **Disk.** One trial adds at most the changed files, up to 96 MiB, and its records. Nothing is deleted during a run.
-- **Time.** The deadline follows the clock of the computer, including sleep. A trial without an answer after a sleep is not held against the worker, but its place is used up. If the answer still comes in time, the trial counts and its duration includes the sleep, which no record shows. [Issue 26](https://github.com/IvanDuran02/ModernFlowBench/issues/26) tracks this. Pauses of less than a second count as its time, and so does a provider that is slow. A worker that shares the computer with other programs has less of it.
+- **Time.** A coordinator pause is measured between observations. It can include a little ordinary work on either side of the stop. Shorter gaps while awake are indistinguishable from ordinary work. The coordinator reads the monotonic clock on both sides of the boot reading to avoid mistaking a delay between reads for sleep. That delay can hide some sleep. A worker that shares the computer with other programs has less of it.
 - **Workers.** Only scripts have run here. No agent has, and nothing here says anything about a real workflow. Live checks belong to M2.6b.
 - **Order.** Each locked plan still runs one worker at a time. Independent pooled runs can overlap. Provider budgets remain with the broker.
 
 ## Reproduce
 
-The default tests replace the sandbox with threads. They lose the coordinator after every step, and check what the journal says each time a sandbox opens, starts or stops. They need no lab, network or account.
+The default tests replace the sandbox with threads. They lose the coordinator after every step, and check what the journal says each time a sandbox opens, starts or stops. They need no lab, network or account. Paired clock readings simulate short and long sleeps, repeated pauses and overlapping gaps without suspending the computer.
 
 ```sh
 cargo test --locked -p modernflowbench-core --lib suite::run
@@ -162,8 +184,34 @@ cargo test --locked -p modernflowbench --lib trial
 .venv/bin/python -I scripts/check-suite.py
 ```
 
-The lab needs what is listed under [requirements](#requirements), and Python 3. Scripted workers look for grader files, paths and variables of the user, sockets, keys and other processes. They fill memory, folders and the process table, and leave writers in sessions of their own. The coordinator is killed with `SIGKILL` at four different times.
+The lab needs what is listed under [requirements](#requirements), and Python 3. Scripted workers look for grader files, paths and variables of the user, sockets, keys and other processes. They fill memory, folders and the process table, and leave writers in sessions of their own. The coordinator is killed with `SIGKILL` at four different times. A separate test stops it with `SIGSTOP` for 1.5 seconds and resumes it with `SIGCONT`. Both an in-time answer and a missed deadline must retain the pause after reopening.
 
 ```sh
 cargo test --locked -p modernflowbench --lib trial::lab -- --ignored
+```
+
+### Build output lab
+
+The [Parcel test](../crates/bench-cli/src/trial/pilot/output.rs) also needs Python's `venv` module and the [isolated verifier](grading.md#isolated-verifier). On Arch Linux the same rate edit earned `pass/verified` in all 21 cases below. Only `src/rates.def` entered the patch. Each grade reopened from the journal.
+
+| What the worker left | Omitted entries | Omitted bytes on this host |
+| --- | ---: | ---: |
+| Clean | 0 | 0 |
+| GCC executable in `build/` | 1 | 16,360 |
+| `node_modules/.bin/tool` link at the root or under `packages/a/`, protected `tests/e2e/` or tracked `tools/build/` | 1 each | 11 each |
+| Python `.venv/` or `venv/` including the `lib64` link | 11 each | 14,571 or 14,560 |
+| One-byte files in `crates/a/target/` | 200, 300 or 10,001 | 200, 300 or 10,001 |
+| Empty files in `node_modules/` | 51,000 | 0 |
+| One-byte files in `.mypy_cache/` | 300 | 300 |
+| One file in `build/` | 1 | 7,340,032 or 9,437,184 |
+| A file in `__pycache__/` under `src/pkg/` or `tools/build/` | 1 each | 9 each |
+| Bytecode from importing `tests/test_rates.py` | 1 | 159 |
+| Hard link to `src/parcel.c` in `node_modules/.pnpm/` | 1 | 603 |
+| Hard link to the edited rates in `dist/` | 1 | 42 |
+| Planted `build/trap.h` | 1 | 26 |
+
+Giving GCC the planted header directly broke the build. Outside the policy, a link and a file one byte above 16 MiB each gave `fail/abandoned`. The verifier refused 300 unexpected source files with `invalid/grader`.
+
+```sh
+cargo test --locked --release -p modernflowbench --lib trial::pilot::output -- --ignored --nocapture --test-threads=1
 ```

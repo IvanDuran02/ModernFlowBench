@@ -16,6 +16,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CELLS: u64 = 50_000;
+/// Longest lease the shared pool can grant, including sandbox shutdown.
+pub const MAX_LEASE_SECONDS: u64 = 86_400;
+/// How much longer than its worker a sandbox may live without a coordinator.
+pub const TRIAL_GRACE_SECONDS: u64 = 60;
 
 /// Effective settings. The defaults come from the frozen v1.0 configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,12 +254,83 @@ fn coverage(entries: &[Entry], lost: &BTreeSet<&str>) -> Value {
     rows.collect()
 }
 
-/// `locked-plan-1`. What a plan adds to its suite, and everything the driver
-/// saw during the preflight.
+/// A directory name is reserved for output at any depth, except where
+/// project files or case authors already use that particular directory.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedDirs {
+    names: BTreeSet<String>,
+    source_dirs: BTreeSet<String>,
+}
+
+impl GeneratedDirs {
+    fn for_suite(suite: &Suite) -> Self {
+        let names = [
+            ".cache",
+            ".dart_tool",
+            ".mypy_cache",
+            ".pytest_cache",
+            ".venv",
+            "__pycache__",
+            "build",
+            "dist",
+            "node_modules",
+            "target",
+            "venv",
+        ];
+        let mut policy = Self {
+            names: names.map(String::from).into(),
+            source_dirs: BTreeSet::new(),
+        };
+        // Use the complete project, even for files that no arm will see.
+        // Reserve each matching directory on the path. Other caches,
+        // including tests/__pycache__ under a protected tests/, are output.
+        let project = suite.env.tree.files().keys().map(String::as_str);
+        let edits = suite.entries.iter().flat_map(|e| e.case.edited());
+        let protected = suite.entries.iter().flat_map(|e| &e.case.protected);
+        let rules = protected.map(|path| path.trim_end_matches('/'));
+        for path in project.chain(edits).chain(rules) {
+            for dir in folders(path).chain([path]) {
+                if policy.named(dir) {
+                    policy.source_dirs.insert(dir.to_owned());
+                }
+            }
+        }
+        policy
+    }
+
+    fn named(&self, dir: &str) -> bool {
+        let name = dir.rsplit('/').next().unwrap_or_default();
+        self.names.contains(name)
+    }
+
+    /// Test a project-relative directory, without a trailing slash.
+    #[must_use]
+    pub fn matches(&self, dir: &str) -> bool {
+        self.named(dir) && !self.source_dirs.contains(dir)
+    }
+}
+
+/// All directories above a file, from the project root down.
+pub(super) fn folders(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(end, _)| &path[..end])
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum Format {
+    #[serde(rename = "locked-plan-1")]
+    Legacy,
+    #[serde(rename = "locked-plan-2")]
+    Current,
+}
+
+/// What a plan adds to its suite, and everything the driver saw during preflight.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Index {
-    format: String,
+    format: Format,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generated_dirs: Option<GeneratedDirs>,
     suite_digest: String,
     components: Value,
     request: Request,
@@ -270,6 +345,16 @@ impl Suite {
         components: &[u8],
         request: Request,
         driver: &mut dyn Driver,
+    ) -> Result<Draft> {
+        self.propose_as(components, request, driver, Format::Current)
+    }
+
+    fn propose_as(
+        &self,
+        components: &[u8],
+        request: Request,
+        driver: &mut dyn Driver,
+        format: Format,
     ) -> Result<Draft> {
         let identity = &self.env.identity;
         let mut session = Session::new(driver, identity, vec![], Objects::default())?;
@@ -322,7 +407,11 @@ impl Suite {
             calls, mut objects, ..
         } = session;
         let index = Index {
-            format: "locked-plan-1".into(),
+            format,
+            generated_dirs: match format {
+                Format::Legacy => None,
+                Format::Current => Some(GeneratedDirs::for_suite(self)),
+            },
             suite_digest: self.digest().into(),
             components: components.document.clone(),
             request: request.clone(),
@@ -380,6 +469,7 @@ impl Suite {
             review: json!({"plan_digest":digest,"suite_digest":self.digest(),
                 "stamp":request.stamp,"expected":request.expected,"primary":primary,
                 "tasks":tasks,"cells":schedule.len(),"policy":policy,"preflight":preflight,
+                "generated_dirs":index.generated_dirs,
                 "profiles":profiles,"rejected":self.rejected()}),
             starts: arms.into_iter().map(|arm| (arm.id, arm.start)).collect(),
             suite: self.clone(),
@@ -429,6 +519,19 @@ impl Draft {
     }
     /// `confirmed` is the digest that a person approved.
     pub fn lock(self, confirmed: &str) -> Result<Locked> {
+        let config = &self.index.request.config;
+        if config.timeout_seconds > MAX_LEASE_SECONDS - TRIAL_GRACE_SECONDS {
+            return Err(Refusal::Config("timeout_seconds"));
+        }
+        if config.max_workers != 1 {
+            return Err(Refusal::Config("max_workers"));
+        }
+        self.confirm(confirmed)
+    }
+
+    // Replay still verifies the original contract and digest, even for
+    // settings that the current runner cannot promise for a new plan.
+    fn confirm(self, confirmed: &str) -> Result<Locked> {
         if confirmed == self.digest {
             Ok(Locked { draft: self })
         } else {
@@ -455,6 +558,11 @@ impl Locked {
     #[must_use]
     pub fn start(&self, arm: &str) -> Option<&Start> {
         self.draft.starts.get(arm)
+    }
+    /// Shared by all arms. Legacy plans capture the whole tree.
+    #[must_use]
+    pub fn generated_dirs(&self) -> Option<&GeneratedDirs> {
+        self.draft.index.generated_dirs.as_ref()
     }
     pub(super) fn stamp(&self) -> &Stamp {
         &self.draft.index.request.stamp
@@ -492,13 +600,15 @@ impl Locked {
         let policy = fetch(field(&plan, "policy_digest"), &mut object)?;
         let index = fetch(field(&policy, "index_digest"), &mut object)?;
         let index: Index = strict::typed(&index, "plan")?;
-        if index.format != "locked-plan-1" {
+        if matches!(index.format, Format::Current) != index.generated_dirs.is_some() {
             return Err(Refusal::Format("plan"));
         }
         let suite = Suite::reopen(&index.suite_digest, &mut object)?;
         let mut replay = Replay::load(&suite.env.identity, &index.calls, &mut object)?;
         let stamp = index.request.stamp.clone();
-        let plan = index.propose(&suite, stamp, &mut replay)?.lock(confirmed)?;
+        let plan = index
+            .propose(&suite, stamp, &mut replay)?
+            .confirm(confirmed)?;
         plan.draft.objects.stored(&mut object)?;
         Ok(plan)
     }
@@ -535,6 +645,24 @@ impl Index {
             stamp,
             ..self.request.clone()
         };
-        suite.propose(components.as_bytes(), request, driver)
+        suite.propose_as(components.as_bytes(), request, driver, self.format)
     }
+}
+
+/// The portable example as written before output capture. Its digest also
+/// pins the exact policy, manifest inputs and preflight of that build.
+#[cfg(test)]
+pub(super) fn legacy_plan() -> Locked {
+    use super::fixture::{Fixture, Parcel, request};
+    let fixture = Fixture::load();
+    let mut request = request();
+    request.config.repetitions = 3;
+    let suite = fixture.suite(&mut Parcel).unwrap();
+    let components = fixture.0["components"].to_string();
+    let draft = suite
+        .propose_as(components.as_bytes(), request, &mut Parcel, Format::Legacy)
+        .unwrap();
+    let digest = "a8bb9f98f5605a093584ee8a5623777d11422849b4209225dea26611b9c5347f";
+    let objects = draft.lock(digest).unwrap().objects();
+    Locked::reopen(digest, |id| Some(objects.get(id)?.to_vec())).unwrap()
 }

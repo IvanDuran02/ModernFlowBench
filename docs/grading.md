@@ -16,13 +16,17 @@ This is a Rust library for synthetic projects. It adds no command. The scripted 
 6. Call `Grades::close(None)` when dispatch is over. It stores a frozen [cell](../plan/m0/01-data.md) for each place in schedule order. **This cancels every remaining place and closes the run to further launches.** A pending attempt or a missing grade blocks closure. Recover the attempt with the runner or finish grading first.
 7. To keep a separate exploratory set, regrade every launched attempt and call `close(Some(&driver_digest))`. `Grades::cells` reads a closed set and checks its bytes against the launch journal and replayed grades. The usage and attempt IDs stay the same. Missing regrades never fall back to originals. These records do not select a winner.
 
+When reading a duration, check `CellRecord::paused_ms()` and `CellRecord::pause_reason()` alongside it. Both come from the [trial evidence](trials.md#time-and-pauses) on each replay. The frozen cell JSON still contains the full duration. A positive pause total means the duration includes a pause.
+
 In memory, use `Grader::check` with the locked plan and its run. Pass a reopened `Trial` to `grade`, or the trial and its original `Grade` to `regrade`. Keep the objects of each grade. `Grade::reopen` needs access to both sets for a regrade.
 
 ## How a verdict is reached
 
 The driver gets the complete project with the unmanaged edit. It also gets the check IDs, inputs and suite seed. It builds twice from scratch. It must give the same observation both times. Each answer must carry the full check ID in the frozen order. A missing, repeated, extra or reordered ID invalidates the observation. An explicit `None` for a question means the program **ran** and gave no usable answer. That check failed.
 
-`Trial::result` applies the edit to the **complete** project. After a broken build the driver rebuilds that unchanged project. Its answers must reproduce the baseline observed during the recheck. A missing answer also triggers this comparison, unless the baseline itself lacked any answer. In that case the driver builds the reference edit and must reproduce all its successful answers. A failed control invalidates the grade.
+`Trial::result` applies the edit to a fresh copy of the **complete** project. [Generated files](suite.md#reserve-build-folders) never enter the patch. The scorer checks the patch against the plan again during replay, before handing any source to the verifier. The verifier has no access to the worker's directory. Its limits still apply to the reconstructed source, including unexpected files outside the reserved folders.
+
+After a broken build the driver rebuilds that unchanged project. Its answers must reproduce the baseline observed during the recheck. A missing answer also triggers this comparison, unless the baseline itself lacked any answer. In that case the driver builds the reference edit and must reproduce all its successful answers. A failed control invalidates the grade.
 
 If the worker leaves exactly the same tree as a control, including the no-op, the answers must match that control. Disagreement between complete runs is invalid even if neither run passed. It cannot be retried to obtain a better score.
 
@@ -46,7 +50,11 @@ Completion counts the weight of each fully met requirement once, including optio
 
 ## Isolated verifier
 
-This lab has only run on Arch Linux. It does not start yet on systems that keep their loader in a separate `/usr/lib64`, such as Debian ([issue 18](https://github.com/IvanDuran02/ModernFlowBench/issues/18)). Only run it on an approved, disposable host. Use the [compiler lab prerequisites](suite.md#reproduce) and a Python build with SQLite. Select `Verifier::new(Recipe::Parcel)` or `Verifier::new(Recipe::Rewards)` yourself. Neither the worker nor the repository supplies commands. The trusted Rust controller passes project files, inputs and the seed to a transient user service. It keeps check IDs, expected answers, verdicts and the journal outside the target.
+The `parcel` and `rewards` recipes passed on Arch Linux with GCC 16.2.1 and on [Ubuntu 26.04 with GCC 15.2.0](https://github.com/IvanDuran02/ModernFlowBench/actions/runs/52543437480), both on x86-64. No other system was tested.
+
+The script of the sandbox is part of the verifier pin. Grades from before the change for Ubuntu keep their old `script_digest` and still open. A new grade of the same edit gets the new one.
+
+Only run it on an approved, disposable host. Use the [compiler lab prerequisites](suite.md#reproduce) and a Python build with SQLite. Select `Verifier::new(Recipe::Parcel)` or `Verifier::new(Recipe::Rewards)` yourself. Neither the worker nor the repository supplies commands. The trusted Rust controller passes project files, inputs and the seed to a transient user service. It keeps check IDs, expected answers, verdicts and the journal outside the target.
 
 [Bubblewrap](../crates/bench-cli/src/verifier/sandbox.py) gives the compiler a read-only project, read-only `/usr`, private scratch space and no outside network. Each question starts a new sandbox with just the program and its input. The controller requires a launch and exit report. It collects at most 4 MiB of executable and 64 KiB of answer per question. A malformed collector reply or absent service report is lost evidence. An invalid program response is a missing answer. The build has 20 seconds and each program has 2 seconds, 96 MiB of address space per process and 16 MiB of scratch. The whole service shares the limits below. A project can exhaust those limits and cause a lost observation. Report retry counts with exploratory results. The client uses a 65 second deadline and a reply limit of 8 MiB. A unit named `mfb-verify-<random>.service` expires even if its caller dies.
 

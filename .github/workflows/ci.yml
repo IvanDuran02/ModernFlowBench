@@ -44,12 +44,20 @@ jobs:
           fi
           grep -F 'ModernFlowBench already exists' setup-error
 
-  # Rebuilds the sources once per planned mistake, so it runs next to the setup.
-  regressions:
-    name: Detection of known mistakes
+  shards:
+    name: Known mistakes, share ${{ matrix.shard }}
     runs-on: ubuntu-24.04
-    # Allow for the combined admission and grading mutations on hosted runners.
-    timeout-minutes: 45
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    # Each job sets only its own output, in any completion order.
+    outputs:
+      shard_1: ${{ steps.check.outputs.shard_1 }}
+      shard_2: ${{ steps.check.outputs.shard_2 }}
+      shard_3: ${{ steps.check.outputs.shard_3 }}
+      shard_4: ${{ steps.check.outputs.shard_4 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,6 +75,22 @@ jobs:
           .venv/bin/python -I -m pip --disable-pip-version-check install --quiet -r requirements-dev.txt
           cargo fetch --locked
       - name: Verify the audit regressions are detected
+        id: check
         env:
           RUSTUP_TOOLCHAIN: stable
-        run: .venv/bin/python -I scripts/check-mutations.py
+        run: .venv/bin/python -I scripts/check-mutations.py --shard ${{ matrix.shard }}
+
+  regressions:
+    name: Detection of known mistakes
+    needs: shards
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require all jobs to succeed and every mistake to be caught once
+        env:
+          MUTATION_JOBS: ${{ toJSON(needs.shards) }}
+        run: python3 -I scripts/check-mutations.py --verify-shards

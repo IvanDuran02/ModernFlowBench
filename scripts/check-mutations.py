@@ -880,6 +880,8 @@ CASES = [
      "inference_needs_approval_for_exactly_this_attempt"),
     ("cli", "trial/mod.rs", "Ok(room) if !cancel.load(Ordering::Relaxed) => room,", "Ok(room) if true => room,",
      "a_worker_cannot_outlast_its_time_or_a_cancellation"),
+    ("cli", "trial/mod.rs", "let now = self.watch.look();", "let now = boot_ms();",
+     "a_worker_cannot_outlast_its_time_or_a_cancellation"),
     ("cli", "trial/tests.rs", "matches!(paused_ms, Some(0 | 1_000..))", "paused_ms == Some(0)",
      "only_a_measured_stall_can_replace_a_timeout"),
     ("cli", "trial/tests.rs", "matches!(paused_ms, Some(0 | 1_000..))", "paused_ms.is_some()",

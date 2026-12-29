@@ -833,12 +833,25 @@ fn matches_end(expected: End, end: End, detail: Option<&str>, paused_ms: Option<
         && matches!(paused_ms, Some(1_000..))
 }
 
-pub(super) fn check_end(report: &Report, expected: End, case: impl std::fmt::Debug) {
+// Check every sample. A genuine stall cannot prove the ordinary outcome, so
+// take one fresh sample after a stall. A broken poll or heartbeat fails twice.
+pub(super) fn check_end(expected: End, case: impl std::fmt::Debug, run: impl Fn() -> Trial) {
+    let trial = run();
+    let report = trial.report();
     let detail = report.detail.as_deref();
     assert!(
         matches_end(expected, report.end, detail, report.paused_ms),
         "expected {expected:?} for {case:?}, got {report:?}"
     );
+    if report.paused_ms != Some(0) {
+        let ordinary = run();
+        let report = ordinary.report();
+        assert_eq!(
+            (report.end, report.paused_ms),
+            (expected, Some(0)),
+            "second sample for {case:?} {report:?}"
+        );
+    }
 }
 
 #[test]
@@ -891,19 +904,7 @@ fn a_late_worker_is_not_always_to_blame() {
         ((Some(127), Some(0)), End::Interrupted),
         ((Some(129), Some(0)), End::Interrupted),
     ] {
-        let trial = wait(exit);
-        check_end(trial.report(), end, exit);
-        // A stalled trial cannot demonstrate an ordinary provider wait.
-        // Take one more sample in that case. A missing heartbeat fails both.
-        if trial.report().paused_ms != Some(0) {
-            let ordinary = wait(exit);
-            let report = ordinary.report();
-            assert_eq!(
-                (report.end, report.paused_ms),
-                (end, Some(0)),
-                "{exit:?} {report:?}"
-            );
-        }
+        check_end(end, exit, || wait(exit));
     }
 }
 
@@ -1038,7 +1039,7 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
             inside.answer();
         }),
     ];
-    let check = &|case: &str, work: Script| {
+    let run = &|case: &str, work: Script| {
         let fake = Fake::new(work);
         let account = Account::new(1 << 40, 1 << 40);
         let mut runner = fake.create_for(&plan, &account).unwrap();
@@ -1051,7 +1052,6 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
         let began = Instant::now();
         let trial = runner.run(turn, inference.ok(), &never()).unwrap();
         let report = trial.report();
-        check_end(report, End::Timeout, case);
         assert!(
             matches!(report.duration_ms, Some(1000..5000)),
             "{case} {report:?}"
@@ -1060,10 +1060,11 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
             began.elapsed() < Duration::from_secs(5),
             "{case} {report:?}"
         );
+        trial
     };
     std::thread::scope(|scope| {
         for (case, work) in works {
-            scope.spawn(move || check(case, work));
+            scope.spawn(move || check_end(End::Timeout, case, || run(case, work)));
         }
     });
 
@@ -1359,8 +1360,9 @@ fn a_worker_is_not_blamed_if_its_files_cannot_be_read() {
 /// The time of a trial can end while a request is prepared.
 #[test]
 fn nothing_is_sent_after_the_end() {
-    let (plan, cancel) = (hasty(), never());
-    for end in [End::Timeout, End::Cancelled] {
+    let plan = hasty();
+    let prepare = |end| {
+        let cancel = never();
         let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
         let account = Account::new(1, 1);
         let mut runner = fake.create_for(&plan, &account).unwrap();
@@ -1374,9 +1376,12 @@ fn nothing_is_sent_after_the_end() {
         };
         let inference = account.inference(&turn, &mut script).unwrap();
         let trial = runner.run(turn, Some(inference), &cancel).unwrap();
-        check_end(trial.report(), end, "preparing a request");
         assert!(trial.report().operations.is_empty());
         assert_eq!(account.broker.calls(), Ok(0));
+        trial
+    };
+    for end in [End::Timeout, End::Cancelled] {
+        check_end(end, "preparing a request", || prepare(end));
     }
 }
 
@@ -1560,8 +1565,12 @@ fn every_arm_gets_the_same_inference_after_reopening() {
 
 #[test]
 fn revocation_ends_the_conversation() {
-    let plan = hasty();
-    for action in ["answer", "ask", "wait", "stopping"] {
+    // Give the first reply time to arrive even after a stall. We still
+    // require revocation to end an ordinary wait within one second.
+    let mut request = request();
+    request.config.timeout_seconds = 5;
+    let plan = lock_plan(request);
+    let run = |action: &'static str| {
         let account = Arc::new(Account::new(2, 2));
         let other = account.clone();
         let fake = Fake::new(move |inside, _| {
@@ -1593,7 +1602,7 @@ fn revocation_ends_the_conversation() {
         assert_eq!(
             (report.end, report.detail.as_deref()),
             (End::Interrupted, Some("Revoked")),
-            "{action}"
+            "{action} {report:?}"
         );
         assert!(report.answer.is_none() && trial.result().is_none());
         assert_eq!(
@@ -1601,8 +1610,15 @@ fn revocation_ends_the_conversation() {
             (1, 1, Ok(1))
         );
         if action == "wait" {
-            assert!(report.duration_ms.unwrap() < 1000);
+            assert!(
+                report.duration_ms.unwrap() < 1000 + report.paused_ms.unwrap(),
+                "{report:?}"
+            );
         }
+        trial
+    };
+    for action in ["answer", "ask", "wait", "stopping"] {
+        check_end(End::Interrupted, action, || run(action));
     }
 }
 

@@ -16,7 +16,7 @@ Use [shared admission](admission.md) to run independent plans concurrently. Call
 4. **Launch.** The launch is recorded first. Then the worker gets its task. From here on, this place in the schedule is used up.
 5. **Talk.** The worker can ask for inference, one request after the other, until it gives an answer. Anything else ends the trial.
 6. **Stop.** The kernel kills every process of the sandbox at once, including those that left the session of the worker. This comes first, because the worker can change its files until then.
-7. **Capture.** Only a stopped sandbox gives access to its files. They are read completely or not at all, compared with the files that the arm started with, and recorded. At the end the approval is revoked.
+7. **Capture.** Only a stopped sandbox gives access to its files. The coordinator counts generated output and compares the remaining files with the arm's starting files. It records the whole edit or none of it. At the end the approval is revoked.
 
 Every place is used once and in order. The code checks this, and so does the database. There are no retries.
 
@@ -36,7 +36,7 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | End | Meaning | Phase |
 | --- | --- | --- |
 | `collected` | An answer in time, and files that can be compared. | `collected` |
-| `unusable` | An answer, but a file is not a plain file with a [valid path](suite.md#when-something-is-refused), or there are too many files or bytes. A worker can add 50,000 files and folders, and the [size limits](suite.md#limits) of a project apply to the result. | `failed` |
+| `unusable` | An answer, but source includes a link or another special file, a path fails the [path rules](suite.md#when-something-is-refused), or the result exceeds the [capture limits](#limits). | `failed` |
 | `exited` | The worker ended without an answer, with a status that only it can have chosen. | `failed` |
 | `out_of_memory` | The worker ended without an answer or was too late, and the kernel killed something in the sandbox for lack of memory. The worker, the limit or other programs on this computer can be the reason. | `uncertain` |
 | `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow, or a worker that shut the connection down and went on. | `failed` |
@@ -55,7 +55,11 @@ The phase is `failed` only if the evidence points to the worker. A worker can ca
 
 ## What counts as the edit
 
-An edit is the difference between the files that the arm started with and those that are left. Empty folders and permissions other than the executable bit are no part of it.
+An edit is the difference between the arm's starting files and the source left in `/work`. Empty folders and permissions other than the executable bit are no part of it.
+
+The [locked list of build folders](suite.md#reserve-build-folders) applies at every depth and in every arm. Inside them the coordinator counts entries using metadata only. It never opens a file for reading or follows a link. As with scratch space, the contents are unavailable for later inspection, including for grader markers. An unexpected file elsewhere stays in the edit, even if a build produced it or the worker added it to `.gitignore`.
+
+The coordinator refuses a symbolic link in place of a build folder. A new plan also refuses a source file with multiple hard links, so a build product cannot be linked back into the source. The scorer rejects a submitted patch under a reserved folder, including when it reopens a trial. The [verifier](grading.md#isolated-verifier) rebuilds from the complete snapshot with the source edit applied.
 
 - **Managed paths** belong to a component that some arm lacks, such as `AGENTS.md` or a README that the bare arm does not have. Changes there are kept as evidence, but no arm is graded on them. Otherwise an arm could win or lose because of a file that others never had.
 - **Protected paths** are named by the author of the case. An edit that touches one is kept and must not be graded.
@@ -146,7 +150,7 @@ Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user s
 - **Trust.** The kernel, systemd, Bubblewrap and the user account of the coordinator are trusted. A bug in the kernel could let a worker out. For projects that you do not trust, a [virtual machine](vm-lab.md) is the stronger boundary, and it is not connected yet.
 - **Visible.** A worker can see which programs are installed in `/usr`, and what the kernel tells everyone about the computer. An update of the system between two trials changes the tools of the later one. Nothing notices that yet.
 - **Memory.** All files count towards the memory limit. A dependency cache or a large build can need more than fits.
-- **Build output.** Files that a worker's own build or test leaves in the project count as part of its result. A symbolic link or too many files make the trial `unusable`, even if the change is correct. [Issue 17](https://github.com/IvanDuran02/ModernFlowBench/issues/17) tracks this.
+- **Capture.** The worker can add 50,000 files and folders. The entire walk, including output, allows 64 levels of directories and counters up to 2^53 − 1. The [project size limits](suite.md#limits) apply to the remaining files. A larger source tree can still exceed the [verifier's limits](grading.md#isolated-verifier) and give `invalid/grader`. Put build products in a reserved directory or in scratch space.
 - **Disk.** One trial adds at most the changed files, up to 64 MiB, and its records. Nothing is deleted during a run.
 - **Time.** The deadline follows the clock of the computer, including sleep. A trial without an answer after a sleep is not held against the worker, but its place is used up. If the answer still comes in time, the trial counts and its duration includes the sleep, which no record shows. [Issue 26](https://github.com/IvanDuran02/ModernFlowBench/issues/26) tracks this. Pauses of less than a second count as its time, and so does a provider that is slow. A worker that shares the computer with other programs has less of it.
 - **Workers.** Only scripts have run here. No agent has, and nothing here says anything about a real workflow. Live checks belong to M2.6b.
@@ -166,4 +170,14 @@ The lab needs what is listed under [requirements](#requirements), and Python 3. 
 
 ```sh
 cargo test --locked -p modernflowbench --lib trial::lab -- --ignored
+```
+
+### Build output lab
+
+The [Parcel test](../crates/bench-cli/src/trial/pilot/output.rs) also needs Python's `venv` module and the [isolated verifier](grading.md#isolated-verifier). On Arch Linux the same rate edit earned `pass/verified` in all twelve cases. Only `src/rates.def` entered the patch. Each grade reopened from the journal.
+
+Giving GCC the planted header directly broke the build. Outside the policy, a link and a file one byte above 16 MiB each gave `fail/abandoned`. The verifier refused 300 unexpected source files with `invalid/grader`.
+
+```sh
+cargo test --locked -p modernflowbench --lib trial::pilot::output -- --ignored --nocapture --test-threads=1
 ```

@@ -190,7 +190,8 @@ impl Host for Pooled {
         let (owner, id) = (&slot.owner, slot.attempt);
         let pin = fresh(|| owner.stage_input(id, &id.0))?;
         fresh(|| owner.prepare(id, &slot.group))?;
-        let room = Systemd::launch(spec, Some((pin, &slot.group)))?;
+        let (room, bytes) = Systemd::launch(spec, Some((pin, &slot.group)))?;
+        fresh(|| owner.record_files(id, bytes, spec.memory))?;
         fresh(|| owner.start(id))?;
         Ok(room)
     }

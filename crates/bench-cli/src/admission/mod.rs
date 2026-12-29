@@ -37,6 +37,7 @@ pub type Levels = [(Pool, Pressure); 5];
 pub enum Error {
     Busy,
     Storage,
+    /// Preserve the old pool and use its matching reader to finish live jobs.
     Version,
     Exists,
     Computer,
@@ -54,6 +55,16 @@ pub enum Error {
     Short(Pool, u64),
     Paused(Pool, u64),
     Emergency(Pool, u64),
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Version => f.write_str(
+                "Unsupported admission pool. Finish old jobs with the matching version, then create a new pool.",
+            ),
+            other => write!(f, "{other:?}"),
+        }
+    }
 }
 impl From<broker::Error> for Error {
     fn from(e: broker::Error) -> Self {
@@ -105,6 +116,7 @@ fn install(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("v4.sql"))?;
     db.execute_batch(include_str!("v5.sql"))?;
     db.execute_batch(include_str!("v6.sql"))?;
+    db.execute_batch(include_str!("v7.sql"))?;
     for table in [
         "instance",
         "pool",
@@ -113,6 +125,7 @@ fn install(db: &Connection) -> Result<()> {
         "term",
         "start",
         "ready",
+        "initial_files",
         "release",
         "lost",
         "stage",
@@ -222,7 +235,7 @@ fn connect(dir: &Path, computer: &Computer) -> Result<(Connection, String)> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let reference = Connection::open_in_memory()?;
     install(&reference)?;
-    if version != 6 || storage::schema(&db)? != storage::schema(&reference)? {
+    if version != 7 || storage::schema(&db)? != storage::schema(&reference)? {
         return Err(Error::Version);
     }
     let (machine, parent): (String, String) =
@@ -602,7 +615,8 @@ struct Reading {
 fn revision(db: &Connection) -> Result<i64> {
     Ok(db.query_row(
         "SELECT sum(revision)+(SELECT count(*) FROM release)
-            +(SELECT count(*) FROM published)+(SELECT count(*) FROM removing) FROM pressure",
+            +(SELECT count(*) FROM published)+(SELECT count(*) FROM removing)
+            +(SELECT count(*) FROM initial_files) FROM pressure",
         [],
         |r| r.get(0),
     )?)
@@ -833,6 +847,22 @@ impl Controller {
         self.authorize(tx, reading, attempt, deadline, l, Some(job))
     }
 
+    /// Only the pooled launcher can attest to a completed write and a checked
+    /// memory.max. Even if the worker deletes every file, its group cannot
+    /// spend that part of the claim. All arms have the same hard group limit.
+    pub(crate) fn record_files(&self, attempt: Id, allocated: u64, memory_max: u64) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = self.begin(&mut db)?;
+        let (_, _, limits) = self.owned(&tx, attempt)?;
+        let room = limits
+            .ram_bytes
+            .checked_sub(memory_max)
+            .ok_or(Error::Group)?;
+        let credit = allocated.min(room);
+        tx.execute("INSERT INTO initial_files VALUES(?,?)", (attempt.0, credit))?;
+        commit(tx, "initial_files")
+    }
+
     /// The prepared group must be waiting for its first instruction.
     pub fn start(&self, attempt: Id) -> Result<Levels> {
         let mut db = self.db()?;
@@ -964,10 +994,17 @@ impl Reading {
         }
         let mut held = [0u64; 5];
         let mut outstanding = [0u64; 5];
-        let mut active = tx.prepare("SELECT number,cpu,ram,processes,scratch,files FROM active")?;
-        for row in active.query_map([], |r| Ok((r.get::<_, i64>(0)?, limits(r)?)))? {
-            let (number, limits) = row?;
-            let used = self.used.get(&number).copied().unwrap_or_default().fields();
+        let mut active = tx.prepare(
+            "SELECT number,cpu,ram,processes,scratch,files,coalesce(bytes,0) FROM active
+             LEFT JOIN initial_files USING(attempt)",
+        )?;
+        for row in active.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, limits(r)?, r.get::<_, u64>(6)?))
+        })? {
+            let (number, limits, files) = row?;
+            let mut usage = self.used.get(&number).copied().unwrap_or_default();
+            usage.ram_bytes = usage.ram_bytes.saturating_add(files);
+            let used = usage.fields();
             for (i, (_, amount)) in limits.fields().into_iter().enumerate() {
                 held[i] = held[i].checked_add(amount).ok_or(Error::Storage)?;
                 outstanding[i] = outstanding[i]

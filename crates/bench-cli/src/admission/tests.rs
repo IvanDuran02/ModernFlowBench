@@ -8,6 +8,8 @@ use Error::{
 use Pool::*;
 use std::{cell::Cell, os::unix::fs::DirBuilderExt};
 
+mod initial_files;
+
 const PARENT: &str = "/user/jobs";
 const JOB: &str = "/user/jobs/one";
 const GROUPS: &str = "sys/fs/cgroup";
@@ -876,7 +878,7 @@ fn journal_rules_and_version_are_checked() {
     }
     db.execute_batch("PRAGMA user_version=1").unwrap();
     assert_eq!(a.order(), Err(Version));
-    db.execute_batch("PRAGMA user_version=6; DROP TRIGGER proof")
+    db.execute_batch("PRAGMA user_version=7; DROP TRIGGER proof")
         .unwrap();
     assert_eq!(a.order(), Err(Version));
 }
@@ -956,6 +958,15 @@ fn child_process() {
             }
         }
         return;
+    }
+    if task == "initial_files" {
+        let a = open(&dir);
+        let c = claim(&dir, 1, 50);
+        a.reserve(&c).unwrap();
+        waiting(&a, c.attempt);
+        group(&dir, "memory.current", "30");
+        a.record_files(c.attempt, 30, 20).unwrap();
+        panic!("missed initial_files")
     }
     if task == "disk" || task == "discard" {
         let a = disk_owner(&dir);
@@ -1104,6 +1115,7 @@ fn state(db: &Connection) -> HashMap<&'static str, Vec<Vec<rusqlite::types::Valu
         "release",
         "lost",
         "ready",
+        "initial_files",
         "scratch_pressure",
     ]
     .map(|table| {

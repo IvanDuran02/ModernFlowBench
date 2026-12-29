@@ -297,7 +297,7 @@ impl Host for Systemd {
     }
 
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
-        Self::launch(spec, None)
+        Self::launch(spec, None).map(|(room, _)| room)
     }
 
     fn clear(&self, name: &str) -> Result<Proof> {
@@ -338,7 +338,10 @@ pub(super) fn pinned_start() -> String {
 }
 
 impl Systemd {
-    pub(super) fn launch(spec: &Spec<'_>, pin: Option<(File, &str)>) -> Result<Box<dyn Room>> {
+    pub(super) fn launch(
+        spec: &Spec<'_>,
+        pin: Option<(File, &str)>,
+    ) -> Result<(Box<dyn Room>, u64)> {
         let mut worker =
             File::from(memfd_create("worker", MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?);
         worker.write_all(spec.worker)?;
@@ -374,16 +377,44 @@ impl Systemd {
             .stderr(Stdio::from(OwnedFd::from(report)))
             .spawn();
         let client = Client(client.map_err(|_| Error::Sandbox("needs systemd"))?);
-        let (group, project) = enter(spec, &stream, &status, pin.map(|(_, group)| group))?;
-        Ok(Box::new(Unit {
+        let expected = pin.map(|(_, group)| group);
+        let (group, project, allocated) = enter(spec, &stream, &status, expected)?;
+        if expected.is_some() {
+            // Bubblewrap has copied the adapter with --ro-bind-data. The
+            // waiting shell still has the original memfd open on descriptor 4.
+            worker.set_len(0)?;
+        }
+        let room = Box::new(Unit {
             name: spec.name.to_owned(),
             stream,
             group,
             project: Some(project),
             client,
             status,
-        }))
+        });
+        Ok((room, allocated))
     }
+}
+
+/// Measure the blocks consumed by a completed write while the worker waits.
+/// Both mounts are private, so no other writer can use their free space.
+fn written(before: u64, after: &rustix::fs::StatVfs) -> Result<u64> {
+    before
+        .checked_sub(after.f_bfree)
+        .and_then(|blocks| blocks.checked_mul(after.f_frsize))
+        .ok_or(Error::Space)
+}
+
+#[test]
+fn initial_pages_are_measured_in_whole_blocks() {
+    let mut stat = rustix::fs::fstatvfs(File::open("/").unwrap()).unwrap();
+    stat.f_frsize = 4096;
+    stat.f_blocks = 100;
+    stat.f_bfree = 70;
+    assert_eq!(written(71, &stat), Ok(4096));
+    assert_eq!(written(70, &stat), Ok(0));
+    assert_eq!(written(69, &stat), Err(Error::Space));
+    assert_eq!(written(u64::MAX, &stat), Err(Error::Space));
 }
 
 /// Wait until the sandbox is ready, then give it its files.
@@ -392,7 +423,7 @@ fn enter(
     stream: &UnixStream,
     status: &UnixStream,
     expected: Option<&str>,
-) -> Result<(Group, File)> {
+) -> Result<(Group, File, u64)> {
     let end = Instant::now() + PATIENCE;
     let report = line(status, end).ok_or(Error::Sandbox("did not start"))?;
     let report: serde_json::Value =
@@ -426,10 +457,18 @@ fn enter(
     {
         return Err(Error::Sandbox("is not the one that started"));
     }
+    let mut bytes = 0u64;
     for (folder, files) in [(&project, &spec.start.source), (&home, &spec.start.home)] {
+        let stat = || rustix::fs::fstatvfs(folder).map_err(std::io::Error::from);
+        let before = expected.map(|_| stat()).transpose()?;
         write(&path(folder), files).map_err(|_| Error::Sandbox("did not take the files"))?;
+        if let Some(before) = before {
+            bytes = bytes
+                .checked_add(written(before.f_bfree, &stat()?)?)
+                .ok_or(Error::Space)?;
+        }
     }
-    Ok((opened, project))
+    Ok((opened, project, bytes))
 }
 
 /// One short line, read byte by byte so that nothing after it gets lost.

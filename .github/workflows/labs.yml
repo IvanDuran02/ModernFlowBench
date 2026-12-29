@@ -8,51 +8,26 @@ permissions:
   contents: read
 
 jobs:
-  probes:
+  labs:
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        probe: [handles, recovery, memory]
-    env:
-      RUSTUP_TOOLCHAIN: stable
-      PROBE: ${{ matrix.probe }}
+    timeout-minutes: 30
     steps:
+      - name: Check the hosted runner before checkout
+        run: |
+          uname -sr
+          /usr/bin/gcc -dumpfullversion
+          test "$(/usr/bin/gcc -dumpversion)" -ge 15
+          /usr/bin/python3 -I -c 'import sqlite3, venv; print(sqlite3.sqlite_version)'
+          systemctl --user show -p Version,ControlGroup
+          cat "/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value)/cgroup.controllers"
+          sysctl kernel.apparmor_restrict_unprivileged_userns
+          /usr/bin/bwrap --version
+          /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --ro-bind /usr /usr \
+            --symlink usr/lib /lib --symlink usr/lib64 /lib64 /usr/bin/true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Compare the current code with one candidate change
-        run: |
-          /usr/bin/bwrap --version; systemctl --version | head -1; /usr/bin/python3 --version; readlink -f /usr/bin/sh
-          lab() { cargo test --locked --release -p modernflowbench --lib -- --ignored --exact --nocapture "$1" 2>&1 | grep -v Compiling || true; }
-          patch() { /usr/bin/python3 -I - "$@" <<'PY'
-          import sys
-          path, old, new = sys.argv[1:]
-          text = open(path).read()
-          assert text.count(old) == 1, (path, old, text.count(old))
-          open(path, "w").write(text.replace(old, new))
-          PY
-          }
-          src=crates/bench-cli/src
-          case "$PROBE" in
-          handles)
-            patch $src/trial/lab.rs '"handles": HANDLES,' '"handles": HANDLES, "later": handles("self"),'
-            patch $src/trial/lab.rs '    // Bash counts how deep' '    eprintln!("{seen:#}");
-              // Bash counts how deep'
-            lab trial::lab::a_worker_finds_nothing_that_belongs_to_the_host
-            for module in ctypes glob json resource signal socket subprocess time traceback; do
-              /usr/bin/python3 -IS -c 'import os, sys
-          __import__(sys.argv[1])
-          for n in os.listdir("/proc/self/fd"):
-              if int(n) > 2 and os.path.exists("/proc/self/fd/" + n): print(sys.argv[1], n, os.readlink("/proc/self/fd/" + n))' $module 3>&- 4>&- </dev/null
-            done ;;
-          recovery)
-            echo "== unchanged"; lab trial::lab::pooled_recovery_keeps_exactly_one_receipt
-            patch $src/trial/sandbox.rs '/proc/{pid}/fd/5' '/proc/{pid}/fd/10'
-            echo "== looks at handle 10"; lab trial::lab::pooled_recovery_keeps_exactly_one_receipt ;;
-          memory)
-            echo "== unchanged"; for _ in 1 2 3; do lab admission::worker::tests::quotas_and_tree_shutdown; done
-            patch $src/admission/worker.rs '"RuntimeMaxSec=30s",' '"RuntimeMaxSec=30s", "-p", "OOMPolicy=continue",'
-            echo "== OOMPolicy=continue"; for _ in 1 2 3; do lab admission::worker::tests::quotas_and_tree_shutdown; done ;;
-          esac
+      - name: Run the synthetic Linux labs
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: bash scripts/lab/linux.sh

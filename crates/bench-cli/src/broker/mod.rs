@@ -283,6 +283,8 @@ struct State {
     login: Option<Id>,
     provider: FakeProvider,
     #[cfg(test)]
+    acquisitions: std::cell::Cell<usize>,
+    #[cfg(test)]
     after_commit: Option<i64>,
     #[cfg(test)]
     time: Option<i64>,
@@ -363,13 +365,18 @@ impl Broker {
             login: None,
             provider: FakeProvider::default(),
             #[cfg(test)]
+            acquisitions: std::cell::Cell::new(0),
+            #[cfg(test)]
             after_commit: None,
             #[cfg(test)]
             time: None,
         })))
     }
     fn state(&self) -> Result<MutexGuard<'_, State>> {
-        self.0.lock().map_err(|_| Error::Storage)
+        let guard = self.0.lock().map_err(|_| Error::Storage)?;
+        #[cfg(test)]
+        guard.acquisitions.set(guard.acquisitions.get() + 1);
+        Ok(guard)
     }
 
     /// Only the trusted synthetic account owner may establish this binding.

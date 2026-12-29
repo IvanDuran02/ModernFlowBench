@@ -47,6 +47,30 @@ pub(crate) fn while_pending<T: Send>(
 }
 
 #[test]
+fn approval_and_handoff_share_one_lock() {
+    let t = terms();
+    let (_dir, b) = start(t);
+    let lease = reserve(&b, t).unwrap();
+    let req = request(t, 1, 1);
+    // Count acquisitions up to handoff, without relying on another thread
+    // winning a race between a mistaken unlock and relock.
+    let before = AtomicUsize::new(0);
+    let result = while_pending(
+        &b,
+        || {
+            before.store(b.state().unwrap().acquisitions.get(), Ordering::Relaxed);
+            b.infer(&lease, req, demand(1, 1))
+        },
+        || {
+            let s = b.0.try_lock().unwrap();
+            assert!(s.provider.in_flight.contains(&req.operation()));
+            assert_eq!(s.acquisitions.get(), before.load(Ordering::Relaxed) + 1);
+        },
+    );
+    assert_eq!(result, Ok(Charge::Billed(1)));
+}
+
+#[test]
 fn pending_caps_count_until_their_own_receipts_arrive() {
     for billing in [Billing::Api, Billing::Subscription] {
         let mut t = Terms {

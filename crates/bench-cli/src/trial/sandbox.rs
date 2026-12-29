@@ -88,6 +88,18 @@ pub(super) struct Stopped {
     pub oom_kills: Option<u64>,
     /// The folder of the project. Its files are gone once this is closed.
     pub project: File,
+    /// Bytes already queued when the conversation ended.
+    pub unread: Vec<u8>,
+}
+
+/// Once the worker has stopped, nobody can refill the socket. Keep a fixed
+/// bound even if the system allows very large socket buffers.
+pub(super) fn unread(stream: &UnixStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = stream
+        .take(super::wire::MAX_FRAME as u64)
+        .read_to_end(&mut bytes);
+    bytes
 }
 
 /// Pass the status of Bubblewrap through standard error, and the worker through
@@ -512,6 +524,7 @@ impl Room for Unit {
             at,
             exit_code,
             oom_kills: reported.or(seen),
+            unread: unread(&self.stream),
             project,
         })
     }

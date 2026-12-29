@@ -448,11 +448,20 @@ impl<'p> Runner<'p> {
         };
         let mut ended = talk.run(&task, inference.as_deref_mut());
         let absent = talk.watch.absent.into_inner();
+        let mut received = talk.received;
         self.point("answered")?;
         // A worker can close the conversation and go on.
         let left_early = matches!(ended, Err((End::Exited, _))) && !room.ended();
         // Everything else can take time, so it has to wait.
         let stopped = room.stop()?;
+        // A worker may have written while the provider was busy. Look for
+        // markers across the boundary between the partial line and the socket.
+        if let Err((End::Exited | End::Protocol | End::Refused | End::Timeout, _)) = ended {
+            received.extend(stopped.unread);
+            if self.plan.leaks(&received) {
+                ended = Err(marked("request"));
+            }
+        }
         // Revocation can race with the last socket read or the stop itself.
         // Preserve evidence of an unsettled dispatch or a cancellation.
         if matches!(
@@ -692,15 +701,7 @@ impl Talk<'_> {
         let ended = self.converse(task, inference);
         // It can also end right after a pause.
         self.watch.look();
-        match ended {
-            // Nobody has looked at a message that is too long, late or cut off.
-            Err((End::Exited | End::Protocol | End::Refused | End::Timeout, _))
-                if self.plan.leaks(&self.received) =>
-            {
-                Err(marked("request"))
-            }
-            ended => ended,
-        }
+        ended
     }
 
     fn converse(

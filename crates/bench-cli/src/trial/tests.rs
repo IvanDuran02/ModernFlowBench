@@ -234,6 +234,7 @@ impl Room for FakeRoom {
             exit_code,
             oom_kills,
             project: File::open(&self.project)?,
+            unread: sandbox::unread(&self.stream),
         })
     }
 }
@@ -957,8 +958,6 @@ fn a_pause_is_not_held_against_a_worker() {
     }
 }
 
-/// Only a process of its own can stand still without disturbing others. It does
-/// so while the provider is busy, which takes no time in this test.
 #[test]
 fn no_moment_is_missing_next_to_a_provider() {
     for takes in [0, 200] {
@@ -974,6 +973,35 @@ fn no_moment_is_missing_next_to_a_provider() {
     }
 }
 
+/// Simulate a coordinator that only resumes from its last read at EOF.
+/// Unlike the sandbox socket this one has no periodic wakeup.
+#[test]
+fn a_pause_during_the_final_read_is_seen() {
+    let (stream, mut worker) = UnixStream::pair().unwrap();
+    let plan = locked();
+    let db = Connection::open_in_memory().unwrap();
+    let child = spawn(move || {
+        let mut start = [0; 2];
+        worker.read_exact(&mut start).unwrap();
+        sleep(Duration::from_millis(ABSENT_MS as u64 + 200));
+    });
+    let mut talk = Talk {
+        db: &db,
+        plan: &plan,
+        stream: &stream,
+        session: "session",
+        received: Vec::new(),
+        deadline: boot_ms() + 10_000,
+        cancel: &never(),
+        watch: Watch::new(boot_ms()),
+    };
+    assert_eq!(talk.run(b"x", None).unwrap_err().0, End::Exited);
+    child.join().unwrap();
+    assert!(talk.watch.absent.into_inner());
+}
+
+/// Only a process of its own can stand still without disturbing others. It does
+/// so while the provider is busy, which takes no time in this test.
 #[test]
 fn a_pause_is_not_the_time_of_a_provider() {
     const CHILD: &str = "MFB_TEST_PAUSE";
@@ -1387,6 +1415,39 @@ fn no_grader_marker_reaches_a_worker() {
         let detail = trial.report().detail.as_deref();
         assert_eq!(detail, Some("the request has a grader marker"));
     }
+
+    // The worker writes a marker only after the coordinator has started
+    // the callback, and closes its socket before the reply.
+    let (start, ready) = mpsc::channel();
+    let ready = Mutex::new(ready);
+    let (done, wrote) = mpsc::channel();
+    let queued = marker.clone();
+    let fake = Fake::new(move |inside, _| {
+        inside.send("infer", &json!({"id":1, "input":"question"}));
+        ready
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        inside.write(queued.as_bytes());
+        inside.stream.shutdown(std::net::Shutdown::Both).unwrap();
+        done.send(()).unwrap();
+    });
+    let account = Account::new(1, 1);
+    let mut runner = fake.create_for(&plan, &account).unwrap();
+    let turn = runner.turn().unwrap().unwrap();
+    let mut script = |_: &str| {
+        start.send(()).unwrap();
+        wrote.recv_timeout(Duration::from_secs(5)).unwrap();
+        (demand(), "reply".into())
+    };
+    let inference = account.inference(&turn, &mut script).unwrap();
+    let trial = runner.run(turn, Some(inference), &never()).unwrap();
+    assert_eq!(trial.report().end, End::Interrupted);
+    assert_eq!(
+        trial.report().detail.as_deref(),
+        Some("the request has a grader marker")
+    );
 
     // Whatever is wrong with a request, this comes first.
     let request = |id: u64, input: &str| json!({"id":id,"input":input});

@@ -47,6 +47,8 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 
 The phase is `failed` only if the evidence points to the worker. A worker can cause some of the uncertain ends itself, for example with a signal to itself. Many of them in one arm are therefore a finding of their own, and no reason to leave those trials out.
 
+**Incomplete messages.** Before recording a worker failure, the coordinator checks the unfinished message for literal grader markers. After stopping the sandbox it also checks up to another 524,288 bytes queued in the socket, including markers split across the two buffers. It cannot detect bytes beyond this bound or bytes the worker never wrote.
+
 **After a crash,** `Runner::open` first stops whatever is left of the last attempt. Then it records it as `interrupted` or `not_started` and continues with the next free place. If the service manager cannot say whether everything has stopped, opening fails and nothing is recorded. A sandbox also ends on its own about one minute after the deadline, even if nobody comes back. If the coordinator is lost while a sandbox still starts, its worker finds nobody at the other end and does not run.
 
 ## What counts as the edit
@@ -77,7 +79,7 @@ Every message is one JSON object in UTF-8 on a line of its own, at most 524,288 
 | | `infer.input` | Text | What the provider would get. |
 | Reply, to the worker | `output.id` | Integer | The request that this answers. |
 | | `output.text` | Text | What the provider would return. |
-| Answer, to the coordinator | `answer` | Text | The last message. Nothing after it is read. |
+| Answer, to the coordinator | `answer` | Text | The last message. Nothing after it is interpreted. |
 
 Everything from the worker is untrusted, and so is every file that it leaves. All fields are private. None may appear in a report, telemetry or publication.
 

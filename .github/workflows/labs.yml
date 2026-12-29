@@ -17,8 +17,8 @@ jobs:
           uname -sr
           /usr/bin/gcc -dumpfullversion
           /usr/bin/python3 -I -c 'import sqlite3, venv; print(sqlite3.sqlite_version)'
-          /usr/bin/systemd --version
-          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          systemctl --version
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns || echo "No AppArmor userns setting"
           cat /proc/self/attr/current
           if unshare --user --map-root-user --mount true; then echo 'Mount namespace available'; fi
           if command -v bwrap; then

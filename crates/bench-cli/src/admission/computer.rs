@@ -264,6 +264,8 @@ impl Computer {
         let mut total = Limits {
             ram_bytes: bytes("MemTotal:")?,
             processes,
+            scratch_bytes: u64::MAX,
+            files: u64::MAX,
             ..free
         };
         let mut group = self.groups()?;

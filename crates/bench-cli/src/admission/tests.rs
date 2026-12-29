@@ -735,7 +735,7 @@ fn journal_rules_and_version_are_checked() {
     }
     db.execute_batch("PRAGMA user_version=1").unwrap();
     assert_eq!(a.order(), Err(Version));
-    db.execute_batch("PRAGMA user_version=4; DROP TRIGGER proof")
+    db.execute_batch("PRAGMA user_version=5; DROP TRIGGER proof")
         .unwrap();
     assert_eq!(a.order(), Err(Version));
 }
@@ -816,7 +816,7 @@ fn child_process() {
         }
         return;
     }
-    if task == "disk" {
+    if task == "disk" || task == "discard" {
         let a = disk_owner(&dir);
         let c = disk_claim(&dir);
         a.reserve(&c).unwrap();
@@ -826,6 +826,7 @@ fn child_process() {
         group(&dir, "one/cgroup.events", "populated 0");
         a.retain(output(c.attempt)).unwrap();
         a.release(c.attempt).unwrap();
+        a.discard_excerpt(c.attempt).unwrap();
         panic!("missed disk transition")
     }
     if task == "stage" || task == "create" {
@@ -1216,6 +1217,7 @@ fn cleanup_measures_the_inode_and_keeps_the_excerpt_charged() {
             staged: allocated,
             reclaimed: Some(allocated),
             retained: 4096,
+            discarded: None,
             streamed: Some(10000),
             digest: Some(Id::of(&[17; 10000])),
             suppressed: false
@@ -1224,7 +1226,12 @@ fn cleanup_measures_the_inode_and_keeps_the_excerpt_charged() {
     let mut next = claim(&dir.0, 2, 1);
     next.limits.scratch_bytes = 1 << 20;
     assert_eq!(b.reserve(&next), Err(Short(ScratchBytes, 4096)));
-    next.limits.scratch_bytes -= 4096;
+    b.discard_excerpt(id).unwrap();
+    b.discard_excerpt(id).unwrap();
+    let after = a.usage(id).unwrap().unwrap();
+    assert_eq!(after.discarded, Some(4096));
+    assert_eq!(after.retained, 0);
+    assert_eq!(after.digest, usage.digest);
     b.reserve(&next).unwrap();
 }
 
@@ -1264,6 +1271,7 @@ fn no_replacement_can_authorize_deletion_even_after_reboot() {
 #[test]
 fn interrupt_staging_and_reclamation_with_a_live_peer() {
     for step in [
+        "allocate",
         "register",
         "publish",
         "published",
@@ -1272,6 +1280,7 @@ fn interrupt_staging_and_reclamation_with_a_live_peer() {
         "unlink",
         "reclaimed",
         "release",
+        "discard",
     ] {
         for after in [false, true] {
             let dir = disk_pool();
@@ -1282,7 +1291,7 @@ fn interrupt_staging_and_reclamation_with_a_live_peer() {
             peer.stage(other.attempt, b"peer").unwrap();
             let live = dir.0.join(format!("stage-{}", other.attempt.hex()));
             let before = fs::read(&live).unwrap();
-            let status = child(&dir.0, "disk")
+            let status = child(&dir.0, if step == "discard" { "discard" } else { "disk" })
                 .env("ADMISSION_KILL", format!("{step}-{after}"))
                 .stdout(Stdio::null())
                 .status()
@@ -1293,7 +1302,18 @@ fn interrupt_staging_and_reclamation_with_a_live_peer() {
             let receipt = first.usage(id).unwrap().unwrap();
             let kept = matches!(step, "removing" | "unlink" | "reclaimed" | "release")
                 || (step == "retain" && after);
-            assert_eq!(receipt.retained, if kept { 4096 } else { 0 });
+            assert_eq!(
+                receipt.retained,
+                if kept || (step == "discard" && !after) {
+                    4096
+                } else {
+                    0
+                }
+            );
+            assert_eq!(
+                receipt.discarded,
+                (step == "discard" && after).then_some(4096)
+            );
             assert_eq!(first.order().unwrap(), [other.attempt]);
             assert!(!dir.0.join(format!("stage-{}", id.hex())).exists());
             drop(first);
@@ -1304,4 +1324,27 @@ fn interrupt_staging_and_reclamation_with_a_live_peer() {
             peer.release(other.attempt).unwrap();
         }
     }
+}
+
+#[test]
+fn staging_checks_again_and_counts_its_own_blocks_once() {
+    let dir = disk_pool();
+    let mut a = disk_owner(&dir.0);
+    let c = disk_claim(&dir.0);
+    a.reserve(&c).unwrap();
+    a.computer.disk = Some((0, 1000));
+    assert!(matches!(
+        a.stage(c.attempt, b"input"),
+        Err(Emergency(ScratchBytes, _))
+    ));
+    a.computer.disk = Some((c.limits.scratch_bytes + 15, 1000));
+    let input = a.stage_input(c.attempt, &[1; 65536]).unwrap();
+    let bytes = input.metadata().unwrap().blocks() * 512;
+    a.computer.disk = Some((c.limits.scratch_bytes + 15 - bytes, 1000));
+    assert_eq!(a.stage(c.attempt, b"second"), Err(Duplicate));
+    a.prepare(c.attempt, JOB).unwrap();
+    drop(a);
+    assert_eq!(Controller::on(&dir.0, fake(&dir.0)).err(), Some(Busy));
+    drop(input);
+    assert!(disk_owner(&dir.0).order().unwrap().is_empty());
 }

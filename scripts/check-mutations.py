@@ -17,6 +17,16 @@ WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
 CASES = [
+    ("cli", "admission/mod.rs", "usage.scratch_bytes = size", "usage.scratch_bytes = 0",
+     "staging_checks_again_and_counts_its_own_blocks_once"),
+    ("cli", "admission/staging.rs", "SELECT 1 FROM stage WHERE attempt=?", "SELECT 1 FROM stage WHERE attempt IS NOT ?",
+     "staging_checks_again_and_counts_its_own_blocks_once"),
+    ("cli", "admission/staging.rs", "if let Some(error) = refusal", "if let Some(error) = None::<Error>",
+     "staging_checks_again_and_counts_its_own_blocks_once"),
+    ("cli", "admission/staging.rs", "linux::flock(&input, linux::FlockOperation::NonBlockingLockExclusive)", "linux::flock(&input, linux::FlockOperation::Unlock)",
+     "staging_checks_again_and_counts_its_own_blocks_once"),
+    ("cli", "admission/v5.sql", "UPDATE diagnostic SET excerpt=x''", "UPDATE diagnostic SET excerpt=excerpt",
+     "cleanup_measures_the_inode_and_keeps_the_excerpt_charged"),
     ("cli", "admission/mod.rs", "!storage::is_at(&self.database, &self.dir.join(DATABASE))", "false",
      "replacement_and_damage_cannot_authorize_work"),
     ("cli", "admission/mod.rs", "+(SELECT count(*) FROM release)", "",
@@ -101,7 +111,7 @@ CASES = [
      "a_disappearing_rollback_journal_is_harmless"),
     ("cli", "broker/mod.rs", "match error.sqlite_error_code()", "match None::<rusqlite::ErrorCode>",
      "measurement_is_unlocked_and_expires"),
-    ("cli", "admission/mod.rs", "version != 4 || ", "",
+    ("cli", "admission/mod.rs", "version != 5 || ", "",
      "journal_rules_and_version_are_checked"),
     ("cli", "admission/mod.rs", "storage::schema(&db)? != storage::schema(&reference)?", "false",
      "journal_rules_and_version_are_checked"),

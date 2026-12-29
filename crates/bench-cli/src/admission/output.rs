@@ -42,6 +42,7 @@ impl Output {
         let mut suppressed = false;
         let mut bytes = 0;
         let mut buffer = [0; CHUNK];
+        let mut eof = false;
         loop {
             match check()? {
                 Capture::Cancel => return Err(Error::Interrupted),
@@ -51,9 +52,15 @@ impl Output {
                 }
                 Capture::Keep => (),
             }
+            if eof {
+                break;
+            }
             let size = (limit - bytes + 1).min(CHUNK as u64) as usize;
             let n = match source.read(&mut buffer[..size]) {
-                Ok(0) => break,
+                Ok(0) => {
+                    eof = true;
+                    continue;
+                }
                 Ok(n) if n <= size => n,
                 Err(e)
                     if matches!(
@@ -138,7 +145,19 @@ mod tests {
         .unwrap();
         assert!(muted.excerpt().is_empty() && muted.suppressed());
         assert_eq!(muted.digest(), output.digest());
-        assert_eq!(checks, 5);
+        assert_eq!(checks, 6);
+        let mut eof = false;
+        assert_eq!(
+            Output::drain(id, io::empty(), 0, || {
+                Ok(if std::mem::replace(&mut eof, true) {
+                    Capture::Cancel
+                } else {
+                    Capture::Keep
+                })
+            })
+            .unwrap_err(),
+            Error::Interrupted
+        );
     }
 
     #[test]

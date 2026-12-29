@@ -12,12 +12,13 @@ pub struct Usage {
     pub staged: u64,
     pub reclaimed: Option<u64>,
     pub retained: u64,
+    pub discarded: Option<u64>,
     pub streamed: Option<u64>,
     pub digest: Option<Id>,
     pub suppressed: bool,
 }
 
-fn name(id: Id) -> String {
+pub(super) fn name(id: Id) -> String {
     format!("stage-{}", id.hex())
 }
 
@@ -29,6 +30,10 @@ impl Controller {
     /// Publish one immutable private input before populating the group.
     /// Its claim must cover the file plus the largest retained excerpt.
     pub fn stage(&self, attempt: Id, input: &[u8]) -> Result<()> {
+        self.stage_input(attempt, input).map(drop)
+    }
+
+    pub(super) fn stage_input(&self, attempt: Id, input: &[u8]) -> Result<File> {
         let mut db = self.db()?;
         let (deadline, job, limits) = self.owned(&db, attempt)?;
         self.valid(attempt, deadline, self.clock.now())?;
@@ -47,6 +52,19 @@ impl Controller {
                 .is_none_or(|n| n > reserve)
         {
             return Err(Error::Invalid);
+        }
+        let reading = self.measure(&db)?;
+        let tx = self.begin(&mut db)?;
+        if tx
+            .prepare("SELECT 1 FROM stage WHERE attempt=?")?
+            .exists([attempt.0])?
+        {
+            return Err(Error::Duplicate);
+        }
+        let (_, refusal) = reading.assess(&tx, self.clock.now(), Some(limits), true)?;
+        self.checked_commit(tx, "allocate", Some((attempt, deadline)), Some(&reading))?;
+        if let Some(error) = refusal {
+            return Err(error);
         }
         let mut file = File::from(
             linux::openat(
@@ -93,7 +111,14 @@ impl Controller {
             "INSERT INTO published VALUES(?,?,?)",
             (attempt.0, m.ctime(), m.ctime_nsec()),
         )?;
-        self.checked_commit(tx, "published", Some((attempt, deadline)), None)
+        Self::scratch_levels(&tx, attempt, limits, size, 1)?;
+        self.checked_commit(tx, "published", Some((attempt, deadline)), None)?;
+        // The consumer inherits only this read-only description. Its flock
+        // covers even a delayed launcher that outlives its controller.
+        let input = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        linux::flock(&input, linux::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| Error::Busy)?;
+        Ok(input)
     }
 
     /// Keep the complete stream digest and at most one private excerpt. This
@@ -101,7 +126,8 @@ impl Controller {
     pub fn retain(&self, output: Output) -> Result<()> {
         let mut db = self.db()?;
         let id = output.attempt;
-        let (_, job, limits) = self.owned(&db, id)?;
+        let (deadline, job, limits) = self.owned(&db, id)?;
+        self.valid(id, deadline, self.clock.now())?;
         let job = job.ok_or(Error::Group)?;
         if !self.inside(&job) || self.computer.populated(&job)? {
             return Err(Error::Running);
@@ -129,20 +155,40 @@ impl Controller {
         commit(tx, "retain")
     }
 
+    /// Explicitly discard a released diagnostic excerpt. The digest, original
+    /// lengths and all required records remain. SQLite can reuse those pages.
+    pub fn discard_excerpt(&self, attempt: Id) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = self.begin(&mut db)?;
+        if !tx
+            .prepare("SELECT 1 FROM diagnostic JOIN release USING(attempt) WHERE attempt=?")?
+            .exists([attempt.0])?
+        {
+            return Err(Error::Ownership);
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO discarded SELECT attempt,length(excerpt)
+            FROM diagnostic WHERE attempt=?",
+            [attempt.0],
+        )?;
+        commit(tx, "discard")
+    }
+
     /// One released attempt at a time. An unreleased claim has no final usage.
     pub fn usage(&self, attempt: Id) -> Result<Option<Usage>> {
         Ok(self
             .db()?
             .query_row(
-                "SELECT allocated, observed, length(excerpt), bytes, diagnostic.digest, suppressed
+                "SELECT allocated, observed, length(excerpt), bytes, diagnostic.digest, suppressed, discarded.retained
              FROM release LEFT JOIN stage USING(attempt) LEFT JOIN reclaimed USING(attempt)
-             LEFT JOIN diagnostic USING(attempt) WHERE attempt=?",
+             LEFT JOIN diagnostic USING(attempt) LEFT JOIN discarded USING(attempt) WHERE attempt=?",
                 [attempt.0],
                 |r| {
                     let staged = r.get::<_, Option<u64>>(0)?.unwrap_or(0);
                     let observed = r.get::<_, Option<bool>>(1)?.unwrap_or(true);
                     Ok(Usage {
                         staged,
+                        discarded: r.get(6)?,
                         reclaimed: observed.then_some(staged),
                         retained: r.get::<_, Option<u64>>(2)?.unwrap_or(0),
                         streamed: r.get(3)?,

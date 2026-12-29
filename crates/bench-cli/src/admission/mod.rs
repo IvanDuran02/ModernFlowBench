@@ -101,6 +101,7 @@ fn install(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("v2.sql"))?;
     db.execute_batch(include_str!("v3.sql"))?;
     db.execute_batch(include_str!("v4.sql"))?;
+    db.execute_batch(include_str!("v5.sql"))?;
     for table in [
         "pool",
         "policy",
@@ -114,7 +115,7 @@ fn install(db: &Connection) -> Result<()> {
         "published",
         "removing",
         "reclaimed",
-        "diagnostic",
+        "discarded",
     ] {
         for action in ["UPDATE", "DELETE"] {
             db.execute_batch(&format!(
@@ -216,7 +217,7 @@ fn connect(dir: &Path, computer: &Computer) -> Result<(Connection, String)> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let reference = Connection::open_in_memory()?;
     install(&reference)?;
-    if version != 4 || storage::schema(&db)? != storage::schema(&reference)? {
+    if version != 5 || storage::schema(&db)? != storage::schema(&reference)? {
         return Err(Error::Version);
     }
     let (machine, parent): (String, String) =
@@ -505,7 +506,8 @@ struct Reading {
 
 fn revision(db: &Connection) -> Result<i64> {
     Ok(db.query_row(
-        "SELECT sum(revision)+(SELECT count(*) FROM release) FROM pressure",
+        "SELECT sum(revision)+(SELECT count(*) FROM release)
+            +(SELECT count(*) FROM published)+(SELECT count(*) FROM removing) FROM pressure",
         [],
         |r| r.get(0),
     )?)
@@ -526,6 +528,34 @@ impl Controller {
             }
             used.insert(*number, self.computer.used(job)?);
         }
+        // Only a sealed, published allocation can earn disk credit. The
+        // revision invalidates this observation before removal can start.
+        let mut stages = db.prepare(
+            "SELECT number,attempt,allocated,device,inode,changed,nanos FROM active
+            JOIN stage USING(attempt) JOIN published USING(attempt)
+            WHERE attempt NOT IN (SELECT attempt FROM removing)",
+        )?;
+        let mut rows = stages.query([])?;
+        while let Some(r) = rows.next()? {
+            let id = Id(r.get(1)?);
+            let size: u64 = r.get(2)?;
+            let meta =
+                fs::symlink_metadata(self.dir.join(staging::name(id))).map_err(|_| Error::Busy)?;
+            if !meta.is_file()
+                || meta.nlink() != 1
+                || meta.blocks().checked_mul(512) != Some(size)
+                || meta.dev().to_string() != r.get::<_, String>(3)?
+                || meta.ino().to_string() != r.get::<_, String>(4)?
+                || (meta.ctime(), meta.ctime_nsec()) != (r.get(5)?, r.get(6)?)
+            {
+                return Err(Error::Ownership);
+            }
+            let usage = used.entry(r.get(0)?).or_default();
+            usage.scratch_bytes = size;
+            usage.files = 1;
+        }
+        drop(rows);
+        drop(stages);
         #[cfg(test)]
         tests::during_measure(self);
         let (free, total) = self.computer.available(&self.folder, &self.parent)?;
@@ -553,6 +583,31 @@ impl Controller {
         if job.is_none() || limits.scratch_bytes == 0 {
             return Err(Error::Invalid);
         }
+        let stage = tx
+            .query_row(
+                "SELECT allocated FROM stage WHERE attempt=?",
+                [attempt.0],
+                |r| r.get::<_, u64>(0),
+            )
+            .optional()?;
+        let bytes = bytes
+            .checked_add(stage.unwrap_or(0))
+            .ok_or(Error::Invalid)?;
+        let files = files
+            .checked_add(u64::from(stage.is_some()))
+            .ok_or(Error::Invalid)?;
+        let levels = Self::scratch_levels(&tx, attempt, limits, bytes, files)?;
+        commit(tx, "scratch")?;
+        Ok(levels)
+    }
+
+    fn scratch_levels(
+        tx: &Connection,
+        attempt: Id,
+        limits: Limits,
+        bytes: u64,
+        files: u64,
+    ) -> Result<[Pressure; 2]> {
         let mut levels = [Pressure::Normal; 2];
         for (index, (used, cap)) in [(bytes, limits.scratch_bytes), (files, limits.files)]
             .into_iter()
@@ -580,7 +635,6 @@ impl Controller {
                 (attempt.0, resource, level as u8, needed))?;
             levels[index] = level;
         }
-        commit(tx, "scratch")?;
         Ok(levels)
     }
 
@@ -715,6 +769,11 @@ impl Controller {
     ) -> Result<Levels> {
         let now = self.clock.now();
         self.valid(attempt, deadline, now)?;
+        if tx.prepare("SELECT 1 FROM stage WHERE attempt=? AND
+            (attempt NOT IN (SELECT attempt FROM published) OR attempt IN (SELECT attempt FROM removing))")?
+            .exists([attempt.0])? {
+            return Err(Error::Ownership);
+        }
         let (levels, refusal) = reading.assess(&tx, now, Some(l), true)?;
         if let Some(error) = refusal {
             self.checked_commit(tx, "pressure", None, Some(&reading))?;

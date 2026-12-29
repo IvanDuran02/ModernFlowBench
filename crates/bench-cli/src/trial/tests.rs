@@ -24,6 +24,7 @@ const WORKER: &[u8] = b"worker";
 
 thread_local! {
     pub(super) static OPENING_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    static ON_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static LAUNCHED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
@@ -204,6 +205,9 @@ impl Host for Fake {
                 (fake.0.work)(&mut inside, &serde_json::from_str(&task).unwrap());
             }
         });
+        if let Some(action) = ON_OPEN.take() {
+            action();
+        }
         Ok(Box::new(FakeRoom {
             fake: self.clone(),
             stream,
@@ -1155,6 +1159,25 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
         cancel.store(false, Ordering::Relaxed);
     }
     assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+
+    // Cancellation during open stops the sandbox before another consent
+    // check. Waiting for the later check would report revocation instead.
+    let account = Arc::new(Account::new(1, 1));
+    let fake = Fake::new(|_, _| panic!("cancelled worker started"));
+    let mut runner = fake.create_for(&plan, &account).unwrap();
+    let turn = runner.turn().unwrap().unwrap();
+    let mut script = unused;
+    let approval = account.inference(&turn, &mut script).unwrap();
+    let (signal, login) = (cancel.clone(), account.clone());
+    ON_OPEN.set(Some(Box::new(move || {
+        signal.store(true, Ordering::Relaxed);
+        login.broker.sign_out().unwrap();
+    })));
+    let trial = runner.run(turn, Some(approval), &cancel).unwrap();
+    assert_eq!(trial.report().end, End::NotStarted);
+    assert_eq!(trial.report().detail.as_deref(), Some("cancelled"));
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 0);
+    assert_eq!(account.broker.calls(), Ok(0));
 }
 
 /// A read can end in EOF after the last poll. Cancellation can also

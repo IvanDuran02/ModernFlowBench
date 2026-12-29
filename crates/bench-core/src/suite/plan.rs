@@ -264,7 +264,7 @@ pub struct GeneratedDirs {
 }
 
 impl GeneratedDirs {
-    fn for_suite(suite: &Suite) -> Self {
+    fn for_suite(suite: &Suite, detailed: bool) -> Self {
         let names = [
             ".cache",
             ".dart_tool",
@@ -282,6 +282,24 @@ impl GeneratedDirs {
             names: names.map(String::from).into(),
             source_dirs: BTreeSet::new(),
         };
+        if detailed {
+            policy.names.extend(
+                [
+                    ".git",
+                    ".gradle",
+                    ".hypothesis",
+                    ".next",
+                    ".nox",
+                    ".nuxt",
+                    ".parcel-cache",
+                    ".ruff_cache",
+                    ".svelte-kit",
+                    ".tox",
+                    ".turbo",
+                ]
+                .map(String::from),
+            );
+        }
         // Use the complete project, even for files that no arm will see.
         // Reserve each matching directory on the path. Other caches,
         // including tests/__pycache__ under a protected tests/, are output.
@@ -299,7 +317,13 @@ impl GeneratedDirs {
         policy
     }
 
-    fn named(&self, dir: &str) -> bool {
+    // Both generations of locked-plan-2 have an exact list. Use .git to
+    // select which one to rebuild, then check the entire plan digest.
+    pub(super) fn detailed(&self) -> bool {
+        self.names.contains(".git")
+    }
+
+    pub(super) fn named(&self, dir: &str) -> bool {
         let name = dir.rsplit('/').next().unwrap_or_default();
         self.names.contains(name)
     }
@@ -346,7 +370,7 @@ impl Suite {
         request: Request,
         driver: &mut dyn Driver,
     ) -> Result<Draft> {
-        self.propose_as(components, request, driver, Format::Current)
+        self.propose_as(components, request, driver, Format::Current, true)
     }
 
     fn propose_as(
@@ -355,6 +379,7 @@ impl Suite {
         request: Request,
         driver: &mut dyn Driver,
         format: Format,
+        detailed: bool,
     ) -> Result<Draft> {
         let identity = &self.env.identity;
         let mut session = Session::new(driver, identity, vec![], Objects::default())?;
@@ -410,7 +435,7 @@ impl Suite {
             format,
             generated_dirs: match format {
                 Format::Legacy => None,
-                Format::Current => Some(GeneratedDirs::for_suite(self)),
+                Format::Current => Some(GeneratedDirs::for_suite(self, detailed)),
             },
             suite_digest: self.digest().into(),
             components: components.document.clone(),
@@ -645,7 +670,17 @@ impl Index {
             stamp,
             ..self.request.clone()
         };
-        suite.propose_as(components.as_bytes(), request, driver, self.format)
+        let detailed = self
+            .generated_dirs
+            .as_ref()
+            .is_some_and(GeneratedDirs::detailed);
+        suite.propose_as(
+            components.as_bytes(),
+            request,
+            driver,
+            self.format,
+            detailed,
+        )
     }
 }
 
@@ -653,6 +688,22 @@ impl Index {
 /// pins the exact policy, manifest inputs and preflight of that build.
 #[cfg(test)]
 pub(super) fn legacy_plan() -> Locked {
+    old_example(
+        Format::Legacy,
+        "a8bb9f98f5605a093584ee8a5623777d11422849b4209225dea26611b9c5347f",
+    )
+}
+
+#[cfg(test)]
+pub(super) fn totals_plan() -> Locked {
+    old_example(
+        Format::Current,
+        "dfc9d25e9d5095289e3b1d1ea0a5fdc00124732e19fc06a36a87530a83cf64ef",
+    )
+}
+
+#[cfg(test)]
+fn old_example(format: Format, digest: &str) -> Locked {
     use super::fixture::{Fixture, Parcel, request};
     let fixture = Fixture::load();
     let mut request = request();
@@ -660,9 +711,8 @@ pub(super) fn legacy_plan() -> Locked {
     let suite = fixture.suite(&mut Parcel).unwrap();
     let components = fixture.0["components"].to_string();
     let draft = suite
-        .propose_as(components.as_bytes(), request, &mut Parcel, Format::Legacy)
+        .propose_as(components.as_bytes(), request, &mut Parcel, format, false)
         .unwrap();
-    let digest = "a8bb9f98f5605a093584ee8a5623777d11422849b4209225dea26611b9c5347f";
     let objects = draft.lock(digest).unwrap().objects();
     Locked::reopen(digest, |id| Some(objects.get(id)?.to_vec())).unwrap()
 }

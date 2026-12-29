@@ -5,7 +5,7 @@ use super::{
     File, Patch, Refusal, Result, Tree,
     case::leak,
     inventory::digest,
-    plan::{Locked, folders},
+    plan::{GeneratedDirs, Locked, folders},
     records::{Namespace, Objects, Sha, Stamp, fetch, field},
     strict,
     tree::{collides, entry},
@@ -17,13 +17,17 @@ use std::collections::BTreeMap;
 /// Requests for inference in one trial, so that its record always fits.
 pub const MAX_OPERATIONS: usize = 10_000;
 
+mod output;
+
 /// Directory entries excluded from an edit by the plan. Count each name
 /// once, including a symbolic link's own length, never its destination.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Omitted {
     pub files: u64,
     pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folders: Option<output::Folders>,
 }
 
 impl Omitted {
@@ -192,7 +196,7 @@ impl Report {
     /// plans could reserve generated directories.
     #[must_use]
     pub fn omitted_reason(&self) -> Option<&'static str> {
-        match (self.omitted, self.end) {
+        match (&self.omitted, self.end) {
             (Some(_), _) => None,
             (None, End::Collected) => Some("legacy_plan"),
             (None, _) => Some("no_capture"),
@@ -499,7 +503,7 @@ impl Run {
         let format = TrialFormat::Current {
             paused_ms: report.paused_ms,
             pause_reason: report.pause_reason().map(str::to_owned),
-            omitted: report.omitted,
+            omitted: report.omitted.clone(),
             omitted_reason: if include_reason {
                 report.omitted_reason().map(str::to_owned)
             } else {
@@ -522,10 +526,11 @@ impl Run {
             return Err(Refusal::Format("trial"));
         }
         if report.omitted.is_some() != (filtered && report.end == End::Collected)
-            || report.omitted.is_some_and(|n| {
+            || report.omitted.as_ref().is_some_and(|n| {
                 n.files > Omitted::MAX_ENTRIES as u64
                     || n.bytes > strict::SAFE
                     || (n.files == 0 && n.bytes != 0)
+                    || !plan.generated_dirs().is_some_and(|p| n.consistent(p))
             })
         {
             return Err(Refusal::Format("report"));
@@ -662,11 +667,11 @@ impl Run {
             }
             None => None,
         };
-        let (paused_ms, omitted) = match seen.format {
+        let (paused_ms, omitted) = match &seen.format {
             TrialFormat::Legacy => (None, None),
             TrialFormat::Current {
                 paused_ms, omitted, ..
-            } => (paused_ms, omitted),
+            } => (*paused_ms, omitted.clone()),
         };
         let report = Report {
             attempt: seen.attempt,

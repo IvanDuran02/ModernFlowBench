@@ -38,6 +38,7 @@
 //!     Locked { draft }
 //! }
 //! ```
+pub mod activity;
 mod case;
 mod cell;
 mod driver;

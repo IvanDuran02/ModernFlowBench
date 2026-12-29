@@ -65,7 +65,11 @@ A positive pause total marks the time in the trial. The frozen attempt refers to
 
 An edit is the difference between the arm's starting files and the source left in `/work`. Empty folders and permissions other than the executable bit are no part of it.
 
-The [locked list of build folders](suite.md#reserve-build-folders) applies at every depth and in every arm. Inside them the coordinator counts entries using metadata only. It never opens a file for reading or follows a link. Only the totals survive. As with scratch space, the contents are unavailable for later inspection, including for grader markers. An unexpected file elsewhere stays in the edit, even if a build produced it or the worker added it to `.gitignore`.
+The [locked list of build folders](suite.md#reserve-build-folders) applies at every depth and in every arm. Inside them the coordinator counts entries using metadata only. It never opens a file for reading or follows a link. The private evidence keeps totals and a bounded folder summary. As with scratch space, the contents are unavailable for later inspection, including for grader markers. An unexpected file elsewhere stays in the edit, even if a build produced it or the worker added it to `.gitignore`.
+
+If the verifier cannot find a new source file, check `omitted.folders.paths` in the private trial. For example, `"src/build": {"files": 1, "bytes": 42}` means the whole directory was left out. If `omitted.folders.unlisted` is positive, more folders were skipped than the record can show. Put new source in a directory the plan keeps.
+
+Under the expanded policy a worker may use `git init`, `git add` and `git commit`. The coordinator drops a `.git` directory even in a subproject. Files alongside it still count, whether committed or not. Outside reserved directories a `.git` file can point elsewhere. The coordinator never follows it and refuses the capture because project files cannot have that name. The trial ends as `unusable`. Whether future workers start in a repository is open.
 
 The coordinator refuses a symbolic link in place of a build folder. If a tool hard-links a source file into a cache, the coordinator still reads and checks the bytes at the source path. It counts the cache name as output. The [verifier](grading.md#isolated-verifier) rebuilds from the complete snapshot with the source edit applied. It gets independent files. The scorer rejects a submitted patch under a reserved folder, including when it reopens a trial.
 
@@ -150,7 +154,10 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 | | `oom_kills` | How many processes of the sandbox the kernel killed for lack of memory. `null` if nobody counted them. |
 | | `operations` | Requests, in order, at most 10,000. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |
 | | `answer_digest`, `edit_digest` | The bytes of the answer and the `edit-1` or `edit-2` document. `null` if there is none. |
-| | `omitted.files`, `omitted.bytes` | Required for a collected edit under `locked-plan-2`. Count every non-directory entry once per name. Sum logical lengths in bytes, including holes in sparse files and each symbolic link's own text. Zero files means the coordinator checked and found no output. |
+| | `omitted.files`, `omitted.bytes` | Required for a collected edit under `locked-plan-2`. Count every non-directory entry once per name. Sum logical lengths in bytes, including holes in sparse files and each symbolic link's own text. An empty folder contributes zero files and zero bytes. |
+| | `omitted.folders.paths` | Up to 16 outermost `build`, `dist`, `node_modules`, `target` or `venv` directories, keyed by project-relative path. Keep the first in UTF-8 byte order. Each row counts `files` and `bytes` in the entire subtree, including nested output. |
+| | `omitted.folders.caches` | The same counts summed by name for all other reserved directories. Hundreds of `__pycache__` folders use one row and no path slots. |
+| | `omitted.folders.unlisted` | Number of outermost directories in neither map. This includes paths beyond the first 16 and paths the project cannot represent, such as names with control characters or invalid UTF-8, or paths over 2,048 bytes. Their files and bytes still count in the totals. |
 | | `omitted_reason` | In place of the counts, `no_capture` if there is no edit to inspect or `legacy_plan` if the plan captured the whole project. Absent when the counts are present. |
 | | `proof` | Why nothing runs any more. `emptied` if the control group was killed and is empty or gone, `absent` if the service manager does not know the service, `restarted` if the computer has started again since. |
 | | `protected`, `managed` | Changed paths of each kind. |
@@ -159,6 +166,8 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 | `edit-2` | `files` | As above, with at least one `link <sha256>` row. The digest names a separate object containing the exact UTF-8 target text. |
 
 Unchanged links have no row. Deleting a link or replacing it with a regular file still uses `edit-1` unless another row records link text. Existing edits keep their original bytes. Readers without link support cannot reopen linked suites. A reader that supports both revisions checks the row kinds, target bytes and resulting tree again on replay.
+
+The expanded list requires `omitted.folders` whenever there is a capture. Earlier `locked-plan-2` plans keep their original list and record only the two totals. Names come from the worker. Treat them as untrusted text and keep the summary as private as the edit. No path or folder count goes into public output.
 
 Earlier `trial-1` records lack both pause fields. They reopen without rewriting any object or digest. For an old measured duration, `Report::paused_ms` is `None` and `Report::pause_reason()` returns `Some("not_recorded")`. For a missing duration the same reasons apply as in `trial-2`. New trials in an old run use `trial-2`.
 
@@ -199,11 +208,15 @@ cargo test --locked -p modernflowbench --lib trial::lab -- --ignored
 
 ### Build output lab
 
-The [Parcel test](../crates/bench-cli/src/trial/pilot/output.rs) also needs Python's `venv` module and the [isolated verifier](grading.md#isolated-verifier). On Arch Linux the same rate edit earned `pass/verified` in all 21 cases below. Only `src/rates.def` entered the patch. Each grade reopened from the journal.
+The [Parcel test](../crates/bench-cli/src/trial/pilot/output.rs) also needs Git, Python's `venv` module and the [isolated verifier](grading.md#isolated-verifier). On Arch Linux the same rate edit earned `pass/verified` in all 26 cases below. Only `src/rates.def` entered the patch. Each grade reopened from the journal.
 
 | What the worker left | Omitted entries | Omitted bytes on this host |
 | --- | ---: | ---: |
 | Clean | 0 | 0 |
+| Real Git commit at the root or under `src/` | 41 or 27 | 30,291 or 28,470 |
+| A link at `.tox/py314/lib64` | 1 | 3 |
+| One-byte files in `.ruff_cache/` | 300 | 300 |
+| One byte each under `.nox`, `.hypothesis`, `.gradle`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo` and `.parcel-cache` | 8 | 8 |
 | GCC executable in `build/` | 1 | 16,360 |
 | `node_modules/.bin/tool` link at the root or under `packages/a/`, protected `tests/e2e/` or tracked `tools/build/` | 1 each | 11 each |
 | Python `.venv/` or `venv/` including the `lib64` link | 11 each | 14,571 or 14,560 |
@@ -217,7 +230,9 @@ The [Parcel test](../crates/bench-cli/src/trial/pilot/output.rs) also needs Pyth
 | Hard link to the edited rates in `dist/` | 1 | 42 |
 | Planted `build/trap.h` | 1 | 26 |
 
-Giving GCC the planted header directly broke the build. Outside the policy, a link and a file one byte above 16 MiB each gave `fail/abandoned`. The verifier refused 300 unexpected source files with `invalid/grader`.
+Three more cases moved the rate table into a new include file and left 300 one-byte Python caches. `src/tables/rates.def` passed. With `src/build/rates.def` or `src/dist/rates.def`, the private record named the missing directory and counted one file of 42 bytes there. Both gave `fail/build_break`. The caches shared a separate row.
+
+A `.git` file gave `fail/abandoned`. Giving GCC the planted header directly broke the build. Outside the policy, a link and a file one byte above 16 MiB each gave `fail/abandoned`. The verifier refused 300 unexpected source files with `invalid/grader`.
 
 ```sh
 cargo test --locked --release -p modernflowbench --lib trial::pilot::output -- --ignored --nocapture --test-threads=1

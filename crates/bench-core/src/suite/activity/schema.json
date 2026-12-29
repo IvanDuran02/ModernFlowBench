@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Private activity evidence and classification rules",
+  "oneOf": [{"$ref":"#/$defs/activity"},{"$ref":"#/$defs/rules"}],
+  "$defs": {
+    "uint": {"type":"integer","minimum":0,"maximum":9007199254740991},
+    "optional": {"oneOf":[{"type":"null"},{"$ref":"#/$defs/uint"}]},
+    "sha": {"type":"string","pattern":"^[0-9a-f]{64}$","maxLength":64},
+    "rules": {
+      "type":"object","additionalProperties":false,"required":["format","checks","other_tools"],
+      "properties":{
+        "format":{"const":"activity-rules-1"},
+        "checks":{"$ref":"#/$defs/labels"},
+        "other_tools":{"$ref":"#/$defs/labels"}
+      }
+    },
+    "labels":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","pattern":"^[a-z0-9_ -]+$"}},
+    "program":{"enum":[null,"cargo build","cargo check","cargo clippy","cargo test","go build","go test","go vet",
+      "mypy","npm run build","npm run lint","npm test","pytest","python -m pytest","python -m unittest",
+      "python3 -m pytest","python3 -m unittest","ruff check","tsc","apply_patch","cat","find","git add",
+      "git commit","git diff","git status","grep","ls","rg","sed"]},
+    "reading":{
+      "type":"object","additionalProperties":false,"required":["value","reason"],
+      "properties":{"value":true,"reason":true}
+    },
+    "counter":{
+      "$ref":"#/$defs/reading",
+      "oneOf":[
+        {"properties":{"value":{"$ref":"#/$defs/uint"},"reason":{"type":"null"}}},
+        {"properties":{"value":{"type":"null"},"reason":{"enum":["limit","unavailable"]}}}
+      ]
+    },
+    "intervals":{
+      "type":"array","maxItems":10000,
+      "items":{"type":"array","minItems":2,"maxItems":2,"items":{"$ref":"#/$defs/uint"}}
+    },
+    "observed":{
+      "type":"object","additionalProperties":false,
+      "required":["duration_ms","pauses","provider_limit","model","between_calls","cutoff_ms","file_states","cpu_ms","peak_memory_bytes"],
+      "properties":{
+        "duration_ms":{"$ref":"#/$defs/uint"},
+        "pauses":{"$ref":"#/$defs/intervals"},
+        "provider_limit":{"$ref":"#/$defs/intervals"},
+        "model":{"$ref":"#/$defs/intervals"},
+        "between_calls":{"$ref":"#/$defs/intervals"},
+        "cutoff_ms":{"$ref":"#/$defs/optional"},
+        "file_states":{"type":"array","maxItems":10000,"items":{
+          "type":"array","minItems":2,"maxItems":2,"prefixItems":[{"$ref":"#/$defs/uint"},{"$ref":"#/$defs/counter"}]}},
+        "cpu_ms":{"$ref":"#/$defs/counter"},
+        "peak_memory_bytes":{"$ref":"#/$defs/counter"}
+      }
+    },
+    "command":{
+      "type":"object","additionalProperties":false,
+      "required":["start_ms","end_ms","programs","group","invocation","status","start_state","end_state"],
+      "properties":{
+        "start_ms":{"$ref":"#/$defs/uint"},
+        "end_ms":{"$ref":"#/$defs/uint"},
+        "programs":{"type":"array","minItems":1,"maxItems":16,"items":{"$ref":"#/$defs/program"}},
+        "group":{"enum":["checks","mixed","other_tools","unknown"]},
+        "invocation":{"type":"integer","minimum":1,"maximum":4096},
+        "status":{"enum":["passed","failed","unfinished"]},
+        "start_state":{"$ref":"#/$defs/optional"},
+        "end_state":{"$ref":"#/$defs/optional"}
+      }
+    },
+    "report":{
+      "type":"object","additionalProperties":false,"required":["commands","final_state"],
+      "properties":{
+        "commands":{"type":"array","maxItems":4096,"items":{"$ref":"#/$defs/command"}},
+        "final_state":{"$ref":"#/$defs/optional"}
+      }
+    },
+    "activity":{
+      "type":"object","additionalProperties":false,
+      "required":["format","attempt_digest","activity_rules_digest","observed","reported"],
+      "properties":{
+        "format":{"const":"activity-1"},
+        "attempt_digest":{"$ref":"#/$defs/sha"},
+        "activity_rules_digest":{"$ref":"#/$defs/sha"},
+        "observed":{"$ref":"#/$defs/reading","oneOf":[
+          {"properties":{"value":{"$ref":"#/$defs/observed"},"reason":{"type":"null"}}},
+          {"properties":{"value":{"type":"null"},"reason":{"enum":["coordinator_lost","not_applicable"]}}}
+        ]},
+        "reported":{"$ref":"#/$defs/reading","oneOf":[
+          {"properties":{"value":{"$ref":"#/$defs/report"},"reason":{"type":"null"}}},
+          {"properties":{"value":{"type":"null"},"reason":{"enum":["coordinator_lost","not_applicable","not_reported","invalid_report","missing_end","limit"]}}}
+        ]}
+      }
+    }
+  }
+}

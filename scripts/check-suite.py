@@ -237,7 +237,9 @@ def derive(fixture, request):
     unknown += [f"expected.{part}" for part in ("model_id", "model_release", "harness_id", "harness_version", "effort")
                 if identity[part] is None]
     # No original file, control or protected rule names an output directory.
-    generated = dict(names=[".cache", ".dart_tool", ".mypy_cache", ".pytest_cache", ".venv",
+    generated = dict(names=[".cache", ".dart_tool", ".git", ".gradle", ".hypothesis", ".mypy_cache",
+                            ".next", ".nox", ".nuxt", ".parcel-cache", ".pytest_cache", ".ruff_cache",
+                            ".svelte-kit", ".tox", ".turbo", ".venv",
                             "__pycache__", "build", "dist", "node_modules", "target", "venv"], source_dirs=[])
     index = objects.keep(dict(format="locked-plan-2", suite_digest=suite, components=fixture["components"],
                               request=request, calls=calls, generated_dirs=generated))
@@ -320,8 +322,11 @@ def derive_run(fixture, plan, plan_objects, setup):
         else:
             assert 0 <= row["paused_ms"] <= row["duration_ms"]
         # The first worker left a four-byte object and an eleven-byte link.
-        lengths = [4, 11] if not trials else []
-        totals = dict(files=len(lengths), bytes=sum(lengths))
+        paths = {"src/build": dict(files=1, bytes=4)} if not trials else {}
+        caches = {".tox": dict(files=1, bytes=11)} if not trials else {}
+        rows = [*paths.values(), *caches.values()]
+        totals = dict(files=sum(r["files"] for r in rows), bytes=sum(r["bytes"] for r in rows),
+                      folders=dict(paths=paths, caches=caches, unlisted=0))
         omitted = {"omitted": totals} if edit_digest else {"omitted_reason": "no_capture"}
         evidence = found.keep(dict(
             format="trial-2", setup_digest=root, attempt=row["attempt"], cell=record["schedule"].index(cell),
@@ -548,6 +553,11 @@ del samples["trial-1"]["paused_ms"], samples["trial-1"]["pause_reason"], samples
 early = dict(samples["trial-2"])
 del early["omitted"]
 private.validate(early)
+private.validate(dict(early, omitted=dict(files=2, bytes=15)))
+previous = deepcopy(samples["locked-plan-2"])
+previous["generated_dirs"]["names"] = [".cache", ".dart_tool", ".mypy_cache", ".pytest_cache", ".venv",
+                                       "__pycache__", "build", "dist", "node_modules", "target", "venv"]
+private.validate(previous)
 private.validate(dict(early, omitted_reason="legacy_plan"))
 private.validate(samples["trial-1"])
 samples["isolated-grade-evidence-1"] = dict(samples["grade-evidence-1"], format="isolated-grade-evidence-1")
@@ -661,6 +671,14 @@ invalid = {
         lambda d: d["omitted"].update(files=0), lambda d: d["omitted"].update(bytes=-1),
         lambda d: d["omitted"].update(files=-1), lambda d: d["omitted"].update(files=100001),
         lambda d: d["omitted"].update(paths=[]),
+        *(lambda d, change=change: change(d["omitted"]["folders"]) for change in [
+            lambda f: f.pop("unlisted"), lambda f: f.update(unlisted=-1),
+            lambda f: f.update(paths={f"{i}/build": dict(files=1, bytes=1) for i in range(17)}),
+            lambda f: f.update(caches={"build": dict(files=1, bytes=0)}),
+            lambda f: f.update(paths={"build": dict(files=0, bytes=1)}),
+            lambda f: f.update(paths={"build": dict(files=1, bytes=1, extra=True)}),
+            *(lambda f, p=p: f.update(paths={p: dict(files=1, bytes=0)})
+              for p in ["../dist", "dir/target/file", "dir/venv\n", ".git", "node_modules.bak"]) ]),
         lambda d: d.update(**empty, end="interrupted"),
         lambda d: d.pop("paused_ms"), lambda d: d.pop("pause_reason"), lambda d: d.update(paused_ms=-1),
         lambda d: d.update(paused_ms=None), lambda d: d.update(pause_reason="coordinator_lost"),

@@ -1,4 +1,4 @@
-//! Reproduce issue 17 with the real worker sandbox and the Parcel compiler.
+//! Reproduce issues 17 and 49 with the real worker sandbox and the Parcel compiler.
 use super::*;
 use crate::broker::tests::Scratch;
 use modernflowbench_core::suite::{File as Source, Observation};
@@ -18,6 +18,32 @@ roots = {"link": ".", "nested link": "packages/a", "test link": "tests/e2e",
          "tracked link": "tools/build"}
 if case == "clean":
     pass
+elif case in ("tables", "build", "dist"):
+    rates = Path("src/rates.def")
+    put(f"src/{case}/rates.def", rates.read_bytes())
+    rates.write_text(f'#include "{case}/rates.def"\n')
+    for i in range(300):
+        put(f"pkg/{i}/__pycache__/tool.pyc", b"x")
+elif case in ("git", "nested git"):
+    def git(*args):
+        cwd = "." if case == "git" else "src"
+        subprocess.run(["git", *args], cwd=cwd, check=True, stdout=subprocess.DEVNULL)
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=Worker", "-c", "user.email=worker@example.invalid", "commit", "-qm", "rates")
+    git("rev-parse", "--verify", "HEAD")
+elif case == "git file":
+    put(".git", b"gitdir: ../external\n")
+elif case == "tox":
+    env = Path(".tox/py314")
+    env.mkdir(parents=True)
+    (env / "lib64").symlink_to("lib")
+elif case == "ruff":
+    for i in range(300):
+        put(f".ruff_cache/{i}", b"x")
+elif case == "tools":
+    for name in ".nox .hypothesis .gradle .next .nuxt .svelte-kit .turbo .parcel-cache".split():
+        put(f"pkg/{name}/output", b"x")
 elif case == "binary":
     os.mkdir("build")
     subprocess.run(["gcc", "-std=c23", "src/parcel.c", "-o", "build/parcel"], check=True)
@@ -62,7 +88,7 @@ send(answer="done")
 "##;
 
 #[test]
-#[ignore = "dedicated Linux lab with systemd, Bubblewrap, Python venv and GCC"]
+#[ignore = "dedicated Linux lab with systemd, Bubblewrap, Git, Python venv and GCC"]
 fn build_output_does_not_change_a_verified_grade() {
     let mut fixture = Fixture::load().without_material_gaps();
     fixture.0["project"]["tests/test_rates.py"] = json!("assert 2 + 2 == 4\n");
@@ -78,7 +104,7 @@ fn build_output_does_not_change_a_verified_grade() {
     ));
     let mut driver = Verifier::new(Recipe::Parcel).unwrap();
     let mut config = request();
-    config.config.repetitions = 8;
+    config.config.repetitions = 11;
     config.config.timeout_seconds = 15;
     config.portable = false;
     let draft = fixture.propose(config, &mut driver).unwrap();
@@ -108,6 +134,15 @@ fn build_output_does_not_change_a_verified_grade() {
 
     let cases = [
         "clean",
+        "tables",
+        "build",
+        "dist",
+        "git",
+        "nested git",
+        "git file",
+        "tox",
+        "ruff",
+        "tools",
         "binary",
         "link",
         ".venv",
@@ -146,7 +181,7 @@ fn build_output_does_not_change_a_verified_grade() {
         let trial = runner.run(turn, Some(inference), &never()).unwrap();
         let report = trial.report();
         assert_eq!(report.answer.as_deref(), Some("done"), "{case}: {report:?}");
-        if matches!(case, "source link" | "source size") {
+        if matches!(case, "source link" | "source size" | "git file") {
             assert_eq!(report.end, End::Unusable);
             assert!(trial.capture().is_none());
             assert!(report.omitted.is_none());
@@ -155,9 +190,31 @@ fn build_output_does_not_change_a_verified_grade() {
         }
         assert_eq!(report.end, End::Collected, "{case}: {report:?}");
         assert_eq!(report.omitted_reason(), None);
-        let omitted = report.omitted.unwrap();
+        let omitted = report.omitted.as_ref().unwrap();
         let counts = (omitted.files, omitted.bytes);
+        let folders = omitted.folders.as_ref().unwrap();
+        assert_eq!(folders.unlisted, 0);
         match case {
+            "tables" | "build" | "dist" => {
+                let cache = &folders.caches["__pycache__"];
+                assert_eq!((cache.files, cache.bytes), (300, 300));
+                if case == "tables" {
+                    assert_eq!(counts, (300, 300));
+                    assert!(folders.paths.is_empty());
+                } else {
+                    assert_eq!(counts, (301, 342));
+                    let root = &folders.paths[&format!("src/{case}")];
+                    assert_eq!((root.files, root.bytes), (1, 42));
+                }
+            }
+            "git" | "nested git" => {
+                let git = &folders.caches[".git"];
+                assert!(git.files > 0 && git.bytes > 0);
+                assert_eq!(counts, (git.files, git.bytes));
+            }
+            "ruff" => assert_eq!(counts, (300, 300)),
+            "tox" => assert_eq!(counts, (1, 3)),
+            "tools" => assert_eq!(counts, (8, 8)),
             "clean" | "source count" => assert_eq!(counts, (0, 0)),
             "binary" => assert!(counts.0 == 1 && counts.1 > 0),
             "link" | "nested link" | "test link" | "tracked link" => assert_eq!(counts, (1, 11)),
@@ -184,7 +241,14 @@ fn build_output_does_not_change_a_verified_grade() {
         }
         eprintln!("{case}: {} files, {} bytes omitted", counts.0, counts.1);
         let patch = trial.edit().unwrap().patch();
-        if case == "source count" {
+        if case == "tables" {
+            assert_eq!(
+                patch.paths().collect::<Vec<_>>(),
+                ["src/rates.def", "src/tables/rates.def"]
+            );
+        } else if matches!(case, "build" | "dist") {
+            assert_eq!(patch.paths().collect::<Vec<_>>(), ["src/rates.def"]);
+        } else if case == "source count" {
             assert_eq!(patch.paths().count(), 301);
         } else {
             assert_eq!(
@@ -206,8 +270,9 @@ fn build_output_does_not_change_a_verified_grade() {
         let grade = checked.grade(receipt).unwrap().unwrap();
         let outcome = &grade.record()["outcome"];
         let expected = match case {
-            "source link" | "source size" => ("fail", "abandoned"),
+            "source link" | "source size" | "git file" => ("fail", "abandoned"),
             "source count" => ("invalid", "grader"),
+            "build" | "dist" => ("fail", "build_break"),
             _ => {
                 check_grade(&grade, cell);
                 ("pass", "verified")

@@ -52,6 +52,8 @@ pub(super) struct Pooled {
     pool: PathBuf,
     identity: Id,
     slot: RefCell<Option<Slot>>,
+    #[cfg(test)]
+    machine: Option<tests::Machine>,
 }
 
 struct Slot {
@@ -80,6 +82,8 @@ impl Pooled {
             pool: pool.into(),
             identity: admission::identity(pool, volume)?,
             slot: RefCell::default(),
+            #[cfg(test)]
+            machine: None,
         }))
     }
 
@@ -93,8 +97,29 @@ impl Pooled {
         Ok(())
     }
 
+    fn controller(&self) -> Result<Controller> {
+        #[cfg(test)]
+        if let Some(machine) = &self.machine {
+            return Ok(machine.owner.take().unwrap());
+        }
+        Ok(fresh(|| Controller::open(&self.pool))?)
+    }
+
+    fn launch(
+        &self,
+        spec: &Spec<'_>,
+        pin: File,
+        group: &str,
+    ) -> Result<(Box<dyn Room>, File, u64)> {
+        #[cfg(test)]
+        if let Some(machine) = &self.machine {
+            return machine.launch(&self.pool, spec);
+        }
+        Systemd::launch(spec, Some((pin, group)))
+    }
+
     pub(super) fn reserve(&self, turn: &Turn, limits: &Limits, seconds: u64) -> Result<()> {
-        let owner = fresh(|| Controller::open(&self.pool))?;
+        let owner = self.controller()?;
         let attempt = Id::bind(("trial", &*turn.attempt));
         let group = owner.job(self.identity, &service(&turn.attempt))?;
         let deadline = seconds
@@ -191,7 +216,7 @@ impl Host for Pooled {
         let (owner, id) = (&slot.owner, slot.attempt);
         let pin = fresh(|| owner.stage_input(id, &id.0))?;
         owner.prepare_job(id, &slot.group)?;
-        let (room, worker, bytes) = Systemd::launch(spec, Some((pin, &slot.group)))?;
+        let (room, worker, bytes) = self.launch(spec, pin, &slot.group)?;
         start(owner, id, spec, worker, bytes)?;
         Ok(room)
     }
@@ -210,17 +235,43 @@ fn start(owner: &Controller, id: Id, spec: &Spec<'_>, worker: File, bytes: u64) 
 mod tests {
     use super::*;
 
+    use std::cell::Cell;
+
+    // Replace only the host readings and the systemd sandbox. The test
+    // goes through the same Pooled::reserve and Host::open as the runner.
+    pub(super) struct Machine {
+        pub(super) owner: Cell<Option<Controller>>,
+        fake: super::super::tests::Fake,
+        worker: File,
+    }
+
+    impl Machine {
+        pub(super) fn launch(
+            &self,
+            dir: &Path,
+            spec: &Spec<'_>,
+        ) -> Result<(Box<dyn Room>, File, u64)> {
+            admission::tests::populate(dir, spec.name);
+            Ok((self.fake.open(spec)?, self.worker.try_clone()?, 45))
+        }
+    }
+
     #[test]
     fn pooled_start_frees_the_worker_copy_and_respects_the_group_limit() {
         use rustix::fs::{MemfdFlags, memfd_create};
         use std::os::unix::fs::MetadataExt;
-        let (dir, owner, id) = admission::tests::waiting_trial();
+        let (dir, owner, identity) = admission::tests::waiting_trial();
         let plan = modernflowbench_core::suite::fixture::locked();
+        let fake = super::super::tests::Fake::new(|_, _| unreachable!());
+        let runner = fake.create(&plan).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let mut limits = super::super::tests::setup().limits;
+        limits.memory_bytes = 100;
         let spec = Spec {
-            name: "one",
-            worker: b"adapter",
-            start: plan.start(&plan.schedule()[0].arm_id).unwrap(),
-            limits: &super::super::tests::setup().limits,
+            name: &service(&turn.attempt),
+            worker: b"worker",
+            start: plan.start(&turn.place.arm_id).unwrap(),
+            limits: &limits,
             memory: 60,
             seconds: 10,
         };
@@ -228,8 +279,22 @@ mod tests {
         worker.write_all(spec.worker).unwrap();
         let shell = worker.try_clone().unwrap();
         assert!(shell.metadata().unwrap().blocks() > 0);
-        start(&owner, id, &spec, worker, 45).unwrap();
+        let pool = Pooled {
+            dir: dir.0.clone(),
+            pool: dir.0.clone(),
+            identity,
+            slot: RefCell::default(),
+            machine: Some(Machine {
+                owner: Cell::new(Some(owner)),
+                fake,
+                worker,
+            }),
+        };
+        pool.reserve(&turn, &limits, 60).unwrap();
+        let room = pool.open(&spec).unwrap();
+        room.stop(None).unwrap();
         assert_eq!(shell.metadata().unwrap().blocks(), 0);
+        let id = Id::bind(("trial", &*turn.attempt));
         let db = crate::broker::storage::connect(&dir.0.join("pool.sqlite3")).unwrap();
         let credit: u64 = db
             .query_row(

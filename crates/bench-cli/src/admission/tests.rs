@@ -72,50 +72,49 @@ fn waiting(a: &Controller, id: Id) {
 // Publish the peer's file credit just after the first refusal at each
 // launch step. A retry must take a new measurement to see it.
 thread_local! {
-    static WRITING: Cell<Option<(std::rc::Rc<Controller>, Id)>> = const { Cell::new(None) };
+    static WRITING: Cell<Option<(Controller, u8)>> = const { Cell::new(None) };
 }
 
 pub(crate) fn waiting_trial() -> (Scratch, Controller, Id) {
     let dir = files();
     let mut p = policy();
     p.ceilings = all(160);
+    p.ceilings.cpu_millis = 2000;
+    p.ceilings.scratch_bytes = 256 << 20;
     initialize(&dir.0, &p, &fake(&dir.0)).unwrap();
     group(&dir.0, "memory.max", "175"); // claims of 100 + 3 × 20 and a margin of 15
-    let owner = open(&dir.0);
-    let peer = std::rc::Rc::new(open(&dir.0));
+    let controller = || {
+        let mut machine = fake(&dir.0);
+        machine.disk = Some((512 << 20, 1000));
+        Controller::on(&dir.0, machine).unwrap()
+    };
+    let owner = controller();
+    let peer = controller();
     for n in 2..=4 {
         let mut c = memory_job(&dir.0, n);
         c.limits.ram_bytes = 20;
+        c.deadline_boot_ms = crate::broker::boot_ms() + 60_000;
         peer.reserve(&c).unwrap();
         peer.prepare(c.attempt, &format!("{PARENT}/peer-{n}"))
             .unwrap();
-        for (file, value) in [
-            ("cgroup.events", "populated 1"),
-            ("memory.stat", "active_anon 0\ninactive_anon 0"),
-            ("pids.current", "1"),
-        ] {
-            group(&dir.0, &format!("peer-{n}/{file}"), value);
-        }
+        populate(&dir.0, &format!("peer-{n}"));
     }
-    let copying = |n, used| {
-        group(&dir.0, "memory.current", used);
-        assert!(
-            WRITING
-                .replace(Some((peer.clone(), Id::of(&[n]))))
-                .is_none()
-        );
-    };
-    let c = claim(&dir.0, 1, 100);
-    copying(2, "10");
-    owner.reserve_job(&c).unwrap();
-    copying(3, "20");
-    owner.prepare_job(c.attempt, JOB).unwrap();
-    group(&dir.0, "one/cgroup.events", "populated 1");
-    // At start another 10 is still being written and the launcher must
-    // record its own 40 before checking the remaining capacity.
-    copying(4, "70");
-    (dir, owner, c.attempt)
+    let pool = instance(&owner.db().unwrap()).unwrap();
+    group(&dir.0, "memory.current", "10");
+    WRITING.set(Some((peer, 2)));
+    (dir, owner, pool)
 }
+
+pub(crate) fn populate(dir: &Path, name: &str) {
+    group(dir, &format!("{name}/cgroup.events"), "populated 1");
+    group(
+        dir,
+        &format!("{name}/memory.stat"),
+        "active_anon 0\ninactive_anon 0",
+    );
+    group(dir, &format!("{name}/pids.current"), "1");
+}
+
 fn all(n: u64) -> Limits {
     Limits {
         cpu_millis: n,
@@ -589,11 +588,21 @@ pub fn during_measure(owner: &Controller) {
     }
 }
 pub fn interrupt(step: &str, after: bool) {
-    if after
-        && step == "pressure"
-        && let Some((peer, id)) = WRITING.take()
-    {
-        peer.record_files(id, 10, 10).unwrap();
+    if after && let Some((peer, mut n)) = WRITING.take() {
+        match (step, n) {
+            ("pressure", _) => {
+                peer.record_files(Id::of(&[n]), 10, 10).unwrap();
+                n += 1;
+            }
+            // Begin another copy just before prepare, then again before
+            // start. The last reading includes the launcher's own 40.
+            ("published", 3) => group(&peer.dir, "memory.current", "20"),
+            ("prepare", 4) => group(&peer.dir, "memory.current", "70"),
+            _ => (),
+        }
+        if n <= 4 {
+            WRITING.set(Some((peer, n)));
+        }
     }
     // All four databases must be staged before anyone can publish.
     if step == "create"

@@ -20,6 +20,10 @@ SHARDS = range(1, 7)
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
 CASES = [
+    ("cli", "trial/pooled.rs", "owner.reserve_job(", "owner.reserve(",
+     "pooled_start_frees_the_worker_copy_and_respects_the_group_limit"),
+    ("cli", "trial/pooled.rs", "owner.prepare_job(", "owner.prepare(",
+     "pooled_start_frees_the_worker_copy_and_respects_the_group_limit"),
     ("cli", "broker/storage.rs", "db.busy_handler(retry)?;", "",
      "pool_connections_use_bounded_short_lock_retries"),
     ("cli", "admission/mod.rs", "previous >= 5000", "false",

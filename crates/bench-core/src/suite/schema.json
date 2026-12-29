@@ -484,7 +484,7 @@
       "additionalProperties": false,
       "required": [
         "format", "setup_digest", "attempt", "cell", "end", "detail", "duration_ms", "operations", "answer_digest",
-        "edit_digest", "proof", "protected", "managed", "marked"
+        "edit_digest", "exit_code", "oom_kills", "proof", "protected", "managed", "marked"
       ],
       "properties": {
         "format": { "const": "trial-1" },
@@ -493,8 +493,8 @@
         "cell": { "type": "integer", "minimum": 0, "maximum": 49999 },
         "end": {
           "enum": [
-            "collected", "unusable", "exited", "protocol", "refused", "timeout", "unsettled", "interrupted",
-            "cancelled", "not_started"
+            "collected", "unusable", "exited", "out_of_memory", "protocol", "refused", "timeout", "unsettled",
+            "interrupted", "cancelled", "not_started"
           ]
         },
         "detail": { "type": ["string", "null"] },
@@ -502,6 +502,8 @@
         "operations": { "type": "array", "items": { "$ref": "#/$defs/sha" } },
         "answer_digest": { "$ref": "#/$defs/digest" },
         "edit_digest": { "$ref": "#/$defs/digest" },
+        "exit_code": { "anyOf": [{ "$ref": "#/$defs/count" }, { "type": "null" }] },
+        "oom_kills": { "anyOf": [{ "$ref": "#/$defs/count" }, { "type": "null" }] },
         "proof": { "enum": ["emptied", "absent", "restarted"] },
         "protected": { "$ref": "#/$defs/paths" },
         "managed": { "$ref": "#/$defs/paths" },
@@ -511,7 +513,17 @@
       "then": { "properties": { "answer_digest": { "type": "string" }, "edit_digest": { "type": "string" } } },
       "else": {
         "properties": { "edit_digest": { "type": "null" }, "protected": { "maxItems": 0 }, "managed": { "maxItems": 0 } }
-      }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "end": { "const": "exited" } } },
+          "then": { "properties": { "exit_code": { "type": "integer" } } }
+        },
+        {
+          "if": { "properties": { "end": { "const": "out_of_memory" } } },
+          "then": { "properties": { "oom_kills": { "type": "integer", "minimum": 1 } } }
+        }
+      ]
     },
     "capture": {
       "type": "object",

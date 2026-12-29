@@ -635,4 +635,4 @@ impl Drop for TrialFiles<'_> {
 #[cfg(test)]
 mod lab;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

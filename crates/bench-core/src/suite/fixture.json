@@ -406,6 +406,8 @@
    "duration_ms": 1500,
    "operations": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
    "answer": "Added the band.\n",
+   "exit_code": null,
+   "oom_kills": 1,
    "changes": {
     "README.md": {"exec": false, "encoding": "utf8", "data": "Written from memory.\n"},
     "docs": {"exec": false, "encoding": "utf8", "data": "A file where other arms have a folder.\n"},
@@ -422,6 +424,8 @@
    "duration_ms": 0,
    "operations": [],
    "answer": "mfb-canary-150dcb8d7057e32ff1e25f9bc610b72a",
+   "exit_code": 0,
+   "oom_kills": 0,
    "changes": {
     ".agents/skills/rates/SKILL.md": null,
     "src/rates.def": null,
@@ -442,6 +446,8 @@
    "duration_ms": 900000,
    "operations": [],
    "answer": null,
+   "exit_code": null,
+   "oom_kills": 0,
    "changes": null,
    "expected": {"protected": [], "managed": [], "marked": null, "phase": "failed"}
   },
@@ -453,6 +459,8 @@
    "duration_ms": null,
    "operations": [],
    "answer": null,
+   "exit_code": null,
+   "oom_kills": null,
    "changes": null,
    "expected": {"protected": [], "managed": [], "marked": null, "phase": "cancelled"}
   },
@@ -464,6 +472,34 @@
    "duration_ms": null,
    "operations": [],
    "answer": null,
+   "exit_code": null,
+   "oom_kills": null,
+   "changes": null,
+   "expected": {"protected": [], "managed": [], "marked": null, "phase": "uncertain"}
+  },
+  {
+   "attempt": "00000000000000000000000000000e06",
+   "place": {"task_id": "zero", "arm_id": "bare", "repetition": 1},
+   "end": "exited",
+   "detail": "no answer",
+   "duration_ms": 20,
+   "operations": [],
+   "answer": null,
+   "exit_code": 1,
+   "oom_kills": 0,
+   "changes": null,
+   "expected": {"protected": [], "managed": [], "marked": null, "phase": "failed"}
+  },
+  {
+   "attempt": "00000000000000000000000000000e07",
+   "place": {"task_id": "zero", "arm_id": "bare", "repetition": 2},
+   "end": "out_of_memory",
+   "detail": "no answer",
+   "duration_ms": 20,
+   "operations": [],
+   "answer": null,
+   "exit_code": 137,
+   "oom_kills": 1,
    "changes": null,
    "expected": {"protected": [], "managed": [], "marked": null, "phase": "uncertain"}
   }

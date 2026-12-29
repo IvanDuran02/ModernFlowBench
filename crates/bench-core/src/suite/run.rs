@@ -50,8 +50,11 @@ pub enum End {
     Collected,
     /// It gave an answer, but its files are not an edit.
     Unusable,
-    /// It ended without an answer.
+    /// It ended on its own without an answer.
     Exited,
+    /// The kernel killed something in the sandbox for lack of memory, and no
+    /// answer came. The limit or this computer can be the reason.
+    OutOfMemory,
     /// It broke the protocol.
     Protocol,
     /// It asked for something that it may not have.
@@ -59,7 +62,8 @@ pub enum End {
     Timeout,
     /// A request may have used allowance, and no receipt came back.
     Unsettled,
-    /// The coordinator was lost, or could not continue.
+    /// The coordinator was lost or could not continue, or something else ended
+    /// the sandbox.
     Interrupted,
     Cancelled,
     /// The worker never got its task, so this place in the schedule is free.
@@ -74,7 +78,7 @@ impl End {
             Self::Unusable | Self::Exited | Self::Protocol | Self::Refused | Self::Timeout => {
                 "failed"
             }
-            Self::Unsettled | Self::Interrupted => "uncertain",
+            Self::OutOfMemory | Self::Unsettled | Self::Interrupted => "uncertain",
             Self::Cancelled | Self::NotStarted => "cancelled",
         }
     }
@@ -108,6 +112,10 @@ pub struct Report {
     /// them, in order. Its journal knows which of them were sent.
     pub operations: Vec<Sha>,
     pub answer: Option<String>,
+    /// Status of the worker. `None` if it did not end on its own.
+    pub exit_code: Option<u64>,
+    /// How often the kernel killed something in the sandbox for lack of memory.
+    pub oom_kills: Option<u64>,
     pub proof: Proof,
 }
 
@@ -134,6 +142,8 @@ struct TrialDocument {
     operations: Vec<Sha>,
     answer_digest: Option<Sha>,
     edit_digest: Option<Sha>,
+    exit_code: Option<u64>,
+    oom_kills: Option<u64>,
     proof: Proof,
     protected: Vec<String>,
     managed: Vec<String>,
@@ -289,8 +299,16 @@ impl Run {
         let cell = plan.schedule().get(report.cell);
         let cell = cell.ok_or(Refusal::Format("cell"))?;
         let collected = report.end == End::Collected;
-        let endless = report.duration_ms.is_some_and(|ms| ms > strict::SAFE);
-        if collected != left.is_some() || collected && report.answer.is_none() || endless {
+        // Nobody may blame a worker without evidence that it was at fault.
+        let founded = match report.end {
+            End::Exited => report.exit_code.is_some(),
+            End::OutOfMemory => report.oom_kills.is_some_and(|kills| kills > 0),
+            _ => true,
+        };
+        let numbers = [report.duration_ms, report.exit_code, report.oom_kills];
+        let safe = numbers.iter().flatten().all(|n| *n <= strict::SAFE);
+        let complete = collected == left.is_some() && (!collected || report.answer.is_some());
+        if !(founded && safe && complete) {
             return Err(Refusal::Format("report"));
         }
         let edit = left.map(|left| plan.judge(report.cell, left)).transpose()?;
@@ -317,6 +335,8 @@ impl Run {
             operations: report.operations.clone(),
             answer_digest: sha(&answer_digest)?,
             edit_digest: sha(&edit_digest)?,
+            exit_code: report.exit_code,
+            oom_kills: report.oom_kills,
             proof: report.proof,
             protected: edit.iter().flat_map(|e| e.protected.clone()).collect(),
             managed: edit.iter().flat_map(|e| e.managed.clone()).collect(),
@@ -420,6 +440,8 @@ impl Run {
             duration_ms: seen.duration_ms,
             operations: seen.operations,
             answer: answer.map_err(|_| Refusal::Format("answer"))?,
+            exit_code: seen.exit_code,
+            oom_kills: seen.oom_kills,
             proof: seen.proof,
         };
         let trial = self.record(plan, report, left.as_ref())?;

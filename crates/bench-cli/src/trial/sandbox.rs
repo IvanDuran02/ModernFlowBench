@@ -36,6 +36,8 @@ use std::{
 pub(super) const TICK: Duration = Duration::from_millis(50);
 /// How long a sandbox may take to start, and also to stop.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// How long processes that have closed their handles may take to end.
+const LINGER: Duration = Duration::from_secs(5);
 
 pub(super) struct Spec<'a> {
     /// Names the service. Never used for anything else.
@@ -50,6 +52,8 @@ pub(super) struct Spec<'a> {
 
 /// Whatever confines workers. Tests replace it.
 pub(super) trait Host {
+    /// Fails if this computer lacks something that every sandbox needs.
+    fn ready(&self) -> Result<()>;
     /// Changes with everything that a worker could notice, except for limits.
     fn digest(&self) -> String;
     /// Prepare a sandbox. The worker does not run before it gets a line. An
@@ -64,6 +68,9 @@ pub(super) trait Host {
 pub(super) trait Room {
     /// Leads to standard input and output of the worker.
     fn stream(&self) -> &UnixStream;
+    /// Whether nothing in it runs any more. After the stream has ended this
+    /// waits a while, because processes close their handles before they end.
+    fn ended(&self) -> bool;
     /// End everything in it. Only this gives access to the files, so nobody can
     /// read them while something could still write.
     fn stop(self: Box<Self>) -> Result<Stopped>;
@@ -71,15 +78,20 @@ pub(super) trait Room {
 
 pub(super) struct Stopped {
     pub proof: Proof,
+    /// Status of the worker, if it ended on its own.
+    pub exit_code: Option<u64>,
+    /// How often the kernel killed something in it for lack of memory.
+    pub oom_kills: Option<u64>,
     /// The folder of the project. Its files are gone once this is closed.
     pub project: File,
 }
 
 /// Pass the status of Bubblewrap through standard error, and the worker through
 /// a handle. The environment of the service manager can hold secrets, and
-/// everything in the sandbox could read that of Bubblewrap.
-const START: &str =
-    "cd / && exec 3>&2 2>/dev/null 4<\"$1\" && shift && exec /usr/bin/env -i \"$@\"";
+/// everything in the sandbox could read that of Bubblewrap. If the worker ends
+/// on its own, add what the kernel has counted before the socket closes.
+const START: &str = "cd / && exec 3>&2 2>/dev/null 4<\"$1\" && shift && /usr/bin/env -i \"$@\"
+IFS=: read -r _ _ group </proc/self/cgroup && exec /usr/bin/cat \"/sys/fs/cgroup$group/memory.events\" >&3";
 /// The worker takes the place of this shell when the first line arrives.
 const WAIT: &str = "echo ready && read -r _ && exec \"$@\"";
 
@@ -170,6 +182,7 @@ fn arguments(name: &str, worker: &str, limits: &Limits, seconds: u64) -> Vec<Str
         (limits.project_bytes, "/work"),
         (limits.home_bytes, "/home"),
         (limits.scratch_bytes, "/tmp"),
+        (limits.scratch_bytes, "/dev/shm"),
     ] {
         args.extend(text(&["--size", &size.to_string(), "--tmpfs", place]));
     }
@@ -180,7 +193,8 @@ fn arguments(name: &str, worker: &str, limits: &Limits, seconds: u64) -> Vec<Str
         "4",
         "/adapter",
     ]));
-    args.extend(text(&["--remount-ro", "/", "--chdir", "/work"]));
+    args.extend(text(&["--remount-ro", "/dev", "--remount-ro", "/"]));
+    args.extend(text(&["--chdir", "/work"]));
     args.extend(text(&[
         "/usr/bin/sh",
         "-c",
@@ -206,6 +220,34 @@ impl Systemd {
 }
 
 impl Host for Systemd {
+    fn ready(&self) -> Result<()> {
+        let missing = |what| Err(Error::Sandbox(what));
+        let show = ["--user", "show", "-p", "Version", "--value"];
+        let shown = Self::command("/usr/bin/systemctl").args(show).output();
+        let Ok(shown) = shown else {
+            return missing("needs systemd");
+        };
+        if !shown.status.success() {
+            return missing("needs a user session");
+        }
+        let version = String::from_utf8_lossy(&shown.stdout);
+        let version = version.split(|c: char| !c.is_ascii_digit()).next();
+        if version.and_then(|v| v.parse().ok()).unwrap_or(0) < 254 {
+            return missing("needs systemd 254");
+        }
+        // Every group but the first has this file if the kernel knows it.
+        let group = fs::read_to_string("/proc/self/cgroup")?;
+        let group = group.trim_end().strip_prefix("0::/").unwrap_or("none");
+        let group = Path::new("/sys/fs/cgroup").join(group);
+        if !group.join("cgroup.kill").exists() {
+            return missing("needs cgroup v2 and Linux 5.14");
+        }
+        if !Path::new("/usr/bin/bwrap").exists() {
+            return missing("needs Bubblewrap");
+        }
+        Ok(())
+    }
+
     fn digest(&self) -> String {
         // The setup of a run lists the limits on their own.
         let limits = Limits {
@@ -248,7 +290,7 @@ impl Host for Systemd {
             group,
             project: Some(project),
             client,
-            _status: status,
+            status,
         }))
     }
 
@@ -259,6 +301,9 @@ impl Host for Systemd {
             let show = ["--user", "show", "-p", "LoadState,ControlGroup", name];
             let shown = Self::command("/usr/bin/systemctl").args(show).output();
             let shown = shown.map_err(|_| Error::Sandbox("needs systemd"))?;
+            if !shown.status.success() {
+                return Err(Error::Sandbox("needs a user session"));
+            }
             let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
             let field = |key| shown.lines().find_map(|line| line.strip_prefix(key));
             match (field("LoadState="), field("ControlGroup=")) {
@@ -327,6 +372,7 @@ fn line(mut stream: &UnixStream, end: Instant) -> Option<Vec<u8>> {
 struct Group {
     kill: File,
     events: File,
+    memory: File,
 }
 
 impl Group {
@@ -336,33 +382,41 @@ impl Group {
         Ok(Self {
             kill: writable.write(true).open(folder.join("cgroup.kill"))?,
             events: File::open(folder.join("cgroup.events"))?,
+            memory: File::open(folder.join("memory.events"))?,
         })
     }
-    /// Kill everything in it at once, including processes that are just being
-    /// made. Returns whether it is empty or gone.
-    fn end(&self, end: Instant) -> bool {
-        let gone =
-            |error: &std::io::Error| error.raw_os_error() == Some(Errno::NODEV.raw_os_error());
+    /// The service manager removes the group as soon as it is empty.
+    fn gone(error: &std::io::Error) -> bool {
+        error.raw_os_error() == Some(Errno::NODEV.raw_os_error())
+    }
+    /// Whether it is empty or gone, now or before the end of this time.
+    fn empty(&self, end: Instant) -> bool {
         loop {
-            // The service manager removes the group as soon as it is empty.
-            if self.kill.write_all_at(b"1", 0).is_err_and(|e| gone(&e)) {
-                return true;
-            }
             let mut text = [0; 256];
             match self.events.read_at(&mut text, 0) {
-                Ok(n)
-                    if text[..n]
-                        .split(|b| *b == b'\n')
-                        .any(|l| l == b"populated 0") =>
-                {
-                    return true;
-                }
-                Err(error) if gone(&error) => return true,
+                Ok(n) if count(&text[..n], "populated") == Some(0) => return true,
+                Err(error) if Self::gone(&error) => return true,
                 _ if Instant::now() >= end => return false,
                 _ => sleep(Duration::from_millis(5)),
             }
         }
     }
+    /// Kill everything in it at once, including processes that are just being
+    /// made. Returns whether it is empty or gone.
+    fn end(&self, end: Instant) -> bool {
+        match self.kill.write_all_at(b"1", 0) {
+            Err(error) if Self::gone(&error) => true,
+            Err(_) => false,
+            Ok(()) => self.empty(end),
+        }
+    }
+}
+
+/// The number behind a name in a file like `cgroup.events`.
+fn count(text: &[u8], name: &str) -> Option<u64> {
+    let text = String::from_utf8_lossy(text);
+    let mut rows = text.lines().filter_map(|line| line.split_once(' '));
+    rows.find(|(key, _)| *key == name)?.1.parse().ok()
 }
 
 /// `systemd-run` ends together with its service.
@@ -382,17 +436,41 @@ struct Unit {
     /// Taken when it was stopped.
     project: Option<File>,
     client: Client,
-    /// Bubblewrap writes into the other end when the worker ends.
-    _status: UnixStream,
+    /// Gets a report when the worker ends.
+    status: UnixStream,
+}
+
+impl Unit {
+    /// Read the report after everything has stopped. `None` for whatever did
+    /// not happen, because something ended the sandbox first.
+    fn report(&mut self) -> (Option<u64>, Option<u64>) {
+        let mut text = Vec::new();
+        // Nobody holds the other end any more, so this never waits.
+        let _ = (&self.status).take(1 << 14).read_to_end(&mut text);
+        let status = text.split(|b| *b == b'\n');
+        let status = status.filter_map(|line| serde_json::from_slice(line).ok());
+        let mut code = status.filter_map(|line: serde_json::Value| line["exit-code"].as_u64());
+        (code.next_back(), count(&text, "oom_kill"))
+    }
 }
 
 impl Room for Unit {
     fn stream(&self) -> &UnixStream {
         &self.stream
     }
+    fn ended(&self) -> bool {
+        self.group.empty(Instant::now() + LINGER)
+    }
     fn stop(mut self: Box<Self>) -> Result<Stopped> {
         let end = Instant::now() + PATIENCE;
-        let stuck = || Error::Stuck(self.name.clone());
+        let name = self.name.clone();
+        let stuck = || Error::Stuck(name.clone());
+        let mut events = [0; 1 << 10];
+        let events = self
+            .group
+            .memory
+            .read_at(&mut events, 0)
+            .map(|n| events[..n].to_vec());
         if !self.group.end(end) {
             return Err(stuck());
         }
@@ -404,8 +482,14 @@ impl Room for Unit {
             sleep(Duration::from_millis(5));
         }
         let project = self.project.take().ok_or_else(stuck)?;
-        let proof = Proof::Emptied;
-        Ok(Stopped { proof, project })
+        let (exit_code, reported) = self.report();
+        let seen = events.ok().and_then(|text| count(&text, "oom_kill"));
+        Ok(Stopped {
+            proof: Proof::Emptied,
+            exit_code,
+            oom_kills: reported.or(seen),
+            project,
+        })
     }
 }
 

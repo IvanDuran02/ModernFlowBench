@@ -18,7 +18,7 @@ use modernflowbench_core::suite::{
     Sha, Stamp, Tree, Trial,
 };
 use rusqlite::Connection;
-use sandbox::{Host, Spec, Stopped, Systemd};
+use sandbox::{Host, Spec, Systemd};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -176,6 +176,7 @@ impl<'p> Runner<'p> {
         if worker.is_empty() || worker.len() > MAX_FILE {
             return Err(Refusal::Limit("worker").into());
         }
+        host.ready()?;
         let sha = |hex: String| Sha::try_from(hex).map_err(Refusal::from);
         let setup = Setup {
             stamp,
@@ -318,6 +319,7 @@ impl<'p> Runner<'p> {
         if space.f_bavail.saturating_mul(space.f_frsize) < 2 * MAX_BYTES as u64 {
             return Err(Error::Space);
         }
+        self.host.ready()?;
         let (prompt, start) = self.visible(&turn.place)?;
         let model = self.plan.draft().review()["expected"]["model_id"].as_str();
         let task = wire::task(&turn.attempt, model, prompt).ok_or(Refusal::Limit("prompt"))?;
@@ -331,6 +333,8 @@ impl<'p> Runner<'p> {
             duration_ms: None,
             operations: Vec::new(),
             answer: None,
+            exit_code: None,
+            oom_kills: None,
             proof: Proof::Absent,
         };
 
@@ -379,8 +383,12 @@ impl<'p> Runner<'p> {
         // No more requests, then no more processes, then the files.
         let revoked = inference.map(|own| own.broker.revoke(&own.lease));
         self.point("answered")?;
-        let Stopped { proof, project } = room.stop()?;
-        report.proof = proof;
+        // A worker can close the conversation and go on.
+        let left_early = matches!(ended, Err((End::Exited, _))) && !room.ended();
+        let stopped = room.stop()?;
+        report.proof = stopped.proof;
+        (report.exit_code, report.oom_kills) = (stopped.exit_code, stopped.oom_kills);
+        let project = stopped.project;
         self.point("stopped")?;
         let mut left = None;
         match ended {
@@ -394,6 +402,16 @@ impl<'p> Runner<'p> {
                         (report.end, report.detail) = (End::Unusable, Some(problem));
                     }
                 }
+            }
+            // The worker is not to blame if something else ended it.
+            Err((End::Exited, detail)) => {
+                let killed = report.oom_kills.is_some_and(|kills| kills > 0);
+                (report.end, report.detail) = match report.exit_code {
+                    _ if killed => (End::OutOfMemory, Some(detail)),
+                    _ if left_early => (End::Protocol, Some("closed the conversation".into())),
+                    Some(_) => (End::Exited, Some(detail)),
+                    None => (End::Interrupted, Some("ended from outside".into())),
+                };
             }
             Err((end, detail)) => (report.end, report.detail) = (end, Some(detail)),
         }
@@ -445,6 +463,8 @@ impl<'p> Runner<'p> {
             detail: None,
             duration_ms: None,
             answer: None,
+            exit_code: None,
+            oom_kills: None,
             proof,
         };
         self.finish(report, None).map(drop)
@@ -517,8 +537,14 @@ impl Talk<'_> {
             let inference = inference.as_mut().ok_or_else(refused)?;
             let text = self.infer(inference, number, &input)?;
             let output = wire::output(self.session, number, &text);
-            let long = || (End::Refused, "the output is too long".to_owned());
-            self.send(&output.ok_or_else(long)?)?;
+            // The worker is not to blame for what a provider returns.
+            let wrong = || {
+                (
+                    End::Interrupted,
+                    "the reply is empty, too long or has a NUL".into(),
+                )
+            };
+            self.send(&output.ok_or_else(wrong)?)?;
         }
         unreachable!("the loop only returns")
     }

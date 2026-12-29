@@ -19,6 +19,8 @@ fn report(cell: usize) -> Report {
         duration_ms: Some(12),
         operations: vec!["a".repeat(64).try_into().unwrap()],
         answer: Some("done".into()),
+        exit_code: None,
+        oom_kills: Some(0),
         proof: Proof::Emptied,
     }
 }
@@ -173,12 +175,18 @@ fn a_report_has_to_be_consistent() {
         };
         assert_eq!(refused(endless, Some(&left)), expected);
     }
+    // Without this evidence, somebody else could have ended the worker.
+    for end in [End::Exited, End::OutOfMemory] {
+        let guess = Report { end, ..report(0) };
+        assert_eq!(refused(guess, None), wrong);
+    }
     let missing = refused(report(plan.schedule().len()), Some(&left));
     assert_eq!(missing, Some(Refusal::Format("cell")));
 
     for (end, phase) in [
         (End::Unusable, "failed"),
         (End::Exited, "failed"),
+        (End::OutOfMemory, "uncertain"),
         (End::Protocol, "failed"),
         (End::Refused, "failed"),
         (End::Timeout, "failed"),
@@ -187,7 +195,12 @@ fn a_report_has_to_be_consistent() {
         (End::Cancelled, "cancelled"),
         (End::NotStarted, "cancelled"),
     ] {
-        let other = Report { end, ..report(0) };
+        let other = Report {
+            end,
+            exit_code: Some(1),
+            oom_kills: Some(1),
+            ..report(0)
+        };
         assert_eq!(refused(other.clone(), Some(&left)), wrong);
         let trial = run.record(&plan, other, None).unwrap();
         assert_eq!(document(trial.objects(), trial.attempt())["phase"], phase);

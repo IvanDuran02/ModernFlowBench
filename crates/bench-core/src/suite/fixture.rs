@@ -113,6 +113,8 @@ impl Fixture {
                 duration_ms: trial["duration_ms"].as_u64(),
                 operations: serde_json::from_value(field("operations")).expect("operations"),
                 answer: serde_json::from_value(field("answer")).expect("answer"),
+                exit_code: trial["exit_code"].as_u64(),
+                oom_kills: trial["oom_kills"].as_u64(),
                 proof: Proof::Emptied,
             };
             run.record(plan, report, left.transpose()?.as_ref())

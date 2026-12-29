@@ -22,7 +22,7 @@ Every place is used once and in order. The code checks this, and so does the dat
 
 | | |
 | --- | --- |
-| Files | The project in `/work`, the files of the arm in `/home` and an empty `/tmp`. All three stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, read-only. |
+| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, read-only. No other folder takes files. |
 | Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, and no variable except `HOME`, `LANG`, `PATH` and what a shell adds. |
 | Rights | No capabilities, no new user namespaces, and no access to processes outside. |
 | Limits | Memory including all files, size of each folder, processor time, processes and time. The same for all trials of a run. The files that an arm starts with are taken off the memory limit in full, even if the worker deletes them. |
@@ -35,12 +35,13 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | --- | --- | --- |
 | `collected` | An answer in time, and files that can be compared. | `collected` |
 | `unusable` | An answer, but a file is not a plain file with a [valid path](suite.md#when-something-is-refused), or there are too many files or bytes. A worker can add 50,000 files and folders, and the [size limits](suite.md#limits) of a project apply to the result. | `failed` |
-| `exited` | No answer. The worker ended, or closed both its input and its output. If it closes only one of them, the coordinator waits until the deadline. | `failed` |
-| `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow. | `failed` |
+| `exited` | The worker ended on its own without an answer. | `failed` |
+| `out_of_memory` | No answer, and the kernel killed something in the sandbox for lack of memory. The worker, the limit or other programs on this computer can be the reason. | `uncertain` |
+| `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow, or a worker that shut the connection down and went on. | `failed` |
 | `refused` | Inference without approval, beyond it or after it. Nothing is open at the provider. | `failed` |
-| `timeout` | No answer before the deadline of the plan. It starts with the launch and includes the time that inference takes. | `failed` |
+| `timeout` | No answer before the deadline of the plan. It starts with the launch and includes the time that inference takes. A worker that only closes its output ends here too. | `failed` |
 | `unsettled` | A request may have used allowance, and no receipt came back. [Reconcile it](broker.md) before the allowance is free again. | `uncertain` |
-| `interrupted` | The coordinator was lost after the launch, or could not write its journal. The worker may have done anything, so its files do not count. | `uncertain` |
+| `interrupted` | The coordinator was lost after the launch or could not write its journal, something outside ended the sandbox, or the provider returned a text that the protocol cannot carry. The worker is not to blame, and its files do not count. | `uncertain` |
 | `cancelled` | Somebody cancelled it after the launch. | `cancelled` |
 | `not_started` | The worker never got its task. The place stays free, and the next turn gets it. | `cancelled` |
 
@@ -94,7 +95,7 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 | `Version` | Another build started this run, with another journal or sandbox. Finish it with that build, or start a new run. |
 | `Busy` | Another process has this run open. |
 | `Space` | Free at least 128 MiB where the run is stored. |
-| `Sandbox` | The sandbox failed before the launch, so the place is still free. `needs systemd` means that `systemd-run` or `systemctl` is missing. `did not start` can mean that Bubblewrap or user namespaces are missing, or that the memory limit is too low. |
+| `Sandbox` | The sandbox failed before the launch, so the place is still free. A text with `needs` names what is [missing](#requirements). `needs a user session` means that the service manager of the user does not answer. Log in as that user, or run `loginctl enable-linger`. `did not start` can mean that user namespaces are forbidden, or that the memory limit is too low. |
 | `Stuck` | Look at the named service with `systemctl --user status`. End it, then open the run again. |
 | `Unrevoked` | The trial is recorded, but the broker could not end its approval. Check the folder and disk of the broker. Until this works or the approval expires, its allowance is not free. |
 | `Stale` | Another attempt took this place. Ask for a new turn. |
@@ -114,6 +115,8 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 | `trial-1` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |
 | | `end`, `detail` | [How it ended](#how-a-trial-ends), and a text for people or `null`. The text can contain names that the worker chose. |
 | | `duration_ms` | From the launch to the end of the conversation, in milliseconds. `null` if nobody measured it. |
+| | `exit_code` | Status of the worker, 0 to 255. After a signal it is 128 and the number of the signal. `null` if the worker did not end on its own. |
+| | `oom_kills` | How many processes of the sandbox the kernel killed for lack of memory. `null` if nobody counted them. |
 | | `operations` | Requests, in order. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |
 | | `answer_digest`, `edit_digest` | The bytes of the answer and the `edit-1` document. `null` if there is none. |
 | | `proof` | Why nothing runs any more. `emptied` if the control group was killed and is empty or gone, `absent` if the service manager does not know the service, `restarted` if the computer has started again since. |
@@ -122,6 +125,10 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 | `edit-1` | `files` | Per changed path the executable flag and content digest, or `null` if it was deleted. |
 
 A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
+
+## Requirements
+
+Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user session, and Bubblewrap 0.8. `Runner::create` checks most of this before it makes a folder, and `Runner::run` checks it again before it records an attempt. They do not check the version of Bubblewrap, or whether user namespaces are allowed. If one of these is wrong, the sandbox does not start.
 
 ## Limits
 
@@ -143,7 +150,7 @@ cargo test --locked -p modernflowbench --lib trial
 .venv/bin/python -I scripts/check-suite.py
 ```
 
-The lab needs Linux with user systemd, cgroup limits, Bubblewrap, user namespaces and Python 3. Scripted workers look for grader files, paths and variables of the user, sockets, keys and other processes. They fill memory, folders and the process table, and leave writers in sessions of their own. The coordinator is killed with `SIGKILL` at four different times.
+The lab needs what is listed under [requirements](#requirements), and Python 3. Scripted workers look for grader files, paths and variables of the user, sockets, keys and other processes. They fill memory, folders and the process table, and leave writers in sessions of their own. The coordinator is killed with `SIGKILL` at four different times.
 
 ```sh
 cargo test --locked -p modernflowbench --lib trial::lab -- --ignored

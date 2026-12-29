@@ -1,6 +1,9 @@
 //! The coordinator against a sandbox in this process. Its workers are threads,
 //! and every event is noted together with what the journal says at that time.
-use super::{sandbox::Room, *};
+use super::{
+    sandbox::{Room, Stopped},
+    *,
+};
 use crate::broker::{
     Enforcement, Session, Terms,
     tests::{Scratch, expire_before_sending},
@@ -20,7 +23,7 @@ use std::{
 const WORKER: &[u8] = b"worker";
 
 /// What a worker has.
-struct Inside {
+pub(super) struct Inside {
     stream: UnixStream,
     project: PathBuf,
     home: PathBuf,
@@ -69,6 +72,14 @@ struct Shared {
     events: Mutex<Vec<String>>,
     /// The next sandbox does not start.
     broken: AtomicBool,
+    /// Something that every sandbox needs is missing.
+    missing: AtomicBool,
+    /// Exit code of every worker, and how many the kernel has killed.
+    exit: Mutex<(Option<u64>, Option<u64>)>,
+    /// Workers go on after the conversation.
+    lasting: AtomicBool,
+    /// Runs when a sandbox stops.
+    stopping: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl Shared {
@@ -86,22 +97,26 @@ impl Shared {
 }
 
 #[derive(Clone)]
-struct Fake(Arc<Shared>, &'static str);
+pub(super) struct Fake(Arc<Shared>, &'static str);
 
 impl Fake {
-    fn new(work: impl Fn(&mut Inside, &Value) + Send + Sync + 'static) -> Self {
+    pub(super) fn new(work: impl Fn(&mut Inside, &Value) + Send + Sync + 'static) -> Self {
         let shared = Shared {
             scratch: Scratch::new(),
             work: Box::new(work),
             events: Mutex::default(),
             broken: AtomicBool::new(false),
+            missing: AtomicBool::new(false),
+            exit: Mutex::new((Some(0), Some(0))),
+            lasting: AtomicBool::new(false),
+            stopping: Mutex::default(),
         };
         Self(Arc::new(shared), "fake-1")
     }
     fn dir(&self) -> PathBuf {
         self.0.scratch.0.join("run")
     }
-    fn create<'p>(&self, plan: &'p Locked) -> Result<Runner<'p>> {
+    pub(super) fn create<'p>(&self, plan: &'p Locked) -> Result<Runner<'p>> {
         self.create_with(plan, WORKER, setup().limits)
     }
     fn create_with<'p>(
@@ -129,6 +144,12 @@ struct FakeRoom {
 }
 
 impl Host for Fake {
+    fn ready(&self) -> Result<()> {
+        match self.0.missing.load(Ordering::Relaxed) {
+            true => Err(Error::Sandbox("needs a user session")),
+            false => Ok(()),
+        }
+    }
     fn digest(&self) -> String {
         format!("{:x}", Sha256::digest(self.1))
     }
@@ -182,13 +203,23 @@ impl Room for FakeRoom {
     fn stream(&self) -> &UnixStream {
         &self.stream
     }
+    fn ended(&self) -> bool {
+        !self.fake.0.lasting.load(Ordering::Relaxed)
+    }
     fn stop(mut self: Box<Self>) -> Result<Stopped> {
         self.fake.0.note("stop");
         self.stream.shutdown(std::net::Shutdown::Both)?;
+        if let Some(check) = &*self.fake.0.stopping.lock().unwrap() {
+            check();
+        }
         self.worker.take().unwrap().join().expect("worker");
-        let project = File::open(&self.project)?;
-        let proof = Proof::Emptied;
-        Ok(Stopped { proof, project })
+        let (exit_code, oom_kills) = *self.fake.0.exit.lock().unwrap();
+        Ok(Stopped {
+            proof: Proof::Emptied,
+            exit_code,
+            oom_kills,
+            project: File::open(&self.project)?,
+        })
     }
 }
 
@@ -581,6 +612,7 @@ fn every_end_has_its_own_name() {
             "{name}"
         );
         assert_eq!(trial.edit().is_some(), end == End::Collected, "{name}");
+        assert_eq!((report.exit_code, report.oom_kills), (Some(0), Some(0)));
         // The place is used up, whatever happened.
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1, "{name}");
         let receipt = &runner.receipts().unwrap()[0];
@@ -634,6 +666,65 @@ fn a_changed_worker_is_not_started() {
     let blob = Refusal::Blob(digest.to_string());
     drop((db, runner));
     assert_eq!(fake.open(&plan).err(), Some(blob.into()));
+}
+
+/// Only a worker that ended on its own has given up.
+#[test]
+fn a_worker_is_not_blamed_for_what_others_did() {
+    let plan = locked();
+    let silent: fn(&mut Inside) = |_| ();
+    let table = [
+        (silent, false, (Some(1), Some(0)), End::Exited),
+        (silent, false, (Some(137), None), End::Exited),
+        (silent, false, (Some(137), Some(1)), End::OutOfMemory),
+        (silent, false, (None, Some(2)), End::OutOfMemory),
+        (silent, false, (None, Some(0)), End::Interrupted),
+        (silent, false, (None, None), End::Interrupted),
+        // It has closed the conversation itself.
+        (silent, true, (None, Some(0)), End::Protocol),
+        (silent, true, (None, Some(1)), End::OutOfMemory),
+        // These have an answer, or a reason of their own.
+        (Inside::answer, true, (None, Some(1)), End::Collected),
+        (
+            |inside| inside.write(b"\n"),
+            true,
+            (None, Some(1)),
+            End::Protocol,
+        ),
+    ];
+    for (n, (work, lasting, exit, end)) in table.into_iter().enumerate() {
+        let fake = Fake::new(move |inside, _| work(inside));
+        fake.0.lasting.store(lasting, Ordering::Relaxed);
+        *fake.0.exit.lock().unwrap() = exit;
+        let mut runner = fake.create(&plan).unwrap();
+        let trial = run_next(&mut runner).unwrap();
+        let report = trial.report();
+        assert_eq!(
+            (report.end, report.exit_code, report.oom_kills),
+            (end, exit.0, exit.1),
+            "{n}"
+        );
+        let receipt = &runner.receipts().unwrap()[0];
+        assert_eq!(runner.trial(receipt).unwrap().report(), report);
+    }
+}
+
+#[test]
+fn a_missing_requirement_is_reported_first() {
+    let plan = locked();
+    let fake = Fake::new(|inside, _| inside.answer());
+    let missing = Some(Error::Sandbox("needs a user session"));
+    fake.0.missing.store(true, Ordering::Relaxed);
+    assert_eq!(fake.create(&plan).err(), missing);
+    assert!(!fake.dir().exists());
+    fake.0.missing.store(false, Ordering::Relaxed);
+    let mut runner = fake.create(&plan).unwrap();
+    fake.0.missing.store(true, Ordering::Relaxed);
+    assert_eq!(run_next(&mut runner).err(), missing);
+    assert!(runner.receipts().unwrap().is_empty());
+    assert_eq!(fake.events(), Vec::<String>::new());
+    fake.0.missing.store(false, Ordering::Relaxed);
+    run_next(&mut runner).unwrap();
 }
 
 #[test]
@@ -922,6 +1013,14 @@ fn inference_needs_approval_for_exactly_this_attempt() {
     });
     let mut runner = fake.create(&plan).unwrap();
     let account = Account::new(2, 2);
+    // The approval has ended before the sandbox stops.
+    let ledger = account.scratch.0.join("runner.sqlite3");
+    *fake.0.stopping.lock().unwrap() = Some(Box::new(move || {
+        let ledger = Connection::open(&ledger).unwrap();
+        let active = "SELECT count(*) FROM lease WHERE revoked=0";
+        let active = ledger.query_row(active, [], |row| row.get::<_, i64>(0));
+        assert_eq!(active, Ok(0));
+    }));
     let mut calls = 0;
     let mut script = |input: &str| {
         calls += 1;
@@ -1009,12 +1108,17 @@ fn a_refused_or_unsettled_request_ends_the_trial() {
     };
     let fine = |_: &str| (demand(), "text".to_owned());
     let long = |_: &str| (demand(), "x".repeat(wire::MAX_FRAME));
+    let empty = |_: &str| (demand(), String::new());
+    let binary = |_: &str| (demand(), "a\0b".to_owned());
+    let wrong = "the reply is empty, too long or has a NUL";
     type Script<'a> = &'a dyn Fn(&str) -> (Simulated, String);
     // Request ids of the worker, and how many requests were sent.
-    let table: [(Script, &[u64], End, &str, usize); 7] = [
+    let table: [(Script, &[u64], End, &str, usize); 9] = [
         (&lost, &[1], End::Unsettled, "Uncertain", 1),
         (&paused, &[1], End::Unsettled, "Throttled", 1),
-        (&long, &[1], End::Refused, "the output is too long", 1),
+        (&long, &[1], End::Interrupted, wrong, 1),
+        (&empty, &[1], End::Interrupted, wrong, 1),
+        (&binary, &[1], End::Interrupted, wrong, 1),
         (&fine, &[1, 2], End::Refused, "Exhausted", 1),
         (&fine, &[1, 1], End::Protocol, "message 2", 1),
         (&fine, &[2], End::Protocol, "message 1", 0),

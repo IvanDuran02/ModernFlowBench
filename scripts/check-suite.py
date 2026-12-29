@@ -300,7 +300,8 @@ def derive_run(fixture, plan, plan_objects, setup):
         evidence = found.keep(dict(
             format="trial-1", setup_digest=root, attempt=row["attempt"], cell=record["schedule"].index(cell),
             end=row["end"], detail=row["detail"], duration_ms=row["duration_ms"], operations=row["operations"],
-            answer_digest=answer, edit_digest=edit_digest, proof="emptied",
+            answer_digest=answer, edit_digest=edit_digest, exit_code=row["exit_code"], oom_kills=row["oom_kills"],
+            proof="emptied",
             **{field: expected[field] for field in ("protected", "managed", "marked")}))
         names = dict(run_id=run, attempt_id=f"attempt_{row['attempt']}", lease_id=f"lease_{row['attempt']}")
         duration = dict(value=row["duration_ms"], reason=None)
@@ -406,6 +407,8 @@ assert samples.keys() == {row["properties"]["format"]["const"]
                           for row in private.schema["$defs"].values()
                           if "format" in row.get("properties", {})}
 plain = dict(exec=False, encoding="utf8", data="")
+# A trial without an edit.
+empty = dict(answer_digest=None, edit_digest=None, protected=[], managed=[])
 invalid = {
     "authored-oracle-1": [
         lambda d: d.update(canary="mfb-canary-1"), lambda d: d.update(checks=[]),
@@ -458,7 +461,10 @@ invalid = {
         lambda d: d.update(end="passed"), lambda d: d.update(end="timeout"), lambda d: d.update(edit_digest=None),
         lambda d: d.update(answer_digest=None), lambda d: d.update(proof="assumed"), lambda d: d.update(cell=-1),
         lambda d: d.update(duration_ms=-1), lambda d: d.update(operations=["1"]),
-        lambda d: d.update(managed=["../a"]), lambda d: d.update(attempt="1"), lambda d: d.pop("marked")],
+        lambda d: d.update(managed=["../a"]), lambda d: d.update(attempt="1"), lambda d: d.pop("marked"),
+        lambda d: d.update(exit_code=-1), lambda d: d.update(oom_kills="1"),
+        lambda d: d.update(empty, end="exited", exit_code=None),
+        lambda d: d.update(empty, end="out_of_memory", oom_kills=0)],
     "edit-1": [
         lambda d: d["files"].update(a="2 " + "0" * 64), lambda d: d["files"].update(a="text"),
         lambda d: d["files"].update({"/a": None})],

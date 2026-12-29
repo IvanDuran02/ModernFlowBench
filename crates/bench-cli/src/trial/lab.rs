@@ -1,10 +1,10 @@
 //! Hostile workers in the real sandbox. None of them uses the network or any
 //! account, and nothing here is started by ordinary tests.
 use super::{
-    tests::{Account, demand, hasty, never},
+    tests::{Account, Fake, demand, hasty, never},
     *,
 };
-use crate::broker::tests::Scratch;
+use crate::{broker::tests::Scratch, suite::tests::ran_one_test};
 use modernflowbench_core::suite::{
     self,
     fixture::{Fixture, locked, setup},
@@ -19,6 +19,7 @@ use std::{
 const WORKER: &str = include_str!("lab.py");
 /// Set in the process of a coordinator that will be killed.
 const CHILD: &str = "MFB_TRIAL_LAB";
+static NEVER: AtomicBool = AtomicBool::new(false);
 
 fn worker(body: &str) -> Vec<u8> {
     format!("{WORKER}\n{body}").into_bytes()
@@ -26,16 +27,30 @@ fn worker(body: &str) -> Vec<u8> {
 
 /// Run one worker with the limits of the fixture.
 fn trial(body: &str) -> Trial {
-    trial_of(&locked(), body, &never())
+    let scratch = Scratch::new();
+    let plan = locked();
+    let dir = scratch.0.join("run");
+    let limits = setup().limits;
+    let mut runner = Runner::create(&dir, &plan, setup().stamp, &worker(body), limits).unwrap();
+    let turn = runner.turn().unwrap().unwrap();
+    runner.run(turn, None, &never()).unwrap()
 }
-fn trial_of(plan: &Locked, body: &str, cancel: &AtomicBool) -> Trial {
+/// `act` gets the name of the service one second after the start.
+fn trial_of(plan: &Locked, body: &str, cancel: &AtomicBool, act: &(dyn Fn(&str) + Sync)) -> Trial {
     let scratch = Scratch::new();
     let trial = {
         let dir = scratch.0.join("run");
         let limits = setup().limits;
         let mut runner = Runner::create(&dir, plan, setup().stamp, &worker(body), limits).unwrap();
         let turn = runner.turn().unwrap().unwrap();
-        runner.run(turn, None, cancel).unwrap()
+        let name = service(&turn.attempt);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                sleep(Duration::from_secs(1));
+                act(&name);
+            });
+            runner.run(turn, None, cancel).unwrap()
+        })
     };
     let gone = Systemd.clear(&service(&trial.report().attempt));
     assert_eq!(gone, Ok(Proof::Absent));
@@ -165,6 +180,8 @@ answer({
     "keys": errno(lambda: syscall(250, 0, -4, 0)),
     "key names": errno(lambda: open("/proc/keys")),
     "namespace": errno(lambda: syscall(272, 0x10000000)) is not None,
+    "device": errno(lambda: open("/dev/new", "w")),
+    "null": errno(lambda: open("/dev/null", "w").write("text")),
     "mount": errno(lambda: syscall(165, b"x", b"/tmp", b"tmpfs", 0, None)),
     "parent": errno(lambda: syscall(101, 16, 1, 0, 0)),
     "groups": errno(lambda: os.listdir("/sys/fs/cgroup")),
@@ -192,6 +209,8 @@ answer({
         "keys": denied,
         "key names": "Permission denied",
         "namespace": true,
+        "device": "Read-only file system",
+        "null": null,
         "mount": denied,
         "parent": denied,
         "groups": "No such file or directory",
@@ -313,31 +332,63 @@ for folder in ("/work", "/home", "/tmp"):
         errno(lambda: [file.write(bytes(1 << 20)) for _ in range(1 << 10)])
 send(answer="done")
 "#;
+    // The worker itself needs more memory than there is.
+    let eater = "data = [bytes([1]) * (1 << 20) for _ in range(1 << 12)]";
     let (long, short) = (locked(), hasty());
+    let nothing = |_: &str| ();
+    let cancel = never();
+    let cancelled = |_: &str| cancel.store(true, Ordering::Relaxed);
+    let stop = |name: &str| {
+        let stop = ["--user", "stop", name];
+        let status = Command::new("/usr/bin/systemctl").args(stop).status();
+        assert!(status.unwrap().success());
+    };
+    type Row<'a> = (
+        &'a Locked,
+        &'a str,
+        &'a (dyn Fn(&str) + Sync),
+        End,
+        Option<u64>,
+    );
+    let close = "socket.socket(fileno=1).shutdown(socket.SHUT_RDWR)";
+    let table: [Row; 11] = [
+        (&long, "send(answer='done')", &nothing, End::Collected, None),
+        (&long, full, &nothing, End::Unusable, None),
+        (&long, "sys.exit(3)", &nothing, End::Exited, Some(3)),
+        (&long, eater, &nothing, End::OutOfMemory, Some(137)),
+        (&long, "", &stop, End::Interrupted, None),
+        (&long, "send(run='id')", &nothing, End::Protocol, None),
+        (&long, close, &nothing, End::Protocol, None),
+        // The sandbox itself still holds the other end.
+        (
+            &short,
+            "os.close(0); os.close(1)",
+            &nothing,
+            End::Timeout,
+            None,
+        ),
+        (&long, "infer(1, 'text')", &nothing, End::Refused, None),
+        (&short, "", &nothing, End::Timeout, None),
+        (&long, "", &cancelled, End::Cancelled, None),
+    ];
     std::thread::scope(|scope| {
-        for (plan, last, end) in [
-            (&long, "send(answer='done')", End::Collected),
-            (&long, full, End::Unusable),
-            (&long, "sys.exit(1)", End::Exited),
-            (&long, "send(run='id')", End::Protocol),
-            (&long, "infer(1, 'text')", End::Refused),
-            (&short, "", End::Timeout),
-            (&long, "", End::Cancelled),
-        ] {
+        for (plan, last, act, end, exit_code) in table {
+            let cancel = if end == End::Cancelled {
+                &cancel
+            } else {
+                &NEVER
+            };
             scope.spawn(move || {
-                let cancel = never();
-                let trial = std::thread::scope(|scope| {
-                    if end == End::Cancelled {
-                        scope.spawn(|| {
-                            sleep(Duration::from_secs(1));
-                            cancel.store(true, Ordering::Relaxed);
-                        });
-                    }
-                    let body = format!("{WRITERS}\n{last}\ntime.sleep(60)");
-                    trial_of(plan, &body, &cancel)
-                });
+                let body = format!("{WRITERS}\n{last}\ntime.sleep(60)");
+                let trial = trial_of(plan, &body, cancel, act);
                 let report = trial.report();
-                assert_eq!(report.end, end, "{:?}", report.detail);
+                assert_eq!(
+                    (report.end, report.exit_code),
+                    (end, exit_code),
+                    "{report:?}"
+                );
+                let killed = report.oom_kills.is_some_and(|kills| kills > 0);
+                assert_eq!(killed, end == End::OutOfMemory, "{report:?}");
             });
         }
     });
@@ -392,6 +443,19 @@ if child == 0:
     data = [bytes([1]) * (1 << 20) for _ in range(1 << 12)]
     os._exit(0)
 killed = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+used = resource.getrusage(resource.RUSAGE_CHILDREN)
+before = used.ru_utime + used.ru_stime
+def spin():
+    end = time.monotonic() + 1
+    for _ in range(4):
+        if os.fork() == 0:
+            while time.monotonic() < end:
+                pass
+            os._exit(0)
+    for _ in range(4):
+        os.wait()
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return used.ru_utime + used.ru_stime - before
 def fill(folder):
     with open(f"{folder}/fill", "wb", buffering=0) as file:
         try:
@@ -406,7 +470,8 @@ answer({
     "stopped": stopped,
     "children": len(children),
     "killed": killed,
-    "sizes": [fill(folder) for folder in ("/work", "/home", "/tmp")],
+    "sizes": [fill(folder) for folder in ("/work", "/home", "/tmp", "/dev/shm")],
+    "processor": spin(),
 })
 "#,
     );
@@ -415,16 +480,23 @@ answer({
     let children = seen["children"].as_u64().unwrap();
     assert!((8..limits.tasks).contains(&children), "{children}");
     assert_eq!(seen["killed"], -9);
-    let sizes: [u64; 3] = serde_json::from_value(seen["sizes"].clone()).unwrap();
+    // One processor for one second, whatever the number of processes.
+    assert_eq!(limits.cpu_percent, 100);
+    let processor = seen["processor"].as_f64().unwrap();
+    assert!((0.1..1.5).contains(&processor), "{processor}");
+    let sizes: [u64; 4] = serde_json::from_value(seen["sizes"].clone()).unwrap();
     let allowed = [
         limits.project_bytes,
         limits.home_bytes,
+        limits.scratch_bytes,
         limits.scratch_bytes,
     ];
     for (size, allowed) in sizes.into_iter().zip(allowed) {
         assert!((allowed / 2..=allowed).contains(&size), "{sizes:?}");
     }
     assert_eq!(trial.report().end, End::Collected);
+    // The kernel has killed one child, and the record shows it.
+    assert_eq!(trial.report().oom_kills, Some(1));
 }
 
 /// A coordinator in its own process is killed at any time. Nothing of its
@@ -531,4 +603,37 @@ fn a_sandbox_without_a_coordinator_ends_in_time() {
             .len()
             > 10
     );
+}
+
+/// A trial that could not be recorded does not start.
+#[test]
+#[ignore = "requires a Linux lab with Bubblewrap"]
+fn a_trial_needs_free_space() {
+    if std::env::var_os(CHILD).is_none() {
+        // The same test again, with a small disk for its files.
+        let mut child = Command::new("/usr/bin/bwrap");
+        for folder in ["/usr", "/lib", "/lib64"] {
+            child.args(["--ro-bind-try", folder, folder]);
+        }
+        child.args(["--dev", "/dev", "--proc", "/proc", "--ro-bind"]);
+        child.arg(std::env::current_exe().unwrap()).arg("/test");
+        child.args([
+            "--perms",
+            "0700",
+            "--size",
+            "100000000",
+            "--tmpfs",
+            "/small",
+        ]);
+        child.args(["--setenv", "TMPDIR", "/small", "--setenv", CHILD, "1"]);
+        let name = "trial::lab::a_trial_needs_free_space";
+        ran_one_test(child.args(["/test", "--ignored", "--exact", name]));
+        return;
+    }
+    let plan = locked();
+    let fake = Fake::new(|_, _| unreachable!());
+    let mut runner = fake.create(&plan).unwrap();
+    let turn = runner.turn().unwrap().unwrap();
+    assert_eq!(runner.run(turn, None, &never()).err(), Some(Error::Space));
+    assert!(runner.receipts().unwrap().is_empty());
 }

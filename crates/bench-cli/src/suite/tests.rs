@@ -85,7 +85,7 @@ fn has_few_handles(test: &str) -> bool {
     false
 }
 /// Without a test of this name, the child would succeed too.
-pub(super) fn ran_one_test(child: &mut Command) {
+pub(crate) fn ran_one_test(child: &mut Command) {
     let output = child.output().unwrap();
     let shown = String::from_utf8_lossy(&output.stdout);
     let passed = shown.contains("test result: ok. 1 passed;");

@@ -1,5 +1,7 @@
 //! Concurrent admission for trusted controllers on one Linux computer.
 mod computer;
+mod output;
+pub use output::{Capture, Output};
 #[cfg(test)]
 mod tests;
 
@@ -40,6 +42,7 @@ pub enum Error {
     Lost,
     Expired,
     Interrupted,
+    OutputLimit,
     Duplicate,
     Ownership,
     Running,

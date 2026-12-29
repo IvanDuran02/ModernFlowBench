@@ -17,6 +17,16 @@ WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
 CASES = [
+    ("cli", "admission/output.rs", "limit - bytes + 1", "limit - bytes",
+     "a_line_never_sets_the_buffer_size"),
+    ("cli", "admission/output.rs", "digest.update(&buffer[..n]);", "",
+     "a_line_never_sets_the_buffer_size"),
+    ("cli", "admission/output.rs", "excerpt.clear();", "",
+     "a_line_never_sets_the_buffer_size"),
+    ("cli", "admission/output.rs", "if !suppressed", "if true",
+     "a_line_never_sets_the_buffer_size"),
+    ("cli", "admission/output.rs", "Capture::Cancel => return Err(Error::Interrupted)", "Capture::Cancel => ()",
+     "a_silent_writer_cannot_hide_cancellation"),
     ("cli", "admission/mod.rs", "needed.max(reclaim)", "needed",
      "a_small_jobs_quota_can_pause_a_large_disk"),
     ("cli", "admission/mod.rs", "if worst > host as u8", "if false",

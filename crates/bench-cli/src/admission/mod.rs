@@ -91,8 +91,9 @@ fn point(_step: &str, _after: bool) {
 
 fn install(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("v1.sql"))?;
+    db.execute_batch(include_str!("v2.sql"))?;
     for table in [
-        "pool", "policy", "lease", "term", "start", "release", "lost",
+        "pool", "policy", "lease", "term", "start", "ready", "release", "lost",
     ] {
         for action in ["UPDATE", "DELETE"] {
             db.execute_batch(&format!(
@@ -192,7 +193,7 @@ fn connect(dir: &Path, computer: &Computer) -> Result<(Connection, String)> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let reference = Connection::open_in_memory()?;
     install(&reference)?;
-    if version != 1 || storage::schema(&db)? != storage::schema(&reference)? {
+    if version != 2 || storage::schema(&db)? != storage::schema(&reference)? {
         return Err(Error::Version);
     }
     let (machine, parent): (String, String) =
@@ -556,24 +557,23 @@ impl Controller {
         Ok(levels)
     }
 
-    /// The group is populated but still waiting for its first instruction.
-    pub fn start(&self, attempt: Id, job: &str) -> Result<Levels> {
+    /// Commit the group name before creating any processes in it.
+    pub fn prepare(&self, attempt: Id, job: &str) -> Result<Levels> {
         let mut db = self.db()?;
-        if !self.inside(job) {
+        if !self.inside(job) || self.computer.populated(job)? {
             return Err(Error::Group);
         }
         let reading = self.measure(&db)?;
-        if !self.computer.populated(job)? {
-            return Err(Error::Group);
-        }
         let tx = self.begin(&mut db)?;
-        let (deadline, started, l) = self.owned(&tx, attempt)?;
-        let now = self.clock.now();
-        if deadline <= now {
-            return Err(Error::Expired);
-        }
-        if started.is_some() {
+        let (deadline, bound, l) = self.owned(&tx, attempt)?;
+        if bound.is_some() {
             return Err(Error::Duplicate);
+        }
+        if tx
+            .prepare("SELECT 1 FROM start WHERE job=?")?
+            .exists([job])?
+        {
+            return Err(Error::Group);
         }
         let mut groups = tx.prepare("SELECT job FROM active WHERE job IS NOT NULL")?;
         for other in groups.query_map([], |r| r.get::<_, String>(0))? {
@@ -583,13 +583,54 @@ impl Controller {
             }
         }
         drop(groups);
+        self.authorize(tx, reading, attempt, deadline, l, Some(job))
+    }
+
+    /// The prepared group must be waiting for its first instruction.
+    pub fn start(&self, attempt: Id) -> Result<Levels> {
+        let mut db = self.db()?;
+        let (_, job, _) = self.owned(&db, attempt)?;
+        let job = job.ok_or(Error::Group)?;
+        let reading = self.measure(&db)?;
+        if !self.computer.populated(&job)? {
+            return Err(Error::Group);
+        }
+        let tx = self.begin(&mut db)?;
+        let (deadline, _, l) = self.owned(&tx, attempt)?;
+        if tx
+            .prepare("SELECT 1 FROM ready WHERE attempt=?")?
+            .exists([attempt.0])?
+        {
+            return Err(Error::Duplicate);
+        }
+        self.authorize(tx, reading, attempt, deadline, l, None)
+    }
+
+    fn authorize(
+        &self,
+        tx: Transaction<'_>,
+        reading: Reading,
+        attempt: Id,
+        deadline: i64,
+        l: Limits,
+        prepare: Option<&str>,
+    ) -> Result<Levels> {
+        let now = self.clock.now();
+        if deadline <= now {
+            return Err(Error::Expired);
+        }
         let (levels, refusal) = reading.assess(&tx, now, Some(l), true)?;
         if let Some(error) = refusal {
             commit(tx, "pressure")?;
             return Err(error);
         }
-        tx.execute("INSERT INTO start VALUES(?,?)", (attempt.0, job))?;
-        commit(tx, "start")?;
+        if let Some(job) = prepare {
+            tx.execute("INSERT INTO start VALUES(?,?)", (attempt.0, job))?;
+            commit(tx, "prepare")?;
+        } else {
+            tx.execute("INSERT INTO ready VALUES(?)", [attempt.0])?;
+            commit(tx, "start")?;
+        }
         if self.clock.now() >= deadline {
             return Err(Error::Expired);
         }

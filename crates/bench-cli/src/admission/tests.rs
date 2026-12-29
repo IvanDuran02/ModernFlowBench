@@ -52,11 +52,15 @@ fn files() -> Scratch {
         ("memory.stat", "inactive_file 0"),
         ("pids.max", "max"),
         ("pids.current", "0"),
-        ("one/cgroup.events", "populated 1"),
+        ("one/cgroup.events", "populated 0"),
     ] {
         group(&dir.0, key, value)
     }
     dir
+}
+fn waiting(a: &Controller, id: Id) {
+    a.prepare(id, JOB).unwrap();
+    group(&a.dir, "one/cgroup.events", "populated 1");
 }
 fn all(n: u64) -> Limits {
     Limits {
@@ -189,6 +193,8 @@ fn invalid_vectors_and_large_numbers() {
     c.limits = all(1);
     c.scratch = None;
     assert_eq!(a.reserve(&c), Err(Invalid));
+    c.scratch = Some(dir.0.join(DATABASE));
+    assert_eq!(a.reserve(&c), Err(Volume));
     c.scratch = Some("/proc".into());
     assert_eq!(a.reserve(&c), Err(Volume));
     a.reserve(&claim(&dir.0, 2, 100)).unwrap();
@@ -262,7 +268,21 @@ fn ancestor_limits_and_bad_measurements() {
         assert_eq!(a.reserve(&claim(&dir.0, 1, 1)), Err(Unmeasured(name)));
         fs::write(path, original).unwrap();
     }
+    for (file, input, key) in [
+        ("proc/loadavg", "0 0 0 2/1 5", "loadavg"),
+        ("proc/loadavg", "0 0 0 0/0 5", "loadavg"),
+        ("proc/meminfo", "MemAvailable: 2 MB", "MemAvailable:"),
+    ] {
+        let original = fs::read(dir.0.join(file)).unwrap();
+        write(&dir.0, file, input);
+        assert_eq!(free(), Err(Unmeasured(key)));
+        fs::write(dir.0.join(file), original).unwrap();
+    }
     write(&dir.0, "sys/fs/cgroup/cgroup.type", "domain");
+    assert_eq!(
+        Controller::on(&dir.0, fake(&dir.0)).err(),
+        Some(Unmeasured("cgroup root"))
+    );
     assert_eq!(free(), Err(Unmeasured("cgroup root")));
     fs::remove_file(dir.0.join("sys/fs/cgroup/cgroup.type")).unwrap();
     write(
@@ -304,17 +324,15 @@ fn pressure_has_memory_across_controllers() {
     assert_eq!(b.reserve(&c), Err(Paused(ScratchBytes, 1)));
     let no_disk = memory_job(&dir.0, 2);
     b.reserve(&no_disk).unwrap();
+    waiting(&b, no_disk.attempt);
     b.computer.disk = Some((9, 1000));
     assert_eq!(
         b.reserve(&memory_job(&dir.0, 3)),
         Err(Emergency(ScratchBytes, 17))
     );
-    assert_eq!(
-        b.start(no_disk.attempt, JOB),
-        Err(Emergency(ScratchBytes, 17))
-    );
+    assert_eq!(b.start(no_disk.attempt), Err(Emergency(ScratchBytes, 17)));
     b.computer.disk = Some((26, 1000));
-    b.start(no_disk.attempt, JOB).unwrap();
+    b.start(no_disk.attempt).unwrap();
     b.computer.disk = Some((36, 1000));
     assert_eq!(b.reserve(&c).unwrap()[3].1, SuppressDiagnostics);
 }
@@ -333,21 +351,23 @@ fn only_the_owner_can_extend_or_return_a_live_claim() {
     let id = c.attempt;
     a.reserve(&c).unwrap();
     assert_eq!(b.renew(id, 200), Err(Ownership));
-    assert_eq!(b.start(id, JOB), Err(Ownership));
+    assert_eq!(b.start(id), Err(Ownership));
     assert_eq!(b.release(id), Err(Ownership));
     assert_eq!(a.renew(id, DAY + 11), Err(Expired));
     assert_eq!(a.renew(id, 100), Err(Expired));
     a.renew(id, 200).unwrap();
     a.clock.override_ms.set(Some(100));
     a.renew(id, 300).unwrap();
+    waiting(&a, id);
     a.clock.override_ms.set(Some(300));
-    assert_eq!(a.start(id, JOB), Err(Expired));
+    assert_eq!(a.start(id), Err(Expired));
     assert_eq!(a.renew(id, 400), Err(Expired));
     assert_eq!(b.reserve(&c), Err(Duplicate));
     assert_eq!(b.order().unwrap(), vec![id]);
+    group(&dir.0, "one/cgroup.events", "populated 0");
     a.release(id).unwrap();
     assert_eq!(b.reserve(&c), Err(Duplicate));
-    assert_eq!(a.start(id, JOB), Err(Ownership));
+    assert_eq!(a.start(id), Err(Ownership));
 }
 
 #[test]
@@ -356,38 +376,42 @@ fn start_rechecks_headroom_and_requires_disjoint_populated_groups() {
     let mut a = open(&dir.0);
     let c = claim(&dir.0, 1, 5);
     a.reserve(&c).unwrap();
-    for job in [
-        PARENT,
-        "/user/jobs2",
-        "/user/jobs/../one",
-        "/user/jobs/absent",
-    ] {
-        assert_eq!(a.start(c.attempt, job), Err(Group));
+    for job in [PARENT, "/user/jobs2", "/user/jobs/../one", "/user/jobs/"] {
+        assert_eq!(a.prepare(c.attempt, job), Err(Group));
     }
+    assert_eq!(a.start(c.attempt), Err(Group));
+    group(&dir.0, "one/cgroup.events", "populated 1");
+    assert_eq!(a.prepare(c.attempt, JOB), Err(Group));
     group(&dir.0, "one/cgroup.events", "populated 0");
-    assert_eq!(a.start(c.attempt, JOB), Err(Group));
+    a.prepare(c.attempt, JOB).unwrap();
+    assert_eq!(a.prepare(c.attempt, JOB), Err(Duplicate));
+    assert_eq!(a.start(c.attempt), Err(Group));
     group(&dir.0, "one/cgroup.events", "populated 1");
     a.computer.disk = Some((19, 1000));
-    assert_eq!(a.start(c.attempt, JOB), Err(Short(ScratchBytes, 1)));
+    assert_eq!(a.start(c.attempt), Err(Short(ScratchBytes, 1)));
     a.computer.disk = Some((20, 1000));
-    a.start(c.attempt, JOB).unwrap();
+    a.start(c.attempt).unwrap();
+    assert_eq!(a.start(c.attempt), Err(Duplicate));
     a.computer.disk = Some((1000, 1000));
     let other = claim(&dir.0, 2, 5);
     a.reserve(&other).unwrap();
-    group(&dir.0, "one/child/cgroup.events", "populated 1");
+    group(&dir.0, "one/child/cgroup.events", "populated 0");
     for job in [JOB, "/user/jobs/one/child"] {
-        assert_eq!(a.start(other.attempt, job), Err(Group));
+        assert_eq!(a.prepare(other.attempt, job), Err(Group));
     }
     assert_eq!(a.release(c.attempt), Err(Running));
     group(&dir.0, "one/cgroup.events", "populated 0\npopulated 1");
     assert_eq!(a.release(c.attempt), Err(Running));
     group(&dir.0, "one/cgroup.events", "populated 0");
     a.release(c.attempt).unwrap();
-    a.start(other.attempt, "/user/jobs/one/child").unwrap();
+    assert_eq!(a.prepare(other.attempt, JOB), Err(Group));
+    a.prepare(other.attempt, "/user/jobs/two/child").unwrap();
+    group(&dir.0, "two/child/cgroup.events", "populated 1");
+    a.start(other.attempt).unwrap();
+    group(&dir.0, "two/cgroup.events", "populated 0");
     let third = claim(&dir.0, 3, 5);
     a.reserve(&third).unwrap();
-    group(&dir.0, "one/cgroup.events", "populated 1");
-    assert_eq!(a.start(third.attempt, JOB), Err(Group));
+    assert_eq!(a.prepare(third.attempt, "/user/jobs/two"), Err(Group));
 }
 
 thread_local! {
@@ -454,7 +478,8 @@ fn running_usage_counts_once_and_only_up_to_the_claim() {
     let b = open(&dir.0);
     let c = claim(&dir.0, 1, 40);
     a.reserve(&c).unwrap();
-    a.start(c.attempt, JOB).unwrap();
+    waiting(&a, c.attempt);
+    a.start(c.attempt).unwrap();
     group(&dir.0, "memory.max", "65");
     group(&dir.0, "pids.max", "65");
     let next = claim(&dir.0, 2, 41);
@@ -484,7 +509,8 @@ fn loss_fences_the_owner_and_orders_unusable_results_first() {
     let three = claim(&dir.0, 3, 10);
     let four = claim(&dir.0, 4, 10);
     a.reserve(&one).unwrap();
-    a.start(one.attempt, JOB).unwrap();
+    waiting(&a, one.attempt);
+    a.start(one.attempt).unwrap();
     for c in [&two, &three, &four] {
         b.reserve(c).unwrap();
     }
@@ -512,12 +538,14 @@ fn missing_lock_is_no_proof_and_only_a_local_reboot_ends_every_job() {
     let a = open(&dir.0);
     let c = claim(&dir.0, 1, 100);
     a.reserve(&c).unwrap();
-    a.start(c.attempt, JOB).unwrap();
+    waiting(&a, c.attempt);
+    a.start(c.attempt).unwrap();
     let name = dir.0.join(format!("controller-{}", a.id));
     fs::remove_file(&name).unwrap();
     drop(a);
     let b = open(&dir.0);
     assert_eq!(b.order().unwrap(), [c.attempt]);
+    group(&dir.0, "one/cgroup.events", "populated 0");
     fs::write(name, [0; 32]).unwrap();
     assert_eq!(b.order().unwrap(), [c.attempt]);
     write(&dir.0, BOOT, "00000000-0000-0000-0000-000000000002");
@@ -553,9 +581,9 @@ fn journal_rules_and_version_are_checked() {
     ] {
         assert!(db.execute_batch(sql).is_err(), "{sql}");
     }
-    db.execute_batch("PRAGMA user_version=2").unwrap();
+    db.execute_batch("PRAGMA user_version=1").unwrap();
     assert_eq!(a.order(), Err(Version));
-    db.execute_batch("PRAGMA user_version=1; DROP TRIGGER proof")
+    db.execute_batch("PRAGMA user_version=2; DROP TRIGGER proof")
         .unwrap();
     assert_eq!(a.order(), Err(Version));
 }
@@ -623,7 +651,8 @@ fn child_process() {
             match a.reserve(&c) {
                 Ok(_) => {
                     if round == 32 {
-                        a.start(c.attempt, JOB).unwrap();
+                        waiting(&a, c.attempt);
+                        a.start(c.attempt).unwrap();
                     }
                     send("won");
                     receive();
@@ -647,7 +676,8 @@ fn child_process() {
     let c = claim(&dir, 1, 1);
     a.reserve(&c).unwrap();
     if task != "unstarted" {
-        a.start(c.attempt, JOB).unwrap();
+        waiting(&a, c.attempt);
+        a.start(c.attempt).unwrap();
         a.renew(c.attempt, 200).unwrap();
         if task != "restarted" {
             group(&dir, "one/cgroup.events", "populated 0");
@@ -755,7 +785,7 @@ fn processes_share_the_last_slots_and_keep_a_killed_winners_claim() {
 
 fn state(db: &Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
     [
-        "pool", "policy", "pressure", "lease", "term", "start", "release", "lost",
+        "pool", "policy", "pressure", "lease", "term", "start", "release", "lost", "ready",
     ]
     .map(|table| {
         let mut q = db
@@ -777,6 +807,7 @@ fn sigkill_around_each_commit_recovers_twice() {
         "create",
         "link",
         "reserve",
+        "prepare",
         "start",
         "renew",
         "release",
@@ -805,11 +836,15 @@ fn sigkill_around_each_commit_recovers_twice() {
             }
             let first = open(&dir.0);
             let db = first.db().unwrap();
-            let before = state(&db);
-            let _second = open(&dir.0);
+            let mut before = state(&db);
+            let previous = first.id.clone();
+            drop(first);
+            let second = open(&dir.0);
             if step == "link" {
                 assert_eq!(before[7].len(), usize::from(after));
             }
+            // Only the session we just closed has been added to the loss history.
+            before[7].push(vec![previous.into()]);
             assert_eq!(state(&db), before, "{step} {after}");
             let count = |table: &str| {
                 db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
@@ -817,7 +852,20 @@ fn sigkill_around_each_commit_recovers_twice() {
                 })
                 .unwrap()
             };
-            let held = matches!(step, "start" | "renew") && (step == "renew" || after);
+            let held = matches!(step, "start" | "renew");
+            if step == "prepare" {
+                assert_eq!(count("start"), usize::from(after));
+            }
+            if step == "start" {
+                assert_eq!(count("ready"), usize::from(after));
+                assert_eq!(
+                    second.reserve(&claim(&dir.0, 2, 100)),
+                    Err(Short(CpuMillis, 1))
+                );
+                group(&dir.0, "one/cgroup.events", "populated 0");
+                assert!(second.order().unwrap().is_empty());
+                continue;
+            }
             assert_eq!(count("active"), usize::from(held), "{step} {after}");
             assert_eq!(count("lease"), count("release") + count("active"));
             if step == "reserve" {

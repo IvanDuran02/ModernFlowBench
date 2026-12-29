@@ -9,8 +9,8 @@ Use one user, one stable machine ID, one host cgroup v2 hierarchy, one parent gr
 1. Call `admission::create(dir, &policy)` once. Supply a normalized absolute group path below the root. Set positive ceilings and emergency reserves in all five units. Fixed growth can be zero. Each sum must fit a signed 64-bit integer. Include journal growth and recovery space. Creation publishes a staged database atomically. Preserve abandoned staging files for inspection.
 2. Each controller calls `Controller::open(dir)`. This checks the journal and reconciles prior owners. Keep the handle alive. Serialize its calls and never pass it to a child.
 3. Call `reserve(&claim)` with a new attempt ID, positive CPU, memory and process limits, and a deadline in boot milliseconds including suspend. Use `broker::boot_ms()`. Allow at most 24 hours ahead. Give a scratch directory on the pool filesystem and positive byte and file limits. For no disk use, omit the path and set both to zero. Keep the path and its mount stable.
-4. Prepare a unique populated group strictly inside the parent. Its entire tree must stay there. Never nest active job groups, reuse their names, move their processes or repopulate an empty group. The job must wait for its task and exit on controller loss while waiting. Call `start(attempt, group)` before sending anything. It checks live capacity again. On failure, withhold the task and tear down the waiting job. Enforce the deadline independently.
-5. Check the returned pressure levels on reserve and start. Call `pressure()` for a fresh reading. Only the owner may `renew(attempt, later_deadline)` before expiry. The same 24-hour bound applies.
+4. Call `prepare(attempt, group)` with a unique absent or empty group strictly inside the parent. Only after success may the controller populate it. Never queue a launch that could still create a process after the owner exits. Its entire tree must stay there. Never nest active job groups, reuse their names, move their processes or repopulate an empty group. The job must wait for its task and exit on controller loss while waiting. Call `start(attempt)` before sending anything. It checks live capacity again. On failure, withhold the task and tear down the waiting job. Enforce the deadline independently.
+5. Check the returned pressure levels on reserve, prepare and start. Call `pressure()` for a fresh reading. Only the owner may `renew(attempt, later_deadline)` before expiry. The same 24-hour bound applies.
 6. After the job ends, close all handles, including handles to files in memory. Call `release(attempt)` even after expiry. An unused reservation can be returned directly. A committed attempt ID can never be reserved again.
 
 ## What fits
@@ -40,8 +40,8 @@ A falling level can still leave a lower restriction in force. Pause blocks new c
 
 Each controller locks an anonymous file before publishing its name. Another controller that obtains the lock records permanent loss before inspecting jobs. A missing lock file alone proves nothing. Expiry alone frees nothing. Open, reserve and order repeat recovery. Only three proofs release claims.
 
-- **unstarted** means the owner returned the claim or was fenced before a start was recorded.
-- **ended** means the library observed a missing group or `populated 0` after start. Unclear status retains the claim.
+- **unstarted** means the owner returned the claim or was fenced before a group was bound.
+- **ended** means the library observed a missing group or `populated 0` after preparation, even if the task never started. Unclear status retains the claim.
 - **restarted** means the same computer has a different boot ID.
 
 These proofs cover the job under the caller contract. They do not show that persistent files were deleted or provider charges settled.
@@ -68,9 +68,9 @@ These proofs cover the job under the caller contract. They do not show that pers
 | Paused(pool, amount) | Restore this many units to leave pause. Recheck the full claim. |
 | Emergency(pool, amount) | Stop admissions. Restore this many units to leave emergency, reconcile and check for pause. |
 
-## Private format admission-pool-1
+## Private format admission-pool-2
 
-The [schema](../crates/bench-cli/src/admission/v1.sql) uses `pool.sqlite3` with user version 1. The supervisor locks its directory for life and abandons active work on resume. Sharing its journal would require a new lock model and a migration. This journal is separate. Keep it private. Unknown schemas and versions are refused.
+The [base schema](../crates/bench-cli/src/admission/v1.sql) and [second revision](../crates/bench-cli/src/admission/v2.sql) create `pool.sqlite3` with user version 2. The unpublished first revision lacks a safe preparation step. It cannot be resumed or upgraded in place. The supervisor locks its directory for life and abandons active work on resume. Sharing its journal would require a new lock model and a migration. This journal is separate. Keep it private. Unknown schemas and versions are refused.
 
 | Record | Fields and units |
 | --- | --- |
@@ -79,7 +79,8 @@ The [schema](../crates/bench-cli/src/admission/v1.sql) uses `pool.sqlite3` with 
 | pressure | resource as above, level 0 normal, 1 suppress diagnostics, 2 pause, 3 emergency. revision counts transitions |
 | lease | number in reservation order, attempt as 32 bytes, controller as SHA-256 hex of a random nonce, boot as SHA-256 hex of the boot UUID text. cpu, ram, processes, scratch and files use policy units in order |
 | term | attempt, deadline in boot milliseconds. The largest deadline applies |
-| start | attempt, job group path |
+| start | attempt, unique job group path bound before allocation |
+| ready | attempt authorized once to receive its task |
 | release | attempt, proof as defined above |
 | lost | controller identity |
 | controller-&lt;identity&gt; | 32 random bytes, locked while the controller lives |

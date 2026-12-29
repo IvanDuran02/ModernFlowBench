@@ -71,13 +71,16 @@ pub(super) trait Host {
 
 /// One sandbox. Dropping it ends everything in it.
 pub(super) trait Room {
+    /// Optional measurement, independent of the counters used for grading.
+    fn initial_cpu(&self) -> Option<u64> {
+        None
+    }
     /// Leads to standard input and output of the worker.
     fn stream(&self) -> &UnixStream;
     /// Whether nothing in it runs any more. After the stream has ended this
     /// waits a while, because processes close their handles before they end.
     fn ended(&self, watch: &Watch) -> bool;
-    /// End everything in it. Only this gives access to the files, so nobody can
-    /// read them while something could still write.
+    /// Only the stopped project can supply the edit.
     fn stop(self: Box<Self>, watch: Option<&Watch>) -> Result<Stopped>;
 }
 
@@ -91,6 +94,8 @@ pub(super) struct Stopped {
     pub oom_kills: Option<u64>,
     /// The folder of the project. Its files are gone once this is closed.
     pub project: File,
+    pub scratch: Option<File>,
+    pub usage: Usage,
     /// Bytes already queued when the conversation ended.
     pub unread: Vec<u8>,
 }
@@ -378,12 +383,13 @@ impl Systemd {
             .spawn();
         let client = Client(client.map_err(|_| Error::Sandbox("needs systemd"))?);
         let expected = pin.map(|(_, group)| group);
-        let (group, project, allocated) = enter(spec, &stream, &status, expected)?;
+        let (group, project, scratch, allocated) = enter(spec, &stream, &status, expected)?;
         let room = Box::new(Unit {
             name: spec.name.to_owned(),
             stream,
             group,
             project: Some(project),
+            scratch,
             client,
             status,
         });
@@ -418,7 +424,7 @@ fn enter(
     stream: &UnixStream,
     status: &UnixStream,
     expected: Option<&str>,
-) -> Result<(Group, File, u64)> {
+) -> Result<(Group, File, Option<File>, u64)> {
     let end = Instant::now() + PATIENCE;
     let report = line(status, end).ok_or(Error::Sandbox("did not start"))?;
     let report: serde_json::Value =
@@ -443,6 +449,7 @@ fn enter(
     }
     let folder = |name| File::open(format!("{process}/root/{name}"));
     let (project, home) = (folder("work")?, folder("home")?);
+    let scratch = folder("tmp").ok();
     let opened = Group::open(group)?;
     // The process was still the one from the report when all of these were
     // opened, because nothing else can be in the same namespace and group.
@@ -463,7 +470,7 @@ fn enter(
                 .ok_or(Error::Space)?;
         }
     }
-    Ok((opened, project, bytes))
+    Ok((opened, project, scratch, bytes))
 }
 
 /// One short line, read byte by byte so that nothing after it gets lost.
@@ -581,6 +588,8 @@ fn recovery_empties_a_group_with_the_pin_on_descriptor_ten() {
 
 /// The control group of a service. No process can leave it.
 struct Group {
+    cpu: Option<File>,
+    peak: Option<File>,
     kill: File,
     events: File,
     memory: File,
@@ -597,7 +606,19 @@ impl Group {
             kill: writable.write(true).open(folder.join("cgroup.kill"))?,
             events: File::open(folder.join("cgroup.events"))?,
             memory: File::open(folder.join("memory.events"))?,
+            cpu: File::open(folder.join("cpu.stat")).ok(),
+            peak: File::open(folder.join("memory.peak")).ok(),
         })
+    }
+    fn cpu_usec(&self) -> Option<u64> {
+        let mut bytes = [0; 1024];
+        let n = self.cpu.as_ref()?.read_at(&mut bytes, 0).ok()?;
+        count(&bytes[..n], "usage_usec")
+    }
+    fn peak_bytes(&self) -> Option<u64> {
+        let mut bytes = [0; 64];
+        let n = self.peak.as_ref()?.read_at(&mut bytes, 0).ok()?;
+        std::str::from_utf8(&bytes[..n]).ok()?.trim().parse().ok()
     }
     /// The service manager removes the group as soon as it is empty.
     fn gone(error: &std::io::Error) -> bool {
@@ -646,7 +667,14 @@ impl Drop for Client {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Usage {
+    pub cpu_usec: Option<u64>,
+    pub peak_bytes: Option<u64>,
+}
+
 struct Unit {
+    scratch: Option<File>,
     name: String,
     stream: UnixStream,
     group: Group,
@@ -672,6 +700,9 @@ impl Unit {
 }
 
 impl Room for Unit {
+    fn initial_cpu(&self) -> Option<u64> {
+        self.group.cpu_usec()
+    }
     fn stream(&self) -> &UnixStream {
         &self.stream
     }
@@ -692,6 +723,12 @@ impl Room for Unit {
             return Err(stuck());
         }
         let at = watch.map_or_else(boot_ms, Watch::look);
+        // The service manager may already have removed the empty group.
+        // An earlier reading would omit work done after the last reply.
+        let usage = Usage {
+            cpu_usec: self.group.cpu_usec(),
+            peak_bytes: self.group.peak_bytes(),
+        };
         // The service manager has seen it as well when this ends.
         while self.client.0.try_wait()?.is_none() {
             if Instant::now() >= end {
@@ -708,6 +745,8 @@ impl Room for Unit {
             exit_code,
             oom_kills: reported.or(seen),
             unread: unread(&self.stream),
+            scratch: self.scratch.take(),
+            usage,
             project,
         })
     }
@@ -726,6 +765,8 @@ fn test_unit(folder: &Path, state: &str) -> Box<Unit> {
     let events = folder.join("cgroup.events");
     fs::write(&events, state).unwrap();
     let group = Group {
+        cpu: None,
+        peak: None,
         events: File::open(&events).unwrap(),
         memory: File::open(&events).unwrap(),
         kill: File::create(folder.join("cgroup.kill")).unwrap(),
@@ -738,6 +779,7 @@ fn test_unit(folder: &Path, state: &str) -> Box<Unit> {
         status,
         group,
         project: Some(File::open(folder).unwrap()),
+        scratch: None,
         client: Client(Command::new("/usr/bin/true").env_clear().spawn().unwrap()),
     })
 }
@@ -801,4 +843,27 @@ fn whatever_is_missing_has_a_name() {
         let all = Some("needs the cpu, memory and pids controllers");
         assert_eq!(now("254"), all, "{some}");
     }
+}
+
+#[test]
+fn optional_group_counters_have_no_default() {
+    let temp = crate::broker::tests::Scratch::new();
+    let folder = &temp.0;
+    for name in ["cgroup.kill", "cgroup.events", "memory.events"] {
+        File::create(folder.join(name)).unwrap();
+    }
+    let group = Group::open_in(folder).unwrap();
+    assert_eq!(group.cpu_usec(), None);
+    assert_eq!(group.peak_bytes(), None);
+    let cpu = folder.join("cpu.stat");
+    let peak = folder.join("memory.peak");
+    fs::write(&cpu, "usage_usec 32441\nuser_usec 500\nsystem_usec 31941\n").unwrap();
+    fs::write(&peak, "9021000\n").unwrap();
+    let group = Group::open_in(folder).unwrap();
+    assert_eq!(group.cpu_usec(), Some(32441));
+    assert_eq!(group.peak_bytes(), Some(9021000));
+    fs::write(cpu, "user_usec 100\n").unwrap();
+    fs::write(peak, "max\n").unwrap();
+    assert_eq!(group.cpu_usec(), None);
+    assert_eq!(group.peak_bytes(), None);
 }

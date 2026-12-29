@@ -720,6 +720,7 @@ impl Index {
 pub(super) fn legacy_plan() -> Locked {
     old_example(
         Format::Legacy,
+        false,
         "a8bb9f98f5605a093584ee8a5623777d11422849b4209225dea26611b9c5347f",
     )
 }
@@ -728,12 +729,22 @@ pub(super) fn legacy_plan() -> Locked {
 pub(super) fn totals_plan() -> Locked {
     old_example(
         Format::Current,
+        false,
         "dfc9d25e9d5095289e3b1d1ea0a5fdc00124732e19fc06a36a87530a83cf64ef",
     )
 }
 
-#[cfg(test)]
-fn old_example(format: Format, digest: &str) -> Locked {
+#[cfg(any(test, feature = "fixture-tests"))]
+pub(super) fn unpinned() -> Locked {
+    old_example(
+        Format::Current,
+        true,
+        "b81357d0fcb0e2c95e47e7a11987a15e4275233623b3b0d7c06c185715b25185",
+    )
+}
+
+#[cfg(any(test, feature = "fixture-tests"))]
+fn old_example(format: Format, detailed: bool, digest: &str) -> Locked {
     use super::fixture::{Fixture, Parcel, request};
     let fixture = Fixture::load();
     let mut request = request();
@@ -746,7 +757,7 @@ fn old_example(format: Format, digest: &str) -> Locked {
             request,
             &mut Parcel,
             format,
-            false,
+            detailed,
             None,
         )
         .unwrap();
@@ -779,16 +790,7 @@ fn a_new_rule_set_does_not_reinterpret_an_old_plan_or_attempt() {
             )
             .unwrap()
     };
-    let old = propose(Format::Current, true, None);
-    assert_eq!(
-        old.digest(),
-        "b81357d0fcb0e2c95e47e7a11987a15e4275233623b3b0d7c06c185715b25185"
-    );
-    let old = old
-        .confirm("b81357d0fcb0e2c95e47e7a11987a15e4275233623b3b0d7c06c185715b25185")
-        .unwrap();
-    let objects = old.objects();
-    let old = Locked::reopen(old.draft().digest(), |id| Some(objects.get(id)?.to_vec())).unwrap();
+    let old = unpinned();
     assert_eq!(old.activity_rules_digest(), None);
     assert!(old.draft().review()["activity_rules_digest"].is_null());
     let first = activity::rules_digest();

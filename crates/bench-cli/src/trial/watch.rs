@@ -48,6 +48,9 @@ impl Reading {
 struct Observations {
     last: Reading,
     paused_ns: i64,
+    start: i64,
+    // End of a gap and the cumulative pause at that point, in milliseconds.
+    pauses: Vec<(u64, u64)>,
     absent: bool,
     #[cfg(test)]
     readings: std::collections::VecDeque<Reading>,
@@ -65,6 +68,10 @@ impl Observations {
         } else {
             asleep
         };
+        let total = ((self.paused_ns + NS_PER_MS / 2) / NS_PER_MS) as u64;
+        if total > self.pauses.last().map_or(0, |p| p.1) && self.pauses.len() <= 10_000 {
+            self.pauses.push(((now.ms() - self.start) as u64, total));
+        }
         // For an unanswered conversation the full gap counts, including sleep.
         self.absent |= elapsed >= ABSENT_MS * NS_PER_MS;
         self.last = now;
@@ -79,6 +86,8 @@ impl Watch {
         Self(Mutex::new(Observations {
             last: start,
             paused_ns: 0,
+            start: start.ms(),
+            pauses: Vec::new(),
             absent: false,
             #[cfg(test)]
             readings: Default::default(),
@@ -112,6 +121,34 @@ impl Watch {
         // Round once. The duration uses truncated boot timestamps, so it
         // can be one millisecond shorter than the rounded interval.
         duration_ms.min(((ns + NS_PER_MS / 2) / NS_PER_MS) as u64)
+    }
+
+    /// Put a short sleep at the end of its observation gap. The clocks
+    /// cannot say where in that gap it happened. Allocate the differences of
+    /// rounded totals, so short sleeps cannot accumulate rounding errors.
+    pub(super) fn intervals(&self, duration: u64) -> Option<Vec<[u64; 2]>> {
+        let log = self.0.lock().unwrap();
+        if log.pauses.len() > 10_000 {
+            return None;
+        }
+        let mut right = duration;
+        let mut spans = Vec::new();
+        for (i, &(at, total)) in log.pauses.iter().enumerate().rev() {
+            let total = total.min(duration);
+            let prior = if i == 0 {
+                0
+            } else {
+                log.pauses[i - 1].1.min(duration)
+            };
+            // Truncating the clock can move an endpoint by a millisecond.
+            let end = at.max(total).min(right);
+            right = end - (total - prior);
+            if right < end {
+                spans.push([right, end]);
+            }
+        }
+        spans.reverse();
+        Some(spans)
     }
 
     /// Do something that may take its time. Only a process that stands still
@@ -162,6 +199,10 @@ mod tests {
             watch.0.lock().unwrap().observe(sample(boot, awake));
             assert_eq!(watch.paused_ms((boot - 5_000) as u64), paused);
         }
+        assert_eq!(
+            watch.intervals(7149).unwrap(),
+            [[999, 1999], [2049, 2249], [2299, 5299], [5299, 7099]]
+        );
     }
 
     #[test]
@@ -205,6 +246,8 @@ mod tests {
             after: 0,
         });
         assert_eq!(watch.paused_ms(1), 1);
+        assert_eq!(watch.intervals(1).unwrap(), [[0, 1]]);
+        assert!(watch.intervals(0).unwrap().is_empty());
     }
 
     #[test]
@@ -268,6 +311,7 @@ mod tests {
             received: Vec::new(),
             deadline: i64::MAX,
             cancel: &AtomicBool::new(false),
+            recorder: None,
             watch: Watch::new(start),
         };
         let watch = &talk.watch;

@@ -812,6 +812,10 @@ fn a_partial_report_preserves_only_bounded_commands() {
         .as_array_mut()
         .unwrap()
         .truncate(1);
+    assert_eq!(
+        reopen(&record(&case).bytes()).unwrap().commands(),
+        Err(Reason::MissingEnd)
+    );
     assert_eq!(record(&case).commands(), Err(Reason::MissingEnd));
     case["report"]["commands"][0]["start_ms"] = json!(101);
     assert_eq!(record(&case).commands(), Err(Reason::InvalidReport));

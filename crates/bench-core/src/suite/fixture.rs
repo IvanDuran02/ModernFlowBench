@@ -162,6 +162,12 @@ pub fn locked() -> Locked {
     draft.lock(&digest).expect("plan")
 }
 
+/// The reviewed detailed locked-plan-2 from before activity recording.
+#[must_use]
+pub fn unpinned() -> Locked {
+    super::plan::unpinned()
+}
+
 /// A run of any plan with a worker that does not exist.
 #[must_use]
 pub fn setup() -> Setup {

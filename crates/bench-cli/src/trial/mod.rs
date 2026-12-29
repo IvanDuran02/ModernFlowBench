@@ -8,6 +8,7 @@ mod files;
 pub mod grading;
 mod journal;
 mod pooled;
+mod recording;
 mod sandbox;
 mod watch;
 mod wire;
@@ -23,6 +24,7 @@ use modernflowbench_core::suite::{
     Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, Namespace, Proof, Quota, Refusal, Report, Run,
     Setup, Sha, Stamp, TRIAL_GRACE_SECONDS as GRACE_SECONDS, Trial, own_exit,
 };
+use recording::Recorder;
 use rusqlite::Connection;
 use sandbox::{Host, Spec, Systemd};
 use sha2::{Digest, Sha256};
@@ -180,6 +182,8 @@ pub struct Runner<'p> {
     host: Box<dyn Host>,
     #[cfg(test)]
     crash: Option<&'static str>,
+    #[cfg(test)]
+    disable_activity: bool,
     lock: DirectoryLock,
 }
 
@@ -242,6 +246,8 @@ impl<'p> Runner<'p> {
             host,
             #[cfg(test)]
             crash: None,
+            #[cfg(test)]
+            disable_activity: false,
         })
     }
 
@@ -265,6 +271,8 @@ impl<'p> Runner<'p> {
             host,
             #[cfg(test)]
             crash: None,
+            #[cfg(test)]
+            disable_activity: false,
             lock,
         };
         runner.recover()?;
@@ -316,6 +324,18 @@ impl<'p> Runner<'p> {
     pub fn receipts(&self) -> Result<Vec<Receipt>> {
         journal::receipts(&self.database()?)
     }
+    /// Read the private evidence separately. Plans locked without rules have none.
+    pub fn activity(
+        &self,
+        receipt: &Receipt,
+    ) -> Result<Option<modernflowbench_core::suite::activity::Activity>> {
+        journal::activity(
+            &self.database()?,
+            &self.trial(receipt)?,
+            self.plan.activity_rules_digest(),
+        )
+    }
+
     /// Derive the records behind a receipt again.
     pub fn trial(&self, receipt: &Receipt) -> Result<Trial> {
         let db = self.database()?;
@@ -432,12 +452,12 @@ impl<'p> Runner<'p> {
             Ok(room) => {
                 report.proof = room.stop(None)?.proof;
                 report.detail = Some("cancelled".into());
-                return self.finish(report, None);
+                return self.finish(report, None, None);
             }
             Err(error) => {
                 report.proof = self.host.clear(&name)?;
                 report.detail = Some(format!("{error:?}"));
-                self.finish(report, None)?;
+                self.finish(report, None, None)?;
                 return Err(error);
             }
         };
@@ -449,23 +469,27 @@ impl<'p> Runner<'p> {
         {
             report.proof = room.stop(None)?.proof;
             report.detail = Some(detail);
-            return self.finish(report, None);
+            return self.finish(report, None, None);
         }
         if let Some(approval) = &inference
             && let Err((_, detail)) = approval.valid()
         {
             report.proof = room.stop(None)?.proof;
             report.detail = Some(detail);
-            return self.finish(report, None);
+            return self.finish(report, None, None);
         }
         if pool.is_some() && cancel.load(Ordering::Relaxed) {
             report.proof = room.stop(None)?.proof;
             report.detail = Some("cancelled".into());
-            return self.finish(report, None);
+            return self.finish(report, None, None);
         }
         journal::launch(&db, &turn.attempt)?;
         self.point("launched")?;
 
+        let record = self.plan.activity_rules_digest().is_some();
+        #[cfg(test)]
+        let record = record && !self.disable_activity;
+        let cpu = record.then(|| room.initial_cpu()).flatten();
         let start_time = Reading::now();
         let began = start_time.ms();
         let deadline = began + 1000 * seconds as i64;
@@ -479,8 +503,10 @@ impl<'p> Runner<'p> {
             deadline,
             cancel,
             watch: Watch::new(start_time),
+            recorder: record.then(|| Recorder::new(began, cpu)),
         };
         let mut ended = talk.run(&task, inference.as_deref_mut());
+        let recorder = talk.recorder;
         let watch = talk.watch;
         let absent = watch.absent();
         let mut received = talk.received;
@@ -563,11 +589,18 @@ impl<'p> Runner<'p> {
             Err((end, detail)) => (report.end, report.detail) = (end, Some(detail)),
         }
         drop(project);
-        self.finish(report, left.as_ref())
+        let evidence = recorder
+            .map(|recorder| recorder.finish(&report, &watch, stopped.usage, stopped.scratch));
+        self.finish(report, left.as_ref(), evidence)
     }
 
     /// Record how an attempt ended. Nothing of it runs any more.
-    fn finish(&self, mut report: Report, left: Option<&files::Source>) -> Result<Trial> {
+    fn finish(
+        &self,
+        mut report: Report,
+        left: Option<&files::Source>,
+        evidence: Option<recording::Evidence>,
+    ) -> Result<Trial> {
         let trial = match self.run.record_files(self.plan, report.clone(), left) {
             // The files are too much for the project, or do not fit into it.
             Err(refusal) if left.is_some() => {
@@ -579,7 +612,13 @@ impl<'p> Runner<'p> {
         };
         self.point("collected")?;
         // The folder can be somewhere else by now.
-        journal::finish(&mut self.database()?, &trial)?;
+        let pin = self.plan.activity_rules_digest();
+        #[cfg(test)]
+        let pin = pin.filter(|_| !self.disable_activity);
+        let activity = pin
+            .map(|pin| recording::document(&trial, pin, evidence))
+            .transpose()?;
+        journal::finish(&mut self.database()?, &trial, activity.as_ref())?;
         self.point("committed")?;
         Ok(trial)
     }
@@ -616,7 +655,7 @@ impl<'p> Runner<'p> {
             oom_kills: None,
             proof,
         };
-        self.finish(report, None).map(drop)
+        self.finish(report, None, None).map(drop)
     }
 
     /// Tests lose the coordinator here.
@@ -699,6 +738,7 @@ struct Talk<'a> {
     deadline: i64,
     cancel: &'a AtomicBool,
     watch: Watch,
+    recorder: Option<Recorder>,
 }
 
 type Ended<T> = std::result::Result<T, (End, String)>;
@@ -714,7 +754,11 @@ impl broker::CallMonitor for Talk<'_> {
     }
 
     fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
-        self.watch.during(reply)
+        let wait = || match &self.recorder {
+            Some(recorder) => recorder.model(reply),
+            None => reply(),
+        };
+        self.watch.during(wait)
     }
 }
 
@@ -740,6 +784,7 @@ impl Talk<'_> {
         self.send(task, inference.as_deref())?;
         for number in 1.. {
             let line = self.receive(inference.as_deref())?;
+            let received_at = boot_ms();
             let message = wire::message(self.session, &line);
             // Whoever knows a marker has seen something that it must not see.
             // That matters more than anything else about a request.
@@ -759,6 +804,9 @@ impl Talk<'_> {
             if id != number {
                 return Err(wrong());
             }
+            if let Some(recorder) = &mut self.recorder {
+                recorder.request(received_at);
+            }
             let refused = || (End::Refused, "inference was not approved".to_owned());
             let inference = inference.as_mut().ok_or_else(refused)?;
             // The broker refuses that as well, but this comes before the journal.
@@ -775,6 +823,9 @@ impl Talk<'_> {
                 )
             };
             self.send(&output.ok_or_else(wrong)?, Some(inference))?;
+            if let Some(recorder) = &mut self.recorder {
+                recorder.delivered(boot_ms());
+            }
         }
         unreachable!("the loop only returns")
     }

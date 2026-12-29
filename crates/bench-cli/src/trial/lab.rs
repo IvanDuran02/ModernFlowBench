@@ -467,6 +467,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         received: Vec::new(),
         deadline: boot_ms() + 30_000,
         cancel: &cancel,
+        recorder: None,
         watch: Watch::new(Reading::now()),
     };
     let task = wire::task(session, None, "prompt").unwrap();

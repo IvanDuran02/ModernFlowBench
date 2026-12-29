@@ -57,21 +57,22 @@ fn describes(text: &str) -> bool {
     if !text.starts_with("---") && !text.starts_with("+++") {
         return true;
     }
-    let mut lines = text.lines().map(str::trim_end);
+    let mut lines = text.lines();
     if lines.next() != Some("---") {
         return false;
     }
     let mut known = false;
     for line in lines {
-        if matches!(line, "---" | "...") {
+        if line == "---" {
             return true;
         }
         // Other parsers end a line here, and find a field in the rest of it.
         if line.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}']) {
             return false;
         }
-        let value = known && line.starts_with([' ', '\t', '-']);
-        if value || line.is_empty() || line.starts_with('#') {
+        let item = line == "-" || line.starts_with("- ");
+        let value = known && (item || line.starts_with([' ', '\t']));
+        if value || line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
         let field = line.split_once(':');
@@ -80,7 +81,7 @@ fn describes(text: &str) -> bool {
             return false;
         }
     }
-    // Agents disagree about front matter without an end.
+    // Agents disagree about front matter without this end.
     false
 }
 
@@ -93,7 +94,7 @@ fn settings_are_told_apart_from_text() {
         "# Title\n\n---\n\nhooks: only a word below a line\n",
         "---\nname: rates\ndescription: Check prices.\n---\n\nText\n",
         "---\r\nname: rates\r\n---\r\nText\r\n",
-        "\u{feff}---\ndescription: >\n  Several\n\n  lines\nglobs:\n- src/*.rs\n- tests/*.rs\n# Note\nmetadata:\n  hooks: inert here\n...\nText\n",
+        "\u{feff}---\ndescription: >\n  Several\n\n  lines\nglobs:\n- src/*.rs\n- tests/*.rs\n# Note\nmetadata:\n  hooks: inert here\n   \n---\nText\n",
         "---\n---\nhooks: below the end\n",
         "Text\u{2028}hooks: {}\n",
         "---\nallowed-tools: Bash(git status)\n---\n",
@@ -104,6 +105,11 @@ fn settings_are_told_apart_from_text() {
         "---\nname: a\rhooks: {}\n---\n",
         "---\nname: a\u{85}hooks: {}\n---\n",
         "---\nname: a\u{2028}hooks: {}\n---\n",
+        "---\nname: a\u{2028}\n---\n",
+        "---\u{2028}\nname: a\n---\n",
+        "---\nname: a\n-hooks: {}\n---\n",
+        "---\nname: a\n...\nhooks: {}\n---\n",
+        "---\nname: a\n--- \nhooks: {}\n---\n",
         "---yaml\nhooks: {}\n---\n",
         "---json\n{\"hooks\": {}}\n---\n",
         "+++\nhooks = 1\n+++\n",

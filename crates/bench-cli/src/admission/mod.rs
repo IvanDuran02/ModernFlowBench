@@ -2,8 +2,10 @@
 mod computer;
 mod output;
 mod staging;
+mod worker;
 pub use output::{Capture, Output};
 pub use staging::Usage;
+pub use worker::Observation;
 #[cfg(test)]
 mod tests;
 

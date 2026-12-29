@@ -1,0 +1,640 @@
+//! Real, fixed synthetic jobs. The only program inside the sandbox is the
+//! resource probe. A pipe carries a bounded response followed by diagnostics.
+use super::*;
+use crate::broker::boot_ms;
+use crate::supervisor::Fixture;
+use std::{
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+const TICK: Duration = Duration::from_millis(40);
+const MEMORY: u64 = 128 << 20;
+const TASKS: u64 = 32;
+const MAX_LOG: u64 = 512 << 20;
+const WORKER: &str = include_str!("worker.py");
+
+/// One independent test job. Never a worker verdict or a scoring input.
+#[derive(Debug)]
+pub struct Observation {
+    pub usage: Usage,
+    pub memory_peak: u64,
+    pub process_peak: u64,
+}
+
+struct Scope {
+    client: Child,
+    kill: Option<File>,
+    stream: UnixStream,
+}
+
+impl Scope {
+    fn launch(name: &str, input: File, mode: &str, bytes: u64) -> Result<Self> {
+        let (stream, peer) = UnixStream::pair()?;
+        stream.set_read_timeout(Some(TICK))?;
+        stream.set_write_timeout(Some(TICK))?;
+        let client = Command::new("/usr/bin/systemd-run")
+            .env_clear()
+            .env(
+                "XDG_RUNTIME_DIR",
+                std::env::var_os("XDG_RUNTIME_DIR").ok_or(Error::Group)?,
+            )
+            .current_dir("/")
+            .args([
+                "--user",
+                "--scope",
+                "--collect",
+                "--quiet",
+                "--slice=app.slice",
+                "--unit",
+                name,
+                "-p",
+                "MemoryMax=128M",
+                "-p",
+                "MemorySwapMax=0",
+                "-p",
+                "TasksMax=32",
+                "-p",
+                "CPUQuota=100%",
+                "-p",
+                "RuntimeMaxSec=30s",
+                "-p",
+                "TimeoutStopSec=1",
+                "/usr/bin/bwrap",
+                "--die-with-parent",
+                "--new-session",
+                "--unshare-all",
+                "--unshare-user",
+                "--disable-userns",
+                "--clearenv",
+                "--setenv",
+                "PATH",
+                "/usr/bin",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--symlink",
+                "usr/lib",
+                "/lib",
+                "--symlink",
+                "usr/lib64",
+                "/lib64",
+                "--symlink",
+                "usr/bin",
+                "/bin",
+                "--dev",
+                "/dev",
+                "--size",
+                "4194304",
+                "--tmpfs",
+                "/tmp",
+                "--remount-ro",
+                "/dev",
+                "--remount-ro",
+                "/",
+                "--chdir",
+                "/tmp",
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-c",
+                WORKER,
+                mode,
+                &bytes.to_string(),
+            ])
+            .stdin(input)
+            .stdout(Stdio::from(OwnedFd::from(peer)))
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(Self {
+            client,
+            kill: None,
+            stream,
+        })
+    }
+
+    // Refuse a different slice or a silently ignored quota. Pin the kill
+    // descriptor while the child is still blocked at the handshake.
+    fn verify(&mut self, group: &Path) -> Result<()> {
+        let read = |name: &str| fs::read_to_string(group.join(name)).map_err(|_| Error::Group);
+        let equals =
+            |name, expected: u64| read(name).is_ok_and(|s| s.trim() == expected.to_string());
+        let quota = read("cpu.max")?;
+        let mut quota = quota.split_whitespace();
+        let cpu = quota.next().and_then(|q| q.parse::<u64>().ok());
+        if !equals("memory.max", MEMORY)
+            || !equals("memory.swap.max", 0)
+            || !equals("pids.max", TASKS)
+            || cpu.is_none_or(|n| n == 0 || Some(n) != quota.next().and_then(|p| p.parse().ok()))
+        {
+            return Err(Error::Group);
+        }
+        self.kill = Some(
+            OpenOptions::new()
+                .write(true)
+                .open(group.join("cgroup.kill"))?,
+        );
+        Ok(())
+    }
+
+    fn receive(
+        &mut self,
+        mut buf: &mut [u8],
+        check: &mut impl FnMut() -> Result<Capture>,
+    ) -> Result<()> {
+        while !buf.is_empty() {
+            if check()? == Capture::Cancel {
+                return Err(Error::Interrupted);
+            }
+            match self.stream.read(buf) {
+                Ok(0) => return Err(Error::Interrupted),
+                Ok(n) => buf = &mut buf[n..],
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return Err(Error::Interrupted),
+            }
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self) -> Result<()> {
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            if let Some(status) = self.client.try_wait()? {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(Error::Interrupted)
+                };
+            }
+            sleep(TICK);
+        }
+        Err(Error::Running)
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        if let Some(file) = &mut self.kill {
+            let _ = file.write_all(b"1");
+        }
+        let _ = self.client.kill();
+        let _ = self.client.wait();
+    }
+}
+
+// Publication and teardown by another controller can invalidate a sample.
+// No task has been sent at any call site that retries an authorization.
+fn fresh<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    let until = boot_ms() + 1000;
+    loop {
+        match operation() {
+            Err(Error::Busy | Error::Unmeasured("populated" | "memory.stat" | "pids.current"))
+                if boot_ms() < until =>
+            {
+                sleep(TICK)
+            }
+            other => return other,
+        }
+    }
+}
+
+impl Controller {
+    /// Run in separate controllers to exercise concurrent jobs. An attempt
+    /// can be used once, including after a lost connection to its worker.
+    pub fn run_fixture(
+        &self,
+        attempt: Id,
+        fixture: Fixture,
+        bytes: u64,
+        cancel: &AtomicBool,
+    ) -> Result<Observation> {
+        self.probe(attempt, fixture, bytes, cancel, "worker")
+    }
+
+    fn probe(
+        &self,
+        attempt: Id,
+        fixture: Fixture,
+        bytes: u64,
+        cancel: &AtomicBool,
+        mode: &str,
+    ) -> Result<Observation> {
+        if bytes > MAX_LOG || !self.parent.ends_with("/app.slice") {
+            return Err(Error::Invalid);
+        }
+        let deadline = boot_ms().checked_add(30000).ok_or(Error::Expired)?;
+        let claim = Claim {
+            attempt,
+            limits: Limits {
+                cpu_millis: 1000,
+                ram_bytes: MEMORY,
+                processes: TASKS,
+                scratch_bytes: 1 << 20,
+                files: 4,
+            },
+            scratch: Some(self.dir.clone()),
+            deadline_boot_ms: deadline,
+        };
+        let levels = fresh(|| self.reserve(&claim))?;
+        let execute = || {
+            let snapshot = fixture.snapshot();
+            let data = [snapshot.source(), snapshot.dependency()].concat();
+            let input = fresh(|| self.stage_input(attempt, &data))?;
+            let name = format!("mfb-probe-{}.scope", Id::of(&random()?).hex());
+            let job = format!("{}/{}", self.parent, name);
+            let path = self.computer.groups()?.join(&job[1..]);
+            let prepared = fresh(|| self.prepare(attempt, &job))?;
+            point("spawn", false);
+            let mut room = Scope::launch(&name, input, mode, bytes)?;
+            point("spawn", true);
+            let mut last = 0;
+            let suppress = std::cell::Cell::new(
+                levels
+                    .iter()
+                    .chain(&prepared)
+                    .any(|(_, l)| *l != Pressure::Normal),
+            );
+            let mut check = || {
+                let now = boot_ms();
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(Capture::Cancel);
+                }
+                self.valid(attempt, deadline, now)?;
+                if now - last >= 100 {
+                    let levels = fresh(|| self.pressure())?;
+                    if levels.iter().any(|(_, l)| *l == Pressure::Emergency)
+                        && self.order()?.first() == Some(&attempt)
+                    {
+                        return Err(Error::Interrupted);
+                    }
+                    suppress
+                        .set(suppress.get() || levels.iter().any(|(_, l)| *l != Pressure::Normal));
+                    last = now;
+                }
+                Ok(if suppress.get() {
+                    Capture::Suppress
+                } else {
+                    Capture::Keep
+                })
+            };
+            let mut ready = [0];
+            room.receive(&mut ready, &mut check)?;
+            if ready != *b"R" {
+                return Err(Error::Group);
+            }
+            room.verify(&path)?;
+            let peak = |key: &str| File::open(path.join(key));
+            let mut memory = peak("memory.peak")?;
+            let mut processes = peak("pids.peak")?;
+            let started = fresh(|| self.start(attempt))?;
+            suppress.set(suppress.get() || started.iter().any(|(_, l)| *l != Pressure::Normal));
+            if check()? == Capture::Cancel {
+                return Err(Error::Interrupted);
+            }
+            point("handoff", false);
+            room.stream.write_all(b"G")?;
+            point("handoff", true);
+            let mut digest = [0; 32];
+            room.receive(&mut digest, &mut check)?;
+            if Id(digest) != Id::of(&data) {
+                return Err(Error::Interrupted);
+            }
+            let output = Output::drain(attempt, (&room.stream).take(bytes), bytes, &mut check)?;
+            if output.bytes() != bytes {
+                return Err(Error::Interrupted);
+            }
+            let counter = |file: &mut File| -> Result<u64> {
+                let mut buf = String::new();
+                file.take(64).read_to_string(&mut buf)?;
+                buf.trim().parse().map_err(|_| Error::Unmeasured("peak"))
+            };
+            let peaks = (counter(&mut memory)?, counter(&mut processes)?);
+            room.stream.write_all(b"A")?;
+            Output::drain(attempt, &room.stream, 0, &mut check)?;
+            point("stop", false);
+            room.wait()?;
+            point("stop", true);
+            if check()? == Capture::Cancel {
+                return Err(Error::Interrupted);
+            }
+            drop(room);
+            self.retain(output)?;
+            Ok(peaks)
+        };
+        let outcome = execute();
+        // Drop the room and any launch handle before testing for quiescence.
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            match self.release(attempt) {
+                Err(Error::Running | Error::Busy) if Instant::now() < until => sleep(TICK),
+                result => {
+                    result?;
+                    break;
+                }
+            }
+        }
+        let (memory_peak, process_peak) = outcome?;
+        Ok(Observation {
+            usage: self.usage(attempt)?.ok_or(Error::Storage)?,
+            memory_peak,
+            process_peak,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker::tests::Scratch;
+    use std::os::unix::fs::DirBuilderExt;
+
+    fn pool() -> Scratch {
+        let dir = Scratch(PathBuf::from(format!(
+            "/var/tmp/mfb-probe-{}",
+            Id::of(&random().unwrap()).hex()
+        )));
+        fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
+        let shown = Command::new("/usr/bin/systemctl")
+            .args(["--user", "show", "-p", "ControlGroup", "--value"])
+            .output()
+            .unwrap();
+        assert!(shown.status.success());
+        let parent = format!(
+            "{}/app.slice",
+            std::str::from_utf8(&shown.stdout).unwrap().trim()
+        );
+        let ceilings = Limits {
+            cpu_millis: 4000,
+            ram_bytes: 512 << 20,
+            processes: 128,
+            scratch_bytes: 16 << 20,
+            files: 128,
+        };
+        let emergency = Limits {
+            cpu_millis: 100,
+            ram_bytes: 256 << 20,
+            processes: 64,
+            scratch_bytes: 64 << 20,
+            files: 512,
+        };
+        create(
+            &dir.0,
+            &Policy {
+                parent,
+                ceilings,
+                emergency,
+                growth: Limits {
+                    scratch_bytes: 32 << 20,
+                    files: 128,
+                    ..Limits::default()
+                },
+            },
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    #[ignore = "requires a Linux lab with a user session, cgroup v2 and Bubblewrap"]
+    fn concurrent_scopes() {
+        let dir = pool();
+        let gate = std::sync::Barrier::new(4);
+        let began = Instant::now();
+        let total = if cfg!(debug_assertions) {
+            2 << 20
+        } else {
+            MAX_LOG
+        };
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let (gate, dir) = (&gate, &dir.0);
+                s.spawn(move || {
+                    let a = Controller::open(dir).unwrap();
+                    gate.wait();
+                    let id = Id::of(&[i]);
+                    let result =
+                        a.run_fixture(id, Fixture::Ordinary, total, &AtomicBool::new(false));
+                    if let Ok(r) = &result {
+                        eprintln!(
+                            "job {i}: peak {} bytes, {} tasks",
+                            r.memory_peak, r.process_peak
+                        );
+                    }
+                    let usage = result.unwrap().usage;
+                    assert_eq!(usage.streamed, Some(total));
+                    assert_eq!(usage.reclaimed, Some(usage.staged));
+                    assert_eq!(usage.retained, 4096);
+                });
+            }
+        });
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let peak: u64 = status
+            .lines()
+            .find(|l| l.starts_with("VmHWM:"))
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        eprintln!(
+            "{} bytes in {:?}, controller peak {peak} KiB",
+            4 * total,
+            began.elapsed()
+        );
+        assert!(peak < 100 * 1024);
+        assert!(
+            Controller::open(&dir.0)
+                .unwrap()
+                .order()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    fn active(a: &Controller, id: Id) -> Option<String> {
+        a.db()
+            .unwrap()
+            .query_row(
+                "SELECT job FROM active JOIN ready USING(attempt) WHERE attempt=?",
+                [id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    fn live(a: &Controller, id: Id) -> String {
+        let end = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < end {
+            if let Some(job) = active(a, id)
+                && a.computer.populated(&job) == Ok(true)
+            {
+                return job;
+            }
+            sleep(TICK);
+        }
+        panic!("no active worker")
+    }
+
+    #[test]
+    #[ignore = "requires a Linux lab with a user session, cgroup v2 and Bubblewrap"]
+    fn quotas_and_tree_shutdown() {
+        let dir = pool();
+        let a = Controller::open(&dir.0).unwrap();
+        let cancel = AtomicBool::new(false);
+        for mode in ["storage", "files", "processes", "memory", "wait", "verify"] {
+            let id = Id::of(mode.as_bytes());
+            let result = std::thread::scope(|scope| {
+                if matches!(mode, "wait" | "verify") {
+                    scope.spawn(|| {
+                        let observer = Controller::open(&dir.0).unwrap();
+                        let job = live(&observer, id);
+                        sleep(Duration::from_millis(100));
+                        if mode == "wait" {
+                            cancel.store(true, Ordering::Relaxed);
+                        } else {
+                            let path = observer.computer.groups().unwrap().join(&job[1..]);
+                            fs::write(path.join("cgroup.kill"), b"1").unwrap();
+                        }
+                    });
+                }
+                a.probe(id, Fixture::Changed, 512, &cancel, mode)
+            });
+            cancel.store(false, Ordering::Relaxed);
+            eprintln!("{mode}: {result:?}");
+            if matches!(mode, "memory" | "wait" | "verify") {
+                assert_eq!(result.unwrap_err(), Error::Interrupted);
+                assert_eq!(a.usage(id).unwrap().unwrap().streamed, None);
+            } else {
+                let report = result.unwrap();
+                if mode == "processes" {
+                    assert_eq!(report.process_peak, TASKS);
+                }
+            }
+            assert!(a.order().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "child of real_crashes"]
+    fn crash_child() {
+        let Some(dir) = std::env::var_os("ADMISSION_DIR") else {
+            return;
+        };
+        let a = Controller::open(Path::new(&dir)).unwrap();
+        let id = Id::of(std::env::var("ADMISSION_KILL").unwrap().as_bytes());
+        a.run_fixture(id, Fixture::Ordinary, 65536, &AtomicBool::new(false))
+            .unwrap();
+        panic!("missed crash boundary");
+    }
+
+    #[test]
+    #[ignore = "requires a Linux lab with a user session, cgroup v2 and Bubblewrap"]
+    fn real_crashes() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = pool();
+        let cancel = AtomicBool::new(false);
+        let peer = Id::of(b"live peer");
+        let observer = Controller::open(&dir.0).unwrap();
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| {
+                let a = Controller::open(&dir.0).unwrap();
+                a.probe(peer, Fixture::Ordinary, 0, &cancel, "wait")
+            });
+            let job = live(&observer, peer);
+            for step in [
+                "reserve",
+                "allocate",
+                "register",
+                "publish",
+                "published",
+                "prepare",
+                "spawn",
+                "start",
+                "handoff",
+                "stop",
+                "retain",
+                "removing",
+                "unlink",
+                "reclaimed",
+                "release",
+            ] {
+                for after in [false, true] {
+                    let kill = format!("{step}-{after}");
+                    let id = Id::of(kill.as_bytes());
+                    let status = Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "admission::worker::tests::crash_child",
+                            "--ignored",
+                            "--nocapture",
+                        ])
+                        .env("ADMISSION_DIR", &dir.0)
+                        .env("ADMISSION_KILL", &kill)
+                        .stdout(Stdio::null())
+                        .status()
+                        .unwrap();
+                    assert_eq!(status.signal(), Some(9), "{kill}");
+                    let until = Instant::now() + Duration::from_secs(5);
+                    let first = loop {
+                        let opened = Controller::open(&dir.0);
+                        match opened {
+                            Ok(a) if a.order().unwrap() == [peer] => break a,
+                            Ok(_) | Err(Error::Busy) if Instant::now() < until => sleep(TICK),
+                            _ => panic!("did not reconcile {kill}"),
+                        }
+                    };
+                    let usage = first.usage(id).unwrap();
+                    let db = first.db().unwrap();
+                    let count = |table: &str| {
+                        db.query_row(
+                            &format!("SELECT count(*) FROM {table} WHERE attempt=?"),
+                            [id.0],
+                            |r| r.get::<_, u64>(0),
+                        )
+                        .unwrap()
+                    };
+                    assert_eq!(count("lease"), count("release"));
+                    assert_eq!(count("lease"), u64::from(step != "reserve" || after));
+                    let recorded = matches!(step, "removing" | "unlink" | "reclaimed" | "release")
+                        || (step == "retain" && after);
+                    assert_eq!(
+                        usage.as_ref().and_then(|u| u.streamed),
+                        recorded.then_some(65536)
+                    );
+                    if let Some(path) = db
+                        .query_row("SELECT job FROM start WHERE attempt=?", [id.0], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .optional()
+                        .unwrap()
+                    {
+                        assert!(!observer.computer.populated(&path).unwrap());
+                    }
+                    assert!(!dir.0.join(staging::name(id)).exists());
+                    drop(first);
+                    let second = Controller::open(&dir.0).unwrap();
+                    assert_eq!(second.usage(id).unwrap(), usage);
+                    assert!(observer.computer.populated(&job).unwrap());
+                    assert_eq!(second.order().unwrap(), [peer]);
+                    eprintln!("reconciled {kill}");
+                }
+            }
+            cancel.store(true, Ordering::Relaxed);
+            assert_eq!(running.join().unwrap().unwrap_err(), Error::Interrupted);
+        });
+        assert!(observer.order().unwrap().is_empty());
+    }
+}

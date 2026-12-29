@@ -537,7 +537,14 @@
         },
         {
           "if": { "properties": { "end": { "const": "timeout" } } },
-          "then": { "properties": { "oom_kills": { "const": 0 } } }
+          "then": {
+            "properties": {
+              "exit_code": {
+                "not": { "anyOf": [{ "enum": [126, 127] }, { "type": "integer", "minimum": 129, "maximum": 192 }] }
+              },
+              "oom_kills": { "const": 0 }
+            }
+          }
         },
         {
           "if": { "properties": { "end": { "const": "unsettled" } } },

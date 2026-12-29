@@ -729,13 +729,17 @@ fn a_worker_is_not_blamed_for_what_others_did() {
 #[test]
 fn a_late_worker_is_not_always_to_blame() {
     let plan = hasty();
-    for (kills, end) in [
-        (Some(0), End::Timeout),
-        (Some(1), End::OutOfMemory),
-        (None, End::Interrupted),
+    for (exit, end) in [
+        ((None, Some(0)), End::Timeout),
+        ((None, Some(1)), End::OutOfMemory),
+        ((None, None), End::Interrupted),
+        // It ended while the provider was busy.
+        ((Some(1), Some(0)), End::Timeout),
+        ((Some(127), Some(0)), End::Interrupted),
+        ((Some(129), Some(0)), End::Interrupted),
     ] {
         let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
-        *fake.0.exit.lock().unwrap() = (None, kills);
+        *fake.0.exit.lock().unwrap() = exit;
         let mut runner = fake.create(&plan).unwrap();
         let account = Account::new(1, 1);
         let turn = runner.turn().unwrap().unwrap();
@@ -746,8 +750,6 @@ fn a_late_worker_is_not_always_to_blame() {
         let inference = account.inference(&turn, &mut slow).unwrap();
         let trial = runner.run(turn, Some(inference), &never()).unwrap();
         assert_eq!(trial.report().end, end);
-        let detail = trial.report().detail.as_deref().unwrap();
-        assert_eq!(detail == "no answer in time", kills.is_some());
     }
 }
 
@@ -899,6 +901,42 @@ fn a_pause_is_not_held_against_a_worker() {
         let trial = runner.run(turn, Some(inference), &never()).unwrap();
         assert_eq!(trial.report().end, end);
     }
+}
+
+/// Only a process of its own can stand still without disturbing others. It does
+/// so while the provider is busy, which takes no time in this test.
+#[test]
+fn a_pause_is_not_the_time_of_a_provider() {
+    const CHILD: &str = "MFB_TEST_PAUSE";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let name = "trial::tests::a_pause_is_not_the_time_of_a_provider";
+        crate::suite::tests::ran_one_test(child.args(["--exact", name]).env(CHILD, "1"));
+        return;
+    }
+    let plan = hasty();
+    let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
+    let mut runner = fake.create(&plan).unwrap();
+    let account = Account::new(1, 1);
+    let turn = runner.turn().unwrap().unwrap();
+    let mut paused = |_: &str| {
+        let process = std::process::id();
+        let wake = format!("sleep 1.3; kill -CONT {process}");
+        let mut waker = std::process::Command::new("/bin/sh");
+        let mut waker = waker.args(["-c", &wake]).spawn().unwrap();
+        let signal = rustix::process::Signal::STOP;
+        rustix::process::kill_process(rustix::process::getpid(), signal).unwrap();
+        waker.wait().unwrap();
+        (demand(), "text".to_owned())
+    };
+    let inference = account.inference(&turn, &mut paused).unwrap();
+    let trial = runner.run(turn, Some(inference), &never()).unwrap();
+    let ended = (trial.report().end, trial.report().detail.as_deref());
+    assert_eq!(
+        ended,
+        (End::Interrupted, Some("nobody listened for a while"))
+    );
+    assert_eq!(account.broker.calls(), Ok(0));
 }
 
 /// Somebody else uses this journal for more than a second, and may leave one

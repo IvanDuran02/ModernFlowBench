@@ -27,8 +27,11 @@ use std::{
     io::{self, Read, Write},
     os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread::Builder,
 };
 
 pub use journal::Receipt;
@@ -456,10 +459,9 @@ impl<'p> Runner<'p> {
                     _ if left_early => (End::Protocol, "closed the conversation".into()),
                     _ if absent => other("nobody listened for a while"),
                     _ if report.oom_kills.is_none() => other("may have lacked memory"),
-                    (End::Timeout, _) => (end, detail),
-                    (_, None) => other("ended from outside"),
                     (_, Some(126 | 127)) => other("may not have started"),
                     (_, Some(code)) if !own_exit(code) => other("ended by a signal"),
+                    (End::Exited, None) => other("ended from outside"),
                     _ => (end, detail),
                 };
                 (report.end, report.detail) = (end, Some(detail));
@@ -561,6 +563,33 @@ fn clean(plan: &Locked, worker: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Do something that may take its time. Also returns whether this process stood
+/// still for a while meanwhile, because it was paused or the computer slept.
+fn watched<T>(work: impl FnOnce() -> T) -> (T, bool) {
+    std::thread::scope(|scope| {
+        // The other end is gone as soon as the work ends, in any way.
+        let (working, ended) = mpsc::channel::<()>();
+        let mut looked = boot_ms();
+        let watcher = Builder::new().spawn_scoped(scope, move || {
+            let mut absent = false;
+            loop {
+                let more = ended.recv_timeout(sandbox::TICK) == Err(RecvTimeoutError::Timeout);
+                let now = boot_ms();
+                absent |= now - looked >= ABSENT_MS;
+                looked = now;
+                if !more {
+                    return absent;
+                }
+            }
+        });
+        let result = work();
+        drop(working);
+        // Without a watcher nobody knows.
+        let absent = watcher.ok().and_then(|watcher| watcher.join().ok());
+        (result, absent.unwrap_or(true))
+    })
+}
+
 /// Name of the service for one attempt. After a crash it leads to whatever
 /// still runs.
 fn service(attempt: &str) -> String {
@@ -654,11 +683,10 @@ impl Talk<'_> {
             request: Id::bind((number, input)),
             request_cap: to.request_cap,
         };
-        // Only the provider may take its time, unless the computer sleeps.
-        let asked = Instant::now();
-        let (simulated, text) = (to.script)(input);
-        let took = i64::try_from(asked.elapsed().as_millis()).unwrap_or(i64::MAX);
-        self.looked.set(self.looked.get().saturating_add(took));
+        // Only the provider may take its time.
+        let ((simulated, text), absent) = watched(|| (to.script)(input));
+        self.looked.set(boot_ms());
+        self.absent.set(self.absent.get() || absent);
         // That can take time. Nothing is sent once the trial has to end.
         self.valid()?;
         // If this coordinator is lost, its successor still knows the request.

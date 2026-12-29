@@ -276,6 +276,8 @@ fn an_end_has_to_fit_what_was_seen() {
             &[
                 &|r| r.duration_ms = Some(limit - 1),
                 &|r| r.duration_ms = Some(1 << 53),
+                &|r| r.exit_code = Some(127),
+                &|r| r.exit_code = Some(129),
                 &|r| r.oom_kills = Some(1),
                 &|r| r.oom_kills = None,
                 answer,
@@ -316,6 +318,9 @@ fn an_end_has_to_fit_what_was_seen() {
             assert_eq!(refused, wrong, "{n} {m}");
         }
     }
+    // It gave up while the coordinator was busy with its last request.
+    let gone = with(&|r| r.exit_code = Some(1), &late);
+    assert!(record(End::Timeout, &gone).is_ok());
     let slow = with(&|r| r.duration_ms = Some(limit), &report(0));
     assert_eq!(run.record(&plan, slow, Some(&left)).err(), wrong);
 }

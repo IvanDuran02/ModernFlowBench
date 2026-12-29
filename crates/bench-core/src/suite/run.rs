@@ -255,6 +255,7 @@ fn consistent(report: &Report, edited: bool, limit: u64) -> bool {
     // Not if nobody counted.
     let spared = report.oom_kills == Some(0);
     let own = report.exit_code.is_some_and(own_exit);
+    let unclear = report.exit_code.is_some() && !own;
     // The coordinator that talked to the worker has also stopped it. Another
     // one only knows what the journal says.
     let talked = report.duration_ms.is_some();
@@ -267,7 +268,7 @@ fn consistent(report: &Report, edited: bool, limit: u64) -> bool {
         End::Collected | End::Unusable => answered && in_time,
         End::Exited => own && spared && !answered,
         End::OutOfMemory => killed && !answered,
-        End::Timeout => talked && !in_time && spared && !answered,
+        End::Timeout => talked && !in_time && spared && !unclear && !answered,
         End::Unsettled => talked && asked && !answered,
         End::Protocol | End::Refused | End::Cancelled => talked && !answered,
         End::Interrupted => true,

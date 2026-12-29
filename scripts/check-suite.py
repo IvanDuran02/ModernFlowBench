@@ -471,6 +471,7 @@ invalid = {
             dict(end="exited", exit_code=192), dict(end="exited", exit_code=1, oom_kills=1),
             dict(end="exited", exit_code=1, oom_kills=None), dict(end="out_of_memory"),
             dict(end="timeout", oom_kills=1), dict(end="timeout", oom_kills=None),
+            dict(end="timeout", exit_code=127), dict(end="timeout", exit_code=129),
             dict(end="unsettled", operations=[]), dict(end="unusable"),
             dict(end="protocol", duration_ms=None, oom_kills=None), dict(end="refused", proof="absent"),
             dict(end="cancelled", answer_digest="0" * 64), dict(end="interrupted", duration_ms=None),

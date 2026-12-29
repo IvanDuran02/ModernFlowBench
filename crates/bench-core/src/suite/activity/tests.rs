@@ -411,6 +411,14 @@ fn matching_endpoints_cannot_hide_a_reverted_edit() {
         measures(&case)["final_version"]["reason"],
         "concurrent_change"
     );
+    // A single intervening claim can contradict the two reported boundaries.
+    let mut sparse = case.clone();
+    sparse["report"]["commands"].as_array_mut().unwrap().pop();
+    sparse["report"]["commands"][1]["start_state"] = Value::Null;
+    assert_eq!(
+        measures(&sparse)["final_version"]["reason"],
+        "concurrent_change"
+    );
     case["observed"]["value"]["file_states"] = json!([
         [0,{"value":7,"reason":null}], [22,{"value":8,"reason":null}],
         [60,{"value":7,"reason":null}]
@@ -447,6 +455,16 @@ fn matching_endpoints_cannot_hide_a_reverted_edit() {
         .push(rerun);
     assert_eq!(measures(&case)["repeats"]["value"]["count"], 0);
     assert_eq!(measures(&case)["final_version"]["value"], "passed");
+    // A later observation does not describe the gap between these two checks.
+    case["report"]["commands"]
+        .as_array_mut()
+        .unwrap()
+        .drain(1..3);
+    case["observed"]["value"]["file_states"] = json!([
+        [10,{"value":1,"reason":null}], [50,{"value":1,"reason":null}],
+        [55,{"value":2,"reason":null}]
+    ]);
+    assert_eq!(measures(&case)["repeats"]["value"]["count"], 1);
 }
 
 #[test]

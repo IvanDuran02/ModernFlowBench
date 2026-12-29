@@ -5,7 +5,7 @@ use super::{
     File, Patch, Refusal, Result, Tree,
     case::leak,
     inventory::digest,
-    plan::Locked,
+    plan::{Locked, folders},
     records::{Namespace, Objects, Sha, Stamp, fetch, field},
     strict,
     tree::{collides, entry},
@@ -16,6 +16,32 @@ use std::collections::BTreeMap;
 
 /// Requests for inference in one trial, so that its record always fits.
 pub const MAX_OPERATIONS: usize = 10_000;
+
+/// Directory entries excluded from an edit by the plan. Count each name
+/// once, including a symbolic link's own length, never its destination.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Omitted {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+impl Omitted {
+    /// All files and directories inside output roots share one allowance.
+    pub const MAX_ENTRIES: usize = 100_000;
+
+    /// Include one non-directory entry. Sparse lengths need not fit in a
+    /// JSON counter, even with a small sandbox memory limit.
+    pub fn add(&mut self, bytes: u64) -> Result<()> {
+        let total = self.bytes.saturating_add(bytes);
+        if self.files >= Self::MAX_ENTRIES as u64 || total > strict::SAFE {
+            return Err(Refusal::Limit("omitted"));
+        }
+        self.files += 1;
+        self.bytes = total;
+        Ok(())
+    }
+}
 
 /// Whether this status shows that a worker ran and ended on its own. The shell
 /// that starts it uses 126 and 127 if it cannot, and 128 and the number of a
@@ -147,6 +173,9 @@ pub struct Report {
     /// Part of `duration_ms` spent asleep or unobserved. Zero means no pause.
     /// For `None`, see [`Report::pause_reason`].
     pub paused_ms: Option<u64>,
+    /// Counts from a complete capture under locked-plan-2, including zeroes.
+    /// Older plans and trials without a capture have no counts.
+    pub omitted: Option<Omitted>,
     /// Inference requests that were written down before the broker could get
     /// them, in order. Its journal knows which of them were sent.
     pub operations: Vec<Sha>,
@@ -159,6 +188,17 @@ pub struct Report {
 }
 
 impl Report {
+    /// Why there are no output counts, including on records made before
+    /// plans could reserve generated directories.
+    #[must_use]
+    pub fn omitted_reason(&self) -> Option<&'static str> {
+        match (self.omitted, self.end) {
+            (Some(_), _) => None,
+            (None, End::Collected) => Some("legacy_plan"),
+            (None, _) => Some("no_capture"),
+        }
+    }
+
     /// Why there is no pause measurement, including when reading `trial-1`.
     #[must_use]
     pub fn pause_reason(&self) -> Option<&'static str> {
@@ -190,6 +230,10 @@ enum TrialFormat {
     Current {
         paused_ms: Option<u64>,
         pause_reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        omitted: Option<Omitted>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        omitted_reason: Option<String>,
     },
 }
 
@@ -265,6 +309,16 @@ impl Locked {
         let guarded = &case.ok_or(Refusal::Format("task"))?.protected;
 
         let patch = Patch::between(start, left);
+        // Capture must have removed all generated output. Enforce this
+        // independently when recording and replaying a stored edit.
+        if let Some(policy) = self.generated_dirs()
+            && patch
+                .paths()
+                .flat_map(folders)
+                .any(|dir| policy.matches(dir))
+        {
+            return Err(Refusal::Format("edit"));
+        }
         let among = |rules: &[String]| {
             let touches = |path: &&str| rules.iter().any(|rule| collides(rule, path));
             patch.paths().filter(touches).map(str::to_owned).collect()
@@ -406,9 +460,20 @@ impl Run {
         Ok(())
     }
 
-    /// Derive the records of one trial. `left` has the files of the project
-    /// after everything had stopped, and belongs to [`End::Collected`] only.
+    /// Derive the records of one trial. `left` is the stopped project's
+    /// source after applying the plan's output policy. Only [`End::Collected`]
+    /// has a source tree. Include its output counts in [`Report::omitted`].
     pub fn record(&self, plan: &Locked, report: Report, left: Option<&Tree>) -> Result<Trial> {
+        self.record_current(plan, report, left, true)
+    }
+
+    fn record_current(
+        &self,
+        plan: &Locked,
+        report: Report,
+        left: Option<&Tree>,
+        include_reason: bool,
+    ) -> Result<Trial> {
         match (report.duration_ms, report.paused_ms) {
             (Some(total), Some(paused)) if paused <= total => (),
             (None, None) => (),
@@ -417,6 +482,12 @@ impl Run {
         let format = TrialFormat::Current {
             paused_ms: report.paused_ms,
             pause_reason: report.pause_reason().map(str::to_owned),
+            omitted: report.omitted,
+            omitted_reason: if include_reason {
+                report.omitted_reason().map(str::to_owned)
+            } else {
+                None
+            },
         };
         self.derive(plan, report, left, format)
     }
@@ -429,6 +500,19 @@ impl Run {
         format: TrialFormat,
     ) -> Result<Trial> {
         self.check_plan(plan)?;
+        let filtered = plan.generated_dirs().is_some();
+        if filtered && matches!(format, TrialFormat::Legacy) {
+            return Err(Refusal::Format("trial"));
+        }
+        if report.omitted.is_some() != (filtered && report.end == End::Collected)
+            || report.omitted.is_some_and(|n| {
+                n.files > Omitted::MAX_ENTRIES as u64
+                    || n.bytes > strict::SAFE
+                    || (n.files == 0 && n.bytes != 0)
+            })
+        {
+            return Err(Refusal::Format("report"));
+        }
         let cell = plan.schedule().get(report.cell);
         let cell = cell.ok_or(Refusal::Format("cell"))?;
         let requests = self.setup.limits.inference.map_or(0, |q| q.requests);
@@ -561,16 +645,20 @@ impl Run {
             }
             None => None,
         };
+        let (paused_ms, omitted) = match seen.format {
+            TrialFormat::Legacy => (None, None),
+            TrialFormat::Current {
+                paused_ms, omitted, ..
+            } => (paused_ms, omitted),
+        };
         let report = Report {
             attempt: seen.attempt,
             cell: seen.cell,
             end: seen.end,
             detail: seen.detail,
             duration_ms: seen.duration_ms,
-            paused_ms: match seen.format {
-                TrialFormat::Legacy => None,
-                TrialFormat::Current { paused_ms, .. } => paused_ms,
-            },
+            paused_ms,
+            omitted,
             operations: seen.operations,
             answer: answer.map_err(|_| Refusal::Format("answer"))?,
             exit_code: seen.exit_code,
@@ -579,7 +667,12 @@ impl Run {
         };
         let trial = match seen.format {
             TrialFormat::Legacy => self.derive(plan, report, left.as_ref(), TrialFormat::Legacy)?,
-            TrialFormat::Current { .. } => self.record(plan, report, left.as_ref())?,
+            TrialFormat::Current { omitted_reason, .. } => {
+                // The first trial-2 records predate both output fields.
+                // Only locked-plan-1 can have records from that period.
+                let with_reason = plan.generated_dirs().is_some() || omitted_reason.is_some();
+                self.record_current(plan, report, left.as_ref(), with_reason)?
+            }
         };
         if trial.attempt != attempt || trial.capture.as_deref() != capture {
             return Err(Refusal::Mismatch);

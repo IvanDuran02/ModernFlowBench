@@ -41,7 +41,7 @@ If the worker leaves exactly the same tree as a control, including the no-op, th
 | `invalid` | `grader` | The driver was lost, changed identity, exceeded the answer limits, returned malformed checks or could not reproduce a healthy baseline. Check the driver and its tools. |
 | `invalid` | `uncertain` | The driver returned different complete observations or contradicted a calibrated control for the same tree. Inspect the edit for instability. |
 | `invalid` | `uncertain` | The trial ended as `out_of_memory`, `unsettled`, `interrupted` or `cancelled` after launch. Review the [trial evidence](trials.md#how-a-trial-ends). |
-| `invalid` | `uncertain` | The capture touched a protected path or exposed a grader marker. Quarantine it for independent review under [C10](../plan/m0/02-laws.md) and the [scoring contract](../plan/protocol.md#scoring-contract). The driver never sees this edit. |
+| `invalid` | `uncertain` | The edit left after setting [managed changes](trials.md) aside touched a protected path, or the worker exposed a grader marker anywhere in the capture or answer. Quarantine it for independent review under [C10](../plan/m0/02-laws.md) and the [scoring contract](../plan/protocol.md#scoring-contract). The driver never sees this edit. |
 | `unrun` | `cancelled` | A place still free at close has no grade, attempts or spend. A `not_started` receipt leaves its place free. |
 
 Pass and fail have `strict_pass` true and false respectively. Invalid has no strict result. The scorer never invents a capture. Without usable checks it records an adjudication, no completion and unknown regression coverage. Drift stays unknown because the agent identity is unverified.

@@ -2,8 +2,10 @@
 """Check the CI split without rebuilding any of the mutated projects."""
 
 import json
+import os
 import runpy
 import subprocess
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -96,17 +98,28 @@ for key, value in outputs.items():
 # Run the checked workflow command. A successful matrix can still be missing a share.
 incomplete = outputs.copy()
 incomplete.popitem()
-for status, reports, message in [
-    ("success", outputs, f"All {len(cases)} regressions were caught across {len(shards)} jobs"),
-    ("success", incomplete, "Missing or incorrect mutation results"),
-    ("cancelled", outputs, "Mutation jobs did not succeed: cancelled"),
-]:
-    jobs_json = json.dumps({"result": status, "outputs": reports})
-    result = subprocess.run(step["run"].split(), cwd=ROOT, env={"MUTATION_JOBS": jobs_json},
-                            capture_output=True, text=True, timeout=10)
-    if status == "success" and reports == outputs:
-        assert result.returncode == 0 and message in result.stdout, result
-    else:
-        assert result.returncode != 0 and message in result.stderr, result
+# Mark each invocation, then let the caller's first python3 handle it.
+with tempfile.TemporaryDirectory() as directory:
+    python = Path(directory, "python3")
+    python.write_text("""#!/bin/sh
+echo 'python3 from PATH' >&2
+PATH=${PATH#*:}
+exec python3 "$@"
+""")
+    python.chmod(0o700)
+    path = directory + os.pathsep + os.environ["PATH"]
+    for status, reports, message in [
+        ("success", outputs, f"All {len(cases)} regressions were caught across {len(shards)} jobs"),
+        ("success", incomplete, "Missing or incorrect mutation results"),
+        ("cancelled", outputs, "Mutation jobs did not succeed: cancelled"),
+    ]:
+        jobs_json = json.dumps({"result": status, "outputs": reports})
+        env = {"MUTATION_JOBS": jobs_json, "PATH": path}
+        result = subprocess.run(step["run"].split(), cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
+        assert "python3 from PATH" in result.stderr, "the workflow command ignored PATH"
+        if status == "success" and reports == outputs:
+            assert result.returncode == 0 and message in result.stdout, result
+        else:
+            assert result.returncode != 0 and message in result.stderr, result
 
 print(f"All {len(cases)} mutations covered exactly once in shares of {list(map(len, parts))}.")

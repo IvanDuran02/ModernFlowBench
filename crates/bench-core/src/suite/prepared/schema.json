@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "sha": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "optional": {"anyOf": [{"$ref": "#/$defs/sha"}, {"type": "null"}]},
+    "path": {"type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.{1,2}(?:/|$))[^\\u0000-\\u001f]+$", "maxLength": 2048},
+    "tool": {
+      "type": "object",
+      "properties": {
+        "bytes": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "executable": {"type": "boolean"},
+        "sha256": {"$ref": "#/$defs/sha"}
+      },
+      "required": ["bytes", "executable", "sha256"],
+      "additionalProperties": false
+    }
+  },
+  "type": "object",
+  "required": ["format", "manifest_digest", "snapshot_digest", "lockfiles", "recipe", "platform", "tools", "unpinned", "driver_digest", "limits"],
+  "additionalProperties": false,
+  "properties": {
+    "format": {"const": "prepared-environment-1"},
+    "manifest_digest": {"$ref": "#/$defs/sha"},
+    "snapshot_digest": {"$ref": "#/$defs/sha"},
+    "lockfiles": {
+      "type": "object", "maxProperties": 1024,
+      "propertyNames": {"$ref": "#/$defs/path"},
+      "additionalProperties": {"$ref": "#/$defs/sha"}
+    },
+    "recipe": {
+      "type": "object",
+      "required": ["root", "argv", "artifact", "packages_digest", "services_digest"],
+      "additionalProperties": false,
+      "properties": {
+        "root": {"anyOf": [{"const": ""}, {"$ref": "#/$defs/path"}]},
+        "argv": {
+          "type": "array", "minItems": 1, "maxItems": 128,
+          "items": {"type": "string", "maxLength": 4096, "pattern": "^[^\\u0000]*$"}
+        },
+        "artifact": {"$ref": "#/$defs/path"},
+        "packages_digest": {"$ref": "#/$defs/optional"},
+        "services_digest": {"$ref": "#/$defs/optional"}
+      }
+    },
+    "platform": {"const": "linux-x86_64"},
+    "tools": {
+      "type": "object", "minProperties": 1, "maxProperties": 4096,
+      "propertyNames": {"pattern": "^/(tools|usr)/.+"},
+      "additionalProperties": {"$ref": "#/$defs/tool"}
+    },
+    "unpinned": {"const": ["/usr"]},
+    "driver_digest": {"$ref": "#/$defs/sha"},
+    "limits": {"const": {
+      "memory_bytes": 536870912, "scratch_bytes": 268435456,
+      "tasks": 48, "cpu_percent": 100, "timeout_seconds": 30
+    }}
+  }
+}

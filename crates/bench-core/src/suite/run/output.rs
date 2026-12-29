@@ -52,30 +52,6 @@ impl Omitted {
         }
     }
 
-    /// Finish one outermost directory. Its entire subtree contributes once.
-    pub fn finish_root(&mut self, path: &str, before: (u64, u64)) {
-        let Some(rows) = &mut self.folders else {
-            return;
-        };
-        let files = self.files - before.0;
-        let bytes = self.bytes - before.1;
-        let name = basename(path);
-        if !list_path(name) {
-            let total = rows.caches.entry(name.to_owned()).or_default();
-            total.files += files;
-            total.bytes += bytes;
-        } else if valid_path(path) {
-            // Independent of directory iteration order, even at the limit.
-            rows.paths.insert(path.to_owned(), Counts { files, bytes });
-            if rows.paths.len() > MAX_PATHS {
-                rows.paths.pop_last();
-                rows.unlisted += 1;
-            }
-        } else {
-            rows.unlisted += 1;
-        }
-    }
-
     pub(super) fn consistent(&self, policy: &GeneratedDirs) -> bool {
         let Some(rows) = &self.folders else {
             return !policy.detailed();
@@ -106,4 +82,81 @@ impl Omitted {
         }
         (files == 0 && bytes == 0) || (rows.unlisted > 0 && files > 0)
     }
+}
+
+/// Candidates for the private path rows of one capture. Keep at most
+/// MAX_PATHS per name until we know how common each of the five names is.
+#[derive(Default)]
+pub struct OutputRoots {
+    by_name: BTreeMap<String, Candidates>,
+}
+
+#[derive(Default)]
+struct Candidates {
+    seen: u64,
+    paths: BTreeMap<(bool, String), Counts>,
+}
+
+impl OutputRoots {
+    /// Count one outermost directory and its entire subtree once.
+    pub fn finish_root(&mut self, omitted: &mut Omitted, path: &str, before: (u64, u64)) {
+        let Some(rows) = &mut omitted.folders else {
+            return;
+        };
+        let files = omitted.files - before.0;
+        let bytes = omitted.bytes - before.1;
+        let name = basename(path);
+        if !list_path(name) {
+            let total = rows.caches.entry(name.to_owned()).or_default();
+            total.files += files;
+            total.bytes += bytes;
+            return;
+        }
+        // Even an unrepresentable path counts towards its name's frequency.
+        let group = self.by_name.entry(name.to_owned()).or_default();
+        group.seen += 1;
+        rows.unlisted += 1;
+        if valid_path(path) {
+            group
+                .paths
+                .insert((files == 0, path.to_owned()), Counts { files, bytes });
+            if group.paths.len() > MAX_PATHS {
+                group.paths.pop_last();
+            }
+        }
+    }
+
+    /// Prefer roots containing files, then rarer names, then earlier paths.
+    #[must_use]
+    pub fn finish(self, mut omitted: Omitted) -> Omitted {
+        if let Some(rows) = &mut omitted.folders {
+            let mut ranked = BTreeMap::new();
+            for group in self.by_name.into_values() {
+                for ((empty, path), counts) in group.paths {
+                    ranked.insert((empty, group.seen, path), counts);
+                }
+            }
+            for ((_, _, path), counts) in ranked.into_iter().take(MAX_PATHS) {
+                rows.paths.insert(path, counts);
+                rows.unlisted -= 1;
+            }
+        }
+        omitted
+    }
+}
+
+#[test]
+fn bounded_candidates_still_count_every_root_for_rarity() {
+    let mut roots = OutputRoots::default();
+    let mut total = Omitted::default();
+    for n in 0..17 {
+        roots.finish_root(&mut total, &format!("a/{n}/target"), (0, 0));
+        roots.finish_root(&mut total, &format!("z/{n}/build"), (0, 0));
+    }
+    assert_eq!(roots.by_name["target"].paths.len(), 16);
+    roots.finish_root(&mut total, "bad\nname/target", (0, 0));
+    let rows = roots.finish(total).folders.unwrap();
+    assert_eq!(rows.unlisted, 19);
+    assert_eq!(rows.paths.len(), 16);
+    assert!(rows.paths.keys().all(|path| path.ends_with("/build")));
 }

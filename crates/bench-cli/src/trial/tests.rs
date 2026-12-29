@@ -276,6 +276,30 @@ fn lock_plan(request: modernflowbench_core::suite::Request) -> Locked {
 }
 
 #[test]
+fn a_new_trial_on_the_first_output_policy_records_only_totals() {
+    let plan = fixture::totals_plan();
+    let fake = Fake::new(|inside, _| {
+        for name in ["target", ".tox"] {
+            let dir = inside.project.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("file"), "data").unwrap();
+        }
+        inside.answer();
+    });
+    let trial = run_next(&mut fake.create(&plan).unwrap()).unwrap();
+    assert_eq!(trial.report().end, End::Collected, "{:?}", trial.report());
+    assert_eq!(
+        trial.edit().unwrap().patch().paths().collect::<Vec<_>>(),
+        [".tox/file"]
+    );
+    assert_eq!(json!(trial.report().omitted), json!({"files":1,"bytes":4}));
+    let runner = fake.open(&plan).unwrap();
+    let reopened = runner.trial(&runner.receipts().unwrap()[0]).unwrap();
+    assert_eq!(reopened.report(), trial.report());
+    assert_eq!(reopened.attempt(), trial.attempt());
+}
+
+#[test]
 fn capture_uses_the_plan_even_if_the_worker_rewrites_ignore_rules() {
     let mut fixture = Fixture::load();
     fixture.0["project"]["a/dist/tracked"] = json!("old");
@@ -2339,8 +2363,9 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
         let digest = proposed.digest().to_owned();
         (proposed.lock(&digest).unwrap(), fixture.tree().unwrap())
     };
+    fixture.case("heavy", "oracle")["protected"] = json!(["tests/", "AGENTS.md", "README.md"]);
     let plain = prepare(&fixture);
-    fixture.0["links"] = json!({"CLAUDE.md":"AGENTS.md", "rates":"src/rates.def"});
+    fixture.0["links"] = json!({"CLAUDE.md":"AGENTS.md", "price":"rates", "rates":"src/rates.def"});
     fixture.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
     let linked = prepare(&fixture);
     let solution = fixture.case("heavy", "solutions")["reference"]["src/rates.def"]["data"]
@@ -2353,17 +2378,20 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
     };
     for change in [
         "delete target",
+        "delete plain instructions",
         "restore link",
         "replace with text",
         "dangling managed",
         "dangling source",
+        "source into managed",
+        "delete source target",
         "loop through instructions",
         "replace target with folder",
         "link to docs",
         "absolute managed",
     ] {
         // The plain project has no links and only the bare arm lacks docs.
-        let (plan, original) = if change == "link to docs" {
+        let (plan, original) = if matches!(change, "link to docs" | "delete plain instructions") {
             &plain
         } else {
             &linked
@@ -2385,7 +2413,7 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
                 let link = root.join("CLAUDE.md");
                 let target = root.join("AGENTS.md");
                 match change {
-                    "delete target" => unlink(&target),
+                    "delete target" | "delete plain instructions" => unlink(&target),
                     "restore link" => {
                         unlink(&link);
                         fs::write(target, "new rules").unwrap();
@@ -2399,10 +2427,16 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
                         unlink(&link);
                         symlink("missing", link).unwrap();
                     }
-                    "dangling source" => {
+                    "dangling source" | "source into managed" => {
                         unlink(&root.join("rates"));
-                        symlink("missing", root.join("rates")).unwrap();
+                        let dest = if change == "dangling source" {
+                            "missing"
+                        } else {
+                            "AGENTS.md"
+                        };
+                        symlink(dest, root.join("rates")).unwrap();
                     }
+                    "delete source target" => unlink(&root.join("src/rates.def")),
                     "loop through instructions" => {
                         unlink(&target);
                         symlink("CLAUDE.md", target).unwrap();
@@ -2427,13 +2461,27 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
             });
             let mut runner = fake.create(plan).unwrap();
             let mut arms = BTreeSet::new();
-            let invalid = change == "dangling source";
+            let invalid = matches!(
+                change,
+                "dangling source" | "source into managed" | "delete source target"
+            );
             for place in plan.schedule() {
                 let arm = &place.arm_id;
                 arms.insert(arm.as_str());
                 let trial = run_next(&mut runner).unwrap();
                 if invalid {
                     assert_eq!(trial.report().end, End::Unusable, "{arm}");
+                    let path = if change == "source into managed" {
+                        "rates"
+                    } else {
+                        "price"
+                    };
+                    let reason = Refusal::Link(path.into(), "A source link is missing its target.");
+                    assert_eq!(
+                        trial.report().detail,
+                        Some(format!("{reason:?}")),
+                        "{arm} {change}"
+                    );
                     continue;
                 }
                 assert_eq!(
@@ -2444,10 +2492,10 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
                 );
                 let edit = trial.edit().unwrap();
                 let expected = match (change, arm.as_str()) {
-                    ("delete target", "portable_current")
+                    ("delete target" | "delete plain instructions", "portable_current")
                     | ("restore link", "portable_current")
                     | ("loop through instructions", _) => vec!["AGENTS.md"],
-                    ("delete target", _) => vec![],
+                    ("delete target" | "delete plain instructions", _) => vec![],
                     ("restore link", _) => vec!["AGENTS.md", "CLAUDE.md"],
                     ("replace target with folder", "portable_current") => {
                         vec!["AGENTS.md", "AGENTS.md/child"]

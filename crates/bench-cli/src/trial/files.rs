@@ -67,6 +67,19 @@ pub(super) fn read(root: &File, start: &Tree) -> Result<Tree, Problem> {
 
 pub(super) type Source = BTreeMap<String, suite::File>;
 
+// Stop before the first unsafe component, even when it is a directory.
+fn invalid_name(place: &str) -> Problem {
+    let parent = place
+        .rmatch_indices('/')
+        .map(|(i, _)| &place[..i])
+        .find(|path| suite::valid_path(path));
+    let reason = "a source name is not UTF-8";
+    Rule(match parent {
+        Some(dir) => format!("{dir}: {reason}"),
+        None => reason.to_owned(),
+    })
+}
+
 /// Read the source and account for output separately. Both walks are
 /// bounded and use the same descriptor checks, even inside a cache.
 pub(super) fn capture(
@@ -99,6 +112,7 @@ fn walk(
     };
     let mut output_free = Omitted::MAX_ENTRIES;
     let (mut files, mut bytes) = (BTreeMap::new(), 0);
+    let mut roots = suite::OutputRoots::default();
     let mut omitted = Omitted::for_policy(policy);
     let mut before = (0, 0);
     let mut open = |handle: File, path: String, generated, stamp| {
@@ -141,7 +155,7 @@ fn walk(
             }
             let done = folders.pop().expect("current folder");
             if done.generated && folders.last().is_some_and(|p| !p.generated) {
-                omitted.finish_root(done.path.trim_end_matches('/'), before);
+                roots.finish_root(&mut omitted, done.path.trim_end_matches('/'), before);
                 before = (omitted.files, omitted.bytes);
             }
             continue;
@@ -154,7 +168,7 @@ fn walk(
             // NUL cannot alias a real name. Neither a source file nor a
             // diagnostic path with this component can pass path validation.
             Err(_) if !folder.generated && omitted.folders.is_some() => "\0",
-            Err(_) => return Err(Rule(format!("{}: a name is not UTF-8", folder.path))),
+            Err(_) => return Err(invalid_name(&folder.path)),
         };
         let place = format!("{}{text}", folder.path);
         let failed = |error: io::Error| Host(format!("{place}: {error}"));
@@ -195,7 +209,7 @@ fn walk(
             continue;
         }
         if place.contains('\0') {
-            return Err(Rule("a source name is not UTF-8".into()));
+            return Err(invalid_name(&place));
         }
         // A sparse file can claim to be larger than any memory.
         if meta.len() > MAX_FILE as u64 {
@@ -238,7 +252,7 @@ fn walk(
     }
     // Only the plan can tell whether a dangling link is managed evidence.
     // Run::record_files validates these entries before storing the edit.
-    Ok((files, omitted))
+    Ok((files, roots.finish(omitted)))
 }
 
 /// Open what a handle leads to, even if the worker has taken away its own
@@ -272,7 +286,7 @@ mod tests {
     use super::*;
     use crate::{broker::tests::Scratch, suite::write};
     use rustix::fs::{CWD, FileType, mknodat};
-    use std::os::unix::{ffi::OsStrExt, fs::symlink, net::UnixListener};
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
     use suite::{MAX_BYTES, MAX_FILES};
 
     #[test]
@@ -430,6 +444,65 @@ mod tests {
     }
 
     #[test]
+    fn repeated_dependency_folders_leave_room_for_source_builds() {
+        let plan = suite::fixture::locked();
+        let scratch = Scratch::new();
+        let root = File::open(&scratch.0).unwrap();
+        let package = |i| scratch.0.join(format!("packages/{i:02}/node_modules"));
+        for i in 0..16 {
+            fs::create_dir_all(package(i)).unwrap();
+        }
+        fs::create_dir_all(scratch.0.join("src/build")).unwrap();
+        fs::write(scratch.0.join("src/build/new"), "").unwrap();
+        for populated in [false, true] {
+            if populated {
+                for i in 0..16 {
+                    fs::write(package(i).join("lib"), "xy").unwrap();
+                }
+                fs::create_dir_all(scratch.0.join("a/target")).unwrap();
+            }
+            let (source, total) = capture(&root, &Tree::default(), Some(&plan)).unwrap();
+            assert!(source.is_empty());
+            let rows = total.folders.unwrap();
+            assert_eq!(
+                (total.files, total.bytes, rows.unlisted),
+                if populated { (17, 32, 2) } else { (1, 0, 1) }
+            );
+            assert_eq!(rows.paths.len(), 16);
+            assert_eq!(rows.paths["src/build"].files, 1);
+            for i in 0..15 {
+                assert!(
+                    rows.paths
+                        .contains_key(&format!("packages/{i:02}/node_modules"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_source_name_keeps_only_its_safe_parent() {
+        let plan = suite::fixture::locked();
+        for (path, reason) in [
+            (b"\xff".as_slice(), "a source name is not UTF-8"),
+            (b"src/lib/\xff", "src/lib: a source name is not UTF-8"),
+            (b"src/\xff/private/item", "src: a source name is not UTF-8"),
+            (b"src/bad\nname/\xff", "src: a source name is not UTF-8"),
+        ] {
+            let scratch = Scratch::new();
+            let file = scratch.0.join(std::ffi::OsStr::from_bytes(path));
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "text").unwrap();
+            let root = File::open(&scratch.0).unwrap();
+            for locked in [Some(&plan), None] {
+                assert_eq!(
+                    capture(&root, &Tree::default(), locked).unwrap_err(),
+                    Rule(reason.to_owned())
+                );
+            }
+        }
+    }
+
+    #[test]
     fn caches_share_one_limit_apart_from_source() {
         let plan = suite::fixture::locked();
         let scratch = Scratch::new();
@@ -531,7 +604,11 @@ mod tests {
                 kind,
             ),
             (
-                &|root| drop(UnixListener::bind(root.join("s")).unwrap()),
+                &|root| {
+                    // Only the node matters. Even the name alone is too long to bind.
+                    let socket = root.join("s".repeat(108));
+                    mknodat(CWD, socket, FileType::Socket, Mode::RUSR, 0).unwrap();
+                },
                 kind,
             ),
             (

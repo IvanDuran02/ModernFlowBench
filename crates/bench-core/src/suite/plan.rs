@@ -725,8 +725,10 @@ pub(super) fn legacy_plan() -> Locked {
     )
 }
 
-#[cfg(test)]
-pub(super) fn totals_plan() -> Locked {
+/// Reopen the first locked-plan-2 example, which counted only total files and bytes.
+#[cfg(any(test, feature = "fixture-tests"))]
+#[must_use]
+pub fn totals_plan() -> Locked {
     old_example(
         Format::Current,
         false,

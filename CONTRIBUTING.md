@@ -28,6 +28,7 @@ PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
 .venv/bin/python -I scripts/check-mutation-shards.py
 .venv/bin/python -I scripts/check-linux-labs.py
 .venv/bin/python -I scripts/check-suite.py
+.venv/bin/python -I scripts/check-prepared.py
 .venv/bin/python -I scripts/check-activity.py
 .venv/bin/python -I scripts/check-demo.py
 .venv/bin/python -I scripts/check-routes.py
@@ -52,7 +53,7 @@ The type check compiles the lifecycle examples with the public library and check
 
 Run `.venv/bin/python -I scripts/check-mutations.py` to check all known mistakes locally. This offline check puts mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test or check. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once. One share with four workers peaked at about 3.8 GiB in `/var/tmp` when sampled every three seconds. Allow at least 6 GiB of free space there and more for larger builds. Set `TMPDIR` to use another disk.
 
-CI divides the full list among six jobs, including on release checks. To repeat one job locally, append `--shard 1` through `--shard 6`. Each job takes every sixth entry starting at its own position and reports the indices it caught. **Detection of known mistakes** requires all six jobs to succeed and every entry to appear exactly once. Setup runs the final command with complete, incomplete and cancelled results without rebuilding the mutations.
+The [goal](https://github.com/IvanDuran02/ModernFlowBench/issues/67) is under ten minutes from push to the final check, including the wait for runners. CI divides the full list among six jobs, including on release checks. To repeat one job locally, append `--shard 1` through `--shard 6`. Each job takes every sixth entry starting at its own position and reports the indices it caught. **Detection of known mistakes** requires all six jobs to succeed and every entry to appear exactly once. Setup runs the final command with complete, incomplete and cancelled results without rebuilding the mutations.
 
 A push to a pull request cancels any older CI run for that same pull request. Runs on `main`, releases and the scheduled Linux labs keep running.
 
@@ -62,7 +63,7 @@ A push to a pull request cancels any older CI run for that same pull request. Ru
 
 Run `bash scripts/lab/linux.sh` only in a trusted checkout on a disposable x86-64 Linux host. It runs the real sandbox, broker, supervisor build, isolated grading, scripted pilots and most [admission tests](docs/admission.md#reproduce) in release mode. They intentionally trigger memory and task limits and kill disposable processes. Each memory measurement starts a fresh test process. A failed group or a filter that matches no tests fails the run.
 
-The labs need the [sandbox requirements](docs/trials.md#requirements), local storage in `/var/tmp`, cgroup v2 with peak counters, GCC 15 or newer, and system Python with SQLite and venv. The Ubuntu runner provides all of this without extra packages. It had GCC 15.2.0, systemd 259 and Bubblewrap 0.11.1 when this was written. Each run prints its versions.
+The labs need the [sandbox requirements](docs/trials.md#requirements), local storage in `/var/tmp`, cgroup v2 with peak counters, GCC 15 or newer, and system Python with SQLite and venv. The [preparation lab](docs/prepare.md) also uses the installed stable Rust toolchain. It has run locally on Arch Linux and awaits its first daily Ubuntu run. The Ubuntu runner had GCC 15.2.0, systemd 259 and Bubblewrap 0.11.1 when this was written. Each run prints its versions.
 
 The browser test runs in ordinary CI. The admission lab starts `crash_child` from `real_crashes`.
 

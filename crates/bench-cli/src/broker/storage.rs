@@ -110,7 +110,7 @@ pub(crate) fn private(dir: &File, database: impl AsRef<OsStr>) -> Result<()> {
             file => File::from(file?).metadata()?,
         };
         // A concurrent commit can unlink the journal between openat2 and stat.
-        if !suffix.is_empty() && meta.nlink() == 0 {
+        if disappeared(suffix, &meta) {
             continue;
         }
         if !meta.is_file()
@@ -122,6 +122,10 @@ pub(crate) fn private(dir: &File, database: impl AsRef<OsStr>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn disappeared(suffix: &str, meta: &fs::Metadata) -> bool {
+    !suffix.is_empty() && meta.nlink() == 0
 }
 
 pub(crate) fn connect(path: &Path) -> Result<Connection> {
@@ -317,6 +321,11 @@ fn a_disappearing_rollback_journal_is_harmless() {
             private(&folder, NAME).unwrap();
         }
     });
+    let file = create(journal);
+    fs::remove_file(dir.0.join(journal)).unwrap();
+    let meta = file.metadata().unwrap();
+    assert!(disappeared("-journal", &meta));
+    assert!(!disappeared("", &meta));
     fs::remove_file(dir.0.join(NAME)).unwrap();
     assert_eq!(private(&folder, NAME), Err(Error::Storage));
 }

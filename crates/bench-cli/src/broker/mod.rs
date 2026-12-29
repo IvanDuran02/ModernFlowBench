@@ -50,7 +50,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Opaque reference to non-secret metadata. Never derive one from an access token.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Debug)]
-pub struct Id([u8; 32]);
+pub struct Id(pub(crate) [u8; 32]);
 impl Id {
     pub fn of(input: &[u8]) -> Self {
         Self(Sha256::digest(input).into())

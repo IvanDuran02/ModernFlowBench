@@ -34,7 +34,7 @@ impl Limits {
         files: 128,
     };
 
-    fn fields(self) -> [(Pool, u64); 5] {
+    pub(crate) fn fields(self) -> [(Pool, u64); 5] {
         [
             (Pool::CpuMillis, self.cpu_millis),
             (Pool::RamBytes, self.ram_bytes),
@@ -105,6 +105,7 @@ pub enum Pressure {
     Normal,
     SuppressDiagnostics,
     Pause,
+    Emergency,
 }
 
 impl Load {

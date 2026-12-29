@@ -7,10 +7,11 @@ use super::{
     freeze::{Entry, Suite, agree},
     inventory::digest,
     profile::{Components, Profile, Start},
-    records::{Id, Objects, Stamp, fetch, field},
+    records::{Id, Objects, Sha, Stamp, fetch, field},
     strict::{self, SAFE},
     tree::{Tree, covers},
 };
+use crate::score::Reducer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +22,37 @@ pub const MAX_LEASE_SECONDS: u64 = 86_400;
 /// How much longer than its worker a sandbox may live without a coordinator.
 pub const TRIAL_GRACE_SECONDS: u64 = 60;
 
+/// Private route pins. Only explicit subscription plans carry these.
+/// A plan declaration gives no authority to send a request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Subscription {
+    pub billing: Billing,
+    pub provider_digest: Sha,
+    pub account_digest: Sha,
+    pub destination_digest: Sha,
+    pub harness_build_digest: Sha,
+    pub settings_digest: Sha,
+    pub repository: Repository,
+    pub calls_per_attempt: u64,
+    /// A fresh attempt only after a limit witnessed by the coordinator.
+    pub max_retries: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Billing {
+    Subscription,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Repository {
+    None,
+}
+
+const SUBSCRIPTION: &str = "subscription-1";
+
 /// Effective settings. The defaults come from the frozen v1.0 configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,7 +62,9 @@ pub struct Config {
     pub repetitions: u64,
     pub timeout_seconds: u64,
     pub max_workers: u64,
-    pub max_spend_usd_micros: u64,
+    pub max_spend_usd_micros: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<Subscription>,
     pub fail_on_new_regression: bool,
 }
 
@@ -42,7 +76,8 @@ impl Default for Config {
             repetitions: 1,
             timeout_seconds: 900,
             max_workers: 1,
-            max_spend_usd_micros: 0,
+            max_spend_usd_micros: Some(0),
+            subscription: None,
             fail_on_new_regression: false,
         }
     }
@@ -95,7 +130,29 @@ impl Request {
         let profiles: BTreeSet<_> = config.profiles.iter().copied().collect();
         let require = |ok: bool, field| ok.then_some(()).ok_or(Refusal::Config(field));
         self.stamp.check()?;
-        require(config.config_version == "1.0", "config_version")?;
+        if let Some(route) = &config.subscription {
+            require(config.config_version == SUBSCRIPTION, "config_version")?;
+            require(
+                config.max_spend_usd_micros.is_none(),
+                "max_spend_usd_micros",
+            )?;
+            require(
+                (1..=super::MAX_OPERATIONS as u64).contains(&route.calls_per_attempt),
+                "calls_per_attempt",
+            )?;
+            require(route.max_retries <= 1, "max_retries")?;
+            require(
+                self.expected.model_id.is_some()
+                    && self.expected.effort.is_some()
+                    && self.expected.harness_id.is_some(),
+                "expected",
+            )?;
+        } else {
+            require(config.config_version == "1.0", "config_version")?;
+            if config.max_spend_usd_micros != Some(0) {
+                return Err(Refusal::Unenforceable);
+            }
+        }
         require(
             profiles.len() == config.profiles.len()
                 && profiles.len() >= 2
@@ -109,10 +166,6 @@ impl Request {
         )?;
         require((1..=64).contains(&config.max_workers), "max_workers")?;
         require(self.seed <= SAFE, "seed")?;
-        // No provider can enforce a spending limit yet.
-        if config.max_spend_usd_micros > 0 {
-            return Err(Refusal::Unenforceable);
-        }
         Ok(profiles)
     }
 }
@@ -346,6 +399,8 @@ enum Format {
     Legacy,
     #[serde(rename = "locked-plan-2")]
     Current,
+    #[serde(rename = "locked-plan-3")]
+    Subscription,
 }
 
 /// What a plan adds to its suite, and everything the driver saw during preflight.
@@ -372,11 +427,16 @@ impl Suite {
         request: Request,
         driver: &mut dyn Driver,
     ) -> Result<Draft> {
+        let format = if request.config.subscription.is_some() {
+            Format::Subscription
+        } else {
+            Format::Current
+        };
         self.propose_as(
             components,
             request,
             driver,
-            Format::Current,
+            format,
             true,
             Some(&super::activity::rules_digest()),
         )
@@ -394,6 +454,12 @@ impl Suite {
         let identity = &self.env.identity;
         let mut session = Session::new(driver, identity, vec![], Objects::default())?;
         let profiles = request.check()?;
+        let route = request.config.subscription.as_ref();
+        if matches!(format, Format::Subscription) != route.is_some()
+            || route.is_some() && (!detailed || pin.is_none())
+        {
+            return Err(Refusal::Format("plan"));
+        }
         let components = Components::decode(components, &self.env.tree)?;
         // The worker gets the name of the model along with its task.
         let model = request.expected.model_id.as_deref().unwrap_or_default();
@@ -449,18 +515,31 @@ impl Suite {
             format,
             generated_dirs: match format {
                 Format::Legacy => None,
-                Format::Current => Some(GeneratedDirs::for_suite(self, detailed)),
+                Format::Current | Format::Subscription => {
+                    Some(GeneratedDirs::for_suite(self, detailed))
+                }
             },
             suite_digest: self.digest().into(),
             components: components.document.clone(),
             request: request.clone(),
             calls,
         };
-        let policy = json!({"format":"plan-policy-1","approvals":[],"config":config,
+        let policy_format = if route.is_some() {
+            "plan-policy-2"
+        } else {
+            "plan-policy-1"
+        };
+        let max_retries = route.map_or(0, |r| r.max_retries);
+        let mut policy = json!({"format":policy_format,"approvals":[],"config":config,
             "portable":request.portable,"order":"order-1","seed":request.seed,
-            "timeout":"equal_deadline","holdout":null,"max_retries":0,"resource":"synthetic",
+            "timeout":"equal_deadline","holdout":null,"max_retries":max_retries,"resource":"synthetic",
             "matched_blockers":request.expected.unknown(components.unknown()),
             "index_digest":objects.keep(&json!(index))});
+        if let Some(route) = route {
+            let attempts = schedule.len() as u64 * (1 + max_retries);
+            policy["max_attempts"] = json!(attempts);
+            policy["max_calls"] = json!(attempts * route.calls_per_attempt);
+        }
         let preflight = json!({"format":"preflight-1","driver_digest":self.env.identity,
             "seed":self.seed,"excluded":excluded,"coverage":coverage(&self.entries, &lost)});
         let workflow = objects.keep(&json!({"format":"workflow-1","workflow":"solo"}));
@@ -491,14 +570,19 @@ impl Suite {
         }
         // Current is the question. Bare answers it only when current is absent.
         let treatment = lanes.iter().rfind(|arm| **arm != "ordinary");
-        let plan = json!({"kind":"plan","plan_id":request.stamp.id("plan"),
-            "suite_id":self.env.stamp.id("suite"),"protocol":"1.0","reducer":"paired-1",
+        let (protocol, reducer) = if route.is_some() {
+            (SUBSCRIPTION, Reducer::Subscription.id())
+        } else {
+            ("1.0", Reducer::Paired.id())
+        };
+        let plan = json!({"kind":"plan","schema_version":protocol,"plan_id":request.stamp.id("plan"),
+            "suite_id":self.env.stamp.id("suite"),"protocol":protocol,"reducer":reducer,
             "design":"tasks","purpose":"pilot",
             "primary":{"baseline":"ordinary","treatment":treatment},
             "arms":records,"tasks":tasks.collect::<Vec<_>>(),"repetitions":repetitions,
             "schedule":schedule,"budget":"deadline","cell_limit":1000 * config.timeout_seconds,
-            "global_usd_micros":0,"timeout_seconds":config.timeout_seconds,
-            "max_workers":config.max_workers,"max_retries":0,
+            "global_usd_micros":config.max_spend_usd_micros,"timeout_seconds":config.timeout_seconds,
+            "max_workers":config.max_workers,"max_retries":max_retries,
             "fail_on_new_regression":config.fail_on_new_regression,
             "policy_digest":policy_digest,"preflight_digest":preflight_digest});
         let inputs: Vec<_> = inputs.iter().map(String::as_str).collect();
@@ -613,6 +697,22 @@ impl Locked {
     pub(super) fn stamp(&self) -> &Stamp {
         &self.draft.index.request.stamp
     }
+    #[must_use]
+    pub fn subscription(&self) -> Option<&Subscription> {
+        self.draft.index.request.config.subscription.as_ref()
+    }
+    #[must_use]
+    pub fn reducer(&self) -> Reducer {
+        if self.subscription().is_some() {
+            Reducer::Subscription
+        } else {
+            Reducer::Paired
+        }
+    }
+    #[must_use]
+    pub fn expected(&self) -> &Identity {
+        &self.draft.index.request.expected
+    }
     /// Every trial gets the same time.
     #[must_use]
     pub fn timeout_seconds(&self) -> u64 {
@@ -646,7 +746,7 @@ impl Locked {
         let policy = fetch(field(&plan, "policy_digest"), &mut object)?;
         let index = fetch(field(&policy, "index_digest"), &mut object)?;
         let index: Index = strict::typed(&index, "plan")?;
-        if matches!(index.format, Format::Current) != index.generated_dirs.is_some() {
+        if matches!(index.format, Format::Legacy) == index.generated_dirs.is_some() {
             return Err(Refusal::Format("plan"));
         }
         if index.activity_rules_digest.is_some()
@@ -660,9 +760,12 @@ impl Locked {
         let suite = Suite::reopen(&index.suite_digest, &mut object)?;
         let mut replay = Replay::load(&suite.env.identity, &index.calls, &mut object)?;
         let stamp = index.request.stamp.clone();
-        let plan = index
-            .propose(&suite, stamp, &mut replay)?
-            .confirm(confirmed)?;
+        let draft = index.propose(&suite, stamp, &mut replay)?;
+        let plan = if matches!(index.format, Format::Subscription) {
+            draft.lock(confirmed)?
+        } else {
+            draft.confirm(confirmed)?
+        };
         plan.draft.objects.stored(&mut object)?;
         Ok(plan)
     }
@@ -841,5 +944,118 @@ fn a_new_rule_set_does_not_reinterpret_an_old_plan_or_attempt() {
             Locked::reopen(&id, |key| Some(blobs.get(key)?.to_vec())),
             Err(Refusal::Mismatch)
         ));
+    }
+}
+
+#[cfg(test)]
+mod subscriptions {
+    use super::*;
+    use crate::suite::fixture::{Fixture, Parcel, request, subscription_request};
+
+    #[test]
+    fn subscription_requires_a_declaration_and_bounded_controls() {
+        let fixture = Fixture::load();
+        let propose = |req| fixture.propose(req, &mut Parcel);
+        let mut old = request();
+        old.config.max_spend_usd_micros = None;
+        assert!(propose(old).is_err());
+        let reject = |change: fn(&mut Request)| {
+            let mut r = subscription_request();
+            change(&mut r);
+            assert!(propose(r).is_err());
+        };
+        reject(|r| r.config.config_version = "1.0".into());
+        reject(|r| r.config.max_spend_usd_micros = Some(0));
+        reject(|r| r.config.max_spend_usd_micros = Some(1));
+        reject(|r| r.config.subscription = None);
+        reject(|r| r.config.subscription.as_mut().unwrap().calls_per_attempt = 0);
+        reject(|r| r.config.subscription.as_mut().unwrap().calls_per_attempt = 10_001);
+        reject(|r| r.config.subscription.as_mut().unwrap().max_retries = 2);
+        reject(|r| r.expected.model_id = None);
+        reject(|r| r.expected.effort = None);
+        reject(|r| r.expected.harness_id = None);
+        let mut r = subscription_request();
+        r.config.subscription.as_mut().unwrap().max_retries = 0;
+        let draft = propose(r).unwrap();
+        assert_eq!(
+            draft.review()["policy"]["max_attempts"],
+            draft.schedule.len()
+        );
+    }
+
+    #[test]
+    fn subscription_plan_pins_scope_without_giving_approval() {
+        let fixture = Fixture::load();
+        let request = subscription_request();
+        let propose = |req| fixture.propose(req, &mut Parcel).unwrap();
+        let draft = propose(request.clone());
+        let digest = draft.digest().to_owned();
+        let policy = &draft.review()["policy"];
+        assert_eq!(policy["format"], "plan-policy-2");
+        assert_eq!(policy["approvals"], json!([]));
+        assert_eq!(policy["max_attempts"], 2 * draft.schedule.len());
+        assert_eq!(policy["max_calls"], 6 * draft.schedule.len());
+        assert_eq!(policy["config"]["max_spend_usd_micros"], Value::Null);
+        let locked = draft.lock(&digest).unwrap();
+        let objects = locked.objects();
+        let record = fetch(&digest, &mut |id| Some(objects.get(id)?.to_vec())).unwrap();
+        assert_eq!(record["schema_version"], SUBSCRIPTION);
+        assert_eq!(record["protocol"], SUBSCRIPTION);
+        assert_eq!(record["reducer"], "paired-subscription-1");
+        assert_eq!(locked.reducer().id(), record["reducer"]);
+        assert_eq!(record.get("global_usd_micros"), Some(&Value::Null));
+        assert_eq!(record["max_retries"], 1);
+        let restored = Locked::reopen(&digest, |id| Some(objects.get(id)?.to_vec())).unwrap();
+        assert_eq!(
+            restored.subscription(),
+            request.config.subscription.as_ref()
+        );
+        assert_eq!(restored.expected(), &request.expected);
+        assert_eq!(
+            restored.activity_rules_digest(),
+            Some(super::super::activity::rules_digest().as_str())
+        );
+        assert!(restored.generated_dirs().unwrap().detailed());
+        assert!(restored.objects() == objects);
+        for field in [
+            "account_digest",
+            "provider_digest",
+            "destination_digest",
+            "harness_build_digest",
+            "settings_digest",
+        ] {
+            let mut changed = json!(request);
+            changed["config"]["subscription"][field] = json!("e".repeat(64));
+            let different = propose(strict::typed(&changed, "request").unwrap());
+            assert_ne!(different.digest(), digest);
+            assert!(different.lock(&digest).is_err());
+        }
+    }
+
+    #[test]
+    fn subscription_cannot_be_replayed_with_old_or_missing_pins() {
+        let fixture = Fixture::load();
+        let suite = fixture.suite(&mut Parcel).unwrap();
+        let components = fixture.0["components"].to_string();
+        let propose = |format, detailed, pin| {
+            suite.propose_as(
+                components.as_bytes(),
+                subscription_request(),
+                &mut Parcel,
+                format,
+                detailed,
+                pin,
+            )
+        };
+        let pin = super::super::activity::rules_digest();
+        assert!(propose(Format::Current, true, Some(&pin)).is_err());
+        assert!(propose(Format::Subscription, false, Some(&pin)).is_err());
+        assert!(propose(Format::Subscription, true, None).is_err());
+        let mut invalid = subscription_request();
+        invalid.config.max_workers = 2;
+        let draft = fixture.propose(invalid, &mut Parcel).unwrap();
+        let id = draft.digest();
+        let objects = draft.suite.objects().clone().with(&draft.objects);
+        assert!(Locked::reopen(id, |id| Some(objects.get(id)?.to_vec())).is_err());
     }
 }

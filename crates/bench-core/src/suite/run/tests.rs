@@ -1434,3 +1434,600 @@ fn edit_revisions_distinguish_link_text_from_regular_bytes() {
         ));
     }
 }
+
+mod subscriptions {
+    use super::*;
+    use crate::suite::{Grader, fixture::subscription_plan};
+
+    fn setup_for_plan() -> Setup {
+        let mut settings = setup();
+        settings.limits.inference = Some(Quota::calls(3));
+        settings
+    }
+    fn attempted() -> (Report, ProviderReport) {
+        let mut r = report(0);
+        r.end = End::Interrupted;
+        r.answer = None;
+        r.omitted = None;
+        let id = r.operations[0].clone();
+        let provider = ProviderReport {
+            window_digest: "d".repeat(64).try_into().unwrap(),
+            retry_of: None,
+            gap_ms: Measure::unknown(Missing::NotApplicable),
+            allowance_wait_ms: Measure::known(0),
+            provider_limit: Some(ProviderLimit::Rate),
+            observed: ObservedControls::default(),
+            calls: vec![ProviderCall::unreported(
+                id,
+                CallOutcome::Refused,
+                Measure::known(0),
+            )],
+        };
+        (r, provider)
+    }
+    #[test]
+    fn subscription_setup_matches_the_locked_program_and_calls() {
+        let plan = subscription_plan();
+        let mut settings = setup_for_plan();
+        assert_eq!(
+            Run::new(&plan, settings.clone()).err(),
+            Some(Refusal::Config("subscription runner"))
+        );
+        let run = Run::restore(&plan, settings.clone()).unwrap();
+        assert_eq!(
+            document(run.objects(), run.digest())["format"],
+            "run-setup-3"
+        );
+        let stored = |id: &str| Some(run.objects().get(id)?.to_vec());
+        Run::reopen(&plan, run.digest(), stored).unwrap();
+        settings.worker_digest = "a".repeat(64).try_into().unwrap();
+        assert!(Run::restore(&plan, settings).is_err());
+        for quota in [None, Some(Quota::calls(4)), Some(Quota::calls(2))] {
+            let mut settings = setup_for_plan();
+            settings.limits.inference = quota;
+            assert!(Run::restore(&plan, settings).is_err());
+        }
+        let (row, provider) = attempted();
+        assert!(run.record(&plan, row.clone(), None).is_err());
+        let old = locked();
+        let original = Run::new(&old, setup()).unwrap();
+        assert!(
+            original
+                .record_subscription(&old, row, None, provider)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn only_an_observed_limit_can_end_a_trial_for_a_repeat() {
+        let plan = subscription_plan();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let stamp = Stamp {
+            namespace: "c".repeat(32).try_into().unwrap(),
+            created_ms: 4,
+        };
+        let mut parcel = Parcel;
+        let mut grader = Grader::check(&plan, &run, stamp, &mut parcel).unwrap();
+        for (end, limit, wait, status, reason) in [
+            (
+                End::Interrupted,
+                Some(ProviderLimit::Rate),
+                0,
+                "invalid",
+                "infra",
+            ),
+            (
+                End::Interrupted,
+                Some(ProviderLimit::Allowance),
+                0,
+                "invalid",
+                "infra",
+            ),
+            (End::Interrupted, None, 0, "invalid", "uncertain"),
+            (End::Timeout, None, 1, "invalid", "infra"),
+            (End::Timeout, None, 0, "fail", "task_timeout"),
+            (End::Refused, None, 1, "fail", "abandoned"),
+        ] {
+            let (mut row, mut provider) = attempted();
+            row.end = end;
+            row.duration_ms = Some(plan.timeout_seconds() * 1000);
+            provider.provider_limit = limit;
+            provider.allowance_wait_ms = Measure::known(wait);
+            let trial = run
+                .record_subscription(&plan, row, None, provider.clone())
+                .unwrap();
+            let read = run
+                .trial(&plan, trial.attempt(), None, |id| {
+                    Some(trial.objects().get(id)?.to_vec())
+                })
+                .unwrap();
+            assert_eq!(read.provider(), Some(&provider));
+            let grade = grader.grade(&read).unwrap().unwrap();
+            let outcome = &grade.record()["outcome"];
+            assert_eq!(outcome["reason"], reason);
+            assert_eq!(outcome["status"], status);
+            assert_eq!(outcome["strict_pass"].is_null(), status == "invalid");
+        }
+    }
+
+    #[test]
+    fn a_collected_repeat_keeps_observed_controls_and_grades_only_source() {
+        let mut fixture = Fixture::load();
+        fixture.0["cases"].as_array_mut().unwrap().truncate(1);
+        fixture.case("heavy", "oracle")["protected"] = json!(["AGENTS.md", "tests/"]);
+        let draft = fixture
+            .propose(crate::suite::fixture::subscription_request(), &mut Parcel)
+            .unwrap();
+        let digest = draft.digest().to_owned();
+        let plan = draft.lock(&digest).unwrap();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let stamp = Stamp {
+            namespace: "c".repeat(32).try_into().unwrap(),
+            created_ms: 4,
+        };
+        let mut parcel = Parcel;
+        let mut grader = Grader::check(&plan, &run, stamp, &mut parcel).unwrap();
+        let (first, mut provider) = attempted();
+        let limited = run
+            .record_subscription(&plan, first.clone(), None, provider.clone())
+            .unwrap();
+        let original = grader.grade(&limited).unwrap().unwrap();
+
+        let mut repeat = report(0);
+        repeat.attempt = "1".repeat(32).try_into().unwrap();
+        repeat.operations = vec!["b".repeat(64).try_into().unwrap()];
+        provider.calls = vec![ProviderCall::unreported(
+            repeat.operations[0].clone(),
+            CallOutcome::Accepted,
+            Measure::known(1),
+        )];
+        provider.retry_of = Some(first.attempt);
+        provider.gap_ms = Measure::known(10);
+        provider.provider_limit = None;
+        provider.observed = ObservedControls {
+            harness_build_digest: Measure::known("d".repeat(64).try_into().unwrap()),
+            settings_digest: Measure::known("e".repeat(64).try_into().unwrap()),
+            model_id: Measure::known("seen_model".to_owned().try_into().unwrap()),
+            model_release: Measure::known("seen_release".to_owned().try_into().unwrap()),
+            effort: Measure::known("medium".to_owned().try_into().unwrap()),
+        };
+        let left = after(
+            &plan,
+            0,
+            &[
+                (
+                    RATES,
+                    Some("UPTO(5, \"4\")\nUPTO(20, \"9\")\nUPTO(30, \"15\")\n"),
+                ),
+                ("AGENTS.md", Some("managed change")),
+            ],
+        );
+        let trial = run
+            .record_subscription(&plan, repeat, Some(left.files()), provider.clone())
+            .unwrap();
+        let read = run
+            .trial(&plan, trial.attempt(), trial.capture(), |id| {
+                Some(trial.objects().get(id)?.to_vec())
+            })
+            .unwrap();
+        assert_eq!(read.provider(), Some(&provider));
+        assert_eq!(read.report().answer.as_deref(), Some("done"));
+        assert_eq!(read.edit().unwrap().managed(), ["AGENTS.md"]);
+        assert!(read.edit().unwrap().protected().is_empty());
+        let attempt = document(read.objects(), read.attempt());
+        assert_eq!(attempt["observed"]["model_id"], "seen_model");
+        assert_eq!(attempt["observed"]["model_release"], "seen_release");
+        assert_eq!(attempt["observed"]["effort"], "medium");
+        assert_eq!(attempt["observed_controls_digest"], "e".repeat(64));
+        assert_eq!(attempt["provenance"], "unknown");
+        let passed = grader.grade(&read).unwrap().unwrap();
+        let cells = run
+            .cells(&plan, vec![original.cell().clone(), passed.cell().clone()])
+            .unwrap();
+        let place = cells[0].record();
+        assert_eq!(place["attempt_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(place["grade_id"], passed.record()["grade_id"]);
+        assert_eq!(place["outcome"]["status"], "pass");
+    }
+
+    #[test]
+    fn subscription_evidence_is_bounded_and_cannot_excuse_an_unknown_send() {
+        let plan = subscription_plan();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let reject = |change: fn(&mut Report, &mut ProviderReport)| {
+            let (mut r, mut p) = attempted();
+            change(&mut r, &mut p);
+            assert!(run.record_subscription(&plan, r, None, p).is_err());
+        };
+        reject(|r, _| r.end = End::Cancelled);
+        reject(|r, _| r.end = End::Refused);
+        reject(|r, p| {
+            r.duration_ms = None;
+            r.paused_ms = None;
+            r.oom_kills = None;
+            p.allowance_wait_ms = Measure::unknown(Missing::Missing);
+        });
+        reject(|r, _| r.answer = Some("answer".into()));
+        reject(|_, p| p.allowance_wait_ms = Measure::known(13));
+        reject(|_, p| p.gap_ms = Measure::known(5));
+        reject(|r, p| {
+            p.retry_of = Some(r.attempt.clone());
+            p.gap_ms = Measure::known(0);
+        });
+        reject(|_, p| p.calls[0].outcome = CallOutcome::Uncertain);
+        reject(|_, p| p.calls[0].quota_units = Measure::known(1));
+        reject(|_, p| p.calls[0].operation = "b".repeat(64).try_into().unwrap());
+        reject(|r, p| {
+            r.operations.push(r.operations[0].clone());
+            p.calls.push(p.calls[0].clone());
+        });
+        reject(|_, p| p.calls[0].model = Measure::known("bad\nname".into()));
+        reject(|_, p| {
+            p.calls[0].outcome = CallOutcome::Accepted;
+            p.calls[0].quota_units = Measure::known(strict::SAFE + 1);
+        });
+        reject(|_, p| {
+            let call = &mut p.calls[0];
+            call.outcome = CallOutcome::Accepted;
+            call.input_tokens = Measure::known(4);
+            call.cached_input_tokens = Measure::known(5);
+        });
+        reject(|_, p| {
+            let call = &mut p.calls[0];
+            call.outcome = CallOutcome::Accepted;
+            call.output_tokens = Measure::known(4);
+            call.reasoning_tokens = Measure::known(5);
+        });
+    }
+
+    #[test]
+    fn a_repeat_needs_the_locked_retry_budget() {
+        let mut request = crate::suite::fixture::subscription_request();
+        request.config.subscription.as_mut().unwrap().max_retries = 0;
+        let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
+        let digest = draft.digest().to_owned();
+        let plan = draft.lock(&digest).unwrap();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let (r, mut p) = attempted();
+        assert!(
+            run.record_subscription(&plan, r.clone(), None, p.clone())
+                .is_ok()
+        );
+        p.retry_of = Some("1".repeat(32).try_into().unwrap());
+        p.gap_ms = Measure::known(0);
+        assert!(run.record_subscription(&plan, r, None, p).is_err());
+    }
+
+    #[test]
+    fn subscription_calls_stop_at_the_first_terminal_event() {
+        use CallOutcome::{Accepted as A, Refused as R, Uncertain as U, Unsent as N};
+        let plan = subscription_plan();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let record = |outcomes: &[CallOutcome], end, limit| {
+            let (mut r, mut p) = attempted();
+            r.end = end;
+            p.provider_limit = limit;
+            p.calls = outcomes
+                .iter()
+                .enumerate()
+                .map(|(i, &outcome)| {
+                    let operation = format!("{i:064x}").try_into().unwrap();
+                    ProviderCall::unreported(
+                        operation,
+                        outcome,
+                        Measure::known(u64::from(outcome == A)),
+                    )
+                })
+                .collect();
+            r.operations = p.calls.iter().map(|c| c.operation.clone()).collect();
+            run.record_subscription(&plan, r, None, p)
+        };
+        let limit = Some(ProviderLimit::Rate);
+        assert!(record(&[R, R, R, A, R, R, R, A, R, R, R, A], End::Refused, None).is_ok());
+        assert!(record(&[N, N, N, A], End::Interrupted, limit).is_ok());
+        assert!(record(&[A, A, A, R], End::Interrupted, None).is_err());
+        assert!(record(&[A, A, A], End::Interrupted, limit).is_err());
+        assert!(record(&[R, R, R, R], End::Interrupted, limit).is_ok());
+        assert!(record(&[R, R, R, N, R, A], End::Interrupted, None).is_err());
+        assert!(record(&[R, U], End::Unsettled, None).is_ok());
+        assert!(record(&[R, U, A], End::Interrupted, None).is_err());
+        assert!(record(&[U], End::Refused, None).is_err());
+        let mut paused = vec![N; 15];
+        paused.push(A);
+        assert!(record(&paused, End::Interrupted, None).is_ok());
+        // Three calls allow twelve sends and a reserve for unsent operations.
+        assert!(record(&[N; 4108], End::Interrupted, None).is_ok());
+        assert!(record(&[N; 4109], End::Interrupted, None).is_err());
+    }
+
+    #[test]
+    fn a_peer_pause_leaves_space_for_three_refusals_and_a_call() {
+        use CallOutcome::{Accepted, Refused, Unsent};
+        let mut request = crate::suite::fixture::subscription_request();
+        request
+            .config
+            .subscription
+            .as_mut()
+            .unwrap()
+            .calls_per_attempt = 1;
+        let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
+        let digest = draft.digest().to_owned();
+        let plan = draft.lock(&digest).unwrap();
+        let mut settings = setup();
+        settings.limits.inference = Some(Quota::calls(1));
+        let run = Run::restore(&plan, settings).unwrap();
+        let (mut r, mut p) = attempted();
+        p.provider_limit = None;
+        r.operations.clear();
+        p.calls.clear();
+        for (i, outcome) in [Unsent, Refused, Refused, Refused, Accepted]
+            .into_iter()
+            .enumerate()
+        {
+            let operation: Sha = format!("{i:064x}").try_into().unwrap();
+            r.operations.push(operation.clone());
+            p.calls.push(ProviderCall::unreported(
+                operation,
+                outcome,
+                Measure::known(u64::from(outcome == Accepted)),
+            ));
+        }
+        let trial = run.record_subscription(&plan, r, None, p.clone()).unwrap();
+        let again = run
+            .trial(&plan, trial.attempt(), None, |key| {
+                Some(trial.objects().get(key)?.to_vec())
+            })
+            .unwrap();
+        assert_eq!(again.provider(), Some(&p));
+    }
+
+    #[test]
+    fn subscription_timing_distinguishes_missing_and_inapplicable() {
+        let plan = subscription_plan();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let (mut report, mut provider) = attempted();
+        provider.retry_of = Some("1".repeat(32).try_into().unwrap());
+        provider.gap_ms = Measure::unknown(Missing::Missing);
+        provider.provider_limit = None;
+        report.duration_ms = None;
+        report.paused_ms = None;
+        report.oom_kills = None;
+        let record = |r: &Report, p: &ProviderReport| {
+            run.record_subscription(&plan, r.clone(), None, p.clone())
+        };
+        assert!(record(&report, &provider).is_err());
+        provider.allowance_wait_ms = Measure::unknown(Missing::Missing);
+        assert!(record(&report, &provider).is_ok());
+        provider.gap_ms = Measure::known(strict::SAFE);
+        assert!(record(&report, &provider).is_ok());
+        provider.gap_ms = Measure::known(strict::SAFE + 1);
+        assert!(record(&report, &provider).is_err());
+        provider.gap_ms = Measure::unknown(Missing::NotApplicable);
+        assert!(record(&report, &provider).is_err());
+        provider.retry_of = None;
+        report.end = End::NotStarted;
+        report.operations.clear();
+        provider.calls.clear();
+        assert!(record(&report, &provider).is_err());
+        provider.allowance_wait_ms = Measure::unknown(Missing::NotApplicable);
+        assert!(record(&report, &provider).is_ok());
+    }
+
+    #[test]
+    fn one_place_keeps_both_attempts_and_excludes_the_reset_gap() {
+        let plan = subscription_plan();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let stamp = Stamp {
+            namespace: "c".repeat(32).try_into().unwrap(),
+            created_ms: 4,
+        };
+        let mut parcel = Parcel;
+        let mut grader = Grader::check(&plan, &run, stamp, &mut parcel).unwrap();
+        let mut grade = |r, p| {
+            let trial = run.record_subscription(&plan, r, None, p).unwrap();
+            grader.grade(&trial).unwrap().unwrap().cell().clone()
+        };
+        let (mut row, mut provider) = attempted();
+        row.duration_ms = Some(2000);
+        row.paused_ms = Some(100);
+        provider.allowance_wait_ms = Measure::known(1000);
+        provider.calls[0].outcome = CallOutcome::Accepted;
+        provider.calls[0].input_tokens = Measure::known(20);
+        provider.calls[0].output_tokens = Measure::unknown(Missing::Unsupported);
+        let first = grade(row.clone(), provider.clone());
+        let mut repeat = row.clone();
+        repeat.attempt = "1".repeat(32).try_into().unwrap();
+        repeat.duration_ms = Some(3000);
+        repeat.paused_ms = Some(250);
+        repeat.end = End::Refused;
+        let mut second = provider.clone();
+        second.retry_of = Some(row.attempt.clone());
+        second.gap_ms = Measure::known(60_000);
+        second.provider_limit = None;
+        second.calls[0].input_tokens = Measure::known(10);
+        second.calls[0].output_tokens = Measure::known(5);
+        second.calls[0].operation = "c".repeat(64).try_into().unwrap();
+        repeat.operations = vec![second.calls[0].operation.clone()];
+        let last = grade(repeat.clone(), second.clone());
+        let close = |launched| run.cells(&plan, launched);
+        let closed = close(vec![first.clone(), last.clone()]).unwrap();
+        assert_eq!(closed.len(), plan.schedule().len());
+        let cell = closed[0].record();
+        assert_eq!(
+            cell["attempt_ids"],
+            json!([
+                format!("attempt_{}", "0".repeat(32)),
+                format!("attempt_{}", "1".repeat(32))
+            ])
+        );
+        assert_eq!(cell["outcome"]["reason"], "abandoned");
+        assert_eq!(cell["grade_id"], last.record()["grade_id"]);
+        assert_eq!(closed[0].selected(), last.selected());
+        assert_eq!(closed[0].paused_ms(), Some(350));
+        assert_eq!(cell["usage"]["duration_ms"]["value"], 5000);
+        assert_eq!(cell["usage"]["input_tokens"]["value"], 30);
+        assert_eq!(cell["usage"]["output_tokens"]["reason"], "partial");
+        assert_eq!(cell["usage"]["cost_usd_micros"]["reason"], "unsupported");
+        assert_eq!(closed[1].record()["outcome"]["status"], "unrun");
+        assert_eq!(closed[1].record()["usage"]["basis"], "subscription");
+        assert_eq!(
+            close(vec![first.clone()]).unwrap()[0].record()["outcome"]["reason"],
+            "infra"
+        );
+        assert!(close(vec![last.clone()]).is_err());
+        assert!(close(vec![first.clone(), closed[0].clone()]).is_err());
+        let mut wrong = second.clone();
+        wrong.retry_of = Some("2".repeat(32).try_into().unwrap());
+        assert!(close(vec![first.clone(), grade(repeat.clone(), wrong)]).is_err());
+        let mut next = repeat.clone();
+        next.cell = 1;
+        assert!(close(vec![first.clone(), grade(next.clone(), second.clone())]).is_err());
+        let mut regular = second.clone();
+        regular.retry_of = None;
+        regular.gap_ms = Measure::unknown(Missing::NotApplicable);
+        let later = grade(next.clone(), regular.clone());
+        assert!(close(vec![first.clone(), later.clone()]).is_err());
+        assert!(close(vec![first.clone(), last.clone(), later]).is_err());
+        next.attempt = "2".repeat(32).try_into().unwrap();
+        assert!(close(vec![first.clone(), last.clone(), grade(next, regular)]).is_ok());
+
+        let mut allowance = provider.clone();
+        allowance.provider_limit = Some(ProviderLimit::Allowance);
+        let exhausted = grade(row.clone(), allowance);
+        assert!(close(vec![exhausted.clone(), last.clone()]).is_err());
+        let mut reset = second.clone();
+        reset.window_digest = "e".repeat(64).try_into().unwrap();
+        assert!(close(vec![exhausted, grade(repeat.clone(), reset)]).is_ok());
+
+        // A second limit closes the cell. A third launch cannot replace it.
+        repeat.end = End::Interrupted;
+        second.provider_limit = Some(ProviderLimit::Rate);
+        let again = grade(repeat.clone(), second.clone());
+        assert_eq!(
+            close(vec![first.clone(), again.clone()]).unwrap()[0].record()["outcome"]["reason"],
+            "infra"
+        );
+        second.retry_of = Some(repeat.attempt.clone());
+        repeat.attempt = "3".repeat(32).try_into().unwrap();
+        assert!(close(vec![first, again, grade(repeat, second)]).is_err());
+
+        provider.provider_limit = None;
+        row.duration_ms = Some(plan.timeout_seconds() * 1000);
+        for end in [End::Refused, End::Cancelled, End::Interrupted, End::Timeout] {
+            row.end = end;
+            assert!(close(vec![grade(row.clone(), provider.clone()), last.clone()]).is_err());
+        }
+    }
+
+    #[test]
+    fn proven_non_work_preserves_token_totals_across_a_repeat() {
+        use CallOutcome::{Accepted, Refused, Uncertain, Unsent};
+        let plan = subscription_plan();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let stamp = Stamp {
+            namespace: "c".repeat(32).try_into().unwrap(),
+            created_ms: 4,
+        };
+        let mut parcel = Parcel;
+        let mut grader = Grader::check(&plan, &run, stamp, &mut parcel).unwrap();
+        let mut grade = |outcomes: &[CallOutcome], repeat: bool| {
+            let (mut r, mut p) = attempted();
+            if repeat {
+                p.retry_of = Some(r.attempt.clone());
+                p.gap_ms = Measure::known(10);
+                p.provider_limit = None;
+                r.attempt = "1".repeat(32).try_into().unwrap();
+                r.end = End::Exited;
+                r.exit_code = Some(1);
+            } else if outcomes.last() == Some(&Uncertain) {
+                p.provider_limit = None;
+                r.end = End::Unsettled;
+            }
+            r.operations.clear();
+            p.calls.clear();
+            for (i, &outcome) in outcomes.iter().enumerate() {
+                let op: Sha = format!("{:064x}", i + if repeat { 10 } else { 0 })
+                    .try_into()
+                    .unwrap();
+                r.operations.push(op.clone());
+                let mut call = ProviderCall::unreported(
+                    op,
+                    outcome,
+                    Measure::known(u64::from(outcome == Accepted)),
+                );
+                if outcome == Accepted {
+                    call.input_tokens = Measure::known(80);
+                }
+                p.calls.push(call);
+            }
+            let trial = run.record_subscription(&plan, r, None, p).unwrap();
+            grader.grade(&trial).unwrap().unwrap().cell().clone()
+        };
+        let repeat = grade(&[Accepted, Accepted], true);
+        for rows in [&[][..], &[Refused], &[Unsent]] {
+            let first = grade(rows, false);
+            assert_eq!(
+                first.record()["usage"]["input_tokens"],
+                json!(Measure::known(0))
+            );
+            let cells = run.cells(&plan, vec![first, repeat.clone()]).unwrap();
+            assert_eq!(cells[0].record()["usage"]["input_tokens"]["value"], 160);
+        }
+        for outcome in [Refused, Unsent] {
+            let first = grade(&[outcome, Accepted], false);
+            let usage = &first.record()["usage"];
+            assert_eq!(usage["input_tokens"]["value"], 80);
+            assert_eq!(usage["cached_input_tokens"]["reason"], "unsupported");
+        }
+        let lost = grade(&[Accepted, Uncertain], false);
+        let usage = &lost.record()["usage"];
+        assert_eq!(usage["input_tokens"]["reason"], "partial");
+        assert_eq!(usage["output_tokens"]["reason"], "missing");
+    }
+
+    #[test]
+    fn per_call_totals_keep_unknown_parts_and_the_original_attempt() {
+        let plan = subscription_plan();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let (mut r, mut p) = attempted();
+        r.end = End::Refused;
+        p.retry_of = Some("1".repeat(32).try_into().unwrap());
+        p.gap_ms = Measure::known(33_000);
+        p.provider_limit = None;
+        p.calls[0].outcome = CallOutcome::Accepted;
+        p.calls[0].model = Measure::known("model-1.2".into());
+        p.calls[0].input_tokens = Measure::known(8);
+        p.calls[0].output_tokens = Measure::known(4);
+        let mut second = p.calls[0].clone();
+        second.operation = "c".repeat(64).try_into().unwrap();
+        r.operations.push(second.operation.clone());
+        second.output_tokens = Measure::unknown(Missing::Missing);
+        p.calls.push(second);
+        let trial = run
+            .record_subscription(&plan, r.clone(), None, p.clone())
+            .unwrap();
+        let attempt = document(trial.objects(), trial.attempt());
+        assert_eq!(attempt["retry_of"], format!("attempt_{}", "1".repeat(32)));
+        assert_eq!(attempt["usage"]["input_tokens"]["value"], 16);
+        assert_eq!(
+            attempt["usage"]["output_tokens"],
+            json!({"value": null,"reason":"partial"})
+        );
+        assert_eq!(attempt["usage"]["duration_ms"]["value"], 12);
+        assert_eq!(
+            attempt["usage"]["cost_usd_micros"],
+            json!({"value": null,"reason":"unsupported"})
+        );
+        assert_eq!(attempt["usage"]["basis"], "subscription");
+        assert_eq!(attempt["provenance"], "unknown");
+        assert!(attempt["observed"]["model_release"].is_null());
+        let reload = run
+            .trial(&plan, trial.attempt(), None, |id| {
+                Some(trial.objects().get(id)?.to_vec())
+            })
+            .unwrap();
+        assert_eq!(reload.provider(), Some(&p));
+        p.calls[0].input_tokens = Measure::known(strict::SAFE);
+        assert!(run.record_subscription(&plan, r, None, p).is_err());
+    }
+}

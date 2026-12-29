@@ -1,0 +1,404 @@
+//! Calculated on demand. Nothing in the stored document can supply a total.
+use super::{Activity, Command, Group, Observed, Reading, Reason, Status};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct Summary {
+    /// Observed foreground opportunity, independent of every worker claim.
+    pub between_calls_ms: Reading<u64>,
+    /// Allocation of time to evidence, including unknown time. With a
+    /// harness report, this breakdown relies on untrusted claims.
+    pub split: Reading<Split>,
+    pub checks: Reading<Checks>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Split {
+    pub paused_ms: u64,
+    pub checks_ms: u64,
+    pub mixed_ms: u64,
+    pub other_tools_ms: u64,
+    pub provider_limit_ms: u64,
+    pub model_ms: u64,
+    pub idle_ms: u64,
+    pub unknown_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Checks {
+    pub passed: usize,
+    pub failed: usize,
+    pub unfinished: usize,
+    /// Union of wholly unrecognized commands, except pauses.
+    pub unrecognized_ms: u64,
+    /// Exact numerator and denominator in milliseconds.
+    pub share: Reading<[u64; 2]>,
+    pub first_check_ms: Reading<u64>,
+    pub repeats: Reading<Repeats>,
+    pub final_version: Reading<FinalVersion>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Repeats {
+    pub count: usize,
+    pub ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinalVersion {
+    Passed,
+    Failed,
+    Changed,
+    NeverChecked,
+}
+
+type Evidence<T> = Result<T, Reason>;
+
+fn reading<T>(result: Evidence<T>) -> Reading<T> {
+    match result {
+        Ok(value) => Reading::known(value),
+        Err(reason) => Reading::missing(reason),
+    }
+}
+
+struct CheckRun<'a> {
+    command: &'a Command,
+    // Can this check's outcome be attributed to the files at its finish?
+    coverage: Evidence<()>,
+}
+
+impl Command {
+    fn might_include_check(&self) -> bool {
+        self.group == Group::Mixed || self.programs.contains(&None)
+    }
+}
+
+fn first_check(commands: &[Command]) -> Evidence<u64> {
+    let first = commands.iter().find(|c| c.group == Group::Checks);
+    if commands
+        .iter()
+        .any(|c| c.might_include_check() && first.is_none_or(|f| c.start_ms < f.start_ms))
+    {
+        return Err(Reason::AmbiguousCommand);
+    }
+    first.map(|c| c.start_ms).ok_or(Reason::NeverChecked)
+}
+
+struct FileStates<'a> {
+    seen: &'a Observed,
+    // Boundary samples in time order. The flag identifies coordinator readings.
+    samples: Vec<(u64, bool, u64)>,
+}
+
+impl<'a> FileStates<'a> {
+    fn new(seen: &'a Observed, commands: &[Command]) -> Self {
+        let mut samples: Vec<_> = seen
+            .file_states
+            .iter()
+            .filter_map(|(ms, state)| state.get().ok().map(|n| (*ms, true, *n)))
+            .collect();
+        for cmd in commands {
+            for (ms, state) in [(cmd.start_ms, cmd.start_state), (cmd.end_ms, cmd.end_state)] {
+                if let Some(n) = state
+                    && seen.file_states.binary_search_by_key(&ms, |s| s.0).is_err()
+                {
+                    samples.push((ms, false, n));
+                }
+            }
+        }
+        samples.sort_unstable();
+        Self { seen, samples }
+    }
+
+    /// State numbers have separate namespaces. An observation supersedes
+    /// a claim at the same boundary, even when that leaves no common source.
+    fn unchanged(&self, a: (u64, Option<u64>), b: (u64, Option<u64>)) -> Evidence<bool> {
+        let state = |(at, reported): (u64, Option<u64>)| match self
+            .seen
+            .file_states
+            .binary_search_by_key(&at, |&(ms, _)| ms)
+        {
+            Ok(i) => self.seen.file_states[i].1.get().map(|n| (true, *n)),
+            Err(_) => reported.map(|n| (false, n)).ok_or(Reason::MissingState),
+        };
+        let (source, left) = state(a)?;
+        let (other, right) = state(b)?;
+        if source != other {
+            return Err(Reason::DifferentSources);
+        }
+        if left != right {
+            return Ok(false);
+        }
+        // Equal endpoints can hide an edit that was reverted. Look for a
+        // difference within either source, keeping their numbers separate.
+        let mut observed = source.then_some(left);
+        let mut reported = (!source).then_some(left);
+        let i = self.samples.partition_point(|s| s.0 <= a.0);
+        for &(ms, coordinator, n) in &self.samples[i..] {
+            if ms >= b.0 {
+                break;
+            }
+            let value = if coordinator {
+                &mut observed
+            } else {
+                &mut reported
+            };
+            if *value.get_or_insert(n) != n {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn check_runs<'c>(&self, commands: &'c [Command]) -> Vec<CheckRun<'c>> {
+        let mut runs = Vec::new();
+        let mut latest_end = 0;
+        for (i, cmd) in commands.iter().enumerate() {
+            // Commands are in start order. Equal starts have no reliable
+            // order, even if a command took less than one millisecond.
+            let concurrent = latest_end > cmd.start_ms
+                || (i > 0 && commands[i - 1].start_ms == cmd.start_ms)
+                || commands.get(i + 1).is_some_and(|next| {
+                    next.start_ms == cmd.start_ms || next.start_ms < cmd.end_ms
+                });
+            latest_end = latest_end.max(cmd.end_ms);
+            if cmd.group != Group::Checks {
+                continue;
+            }
+            let coverage = if concurrent {
+                // The check itself could have produced the change, or an
+                // overlapping edit could have left the new version untested.
+                self.unchanged((cmd.start_ms, cmd.start_state), (cmd.end_ms, cmd.end_state))
+                    .and_then(|same| same.then_some(()).ok_or(Reason::ConcurrentChange))
+            } else {
+                Ok(())
+            };
+            runs.push(CheckRun {
+                command: cmd,
+                coverage,
+            });
+        }
+        runs
+    }
+
+    fn final_version(
+        &self,
+        checks: &[CheckRun],
+        commands: &[Command],
+        last: Option<u64>,
+    ) -> Evidence<FinalVersion> {
+        let latest = checks.iter().max_by_key(|r| r.command.end_ms);
+        if commands
+            .iter()
+            .any(|c| c.might_include_check() && latest.is_none_or(|r| c.end_ms >= r.command.end_ms))
+        {
+            return Err(Reason::AmbiguousCommand);
+        }
+        let Some(run) = latest else {
+            return Ok(FinalVersion::NeverChecked);
+        };
+        let check = run.command;
+        if checks
+            .iter()
+            .filter(|r| r.command.end_ms == check.end_ms)
+            .count()
+            > 1
+        {
+            return Err(Reason::AmbiguousOrder);
+        }
+        let result = match check.status {
+            Status::Passed => FinalVersion::Passed,
+            Status::Failed => FinalVersion::Failed,
+            Status::Unfinished => return Err(Reason::Unfinished),
+        };
+        run.coverage?;
+        if self.unchanged(
+            (check.end_ms, check.end_state),
+            (self.seen.duration_ms, last),
+        )? {
+            Ok(result)
+        } else {
+            Ok(FinalVersion::Changed)
+        }
+    }
+
+    fn repeats<'c>(&self, checks: &[CheckRun<'c>]) -> Evidence<Vec<&'c Command>> {
+        // Parallel copies are not each other's repeat. An interrupted run
+        // can repeat an earlier run but cannot establish a completed check.
+        let mut runs = std::collections::BTreeMap::<usize, Vec<&CheckRun>>::new();
+        for run in checks {
+            if run.command.status != Status::Unfinished {
+                runs.entry(run.command.invocation).or_default().push(run);
+            }
+        }
+        for same in runs.values_mut() {
+            same.sort_by_key(|r| r.command.end_ms);
+        }
+        let mut repeats = Vec::new();
+        for run in checks {
+            let current = run.command;
+            let Some(same) = runs.get(&current.invocation) else {
+                continue;
+            };
+            let end = same.partition_point(|r| r.command.end_ms <= current.start_ms);
+            // A sub-millisecond check can start and finish at the same offset.
+            let mut earlier = same[..end]
+                .iter()
+                .rev()
+                .copied()
+                .filter(|&r| !std::ptr::eq(r, run));
+            let Some(previous) = earlier.next() else {
+                continue;
+            };
+            let prior = previous.command;
+            if prior.start_ms == current.start_ms
+                || earlier
+                    .next()
+                    .is_some_and(|r| r.command.end_ms == prior.end_ms)
+            {
+                return Err(Reason::AmbiguousOrder);
+            }
+            previous.coverage?;
+            if self.unchanged(
+                (prior.end_ms, prior.end_state),
+                (current.start_ms, current.start_state),
+            )? {
+                run.coverage?;
+                repeats.push(current);
+            }
+        }
+        Ok(repeats)
+    }
+}
+
+// Counts, not flags: one of two simultaneous commands may end first.
+#[derive(Clone, Copy)]
+enum Lane {
+    Pause,
+    Check,
+    Mixed,
+    Tool,
+    ProviderLimit,
+    Model,
+    Unrecognized,
+    Between,
+    Repeat,
+}
+use Lane::*;
+
+impl Activity {
+    pub fn summary(&self) -> Summary {
+        let seen = match self.observed().get() {
+            Ok(seen) => seen,
+            Err(reason) => {
+                return Summary {
+                    between_calls_ms: Reading::missing(reason),
+                    split: Reading::missing(reason),
+                    checks: Reading::missing(reason),
+                };
+            }
+        };
+        let report = self.0.reported.get();
+        let commands = self.commands().unwrap_or_default();
+        let states = FileStates::new(seen, commands);
+        let checks = states.check_runs(commands);
+        let repeats = states.repeats(&checks);
+        let mut events = Vec::new();
+        let mut mark = |[start, end]: [u64; 2], lane: Lane| {
+            events.push((start, lane as usize, 1));
+            events.push((end, lane as usize, -1));
+        };
+        for &span in &seen.pauses {
+            mark(span, Pause);
+        }
+        for &span in &seen.provider_limit {
+            mark(span, ProviderLimit);
+        }
+        for &span in &seen.model {
+            mark(span, Model);
+        }
+        for &span in &seen.between_calls {
+            mark(span, Between);
+        }
+        for cmd in commands {
+            let lane = match cmd.group {
+                Group::Checks => Check,
+                Group::Mixed => Mixed,
+                Group::OtherTools => Tool,
+                Group::Unknown => Unrecognized,
+            };
+            mark([cmd.start_ms, cmd.end_ms], lane);
+        }
+        if let Ok(rows) = &repeats {
+            for cmd in rows {
+                mark([cmd.start_ms, cmd.end_ms], Repeat);
+            }
+        }
+        events.push((seen.duration_ms, 0, 0));
+        events.sort_unstable();
+        let mut active = [0_i32; Repeat as usize + 1];
+        let mut split = Split::default();
+        let (mut previous, mut between, mut unrecognized, mut repeated) = (0, 0, 0, 0);
+        for (at, lane, change) in events {
+            let ms = at - previous;
+            let on = |lane: Lane| active[lane as usize] > 0;
+            if on(Pause) {
+                split.paused_ms += ms;
+            } else {
+                if on(Between) {
+                    between += ms;
+                }
+                if on(Unrecognized) {
+                    unrecognized += ms;
+                }
+                if on(Repeat) {
+                    repeated += ms;
+                }
+                if on(Check) {
+                    split.checks_ms += ms;
+                } else if on(Mixed) {
+                    split.mixed_ms += ms;
+                } else if on(Tool) {
+                    split.other_tools_ms += ms;
+                } else if on(ProviderLimit) {
+                    split.provider_limit_ms += ms;
+                } else if on(Model) {
+                    split.model_ms += ms;
+                } else if report.is_ok() && !on(Unrecognized) {
+                    split.idle_ms += ms;
+                } else {
+                    split.unknown_ms += ms;
+                }
+            }
+            active[lane] += change;
+            previous = at;
+        }
+        // Exclude only the time allocated to a limit. A concurrent check
+        // contributes to both numerator and denominator.
+        let eligible = seen.duration_ms - split.paused_ms - split.provider_limit_ms;
+        let count = |status| checks.iter().filter(|r| r.command.status == status).count();
+        let measures = report.map(|report| Checks {
+            passed: count(Status::Passed),
+            failed: count(Status::Failed),
+            unfinished: count(Status::Unfinished),
+            unrecognized_ms: unrecognized,
+            share: reading(
+                (eligible > 0)
+                    .then_some([split.checks_ms, eligible])
+                    .ok_or(Reason::NoActiveTime),
+            ),
+            first_check_ms: reading(first_check(commands)),
+            repeats: reading(repeats.map(|rows| Repeats {
+                count: rows.len(),
+                ms: repeated,
+            })),
+            final_version: reading(states.final_version(&checks, commands, report.final_state)),
+        });
+        Summary {
+            between_calls_ms: Reading::known(between),
+            split: Reading::known(split),
+            checks: reading(measures),
+        }
+    }
+}

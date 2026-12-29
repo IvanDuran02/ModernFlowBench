@@ -629,10 +629,21 @@ fn polling_a_live_group_is_not_a_pause() {
         memory: File::open(&events).unwrap(),
         kill: File::create(scratch.0.join("cgroup.kill")).unwrap(),
     };
+    let (stream, status) = UnixStream::pair().unwrap();
+    let unit = Unit {
+        name: "test".into(),
+        stream,
+        status,
+        group,
+        project: None,
+        client: Client(Command::new("/usr/bin/true").env_clear().spawn().unwrap()),
+    };
     let start = super::Reading::now();
     let watch = Watch::new(start);
+    // The worker closed its socket but the group is still populated.
+    assert!(!unit.ended(&watch));
     let until = Instant::now() + Duration::from_millis(1_100);
-    assert!(!group.end(until, Some(&watch)));
+    assert!(!unit.group.end(until, Some(&watch)));
     let duration = watch.look() - start.ms();
     assert!(duration >= 1_000);
     assert_eq!(watch.paused_ms(duration as u64), 0);

@@ -402,6 +402,7 @@ send(answer="done")
                     (end, exit_code),
                     "{report:?}"
                 );
+                assert_eq!(report.paused_ms, Some(0), "{report:?}");
                 let killed = report.oom_kills.is_some_and(|kills| kills > 0);
                 assert_eq!(killed, end == End::OutOfMemory, "{report:?}");
                 let outside = report.detail.as_deref() == Some("ended from outside");

@@ -63,8 +63,8 @@ impl Observations {
         } else {
             asleep
         };
-        // Preserve the original rule for an unanswered conversation.
-        self.absent |= now.ms() - self.last.ms() >= ABSENT_MS;
+        // For an unanswered conversation the full gap counts, including sleep.
+        self.absent |= elapsed >= ABSENT_MS * NS_PER_MS;
         self.last = now;
     }
 }
@@ -150,6 +150,26 @@ mod tests {
     }
 
     #[test]
+    fn absence_and_pause_share_the_exact_second_boundary() {
+        let watch = Watch::new(Reading::read(|_| 900_000));
+        // A gap of 999.1 ms crosses 1,000 millisecond boundaries.
+        watch
+            .0
+            .lock()
+            .unwrap()
+            .observe(Reading::read(|_| 1_000_000_000));
+        assert!(!watch.absent());
+        assert_eq!(watch.paused_ms(1_000), 0);
+        watch
+            .0
+            .lock()
+            .unwrap()
+            .observe(Reading::read(|_| 2_000_000_000));
+        assert!(watch.absent());
+        assert_eq!(watch.paused_ms(2_000), 1_000);
+    }
+
+    #[test]
     fn fractional_sleeps_round_once_and_fit_the_duration() {
         let watch = Watch::new(Reading {
             boot: 0,
@@ -185,7 +205,7 @@ mod tests {
                 before: 100_001,
                 after: 100_020,
             },
-            // The coordinator lost 60 ms between the two reads.
+            // The coordinator lost 60 ms before the boot reading.
             Reading {
                 boot: 61_000_010,
                 before: 100_020,
@@ -196,10 +216,21 @@ mod tests {
                 before: 60_100_030,
                 after: 60_100_050,
             },
+            // This time it lost 60 ms after the boot reading.
+            Reading {
+                boot: 61_000_060,
+                before: 60_100_050,
+                after: 120_100_070,
+            },
+            Reading {
+                boot: 121_000_090,
+                before: 120_100_080,
+                after: 120_100_100,
+            },
         ] {
             watch.0.lock().unwrap().observe(reading);
         }
-        assert_eq!(watch.paused_ms(61), 0);
+        assert_eq!(watch.paused_ms(121), 0);
     }
 
     #[test]

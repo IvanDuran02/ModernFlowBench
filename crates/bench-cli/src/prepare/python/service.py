@@ -22,6 +22,10 @@ class ProjectFailure(Exception):
     """A named observation of the project. Other exceptions are runner faults."""
 
 
+class CapacityError(Exception):
+    """A storage limit, distinct from a wrong project answer."""
+
+
 class Expired(Exception):
     pass
 
@@ -59,7 +63,10 @@ def apply(path, expected, stage, end):
         try:
             db.executescript(script)
         except sqlite3.Error as error:
-            # The initial connection and storage errors are runner faults.
+            # SQLITE_FULL also covers page and row ID limits with disk space left.
+            if error.sqlite_errorcode & 255 == sqlite3.SQLITE_FULL:
+                raise CapacityError("sqlite-full") from error
+            # The initial connection and other storage errors are runner faults.
             # A project statement can itself try to open a missing database.
             if error.sqlite_errorcode & 255 not in (
                 sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_INTERRUPT,
@@ -109,7 +116,8 @@ def validate_headers(headers):
 
 
 def request(method, path, headers, body):
-    connection = HTTPConnection("127.0.0.1", PORT, timeout=1)
+    # The caller's deadline covers the whole exchange, including a silent peer.
+    connection = HTTPConnection("127.0.0.1", PORT, timeout=None)
     with closing(connection):
         connection.request(method, path, body=body, headers=headers)
         with connection.getresponse() as reply:
@@ -194,7 +202,9 @@ def committed(sql):
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             timeout=2, check=True)
     answer = json.loads(result.stdout)
-    if answer in ("database", "query-size", "query-columns", "query-rows", "query-value"):
+    if answer in ("scratch", "sqlite-full"):
+        raise CapacityError(answer)
+    if answer in ("database", "query", "query-size", "query-columns", "query-rows", "query-value"):
         raise ProjectFailure(answer)
     if not isinstance(answer, list):
         raise RuntimeError("missing query evidence")
@@ -205,6 +215,6 @@ def check_api(root, document):
     try:
         run_api(root, document, [])
         committed("SELECT count(*) FROM sqlite_schema")
-    except ProjectFailure as error:
+    except (ProjectFailure, CapacityError) as error:
         return str(error)
     return None

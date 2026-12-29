@@ -10,8 +10,10 @@ post = ("POST", "/award", {}, b"once")
 get = ("GET", "/balance", {}, b"")
 body = b'"' + b"x" * 65534 + b'"'
 echo = ("POST", "/echo", {"Content-Type": "application/json", "Authorization": "Fixture"}, body)
-answers = run_api("api", document, [post, post, echo] + [get] * 29)
-assert answers == [(201, b""), (409, b""), (200, body)] + [(200, b"17")] * 29
+# Both readiness and this request take longer than one second.
+slow = ("GET", "/slow", {}, b"")
+answers = run_api("api", document, [post, post, echo, slow] + [get] * 28)
+assert answers == [(201, b""), (409, b""), (200, body), (200, b"done")] + [(200, b"17")] * 28
 assert committed("SELECT count(*), sum(amount) FROM awards") == [[2, 17]]
 assert committed("SELECT name FROM sqlite_schema WHERE type='index' AND name='award_amount'") == [["award_amount"]]
 with closing(sqlite3.connect(DATABASE)) as db:
@@ -34,6 +36,10 @@ def fails(sql, reason):
     raise AssertionError(reason)
 
 
+fails("SELECT status FROM awards", "query")
+fails("SELECT count(*) FROM orders", "query")
+fails("SELECT CAST(x'ff' AS TEXT)", "query-value")
+fails("SELECT length(printf('%100000s', 'x'))", "query-size")
 fails("SELECT zeroblob(65537)", "query-size")
 fails("SELECT * FROM wide", "query-columns")
 fails("VALUES " + ",".join(["(0)"] * 17), "query-rows")

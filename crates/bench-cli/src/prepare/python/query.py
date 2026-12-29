@@ -1,4 +1,5 @@
 """Separate process inside Bubblewrap. Only run after the application stops."""
+import errno
 import json
 from pathlib import Path
 import shutil
@@ -20,10 +21,20 @@ def rows(db, sql):
     db.execute("PRAGMA query_only=ON")
     db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
     db.set_authorizer(authorize)
-    cursor = db.execute(sql)
-    if len(cursor.description) > 16:
-        return json.dumps("query-columns")
-    result = cursor.fetchmany(17)
+    # Decode TEXT explicitly so invalid UTF-8 is distinct from a reader fault.
+    db.text_factory = bytes.decode
+    try:
+        cursor = db.execute(sql)
+        if len(cursor.description) > 16:
+            return json.dumps("query-columns")
+        result = cursor.fetchmany(17)
+    except UnicodeDecodeError:
+        return json.dumps("query-value")
+    except sqlite3.Error as error:
+        # Only the supplied SELECT can fail on a missing table or column.
+        if getattr(error, "sqlite_errorcode", 0) & 255 == sqlite3.SQLITE_ERROR:
+            return json.dumps("query")
+        raise
     if len(result) > 16:
         return json.dumps("query-rows")
     try:
@@ -67,8 +78,14 @@ def query(sql):
                 recovery.execute("SELECT count(*) FROM sqlite_schema").fetchone()
             with closing(sqlite3.connect("file:" + target + "?mode=ro", uri=True)) as connection:
                 return rows(connection, sql)
+    except OSError as error:
+        if error.errno == errno.ENOSPC:
+            return json.dumps("scratch")
+        raise
     except sqlite3.Error as error:
         code = getattr(error, "sqlite_errorcode", 0) & 255
+        if code == sqlite3.SQLITE_FULL:
+            return json.dumps("sqlite-full")
         if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CANTOPEN):
             return json.dumps("database")
         if code == sqlite3.SQLITE_TOOBIG:

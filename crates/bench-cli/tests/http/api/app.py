@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 import sqlite3
 import sys
+import time
 
 sys.path.insert(0, "../shared")
 from rates import POINTS
@@ -22,6 +23,9 @@ class API(BaseHTTPRequestHandler):
         balance, = db.execute("SELECT sum(amount) FROM awards").fetchone()
         if self.path == "/health":
             self.reply(200 if balance == 10 else 503)
+        elif self.path == "/slow":
+            time.sleep(1.15)
+            self.reply(200, b"done")
         elif self.path == "/balance":
             self.reply(200, str(balance).encode())
         else:

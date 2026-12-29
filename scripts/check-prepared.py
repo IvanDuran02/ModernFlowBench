@@ -2,6 +2,7 @@
 """Derive the private preparation example without the Rust library."""
 from copy import deepcopy
 from hashlib import sha256
+import errno
 import io
 import json
 import os
@@ -190,7 +191,8 @@ def refused(exception, reason, function, *args):
     except exception as error:
         assert str(error) == reason, f"wrong refusal for {reason}"
         return
-    except (sqlite3.Error, controller["HTTPException"], controller["ProjectFailure"]) as error:
+    except (sqlite3.Error, controller["HTTPException"], controller["ProjectFailure"],
+            controller["CapacityError"], RuntimeError) as error:
         raise AssertionError(f"wrong failure class for {reason}") from error
     raise AssertionError(f"accepted {reason}")
 
@@ -207,11 +209,16 @@ for pin, status, answer in [(digest(document), 0, "readiness"), (None, 0, digest
                                              outcome=MagicMock(return_value=result)):
         assert build(job) == answer, "build and startup result"
         assert check.called == bool(pin and not status), "service requires successful build"
+        if check.called:
+            with patch("os.statvfs", return_value=SimpleNamespace(f_bavail=0)) as space:
+                assert build(job) == "scratch", "service filled scratch"
+                assert space.call_args == call(Path("/tmp")), "check service scratch"
 
 controller = runpy.run_path(str(api / "service.py"))
 run_api = controller["run_api"]
 scope = run_api.__globals__
 failure = controller["ProjectFailure"]
+capacity = controller["CapacityError"]
 headers = {"Content-Type": "application/json", "Authorization": "Fixture"}
 post = ("POST", "/add", headers, b"item")
 with patch.object(Path, "touch") as touch, patch.dict(scope, QUERY="reader"), \
@@ -244,6 +251,12 @@ with patch.object(Path, "touch") as touch, patch.dict(scope, QUERY="reader"), \
         assert all(launch.get(fd) == -3 for fd in ("stdin", "stdout", "stderr")), "project streams"
         assert kill.call_args_list == [call(-1, controller["signal"].SIGKILL)], "kill all project processes"
         assert app.wait.call_args == call(timeout=1), "stop before query"
+        hooks.request.side_effect = [TimeoutError(), controller["HTTPException"]("bad reply"), (200, b"")]
+        try:
+            assert run_api("api", document, []) == [], "start after transient errors"
+        except (TimeoutError, controller["HTTPException"]) as error:
+            raise AssertionError("retry readiness after timeout or malformed response") from error
+        assert sleep.call_count == 3, "wait between readiness attempts"
         hooks.request.side_effect = [(200, b""), TimeoutError()]
         refused(failure, "late", run_api, "api", document, [post])
         hooks.request.side_effect = [(200, b""), controller["HTTPException"]("bad response")]
@@ -289,7 +302,7 @@ with patch.dict(scope, HTTPConnection=MagicMock()) as client:
     reply.status, reply.length = 500, None
     reply.read.return_value = b"error"
     assert controller["request"](*post) == (500, b"error"), "status is an answer"
-    assert client["HTTPConnection"].call_args == call("127.0.0.1", 8080, timeout=1), "loopback only"
+    assert client["HTTPConnection"].call_args == call("127.0.0.1", 8080, timeout=None), "loopback with only the outer deadline"
     assert client["HTTPConnection"].return_value.request.call_args == call("POST", "/add", body=b"item", headers=headers), "forward headers"
     assert reply.read.call_args == call(65537), "bounded HTTP read"
     reply.length = 1
@@ -333,7 +346,9 @@ with patch("sqlite3.connect") as connect, patch("sqlite3.complete_statement", re
         error = sqlite3.DatabaseError("fixture")
         error.sqlite_errorcode = code
         db.executescript.side_effect = error
-        if code in (10, 13):  # SQLITE_IOERR and SQLITE_FULL
+        if code == 13:
+            refused(capacity, "sqlite-full", apply)
+        elif code == 10:
             refused(sqlite3.DatabaseError, "fixture", apply)
         else:
             refused(failure, "seed", apply)
@@ -345,6 +360,11 @@ with patch.dict(scope, run_api=MagicMock(), committed=MagicMock(side_effect=Runt
     scope["run_api"].side_effect = failure("exited")
     assert controller["check_api"]("api", document) == "exited", "project failure"
     assert scope["committed"].call_count == 2, "do not query after failed start"
+    scope["run_api"].side_effect = capacity("sqlite-full")
+    try:
+        assert controller["check_api"]("api", document) == "sqlite-full", "report storage limit"
+    except capacity as error:
+        raise AssertionError("lost storage limit") from error
 
 with patch.dict(scope, QUERY="reader", children=MagicMock(return_value=False)), patch("subprocess.run") as child:
     child.return_value.stdout = b"[[10]]"
@@ -355,7 +375,10 @@ with patch.dict(scope, QUERY="reader", children=MagicMock(return_value=False)), 
     assert child.call_args.args[0][1:] == ["-I", "-S", "-c", "reader"], "separate query process"
     assert child.call_args.kwargs["input"] == b"query" and child.call_args.kwargs["check"], "checked query"
     assert child.call_args.kwargs.get("timeout") == 2, "reader deadline"
-    for reason in ["database", "query-size", "query-columns", "query-rows", "query-value"]:
+    for reason in ["scratch", "sqlite-full"]:
+        child.return_value.stdout = json.dumps(reason)
+        refused(capacity, reason, controller["committed"], "query")
+    for reason in ["database", "query", "query-size", "query-columns", "query-rows", "query-value"]:
         child.return_value.stdout = json.dumps(reason)
         refused(failure, reason, controller["committed"], "query")
     child.return_value.stdout = "{}"
@@ -405,7 +428,7 @@ with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query"
     authorize = db.set_authorizer.call_args.args[0]
     for action in [sql.SQLITE_SELECT, sql.SQLITE_READ, sql.SQLITE_FUNCTION]:
         assert authorize(action) == sql.SQLITE_OK, "safe query"
-    for action in [sql.SQLITE_ATTACH, sql.SQLITE_DELETE, sql.SQLITE_PRAGMA]:
+    for action in [sql.SQLITE_ATTACH, sql.SQLITE_DELETE, sql.SQLITE_PRAGMA, sql.SQLITE_RECURSIVE]:
         assert authorize(action) == sql.SQLITE_DENY, "unsafe query"
     assert cursor.fetchmany.call_args == call(17), "bounded row count"
     cursor.description = ["field"] * 17
@@ -420,13 +443,37 @@ with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query"
     for invalid in [float("nan"), b"blob"]:
         cursor.fetchmany.return_value = [(invalid,)]
         assert reader["rows"](db, "query") == '"query-value"', "non-JSON output"
-    for code, expected in [(11, "database"), (26, "database"), (14, "database"), (18, "query-size")]:
+    def checked_query():
+        try:
+            return json.loads(reader["query"]("query"))
+        except (OSError, sql.Error, UnicodeDecodeError) as error:
+            raise AssertionError("unclassified database failure") from error
+
+    copy.side_effect = OSError(errno.ENOSPC, "full")
+    assert checked_query() == "scratch", "no space to copy the database"
+    copy.side_effect = OSError(errno.EIO, "broken")
+    refused(OSError, str(copy.side_effect), reader["query"], "query")
+    copy.side_effect = None
+    assert db.text_factory(b"abc") == "abc", "decode text"
+    cursor.fetchmany.side_effect = lambda _: [(db.text_factory(b"\xff"),)]
+    assert checked_query() == "query-value", "undecodable text"
+    cursor.fetchmany.side_effect = None
+    error = sql.DatabaseError("missing column")
+    error.sqlite_errorcode = sql.SQLITE_ERROR
+    recovery.execute.side_effect = error
+    refused(sql.Error, "missing column", reader["query"], "query")
+    recovery.execute.side_effect = None
+    db.execute.side_effect = error
+    refused(sql.Error, "missing column", reader["query"], "query")
+    db.execute.side_effect = [None, None, error]
+    assert checked_query() == "query", "missing column or table after recovery"
+    error.sqlite_errorcode = sql.SQLITE_IOERR
+    db.execute.side_effect = [None, None, error]
+    refused(sql.Error, "missing column", reader["query"], "query")
+    for code, expected in [(11, "database"), (26, "database"), (14, "database"), (18, "query-size"),
+                           (13, "sqlite-full")]:
         error = sql.DatabaseError()
         error.sqlite_errorcode = code
         db.execute.side_effect = error
-        try:
-            result = reader["query"]("query")
-        except sql.Error as error:
-            raise AssertionError("unclassified database failure") from error
-        assert json.loads(result) == expected, "database failure classification"
+        assert checked_query() == expected, "database failure classification"
 print("HTTP service settings, startup, bounded replies and read-only query checks passed.")

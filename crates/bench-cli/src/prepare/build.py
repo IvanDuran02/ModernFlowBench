@@ -42,9 +42,13 @@ def artifact(scratch, name):
         return None
 
 
-def outcome(status, scratch, name):
+def scratch_full(scratch):
     usage = os.statvfs(scratch)
-    if usage.f_bavail == 0 or (usage.f_files and usage.f_favail == 0):
+    return usage.f_bavail == 0 or (usage.f_files and usage.f_favail == 0)
+
+
+def outcome(status, scratch, name):
+    if scratch_full(scratch):
         return "scratch"
     if status > 0:
         return "failed"
@@ -60,6 +64,8 @@ def build(recipe):
     answer = outcome(result.returncode, Path("/tmp"), recipe["artifact"])
     if len(answer) == 64 and recipe["services_digest"] is not None:
         answer = check_api(recipe["root"], recipe["service"]) or answer
+        if scratch_full(Path("/tmp")):
+            return "scratch"
     return answer
 
 

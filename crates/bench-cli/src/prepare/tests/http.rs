@@ -225,6 +225,16 @@ fn service_requires_matching_recipe_and_tools() {
         custom(approved).unwrap().review().digest(),
         p.review().digest()
     );
+    let mut standalone = recipe.clone();
+    standalone.services_digest = None;
+    assert_eq!(
+        linux::result(true, b"sqlite-full".to_vec(), &standalone),
+        Err(Error::Sandbox)
+    );
+    assert_eq!(
+        linux::result(true, b"sqlite-full".to_vec(), &recipe),
+        Err(Error::Limit("SQLite capacity"))
+    );
     for stage in [
         "migration",
         "seed",
@@ -235,6 +245,7 @@ fn service_requires_matching_recipe_and_tools() {
         "oversize",
         "truncated",
         "database",
+        "query",
         "query-size",
         "query-rows",
         "query-columns",
@@ -243,6 +254,10 @@ fn service_requires_matching_recipe_and_tools() {
         let bytes = stage.as_bytes().to_vec();
         assert_eq!(
             linux::result(false, bytes.clone(), &recipe),
+            Err(Error::Sandbox)
+        );
+        assert_eq!(
+            linux::result(true, bytes.clone(), &standalone),
             Err(Error::Sandbox)
         );
         assert_eq!(
@@ -329,6 +344,35 @@ fn python_api() {
             "{path}"
         );
     }
+    for (path, body, limit) in [
+        (
+            "db/seed.sql",
+            "PRAGMA max_page_count=4; CREATE TABLE t(x); INSERT INTO t VALUES (zeroblob(65536));",
+            "SQLite capacity",
+        ),
+        (
+            "db/seed.sql",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT); INSERT INTO t VALUES (9223372036854775807); INSERT INTO t DEFAULT VALUES;",
+            "SQLite capacity",
+        ),
+        (
+            "api/app.py",
+            r#"import os
+with open('/tmp/log', 'wb') as log:
+    usage = os.statvfs('/tmp')
+    os.posix_fallocate(log.fileno(), 0, usage.f_bavail * usage.f_frsize)
+"#,
+            "scratch",
+        ),
+    ] {
+        let mut files = project().files().clone();
+        files.insert(path.into(), File::new(false, body.as_bytes()));
+        assert_eq!(
+            build(Tree::new(files).unwrap()).err(),
+            Some(Error::Limit(limit)),
+            "{path}"
+        );
+    }
     transcript(&store);
 }
 
@@ -349,6 +393,7 @@ fn transcript(store: &Store) {
     let tree = Tree::new(files).unwrap();
     let service = Service {
         migration: "db/migrations".into(),
+        ready_path: "/slow".into(),
         ..Service::default()
     };
     let document = service.document(&tree).unwrap();

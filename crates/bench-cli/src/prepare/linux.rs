@@ -213,6 +213,10 @@ pub(super) fn result(complete: bool, answer: Vec<u8>, recipe: &Recipe) -> Result
     if answer == b"scratch" {
         return Err(Error::Limit("scratch"));
     }
+    let service = recipe.services_digest.is_some();
+    if answer == b"sqlite-full" && service {
+        return Err(Error::Limit("SQLite capacity"));
+    }
     if answer == b"archive" {
         return Err(Error::Unsupported(
             "Cargo archive layout or expansion limit",
@@ -228,12 +232,13 @@ pub(super) fn result(complete: bool, answer: Vec<u8>, recipe: &Recipe) -> Result
         "oversize",
         "truncated",
         "database",
+        "query",
         "query-size",
         "query-rows",
         "query-columns",
         "query-value",
     ] {
-        if answer == stage.as_bytes() && recipe.services_digest.is_some() {
+        if answer == stage.as_bytes() && service {
             return Err(Error::Service(stage));
         }
     }

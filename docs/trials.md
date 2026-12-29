@@ -18,7 +18,7 @@ Use [shared admission](admission.md) to run independent plans concurrently. Call
 6. **Stop.** The kernel kills every process of the sandbox at once, including those that left the session of the worker. This comes first, because the worker can change its files until then.
 7. **Capture.** Only a stopped sandbox gives access to its files. The coordinator counts generated output and compares the remaining files with the arm's starting files. It records the whole edit or none of it. At the end the approval is revoked.
 
-The launch record uses the place even if the coordinator crashes before sending the task. A pooled worker waits for a current pressure reading. Only `Busy` gets another reading, with a ten-second limit. Cancellation, loss of consent or an emergency stops the wait. Service, admission and approval deadlines must still leave the full plan time and 40 seconds for shutdown and collection. If time runs out before handoff, the end is `interrupted`. When the coordinator stops the waiting sandbox before the worker starts, it records zero work time and zero paused time.
+The launch record uses the place even if the coordinator crashes before sending the task. A pooled worker waits up to ten seconds for a current pressure reading. The coordinator measures again if the pool was busy or a group disappeared during the reading. Cancellation, loss of consent or an emergency stops the wait. Service, admission and approval deadlines must still leave the full plan time and 40 seconds for shutdown and collection. If time runs out before handoff, the end is `interrupted`. When the coordinator stops the waiting sandbox before the worker starts, it records zero work time and zero paused time.
 
 Every place is used once and in order. The code checks this, and so does the database. There are no retries.
 
@@ -156,7 +156,7 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 | | `end`, `detail` | [How it ended](#how-a-trial-ends), and a text for people or `null`. The text can contain names that the worker chose. |
 | | `duration_ms` | From the start of the first write until nothing of the worker ran any more, in milliseconds. `null` if nobody measured it. |
 | | `paused_ms` | Milliseconds of [pauses](#time-and-pauses) within `duration_ms`, rounded once. 0 for no pause, at most the duration, or `null` if there is no duration. |
-| | `pause_reason` | `null` when measured. Otherwise `coordinator_lost` after launch or `not_applicable` if the worker never started. |
+| | `pause_reason` | `null` when measured, including two zero times if the coordinator stops a launched trial before handoff. Otherwise `coordinator_lost` after launch or `not_applicable` for `not_started`. |
 | | `exit_code` | Status of the worker, 0 to 255. After a signal it is 128 and the number of the signal. 126 and 127 can come from the shell that starts the worker. `null` if the worker did not end on its own. |
 | | `oom_kills` | How many processes of the sandbox the kernel killed for lack of memory. `null` if nobody counted them. |
 | | `operations` | Requests, in order, at most 10,000. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |

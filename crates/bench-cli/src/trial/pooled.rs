@@ -237,7 +237,7 @@ pub(super) fn handoff(
         }
         if let Some(pool) = pool {
             match pool.observe(Phase::Handoff) {
-                Err(admission::Error::Busy) => {
+                Err(error) if admission::worker::retry_reading(error) => {
                     std::thread::sleep(sandbox::TICK);
                     continue;
                 }
@@ -483,6 +483,21 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_counter_during_handoff_is_measured_again() {
+        let (_dir, pool) = waiting();
+        HOOK.set(Some(admission::tests::miss_one_counter));
+        handoff(
+            Some(&pool),
+            None,
+            &AtomicBool::new(false),
+            1,
+            boot_ms() + 60_000,
+        )
+        .unwrap();
+        assert!(HOOK.take().is_none());
+    }
+
+    #[test]
     fn the_monitor_interval_starts_after_the_measurement() {
         let (_dir, pool) = waiting();
         HOOK.set(Some(|_| {
@@ -492,6 +507,12 @@ mod tests {
         pool.check(Phase::Handoff).unwrap();
         assert!(DURING.get() > 0);
         assert!(pool.slot.borrow().as_ref().unwrap().checked >= DURING.get());
+
+        // The next running check is due 100 ms after that observation.
+        pool.slot.borrow_mut().as_mut().unwrap().checked -= 100;
+        HOOK.set(Some(|_| DURING.set(0)));
+        pool.check(Phase::Running).unwrap();
+        assert_eq!(DURING.get(), 0);
     }
 
     // Replace only the host readings and the systemd sandbox. The test

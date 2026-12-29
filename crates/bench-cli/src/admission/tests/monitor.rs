@@ -1,5 +1,22 @@
 use super::*;
 
+#[test]
+fn disappearing_group_counters_require_a_new_reading() {
+    for name in ["populated", "memory.stat", "pids.current", "memory.max"] {
+        let error = Unmeasured(name);
+        let mut missing = Some(error);
+        let result = worker::fresh(|| missing.take().map_or(Ok(()), Err));
+        assert_eq!(
+            result,
+            if name == "memory.max" {
+                Err(error)
+            } else {
+                Ok(())
+            }
+        );
+    }
+}
+
 fn report_during_every_read(owner: &Controller) {
     open(&owner.dir).pressure().unwrap();
     HOOK.set(Some(report_during_every_read));

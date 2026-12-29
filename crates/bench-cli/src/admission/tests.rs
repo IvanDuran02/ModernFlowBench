@@ -25,6 +25,12 @@ fn write(root: &Path, key: &str, value: &str) {
 pub(crate) fn group(root: &Path, key: &str, value: &str) {
     write(root, &format!("{GROUPS}{PARENT}/{key}"), value);
 }
+
+pub(crate) fn miss_one_counter(owner: &Controller) {
+    group(&owner.dir, "pids.current", "");
+    HOOK.set(Some(|owner| group(&owner.dir, "pids.current", "0")));
+}
+
 fn fake(dir: &Path) -> Computer {
     Computer {
         root: dir.into(),

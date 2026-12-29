@@ -238,117 +238,127 @@ fn report_from_private_journals() {
             .unwrap();
         record(&dir, &plan, count, Example::Original);
         let store = Grades::open(&dir, &plan).unwrap();
-        let export = |name: &str, key: Option<&Sha>, arm: Option<&str>| {
-            let report = Report::read(&store, key, arm).unwrap();
-            let out = dir.join(name);
-            report.export(&out).unwrap();
-            assert!(report.export(&out).is_err());
-            let text = report.text();
-            let html = report.html();
-            let xml = report.junit();
-            let json = serde_json::to_string(&report).unwrap();
-            for file in [&text, &html, &xml, &json] {
-                for secret in [
-                    "private_",
-                    "secret_",
-                    "heavy_limit",
-                    "mfb-canary",
-                    "src/rates",
-                    "evidence_digest",
-                ] {
-                    assert!(!file.contains(secret), "{secret}");
-                }
-            }
-            assert_eq!(xml.matches("<testcase ").count(), all);
-            assert_eq!(html.matches("<tr><th scope=row>").count(), all + 10);
-            assert_eq!(text.matches("  Task ").count(), all);
-            assert_eq!(fs::read_to_string(out.join("report.json")).unwrap(), json);
-            assert_eq!(
-                serde_json::to_string(&Report::read(&store, key, arm).unwrap()).unwrap(),
-                json
-            );
-            let doc: Value = serde_json::from_str(&json).unwrap();
-            assert_eq!(doc["places"].as_array().unwrap().len(), 4);
-            assert_eq!(doc["delta_ppm"], Value::Null);
-            assert_eq!(doc["lower_ppm"], -1_000_000);
-            assert_eq!(doc["upper_ppm"], 1_000_000);
-            assert_eq!(doc["arms"][1]["name"], arm.unwrap_or("portable_current"));
-            assert!(html.contains("default-src 'none'"));
-            assert!(text.contains("Bare got "));
-            for output in [&text, &html] {
-                assert!(output.contains("lies between -100 and 100 percentage points"));
-                assert_eq!(output.contains("Open run."), name == "open");
-                assert_eq!(
-                    output.contains("Secondary comparison."),
-                    name == "secondary"
-                );
-            }
-            if count == all {
-                assert!(text.contains("100 ms (includes 15 ms paused)"));
-                assert!(html.contains("20 ms (includes 5 ms paused)"));
-                assert!(xml.contains("100 ms (includes 15 ms paused)"));
-                assert!(xml.contains(r#"name="elapsed" value="unknown (coordinator lost)""#));
-                if arm.is_some() {
-                    assert_eq!(doc["arms"][1]["p95"]["reason"], "coordinator_lost");
-                }
-                assert!(
-                    text.contains("Cargo manifest changes unknown (not recorded by this version)")
-                );
-                let first = &doc["places"][0]["attempts"][0];
-                assert!(first["cargo_manifests"].is_null());
-                assert_eq!(first["cargo_manifests_reason"], "not_recorded");
-                assert!(text.contains("includes pauses"));
-                assert!(text.contains("The original run failed its regression gate."));
-                if key.is_some() {
-                    assert!(html.contains("Exploratory regrade"));
-                    assert_eq!(doc["arms"][0]["final_checks"]["passed"], json!([0, 2, 0]));
-                } else {
-                    assert!(html.contains("1 pass (synthetic)"));
-                    assert_eq!(doc["arms"][0]["final_checks"]["passed"], json!([1, 1, 0]));
-                }
-                assert!(xml.contains("<error ") && xml.contains("<failure "));
-                assert!(text.contains(
-                    "Bare got 0 of 2 scheduled task attempts right. 1 failed, 1 invalid"
-                ));
-                let losses = if key.is_some() { 5 } else { 2 };
-                assert!(xml.contains(&format!(r#"failures="{losses}" errors="1""#)));
-                assert_eq!(doc["evaluation_exit_code"], 1);
-                assert_eq!(doc["arms"][0]["p50"]["paused_ms"], 15);
-                assert_eq!(doc["arms"][0]["p95"]["paused_ms"], 0);
-                assert_eq!(doc["arms"][0]["paired"]["includes_pause"], true);
-                assert_eq!(doc["paired_rounds"], if arm.is_none() { 2 } else { 1 });
-                assert_eq!(doc["reported_rounds"], if arm.is_none() { 2 } else { 0 });
-                assert_eq!(
-                    doc["arms"][0]["paired"]["total_ms"],
-                    if arm.is_none() { 300 } else { 100 }
-                );
-                assert_eq!(
-                    doc["arms"][0]["paired"]["weighted_mean_ms"],
-                    if arm.is_none() { 133 } else { 100 }
-                );
-                assert_eq!(
-                    doc["arms"][0]["paired"]["reported_share_ppm"],
-                    if arm.is_none() {
-                        json!(112676)
-                    } else {
-                        Value::Null
+        let export =
+            |name: &str, key: Option<&Sha>, arm: Option<&str>| {
+                let report = Report::read(&store, key, arm).unwrap();
+                let out = dir.join(name);
+                report.export(&out).unwrap();
+                assert!(report.export(&out).is_err());
+                let text = report.text();
+                let html = report.html();
+                let xml = report.junit();
+                let json = serde_json::to_string(&report).unwrap();
+                for file in [&text, &html, &xml, &json] {
+                    for secret in [
+                        "private_",
+                        "secret_",
+                        "heavy_limit",
+                        "mfb-canary",
+                        "src/rates",
+                        "evidence_digest",
+                    ] {
+                        assert!(!file.contains(secret), "{secret}");
                     }
-                );
-            } else if name == "open" {
-                assert!(text.contains("not run yet") && !text.contains("unrun"));
-                assert!(xml.contains("not run yet"));
-                assert_eq!(doc["sealed"], false);
-                assert_eq!(doc["arms"][0]["unrun"], 0);
-                if count == 0 {
-                    assert_eq!(doc["arms"][0]["not_run_yet"], 2);
-                    assert_eq!(doc["arms"][0]["paired"]["total_ms"], Value::Null);
-                    assert_eq!(doc["arms"][0]["paired"]["reason"], "no_pairs");
                 }
-            } else {
-                assert!(text.contains("unrun") && !text.contains("not run yet"));
-                assert_eq!(doc["sealed"], true);
-            }
-        };
+                assert_eq!(xml.matches("<testcase ").count(), all);
+                assert_eq!(html.matches("<tr><th scope=row>").count(), all + 10);
+                assert_eq!(text.matches("  Task ").count(), all);
+                assert_eq!(fs::read_to_string(out.join("report.json")).unwrap(), json);
+                assert_eq!(
+                    serde_json::to_string(&Report::read(&store, key, arm).unwrap()).unwrap(),
+                    json
+                );
+                let doc: Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(doc["places"].as_array().unwrap().len(), 4);
+                assert_eq!(doc["delta_ppm"], Value::Null);
+                assert_eq!(doc["lower_ppm"], -1_000_000);
+                assert_eq!(doc["upper_ppm"], 1_000_000);
+                assert_eq!(doc["arms"][1]["name"], arm.unwrap_or("portable_current"));
+                assert!(html.contains("default-src 'none'"));
+                assert!(text.contains("Bare got "));
+                for output in [&text, &html] {
+                    assert!(output.contains("lies between -100 and 100 percentage points"));
+                    assert_eq!(output.contains("Open run."), name == "open");
+                    assert_eq!(
+                        output.contains("Secondary comparison."),
+                        name == "secondary"
+                    );
+                }
+                if count == all {
+                    assert!(text.contains("100 ms (includes 15 ms paused)"));
+                    assert!(html.contains("20 ms (includes 5 ms paused)"));
+                    assert!(xml.contains("100 ms (includes 15 ms paused)"));
+                    assert!(xml.contains(r#"name="elapsed" value="unknown (coordinator lost)""#));
+                    if arm.is_some() {
+                        assert_eq!(doc["arms"][1]["p95"]["reason"], "coordinator_lost");
+                    }
+                    for output in [&text, &html] {
+                        let (summary, rows) = output.split_once("Final check reported").unwrap();
+                        assert!(summary.contains(
+                            "Cargo manifest changes unknown (not recorded by this version)"
+                        ));
+                        assert!(!rows.contains("Cargo manifest changes"));
+                        // The lost third-arm attempt has its own reason. It
+                        // cannot speak for the other five attempts.
+                        assert!(!summary.contains("CPU unknown"));
+                        assert_eq!(rows.matches("CPU unknown (unavailable)").count(), 5);
+                        assert_eq!(rows.matches("CPU unknown (coordinator lost)").count(), 1);
+                    }
+                    let first = &doc["places"][0]["attempts"][0];
+                    assert!(first["cargo_manifests"].is_null());
+                    assert_eq!(first["cargo_manifests_reason"], "not_recorded");
+                    assert!(text.contains("includes pauses"));
+                    assert!(text.contains("The original run failed its regression gate."));
+                    if key.is_some() {
+                        assert!(html.contains("Exploratory regrade"));
+                        assert_eq!(doc["arms"][0]["final_checks"]["passed"], json!([0, 2, 0]));
+                    } else {
+                        assert!(html.contains("1 pass (synthetic)"));
+                        assert_eq!(doc["arms"][0]["final_checks"]["passed"], json!([1, 1, 0]));
+                    }
+                    assert!(xml.contains("<error ") && xml.contains("<failure "));
+                    assert!(text.contains(
+                        "Bare got 0 of 2 scheduled task attempts right. 1 failed, 1 invalid"
+                    ));
+                    let losses = if key.is_some() { 5 } else { 2 };
+                    assert!(xml.contains(&format!(r#"failures="{losses}" errors="1""#)));
+                    assert_eq!(doc["evaluation_exit_code"], 1);
+                    assert_eq!(doc["arms"][0]["p50"]["paused_ms"], 15);
+                    assert_eq!(doc["arms"][0]["p95"]["paused_ms"], 0);
+                    assert_eq!(doc["arms"][0]["paired"]["includes_pause"], true);
+                    assert_eq!(doc["paired_rounds"], if arm.is_none() { 2 } else { 1 });
+                    assert_eq!(doc["reported_rounds"], if arm.is_none() { 2 } else { 0 });
+                    assert_eq!(
+                        doc["arms"][0]["paired"]["total_ms"],
+                        if arm.is_none() { 300 } else { 100 }
+                    );
+                    assert_eq!(
+                        doc["arms"][0]["paired"]["weighted_mean_ms"],
+                        if arm.is_none() { 133 } else { 100 }
+                    );
+                    assert_eq!(
+                        doc["arms"][0]["paired"]["reported_share_ppm"],
+                        if arm.is_none() {
+                            json!(112676)
+                        } else {
+                            Value::Null
+                        }
+                    );
+                } else if name == "open" {
+                    assert!(text.contains("not run yet") && !text.contains("unrun"));
+                    assert!(xml.contains("not run yet"));
+                    assert_eq!(doc["sealed"], false);
+                    assert_eq!(doc["arms"][0]["unrun"], 0);
+                    if count == 0 {
+                        assert_eq!(doc["arms"][0]["not_run_yet"], 2);
+                        assert_eq!(doc["arms"][0]["paired"]["total_ms"], Value::Null);
+                        assert_eq!(doc["arms"][0]["paired"]["reason"], "no_pairs");
+                    }
+                } else {
+                    assert!(text.contains("unrun") && !text.contains("not run yet"));
+                    assert_eq!(doc["sealed"], true);
+                }
+            };
         for arm in ["ordinary", "absent"] {
             assert!(matches!(
                 Report::read(&store, None, Some(arm)),
@@ -415,12 +425,24 @@ fn report_gate_and_task_weights() {
         match example {
             Example::Ungated => {
                 assert_eq!(doc["evaluation_exit_code"], 0);
+                for output in [report.text(), report.html()] {
+                    let (summary, rows) = output.split_once("Final check reported").unwrap();
+                    for field in [
+                        "CPU unknown (unavailable)",
+                        "Peak memory unknown (unavailable)",
+                        "Cargo manifest changes unknown",
+                    ] {
+                        assert_eq!(summary.matches(field).count(), 1);
+                        assert!(!rows.contains(field));
+                    }
+                }
                 assert!(!report.text().contains("failed its regression gate"));
             }
             Example::Timeout => {
                 assert_eq!(doc["evaluation_exit_code"], 3);
                 for output in [report.text(), report.html()] {
                     assert!(output.contains("required regression evidence is missing"));
+                    assert!(output.contains("2 s (includes 0.015 s paused)"));
                 }
             }
             Example::Uneven => {
@@ -520,6 +542,7 @@ fn older_journals_keep_pause_warnings_on_both_summaries() {
         assert!(arm["paired"]["includes_pause"].is_null());
     }
     for output in [report.text(), report.html()] {
+        assert_eq!(output.matches("Activity unknown (not recorded)").count(), 1);
         let summaries: Vec<_> = output
             .lines()
             .filter(|l| l.contains("weighted mean"))

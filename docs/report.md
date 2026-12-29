@@ -26,6 +26,8 @@ This step is a library. Commands for project runs come later. Open the two journ
 - `text()` gives the summary and the whole schedule. `export(path)` expects a **new** directory under an existing trusted parent outside the project. It creates the directory with mode 0700 and writes each file privately (0600) by rename. If a write fails, keep any completed files and choose a fresh directory to try again.
 - `report.json` describes the selected two arms. `report.html` and `junit.xml` include all arms. Expand a result in the local HTML file for the evidence. JUnit uses task number, round and arm for each test. Losses are failures. Invalid and missing results are errors. The elapsed property includes any pause warning.
 
+Text and HTML show short durations in milliseconds and longer ones in seconds and minutes, preserving milliseconds. For example, a trial might take 1 min 30 s including 0.4 s paused. JSON and JUnit keep whole milliseconds. If all attempts lack the same measurement for the same reason, the summary says so once. Different reasons stay visible on each attempt. Pause warnings stay beside each affected time.
+
 All fields stay private. The report uses task and check numbers in frozen order. No path, path hash, probe, input, expected answer, marker, worker text, command argument or activity timeline belongs in the export. Keep the journals for replay. This format cannot be published or used as authority to run anything.
 
 ## Fields of private-report-1

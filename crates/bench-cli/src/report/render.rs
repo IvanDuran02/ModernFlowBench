@@ -1,11 +1,11 @@
-use super::{Arm, Place, Report, Time};
+use super::{Arm, Attempt, Place, Report, Time};
 use crate::{
     output,
     render::{escape, plain},
 };
 use modernflowbench_core::suite::activity::Reading;
 use serde::Serialize;
-use std::{fmt::Write, io, path::Path};
+use std::{collections::BTreeSet, fmt::Write, io, path::Path};
 
 fn label(value: impl Serialize) -> String {
     serde_json::to_value(value)
@@ -15,24 +15,59 @@ fn label(value: impl Serialize) -> String {
         .replace('_', " ")
 }
 
-fn timing(time: Time) -> String {
-    let Some(ms) = time.ms else {
-        return format!("unknown ({})", time.reason.unwrap().replace('_', " "));
-    };
-    match time.paused_ms {
-        Some(0) => format!("{ms} ms"),
-        Some(paused) => format!("{ms} ms (includes {paused} ms paused)"),
-        None => format!(
-            "{ms} ms (pause unknown, {})",
-            time.pause_reason.unwrap().replace('_', " ")
-        ),
+fn milliseconds(ms: u64) -> String {
+    format!("{ms} ms")
+}
+
+// Preserve every recorded millisecond, including short pauses inside
+// long trials. Avoid both floating-point rounding and trailing zeroes.
+fn seconds(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    let mut result = String::new();
+    if minutes > 0 {
+        write!(result, "{minutes} min").unwrap();
+        if ms.is_multiple_of(60_000) {
+            return result;
+        }
+        result.push(' ');
+    }
+    result.push_str(&(ms / 1_000 % 60).to_string());
+    if !ms.is_multiple_of(1_000) {
+        result.push_str(format!(".{:03}", ms % 1_000).trim_end_matches('0'));
+    }
+    result.push_str(" s");
+    result
+}
+
+fn duration(ms: u64) -> String {
+    if ms < 1_000 {
+        milliseconds(ms)
+    } else {
+        seconds(ms)
     }
 }
 
-fn reading<'a, T>(n: &'a Reading<T>, show: impl FnOnce(&'a T) -> String) -> String {
-    match n.get() {
-        Ok(x) => show(x),
-        Err(why) => format!("unknown ({})", label(why)),
+fn timing(time: Time) -> String {
+    let unit = if time.ms.is_some_and(|ms| ms >= 1_000) {
+        seconds
+    } else {
+        milliseconds
+    };
+    elapsed(time, unit)
+}
+
+fn elapsed(time: Time, show: fn(u64) -> String) -> String {
+    let Some(ms) = time.ms else {
+        return format!("unknown ({})", time.reason.unwrap().replace('_', " "));
+    };
+    let value = show(ms);
+    match time.paused_ms {
+        Some(0) => value,
+        Some(paused) => format!("{value} (includes {} paused)", show(paused)),
+        None => format!(
+            "{value} (pause unknown, {})",
+            time.pause_reason.unwrap().replace('_', " ")
+        ),
     }
 }
 
@@ -68,7 +103,7 @@ impl Arm {
             let Some(ms) = value else {
                 return format!("unknown ({})", p.reason.unwrap().replace('_', " "));
             };
-            let mut s = format!("{ms} ms");
+            let mut s = duration(ms);
             if p.includes_pause == Some(true) {
                 s.push_str(" (includes pauses)");
             }
@@ -90,6 +125,126 @@ impl Arm {
     }
 }
 
+// The key includes the reason. If one attempt has a different reason
+// (or a value), keep this measurement in the individual rows.
+type Missing = BTreeSet<String>;
+
+struct Measurements<'a> {
+    // The summary only needs the missing entries. Format the known
+    // values once, as we emit each row.
+    lines: Option<&'a mut Vec<String>>,
+    missing: Missing,
+}
+
+impl Measurements<'_> {
+    fn add<'a, T>(
+        &mut self,
+        name: &str,
+        value: &'a Reading<T>,
+        show: impl FnOnce(&'a T) -> String,
+    ) {
+        match value.get() {
+            Ok(v) => {
+                if let Some(lines) = &mut self.lines {
+                    lines.push(format!("{name} {}", show(v)));
+                }
+            }
+            Err(why) => {
+                self.missing
+                    .insert(format!("{name} unknown ({})", label(why)));
+            }
+        }
+    }
+}
+
+impl Attempt {
+    fn measurements(&self, lines: Option<&mut Vec<String>>) -> Missing {
+        let mut m = Measurements {
+            lines,
+            missing: Missing::new(),
+        };
+        m.missing
+            .insert("Cargo manifest changes unknown (not recorded by this version)".into());
+        let Some(activity) = &self.activity else {
+            m.missing.insert("Activity unknown (not recorded)".into());
+            return m.missing;
+        };
+        let summary = &activity.summary;
+        let source = if activity.source == "partial" {
+            "partly reported"
+        } else {
+            activity.source
+        };
+        m.add("Time", &summary.split, |s| {
+            let mut parts = vec![
+                format!("model {}", duration(s.model_ms)),
+                format!("provider limit {}", duration(s.provider_limit_ms)),
+                format!("paused {}", duration(s.paused_ms)),
+                format!("unknown {}", duration(s.unknown_ms)),
+            ];
+            if summary.checks.get().is_ok() {
+                parts.extend([
+                    format!("checks {}", duration(s.checks_ms)),
+                    format!("mixed {}", duration(s.mixed_ms)),
+                    format!("other tools {}", duration(s.other_tools_ms)),
+                    format!("idle {}", duration(s.idle_ms)),
+                ]);
+            }
+            format!("({source})   {}", parts.join(", "))
+        });
+        m.add(
+            "Between calls (observed)",
+            &summary.between_calls_ms,
+            |&n| duration(n),
+        );
+        m.add("CPU", &activity.cpu_ms, |&n| duration(n));
+        m.add("Peak memory", &activity.peak_memory_bytes, |n| {
+            format!("{n} bytes")
+        });
+        m.add("Harness checks", &summary.checks, |c| {
+            format!(
+                "{} passed, {} failed, {} unfinished, {} unknown. Unrecognized commands {}.",
+                c.passed,
+                c.failed,
+                c.unfinished,
+                c.unknown_outcome,
+                duration(c.unrecognized_ms)
+            )
+        });
+        if let Ok(c) = summary.checks.get() {
+            m.add("Final version", &c.final_version, label);
+            m.add("Check share", &c.share, |&[n, d]| {
+                format!("{} / {}", duration(n), duration(d))
+            });
+            m.add("First check", &c.first_check_ms, |&ms| {
+                timing(Time {
+                    ms: Some(ms),
+                    reason: None,
+                    paused_ms: activity.first_check_paused_ms,
+                    pause_reason: None,
+                })
+            });
+            m.add("Repeats", &c.repeats, |r| {
+                format!("{} ({})", r.count, duration(r.ms))
+            });
+        }
+        m.missing
+    }
+}
+
+fn common_unknowns(schedule: &[&Place]) -> Missing {
+    let mut attempts = schedule.iter().flat_map(|place| &place.attempts);
+    let Some(first) = attempts.next() else {
+        return Missing::new();
+    };
+    let mut common = first.measurements(None);
+    for attempt in attempts {
+        let missing = attempt.measurements(None);
+        common.retain(|entry| missing.contains(entry));
+    }
+    common
+}
+
 impl Place {
     fn verdict(&self) -> String {
         if self.attempts.is_empty() {
@@ -98,7 +253,7 @@ impl Place {
         format!("{} ({})", self.status, self.reason.replace('_', " "))
     }
 
-    fn detail(&self) -> Vec<String> {
+    fn detail(&self, common: &Missing) -> Vec<String> {
         let mut lines = Vec::new();
         for attempt in &self.attempts {
             lines.push(format!(
@@ -106,7 +261,6 @@ impl Place {
                 label(attempt.end),
                 attempt.operations
             ));
-            lines.push("Cargo manifest changes unknown (not recorded by this version).".into());
             if !attempt.checks.is_empty() {
                 let checks = attempt
                     .checks
@@ -119,74 +273,15 @@ impl Place {
                     .join(", ");
                 lines.push(format!("Grader checks   {checks}"));
             }
-            let Some(activity) = &attempt.activity else {
-                lines.push("Activity unknown (not recorded)".into());
-                continue;
-            };
-            let summary = &activity.summary;
-            let source = if activity.source == "partial" {
-                "partly reported"
-            } else {
-                activity.source
-            };
-            let split = reading(&summary.split, |s| {
-                let mut parts = vec![
-                    format!("model {}", s.model_ms),
-                    format!("provider limit {}", s.provider_limit_ms),
-                    format!("paused {}", s.paused_ms),
-                    format!("unknown {}", s.unknown_ms),
-                ];
-                if summary.checks.get().is_ok() {
-                    parts.extend([
-                        format!("checks {}", s.checks_ms),
-                        format!("mixed {}", s.mixed_ms),
-                        format!("other tools {}", s.other_tools_ms),
-                        format!("idle {}", s.idle_ms),
-                    ]);
-                }
-                parts.join(", ")
-            });
-            lines.push(format!("Time in ms ({source})   {split}"));
-            lines.push(format!(
-                "Observed   between calls {}, CPU {}, peak memory {}",
-                reading(&summary.between_calls_ms, |n| format!("{n} ms")),
-                reading(&activity.cpu_ms, |n| format!("{n} ms")),
-                reading(&activity.peak_memory_bytes, |n| format!("{n} bytes"))
-            ));
-            lines.push(format!(
-                "Harness checks   {}",
-                reading(&summary.checks, |c| format!(
-                    "{} passed, {} failed, {} unfinished, {} unknown. Final version {}. Share {}.",
-                    c.passed,
-                    c.failed,
-                    c.unfinished,
-                    c.unknown_outcome,
-                    reading(&c.final_version, label),
-                    reading(&c.share, |[n, d]| format!("{n} / {d} ms"))
-                ))
-            ));
-            if let Ok(c) = summary.checks.get() {
-                let first = reading(&c.first_check_ms, |&ms| {
-                    timing(Time {
-                        ms: Some(ms),
-                        reason: None,
-                        paused_ms: activity.first_check_paused_ms,
-                        pause_reason: None,
-                    })
-                });
-                let repeats = reading(&c.repeats, |r| format!("{} ({} ms)", r.count, r.ms));
-                lines.push(format!(
-                    "First check {first}. Repeats {repeats}. Unrecognized commands {} ms.",
-                    c.unrecognized_ms
-                ));
-            }
+            let missing = attempt.measurements(Some(&mut lines));
+            lines.extend(missing.difference(common).cloned());
         }
         lines
     }
 }
 
 impl Report {
-    fn summary(&self) -> Vec<String> {
+    fn summary(&self, common: &Missing) -> Vec<String> {
         let [a, b] = &self.arms;
         let mut lines: Vec<_> = self
             .arms
@@ -241,11 +336,17 @@ impl Report {
         lines.push(format!("Time covers {} rounds on {} tasks with verdicts in both arms. Check shares use {} rounds with both reports.",
             self.paired_rounds, self.paired_tasks, self.reported_rounds));
         lines.extend(self.arms.iter().map(Arm::time));
+        if !common.is_empty() {
+            let messages = common.iter().cloned().collect::<Vec<_>>().join(", ");
+            lines.push(format!("For all attempts, {messages}."));
+        }
         lines
     }
 
     pub fn text(&self) -> String {
-        let mut out = self.summary().join("\n");
+        let schedule = self.schedule();
+        let common = common_unknowns(&schedule);
+        let mut out = self.summary(&common).join("\n");
         out.push_str("\n\nFinal check reported by harness     Correct   Wrong   Invalid\n");
         for arm in &self.arms {
             for (state, [right, wrong, invalid]) in &arm.final_checks {
@@ -259,7 +360,7 @@ impl Report {
             }
         }
         out.push_str("\nAll places in scheduled order\n");
-        for p in self.schedule() {
+        for p in schedule {
             writeln!(
                 out,
                 "#{}  Task {}, round {}   {}   {}   {}",
@@ -271,7 +372,7 @@ impl Report {
                 timing(p.elapsed)
             )
             .unwrap();
-            for line in p.detail() {
+            for line in p.detail(&common) {
                 writeln!(out, "  {line}").unwrap();
             }
         }
@@ -290,7 +391,9 @@ details {{ padding: .4rem 0 }} summary {{ cursor: pointer }} li {{ white-space: 
 <main><h1>Task results</h1>"#,
             include_str!("../report.css")
         );
-        for line in self.summary() {
+        let schedule = self.schedule();
+        let common = common_unknowns(&schedule);
+        for line in self.summary(&common) {
             writeln!(out, "<p>{}</p>", escape(&line)).unwrap();
         }
         out.push_str("<h2>Final check reported by the harness</h2><div><table><thead><tr><th>Arm</th><th>Final check</th><th>Correct</th><th>Wrong</th><th>Invalid</th></tr></thead><tbody>");
@@ -300,7 +403,7 @@ details {{ padding: .4rem 0 }} summary {{ cursor: pointer }} li {{ white-space: 
             }
         }
         out.push_str("</tbody></table></div><h2>All scheduled places</h2><div><table><thead><tr><th>Place</th><th>Task</th><th>Round</th><th>Arm</th><th>Result</th><th>Elapsed</th></tr></thead><tbody>");
-        for p in self.schedule() {
+        for p in schedule {
             write!(
                 out,
                 "<tr><th scope=row>{}</th><td>{}</td><td>{}</td><td>{}</td><td>",
@@ -315,7 +418,7 @@ details {{ padding: .4rem 0 }} summary {{ cursor: pointer }} li {{ white-space: 
                 out.push_str(&result);
             } else {
                 write!(out, "<details><summary>{result}</summary><ul>").unwrap();
-                for line in p.detail() {
+                for line in p.detail(&common) {
                     write!(out, "<li>{}</li>", escape(&line)).unwrap();
                 }
                 out.push_str("</ul></details>");
@@ -339,7 +442,7 @@ details {{ padding: .4rem 0 }} summary {{ cursor: pointer }} li {{ white-space: 
         );
         for p in rows {
             let verdict = escape(&p.verdict());
-            write!(out, r#"<testcase classname="{}" name="task-{}-round-{}"><properties><property name="verdict" value="{verdict}"/><property name="elapsed" value="{}"/></properties>"#,escape(&p.arm),p.task,p.round,escape(&timing(p.elapsed))).unwrap();
+            write!(out, r#"<testcase classname="{}" name="task-{}-round-{}"><properties><property name="verdict" value="{verdict}"/><property name="elapsed" value="{}"/></properties>"#,escape(&p.arm),p.task,p.round,escape(&elapsed(p.elapsed, milliseconds))).unwrap();
             match p.status.as_str() {
                 "pass" => (),
                 "fail" => write!(out, "<failure message=\"{verdict}\"/>").unwrap(),
@@ -367,6 +470,26 @@ mod tests {
     use crate::report::ActivityView;
     use modernflowbench_core::suite::activity::{Activity, Observed, Reason};
     use serde_json::json;
+
+    #[test]
+    fn readable_time_keeps_subsecond_pauses() {
+        assert_eq!(duration(850), "850 ms");
+        assert_eq!(duration(1_001), "1.001 s");
+        assert_eq!(duration(60_000), "1 min");
+        assert_eq!(duration(90_000), "1 min 30 s");
+        assert_eq!(duration(1_834_211), "30 min 34.211 s");
+        let time = Time {
+            ms: Some(90_000),
+            reason: None,
+            paused_ms: Some(400),
+            pause_reason: None,
+        };
+        assert_eq!(timing(time), "1 min 30 s (includes 0.4 s paused)");
+        assert_eq!(
+            elapsed(time, milliseconds),
+            "90000 ms (includes 400 ms paused)"
+        );
+    }
 
     #[test]
     fn missing_is_not_zero_and_partial_is_not_complete() {

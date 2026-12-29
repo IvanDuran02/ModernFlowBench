@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Private linked project snapshots and discovery details, preflight_4",
+  "oneOf": [{"$ref": "#/$defs/snapshot"}, {"$ref": "#/$defs/discovery"}],
+  "$defs": {
+    "sha": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "snapshot": {
+      "type": "object",
+      "required": ["format", "files"],
+      "additionalProperties": false,
+      "properties": {
+        "format": {"const": "tree-2"},
+        "files": {
+          "type": "object", "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/sha"},
+          "additionalProperties": {"type": "string", "pattern": "^(0|1|link) [a-f0-9]{64}$"}
+        }
+      }
+    },
+    "discovery": {
+      "type": "object",
+      "required": ["version", "policy_digest", "limits", "scope", "sensitive_review", "selection",
+                   "files", "bytes", "indicators", "indicator_examples", "confidence", "manifest_roots",
+                   "eligible_for_execution", "links"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {"const": 3},
+        "policy_digest": {"$ref": "#/$defs/sha"},
+        "scope": {"$ref": "#/$defs/sha"},
+        "limits": {"type": "object"},
+        "sensitive_review": {"type": "object"},
+        "selection": {"type": "object"},
+        "files": {"type": "integer", "minimum": 1, "maximum": 120000},
+        "bytes": {"type": "integer", "minimum": 1, "maximum": 536870912},
+        "indicators": {"type": "object"},
+        "indicator_examples": {"type": "object"},
+        "confidence": {"const": "heuristic"},
+        "manifest_roots": {"type": "object"},
+        "eligible_for_execution": {"const": false},
+        "links": {
+          "type": "object", "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/sha"},
+          "additionalProperties": {
+            "type": "object", "required": ["target", "missing"], "additionalProperties": false,
+            "properties": {
+              "target": {"type": "string", "minLength": 1, "maxLength": 2048, "pattern": "^[^/]"},
+              "missing": {"type": "boolean"}
+            }
+          }
+        }
+      }
+    }
+  }
+}

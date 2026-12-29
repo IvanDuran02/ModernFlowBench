@@ -178,7 +178,7 @@ fn stage_objects(repo: &Root, store: &Path, scan: &scan::Scan) -> Result<()> {
     }
     // Git can leave this directory behind when the last replacement is deleted.
     if repo.exists("refs/replace")? {
-        repo.walk("refs/replace", &mut |_, _| Err(GIT))?;
+        repo.walk("refs/replace", &mut |_, _, _| Err(GIT))?;
     }
     let space = statvfs(store)?;
     let mut left = PACK_LIMIT.min(
@@ -191,7 +191,11 @@ fn stage_objects(repo: &Root, store: &Path, scan: &scan::Scan) -> Result<()> {
     fs::create_dir(store.join("objects"))?;
     fs::write(store.join("HEAD"), "ref: refs/heads/unused\n")?;
     let mut count = 0;
-    repo.walk("objects", &mut |p, dir| {
+    repo.walk("objects", &mut |p, _, meta| {
+        if meta.is_symlink() {
+            return Err(SCOPE);
+        }
+        let dir = meta.is_dir();
         scan.remaining()?;
         count += 1;
         if count > scan::COUNT {
@@ -357,7 +361,11 @@ impl Reader {
                         let blob = self.read(&object, "blob", max)?;
                         scan.add(&path, mode == "100755", &blob)?;
                     }
-                    "120000" => return Err(link_error(&path)),
+                    "120000" => {
+                        let max = (links::MAX_TARGET as u64).min(scan.available_bytes());
+                        let blob = self.read(&object, "blob", max)?;
+                        scan.add_link(&path, &blob)?;
+                    }
                     "160000" => {
                         return Err(Problem(
                             "unsupported",

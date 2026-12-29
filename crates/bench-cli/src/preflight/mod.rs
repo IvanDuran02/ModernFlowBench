@@ -5,7 +5,7 @@ mod scan;
 mod source;
 
 use crate::output;
-use modernflowbench_core::inventory::digest;
+use modernflowbench_core::{inventory::digest, suite::links};
 use rustix::fs::statvfs;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -24,14 +24,11 @@ use std::sync::{
 };
 static CANCELLED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 static SHOW_PATHS: AtomicBool = AtomicBool::new(false);
-fn link_error(path: &str) -> Problem {
+fn link_error(path: &str, reason: &'static str) -> Problem {
     if SHOW_PATHS.load(Ordering::Relaxed) {
         let _ = writeln!(io::stderr(), "Unsupported symbolic link: {path:?}");
     }
-    Problem(
-        "scope_denied",
-        "Symbolic links are unsupported. Select a directory or commit without links.",
-    )
+    Problem("scope_denied", reason)
 }
 fn checkpoint() -> Result<()> {
     if CANCELLED
@@ -57,7 +54,7 @@ type Result<T> = std::result::Result<T, Problem>;
 pub struct Problem(pub &'static str, pub &'static str);
 const SCOPE: Problem = Problem(
     "scope_denied",
-    "Unsafe or unreadable input. Choose a stable local directory without links, mounts or special files.",
+    "Unsafe or unreadable input. Choose a stable local directory without unsafe links, mounts or special files.",
 );
 const STATE: Problem = Problem(
     "internal",
@@ -319,6 +316,7 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
     };
     let meta = capture.inspect_err(|cause| scan.report_stop(cause))?;
     root.check()?;
+    let producer = scan.producer();
     let (mut inv, blobs, summary) = scan.finish(&meta, has_git)?;
     inv["inventory_id"] = json!(id);
     let mut hashes = vec![];
@@ -328,7 +326,7 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
     }
     hashes.sort();
     hashes.dedup();
-    let manifest = json!({"schema_version":"1.0","kind":"manifest","producer":"preflight_3",
+    let manifest = json!({"schema_version":"1.0","kind":"manifest","producer":producer,
         "created_ms":SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|STATE)?.as_millis(),
         "artifact_kind":"inventory","artifact_digest":digest(&inv),"inputs":[],"blobs":hashes});
     for (name, value) in [("inventory.json", inv), ("manifest.json", manifest)] {

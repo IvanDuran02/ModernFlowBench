@@ -22,6 +22,16 @@ args = [a for a in sys.argv[1:] if a != "--large"]
 BENCH = Path(args[0]).resolve() if args else ROOT / "target/release/bench"
 
 
+# Mutations run in disposable source copies with no release binary.
+if not args and not BENCH.exists():
+    subprocess.run(["cargo", "build", "--offline", "--locked", "--bin", "bench"], cwd=ROOT, check=True)
+    BENCH = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve() / "debug/bench"
+
+schema = json.loads((ROOT / "crates/bench-cli/src/preflight/schema.json").read_bytes())
+Draft202012Validator.check_schema(schema)
+private = Draft202012Validator(schema)
+
+
 def validator(name):
     return Draft202012Validator(json.loads((ROOT / f"plan/m0/schemas/{name}.schema.json").read_bytes()))
 
@@ -70,7 +80,14 @@ def check(base):
         for field, name in [("context_index", "context"), ("exclusions", "exclusions"), ("snapshot", "snapshot")]:
             assert inv[field + "_digest"] == sha(path / (name + ".json"))
         assert not any(b"TEST_SENTINEL" in p.read_bytes() for p in path.iterdir())
-        return inv, json.loads((path / "discovery.json").read_bytes())
+        detail = json.loads((path / "discovery.json").read_bytes())
+        if detail["version"] == 3:
+            assert manifest["producer"] == "preflight_4", manifest
+            private.validate(detail)
+            private.validate(json.loads((path / "snapshot.json").read_bytes()))
+        else:
+            assert detail["version"] == 2 and "links" not in detail and manifest["producer"] == "preflight_3", detail
+        return inv, detail
 
     for exe in ("git", "cargo", "codex", "docker"):
         script = repo / exe
@@ -356,7 +373,7 @@ def check(base):
     (repo / "context-link").symlink_to("AGENTS.md")
     git("add", "context-link")
     git("-c", "user.email=test@example.org", "-c", "user.name=Test", "commit", "-qm", "link")
-    invoke("discover", reason="scope_denied")
+    assert len(invoke("discover")[1].get("links", {})) == 1, "commit link missing"
     (repo / ".git/objects/info/alternates").write_text("/invalid")
     invoke("discover", reason="invalid_artifact")
     (repo / ".git/objects/info/alternates").unlink()
@@ -364,7 +381,72 @@ def check(base):
     invoke("discover", reason="invalid_artifact")
     assert not list(state.glob(".inventory_*"))
     assert not (base / "executed").exists()
-    print("Preflight schemas, Git isolation, linked worktrees, hostile input and private storage passed.")
+    # The two names in #20, independently hashed. A link is its exact text,
+    # even if another spelling reaches the same entry.
+    project = base / "project"
+    project.mkdir()
+    git("-C", str(project), "init", "-q")
+    (project / "AGENTS.md").write_text("# Notes\n")
+    alias = project / "CLAUDE.md"
+    alias.symlink_to("AGENTS.md")
+
+    def save():
+        git("-C", str(project), "add", ".")
+        git("-C", str(project), "-c", "user.email=test@example.org", "-c", "user.name=Test",
+            "commit", "-qm", "links")
+
+    def key(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def digest(value):
+        return key(json.dumps(value, separators=(",", ":"), sort_keys=True))
+
+    save()
+    source, link = key("AGENTS.md"), key("CLAUDE.md")
+    rows = {source: "0 " + key("# Notes\n"), link: "link " + source}
+    expected = digest(dict(format="tree-2", files=rows))
+    for flags in ([], [working]):
+        inventory, detail = invoke("discover", *flags, root=project)
+        assert detail["files"] == 2 and detail["bytes"] == 17, detail
+        assert detail["links"] == {link: dict(target="AGENTS.md", missing=False)}, detail
+        assert inventory["context_index_digest"] == digest(sorted(rows)), inventory
+        assert inventory["snapshot_digest"] == expected, inventory
+    assert not private.is_valid(dict(format="tree-3", files=rows))
+    assert not private.is_valid(dict(format="tree-2", files={link: "x " + source}))
+    assert not private.is_valid(dict(detail, version=4))
+    assert not private.is_valid(dict(detail, links={link: dict(target="/outside", missing=False)}))
+    alias.unlink()
+    alias.symlink_to("./AGENTS.md")
+    assert invoke("discover", working, root=project)[0]["snapshot_digest"] != expected
+    assert invoke("discover", root=project)[0]["snapshot_digest"] == expected
+    (project / "bin").mkdir()
+    (project / "bin/tool").symlink_to("../target/debug/tool")
+    (project / "tool").symlink_to("bin/tool")
+    save()
+    (project / "target/debug").mkdir(parents=True)
+    (project / "target/debug/tool").write_text("TEST_SENTINEL")
+    for flags in ([], [working]):
+        found = invoke("discover", *flags, root=project)[1]["links"]
+        assert found[key("bin/tool")] == dict(target="../target/debug/tool", missing=True), found
+        assert found[key("tool")]["missing"], found
+    # A pinned fd is readable as target text, never as the contents of the
+    # destination. Links in Git metadata and multiply linked entries stay out.
+    os.link(alias, project / "second", follow_symlinks=False)
+    invoke("discover", working, root=project, reason="scope_denied")
+    (project / "second").unlink()
+    (project / ".git/objects/alias").symlink_to("pack")
+    invoke("discover", root=project, reason="scope_denied")
+    (project / ".git/objects/alias").unlink()
+    (project / "other").symlink_to("CLAUDE.md")
+    for target in ("/etc/passwd", "../outside", "other", "CLAUDE.md", "bin", "other/../AGENTS.md", "bad\udcff"):
+        alias.unlink()
+        alias.symlink_to(target)
+        save()
+        before = set(state.iterdir())
+        for flags in ([], [working]):
+            invoke("discover", *flags, root=project, reason="scope_denied")
+        assert set(state.iterdir()) == before, "unsafe snapshot published"
+    print("Preflight schemas, Git isolation, linked worktrees, symbolic links, hostile input and private storage passed.")
 
     if "--large" in sys.argv:
         many = base / "many"

@@ -45,6 +45,7 @@ mod driver;
 pub mod fixture;
 mod freeze;
 mod grade;
+pub mod links;
 mod markdown;
 mod plan;
 mod profile;

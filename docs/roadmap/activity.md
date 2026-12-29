@@ -1,6 +1,6 @@
 # Where the time goes
 
-[Roadmap](README.md) · Proposed for M3 · [Frozen time rules](../../plan/m0/01-data.md#outcomes-and-units)
+[Roadmap](README.md) · [Private format](#private-activity-1) · [Frozen time rules](../../plan/m0/01-data.md#outcomes-and-units)
 
 How much of a run does an agent spend on tests and builds, and how much on the change itself? Does more checking lead to more correct changes, and when does it stop paying off?
 
@@ -72,7 +72,7 @@ Checks took 180 seconds, the model 145 and other tools 15. That is 53% of the ti
 
 ## Where the evidence comes from
 
-1. **The coordinator sees most of it.** It relays every model call. A reply names the commands that the model wants to run, and the next request carries their results. The time in between was spent on this computer. The coordinator also notices pauses, and it can read CPU time and peak memory from the control group of the worker. Call these values `observed`.
+1. **The coordinator sees the waits.** It relays every model call. The time between a reply and the next request was spent on this computer. That gap alone cannot prove a command ran or ended. The coordinator also notices pauses, and it can read CPU time and peak memory from the control group of the worker. Call these values `observed`.
 2. **The harness fills in details.** Its events can say when each command started, when it ended and with which status. This matters if one reply asks for several commands, or if a command goes on in the background. A worker can claim anything, so call these values `reported`. They have to fit between the observed start and end of the attempt.
 3. **Rules sort the commands.** They are data with a version. The plan locks them, and they are the same for every arm. The report shows how much time no rule recognized.
 
@@ -115,6 +115,50 @@ A later experiment could give the worker a local stand-in for CI. The worker han
 - Use whole milliseconds, bytes and counts.
 - Store the group and the recognized program, such as `cargo test`, without its arguments. They can contain paths and secrets. Full commands belong to raw traces, which are off by default and expire after 7 days.
 - Keep it local. The [publication design](../../plan/publication.md#local-report-vs-public-payload) lists timestamps and tool traces as private.
+
+## Private activity-1
+
+The [Rust library](../../crates/bench-core/src/suite/activity/mod.rs) can build, reopen and summarize a document for one attempt. No runner writes it yet. M3.1b will record scripted trials and pin the rules in `locked-plan-2` for every arm. The private format stays open through M3.4b, when a real harness can supply requested commands in model replies. Older plans, attempts and grades have no dependency on activity. Leave it absent when reading them.
+
+The [schema](../../crates/bench-core/src/suite/activity/schema.json) covers both private documents. Use compact UTF-8 JSON, sorted keys, unique fields and nonnegative whole numbers through 2^53 − 1. Each digest is lowercase SHA-256 of those bytes. All fields stay local. Even a timeline stripped of arguments can reveal private work. Keep it out of publication, the grading inputs and the reducer.
+
+| Field | Meaning |
+| --- | --- |
+| `format`, `attempt_digest` | `activity-1` and the digest of the frozen attempt, from `Trial::attempt()`. Use that digest to look up the grade independently. |
+| `activity_rules_digest` | Digest of the [activity-rules-1 data](../../crates/bench-core/src/suite/activity/rules.json). Reopening checks the stored document digest, expected attempt and pinned rules separately. Reject an unknown revision or a mismatch. |
+| `observed`, `reported` | Each has a `value` and a `reason`. Exactly one is null. A lost coordinator gives both `coordinator_lost`. Before launch both are `not_applicable`. Neither has a duration to divide. |
+| Observed `duration_ms` | Time from launch to shutdown. All intervals are pairs of millisecond offsets from launch, start included and end excluded. |
+| `pauses`, `model`, `between_calls` | Sleep or coordinator gaps, waits for provider replies, and intervals from a reply to the next request. Ordered without overlap within each list. A pause can cross either kind of wait. Model and between-call time cannot overlap. |
+| `cutoff_ms` | Coordinator stop outside a model request, or null without that evidence. No command can end later. |
+| `file_states` | Ordered pairs of a unique offset and a file state reading. Supply a sample only when it applies at that boundary. Each observed list has at most 10,000 entries. |
+| `cpu_ms`, `peak_memory_bytes` | Worker group CPU time across all processors and peak memory. Both use the same value and reason convention as a file state reading. `unavailable` or `limit` explains a missing measurement. |
+| Reported `commands`, `final_state` | The harness claims a complete list in start order and a file state number at shutdown. A null state here or on a command means the harness did not supply it. |
+| Command `start_ms`, `end_ms`, `status` | Offsets within the attempt and the claimed outcome `passed`, `failed` or `unfinished`. Distinct commands may overlap. |
+| `programs`, `group` | One approved label or null per step and the classification of the command. |
+| `invocation` | Number from 1 in order of first appearance, assigned locally to each distinct combination of argument vectors and working directory. Valid within this attempt only. |
+| `start_state`, `end_state` | File state numbers at the two boundaries. These claims stay separate from the coordinator's readings. |
+
+### How the library handles a report
+
+`Activity::record` accepts the report separately as at most 1 MiB of JSON. The [examples](../../crates/bench-core/src/suite/activity/examples.json) use invented inputs. A command arrives with `cwd` (absolute working directory) and `steps` (1 to 16 argument vectors) in place of `invocation`, `programs` and `group`. There may be up to 4,096 commands. Only a command explicitly reported as `running` with a null end and end state can use the coordinator's cutoff. It then counts as unfinished. Never stretch a command to the next model call.
+
+The two ordered lists in the rules name exact leading words of each argument vector. The first match wins. A shell string is opaque. These labels describe the reported invocation. For example, even `cargo test --help` matches `cargo test`, and a project script can run tests without matching any rule. A command with only checks counts as one check. A check combined with any other step is mixed. Other recognized tools go under other tools. If nothing matches, the command is unknown. Keep only labels from the rules, discard paths and arguments, and never accept a worker's own classification or invocation number.
+
+An absent report gives `not_reported`. A malformed or inconsistent report gives `invalid_report`. A null end without cutoff evidence gives `missing_end`. The report size, command and step limits give `limit`. Discard the whole report in these cases. The observed values survive unchanged. A plausible lie can still change any measure that uses a report.
+
+### Reading the totals
+
+`Activity::summary` computes the following values from the evidence each time.
+
+- `between_calls_ms` counts observed gaps excluding pauses. This bounds foreground work in those gaps. A background check can also run during a model call.
+- `split` assigns every millisecond in [priority order](#what-to-record). With no report, uncovered time is unknown. With an explicit empty list it is idle. A zero in the split means no time was assigned to that group. The check measures themselves are empty with the report's reason when a report is missing. Label a split based on harness claims as reported. A command overlapping a model wait can change this allocation without changing the observed wait.
+- `checks` counts passed, failed and unfinished recognized checks. `share` is the exact pair of check milliseconds and total milliseconds excluding pauses, or `no_active_time` if the denominator is zero. `first_check_ms` is elapsed time from launch, including pauses, or empty with `never_checked`. `unrecognized_ms` counts the union of wholly unmatched command intervals outside pauses, even during another command. Do not add it to the split.
+- `repeats` counts checks with the same invocation and file state as the most recent such check to finish by their start. Compare the earlier **finish** with the new **start** so a check's own output stays out of this comparison. Count the union of repeat intervals outside pauses once in `ms`.
+- `final_version` is `never_checked` when the report has no recognized check. Otherwise compare the last finish with shutdown. A different state gives `changed`, an equal state gives the check's `passed` or `failed`. An unfinished last check leaves this empty with `unfinished`. No status here proves correctness.
+
+Equal file state numbers from one source mean that source saw no change. Prefer the observation at each boundary. Never compare a reported number with an observed one. Missing evidence leaves the affected measure empty with `missing_state`, `different_sources` or the measurement's reason. A tie that prevents choosing the preceding or last check gives `ambiguous_order`.
+
+Run `cargo test --locked -p modernflowbench-core --lib suite::activity` and `.venv/bin/python -I scripts/check-activity.py`. The [Python calculation](../../scripts/check-activity.py) counts individual milliseconds. The Rust calculation visits only interval boundaries. Both check the same private document digests and hand answers.
 
 ## Done when
 

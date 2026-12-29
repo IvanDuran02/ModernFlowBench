@@ -1,7 +1,5 @@
 //! Read what a worker left, after everything that could write there has ended.
-use modernflowbench_core::suite::{
-    self, GeneratedDirs, MAX_BYTES, MAX_FILE, MAX_FILES, Omitted, Tree,
-};
+use modernflowbench_core::suite::{self, GeneratedDirs, MAX_FILE, Omitted, Tree};
 use rustix::fs::{Dir, Mode, OFlags, ResolveFlags, openat2};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -124,26 +122,49 @@ pub(super) fn capture(
                 .map_err(|_| Rule("too many omitted bytes".into()))?;
             continue;
         }
-        if !kind.is_dir() && !kind.is_file() {
-            return Err(Rule(format!("{place}: neither a file nor a folder")));
-        }
-        let file = readable(&handle, &meta).map_err(failed)?;
         let generated = folder.generated;
         if kind.is_dir() {
             if folders.len() >= MAX_DEPTH {
                 return Err(Rule(format!("{place}: nested too deeply")));
             }
+            let file = readable(&handle, &meta).map_err(failed)?;
             let generated = generated || policy.is_some_and(|dirs| dirs.matches(&place));
             folders.push(open(file, format!("{place}/"), generated)?);
             continue;
         }
         // A sparse file can claim to be larger than any memory.
-        bytes += usize::try_from(meta.len())
-            .unwrap_or(usize::MAX)
-            .min(MAX_FILE + 1);
-        if meta.len() > MAX_FILE as u64 || bytes > MAX_BYTES || files.len() >= MAX_FILES {
-            return Err(Rule(format!("{place}: too many files or bytes")));
+        if meta.len() > MAX_FILE as u64 {
+            return Err(Rule(format!(
+                "{place}: split files above 16 MiB or move build output to scratch space."
+            )));
         }
+        bytes += meta.len();
+        if let Some(reason) = Tree::size_limit(files.len() + 1, bytes) {
+            return Err(Rule(format!(
+                "{place}: {reason} Move build output to scratch space."
+            )));
+        }
+        if !kind.is_file() {
+            // Only a link in this arm's starting tree can be retargeted.
+            // Never pass its handle to readable, even if the target is absent.
+            if !kind.is_symlink() {
+                return Err(Rule(format!("{place}: neither a file nor a folder")));
+            }
+            if !start.is_link(&place) {
+                return Err(Rule(format!("{place}: new project links are not allowed")));
+            }
+            if meta.nlink() != 1 {
+                return Err(Rule(format!("{place}: multiply linked symbolic link")));
+            }
+            let target = rustix::fs::readlinkat(handle, "", Vec::new())
+                .map_err(|error| failed(error.into()))?;
+            let target = target
+                .to_str()
+                .map_err(|_| Rule(format!("{place}: link target is not UTF-8")))?;
+            files.insert(place, suite::File::link(target));
+            continue;
+        }
+        let file = readable(&handle, &meta).map_err(failed)?;
         let mut contents = Vec::new();
         let read = file.take(MAX_FILE as u64).read_to_end(&mut contents);
         read.map_err(failed)?;
@@ -185,6 +206,7 @@ mod tests {
     use crate::{broker::tests::Scratch, suite::write};
     use rustix::fs::{CWD, FileType, mknodat};
     use std::os::unix::{ffi::OsStrExt, fs::symlink, net::UnixListener};
+    use suite::{MAX_BYTES, MAX_FILES};
 
     #[test]
     fn only_generated_directories_are_counted_without_opening_files() {
@@ -233,6 +255,61 @@ mod tests {
         }
         fs::create_dir_all(output.join("d/".repeat(MAX_DEPTH))).unwrap();
         assert!(matches!(collect(), Err(Rule(s)) if s.contains("nested too deeply")));
+    }
+
+    #[test]
+    fn read_original_links_only_after_omitting_output() {
+        let scratch = Scratch::new();
+        let root = File::open(&scratch.0).unwrap();
+        let plan = suite::fixture::locked();
+        let start = Tree::new(BTreeMap::from([
+            ("source".into(), suite::File::new(false, b"text")),
+            ("alias".into(), suite::File::link("./source")),
+            ("bin/tool".into(), suite::File::link("../alias")),
+        ]))
+        .unwrap();
+        write(&scratch.0, &start).unwrap();
+        let collect = || capture(&root, &start, plan.generated_dirs());
+        let cache = scratch.0.join("target");
+        fs::create_dir(&cache).unwrap();
+        symlink("/outside", cache.join("tool")).unwrap();
+        let (same, omitted) = collect().unwrap();
+        assert_eq!(same, start);
+        assert_eq!(omitted, Omitted { files: 1, bytes: 8 });
+        let alias = scratch.0.join("alias");
+        fs::hard_link(&alias, cache.join("alias")).unwrap();
+        assert!(matches!(collect(),Err(Rule(s)) if s.contains("multiply linked")));
+        fs::remove_file(cache.join("alias")).unwrap();
+
+        for target in [
+            "/source",
+            "../source",
+            "bin/tool",
+            "missing",
+            "target/tool",
+            "bin",
+        ] {
+            fs::remove_file(&alias).unwrap();
+            symlink(target, &alias).unwrap();
+            assert!(
+                matches!(collect(),Err(Rule(s)) if s.contains("Link")),
+                "{target}"
+            );
+        }
+        fs::remove_file(&alias).unwrap();
+        symlink(std::ffi::OsStr::from_bytes(b"\xff"), &alias).unwrap();
+        assert!(matches!(collect(),Err(Rule(s)) if s.contains("UTF-8")));
+        fs::remove_file(&alias).unwrap();
+        symlink("source", &alias).unwrap();
+        assert_eq!(
+            collect().unwrap().0.files()["alias"].target(),
+            Some("source")
+        );
+        fs::remove_file(&alias).unwrap();
+        fs::write(&alias, "source").unwrap();
+        assert!(!collect().unwrap().0.is_link("alias"));
+        fs::remove_file(scratch.0.join("bin/tool")).unwrap();
+        assert!(!collect().unwrap().0.files().contains_key("bin/tool"));
     }
 
     #[test]
@@ -321,8 +398,14 @@ mod tests {
         let kind = "neither a file nor a folder";
         type Row<'a> = (&'a dyn Fn(&std::path::Path), &'a str);
         let table: [Row; 13] = [
-            (&|root| symlink("a", root.join("link")).unwrap(), kind),
-            (&|root| symlink("/usr", root.join("link")).unwrap(), kind),
+            (
+                &|root| symlink("a", root.join("link")).unwrap(),
+                "new project links",
+            ),
+            (
+                &|root| symlink("/usr", root.join("link")).unwrap(),
+                "new project links",
+            ),
             (
                 &|root| {
                     let mode = Mode::RUSR | Mode::WUSR;
@@ -349,14 +432,14 @@ mod tests {
                 },
                 "Path",
             ),
-            (&|root| sparse(root, "huge", MAX_FILE + 1), "too many"),
-            (&|root| sparse(root, "huge", 1 << 40), "too many"),
+            (&|root| sparse(root, "huge", MAX_FILE + 1), "16 MiB"),
+            (&|root| sparse(root, "huge", 1 << 40), "16 MiB"),
             (
                 &|root| {
                     (0..MAX_BYTES / MAX_FILE)
                         .for_each(|n| sparse(root, &format!("large{n}"), MAX_FILE))
                 },
-                "too many",
+                "96 MiB",
             ),
             (
                 &|root| fs::create_dir_all(root.join("d/".repeat(MAX_DEPTH))).unwrap(),
@@ -364,7 +447,7 @@ mod tests {
             ),
             (
                 &|root| (0..MAX_FILES).for_each(|n| sparse(root, &format!("n{n}"), 0)),
-                "too many files or bytes",
+                "20,000 files and links",
             ),
             (
                 &|root| folders(root, MAX_ENTRIES + 1),
@@ -373,6 +456,12 @@ mod tests {
         ];
         for (n, (change, problem)) in table.into_iter().enumerate() {
             let found = start(change).1.unwrap_err();
+            if problem.ends_with("MiB") || problem.starts_with("20,000") {
+                assert!(
+                    matches!(&found, Rule(text) if text.contains("scratch space")),
+                    "{n}: {found:?}"
+                );
+            }
             assert!(
                 matches!(&found, Rule(text) if text.contains(problem)),
                 "{n}: {found:?}"

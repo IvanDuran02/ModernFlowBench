@@ -23,6 +23,7 @@
     { "$ref": "#/$defs/trial" },
     { "$ref": "#/$defs/trial2" },
     { "$ref": "#/$defs/capture" },
+    { "$ref": "#/$defs/linkedCapture" },
     { "$ref": "#/$defs/grade" },
     { "$ref": "#/$defs/isolatedGrade" },
     { "$ref": "#/$defs/verifier" }
@@ -765,6 +766,20 @@
           "type": "object",
           "propertyNames": { "$ref": "#/$defs/path" },
           "additionalProperties": { "anyOf": [{ "type": "string", "pattern": "^[01] [0-9a-f]{64}$" }, { "type": "null" }] }
+        }
+      }
+    },
+    "linkedCapture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "files"],
+      "properties": {
+        "format": { "const": "edit-2" },
+        "files": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/path" },
+          "not": { "$ref": "#/$defs/capture/properties/files" },
+          "additionalProperties": { "anyOf": [{ "type": "string", "pattern": "^([01]|link) [0-9a-f]{64}$" }, { "type": "null" }] }
         }
       }
     },

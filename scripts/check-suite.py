@@ -540,6 +540,9 @@ for part, stored in zip([run, *run["trials"]], [bundle, *bundle["trials"]], stri
 assert bundle == run
 
 # Every private format has an example. These changes make each one invalid.
+samples["edit-2"] = dict(format="edit-2", files={"rates": "link " + sha("./src/parcel.c"),
+                                                "deleted": None, "file": "0 " + sha("text")})
+private.validate(samples["edit-2"])
 samples["trial-1"] = dict(samples["trial-2"], format="trial-1")
 del samples["trial-1"]["paused_ms"], samples["trial-1"]["pause_reason"], samples["trial-1"]["omitted"]
 early = dict(samples["trial-2"])
@@ -680,7 +683,12 @@ invalid = {
         lambda d: d.update(original_digest="1"), lambda d: d.update(attempt_digest=None),
         lambda d: d.update(recheck_digest=""), lambda d: d["calls"].pop(),
         lambda d: d.update(calls=d["calls"] * 3), lambda d: d["calls"][0].update(seen_digest="")],
+    "edit-2": [
+        lambda d: d.update(format="edit-1"), lambda d: d.update(format="edit-3"),
+        lambda d: d["files"].pop("rates"), lambda d: d["files"].update(rates="link text"),
+        lambda d: d["files"].update(a="2 " + "0" * 64), lambda d: d["files"].update({"/a": None})],
     "edit-1": [
+        lambda d: d["files"].update(alias="link " + "0" * 64),
         lambda d: d["files"].update(a="2 " + "0" * 64), lambda d: d["files"].update(a="text"),
         lambda d: d["files"].update({"/a": None})],
 }

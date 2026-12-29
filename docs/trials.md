@@ -36,7 +36,7 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | End | Meaning | Phase |
 | --- | --- | --- |
 | `collected` | An answer in time, and files that can be compared. | `collected` |
-| `unusable` | An answer, but source includes a link or another special file, a path fails the [path rules](suite.md#when-something-is-refused), or the result exceeds the [capture limits](#limits). | `failed` |
+| `unusable` | An answer, but source includes a new or invalid link or another special file, a path fails the [path rules](suite.md#when-something-is-refused), or the result exceeds the [capture limits](#limits). | `failed` |
 | `exited` | The worker ended without an answer, with a status that only it can have chosen. | `failed` |
 | `out_of_memory` | The worker ended without an answer or was too late, and the kernel killed something in the sandbox for lack of memory. The worker, the limit or other programs on this computer can be the reason. | `uncertain` |
 | `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow, or a worker that shut the connection down and went on. | `failed` |
@@ -68,6 +68,10 @@ An edit is the difference between the arm's starting files and the source left i
 The [locked list of build folders](suite.md#reserve-build-folders) applies at every depth and in every arm. Inside them the coordinator counts entries using metadata only. It never opens a file for reading or follows a link. Only the totals survive. As with scratch space, the contents are unavailable for later inspection, including for grader markers. An unexpected file elsewhere stays in the edit, even if a build produced it or the worker added it to `.gitignore`.
 
 The coordinator refuses a symbolic link in place of a build folder. If a tool hard-links a source file into a cache, the coordinator still reads and checks the bytes at the source path. It counts the cache name as output. The [verifier](grading.md#isolated-verifier) rebuilds from the complete snapshot with the source edit applied. It gets independent files. The scorer rejects a submitted patch under a reserved folder, including when it reopens a trial.
+
+Outside those folders, an arm may keep a [project link](suite.md#keep-linked-names-together), change its target, delete it or replace it with a regular file. The coordinator reads the target text through the link's own handle. It never opens the destination through the link. Each link must still end at a selected source file. A new link, a hard link to a symbolic link, an absolute path, an escape, a loop or a missing destination makes the edit unusable. Replacing a regular file with a link also counts as a new link. A source link cannot point into managed context, even through a chain. A changed managed link is evidence only.
+
+For example, discovery flags `bin/tool -> ../target/debug/tool` if the build is expected to produce the destination. A suite needs that destination up front. Selecting it makes `target/` source for every arm. If a worker instead points an existing link into a new output folder, the destination is absent after output is removed. The coordinator refuses the edit and never copies the generated file back.
 
 - **Managed paths** belong to a component that some arm lacks, such as `AGENTS.md` or a README that the bare arm does not have. Changes there are kept as evidence, but no arm is graded on them. Otherwise an arm could win or lose because of a file that others never had.
 - **Protected paths** are named by the author of the case. An edit that touches one is kept and must not be graded.
@@ -145,13 +149,16 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 | | `exit_code` | Status of the worker, 0 to 255. After a signal it is 128 and the number of the signal. 126 and 127 can come from the shell that starts the worker. `null` if the worker did not end on its own. |
 | | `oom_kills` | How many processes of the sandbox the kernel killed for lack of memory. `null` if nobody counted them. |
 | | `operations` | Requests, in order, at most 10,000. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |
-| | `answer_digest`, `edit_digest` | The bytes of the answer and the `edit-1` document. `null` if there is none. |
+| | `answer_digest`, `edit_digest` | The bytes of the answer and the `edit-1` or `edit-2` document. `null` if there is none. |
 | | `omitted.files`, `omitted.bytes` | Required for a collected edit under `locked-plan-2`. Count every non-directory entry once per name. Sum logical lengths in bytes, including holes in sparse files and each symbolic link's own text. Zero files means the coordinator checked and found no output. |
 | | `omitted_reason` | In place of the counts, `no_capture` if there is no edit to inspect or `legacy_plan` if the plan captured the whole project. Absent when the counts are present. |
 | | `proof` | Why nothing runs any more. `emptied` if the control group was killed and is empty or gone, `absent` if the service manager does not know the service, `restarted` if the computer has started again since. |
 | | `protected`, `managed` | Changed paths of each kind. |
 | | `marked` | A path with a grader marker, `answer` for the answer, or `null`. |
 | `edit-1` | `files` | Per changed path the executable flag and content digest, or `null` if it was deleted. |
+| `edit-2` | `files` | As above, with at least one `link <sha256>` row. The digest names a separate object containing the exact UTF-8 target text. |
+
+Unchanged links have no row. Deleting a link or replacing it with a regular file still uses `edit-1` unless another row records link text. Existing edits keep their original bytes. Readers without link support cannot reopen linked suites. A reader that supports both revisions checks the row kinds, target bytes and resulting tree again on replay.
 
 Earlier `trial-1` records lack both pause fields. They reopen without rewriting any object or digest. For an old measured duration, `Report::paused_ms` is `None` and `Report::pause_reason()` returns `Some("not_recorded")`. For a missing duration the same reasons apply as in `trial-2`. New trials in an old run use `trial-2`.
 

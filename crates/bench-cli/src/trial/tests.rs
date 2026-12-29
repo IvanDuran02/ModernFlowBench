@@ -643,7 +643,7 @@ fn every_end_has_its_own_name() {
                 inside.answer();
             },
             End::Unusable,
-            "link: neither a file nor a folder",
+            "link: new project links are not allowed",
         ),
         (
             "a name that a terminal would obey",
@@ -652,7 +652,7 @@ fn every_end_has_its_own_name() {
                 inside.answer();
             },
             End::Unusable,
-            "\\u{1b}[2J: neither a file nor a folder",
+            "\\u{1b}[2J: new project links are not allowed",
         ),
         (
             "a file instead of a folder",

@@ -1048,3 +1048,35 @@ answer((s.f_blocks - s.f_bfree) * s.f_frsize)
         "Lock {lock:?}, reopen {reopen:?}, trial {elapsed:?}, {peak}, input allowance {inputs} bytes, /work used {used} bytes"
     );
 }
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_worker_can_retarget_a_project_link_but_not_restore_build_output() {
+    use suite::fixture::{Parcel, request};
+    let mut fixture = Fixture::load();
+    fixture.0["project"]["pkg/target/tool"] = json!("tracked");
+    fixture.0["links"] = json!({"bin/tool":"../pkg/target/tool", "alias":"bin/tool"});
+    let draft = fixture.propose(request(), &mut Parcel).unwrap();
+    let id = draft.digest().to_owned();
+    let plan = draft.lock(&id).unwrap();
+    let body = r#"
+assert os.readlink("alias") == "bin/tool"
+assert os.readlink("bin/tool") == "../pkg/target/tool"
+os.unlink("bin/tool")
+os.symlink(".././src/rates.def","bin/tool")
+os.mkdir("target")
+os.symlink("/outside","target/tool")
+answer("done")
+"#;
+    let trial = trial_of(&plan, body, &NEVER, &|_| {});
+    assert_eq!(answer(&trial), "done");
+    assert_eq!(
+        trial.report().omitted,
+        Some(suite::Omitted { files: 1, bytes: 8 })
+    );
+    let files = trial.result().unwrap().files();
+    assert_eq!(files["alias"].target(), Some("bin/tool"));
+    assert_eq!(files["bin/tool"].target(), Some(".././src/rates.def"));
+    assert_eq!(files["pkg/target/tool"].bytes(), b"tracked");
+    assert!(!files.contains_key("target/tool"));
+}

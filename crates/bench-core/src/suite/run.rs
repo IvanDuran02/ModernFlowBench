@@ -260,7 +260,7 @@ struct TrialDocument {
     marked: Option<String>,
 }
 
-/// `edit-1`. File contents are objects of their own.
+/// `edit-1` or `edit-2`. Contents and link text are objects of their own.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EditDocument {
@@ -319,6 +319,23 @@ impl Locked {
         {
             return Err(Refusal::Format("edit"));
         }
+        for (path, dest) in &left.links {
+            if !start.is_link(path) {
+                return Err(Refusal::Link(
+                    path.clone(),
+                    "New project links are not allowed.",
+                ));
+            }
+            // A retained source edit must not point at context restored
+            // from a different arm when the full project is reconstructed.
+            let managed = |name| self.draft().managed.iter().any(|rule| collides(rule, name));
+            if !managed(path) && managed(dest) {
+                return Err(Refusal::Link(
+                    path.clone(),
+                    "A source link cannot point at managed context.",
+                ));
+            }
+        }
         let among = |rules: &[String]| {
             let touches = |path: &&str| rules.iter().any(|rule| collides(rule, path));
             patch.paths().filter(touches).map(str::to_owned).collect()
@@ -333,7 +350,7 @@ impl Locked {
         })
     }
 
-    /// Digest of the `profile-1` document of an arm.
+    /// Digest of the profile document of an arm.
     fn profile(&self, arm: &str) -> String {
         let profiles = self.draft().review()["profiles"].as_array();
         let mut profiles = profiles.into_iter().flatten();
@@ -641,7 +658,7 @@ impl Run {
                 let cell = plan.schedule().get(seen.cell);
                 let start = cell.and_then(|cell| plan.start(&cell.arm_id));
                 let start = &start.ok_or(Refusal::Format("cell"))?.source;
-                Some(Patch::load(&edit.files, &mut blob)?.apply(start)?)
+                Some(Patch::load(&edit.format, &edit.files, &mut blob)?.apply(start)?)
             }
             None => None,
         };
@@ -692,7 +709,7 @@ impl Edit {
             (path.to_owned(), row)
         });
         let files = files.collect();
-        let format = "edit-1".into();
+        let format = self.patch.format().into();
         objects.keep(&json!(EditDocument { format, files }))
     }
 }

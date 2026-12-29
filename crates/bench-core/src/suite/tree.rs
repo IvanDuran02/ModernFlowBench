@@ -223,6 +223,10 @@ impl Tree {
     pub fn has_links(&self) -> bool {
         !self.links.is_empty()
     }
+    #[must_use]
+    pub fn is_link(&self, path: &str) -> bool {
+        self.links.contains_key(path)
+    }
     /// Whether nothing can be at this path, because a file is in the place of a
     /// folder above it. A path that ends with `/` means the same without it.
     pub(super) fn blocks(&self, path: &str) -> bool {
@@ -257,19 +261,42 @@ impl Patch {
         };
         files.iter().map(file).collect::<Result<_>>().map(Self)
     }
+    pub(super) fn format(&self) -> &'static str {
+        if self
+            .0
+            .values()
+            .flatten()
+            .any(|file| file.target().is_some())
+        {
+            "edit-2"
+        } else {
+            "edit-1"
+        }
+    }
     /// Read an edit whose rows have the format of [`entry`].
     pub(super) fn load(
+        format: &str,
         rows: &BTreeMap<String, Option<String>>,
         blob: &mut impl FnMut(&str) -> Result<Vec<u8>>,
     ) -> Result<Self> {
         let mut file = |row: &String| -> Result<File> {
-            let (exec, id) = row.split_once(' ').ok_or(Refusal::Format("edit"))?;
-            Ok(File::new(exec == "1", &blob(id)?))
+            let (mode, id) = row.split_once(' ').ok_or(Refusal::Format("edit"))?;
+            match mode {
+                "0" | "1" => Ok(File::new(mode == "1", &blob(id)?)),
+                "link" => Ok(File::link(
+                    std::str::from_utf8(&blob(id)?).map_err(|_| Refusal::Format("link"))?,
+                )),
+                _ => Err(Refusal::Format("edit")),
+            }
         };
         let row = |(path, row): (&String, &Option<String>)| {
             Ok((path.clone(), row.as_ref().map(&mut file).transpose()?))
         };
-        rows.iter().map(row).collect::<Result<_>>().map(Self)
+        let patch = Self(rows.iter().map(row).collect::<Result<_>>()?);
+        if patch.format() != format {
+            return Err(Refusal::Format("edit"));
+        }
+        Ok(patch)
     }
     /// Capture an edit relative to the tree the worker actually started from.
     /// Files a profile removed beforehand are not part of the edit.

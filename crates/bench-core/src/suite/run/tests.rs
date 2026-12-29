@@ -860,3 +860,114 @@ fn a_forged_conclusion_is_noticed() {
     assert_eq!(reopen(trial.attempt()), None);
     assert_eq!(reopen(&attempt), Some(Refusal::Mismatch));
 }
+
+#[test]
+fn only_the_arms_own_links_can_be_retargeted_and_replayed() {
+    let mut fixture = Fixture::load();
+    fixture.0["links"] = json!({"rates":"src/rates.def", "CLAUDE.md":"AGENTS.md"});
+    fixture.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
+    let draft = fixture
+        .propose(crate::suite::fixture::request(), &mut Parcel)
+        .unwrap();
+    let id = draft.digest().to_owned();
+    let plan = draft.lock(&id).unwrap();
+    let run = Run::new(&plan, setup()).unwrap();
+    for arm in ["bare", "ordinary", "portable_current"] {
+        let n = cell(&plan, "heavy", arm);
+        let start = &plan.start(arm).unwrap().source;
+        let record = |files| run.record(&plan, report(n), Some(&Tree::new(files).unwrap()));
+        let mut files = start.files().clone();
+        let same = record(files.clone()).unwrap();
+        assert!(same.edit().unwrap().patch().is_empty());
+        assert_eq!(same.result(), Some(&fixture.tree().unwrap()));
+
+        let target = "./src/parcel.c";
+        files.insert("rates".into(), File::link(target));
+        let trial = record(files.clone()).unwrap();
+        let objects = trial.objects();
+        let capture = document(objects, trial.capture().unwrap());
+        let edit = document(objects, field(&capture, "patch_digest"));
+        let digest = crate::suite::hash(target.as_bytes());
+        assert_eq!(
+            edit,
+            json!({"format":"edit-2","files":{"rates":format!("link {digest}")}})
+        );
+        assert_eq!(objects.get(&digest), Some(target.as_bytes()));
+        let reopened = run
+            .trial(&plan, trial.attempt(), trial.capture(), |id| {
+                objects.get(id).map(<[u8]>::to_vec)
+            })
+            .unwrap();
+        assert_eq!(
+            reopened.result().unwrap().files()["rates"].target(),
+            Some(target)
+        );
+        assert_eq!(reopened.edit(), trial.edit());
+        assert_eq!(
+            run.trial(&plan, trial.attempt(), trial.capture(), |id| {
+                if id == digest {
+                    Some(b"src/parcel.c".to_vec())
+                } else {
+                    objects.get(id).map(<[u8]>::to_vec)
+                }
+            })
+            .err(),
+            Some(Refusal::Blob(digest))
+        );
+
+        files.remove("rates");
+        let gone = record(files.clone()).unwrap();
+        assert!(!gone.result().unwrap().files().contains_key("rates"));
+        files.insert("rates".into(), File::new(false, target.as_bytes()));
+        for trial in [gone, record(files).unwrap()] {
+            let capture = document(trial.objects(), trial.capture().unwrap());
+            assert_eq!(
+                document(trial.objects(), field(&capture, "patch_digest"))["format"],
+                "edit-1"
+            );
+            assert!(!trial.result().unwrap().is_link("rates"));
+        }
+
+        for (path, target) in [
+            ("unexpected", target),
+            ("src/rates.def", "parcel.c"),
+            ("CLAUDE.md", target),
+        ] {
+            let mut files = start.files().clone();
+            files.insert(path.into(), File::link(target));
+            if path == "CLAUDE.md" && arm == "portable_current" {
+                let trial = record(files).unwrap();
+                assert_eq!(trial.edit().unwrap().managed(), ["CLAUDE.md"]);
+                assert_eq!(trial.result(), Some(&fixture.tree().unwrap()));
+            } else {
+                assert!(matches!(record(files), Err(Refusal::Link(..))));
+            }
+        }
+        // Even if an arm restores a missing instruction itself, the graded
+        // version of that file would be different.
+        let mut files = start.files().clone();
+        files.insert("AGENTS.md".into(), File::new(false, b"new rules"));
+        files.insert("rates".into(), File::link("AGENTS.md"));
+        assert!(matches!(record(files), Err(Refusal::Link(..))));
+    }
+}
+
+#[test]
+fn edit_revisions_distinguish_link_text_from_regular_bytes() {
+    for (format, mode, bytes) in [
+        ("edit-1", "link", b"target".as_slice()),
+        ("edit-2", "0", b"target"),
+        ("edit-3", "link", b"target"),
+        ("edit-1", "other", b"target"),
+        ("edit-2", "link", b"\xff"),
+    ] {
+        let rows = BTreeMap::from([(
+            "alias".into(),
+            Some(format!("{mode} {}", crate::suite::hash(bytes))),
+        )]);
+        assert!(matches!(
+            Patch::load(format, &rows, &mut |_| Ok(bytes.to_vec())),
+            Err(Refusal::Format(_))
+        ));
+    }
+}

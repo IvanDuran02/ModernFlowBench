@@ -345,6 +345,22 @@ pub fn boot_ms() -> i64 {
     t.tv_sec * 1000 + t.tv_nsec / 1_000_000
 }
 
+/// The coordinator checks its own limits under the dispatch lock, then
+/// monitors only the provider wait, outside the lock and both journals.
+pub(crate) trait CallMonitor {
+    fn allowed(&self) -> bool;
+    fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T;
+}
+
+impl CallMonitor for () {
+    fn allowed(&self) -> bool {
+        true
+    }
+    fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
+        reply()
+    }
+}
+
 /// Share one broker across controllers. The private local directory is
 /// provisioned by the trusted coordinator and never mounted into a job.
 pub struct Broker(Mutex<State>);
@@ -468,7 +484,7 @@ impl Broker {
     /// The only send path. Commit the full intent before the fake service
     /// observes a request. Never retry the send from a receipt or on resume.
     pub fn infer(&self, lease: &Lease, request: Request, response: Simulated) -> Result<Charge> {
-        self.infer_while(lease, request, response, &|| true)
+        self.infer_while(lease, request, response, &())
     }
     /// The same for a controller with limits of its own. They are checked after
     /// everything that can take time, right before the request is sent.
@@ -477,7 +493,7 @@ impl Broker {
         lease: &Lease,
         request: Request,
         response: Simulated,
-        allowed: &dyn Fn() -> bool,
+        monitor: &impl CallMonitor,
     ) -> Result<Charge> {
         let mut s = self.state()?;
         if Some(lease.login) != s.login {
@@ -495,7 +511,9 @@ impl Broker {
             s.time = Some(now);
         }
         let valid = s.check(lease.terms, request.request_cap);
-        if let Err(error) = valid.and_then(|()| allowed().then_some(()).ok_or(Error::Expired)) {
+        if let Err(error) =
+            valid.and_then(|()| monitor.allowed().then_some(()).ok_or(Error::Expired))
+        {
             s.store.record(Receipt {
                 operation: op,
                 route: request.scope.route,
@@ -506,7 +524,7 @@ impl Broker {
         }
         let call = s.provider.accept(request);
         drop(s);
-        let result = call.reply(response);
+        let result = monitor.during_reply(|| call.reply(response));
 
         // Settle against the original operation before checking whether
         // its caller still has permission to use the answer.

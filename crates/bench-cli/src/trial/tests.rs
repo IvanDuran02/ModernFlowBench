@@ -881,6 +881,40 @@ fn pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation(
 }
 
 #[test]
+fn a_slow_broker_reply_counts_towards_the_deadline() {
+    let plan = hasty();
+    for expected in [End::Timeout, End::Cancelled] {
+        let account = Account::new(1, 1);
+        let cancel = never();
+        let trial = broker::tests::concurrent::while_pending(
+            &account.broker,
+            || {
+                let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
+                let mut runner = fake.create_for(&plan, &account).unwrap();
+                let turn = runner.turn().unwrap().unwrap();
+                let mut script = |_: &str| (demand(), "text".to_owned());
+                let approval = account.inference(&turn, &mut script).unwrap();
+                runner.run(turn, Some(approval), &cancel).unwrap()
+            },
+            || match expected {
+                End::Timeout => sleep(Duration::from_secs(2)),
+                _ => cancel.store(true, Ordering::Relaxed),
+            },
+        );
+        let report = trial.report();
+        assert_eq!(report.end, expected, "{:?}", report.detail);
+        if expected == End::Timeout {
+            assert!(report.duration_ms.unwrap() >= 2_000);
+        }
+        assert_eq!(account.broker.calls(), Ok(1));
+        assert_eq!(
+            account.broker.journal(None).unwrap()[0].status,
+            Status::Settled(broker::Charge::Included(1))
+        );
+    }
+}
+
+#[test]
 fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
     let plan = hasty();
     // Silence, a flood of allowed messages, and an answer that is too late.
@@ -1101,7 +1135,7 @@ fn a_pause_is_not_the_time_of_a_provider() {
     let account = Account::new(1, 1);
     let mut runner = fake.create_for(&plan, &account).unwrap();
     let turn = runner.turn().unwrap().unwrap();
-    let mut paused = |_: &str| {
+    let stop = || {
         let process = std::process::id();
         let wake = format!("sleep 1.3; kill -CONT {process}");
         let mut waker = std::process::Command::new("/bin/sh");
@@ -1109,6 +1143,9 @@ fn a_pause_is_not_the_time_of_a_provider() {
         let signal = rustix::process::Signal::STOP;
         rustix::process::kill_process(rustix::process::getpid(), signal).unwrap();
         waker.wait().unwrap();
+    };
+    let mut paused = |_: &str| {
+        stop();
         (demand(), "text".to_owned())
     };
     let inference = account.inference(&turn, &mut paused).unwrap();
@@ -1119,6 +1156,24 @@ fn a_pause_is_not_the_time_of_a_provider() {
         (End::Interrupted, Some("nobody listened for a while"))
     );
     assert_eq!(account.broker.calls(), Ok(0));
+
+    // Now stop the coordinator after the handoff, during the broker's wait.
+    let trial = broker::tests::concurrent::while_pending(
+        &account.broker,
+        || {
+            let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
+            let mut runner = fake.create_for(&plan, &account).unwrap();
+            run_asking(&mut runner, &account).unwrap()
+        },
+        stop,
+    );
+    let report = trial.report();
+    assert_eq!(report.end, End::Interrupted);
+    assert_eq!(
+        report.detail.as_deref(),
+        Some("nobody listened for a while")
+    );
+    assert_eq!(account.broker.calls(), Ok(1));
 }
 
 /// Somebody else uses this journal for more than a second, and may leave one

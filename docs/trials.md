@@ -93,7 +93,9 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 
 The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
 
-The script of the provider runs to its end before the coordinator notices that. Until then the worker can go on, for at most about one minute after the deadline, but nothing that it does then counts. Live providers need a way to be interrupted, which belongs to M2.6b.
+The trial clock runs while the script prepares a simulated response and again while the broker waits for the provider. The second wait starts after handoff, once the broker has released its lock. It ends when the reply returns, before the broker takes the lock to record the receipt. The coordinator keeps checking the clock during both waits so a slow provider alone never counts as a pause.
+
+Other trials can cancel or time out during either wait. This trial checks its own cancellation and deadline when each wait ends, before passing anything on. The worker can go on for at most about one minute after the deadline, but nothing it does then counts. Interrupting the provider itself is still open for M3.4.
 
 ## When something is refused
 

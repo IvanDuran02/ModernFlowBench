@@ -1,0 +1,20 @@
+[
+  {
+    "record": {
+      "format": "frozen-stage-1",
+      "id": "suite_0000000000000000000000000000000a",
+      "suite_id": "suite_0000000000000000000000000000000a",
+      "object_digest": "f5f23bb08bc9f75146d034abd7aa8e437cbe1eef413e457b17faff7d2879512f"
+    },
+    "digest": "fa10b425c9707c0ed6e436520c0f41037faafcb3fc48e842b1197eca6cb2ecf5"
+  },
+  {
+    "record": {
+      "format": "frozen-stage-1",
+      "id": "plan_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "suite_id": "suite_0000000000000000000000000000000a",
+      "object_digest": "1a8609fe0c530003fc3f048599a690d33b26255bca74dfbab6a5f67f8e3c0311"
+    },
+    "digest": "57e026ac4e0cab47c566816571b33503a2c9443571f2dcd04117a2881696ff6f"
+  }
+]

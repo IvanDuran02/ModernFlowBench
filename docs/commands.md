@@ -38,3 +38,34 @@ See the [schema](../crates/bench-cli/src/stages/schema.json) and
 [example](../crates/bench-cli/src/stages/example.json). The
 [independent check](../scripts/check-stages.py) uses a synthetic manifest
 fragment to test the byte calculation. It does not build a project.
+
+## Frozen suite and plan records
+
+All plans for a suite share its [private store](suite.md) under the suite
+ID. Each distinct project file or evidence blob takes one row there. An
+index named `stage_<id>.json` next to the store links a suite or plan ID to
+the digest needed for replay. The file uses the same lock, permissions,
+size limit, checksum and publication steps as the discovery record. The
+lookup holds the lock through replay. Only stage IDs can leave the store
+in a command result.
+
+| Field | Meaning |
+| --- | --- |
+| `record.format` | Exactly `frozen-stage-1`. |
+| `record.id` | `suite_` or `plan_` and 32 lowercase hexadecimal digits. Matches the lookup ID and the ID in the replayed object. |
+| `record.suite_id` | The suite's own ID, also present in every plan made from it. |
+| `record.object_digest` | Lowercase SHA-256 of the complete stored suite or plan record. |
+| `digest` | SHA-256 of `record` as above. |
+
+The controller commits the objects before publishing the index. A missing
+index never selects a store by guesswork. Repeating a save with the same
+object checks that all its data are still readable. A different object with
+that ID is refused. When reading or saving a plan, the controller also
+checks its suite digest against the registered suite. A plan by itself
+cannot authorize a build or a provider call.
+
+An older suite store stays readable by digest. Registration needs the
+checked suite or plan. No object or manifest is rewritten. See the
+[schema](../crates/bench-cli/src/stages/frozen.schema.json) and
+[two examples](../crates/bench-cli/src/stages/frozen.example.json) from
+the one-round synthetic Parcel plan.

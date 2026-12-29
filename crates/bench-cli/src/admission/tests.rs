@@ -68,12 +68,52 @@ fn waiting(a: &Controller, id: Id) {
     a.prepare(id, JOB).unwrap();
     group(&a.dir, "one/cgroup.events", "populated 1");
 }
+
+// Publish the peer's file credit just after the first refusal at each
+// launch step. A retry must take a new measurement to see it.
+thread_local! {
+    static WRITING: Cell<Option<(std::rc::Rc<Controller>, Id)>> = const { Cell::new(None) };
+}
+
 pub(crate) fn waiting_trial() -> (Scratch, Controller, Id) {
-    let dir = setup();
+    let dir = files();
+    let mut p = policy();
+    p.ceilings = all(160);
+    initialize(&dir.0, &p, &fake(&dir.0)).unwrap();
+    group(&dir.0, "memory.max", "175"); // claims of 100 + 3 × 20 and a margin of 15
     let owner = open(&dir.0);
+    let peer = std::rc::Rc::new(open(&dir.0));
+    for n in 2..=4 {
+        let mut c = memory_job(&dir.0, n);
+        c.limits.ram_bytes = 20;
+        peer.reserve(&c).unwrap();
+        peer.prepare(c.attempt, &format!("{PARENT}/peer-{n}"))
+            .unwrap();
+        for (file, value) in [
+            ("cgroup.events", "populated 1"),
+            ("memory.stat", "active_anon 0\ninactive_anon 0"),
+            ("pids.current", "1"),
+        ] {
+            group(&dir.0, &format!("peer-{n}/{file}"), value);
+        }
+    }
+    let copying = |n, used| {
+        group(&dir.0, "memory.current", used);
+        assert!(
+            WRITING
+                .replace(Some((peer.clone(), Id::of(&[n]))))
+                .is_none()
+        );
+    };
     let c = claim(&dir.0, 1, 100);
-    owner.reserve(&c).unwrap();
-    waiting(&owner, c.attempt);
+    copying(2, "10");
+    owner.reserve_job(&c).unwrap();
+    copying(3, "20");
+    owner.prepare_job(c.attempt, JOB).unwrap();
+    group(&dir.0, "one/cgroup.events", "populated 1");
+    // At start another 10 is still being written and the launcher must
+    // record its own 40 before checking the remaining capacity.
+    copying(4, "70");
     (dir, owner, c.attempt)
 }
 fn all(n: u64) -> Limits {
@@ -549,6 +589,12 @@ pub fn during_measure(owner: &Controller) {
     }
 }
 pub fn interrupt(step: &str, after: bool) {
+    if after
+        && step == "pressure"
+        && let Some((peer, id)) = WRITING.take()
+    {
+        peer.record_files(id, 10, 10).unwrap();
+    }
     // All four databases must be staged before anyone can publish.
     if step == "create"
         && !after

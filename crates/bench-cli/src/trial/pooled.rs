@@ -190,7 +190,7 @@ impl Host for Pooled {
         let slot = slot.as_ref().ok_or(Error::Stale)?;
         let (owner, id) = (&slot.owner, slot.attempt);
         let pin = fresh(|| owner.stage_input(id, &id.0))?;
-        fresh(|| owner.prepare(id, &slot.group))?;
+        owner.prepare_job(id, &slot.group)?;
         let (room, worker, bytes) = Systemd::launch(spec, Some((pin, &slot.group)))?;
         start(owner, id, spec, worker, bytes)?;
         Ok(room)

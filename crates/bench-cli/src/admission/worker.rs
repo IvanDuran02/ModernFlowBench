@@ -324,6 +324,10 @@ impl Controller {
         }
     }
 
+    pub(crate) fn prepare_job(&self, attempt: Id, job: &str) -> Result<Levels> {
+        fresh(|| self.prepare(attempt, job))
+    }
+
     /// Run in separate controllers to exercise concurrent jobs. An attempt
     /// can be used once, including after a lost connection to its worker.
     pub fn run_fixture(
@@ -368,7 +372,7 @@ impl Controller {
             let name = format!("mfb-probe-{}.scope", Id::of(&random()?).hex());
             let job = format!("{}/{}", self.parent, name);
             let path = self.computer.groups()?.join(&job[1..]);
-            let prepared = fresh(|| self.prepare(attempt, &job))?;
+            let prepared = self.prepare_job(attempt, &job)?;
             point("spawn", false);
             let mut room = Scope::launch(&name, input, mode, bytes)?;
             point("spawn", true);

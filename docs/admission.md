@@ -44,7 +44,7 @@ For example, with a 256 MiB claim and an 80 MiB group limit, an arm that uses 15
 
 The worker’s memory limit covers files it creates, including [generated output omitted from the edit](trials.md#what-counts-as-the-edit). Capture counts logical lengths after the worker stops. Those counts never change the initial file credit. The pool gives no credit for the kernel memory used by directory entries in the starting project or generated output.
 
-Allow about 100 MiB of extra room per 100,000 short names across concurrent trials, based on the [Arch Linux measurement in #48](https://github.com/IvanDuran02/ModernFlowBench/issues/48), and measure again for longer names or other kernels. A memory refusal before the lease limits how many trials can run at once but leaves the cell free and changes no result or grade.
+Allow about 112 MiB of extra room per 100,000 short names across concurrent trials. In [Arch Linux tests](https://github.com/IvanDuran02/ModernFlowBench/issues/48), 100 MiB sometimes fell short. Measure again for longer names or other kernels. A memory refusal before the lease limits how many trials can run at once but leaves the cell free and changes no result or grade.
 
 ## Pressure and recovery
 
@@ -57,6 +57,8 @@ Separately, shared admission checks the share of each ceiling the computer can n
 | SuppressDiagnostics | At least 80% missing | Below 70% |
 | Pause | At least 90% missing | Below 80% |
 | Emergency | Availability below emergency space | Below 90% missing |
+
+A measurement while a peer copies files can push missing RAM to 90%. If the file credit later brings it back to 80–89%, the pause stays in effect until it falls below 80%. This can [delay a new claim](https://github.com/IvanDuran02/ModernFlowBench/issues/48) even after the files fit.
 
 A falling level can still leave a lower restriction in force. Pause blocks new claims needing that resource. Emergency blocks reserve, prepare and start. Capacity refusals still commit pressure changes. `order()` reconciles and lists active attempts for possible cancellation. Fenced or expired attempts come first. Within each class the newest reservation comes first. Both built-in runners withhold every new handoff in emergency. In an emergency, a running coordinator reconciles lost jobs and samples again. It checks the order in the same transaction as that second reading and interrupts its job only if it heads the list. Lost jobs remain charged until proven stopped. The policy alone cannot kill other controllers’ processes.
 

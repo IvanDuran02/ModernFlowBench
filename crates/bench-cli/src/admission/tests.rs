@@ -423,8 +423,64 @@ fn start_rechecks_headroom_and_requires_disjoint_populated_groups() {
 }
 
 thread_local! {
+    static DELAY: Cell<Option<(bool, i64)>> = const { Cell::new(None) };
     static HOOK: Cell<Option<fn(&Controller)>> = const { Cell::new(None) };
 }
+pub fn delay(owner: &Controller, after: bool) {
+    if let Some((phase, now)) = DELAY.get()
+        && phase == after
+    {
+        DELAY.take();
+        owner.clock.override_ms.set(Some(now));
+    }
+}
+
+#[test]
+fn a_delayed_commit_cannot_authorize_work() {
+    for after in [false, true] {
+        let dir = setup();
+        let a = open(&dir.0);
+        let c = claim(&dir.0, 1, 10);
+        DELAY.set(Some((after, 100)));
+        let expected = if after { Error::Interrupted } else { Expired };
+        assert_eq!(a.reserve(&c), Err(expected));
+        assert_eq!(a.order().unwrap().len(), usize::from(after));
+        let mut next = claim(&dir.0, 2, 10);
+        next.deadline_boot_ms = 200;
+        a.reserve(&next).unwrap();
+        DELAY.set(Some((after, 200)));
+        assert_eq!(a.renew(next.attempt, 300), Err(expected));
+        assert_eq!(a.renew(next.attempt, 400), Err(expected));
+        a.release(next.attempt).unwrap();
+        next.attempt = Id::of(&[3]);
+        next.deadline_boot_ms = 10000;
+        a.reserve(&next).unwrap();
+        waiting(&a, next.attempt);
+        DELAY.set(Some((after, 1201)));
+        let error = if after { Error::Interrupted } else { Busy };
+        assert_eq!(a.start(next.attempt), Err(error));
+        if after {
+            assert_eq!(a.start(next.attempt), Err(Duplicate));
+        } else {
+            a.start(next.attempt).unwrap();
+        }
+    }
+}
+
+#[test]
+fn repeated_emergencies_invalidate_older_readings() {
+    let dir = setup();
+    let a = open(&dir.0);
+    let mut b = open(&dir.0);
+    b.computer.disk = Some((5, 1000));
+    assert_eq!(b.pressure().unwrap()[3].1, Pressure::Emergency);
+    let mut db = a.db().unwrap();
+    let earlier = a.measure(&db).unwrap();
+    assert_eq!(b.pressure().unwrap()[3].1, Pressure::Emergency);
+    let tx = a.begin(&mut db).unwrap();
+    assert_eq!(earlier.assess(&tx, 20, Some(all(5)), false), Err(Busy));
+}
+
 pub fn during_measure(owner: &Controller) {
     if let Some(hook) = HOOK.take() {
         hook(owner)

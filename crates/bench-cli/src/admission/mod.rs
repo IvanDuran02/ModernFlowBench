@@ -14,7 +14,8 @@ use rusqlite::{
 };
 use rustix::fs::{self as linux, AtFlags, CWD, Mode, OFlags, RenameFlags};
 use std::{
-    collections::HashMap,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -38,6 +39,7 @@ pub enum Error {
     Group,
     Lost,
     Expired,
+    Interrupted,
     Duplicate,
     Ownership,
     Running,
@@ -185,6 +187,7 @@ pub struct Controller {
     boot: String,
     id: String,
     clock: Clock,
+    interrupted: RefCell<HashSet<[u8; 32]>>,
     _lock: DirectoryLock,
 }
 
@@ -260,6 +263,7 @@ impl Controller {
             boot,
             id,
             clock: Clock::default(),
+            interrupted: RefCell::default(),
             _lock: lock,
         };
         owner.recover(&mut db)?;
@@ -417,7 +421,7 @@ impl Controller {
             return Err(Error::Expired);
         }
         tx.execute("INSERT INTO term VALUES(?,?)", (attempt.0, deadline))?;
-        commit(tx, "renew")
+        self.checked_commit(tx, "renew", Some((attempt, old)), None)
     }
 
     pub fn release(&self, attempt: Id) -> Result<()> {
@@ -499,7 +503,7 @@ impl Controller {
         let reading = self.measure(&db)?;
         let tx = self.begin(&mut db)?;
         let levels = reading.assess(&tx, self.clock.now(), None, false)?.0;
-        commit(tx, "pressure")?;
+        self.checked_commit(tx, "pressure", None, Some(&reading))?;
         Ok(levels)
     }
 
@@ -537,7 +541,7 @@ impl Controller {
         }
         let (levels, refusal) = reading.assess(&tx, now, Some(l), false)?;
         if let Some(error) = refusal {
-            commit(tx, "pressure")?;
+            self.checked_commit(tx, "pressure", None, Some(&reading))?;
             return Err(error);
         }
         tx.execute(
@@ -555,7 +559,12 @@ impl Controller {
             ],
         )?;
         tx.execute("INSERT INTO term VALUES(?,?)", (id, claim.deadline_boot_ms))?;
-        commit(tx, "reserve")?;
+        self.checked_commit(
+            tx,
+            "reserve",
+            Some((claim.attempt, claim.deadline_boot_ms)),
+            Some(&reading),
+        )?;
         Ok(levels)
     }
 
@@ -623,24 +632,68 @@ impl Controller {
         }
         let (levels, refusal) = reading.assess(&tx, now, Some(l), true)?;
         if let Some(error) = refusal {
-            commit(tx, "pressure")?;
+            self.checked_commit(tx, "pressure", None, Some(&reading))?;
             return Err(error);
         }
-        if let Some(job) = prepare {
+        let step = if let Some(job) = prepare {
             tx.execute("INSERT INTO start VALUES(?,?)", (attempt.0, job))?;
-            commit(tx, "prepare")?;
+            "prepare"
         } else {
             tx.execute("INSERT INTO ready VALUES(?)", [attempt.0])?;
-            commit(tx, "start")?;
-        }
-        if self.clock.now() >= deadline {
-            return Err(Error::Expired);
-        }
+            "start"
+        };
+        self.checked_commit(tx, step, Some((attempt, deadline)), Some(&reading))?;
         Ok(levels)
+    }
+
+    // A pause can span SQLite's final lock acquisition or the sync itself.
+    // Only this controller can ever act on a committed term or authorization.
+    fn checked_commit(
+        &self,
+        tx: Transaction<'_>,
+        step: &str,
+        lease: Option<(Id, i64)>,
+        reading: Option<&Reading>,
+    ) -> Result<()> {
+        let check = || {
+            let now = self.clock.now();
+            if let Some((id, deadline)) = lease {
+                if self.interrupted.borrow().contains(&id.0) {
+                    return Err(Error::Interrupted);
+                }
+                if now >= deadline {
+                    return Err(Error::Expired);
+                }
+            }
+            if reading.is_some_and(|r| r.stale(now)) {
+                return Err(Error::Busy);
+            }
+            Ok(())
+        };
+        point(step, false);
+        #[cfg(test)]
+        tests::delay(self, false);
+        check()?;
+        tx.commit()?;
+        point(step, true);
+        #[cfg(test)]
+        tests::delay(self, true);
+        check().map_err(|error| {
+            if let Some((id, _)) = lease {
+                self.interrupted.borrow_mut().insert(id.0);
+                Error::Interrupted
+            } else {
+                error
+            }
+        })
     }
 }
 
 impl Reading {
+    fn stale(&self, now: i64) -> bool {
+        now < self.at || now - self.at > 1000
+    }
+
     // A new lease since measurement gets no usage credit. A released lease
     // disappears from both sums. Never credit a reused group name.
     fn assess(
@@ -651,7 +704,7 @@ impl Reading {
         starting: bool,
     ) -> Result<(Levels, Option<Error>)> {
         // An older observation must never clear a newer emergency.
-        if now < self.at || now - self.at > 1000 || revision(tx)? != self.revision {
+        if self.stale(now) || revision(tx)? != self.revision {
             return Err(Error::Busy);
         }
         let mut held = [0u64; 5];
@@ -695,7 +748,7 @@ impl Reading {
                 Pressure::Normal
             };
             levels[i].1 = level;
-            if old != level as u8 {
+            if old != level as u8 || level != Pressure::Normal {
                 tx.execute(
                     "UPDATE pressure SET level=?,revision=revision+1 WHERE resource=?",
                     (level as u8, i),

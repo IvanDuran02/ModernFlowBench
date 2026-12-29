@@ -17,6 +17,16 @@ WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
 CASES = [
+    ("cli", "admission/mod.rs", " || level != Pressure::Normal", "",
+     "repeated_emergencies_invalidate_older_readings"),
+    ("cli", "admission/mod.rs", "        check()?;", "",
+     "a_delayed_commit_cannot_authorize_work"),
+    ("cli", "admission/mod.rs", "check().map_err(|error|", "Ok(()).map_err(|error|",
+     "a_delayed_commit_cannot_authorize_work"),
+    ("cli", "admission/mod.rs", "self.interrupted.borrow().contains(&id.0)", "false",
+     "a_delayed_commit_cannot_authorize_work"),
+    ("cli", "admission/mod.rs", "Some((attempt, old))", "Some((attempt, deadline))",
+     "a_delayed_commit_cannot_authorize_work"),
     ("cli", "admission/mod.rs", ".min(self.total.fields()[i].1)", "",
      "waiting_usage_cannot_inflate_capacity_or_hide_an_emergency"),
     ("cli", "admission/mod.rs", "supply.saturating_sub(margin)", "free.saturating_sub(margin)",

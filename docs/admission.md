@@ -15,7 +15,7 @@ Use one user, one stable machine ID, one host cgroup v2 hierarchy, one parent gr
 
 ## What fits
 
-[Measurements](../crates/bench-cli/src/admission/computer.rs) precede the immediate SQLite transaction. A reading over one second old or superseded by a pressure transition needs a retry. For every resource, use the lowest applicable host and ancestor limit, including the parent. An unlisted controller adds no limit at that level. A listed controller must supply its values. The kernel value `max` removes that bound.
+[Measurements](../crates/bench-cli/src/admission/computer.rs) precede the immediate SQLite transaction. A reading over one second old or superseded by a pressure transition or a repeated adverse reading needs a retry. Check freshness and the deadline on both sides of a commit. A delayed commit can leave a record without granting authority. The sole owner then blocks further use of that attempt, except for cleanup. For every resource, use the lowest applicable host and ancestor limit, including the parent. An unlisted controller adds no limit at that level. A listed controller must supply its values. The kernel value `max` removes that bound.
 
 - CPU uses online processors, effective CPU sets and quota divided by period, rounded down to millicores.
 - RAM uses `MemAvailable` and the lower of `memory.high` and `memory.max`, less current usage excluding inactive file pages.
@@ -60,6 +60,7 @@ These proofs cover the job under the caller contract. They do not show that pers
 | Group | Check the parent, population and overlap with active groups. |
 | Lost | Stop using this handle. Open a new controller and reconcile. |
 | Expired | Check the boot clock and deadline bounds. Clean up expired work before another attempt. |
+| Interrupted | The commit finished late. Withhold work, stop the group and release the claim. Use a new attempt. |
 | Duplicate | Inspect the prior reservation or start. Never replay its task. |
 | Ownership | Use the original live controller and an active attempt. |
 | Running | Stop the entire group or restore visibility and retry release. |
@@ -76,7 +77,7 @@ The [base schema](../crates/bench-cli/src/admission/v1.sql) and [second revision
 | --- | --- |
 | pool | singleton 1, machine SHA-256 hex of the 32 lowercase machine ID digits, parent group path |
 | policy | resource 0 CPU millicores, 1 RAM bytes, 2 task count, 3 scratch bytes, 4 inode count. ceiling, emergency and growth use that unit |
-| pressure | resource as above, level 0 normal, 1 suppress diagnostics, 2 pause, 3 emergency. revision counts transitions |
+| pressure | resource as above, level 0 normal, 1 suppress diagnostics, 2 pause, 3 emergency. revision counts transitions and repeated adverse readings |
 | lease | number in reservation order, attempt as 32 bytes, controller as SHA-256 hex of a random nonce, boot as SHA-256 hex of the boot UUID text. cpu, ram, processes, scratch and files use policy units in order |
 | term | attempt, deadline in boot milliseconds. The largest deadline applies |
 | start | attempt, unique job group path bound before allocation |

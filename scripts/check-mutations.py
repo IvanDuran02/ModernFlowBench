@@ -494,6 +494,8 @@ CASES = [
     ("cli", "trial/mod.rs", "run: self.run.digest().to_owned(),", "run: String::new(),", "a_journal_belongs_to_one_run"),
     ("cli", "trial/mod.rs", "let valid = inference.broker.validate_lease(lease, cap);",
      "let _ = (lease, cap); let valid: broker::Result<()> = Ok(());", "an_approval_has_to_be_valid_at_the_start"),
+    ("cli", "broker/mod.rs", "        s.store.unused(lease)\n",
+     "        Ok(())\n", "an_approval_has_to_be_valid_at_the_start"),
     ("cli", "broker/mod.rs", "if cap > lease.terms.allowance {",
      "if false {", "an_approval_has_to_be_valid_at_the_start"),
     ("cli", "broker/ledger.rs", "id.is_some()", "false", "an_approval_that_does_not_end_is_reported"),

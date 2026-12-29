@@ -339,7 +339,7 @@ impl<'p> Runner<'p> {
                 return Err(Error::Scope);
             }
             let (lease, cap) = (&inference.lease, inference.request_cap);
-            let valid = inference.broker.validate_lease(lease, cap);
+            let valid = inference.broker.validate_new_lease(lease, cap);
             valid.map_err(|error| match error {
                 broker::Error::Storage => Error::Storage,
                 _ => Error::Scope,

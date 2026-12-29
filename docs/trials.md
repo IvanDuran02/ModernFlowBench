@@ -101,7 +101,7 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 | `Stuck` | Look at the named service with `systemctl --user status`. End it, then open the run again. |
 | `Unrevoked` | The broker could not end the approval, or has never issued it. Check that it is the right broker, and check its folder and disk. The approval still ends when it expires, when the user signs out of the broker, or when the broker is closed and opened again. The last two end every other approval as well. Until then its allowance is not free. The trial is recorded, unless this contains another error. |
 | `Stale` | Another attempt took this place, or the turn belongs to another run. Ask for a new turn. |
-| `Scope` | The approval belongs to another attempt, plan, worker or broker, has ended or is paused, or the route costs money. Or one request may use more than was approved, or more than the provider can enforce. Approve the scope of this turn, with enough for one request. |
+| `Scope` | The approval belongs to another attempt, plan, worker or broker, has ended or is paused, or the route costs money. Or it was already used for a request, or one request may use more than was approved or than the provider can enforce. Approve the scope of this turn, with enough for one request. |
 
 ## Private formats
 

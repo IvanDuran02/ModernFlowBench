@@ -1087,6 +1087,23 @@ fn an_approval_has_to_be_valid_at_the_start() {
         let refused = runner.run(turn, Some(inference), &never()).err();
         assert_eq!(refused, Some(Error::Scope), "{cap}");
     }
+
+    // Nor may an earlier request take a part of it, or be missing here.
+    for earlier in [demand(), Simulated::Lost { units: 1 }] {
+        let account = Account::new(2, 2);
+        let turn = runner.turn().unwrap().unwrap();
+        let mut inference = account.inference(&turn, &mut script).unwrap();
+        inference.request_cap = 1;
+        let request = Request {
+            scope: inference.lease.scope(),
+            request: id(9),
+            request_cap: 1,
+        };
+        let _ = account.broker.infer(&inference.lease, request, earlier);
+        assert_eq!(account.broker.calls(), Ok(1));
+        let refused = runner.run(turn, Some(inference), &never()).err();
+        assert_eq!(refused, Some(Error::Scope));
+    }
     assert_eq!(fake.events(), Vec::<String>::new());
     assert!(runner.receipts().unwrap().is_empty());
 }

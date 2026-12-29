@@ -130,6 +130,15 @@ impl Store {
         Ok(())
     }
 
+    /// Fails if a request was sent with this lease, or could have been.
+    pub(super) fn unused(&self, lease: &Lease) -> Result<()> {
+        let mut request = self.db.prepare("SELECT 1 FROM dispatch WHERE lease_id=?")?;
+        if request.exists([lease.id.hex()])? {
+            return Err(Error::Duplicate);
+        }
+        Ok(())
+    }
+
     pub(super) fn reserve(&mut self, t: Terms, now: i64, login: Id) -> Result<Lease> {
         if t.allowance <= 0 || t.max_calls <= 0 || t.plan_limit <= 0 || t.account_limit <= 0 {
             return Err(Error::Unenforceable);

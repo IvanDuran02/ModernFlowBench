@@ -16,6 +16,7 @@
       {"start_ms":190000, "end_ms":250000, "steps":[["cargo","test","parcel"]], "cwd":"/work", "status":"passed", "start_state":2, "end_state":2},
       {"start_ms":260000, "end_ms":320000, "steps":[["cargo","test","parcel"]], "cwd":"/work", "status":"passed", "start_state":2, "end_state":2}
     ], "final_state":2},
+    "activity_digest": "2adcc7d6e38c46716f49302ac63878e5f99defa4fc9f1f7a5de739820267cd27",
     "expected": {"between_calls_ms":{"value":195000,"reason":null},
       "split":{"value":{"paused_ms":0,"checks_ms":180000,"mixed_ms":0,"other_tools_ms":15000,"model_ms":145000,"idle_ms":0,"unknown_ms":0},"reason":null},
       "checks":{"value":{"passed":2,"failed":1,"unfinished":0,"unrecognized_ms":0,
@@ -36,6 +37,7 @@
       {"start_ms":30, "end_ms":55, "steps":[["cargo","build"]], "cwd":"/work", "status":"failed", "start_state":1, "end_state":1},
       {"start_ms":75, "end_ms":90, "steps":[["custom-command"]], "cwd":"/work", "status":"passed", "start_state":null, "end_state":null}
     ], "final_state":1},
+    "activity_digest": "bb9a1ad035af74bd3f4d5eaeaca1d5b0f0324375daba00523ad561a57ddc0953",
     "expected": {"between_calls_ms":{"value":20,"reason":null},
       "split":{"value":{"paused_ms":10,"checks_ms":25,"mixed_ms":15,"other_tools_ms":5,"model_ms":15,"idle_ms":15,"unknown_ms":15},"reason":null},
       "checks":{"value":{"passed":1,"failed":1,"unfinished":0,"unrecognized_ms":15,
@@ -53,6 +55,7 @@
       {"start_ms":10, "end_ms":30, "steps":[["go","test"]], "cwd":"/src", "status":"passed", "start_state":1, "end_state":2},
       {"start_ms":50, "end_ms":null, "steps":[["go","test"]], "cwd":"/src", "status":"running", "start_state":3, "end_state":null}
     ], "final_state":null},
+    "activity_digest": "43c290c5301665097cc1ba4004e6df7adbdd75dbb1af1742e6f314775926b1f8",
     "expected": {"between_calls_ms":{"value":0,"reason":null},
       "split":{"value":{"paused_ms":10,"checks_ms":50,"mixed_ms":0,"other_tools_ms":0,"model_ms":0,"idle_ms":30,"unknown_ms":0},"reason":null},
       "checks":{"value":{"passed":1,"failed":0,"unfinished":1,"unrecognized_ms":0,
@@ -66,6 +69,7 @@
       "cpu_ms": {"value":null,"reason":"unavailable"}, "peak_memory_bytes":{"value":null,"reason":"unavailable"}
     }, "reason": null},
     "report": null,
+    "activity_digest": "bac41415da6d2597aa4820899f19ac570dde48d9fceeb1d552f06c9b2e9f668e",
     "expected": {"between_calls_ms":{"value":0,"reason":null},
       "split":{"value":{"paused_ms":0,"checks_ms":0,"mixed_ms":0,"other_tools_ms":0,"model_ms":0,"idle_ms":0,"unknown_ms":40},"reason":null},
       "checks":{"value":null,"reason":"not_reported"}}
@@ -77,6 +81,7 @@
       "cpu_ms": {"value":10,"reason":null}, "peak_memory_bytes":{"value":200,"reason":null}
     }, "reason": null},
     "report": null,
+    "activity_digest": "f98cf1885a441d1677c3ded1c91428774c2171557b2fa37aab9414e17d61deb4",
     "expected": {"between_calls_ms":{"value":30,"reason":null},
       "split":{"value":{"paused_ms":20,"checks_ms":0,"mixed_ms":0,"other_tools_ms":0,"model_ms":50,"idle_ms":0,"unknown_ms":30},"reason":null},
       "checks":{"value":null,"reason":"not_reported"}}
@@ -88,6 +93,7 @@
       "cpu_ms": {"value":0,"reason":null}, "peak_memory_bytes":{"value":0,"reason":null}
     }, "reason": null},
     "report": {"commands":[], "final_state":null},
+    "activity_digest": "94b827c88eb6e11e0a01a246cdc05a931e87f3abe76a2c7699d4da8b2495b3e9",
     "expected": {"between_calls_ms":{"value":0,"reason":null},
       "split":{"value":{"paused_ms":0,"checks_ms":0,"mixed_ms":0,"other_tools_ms":0,"model_ms":0,"idle_ms":40,"unknown_ms":0},"reason":null},
       "checks":{"value":{"passed":0,"failed":0,"unfinished":0,"unrecognized_ms":0,
@@ -98,6 +104,7 @@
     "name": "coordinator lost",
     "observed": {"value":null,"reason":"coordinator_lost"},
     "report": null,
+    "activity_digest": "cac03e40d12708d328b908bbce0f7560de88311cece9ec9b04d9267dd8723f8d",
     "expected": {"between_calls_ms":{"value":null,"reason":"coordinator_lost"},
       "split":{"value":null,"reason":"coordinator_lost"},"checks":{"value":null,"reason":"coordinator_lost"}}
   }

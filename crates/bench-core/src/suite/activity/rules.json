@@ -1,0 +1,13 @@
+{
+  "format": "activity-rules-1",
+  "checks": [
+    "cargo build", "cargo check", "cargo clippy", "cargo test",
+    "go build", "go test", "go vet", "mypy", "npm run build", "npm run lint",
+    "npm test", "pytest", "python -m pytest", "python -m unittest",
+    "python3 -m pytest", "python3 -m unittest", "ruff check", "tsc"
+  ],
+  "other_tools": [
+    "apply_patch", "cat", "find", "git add", "git commit", "git diff",
+    "git status", "grep", "ls", "rg", "sed"
+  ]
+}

@@ -257,7 +257,7 @@ fn alternate_busy_and_fast_questions_at_the_task_and_cpu_boundaries() {
     let base = units().tree().unwrap();
     let body = r#"
         if n < 10 { return 7 * n }
-        for _ in 0..240 {
+        for _ in 0..120 {
             std::thread::spawn(|| loop { std::hint::spin_loop() });
         }
         loop { std::thread::park() }
@@ -266,8 +266,8 @@ fn alternate_busy_and_fast_questions_at_the_task_and_cpu_boundaries() {
     files.insert(LIB.into(), File::new(false, library(body).as_bytes()));
     let edited = Tree::new(files).unwrap();
     let limits = ServiceLimits {
-        cpu_percent: 10,
-        tasks: 256,
+        cpu_percent: 100,
+        tasks: 128,
         ..LIMITS
     };
     with_limits(

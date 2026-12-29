@@ -92,6 +92,7 @@ fn independent_http_and_sqlite_evidence() {
             end: End::Collected,
             detail: None,
             duration_ms: Some(10),
+            paused_ms: Some(0),
             operations: vec![],
             answer: Some("PASS".into()),
             exit_code: Some(0),

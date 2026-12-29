@@ -19,6 +19,9 @@ fn field<'a>(line: Option<&'a str>, prefix: &str) -> Result<&'a str> {
 
 pub(in crate::prepare) fn packages(proposal: &Proposal) -> Result<Vec<Package>> {
     let record = proposal.review();
+    if record.recipe.services_digest.is_some() {
+        return Err(Error::Unsupported("Cargo archives with Python services"));
+    }
     if record.recipe.packages_digest.is_some() {
         return Err(Error::Unsupported("packages already attached"));
     }

@@ -40,9 +40,9 @@ On pre-provisioned tools both cycles needed zero downloads, manual service start
 | API and database | **Partial.** Rewards uses subprocess HTTP messages and fresh SQLite state. [Two-stack evidence](environment-lab.md) comes from an earlier guest lab. The pinned QEMU package set was missing during the pilot. The guest lab passed again on the merged code afterwards, with the packages from the public Arch archive. Multi-root deployment, toolchain conflicts, occupied ports and stale volumes remain open. |
 | Large workspace | **Partial.** 100,000 files took 1.69 s plain and 1.79 s Git, child high water 52,944 KiB. Signals and entry, byte and time limits left no partial inventory. Output, quotas, orphan cleanup and oversized edits ran separately. A full simulation, interrupted large capture and pressure during verification remain untested together. |
 | Generic executable | **Offline only.** [v1 framing and process tests](adapters.md) check session isolation, bounds and refusal. The v2 worker is scripted. No arbitrary executable route is enabled. |
-| Codex | **Offline only.** The [pinned 0.180.0 binary](roadmap/feasibility.md#account-and-tool-boundary) ran in two namespaces against a loopback fake. Each returned 8 input and 4 output tokens, no authorization header and unknown identity. Live enhanced execution is blocked pending authorized mediation and issuer evidence. |
+| Codex | **Offline only.** The [pinned 0.180.0 binary](roadmap/feasibility.md#account-and-tool-boundary) ran in two namespaces against a loopback fake. Each returned 8 input and 4 output tokens, no authorization header and unknown identity. Live execution still needs approved mediation, verified model and effort, and the [subscription checks](roadmap/providers.md#metering-and-limits). |
 | T3 selection / execution | **Simulated / untested.** Import tests cover challenge expiry, ambiguity and replay. No authenticated live bridge or T3 worker ran. Do not label these results Astra Medium. |
-| Subscription / metered | **Live blocked in M2.** Synthetic rejection, drift, lost replies and reservation tests only. M3.6 connects a [subscription that the user has set up](roadmap/providers.md#metering-and-limits) after a separate approval. API keys need a spending limit and come later. Never substitute an API route. |
+| Subscription / metered | **Live blocked in M2.** Synthetic rejection, drift, lost replies and reservation tests only. M3.6 connects a [subscription that the user has set up](roadmap/providers.md#metering-and-limits) after a separate approval. Per-use billing needs an enforceable spending limit and comes later. Never switch billing routes. |
 | Android | **Untested on device.** Synthetic fencing only. The full Flutter, API, database and emulator failure matrix needs a dedicated runner. |
 
 ## Audit scope and rollback
@@ -59,6 +59,8 @@ Keep privileged labs outside ordinary CI. On a failed check stop the lab, retain
 
 Use a trusted checkout on a dedicated non-root [trial host](trials.md#requirements) with the [compiler prerequisites](grading.md#isolated-verifier), local disk under `/var/tmp` and a reviewed Rust sysroot. Keep heavy checks serial. On the measured host each command ran in a user scope capped at 8 GiB with swap disabled, six Cargo jobs and cached dependencies. Transient systemd services have their own limits. Use an absolute target directory and a trusted temporary directory. Provision the Rust components, cached Cargo dependencies and a local `.venv` with `requirements-dev.txt` before disconnecting.
 
+The debug pilot skips the later [recording cost lab](roadmap/activity.md#recording-cost), which needs a release build.
+
 ```sh
 export CARGO_BUILD_JOBS=6 CARGO_NET_OFFLINE=true PIP_NO_INDEX=1
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
@@ -66,7 +68,7 @@ limited() { systemd-run --user --scope --quiet -p MemoryMax=8G -p MemorySwapMax=
 limited ./setup
 limited python3 -I scripts/lab/pilot-library.py
 limited cargo test --locked -p modernflowbench --lib trial::pilot -- --ignored --nocapture --test-threads=1
-limited cargo test --locked -p modernflowbench --lib -- --ignored --test-threads=1 suite::lab verifier::tests trial::grading trial::lab supervisor::tests::isolated_cold_warm_build
+limited cargo test --locked -p modernflowbench --lib -- --ignored --test-threads=1 --skip trial::lab::activity_cost_at_the_suite_limits suite::lab verifier::tests trial::grading trial::lab supervisor::tests::isolated_cold_warm_build
 limited cargo test --locked -p modernflowbench --lib admission:: -- --include-ignored --test-threads=1 --nocapture
 limited .venv/bin/python -I scripts/check-preflight.py --large "$CARGO_TARGET_DIR/release/bench"
 ```

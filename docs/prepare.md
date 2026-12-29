@@ -2,24 +2,54 @@
 
 [Controller](../crates/bench-cli/src/prepare/mod.rs) · [Record](../crates/bench-core/src/suite/prepared/mod.rs) · [Schema](../crates/bench-core/src/suite/prepared/schema.json) · [Example](../crates/bench-core/src/suite/prepared/example.json) · [Independent check](../scripts/check-prepared.py)
 
-The preparation library builds a synthetic Rust library twice in separate sandboxes. A trusted Rust caller supplies the files and can approve a [local package source](#local-registry-archives). The `prepare` command, importing a [discovery inventory](preflight.md), running services and connecting the record to a [locked suite](suite.md) are still open. No model or harness participates.
+The preparation library builds a synthetic Rust library or a [Python API with SQLite](#python-api-with-sqlite) twice in separate sandboxes. A trusted Rust caller supplies the files and can approve a [local package source](#local-registry-archives). The `prepare` command, importing a [discovery inventory](preflight.md) and connecting the record to a [locked suite](suite.md) are still open. No model or harness participates.
 
-## Review a build
+## Review a Rust build
 
 1. Reserve one dedicated Linux runner with the [sandbox prerequisites](trials.md#requirements), system Python, GCC as the system C compiler and an installed x86-64 Rust toolchain. Locate its trusted absolute sysroot outside the project. The host queries the compiler in `/` with an empty environment to locate support files. Tool discovery never invokes rustup or searches user package caches.
 2. For a crate named `units`, `rust::library(root, "units")` takes the sysroot and returns an editable recipe and the installation. Edit the working directory, argument list and expected output together. On a system where `cc` resolves to `/usr/bin/gcc`, the default runs `/tools/bin/cargo build --frozen --lib --config profile.dev.incremental=false --config 'target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc"' --jobs 1 --target-dir /tmp/out`. Supply the manifest bytes, [tree](suite.md#private-formats), lockfile paths, recipe and installation to `Proposal::new`. Only use synthetic inputs that you control. The caller is responsible for matching the tree to the manifest at this stage.
 3. For registry dependencies, attach the verified archives below. Show the entire `Proposal::review()` privately. Confirm its digest only after checking the inputs, tools, unpinned files, arguments and limits. Give `Proposal::build` that confirmation, a private [suite store](suite.md#reopen-and-recheck) outside the project, and the available [capacity](supervisor.md#from-approval-to-release). A changed recipe needs a fresh confirmation. A decoded record carries no permission.
-4. Each build receives a fresh read-only copy in `/work`, read-only tools, no network and an empty `/tmp` for home and scratch. The host passes the argument list over standard input to a fixed helper inside Bubblewrap. The helper starts the program directly with no input and discards its output. Only a bounded file digest or a failure signal comes back. The two SHA-256 digests must match. A reproducible artifact alone gives no evidence of correctness. The project controls its contents.
+4. Each build receives a fresh read-only copy in `/work`, read-only tools, a private network namespace with only loopback and an empty `/tmp` for home and scratch. The host passes the argument list over standard input to a fixed helper inside Bubblewrap. The helper starts the program directly with no input and discards its output. Only a bounded file digest or a failure signal comes back. The two SHA-256 digests must match. A reproducible artifact alone gives no evidence of correctness. The project controls its contents.
 
 The service checks CPU, memory, swap and task limits before starting Bubblewrap. Outside the sandbox it checks the control group's `pids.events` for denied tasks after the build. The helper can report full scratch space only if it survives to inspect the filesystem and finds no free blocks or inodes at exit. It can miss a transient shortage if the program frees space before exiting. A nonzero exit alone cannot establish that a task should be excluded.
 
 The user service manager stops the whole group after 30 seconds and the client gives up after 35 seconds. The caller holds the slot through teardown and must account separately for staging the source and package copies in the store. This path does not reserve a shared pool or enforce a separate inode quota.
 
+## Python API with SQLite
+
+Use the same dedicated runner and approval process with system Python 3.11+ and SQLite. No packages or Rust toolchain are needed by the application. The [example](../crates/bench-cli/tests/http) has separate API, database and shared library directories.
+
+1. Call [`python::api(&tree)`](../crates/bench-cli/src/prepare/python.rs) for an editable recipe and installation. The default compiles `api/app.py` to checked-hash bytecode at `/tmp/out/app.pyc`. It starts `/usr/bin/python3 -I -S -B /tmp/out/app.pyc` from `/work/api`. For different settings, edit `python::Service::default()`, call its `api(&tree)` method, then supply those settings as `Some(service)` to `Proposal::configured`. For the defaults use `Proposal::new`.
+2. Review both `Proposal::review()` and `Proposal::service()` before confirming the record digest. Keep the service document returned by `Prepared::service()` with the record. An added migration or a change to any SQL file or setting changes the approval.
+3. In each fresh sandbox the [controller](../crates/bench-cli/src/prepare/python/service.py) creates `/tmp/service.sqlite3` and applies each migration in order, then the seed. Plain statements commit automatically. A script can use its own `BEGIN` and `COMMIT`. Finish each transaction in the same file. Incomplete SQL or an open transaction stops startup and the sandbox discards its scratch database. Set `service.migration` to one file or to a folder like `db/migrations`. For a folder, the controller applies direct `.sql` files in bytewise filename order. Use names like `001_create.sql` and `002_index.sql`. It skips the seed and files with other suffixes, and refuses nested folders. The program gets the path through `DATABASE_PATH` and port 8080 through `PORT`. Bind to `127.0.0.1` and run in the foreground. The controller retries `GET /health` until it sees 200. Readiness allows four seconds in total and at most two seconds per attempt, including the response body. Connection failures, timeouts, malformed HTTP and other statuses can be retried within that deadline. It sends SIGKILL to the application and its workers in the private PID namespace, waits briefly for teardown and asks a [separate sandboxed reader](../crates/bench-cli/src/prepare/python/query.py) to count the schema objects. No project database reaches the host.
+
+**Preparation runs only the unchanged project.** The controller reports whether a failure appears to come from the project or the runner to help the user diagnose it. That message never decides a grade. For grading, the M3.3 verifier must compare the candidate with the unchanged project run at the same time, regardless of the helper's label.
+
+For verification, keep the approved service settings and restore the original seed. Call `Service::document` on that tree with the candidate's migrations, including added files. In a shared sandbox the project can see the controller's command line through procfs. Keep hidden queries and expected answers out of the startup document and the arguments of both the application and the controller. Protection from a same-user child inspecting the controller's memory depends on Linux `ptrace_scope` being at least 1. For grading, keep hidden checks in a separate sandbox.
+
+The controller accepts up to 32 ordered requests in one start as `(method, path, headers, body)`. Each has a 1.5 second deadline, a method of 1–16 ASCII letters, a path of up to 1,024 visible ASCII characters starting with `/` and up to 64 KiB of body bytes each way. Every HTTP status is an answer. Standard output and error from the program are discarded.
+
+Pass an empty dictionary or up to 32 headers totaling at most 16 KiB including the colon, space and line ending per pair. Use distinct HTTP field names ignoring case, printable ASCII values and only synthetic credentials. The HTTP client manages `Content-Length` and `Transfer-Encoding`.
+
+After shutdown the caller can supply one read-only SELECT of up to 4,096 UTF-8 bytes. The reader copies the database and any rollback journal or write-ahead log into a private scratch folder. SQLite can undo uncommitted writes and recover committed pages there. Only then does the reader reopen the copy read-only and run the supplied query. Budget scratch space for the copy and recovery alongside the original.
+
+The reader allows ordinary SELECT statements, reads and function calls. Avoid recursive queries and virtual tables such as FTS5. SQLite may need additional permissions for them, and the reader refuses those operations. Check the query first on a known good solution.
+
+On every Python version, the reader refuses a double quote anywhere in the supplied SELECT, even inside text or a comment. It returns `query-quotes` before opening the database. Use square brackets for names such as `[order]`, single quotes for text and `char(34)` for the double quote character itself.
+
+SQLite can interpret a missing `"status"` column as the text `status`. Checking the supplied SELECT prevents this mistake while preserving SQLite's usual interpretation of the project's stored views.
+
+The reader has two seconds including recovery and returns at most 16 rows of 16 columns and 64 KiB of ASCII JSON. Use finite numbers, UTF-8 text or null. SQLite also limits individual values and encoded rows to 64 KiB during execution. Even a query that returns a single number can exceed this limit if it constructs a large string before measuring its length.
+
+- The reader reports a missing, inaccessible or irregular database and recognized corruption as `database`. After recovery, a missing table or column in the supplied SELECT gives `query`, undecodable text or other unrepresentable output gives `query-value`, and excessive data gives a named size, row or column failure.
+- Preparation reports `scratch` for a full volume at service exit or a failed copy with no space left. SQLite can also report a capacity limit when a database reaches its page or automatic ID limit. Space may already be free after a rollback. Treat these limits separately from project answers.
+- A refused operation, missing evidence, other storage errors, an unexpected reader failure or a process that survives cleanup stops the check as a runner fault.
+
 ## Local registry archives
 
 Start with `recipe.packages_digest` empty. Supply one regular `Cargo.lock` in the proposal. The [reader](../crates/bench-cli/src/prepare/rust/lock.rs) accepts the generated Cargo v3 and v4 layout up to 1 MiB and 1,024 distinct crates.io archives. Path packages stay in the source. Git dependencies, other registries, missing checksums and unfamiliar layouts stop the import.
 
-1. Use [`Cache::open`](../crates/bench-cli/src/prepare/cache.rs) with a new private folder outside the project or an existing cache for the same trust scope. Choose `Budget` in archive bytes, archive count and positive idle seconds. For example, 256 MiB, 2,048 archives and 604,800 seconds keep at most a week of idle packages.
+1. Use [`Cache::open`](../crates/bench-cli/src/prepare/cache.rs) with a new or empty private folder outside the project or an existing cache for the same trust scope. Choose `Budget` in archive bytes, archive count and positive idle seconds. For example, 256 MiB, 2,048 archives and 604,800 seconds keep at most a week of idle packages.
 2. Call `Cache::restore` on a fresh proposal. A hit attaches verified copies without any source access. A miss returns `false`. A damaged entry produces an error. Both a miss and a damaged entry require a separate decision to fetch.
 3. For a [local fetch](../crates/bench-cli/src/prepare/packages.rs), pass `Cache::local` an absolute directory containing `name-version.crate` files. This can be the chosen registry folder of an existing Cargo cache. Review `Fetch::review()` privately for the directory, names, versions, sizes and lockfile checksums. Only metadata is read at this point. Confirm `Fetch::digest()` with `Fetch::populate` to read and verify those files, cache the complete set and attach it. Links and special files are refused. The source stays read-only. No package manager or installer runs on the host.
 4. Review the updated build digest separately. Each build receives fresh archives in read-only `/packages`. The [sandbox helper](../crates/bench-cli/src/prepare/rust/vendor.py) copies regular members into a new Cargo directory source in scratch. Both compressed and extracted files are limited to 16 MiB each and 96 MiB in total per set, with at most 20,000 archive members. The helper refuses links, escaping paths and duplicate files. The private database, original registry directory and other archives stay outside the sandbox.
@@ -33,6 +63,8 @@ The key covers the trust scope, platform, recipe, driver, limits, tool pins and 
 The [Rust description](../crates/bench-cli/src/prepare/rust.rs) selects Cargo and rustc, compiler libraries, host target libraries, linker helpers, the system linker, GCC and selected support files. The controller resolves the full `/usr/bin/cc` link chain on the host. The final file must be under `/usr`. The recipe passes that same pinned file to Cargo, so GCC can find its plugin without exposing the system's `/etc/alternatives` directory.
 
 The controller looks for `liblto_plugin.so` in the program directories listed by the selected GCC's `-print-search-dirs`. A copy only in the library search path cannot supply the linker plugin. The plugin only needs to be readable. An ordinary test checks all six support files when `/usr/bin/gcc` is installed.
+
+For Python the isolated system interpreter reports the locations of its SQLite extension, selected standard library modules and loaded SQLite and Python libraries. Tool discovery runs in `/` with an empty environment and reads no project files.
 
 The [launcher](../crates/bench-cli/src/prepare/linux.rs) also uses pinned system tools, the loader and selected runtime libraries. See `tools` for the exact list. All other files under `/usr` remain visible and unpinned, including additional programs, Python modules and shared libraries. The kernel and service manager are trusted.
 
@@ -48,6 +80,8 @@ A second case on Arch Linux compiled a synthetic dependency from a local registr
 
 The build script also checked Cargo's choice of GCC and saw only loopback interfaces. Separate synthetic programs linked the output directory to `/usr/bin`, used up the task allowance and filled the scratch disk. The controller refused the linked output and identified each exhausted resource.
 
+On Arch Linux the API lab built the same bytecode twice. A [separate start](../crates/bench-cli/tests/http/check.py) used two migrations and sent 32 requests, including a 64 KiB JSON body with synthetic headers. The same POST returned 201 then 409. A GET returned 200 with a balance of 17. After the server and a detached worker stopped, the reader saw two committed rows totaling 17 and refused writes. The lab also tested an unanswered first readiness request, responses delayed by 1.2 seconds, incomplete SQL, explicit transactions, a long migration, failed startup, damaged databases and excessive output. A stored view using `state = "active"` returned one row totaling 10 on both the original connection and the private copy. The reader refused double quotes in supplied names, text and comments. After a writer died during a 12 MiB update the reader saw the preceding commit with both journal modes. The bytes of the original database and its companion files stayed unchanged.
+
 ## Private prepared-environment-1
 
 All fields and file names are private. Keep them out of reports. Use the [suite encoding](suite.md#private-formats) and its path rules. `Record::read` requires canonical bytes and a trusted SHA-256. It rejects duplicates, extra or missing fields, other versions and documents over 1 MiB. This is a new sidecar. Earlier suites and plans have none and keep their original digests. No migration runs.
@@ -60,11 +94,27 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 | `recipe.root` | Project-relative working directory. Empty means the project root. |
 | `recipe.argv` | 1 to 128 UTF-8 strings of at most 4,096 bytes each, without NUL. The first names a pinned executable. |
 | `recipe.artifact` | Path below `/tmp/out`. The build must produce a regular file of 1 byte to 16 MiB. The helper refuses links from `out` through the final component. |
-| `recipe.packages_digest`, `recipe.services_digest` | The package pin is null or the [tree digest](suite.md#private-formats) of the verified archive filenames and bytes as ordinary files. The service pin must still be null. |
+| `recipe.packages_digest`, `recipe.services_digest` | The package pin is null or the [tree digest](suite.md#private-formats) of the verified archive filenames and bytes as ordinary files. The service pin is null or the SHA-256 of the [service document](#private-http-sqlite-1). The controller supports one of these inputs at a time. |
 | `tools` | Up to 4,096 absolute paths under `/usr` or `/tools`. Each names `sha256` of the exact contents, positive file size `bytes` and Boolean `executable`. |
 | `unpinned` | `["/usr"]`. The paths in `tools` are exceptions. |
 | `driver_digest` | SHA-256 of the launch and preparation code, helpers and limits. |
 | `limits` | `memory_bytes` 536870912 including scratch, no swap, `scratch_bytes` 268435456, `tasks` 48 processes and threads, `cpu_percent` 100 for one core and `timeout_seconds` 30 per build. |
+
+## Private http-sqlite-1
+
+[Schema](../crates/bench-cli/src/prepare/python/schema.json) · [Example](../crates/bench-cli/src/prepare/python/example.json)
+
+All fields and files are private. Use the same canonical encoding as the prepared record. `Service::read` takes a parsed document, the frozen source tree and its expected service digest. It rederives the entire document and checks that digest. Reject duplicate keys when importing bytes. Earlier records with a null service pin need no document and retain their original meaning.
+
+| Field | Meaning |
+| --- | --- |
+| `format` | Exactly `http-sqlite-1`. |
+| `service.start` | 1–128 arguments, each at most 4,096 UTF-8 bytes without NUL. First is `/usr/bin/python3`. No shell. |
+| `service.port_env`, `service.database_env` | Distinct variable names, up to 64 ASCII letters, digits or underscores, starting with a letter or underscore. Exclude `PATH`, `HOME`, `LANG` and the prefix `LD_`. |
+| `service.migration`, `service.seed` | Project-relative paths. The migration names one file or a flat folder containing 1–128 migration scripts with at most 1 MiB in total. The seed names a separate file. Each script must be a regular file with nonblank UTF-8 text, no NUL and at most 65,536 bytes. |
+| `migration_digests`, `seed_digest` | Map of full project-relative migration paths to SHA-256 of their bytes, and SHA-256 of the seed bytes. |
+| `service.ready_path`, `service.ready_status` | A GET path as above and the required integer HTTP status, 200–599. |
+| `startup` | Ordered stage and deadline pairs from the environment graph. All migrations together have 3,000 milliseconds. The seed has 3,000 and readiness has 4,000. The outer service deadline still applies. |
 
 ## When a build stops
 
@@ -78,7 +128,9 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 | `Root` | Select a directory containing files in the source snapshot. |
 | `Approval` | Review the current record and confirm its digest. |
 | `Capacity` | Supply the shortfall in the named pool or wait for capacity. |
+| `CacheOwner` | The nonempty folder lacks the expected ownership marker. This can happen after an interrupted first open or with another trust scope. Leave the files alone and choose a fresh private folder. If the folder is still empty after a failed open, fix its permissions and those of its parents and retry in place. |
 | `Storage` | Check ownership, scope and exclusive access to the private cache or store, space and [leftovers](suite.md#clean-up-leftovers). |
+| `Service` | Check the named SQL stage, application exit, readiness path and status, response, database file or query result. For `migration-transaction` or `seed-transaction`, end the transaction before the file ends. For `query-value`, select JSON-compatible values. |
 | `Sandbox` | Check systemd, Bubblewrap and the limits. Creating many small files can exhaust memory before the helper can report a shortage of inodes. |
 | `Artifact` | Check the named output, its path under `/tmp/out` and its size. |
 | `Build` | The program returned a nonzero status. Check resource use, lockfile, inputs and arguments. |
@@ -87,11 +139,12 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 
 ## Reproduce
 
-Ordinary checks require no sandbox. The last command runs the opt-in synthetic lab on a trusted, disposable machine.
+Ordinary checks require no sandbox. The last two commands run the opt-in synthetic labs on a trusted, disposable machine.
 
 ```sh
 cargo test --locked -p modernflowbench-core --lib suite::prepared
 cargo test --locked -p modernflowbench --lib prepare::
 .venv/bin/python -I scripts/check-prepared.py
 cargo test --release --locked -p modernflowbench --lib prepare::tests::rust_library -- --exact --ignored --nocapture
+cargo test --release --locked -p modernflowbench --lib prepare::tests::http::python_api -- --exact --ignored --nocapture
 ```

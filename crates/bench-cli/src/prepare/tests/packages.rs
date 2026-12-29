@@ -160,6 +160,29 @@ fn lock_requires_complete_registry_checksums() {
 }
 
 #[test]
+fn retry_empty_cache_but_never_adopt_unmarked_files() {
+    let dir = Scratch::new();
+    let parent = dir.0.join("parent");
+    fs::create_dir(&parent).unwrap();
+    let cache = parent.join("cache");
+    let open = || Cache::open(&cache, Id::of(b"retry"), BUDGET);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(open().err(), Some(Error::Storage));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(open().unwrap());
+    fs::remove_file(cache.join("owner")).unwrap();
+    let database = cache.join("packages.sqlite3");
+    let saved = fs::read(&database).unwrap();
+    assert_eq!(open().err(), Some(Error::CacheOwner));
+    assert_eq!(fs::read(&database).unwrap(), saved);
+    fs::remove_file(database).unwrap();
+    fs::write(cache.join("other"), b"keep").unwrap();
+    assert_eq!(open().err(), Some(Error::CacheOwner));
+    assert_eq!(fs::read(cache.join("other")).unwrap(), b"keep");
+    assert!(!cache.join("owner").exists());
+}
+
+#[test]
 fn fetch_binds_origin_sizes_and_locked_bytes() {
     let dir = Scratch::new();
     let path = dir.0.join(NAME);

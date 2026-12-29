@@ -66,7 +66,7 @@ fn stored(plan: &Locked, n: u64) -> Scratch {
             Tree::new(files).unwrap()
         });
         let trial = run.record(plan, report, left.as_ref()).unwrap();
-        journal::finish(&mut db, &trial).unwrap();
+        journal::finish(&mut db, &trial, None).unwrap();
     }
     dir
 }

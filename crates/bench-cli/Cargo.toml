@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 modernflowbench-core = { path = "../bench-core" }
+modernflowbench-environment = { path = "../bench-environment" }
 rusqlite = { version = "0.37", features = ["bundled", "limits"] }
 rustix = { version = "1", features = ["fs", "param", "process", "time"] }
 serde = { version = "1", features = ["derive"] }

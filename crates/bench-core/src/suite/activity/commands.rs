@@ -12,7 +12,7 @@ const MAX_COMMANDS: usize = 4096;
 const MAX_STEPS: usize = 16;
 
 #[derive(Deserialize, Serialize)]
-struct Rules {
+pub(in crate::suite) struct Rules {
     format: String,
     reader: String,
     filters: Vec<String>,
@@ -20,13 +20,37 @@ struct Rules {
     other_tools: Vec<String>,
 }
 
-static RULES: LazyLock<Rules> = LazyLock::new(|| {
+static ORIGINAL: LazyLock<Rules> = LazyLock::new(|| {
     serde_json::from_str(include_str!("rules.json")).expect("bundled command rules")
 });
 
 pub fn rules_digest() -> String {
-    digest(&json!(*RULES))
+    static ID: LazyLock<String> = LazyLock::new(|| digest(&json!(*ORIGINAL)));
+    ID.clone()
 }
+
+// Only a compiled-in rules document can select a reader. Keep this original
+// word list and literal-shell-1 available when adding a new default.
+impl Rules {
+    pub(in crate::suite) fn pinned(id: &str) -> super::Result<&'static Self> {
+        if id == rules_digest() {
+            return Ok(&ORIGINAL);
+        }
+        #[cfg(test)]
+        if id == digest(&json!(*NEXT)) {
+            return Ok(&NEXT);
+        }
+        Err(Refusal::Mismatch)
+    }
+}
+
+#[cfg(test)]
+pub(in crate::suite) static NEXT: LazyLock<Rules> = LazyLock::new(|| {
+    let mut next: Rules = serde_json::from_value(json!(*ORIGINAL)).unwrap();
+    next.format = "test-rules-2".into();
+    next.checks.retain(|label| label != "pytest");
+    next
+});
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,11 +61,11 @@ pub enum Group {
     Unknown,
 }
 
-fn recognize(argv: &[String]) -> Option<String> {
-    RULES
+fn recognize(rules: &Rules, argv: &[String]) -> Option<String> {
+    rules
         .checks
         .iter()
-        .chain(&RULES.other_tools)
+        .chain(&rules.other_tools)
         .find(|program| {
             program
                 .split(' ')
@@ -51,13 +75,13 @@ fn recognize(argv: &[String]) -> Option<String> {
         .cloned()
 }
 
-fn classify(programs: &[Option<String>]) -> Option<Group> {
+fn classify(rules: &Rules, programs: &[Option<String>]) -> Option<Group> {
     let mut checks = 0;
     let mut tools = 0;
     for program in programs.iter().flatten() {
-        if RULES.checks.contains(program) {
+        if rules.checks.contains(program) {
             checks += 1;
-        } else if RULES.other_tools.contains(program) {
+        } else if rules.other_tools.contains(program) {
             tools += 1;
         } else {
             return None;
@@ -82,6 +106,8 @@ pub enum Status {
 
 #[derive(Serialize, Deserialize)]
 struct Input {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<String>,
     commands: Vec<Raw>,
     final_state: Option<u64>,
 }
@@ -111,12 +137,19 @@ pub struct Command {
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_end_from_ms: Option<u64>,
     pub commands: Vec<Command>,
     pub final_state: Option<u64>,
 }
 
 impl Report {
-    pub(super) fn read(bytes: &[u8], seen: &Observed) -> Result<Self, Reason> {
+    pub(super) fn read(
+        bytes: &[u8],
+        seen: &Observed,
+        rules: &Rules,
+        launch: Option<u64>,
+    ) -> Result<Self, Reason> {
         if bytes.len() > MAX_REPORT_BYTES {
             return Err(Reason::Limit);
         }
@@ -129,36 +162,58 @@ impl Report {
         if raw.commands.len() > MAX_COMMANDS {
             return Err(Reason::Limit);
         }
+        if raw.format.as_deref() != launch.map(|_| "activity-report-1") {
+            return Err(Reason::InvalidReport);
+        }
+        let offset = |at: u64| {
+            at.checked_sub(launch.unwrap_or_default())
+                .ok_or(Reason::InvalidReport)
+        };
+        let mut missing_end_from_ms = None;
+        let mut previous = 0;
         let mut invocations = BTreeMap::new();
         let mut commands = Vec::new();
         for row in raw.commands {
             if row.steps.len() > MAX_STEPS {
                 return Err(Reason::Limit);
             }
+            let start_ms = offset(row.start_ms)?;
+            if start_ms < previous
+                || start_ms > seen.cutoff_ms.unwrap_or(seen.duration_ms)
+                || row.steps.is_empty()
+            {
+                return Err(Reason::InvalidReport);
+            }
+            previous = start_ms;
             if !row.cwd.starts_with('/')
                 || row.cwd.contains('\0')
                 || row.steps.iter().any(Step::invalid)
             {
                 return Err(Reason::InvalidReport);
             }
-            let (end_ms, status) = match (row.end_ms, row.status.as_str()) {
+            let (end_ms, status) = match (row.end_ms.map(offset).transpose()?, row.status.as_str())
+            {
                 (Some(end), "passed") => (end, Status::Passed),
                 (Some(end), "failed") => (end, Status::Failed),
                 (Some(end), "unfinished") => (end, Status::Unfinished),
-                (None, "running") if row.end_state.is_none() => (
-                    seen.cutoff_ms.ok_or(Reason::MissingEnd)?,
-                    Status::Unfinished,
-                ),
+                (None, "running" | "background") if row.end_state.is_none() => {
+                    // A background start is not evidence it was still running.
+                    let Some(stop) = seen.cutoff_ms.filter(|_| row.status == "running") else {
+                        missing_end_from_ms.get_or_insert(start_ms);
+                        continue;
+                    };
+                    (stop, Status::Unfinished)
+                }
                 (None, _) => return Err(Reason::MissingEnd),
                 _ => return Err(Reason::InvalidReport),
             };
-            let (programs, status) = shell::read(&row.steps, status);
+            let (programs, status) = shell::read(rules, &row.steps, status);
             let next = invocations.len() + 1;
             let invocation = *invocations.entry((row.steps, row.cwd)).or_insert(next);
             commands.push(Command {
-                start_ms: row.start_ms,
+                start_ms,
                 end_ms,
-                group: classify(&programs).ok_or(Reason::InvalidReport)?,
+                group: classify(rules, &programs).ok_or(Reason::InvalidReport)?,
                 programs,
                 invocation,
                 status,
@@ -166,22 +221,28 @@ impl Report {
                 end_state: row.end_state,
             });
         }
+        if missing_end_from_ms.is_some() && commands.is_empty() {
+            return Err(Reason::MissingEnd);
+        }
         let report = Self {
+            missing_end_from_ms,
             commands,
             final_state: raw.final_state,
         };
         report
-            .valid(seen)
+            .valid(seen, rules)
             .then_some(report)
             .ok_or(Reason::InvalidReport)
     }
 
-    pub(super) fn valid(&self, seen: &Observed) -> bool {
+    pub(super) fn valid(&self, seen: &Observed, rules: &Rules) -> bool {
         // Distinct invocations can overlap. A single start-ordered stream
         // determines the numbering and makes repeat comparisons reproducible.
         let mut invocations = Vec::new();
         let limit = seen.cutoff_ms.unwrap_or(seen.duration_ms);
-        self.commands.len() <= MAX_COMMANDS
+        self.missing_end_from_ms.is_none_or(|at| {
+            at <= limit && !self.commands.is_empty() && self.commands.len() < MAX_COMMANDS
+        }) && self.commands.len() <= MAX_COMMANDS
             && self
                 .commands
                 .windows(2)
@@ -193,7 +254,7 @@ impl Report {
                 cmd.start_ms <= cmd.end_ms
                     && cmd.end_ms <= limit
                     && (1..=MAX_STEPS).contains(&cmd.programs.len())
-                    && classify(&cmd.programs) == Some(cmd.group)
+                    && classify(rules, &cmd.programs) == Some(cmd.group)
                     && (cmd.status != Status::Unknown
                         || matches!(cmd.group, Group::Checks | Group::Mixed))
                     && cmd

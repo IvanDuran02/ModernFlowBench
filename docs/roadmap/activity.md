@@ -4,7 +4,7 @@
 
 How much of a run does an agent spend on tests and builds, and how much on the change itself? Does more checking lead to more correct changes, and when does it stop paying off?
 
-M2 could not answer this. It recorded one duration per attempt and the order of the model calls, without their times. [M3.0](../trials.md#time-and-pauses) adds the pause total. The commands in between leave no trace. Nobody can add this to a finished run, so recording has to start with the first real comparison.
+M2 recorded one duration per attempt and the order of the model calls, without their times. [M3.0](../trials.md#time-and-pauses) adds the pause total. Newly locked plans also record the waits and any commands the harness reports. Nobody can reconstruct that evidence for an older run.
 
 ## Plan
 
@@ -20,7 +20,7 @@ Activity never changes a grade. Strict success and the `paired-1` reducer stay a
 
 New plans [reserve build folders](../suite.md#reserve-build-folders) so ordinary output in them cannot lower a grade ([#17](https://github.com/IvanDuran02/ModernFlowBench/issues/17)). The [trial record](../trials.md#what-counts-as-the-edit) gives the omitted file and byte counts. Neither count tells us how much time a worker spent checking the change.
 
-Use the private `trial-2` value `paused_ms` for the Paused group. The watch will also need to supply intervals so that pauses take precedence over concurrent activity. An older trial has no pause measurement.
+The watch supplies pause intervals that add up to the private `trial-2` value `paused_ms`. Pauses take precedence over concurrent work. An older trial has no pause measurement.
 
 ## What to record
 
@@ -75,7 +75,7 @@ Checks took 180 seconds, the model 145 and other tools 15. That is 53% of the ti
 
 ## Where the evidence comes from
 
-1. **The coordinator sees the waits.** It relays every model call. The time between a reply and the next request was spent on this computer. That gap alone cannot prove a command ran or ended. The coordinator also notices pauses, and it can read CPU time and peak memory from the control group of the worker. Call these values `observed`.
+1. **The coordinator sees the waits.** It relays every model call. The time between a reply and the next request was spent on this computer. That gap alone cannot prove a command ran or ended. The coordinator also notices pauses and can sample files. Call these values `observed`. Final worker CPU and peak memory remain [unavailable](#worker-counters).
 2. **The harness fills in details.** Its events can say when each command started, when it ended and with which status. This matters if one reply asks for several commands, or if a command goes on in the background. A worker can claim anything, so call these values `reported`. They have to fit between the observed start and end of the attempt.
 3. **Rules sort the commands.** They are data with a version. The plan locks them, and they are the same for every arm. The report shows how much time no rule recognized.
 
@@ -121,33 +121,61 @@ A later experiment could give the worker a local stand-in for CI. The worker han
 
 ## Private activity-1
 
-The [Rust library](../../crates/bench-core/src/suite/activity/mod.rs) can build, reopen and summarize a document for one attempt. No runner writes it yet. M3.1b will record scripted trials and pin the rules in `locked-plan-2` for every arm. The private format stays open through M3.4b, when a real harness can supply requested commands in model replies. Older plans, attempts and grades have no dependency on activity. Leave it absent when reading them.
+The [recorder](../../crates/bench-cli/src/trial/recording.rs) writes one private document per attempt under a newly locked plan. The coordinator commits the activity object and its association with the attempt in the same transaction as the [trial](../trials.md#time-and-pauses). Use `Runner::activity` or `Grades::activity` with a receipt to read it. Neither trial replay nor grading reads the activity. An older plan has no rules digest and no activity. Both methods return `None` for it.
 
-The [schema](../../crates/bench-core/src/suite/activity/schema.json) covers both private documents. Use compact UTF-8 JSON, sorted keys, unique fields and nonnegative whole numbers through 2^53 − 1. Each digest is lowercase SHA-256 of those bytes. All fields stay local. Even a timeline stripped of arguments can reveal private work. Keep it out of publication, the grading inputs and the reducer.
+The [Rust library](../../crates/bench-core/src/suite/activity/mod.rs) verifies the document and computes the measures on demand. The private format stays open through M3.4b, when a harness can supply requested commands in model replies. The [schema](../../crates/bench-core/src/suite/activity/schema.json) covers the stored document, its rules and the temporary harness input. Use compact UTF-8 JSON, sorted keys, unique fields and nonnegative whole numbers through 2^53 − 1. Each digest is lowercase SHA-256 of those bytes. All fields stay local. Even a timeline stripped of arguments can reveal private work. Keep it out of publication, the grading inputs and the reducer.
 
 | Field | Meaning |
 | --- | --- |
 | `format`, `attempt_digest` | `activity-1` and the digest of the frozen attempt, from `Trial::attempt()`. Use that digest to look up the grade independently. |
 | `activity_rules_digest` | Digest of the [activity-rules-1 data](../../crates/bench-core/src/suite/activity/rules.json). Reopening checks the stored document digest, expected attempt and pinned rules separately. Reject an unknown revision or a mismatch. |
 | `observed`, `reported` | Each has a `value` and a `reason`. Exactly one is null. A lost coordinator gives both `coordinator_lost`. Before launch both are `not_applicable`. Neither has a duration to divide. |
-| Observed `duration_ms` | Time from launch to shutdown. All intervals are pairs of millisecond offsets from launch, start included and end excluded. |
+| Observed `duration_ms` | Time from the start of the first write to worker shutdown. Intervals use millisecond offsets from that same start, including the start of each interval and excluding its end. |
 | `pauses`, `provider_limit`, `model`, `between_calls` | Sleep or coordinator gaps, waits until a provider allows a call, waits for replies, and intervals from a reply to the next request. Ordered without overlap within each list. A pause can cross any of these intervals. Model and between-call time cannot overlap. |
 | `cutoff_ms` | Coordinator stop outside a model request, or null without that evidence. No command can end later. |
 | `file_states` | Ordered pairs of a unique offset and a file state reading. Supply a sample only when it applies at that boundary. Each observed list has at most 10,000 entries. |
 | `cpu_ms`, `peak_memory_bytes` | Worker group CPU time across all processors and peak memory. Both use the same value and reason convention as a file state reading. `unavailable` or `limit` explains a missing measurement. |
-| Reported `commands`, `final_state` | The harness claims a complete list in start order and a file state number at shutdown. A null state here or on a command means the harness did not supply it. |
+| Reported `commands`, `final_state` | The validated commands with known spans in start order and the claimed file state number at shutdown. A null state here or on a command means the harness did not supply it. |
+| Reported `missing_end_from_ms` | Only on a partial report. Offset of the earliest start whose end is unknown. |
 | Command `start_ms`, `end_ms`, `status` | Offsets within the attempt and the claimed outcome `passed`, `failed` or `unfinished`. The reader assigns `unknown` when the command hides a check result. Distinct commands may overlap. |
 | `programs`, `group` | Approved program labels in order, with a null for an unrecognized step, and the classification of the command. |
 | `invocation` | Number from 1 in order of first appearance, assigned locally to each distinct combination of original steps and working directory. A line and an argument vector are distinct even if they have the same labels. Valid within this attempt only. |
 | `start_state`, `end_state` | File state numbers at the two boundaries. These claims stay separate from the coordinator's readings. |
 
+### What the coordinator can observe
+
+- The [trial clock](../trials.md#time-and-pauses), watch, harness offsets and file sampler start together just before the first line goes to the worker. The journal records the launch earlier. Waiting for the pool after that record takes no time on this clock, even if the wait exceeds the worker's whole allowance. If the coordinator stops the sandbox before handoff, it knows the worker did no work. The timeline has zero duration and no intervals, and the report is missing with `not_reported`.
+- The boot clock runs through sleep. The coordinator measures a model wait from the provider taking the call until it replies, outside the broker lock. Choosing a scripted response and writing a receipt are outside that wait. Between calls runs from sending a reply to receiving the next valid request. A last reply without another request creates no gap. The synthetic broker currently refuses immediately when it has no allowance, so there are no provider waits. M3.4b can pass the two boot times around an actual wait to `Recorder::allowance_wait`.
+- Each [pause](../trials.md#time-and-pauses) takes the increase in the rounded cumulative total. Place a short sleep at the end of the observation gap. The clocks cannot locate it more precisely. Clip to the measured duration and keep the intervals disjoint.
+- Recovery before the trial transaction commits gives `coordinator_lost` after launch or `not_applicable` before launch. After commit the original evidence survives. If an observation list would exceed its bound, the timeline is missing with `limit`. Inconsistent measurements give `unavailable`. A failed counter or file sample leaves just that reading empty.
+
+### Worker counters
+
+The recorder leaves `cpu_ms` and `peak_memory_bytes` empty with `unavailable` in every arm. A reading taken while the worker is running can miss later work. Once the group is empty, systemd may already have removed it.
+
+Both launches use `systemd-run --pipe --wait --quiet --collect`. Quiet mode suppresses the wait summary in [systemd 254](https://github.com/systemd/systemd/blob/v254/src/run/run.c#L1283-L1305) and [263](https://github.com/systemd/systemd/blob/v263/src/run/run.c#L2189-L2190). The [254 unit interface](https://github.com/systemd/systemd/blob/v254/src/core/dbus-unit.c#L1448-L1450) also lacks the memory peak. We checked 254 in source. In a [lab on 263](https://github.com/IvanDuran02/ModernFlowBench/issues/70), two coordinators ran concurrently in each launch mode. All 24 units had disappeared when queried after shutdown. An observer waiting for the empty group missed both counters 23 times out of 24. The recorder does not use that observer.
+
+### Sampling files
+
+The coordinator starts a read-only walk 50 ms into a model wait. It keeps a state only if the walk finishes at least 50 ms before the reply. This avoids replacing a harness reading at a check boundary with one from a different source. Shorter waits than 100 ms have no sample. A late or cancelled walk leaves a missing reading at the intended sampling point. A separate coordinator thread does the work. It never holds up a reply or the watch.
+
+The walk uses the same descriptors and mount restrictions as [final capture](../trials.md#what-counts-as-the-edit). It skips reserved generated folders and never changes permissions. Compare names, file contents, owner executable bits and exact link text. Never follow a link. Read every file again on each walk. Keep the tree digests in memory during this attempt and save only local state numbers. A [sandbox test](../../crates/bench-cli/src/trial/lab.rs) writes twice through the same shared memory mapping. The second write between samples must change the observed state even when the file timestamps stay the same.
+
+Every arm uses the same budgets. Exceeding 500 ms, 20,000 files or 96 MiB gives `limit`. An entry outside the capture rules, such as a file over 16 MiB or more than 64 nested folders, gives `unavailable`. So does an inaccessible entry, a special file or a detected change in a file or folder's metadata during its read.
+
+A walk takes time and cannot give an atomic snapshot. A write through a shared mapping can leave metadata unchanged and go unnoticed during a sample. A change and a restoration between samples can also escape detection. No sample establishes that a background command started or stopped.
+
 ### How the library handles a report
 
-`Activity::record` accepts the report separately as at most 1 MiB of JSON with up to 250,000 values, counting arrays and objects too. The [examples](../../crates/bench-core/src/suite/activity/examples.json) use invented inputs. A command arrives with `cwd` (absolute working directory) and `steps` (1 to 16 steps, each an argument vector or a shell line) in place of `invocation`, `programs` and `group`. There may be up to 4,096 commands. Only a command explicitly reported as `running` with a null end and end state can use the coordinator's cutoff. It then counts as unfinished. Never stretch a command to the next model call.
+The harness can write [activity-report-1](../../crates/bench-core/src/suite/activity/harness.json) to `/tmp/mfb-activity-1.json` in the **worker's scratch folder**. The worker can write it too. That is why the contents are always `reported` and can never decide a grade. After stopping the group, the coordinator reads that file once, only if it is a regular file. No raw report, argument, working directory or absolute timestamp goes into the journal.
+
+`Activity::from_harness` expects `format` equal to `activity-report-1`, `commands` and `final_state`. Use whole absolute milliseconds of Linux `CLOCK_BOOTTIME` for `start_ms` and `end_ms`. The coordinator subtracts the start of the trial clock and rejects a start or finish outside the trial. `Activity::record` accepts the same commands with relative times and no format field for in-memory calculations.
+
+Both readers accept at most 1 MiB of JSON with up to 250,000 values, counting arrays and objects too. The [examples](../../crates/bench-core/src/suite/activity/examples.json) use invented inputs. A command arrives with `cwd` (absolute working directory) and `steps` (1 to 16 steps, each an argument vector or a shell line) in place of `invocation`, `programs` and `group`. There may be up to 4,096 commands. Only a command explicitly reported as `running` with a null end and end state can use the coordinator's cutoff. It then counts as unfinished. Never stretch a command to the next model call.
 
 ### How the reader recognizes a check
 
-The coordinator reads the original steps in memory. The [rules](../../crates/bench-core/src/suite/activity/rules.json) bind the reader revision, the two ordered program lists and the pipeline filters in one digest. No plan has pinned this revision yet. Use exact leading words, taking the first match. These labels describe invocations. For example, `cargo test --help` matches `cargo test`, and a project script may run tests without matching any rule. Bare `make` depends on the project. Only the listed targets such as `make test` count as checks.
+The coordinator reads the original steps in memory. The [rules](../../crates/bench-core/src/suite/activity/rules.json) bind the reader revision, the two ordered program lists and the pipeline filters in one digest. Each new [locked plan](../suite.md#reserve-build-folders) names this exact object in its private index, review and manifest. Keep the original reader and data available when adding a new revision. Use exact leading words, taking the first match. These labels describe invocations. For example, `cargo test --help` matches `cargo test`, and a project script may run tests without matching any rule. Bare `make` depends on the project. Only the listed targets such as `make test` count as checks.
 
 The [literal-shell-1 reader](../../crates/bench-core/src/suite/activity/commands/shell.rs) never runs a command or reads a file. An argument vector keeps its literal arguments. In a line, the reader recognizes these forms.
 
@@ -164,9 +192,11 @@ The reader assumes the worker has its standard streams and `/dev/null`. Joining 
 
 ### Missing or incomplete reports
 
-An absent report gives `not_reported`. A malformed or inconsistent report gives `invalid_report`. A null end without cutoff evidence gives `missing_end`. The report size, value, command and step limits give `limit`. Discard the whole report in these cases. The observed values survive unchanged. A plausible lie can still change any measure that uses a report.
+An absent report gives `not_reported`. A read failure gives `unavailable`. Malformed or inconsistent claims give `invalid_report`. The report size, value, command and step limits give `limit`. Discard the report in these cases. A plausible lie can change any measure that uses a report. The observations survive unchanged.
 
-Two limits remain for [the recorder](https://github.com/IvanDuran02/ModernFlowBench/issues/44). A single background command with no known end can leave even finished checks out of the summary. The reader currently knows one revision of the rules. Keep that revision and its behavior available when introducing the next one.
+A started command with no known end must have a null `end_ms` and `end_state`. Use `background` when the harness cannot tell whether it is still running. Only `running` can use a coordinator cutoff, and only for timeout or cancellation outside an unanswered request. With no usable end, keep the other commands and mark the earliest unresolved start. An unknown end is never evidence of a check lasting until shutdown.
+
+In a partial report, assign uncovered time from that point to unknown. Count only known spans. Leave the share, repeats and final version empty with `missing_end`. Keep the first check time only if established by then. If there are no bounded commands, or the report claims a completed outcome without a finish time, leave the whole report empty with `missing_end`.
 
 ### Reading the totals
 
@@ -174,7 +204,7 @@ Two limits remain for [the recorder](https://github.com/IvanDuran02/ModernFlowBe
 
 - `between_calls_ms` counts observed gaps excluding pauses. It includes any wait for provider permission in those gaps, so it gives only an upper bound on foreground work. A background check can also run during a model call.
 - `split` assigns every millisecond in [priority order](#what-to-record). With no report, uncovered time is unknown. With an explicit empty list it is idle. A zero in the split means no time was assigned to that group. The check measures themselves are empty with the report's reason when a report is missing. Label a split based on harness claims as reported. Checks, mixed commands and other recognized tools take precedence over a provider limit, which in turn takes precedence over a model wait. An overlap changes the allocation while the observed intervals stay intact.
-- `checks` counts passed, failed and unfinished recognized checks, plus `unknown_outcome` for completed invocations whose result is hidden. `share` is the exact pair of check milliseconds and total milliseconds after subtracting `paused_ms` and `provider_limit_ms`, or `no_active_time` if the denominator is zero. `first_check_ms` is elapsed time from launch, including pauses and provider limits, or empty with `never_checked`. `unrecognized_ms` counts the union of wholly unmatched command intervals outside pauses, even during another command. Do not add it to the split.
+- `checks` counts passed, failed and unfinished recognized checks, plus `unknown_outcome` for completed invocations whose result is hidden. `share` is the exact pair of check milliseconds and total milliseconds after subtracting `paused_ms` and `provider_limit_ms`, or `no_active_time` if the denominator is zero. `first_check_ms` is elapsed time on the trial clock, including pauses and provider limits, or empty with `never_checked`. `unrecognized_ms` counts the union of wholly unmatched command intervals outside pauses, even during another command. Do not add it to the split.
 - `repeats` counts checks that repeat the same invocation on matching files. Find the most recent such invocation to finish by the new start, including one whose result is hidden. Compare the earlier **finish** with the new **start** to leave out the check's own output. A restoration between checks counts as a repeat if those states match. A known different start rules out a repeat even if an edit overlaps the new run. Before counting a repeat, check **both** runs for concurrent edits as described below. An interrupted run can itself be a repeat, but cannot make a later run a repeat. Count the union of repeat intervals outside pauses once in `ms`.
 - `final_version` is `never_checked` only when the report rules out a check. Otherwise compare the last finish with shutdown. Different state numbers give `changed`. Matching numbers give the check's `passed` or `failed`, including when the files were restored after the check. An unfinished last check leaves this empty with `unfinished`. A hidden result gives `unknown_outcome`. No status here proves correctness.
 
@@ -184,9 +214,29 @@ If another command overlapped a check, compare the check's start and end states 
 
 When the harness reports a check running alone, its own file claims may include output from the check. Only differing coordinator readings from the start through the finish give `concurrent_change` in this case. The coordinator cannot tell output from an unreported edit. For example, if it sees state 7 at the start and 8 at the finish, it cannot establish which version the check tested. This holds even without an intermediate reading. The reported pass or failure still counts. A single reading or several identical readings inside the check do not affect its result.
 
-Equal file state numbers from one source promise equal file names, contents and executable bits. A harness can lie about this. A source that can only establish that files were touched must use different numbers, so `changed` can mean possibly changed. Prefer the observation at each boundary. Either source can show a change between its own samples. Never compare a reported number with an observed one. Changes between samples can go unseen. Missing evidence leaves the affected measure empty with `missing_state`, `different_sources` or the measurement's reason. A tie that prevents choosing the preceding or last check gives `ambiguous_order`.
+Equal observed state numbers mean the walks read the same names, contents, executable bits and link text, subject to the [limits of a live walk](#sampling-files). Equal reported numbers are a claim by the harness. A source that can only establish that files were touched must use different numbers, so `changed` can mean possibly changed. Prefer the observation at each boundary. Either source can show a change between its own samples. Never compare a reported number with an observed one. Changes between samples can go unseen. Missing evidence leaves the affected measure empty with `missing_state`, `different_sources` or the measurement's reason. A tie that prevents choosing the preceding or last check gives `ambiguous_order`.
 
 Run `cargo test --locked -p modernflowbench-core --lib suite::activity` and `.venv/bin/python -I scripts/check-activity.py`. The [Python calculation](../../scripts/check-activity.py) counts individual milliseconds. The Rust calculation visits only interval boundaries. Both check the same private document digests, hand answers and [shell examples](../../crates/bench-core/src/suite/activity/shell-examples.json). Each shell example gives the input step, reported status, expected group, stored status and retained labels in that order.
+
+### Recording cost
+
+Run the [trial lab](../trials.md#reproduce) on a dedicated Linux machine. This test compares recording off and on in five pairs per arm, alternating which runs first. Each run uses the same plan, memory limit and scripted worker. The worker fills its live tree to exactly 20,000 files and 96 MiB, makes two 800 ms model requests with one same-size edit between them and leaves a report in scratch. The lab prints the cost of each walk and any missing state. When both walks finish within budget they must see different states.
+
+For each pair, divide the difference in attempt time by the time with recording off. The median of the five changes must be below +1% in every arm. Compare within pairs because the host can speed up or slow down during the lab. In one run both modes got faster halfway through. Comparing the two separate medians suggested a 5.04% speedup in portable current. Within pairs the median change was −0.38%. These runs cannot establish a speedup.
+
+```sh
+cargo test --release --locked -p modernflowbench --lib trial::lab::activity_cost_at_the_suite_limits -- --ignored --exact --nocapture
+```
+
+In a fresh run on 29 December 2026, the median paired change was below 1% in each arm. These small differences on one machine can come from timing noise. Each arm had five attempts with recording off and five with it on. All 30 walks finished within budget and detected the expected state. The slowest took 180 ms. A slower machine may reach the 500 ms limit and leave a state missing.
+
+| Arm | Median off | Median on | Median paired change | Median elapsed per sample | Median coordinator CPU per sample |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bare | 1,823 ms | 1,823 ms | +0.11% | 167.4 ms | 166.7 ms |
+| Ordinary | 1,822 ms | 1,827 ms | −0.11% | 163.2 ms | 162.5 ms |
+| Portable current | 1,824 ms | 1,824 ms | +0.11% | 169.5 ms | 168.9 ms |
+
+The lab also times `Runner::run` end to end, including sandbox setup, final capture and journal writes outside the attempt clock. Median paired changes were +0.47% for bare, −0.34% for ordinary and −0.32% for portable current. The walks run during model waits. Their CPU and memory costs fall on the coordinator and matter when several trials share a computer.
 
 ## Done when
 

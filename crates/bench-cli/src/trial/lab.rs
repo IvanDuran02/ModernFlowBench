@@ -512,6 +512,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         received: Vec::new(),
         deadline: boot_ms() + 30_000,
         cancel: &cancel,
+        recorder: None,
         watch: Watch::new(Reading::now()),
     };
     let task = wire::task(session, None, "prompt").unwrap();
@@ -659,6 +660,10 @@ fn a_killed_coordinator_leaves_nothing_behind() {
         assert_eq!(trial.report().paused_ms, None);
         let reason = ["not_applicable", "coordinator_lost"][launched];
         assert_eq!(trial.report().pause_reason(), Some(reason));
+        let activity = runner.activity(&receipts[round]).unwrap().unwrap();
+        assert_eq!(json!(activity.observed())["reason"], reason);
+        assert_eq!(json!(activity.commands().unwrap_err()), reason);
+        assert_eq!(json!(activity.summary().split)["reason"], reason);
         assert_eq!(runner.turn().unwrap().unwrap().cell, launches);
         assert!(table == "lease" || trial.report().proof == Proof::Emptied);
         // A sandbox that was still starting ends on its own.
@@ -692,7 +697,18 @@ fn a_paused_coordinator_does_not_blame_the_worker() {
     for (folder, plan) in [("short", hasty()), ("long", locked())] {
         let (scratch, limits) = (Scratch::new(), setup().limits);
         let dir = scratch.0.join(folder);
-        let worker = worker("time.sleep(0.4)\nsend(answer='done')\ntime.sleep(60)");
+        let worker = worker(
+            r#"
+start = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+time.sleep(0.4)
+end = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+with open("/tmp/mfb-activity-1.json", "w") as f:
+    json.dump(dict(format="activity-report-1", commands=[dict(start_ms=start,end_ms=end,
+        steps=["pytest"],cwd="/work",status="passed",start_state=1,end_state=1)],final_state=1), f)
+send(answer='done')
+time.sleep(60)
+"#,
+        );
         drop(Runner::create(&dir, &plan, setup().stamp, &worker, limits).unwrap());
         let mut child = Command::new(std::env::current_exe().unwrap());
         let name = "trial::lab::a_paused_coordinator_does_not_blame_the_worker";
@@ -720,6 +736,25 @@ fn a_paused_coordinator_does_not_blame_the_worker() {
         let trial = runner.trial(&runner.receipts().unwrap()[0]).unwrap();
         let report = trial.report();
         let paused = report.paused_ms.unwrap();
+        let receipt = runner.receipts().unwrap().remove(0);
+        let activity = runner.activity(&receipt).unwrap().unwrap();
+        let summary = activity.summary();
+        let split = summary.split.get().unwrap();
+        assert_eq!(split.paused_ms, paused);
+        let seen = activity.observed().get().unwrap();
+        assert_eq!(seen.cutoff_ms, None);
+        let check = &activity.commands().unwrap()[0];
+        let covered: u64 = seen
+            .pauses
+            .iter()
+            .map(|&[a, b]| check.end_ms.min(b).saturating_sub(check.start_ms.max(a)))
+            .sum();
+        assert!(covered > 0);
+        assert_eq!(split.checks_ms + covered, check.end_ms - check.start_ms);
+        assert_eq!(
+            Some(paused + split.checks_ms + split.idle_ms),
+            report.duration_ms
+        );
         assert!(
             (1_450..=report.duration_ms.unwrap()).contains(&paused),
             "{report:?}"
@@ -1194,7 +1229,8 @@ fn pooled_trials_preserve_synthetic_approvals_and_cancellation() {
     )
     .unwrap();
     let observer = crate::admission::Controller::open(&pool.0).unwrap();
-    for cancel in [true, false] {
+    for (cancel, open_ms) in [(true, 0), (false, 21_000), (false, 0)] {
+        tests::OPENING_MS.set(open_ms);
         let turn = runner.turn().unwrap().unwrap();
         let mut reply = |_: &str| (demand(), "reply".to_owned());
         let approval = account.inference(&turn, &mut reply).unwrap();
@@ -1202,7 +1238,7 @@ fn pooled_trials_preserve_synthetic_approvals_and_cancellation() {
             .run(turn, Some(approval), &AtomicBool::new(cancel))
             .unwrap();
         assert_eq!(trial.report().cell, 0);
-        if cancel {
+        if cancel || open_ms != 0 {
             assert_eq!(trial.report().end, End::NotStarted);
             assert!(trial.report().operations.is_empty());
         } else {
@@ -1214,10 +1250,7 @@ fn pooled_trials_preserve_synthetic_approvals_and_cancellation() {
 }
 
 /// Run alone in release mode so VmHWM measures just this coordinator.
-#[test]
-#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
-fn a_project_at_the_suite_limits() {
-    use suite::fixture::{Parcel, request};
+fn large_project() -> Fixture {
     let mut fixture = Fixture::load();
     let project = fixture.0["project"].as_object_mut().unwrap();
     let count = 20_000 - project.len();
@@ -1232,6 +1265,14 @@ fn a_project_at_the_suite_limits() {
         let text = format!("{i:08}{}", "x".repeat(size - 8));
         project.insert(format!("lib/{:04}/{i:05}.txt", i / 100), json!(text));
     }
+    fixture
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_project_at_the_suite_limits() {
+    use suite::fixture::{Parcel, request};
+    let fixture = large_project();
     let start = Instant::now();
     let draft = fixture.propose(request(), &mut Parcel).unwrap();
     drop(fixture);
@@ -1327,4 +1368,193 @@ answer("done")
     assert_eq!(files["bin/tool"].target(), Some(".././src/rates.def"));
     assert_eq!(files["pkg/target/tool"].bytes(), b"tracked");
     assert!(!files.contains_key("target/tool"));
+}
+
+/// Five paired measurements per arm. The two scripts, plans and worker
+/// limits are identical. Only the coordinator's recording is switched off.
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn activity_cost_at_the_suite_limits() {
+    use std::collections::BTreeMap;
+    use suite::fixture::{Parcel, request};
+    let draft = large_project().propose(request(), &mut Parcel).unwrap();
+    let id = draft.digest().to_owned();
+    let plan = draft.lock(&id).unwrap();
+    // Arms start with different amounts of context. Add disposable padding
+    // until the live project is exactly at both limits for both samples.
+    let script = worker(
+        r#"
+paths = [os.path.join(d, name) for d, _, names in os.walk(".") for name in names]
+extra = [f"pad{i}" for i in range(20000 - len(paths))]
+for name in extra:
+    open(name, "wb").close()
+data = "lib/0000/00000.txt"
+original = os.stat(data).st_size
+with open(data, "ab") as f:
+    f.write(b"x" * ((96 << 20) - sum(os.stat(path).st_size for path in paths)))
+assert len(paths + extra) == 20000
+assert sum(os.stat(path).st_size for path in paths + extra) == 96 << 20
+infer(1, "first")
+start = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+with open(data, "r+b") as f:
+    f.write(b"!")
+end = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+infer(2, "second")
+for name in extra:
+    os.unlink(name)
+os.truncate(data, original)
+with open("/tmp/mfb-activity-1.json", "w") as f:
+    json.dump(dict(format="activity-report-1",commands=[dict(start_ms=start,end_ms=end,
+        steps=["pytest"],cwd="/work",status="passed",start_state=1,end_state=2)],final_state=3),f)
+answer("done")
+time.sleep(2)
+"#,
+    );
+    let mut rows = BTreeMap::<String, [_; 2]>::new();
+    // Alternate which run goes first. Take the median of five pairs to
+    // reduce the effect of isolated slow launches on a shared host.
+    for recording in (0..5).flat_map(|pair| [pair % 2 == 1, pair % 2 == 0]) {
+        let scratch = Scratch::new();
+        let account = Account::new(6, 2);
+        let mut runner = Runner::create(
+            &scratch.0.join("run"),
+            &plan,
+            setup().stamp,
+            &script,
+            account.limits(),
+        )
+        .unwrap();
+        for index in 0..3 {
+            let turn = runner.turn().unwrap().unwrap();
+            let arm = turn.place().arm_id.clone();
+            let mut respond = |_: &str| {
+                broker::tests::concurrent::before_reply(&account.broker, || {
+                    sleep(Duration::from_millis(800))
+                });
+                (demand(), "ok".into())
+            };
+            let inference = account.inference(&turn, &mut respond).unwrap();
+            let start = Instant::now();
+            let trial =
+                recording::recording(recording, || runner.run(turn, Some(inference), &never()))
+                    .unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(answer(&trial), "done", "{:?}", trial.report());
+            assert_eq!(trial.report().end, End::Collected);
+            let ms = trial.report().duration_ms.unwrap();
+            let pair = rows
+                .entry(arm.clone())
+                .or_insert_with(|| [Vec::new(), Vec::new()]);
+            pair[recording as usize].push(ms);
+            if recording {
+                let activity = runner
+                    .activity(&runner.receipts().unwrap()[index])
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(activity.commands().unwrap().len(), 1);
+                let seen = activity.observed().get().unwrap();
+                println!("{arm}: {ms} ms enabled, {elapsed:?} end to end");
+                let costs = recording::sampler::COSTS.take();
+                assert_eq!(costs.len(), 2);
+                assert_eq!(seen.file_states.len(), 2);
+                let mut next = 1;
+                for (cost, (_, state)) in costs.iter().zip(&seen.file_states) {
+                    println!(
+                        "{arm} sample {} us elapsed {} us coordinator CPU, state {:?}",
+                        cost.elapsed.as_micros(),
+                        cost.cpu.as_micros(),
+                        state.get()
+                    );
+                    match state.get() {
+                        Ok(n) => {
+                            assert_eq!(*n, next);
+                            next += 1;
+                        }
+                        Err(why) => assert_eq!(why, suite::activity::Reason::Limit),
+                    }
+                }
+            } else {
+                println!("{arm}: {ms} ms disabled, {elapsed:?} end to end");
+            }
+        }
+    }
+    assert_eq!(rows.len(), 3);
+    for (arm, [off, on]) in rows {
+        assert_eq!((off.len(), on.len()), (5, 5));
+        // Compare adjacent runs before taking the median. If the host
+        // speeds up halfway through, sorting each mode loses the pairing.
+        let mut changes: Vec<_> = on
+            .into_iter()
+            .zip(off)
+            .map(|(on, off)| 100. * (on as f64 / off as f64 - 1.))
+            .collect();
+        changes.sort_unstable_by(f64::total_cmp);
+        let change = changes[2];
+        println!("{arm} median paired duration change {change:.3}%");
+        assert!(change < 1.);
+    }
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_second_mapped_write_between_replies_changes_the_observed_state() {
+    use suite::activity::Reason;
+    // The first write can dirty the page. A later write to the same mapping
+    // can then leave every timestamp unchanged, even after several seconds.
+    let script = worker(
+        r#"
+import mmap
+with open("cache.db", "w+b") as data:
+    data.truncate(1)
+    with mmap.mmap(data.fileno(), 1, access=mmap.ACCESS_WRITE) as mapping:
+        mapping[:] = b"a"
+        time.sleep(2.1)
+        start = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+        infer(1, "before")
+        mapping[:] = b"b"
+        infer(2, "after")
+        end = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+        with open("/tmp/mfb-activity-1.json", "w") as f:
+            json.dump(dict(format="activity-report-1",commands=[dict(start_ms=start,end_ms=end,
+                steps=["pytest"],cwd="/work",status="passed",start_state=1,end_state=1)],final_state=1),f)
+        answer(os.pread(data.fileno(), 1, 0).decode())
+        time.sleep(2)
+"#,
+    );
+    let scratch = Scratch::new();
+    let plan = locked();
+    let account = Account::new(2, 2);
+    let mut runner = Runner::create(
+        &scratch.0.join("run"),
+        &plan,
+        setup().stamp,
+        &script,
+        account.limits(),
+    )
+    .unwrap();
+    let turn = runner.turn().unwrap().unwrap();
+    let mut respond = |_: &str| {
+        broker::tests::concurrent::before_reply(&account.broker, || {
+            sleep(Duration::from_millis(500))
+        });
+        (demand(), "ok".into())
+    };
+    let inference = account.inference(&turn, &mut respond).unwrap();
+    let trial = runner.run(turn, Some(inference), &never()).unwrap();
+    assert_eq!(answer(&trial), "b");
+    let activity = runner
+        .activity(&runner.receipts().unwrap()[0])
+        .unwrap()
+        .unwrap();
+    let states = &activity.observed().get().unwrap().file_states;
+    assert_eq!(states.len(), 2);
+    assert_eq!(states[0].1.get(), Ok(&1));
+    assert_eq!(states[1].1.get(), Ok(&2));
+    let summary = activity.summary();
+    let checks = summary.checks.get().unwrap();
+    assert_eq!(checks.passed, 1);
+    assert_eq!(
+        checks.final_version.get().unwrap_err(),
+        Reason::ConcurrentChange
+    );
 }

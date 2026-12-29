@@ -8,6 +8,7 @@ mod files;
 pub mod grading;
 mod journal;
 mod pooled;
+mod recording;
 mod sandbox;
 mod watch;
 mod wire;
@@ -23,6 +24,7 @@ use modernflowbench_core::suite::{
     Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, Namespace, Proof, Quota, Refusal, Report, Run,
     Setup, Sha, Stamp, TRIAL_GRACE_SECONDS as GRACE_SECONDS, Trial, own_exit,
 };
+use recording::Recorder;
 use rusqlite::Connection;
 use sandbox::{Host, Spec, Systemd};
 use sha2::{Digest, Sha256};
@@ -316,6 +318,18 @@ impl<'p> Runner<'p> {
     pub fn receipts(&self) -> Result<Vec<Receipt>> {
         journal::receipts(&self.database()?)
     }
+    /// Read the private evidence separately. Plans locked without rules have none.
+    pub fn activity(
+        &self,
+        receipt: &Receipt,
+    ) -> Result<Option<modernflowbench_core::suite::activity::Activity>> {
+        journal::activity(
+            &self.database()?,
+            &self.trial(receipt)?,
+            self.plan.activity_rules_digest(),
+        )
+    }
+
     /// Derive the records behind a receipt again.
     pub fn trial(&self, receipt: &Receipt) -> Result<Trial> {
         let db = self.database()?;
@@ -417,6 +431,10 @@ impl<'p> Runner<'p> {
         journal::lease(&db, &turn.attempt, turn.cell, &boot()?)?;
         self.point("leased")?;
         let name = service(&turn.attempt);
+        let opening = boot_ms();
+        #[cfg(test)]
+        let opening = opening - tests::OPENING_MS.take();
+        let service_end = opening + 1000 * (seconds + GRACE_SECONDS) as i64;
         let opened = self.host.open(&Spec {
             name: &name,
             worker: &self.worker,
@@ -425,6 +443,7 @@ impl<'p> Runner<'p> {
             memory,
             seconds: seconds + GRACE_SECONDS,
         });
+        let open_ms = boot_ms() - opening;
         // Until the launch is written down, the worker has not got its task and
         // this place in the schedule stays free.
         let room = match opened {
@@ -432,43 +451,57 @@ impl<'p> Runner<'p> {
             Ok(room) => {
                 report.proof = room.stop(None)?.proof;
                 report.detail = Some("cancelled".into());
-                return self.finish(report, None);
+                return self.finish(report, None, None);
             }
             Err(error) => {
                 report.proof = self.host.clear(&name)?;
                 report.detail = Some(format!("{error:?}"));
-                self.finish(report, None)?;
+                self.finish(report, None, None)?;
                 return Err(error);
             }
         };
         self.point("opened")?;
-        // The sandbox can take time to open. Leave the place free if consent
-        // ended before the worker received its task.
-        if let Some(pool) = pool
-            && let Err((_, detail)) = pool.check(pooled::Phase::Handoff)
-        {
+        // Opening can consume the time needed to run and stop the worker.
+        if let Err((_, detail)) = pooled::before_launch(
+            pool,
+            inference.as_deref(),
+            cancel,
+            seconds,
+            service_end,
+            open_ms,
+        ) {
             report.proof = room.stop(None)?.proof;
             report.detail = Some(detail);
-            return self.finish(report, None);
-        }
-        if let Some(approval) = &inference
-            && let Err((_, detail)) = approval.valid()
-        {
-            report.proof = room.stop(None)?.proof;
-            report.detail = Some(detail);
-            return self.finish(report, None);
-        }
-        if pool.is_some() && cancel.load(Ordering::Relaxed) {
-            report.proof = room.stop(None)?.proof;
-            report.detail = Some("cancelled".into());
-            return self.finish(report, None);
+            return self.finish(report, None, None);
         }
         journal::launch(&db, &turn.attempt)?;
         self.point("launched")?;
 
-        let start_time = Reading::now();
+        let start_time =
+            match pooled::handoff(pool, inference.as_deref(), cancel, seconds, service_end) {
+                Ok(start) => start,
+                Err((end, detail)) => {
+                    let stopped = room.stop(None)?;
+                    report.end = end;
+                    report.detail = Some(detail);
+                    report.proof = stopped.proof;
+                    // The coordinator was present but the worker never started.
+                    report.duration_ms = Some(0);
+                    report.paused_ms = Some(0);
+                    (report.exit_code, report.oom_kills) = (stopped.exit_code, stopped.oom_kills);
+                    return self.finish(report, None, None);
+                }
+            };
+        // Activity, the watch and the deadline share one origin. Waiting
+        // for the pool after the launch record is outside the worker's time.
         let began = start_time.ms();
         let deadline = began + 1000 * seconds as i64;
+        let record = self.plan.activity_rules_digest().is_some() && recording::enabled();
+        let sampler = if record && inference.is_some() {
+            recording::sampler::Sampler::start(room.sample_root(), self.plan.generated_dirs())
+        } else {
+            None
+        };
         let mut talk = Talk {
             pool,
             db: &db,
@@ -479,8 +512,14 @@ impl<'p> Runner<'p> {
             deadline,
             cancel,
             watch: Watch::new(start_time),
+            recorder: record.then(|| {
+                let mut recorder = Recorder::new(began);
+                recorder.sampler = sampler;
+                recorder
+            }),
         };
         let mut ended = talk.run(&task, inference.as_deref_mut());
+        let recorder = talk.recorder;
         let watch = talk.watch;
         let absent = watch.absent();
         let mut received = talk.received;
@@ -563,11 +602,17 @@ impl<'p> Runner<'p> {
             Err((end, detail)) => (report.end, report.detail) = (end, Some(detail)),
         }
         drop(project);
-        self.finish(report, left.as_ref())
+        let evidence = recorder.map(|recorder| recorder.finish(&report, &watch, stopped.scratch));
+        self.finish(report, left.as_ref(), evidence)
     }
 
     /// Record how an attempt ended. Nothing of it runs any more.
-    fn finish(&self, mut report: Report, left: Option<&files::Source>) -> Result<Trial> {
+    fn finish(
+        &self,
+        mut report: Report,
+        left: Option<&files::Source>,
+        evidence: Option<recording::Evidence>,
+    ) -> Result<Trial> {
         let trial = match self.run.record_files(self.plan, report.clone(), left) {
             // The files are too much for the project, or do not fit into it.
             Err(refusal) if left.is_some() => {
@@ -579,7 +624,14 @@ impl<'p> Runner<'p> {
         };
         self.point("collected")?;
         // The folder can be somewhere else by now.
-        journal::finish(&mut self.database()?, &trial)?;
+        let pin = self
+            .plan
+            .activity_rules_digest()
+            .filter(|_| recording::enabled());
+        let activity = pin
+            .map(|pin| recording::document(&trial, pin, evidence))
+            .transpose()?;
+        journal::finish(&mut self.database()?, &trial, activity.as_ref())?;
         self.point("committed")?;
         Ok(trial)
     }
@@ -616,12 +668,17 @@ impl<'p> Runner<'p> {
             oom_kills: None,
             proof,
         };
-        self.finish(report, None).map(drop)
+        self.finish(report, None, None).map(drop)
     }
 
     /// Tests lose the coordinator here.
     #[cfg(test)]
     fn point(&self, name: &str) -> Result<()> {
+        if name == "launched"
+            && let Some(action) = tests::LAUNCHED.take()
+        {
+            action();
+        }
         if self.host.pool().is_some()
             && std::env::var("MFB_POOL_KILL").is_ok_and(|step| step == name)
         {
@@ -699,6 +756,7 @@ struct Talk<'a> {
     deadline: i64,
     cancel: &'a AtomicBool,
     watch: Watch,
+    recorder: Option<Recorder>,
 }
 
 type Ended<T> = std::result::Result<T, (End, String)>;
@@ -714,7 +772,11 @@ impl broker::CallMonitor for Talk<'_> {
     }
 
     fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
-        self.watch.during(reply)
+        let wait = || match &self.recorder {
+            Some(recorder) => recorder.model(reply),
+            None => reply(),
+        };
+        self.watch.during(wait)
     }
 }
 
@@ -732,14 +794,16 @@ impl Talk<'_> {
         task: &[u8],
         mut inference: Option<&mut Inference<'_>>,
     ) -> Ended<String> {
-        if let Some(pool) = self.pool {
-            pool.check(pooled::Phase::Handoff)?;
-        }
-        // The first line starts the worker.
-        self.send(b"\n", inference.as_deref())?;
+        // Until this line is sent the worker cannot run.
+        self.send(b"\n", inference.as_deref())
+            .map_err(|reason| match reason {
+                (End::Timeout, _) => (End::Interrupted, "deadline before first write".into()),
+                other => other,
+            })?;
         self.send(task, inference.as_deref())?;
         for number in 1.. {
             let line = self.receive(inference.as_deref())?;
+            let received_at = self.recorder.as_ref().map(|_| boot_ms());
             let message = wire::message(self.session, &line);
             // Whoever knows a marker has seen something that it must not see.
             // That matters more than anything else about a request.
@@ -759,6 +823,9 @@ impl Talk<'_> {
             if id != number {
                 return Err(wrong());
             }
+            if let (Some(recorder), Some(received_at)) = (&mut self.recorder, received_at) {
+                recorder.request(received_at);
+            }
             let refused = || (End::Refused, "inference was not approved".to_owned());
             let inference = inference.as_mut().ok_or_else(refused)?;
             // The broker refuses that as well, but this comes before the journal.
@@ -775,6 +842,9 @@ impl Talk<'_> {
                 )
             };
             self.send(&output.ok_or_else(wrong)?, Some(inference))?;
+            if let Some(recorder) = &mut self.recorder {
+                recorder.delivered(boot_ms());
+            }
         }
         unreachable!("the loop only returns")
     }

@@ -69,15 +69,17 @@ impl Cache {
         if budget.bytes > i64::MAX as u64 || budget.idle_seconds == 0 {
             return Err(Error::Limit("cache policy"));
         }
-        let created = match DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => true,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+        match DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => (),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
             Err(_) => return Err(Error::Storage),
-        };
+        }
         let lock = storage::lock(dir).map_err(|_| Error::Storage)?;
         let path = dir.join("packages.sqlite3");
         let owner = format!("ModernFlowBench packages 1 {}\n", trust.hex());
-        if created {
+        // A failed first lock can leave an empty directory. Retry only
+        // after checking ownership and taking the lock, never over data.
+        if dir.read_dir().map_err(|_| Error::Storage)?.next().is_none() {
             let mut new = OpenOptions::new();
             new.write(true).create_new(true).mode(0o600);
             new.open(&path).map_err(|_| Error::Storage)?;
@@ -88,7 +90,7 @@ impl Cache {
                 .and_then(|mut f| f.write_all(owner.as_bytes()))
                 .map_err(|_| Error::Storage)?;
         } else if suite::read(lock.folder(), "owner", 128).as_deref() != Some(owner.as_bytes()) {
-            return Err(Error::Storage);
+            return Err(Error::CacheOwner);
         }
         let db = storage::database(&path, SCHEMA).map_err(|_| Error::Storage)?;
         let cache = Self {

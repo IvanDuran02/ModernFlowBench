@@ -13,10 +13,14 @@ Use [shared admission](admission.md) to run independent plans concurrently. Call
 1. **Ask for a turn.** `Runner::turn` names the next place in the schedule and a random attempt. It allows nothing yet.
 2. **Approve inference.** `Turn::scope` describes what has to be approved in the broker. The run fixes one inference budget for every arm. With inference disabled, workers run without approval and the first request ends the trial. Otherwise every turn needs a fresh approval matching that budget.
 3. **Start.** `Runner::run` records the attempt, prepares the sandbox and copies the files of the arm into it. The worker does not run yet.
-4. **Launch.** The launch is recorded first. Then the worker gets its task. From here on, this place in the schedule is used up.
+4. **Launch.** Check that the whole trial still fits. Record the launch, then give the worker its task. The record uses the place in the schedule.
 5. **Talk.** The worker can ask for inference, one request after the other, until it gives an answer. Anything else ends the trial.
 6. **Stop.** The kernel kills every process of the sandbox at once, including those that left the session of the worker. This comes first, because the worker can change its files until then.
 7. **Capture.** Only a stopped sandbox gives access to its files. The coordinator counts generated output and compares the remaining files with the arm's starting files. It records the whole edit or none of it. At the end the approval is revoked.
+
+Before recording the launch, the coordinator checks that the service, pool reservation, lease and login still allow the full plan time plus 40 seconds for shutdown and collection. If time is short, the end is `not_started` and the place stays free. Opening the sandbox can use up the first 20 seconds of the 60-second allowance. In that case the record says how long opening took.
+
+After the launch record the place is used even if the coordinator crashes before sending the task. A pooled worker waits up to ten seconds for a current pressure reading. The coordinator measures again if the pool was busy or a group disappeared during the reading. Cancellation, loss of consent or an emergency stops the wait. The same time check applies throughout. If time runs out now, the end is `interrupted`. When the coordinator stops the waiting sandbox before the worker starts, it records zero work time and zero paused time.
 
 Every place is used once and in order. The code checks this, and so does the database. There are no retries.
 
@@ -41,7 +45,7 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | `out_of_memory` | The worker ended without an answer or was too late, and the kernel killed something in the sandbox for lack of memory. The worker, the limit or other programs on this computer can be the reason. | `uncertain` |
 | `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow, or a worker that shut the connection down and went on. | `failed` |
 | `refused` | The worker asked for inference without an approval, for more than was approved, or more times than the run allows. Nothing is open at the provider. | `failed` |
-| `timeout` | No answer before the deadline of the plan. It starts with the launch and includes the time that inference takes. A worker that only closes its output ends here too, and so does one that gives up while a provider is busy for too long. | `failed` |
+| `timeout` | No answer before the deadline of the plan. The clock starts just before sending the first line to the worker. It excludes the wait for the pool and includes inference time. A worker that only closes its output ends here too, and so does one that gives up while a provider is busy for too long. | `failed` |
 | `unsettled` | A request may have used allowance, and no receipt came back, also if the time was over by then. [Reconcile it](broker.md) before the allowance is free again. | `uncertain` |
 | `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The worker gave no answer, and for a second or more nobody listened to it, because the computer slept, the coordinator was paused or another program blocked a journal. The time of a provider does not count as that. It ended by a signal, and nobody knows who sent it. Nobody could tell whether the kernel killed something for lack of memory. Its status was 126 or 127, which can mean that it never started, for example because its interpreter is not in `/usr`. A reply contained a grader marker, or a message from the worker that is not its answer, also one that was too long or not finished. The approval ended early, the broker failed before it sent a request, or the provider returned a text that the protocol cannot carry. The `detail` of the record says which it was, except after a lost coordinator. | `uncertain` |
 | `cancelled` | The coordinator saw a cancellation after launch or at its final check after stopping the worker. An unsettled dispatch still counts as `unsettled`. | `cancelled` |
@@ -55,9 +59,11 @@ The phase is `failed` only if the evidence points to the worker. A worker can ca
 
 ## Time and pauses
 
+With a new plan, the coordinator records [private activity](roadmap/activity.md#private-activity-1) separately. The worker may write a report in scratch. It can influence the descriptive totals alone. A missing report, failed counter or failed sample cannot affect the edit, grade, deadline or schedule.
+
 The [duration](../plan/m0/01-data.md#outcomes-and-units) and the deadline still include gaps. Read `Trial::report().paused_ms` alongside `duration_ms`. For example, a trial lasting 1,500 ms with 1,200 ms paused still took 1,500 ms. Its answer counts if it arrived and the sandbox stopped in time. Pauses change no grade.
 
-The [watch](../crates/bench-cli/src/trial/watch.rs) compares two Linux clocks from launch until the worker stops. The boot clock includes system sleep. The monotonic clock excludes it. The difference in their advances measures sleep, even below one second. A gap of at least one second of awake time between observations also counts in full. Sleep inside that gap counts once. The coordinator keeps checking during provider work and while waiting for the sandbox to empty.
+The [watch](../crates/bench-cli/src/trial/watch.rs) compares two Linux clocks from the start of the first write until the worker stops. The boot clock includes system sleep. The monotonic clock excludes it. The difference in their advances measures sleep, even below one second. A gap of at least one second of awake time between observations also counts in full. Sleep inside that gap counts once. The coordinator keeps checking during provider work and while waiting for the sandbox to empty.
 
 A positive pause total marks the time in the trial. The frozen attempt refers to it by `evidence_digest`. The [pilot](pilot.md) prints the sum as `trial_paused_ms` beside the dispatch and total timings. Those two timers use a monotonic clock and include work outside trials, so do not subtract the sum from them. Graded runs have no report yet. M3.5 must flag each time that includes a pause, including summaries, and distinguish unknown measurements from zero.
 
@@ -114,9 +120,9 @@ Everything from the worker is untrusted, and so is every file that it leaves. Al
 
 A scope names one attempt, one plan, one route and what leaves the computer. The data is the same for all attempts of a plan, because the broker binds each plan to one. It covers every prompt and every file of the plan and the program that reads them. With another worker it has to be decided again.
 
-`Runner::run` refuses a lease for anything else, and a route that is billed per use, because a plan cannot limit money yet. The lease and the login must cover the plan timeout plus 60 seconds when checked before preparation. Every turn must match the saved request count, total units and per-request cap, even after reopening. A mismatch leaves the place free. The coordinator checks consent while reading and writing, before and after the provider callback and after stopping the worker. If approval ends early, the result cannot be graded.
+`Runner::run` refuses a lease for anything else, and a route that is billed per use, because a plan cannot limit money yet. The lease and the login must cover the plan timeout plus 60 seconds when checked before preparation. The coordinator checks the remaining time again during handoff. Every turn must match the saved request count, total units and per-request cap, even after reopening. A mismatch leaves the place free. The coordinator checks consent while reading and writing, before and after the provider callback and after stopping the worker. If approval ends early, the result cannot be graded.
 
-The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
+A temporary throttle that arrives while preparing or launching a worker leaves its existing approval in force. The broker still blocks new requests while the throttle lasts. The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
 
 The trial clock runs while the script prepares a simulated response and again while the broker waits for the provider. The second wait starts after handoff, once the broker has released its lock. It ends when the reply returns, before the broker takes the lock to record the receipt. The coordinator keeps checking the clock during both waits so a slow provider alone never counts as a pause.
 
@@ -154,9 +160,9 @@ The conventions are those of the [suite formats](suite.md#private-formats), and 
 | | `setup.limits.inference` | `null` disables inference. Otherwise `requests` allows 1 to 10,000 calls per trial. `units` is the total subscription allowance per trial. Each call needs at least `units_per_request` remaining, from 1 to `units`. |
 | `trial-2` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |
 | | `end`, `detail` | [How it ended](#how-a-trial-ends), and a text for people or `null`. The text can contain names that the worker chose. |
-| | `duration_ms` | From the launch until nothing of the worker ran any more, in milliseconds. `null` if nobody measured it. |
+| | `duration_ms` | From the start of the first write until nothing of the worker ran any more, in milliseconds. `null` if nobody measured it. |
 | | `paused_ms` | Milliseconds of [pauses](#time-and-pauses) within `duration_ms`, rounded once. 0 for no pause, at most the duration, or `null` if there is no duration. |
-| | `pause_reason` | `null` when measured. Otherwise `coordinator_lost` after launch or `not_applicable` if the worker never started. |
+| | `pause_reason` | `null` when measured, including two zero times if the coordinator stops a launched trial before handoff. Otherwise `coordinator_lost` after launch or `not_applicable` for `not_started`. |
 | | `exit_code` | Status of the worker, 0 to 255. After a signal it is 128 and the number of the signal. 126 and 127 can come from the shell that starts the worker. `null` if the worker did not end on its own. |
 | | `oom_kills` | How many processes of the sandbox the kernel killed for lack of memory. `null` if nobody counted them. |
 | | `operations` | Requests, in order, at most 10,000. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |
@@ -181,6 +187,8 @@ Earlier `trial-1` records lack both pause fields. They reopen without rewriting 
 Both `trial-1` and the first `trial-2` records predate the output policy. They have neither `omitted` nor `omitted_reason`. Only `locked-plan-1` can reopen that combination. `Report::omitted_reason()` supplies the reason on read, preserving the original bytes and digests.
 
 Earlier trials could list the same change under both `managed` and `protected`. Replay checks both lists against the original edit and keeps the original decision to withhold grading.
+
+Version 2 of the run journal adds one append-only table. Its `activity.record` names the frozen attempt digest and `activity.digest` names the private activity object. These rows are committed with the result. Version 1 journals reopen without migration. The receipt and trial fields do not change.
 
 A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
 
@@ -211,8 +219,10 @@ cargo test --locked -p modernflowbench --lib trial
 
 The lab needs what is listed under [requirements](#requirements), and Python 3. Scripted workers look for grader files, paths and variables of the user, sockets, keys and other processes. They fill memory, folders and the process table, and leave writers in sessions of their own. The coordinator is killed with `SIGKILL` at four different times. A separate test stops it with `SIGSTOP` for 1.5 seconds and resumes it with `SIGCONT`. Both an in-time answer and a missed deadline must retain the pause after reopening.
 
+Run one test at a time in release mode. The [recording cost lab](roadmap/activity.md#recording-cost) measures elapsed time with large projects.
+
 ```sh
-cargo test --locked -p modernflowbench --lib trial::lab -- --ignored
+cargo test --release --locked -p modernflowbench --lib trial::lab -- --ignored --test-threads=1
 ```
 
 ### Build output lab

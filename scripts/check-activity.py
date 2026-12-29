@@ -170,7 +170,12 @@ def document(case):
     reported = missing(observed["reason"] or "not_reported")
     if report is not None:
         identities = []
-        for cmd in report["commands"]:
+        commands, report["commands"] = report["commands"], []
+        for cmd in commands:
+            if cmd["end_ms"] is None and (cmd["status"] == "background" or observed["value"]["cutoff_ms"] is None):
+                report.setdefault("missing_end_from_ms", cmd["start_ms"])
+                continue
+            report["commands"].append(cmd)
             steps = cmd.pop("steps")
             key = steps, cmd.pop("cwd")
             if key not in identities:
@@ -210,6 +215,8 @@ def summary(doc):
                          ("model", mark(seen["model"]))]:
         split[lane + "_ms"] = len(free & active)
         free -= active
+    if report and "missing_end_from_ms" in report:
+        times["unknown"].update(range(report["missing_end_from_ms"], duration))
     split["unknown_ms"] = len(free & times["unknown"]) if report else len(free)
     split["idle_ms"] = len(free) - split["unknown_ms"]
     assert sum(split.values()) == duration
@@ -312,10 +319,27 @@ def summary(doc):
         unknown_outcome=outcomes["unknown"], unrecognized_ms=unrecognized, first_check_ms=first, final_version=final,
         share=known([split["checks_ms"], active]) if active else missing("no_active_time"),
         repeats=repetition))
+    if "missing_end_from_ms" in report:
+        values = result["checks"]["value"]
+        for key in ("share", "final_version", "repeats"):
+            values[key] = missing("missing_end")
+        if first["value"] is None or first["value"] > report["missing_end_from_ms"]:
+            values["first_check_ms"] = missing("missing_end")
     return result
 
 
 cases = read("examples.json")
+harness = read("harness.json")
+validate.validate(harness)
+assert not validate.is_valid({**harness, "observed": {}})
+assert not validate.is_valid({**harness, "format": "activity-1"})
+assert harness.pop("format") == "activity-report-1"
+for row in harness["commands"]:
+    for field in ("start_ms", "end_ms"):
+        if row[field] is not None:
+            assert 7000 <= row[field] <= 7100
+            row[field] -= 7000
+assert harness == cases[-1]["report"]
 for case in cases:
     doc = document(case)
     validate.validate(doc)

@@ -1,0 +1,274 @@
+//! A trusted caller declares the billing route and gives two approvals for
+//! one plan. No account lookup, credential or provider guarantee is involved.
+use super::*;
+use modernflowbench_core::suite::{MAX_LEASE_SECONDS, MAX_OPERATIONS, TRIAL_GRACE_SECONDS};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+
+/// Identical across attempts and account windows. The plan digest also
+/// covers the schedule and any permitted infrastructure repeats.
+#[derive(Clone, Copy, Serialize)]
+pub struct Subscription {
+    pub principal: Id,
+    pub plan: Id,
+    pub data: Id,
+    pub purpose: Purpose,
+    pub route: Route,
+    pub calls_per_attempt: i64,
+    pub plan_calls: i64,
+    pub timeout_seconds: u64,
+}
+
+/// The trusted provider has positively confirmed that it declined a call.
+/// An ambiguous throttle must use `Simulated::Throttled` instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Rate { retry_at_boot_ms: Option<i64> },
+    Allowance { reset_boot_ms: Option<i64> },
+}
+
+/// Three waits per streak of refusals, even for missing or zero Retry-After values.
+pub const RETRY_DELAYS_MS: [i64; 3] = [1_000, 2_000, 4_000];
+
+impl Subscription {
+    fn binding(&self) -> Id {
+        Id::bind(("subscription-1", self))
+    }
+
+    fn check(&self, state: &State) -> Result<Session> {
+        if !state.store.subscriptions {
+            return Err(Error::Version);
+        }
+        if self.route.billing != Billing::Subscription
+            || !(1..=MAX_OPERATIONS as i64).contains(&self.calls_per_attempt)
+            || self.plan_calls < self.calls_per_attempt
+            || !(1..=MAX_LEASE_SECONDS - TRIAL_GRACE_SECONDS).contains(&self.timeout_seconds)
+        {
+            return Err(Error::Unenforceable);
+        }
+        let session = state.session.ok_or(Error::Denied)?;
+        if self.route != session.route {
+            return Err(Error::Denied);
+        }
+        if state.now() >= session.expires_boot_ms {
+            return Err(Error::Expired);
+        }
+        session.subscription()?;
+        Ok(session)
+    }
+}
+
+impl Session {
+    pub(super) fn subscription(&self) -> Result<()> {
+        if self.route.billing != Billing::Subscription
+            || matches!(self.proof, Some(Enforcement::Metered { .. }))
+        {
+            return Err(Error::Unenforceable);
+        }
+        Ok(())
+    }
+}
+
+impl Broker {
+    /// Approval is durable across a restart. A session, lease or decoded
+    /// plan alone conveys neither of these permissions.
+    pub fn approve_subscription(
+        &self,
+        plan: Subscription,
+        disclose: bool,
+        consume: bool,
+    ) -> Result<()> {
+        if !disclose || !consume {
+            return Err(Error::Denied);
+        }
+        let mut s = self.state()?;
+        plan.check(&s)?;
+        let tx = s.store.db.transaction_with_behavior(Immediate)?;
+        tx.execute(
+            "INSERT INTO plan_binding VALUES (?,?) ON CONFLICT(plan_digest) DO NOTHING",
+            (plan.plan.hex(), plan.binding().hex()),
+        )?;
+        tx.execute(
+            "INSERT INTO subscription(plan_digest) VALUES (?) ON CONFLICT DO NOTHING",
+            [plan.plan.hex()],
+        )?;
+        granted(&tx, plan.plan, plan.binding())?;
+        Ok(tx.commit()?)
+    }
+
+    /// End both permissions, including every active lease of this plan.
+    pub fn withdraw_subscription(&self, plan: Id) -> Result<()> {
+        let mut s = self.state()?;
+        if !s.store.subscriptions {
+            return Err(Error::Version);
+        }
+        let tx = s.store.db.transaction_with_behavior(Immediate)?;
+        if tx.execute(
+            "UPDATE subscription SET revoked=1 WHERE plan_digest=? AND revoked=0",
+            [plan.hex()],
+        )? != 1
+        {
+            return Err(Error::Denied);
+        }
+        tx.execute(
+            "UPDATE lease SET revoked=1 WHERE plan_digest=? AND revoked=0",
+            [plan.hex()],
+        )?;
+        ledger::release(&tx)?;
+        Ok(tx.commit()?)
+    }
+
+    /// Bind a fresh attempt to the current account window. The lease starts
+    /// now. A wait never extends its deadline.
+    pub fn reserve_subscription(&self, plan: Subscription, attempt: Id) -> Result<Lease> {
+        let mut s = self.state()?;
+        let session = plan.check(&s)?;
+        let login = s.login.ok_or(Error::Denied)?;
+        let now = s.now();
+        let lifetime = plan.timeout_seconds as i64 * 1000;
+        let deadline = now.checked_add(lifetime).ok_or(Error::Expired)?;
+        let t = Terms {
+            scope: Scope {
+                principal: plan.principal,
+                plan: plan.plan,
+                attempt,
+                data: plan.data,
+                purpose: plan.purpose,
+                route: plan.route,
+            },
+            window: session.window,
+            plan_limit: plan.plan_calls,
+            // The provider may report no remaining quota at all. This pool
+            // shares stops and disputes, without inventing a quota estimate.
+            account_limit: i64::MAX,
+            allowance: plan.calls_per_attempt,
+            max_calls: plan.calls_per_attempt,
+            deadline_boot_ms: deadline,
+            settle_by_boot_ms: deadline,
+        };
+        s.store.reserve(t, now, login, Some(plan.binding()))
+    }
+
+    /// Trusted observation before launch or between calls. Accepted replies
+    /// still settle and may be used. No more dispatch on this window.
+    pub fn end_window(&self, route: Route, window: Id, reset_boot_ms: Option<i64>) -> Result<()> {
+        let s = self.state()?;
+        if !s.store.subscriptions {
+            return Err(Error::Version);
+        }
+        let session = s.session.ok_or(Error::Denied)?;
+        if session.route != route || session.window != window {
+            return Err(Error::Denied);
+        }
+        session.subscription()?;
+        stop(
+            &s.store.db,
+            &account(route, window),
+            reset_boot_ms,
+            &s.store.boot,
+        )
+    }
+}
+
+pub(super) fn account(route: Route, window: Id) -> String {
+    Id::bind(("account", route.provider, route.account, window)).hex()
+}
+
+pub(super) fn granted(db: &Connection, plan: Id, binding: Id) -> Result<()> {
+    let revoked = db
+        .query_row(
+            "SELECT revoked FROM subscription JOIN plan_binding USING(plan_digest)
+        WHERE plan_digest=? AND binding=?",
+            (plan.hex(), binding.hex()),
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?;
+    match revoked {
+        Some(false) => Ok(()),
+        Some(true) => Err(Error::Revoked),
+        None => Err(Error::Denied),
+    }
+}
+
+fn stop(db: &Connection, pool: &str, reset: Option<i64>, boot: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO window_stop VALUES (?,?,?) ON CONFLICT DO NOTHING",
+        params![pool, reset, boot],
+    )?;
+    Ok(())
+}
+
+pub(super) fn stop_plan(db: &Connection, lease: &Lease) -> Result<Error> {
+    db.execute(
+        "INSERT INTO rate_stop VALUES (?,?) ON CONFLICT DO NOTHING",
+        (
+            account(lease.scope().route, lease.window()),
+            lease.scope().plan.hex(),
+        ),
+    )?;
+    Ok(Error::RateLimit)
+}
+
+/// A provider's exhaustion notice takes precedence over a local rate stop.
+/// A reset time is comparable only on the boot where we observed it.
+pub(super) fn stopped(db: &Connection, pool: &str, plan: Id, boot: &str) -> Result<Option<Error>> {
+    let reset = db
+        .query_row(
+            "SELECT max(CASE WHEN boot_id=? THEN reset_boot_ms END)
+         FROM window_stop WHERE account_pool=? GROUP BY account_pool",
+            (boot, pool),
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?;
+    if let Some(at) = reset {
+        return Ok(Some(Error::Allowance(at)));
+    }
+    let limited = db
+        .prepare("SELECT 1 FROM rate_stop WHERE account_pool=? AND plan_digest=?")?
+        .exists((pool, plan.hex()))?;
+    Ok(limited.then_some(Error::RateLimit))
+}
+
+/// Commit proof of refusal with its receipt and the decision it caused.
+/// Never let an earlier reply shorten a peer's pause.
+pub(super) fn refused(
+    db: &Connection,
+    operation: Id,
+    refusal: Refusal,
+    lease: &Lease,
+    now: i64,
+    boot: &str,
+) -> Result<Error> {
+    let pool = account(lease.scope().route, lease.window());
+    db.execute("INSERT INTO refusal VALUES (?)", [operation.hex()])?;
+    match refusal {
+        Refusal::Allowance { reset_boot_ms } => {
+            stop(db, &pool, reset_boot_ms, boot)?;
+            stopped(db, &pool, lease.scope().plan, boot)?.ok_or(Error::Storage)
+        }
+        Refusal::Rate { retry_at_boot_ms } => {
+            // Dispatch is append-only and a declared lease has at most one
+            // outstanding operation. Count across inputs since its last
+            // accepted call, including a call with zero reported usage.
+            let streak: usize = db.query_row(
+                "SELECT count(*) FROM refusal r JOIN dispatch d USING(operation)
+                 WHERE d.lease_id=?1 AND d.rowid > coalesce((
+                     SELECT max(a.rowid) FROM dispatch a JOIN counted_call k USING(operation)
+                     WHERE a.lease_id=?1),0)",
+                [lease.id.hex()],
+                |row| row.get(0),
+            )?;
+            let delay = RETRY_DELAYS_MS.get(streak - 1);
+            // Even the final refusal can carry a retry time for peers.
+            let earliest = now.saturating_add(delay.copied().unwrap_or(RETRY_DELAYS_MS[0]));
+            let until =
+                ledger::pause(db, &pool, earliest.max(retry_at_boot_ms.unwrap_or(0)), boot)?;
+            if let Some(error) = stopped(db, &pool, lease.scope().plan, boot)? {
+                return Ok(error);
+            }
+            if delay.is_none() || until >= lease.terms.deadline_boot_ms {
+                return stop_plan(db, lease);
+            }
+            Ok(Error::Throttled(until))
+        }
+    }
+}

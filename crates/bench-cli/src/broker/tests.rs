@@ -34,6 +34,9 @@ impl Drop for Scratch {
 pub(crate) fn expire_before_sending(b: &Broker) {
     b.state().unwrap().after_commit = Some(i64::MAX);
 }
+pub(crate) fn set_time(b: &Broker, now: i64) {
+    b.state().unwrap().time = Some(now);
+}
 fn id(n: u8) -> Id {
     Id::of(&[n])
 }
@@ -613,7 +616,7 @@ fn private_storage_rejects_rebinding_and_schema_drift() {
     };
     change("PRAGMA user_version=900");
     assert!(matches!(Broker::resume(&dir.0, id(0)), Err(Error::Version)));
-    change("PRAGMA user_version=2; DROP TRIGGER fence_lease");
+    change("PRAGMA user_version=3; DROP TRIGGER fence_lease");
     assert!(matches!(Broker::resume(&dir.0, id(0)), Err(Error::Version)));
 }
 
@@ -1082,6 +1085,46 @@ fn changing_either_pool_ceiling_is_denied() {
 }
 
 #[test]
+fn handoff_tolerates_only_a_temporary_throttle() {
+    let t = Terms {
+        allowance: 10,
+        ..terms()
+    };
+    let (_dir, b) = start(t);
+    let lease = reserve(&b, t).unwrap();
+    let peer = Terms {
+        scope: Scope {
+            attempt: id(35),
+            ..t.scope
+        },
+        ..t
+    };
+    let other = reserve(&b, peer).unwrap();
+    let throttle = Simulated::Throttled {
+        retry_at_boot_ms: 140,
+    };
+    let paused = Error::Throttled(140);
+    assert_eq!(b.infer(&other, request(peer, 2, 1), throttle), Err(paused));
+    assert_eq!(b.validate_new_lease(&lease, 1, 101), Err(paused));
+    assert_eq!(b.validate_lease(&lease), Err(paused));
+    assert_eq!(b.infer(&lease, request(t, 1, 1), LOST), Err(paused));
+    assert_eq!(b.calls(), Ok(1));
+    assert_eq!(b.handoff_deadline(&lease, 1), Ok(150));
+    assert_eq!(b.handoff_deadline(&other, 1), Err(Error::Duplicate));
+
+    // A real dispute freezes both pools. Isolate the second check by
+    // presenting a frozen plan alone on this test connection.
+    let execute = |sql| b.state().unwrap().store.db.execute_batch(sql).unwrap();
+    execute(
+        "CREATE TEMP VIEW frozen_pool AS
+        SELECT pool_id FROM claim WHERE pool_id NOT IN (SELECT account_pool FROM pause)",
+    );
+    assert_eq!(b.handoff_deadline(&lease, 1), Err(Error::Quarantined));
+    execute("DROP VIEW temp.frozen_pool; UPDATE pause SET boot_id='earlier'");
+    assert_eq!(b.handoff_deadline(&lease, 1), Err(Error::NewWindowRequired));
+}
+
+#[test]
 fn throttle_from_another_boot_is_permanent_for_that_window() {
     let t = terms();
     let (dir, b) = start(t);
@@ -1156,3 +1199,4 @@ fn only_like_units_can_exceed_a_request_cap() {
 
 mod adapters;
 pub(crate) mod concurrent;
+mod subscriptions;

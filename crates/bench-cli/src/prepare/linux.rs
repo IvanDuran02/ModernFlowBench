@@ -10,7 +10,14 @@ use std::{
 };
 
 pub(crate) const CHECK: &str = include_str!("limits.py");
-const BUILD: &str = include_str!("build.py");
+const BUILD: &str = concat!(
+    "QUERY = r'''\n",
+    include_str!("python/query.py"),
+    "\n'''\n",
+    include_str!("python/service.py"),
+    "\n",
+    include_str!("build.py")
+);
 const VENDORED: &str = concat!(
     include_str!("rust/vendor.py"),
     "\n",
@@ -22,6 +29,7 @@ pub(crate) fn identity() -> Sha {
     digest(&json!([
         CHECK,
         BUILD,
+        include_str!("python.rs"),
         include_str!("rust/vendor.py"),
         include_str!("linux.rs"),
         include_str!("mod.rs"),
@@ -159,7 +167,13 @@ pub(crate) fn service(
         .stderr(Stdio::null());
 }
 
-pub(super) fn build(tools: &Tools, source: &Path, packages: &Path, recipe: &Recipe) -> Result<Sha> {
+pub(super) fn build(
+    tools: &Tools,
+    source: &Path,
+    packages: &Path,
+    recipe: &Recipe,
+    service: Option<&serde_json::Value>,
+) -> Result<Sha> {
     let mut random = [0; 16];
     let failed = |_| Error::Sandbox;
     File::open("/dev/urandom")
@@ -179,11 +193,13 @@ pub(super) fn build(tools: &Tools, source: &Path, packages: &Path, recipe: &Reci
         .spawn()
         .map_err(failed)?;
     // Only the fixed helper in Bubblewrap interprets the approved arguments.
+    let mut job = json!(recipe);
+    job["service"] = json!(service);
     let sent = child
         .stdin
         .take()
         .expect("pipe")
-        .write_all(json!(recipe).to_string().as_bytes());
+        .write_all(job.to_string().as_bytes());
     let mut answer = Vec::new();
     let read = child
         .stdout
@@ -212,10 +228,34 @@ pub(super) fn result(complete: bool, answer: Vec<u8>, recipe: &Recipe) -> Result
     if answer == b"scratch" {
         return Err(Error::Limit("scratch"));
     }
+    let service = recipe.services_digest.is_some();
+    if answer == b"sqlite-full" && service {
+        return Err(Error::Limit("SQLite capacity"));
+    }
     if answer == b"archive" {
         return Err(Error::Unsupported(
             "Cargo archive layout or expansion limit",
         ));
+    }
+    for stage in [
+        "migration",
+        "seed",
+        "migration-transaction",
+        "seed-transaction",
+        "readiness",
+        "exited",
+        "oversize",
+        "truncated",
+        "database",
+        "query",
+        "query-size",
+        "query-rows",
+        "query-columns",
+        "query-value",
+    ] {
+        if answer == stage.as_bytes() && service {
+            return Err(Error::Service(stage));
+        }
     }
     if answer == b"missing" {
         return Err(Error::Artifact(recipe.artifact.clone()));

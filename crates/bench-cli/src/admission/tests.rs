@@ -1,3 +1,4 @@
+use super::Output;
 use super::*;
 use crate::broker::tests::Scratch;
 use Error::{
@@ -734,7 +735,7 @@ fn journal_rules_and_version_are_checked() {
     }
     db.execute_batch("PRAGMA user_version=1").unwrap();
     assert_eq!(a.order(), Err(Version));
-    db.execute_batch("PRAGMA user_version=3; DROP TRIGGER proof")
+    db.execute_batch("PRAGMA user_version=4; DROP TRIGGER proof")
         .unwrap();
     assert_eq!(a.order(), Err(Version));
 }
@@ -814,6 +815,18 @@ fn child_process() {
             }
         }
         return;
+    }
+    if task == "disk" {
+        let a = disk_owner(&dir);
+        let c = disk_claim(&dir);
+        a.reserve(&c).unwrap();
+        a.stage(c.attempt, b"input").unwrap();
+        waiting(&a, c.attempt);
+        a.start(c.attempt).unwrap();
+        group(&dir, "one/cgroup.events", "populated 0");
+        a.retain(output(c.attempt)).unwrap();
+        a.release(c.attempt).unwrap();
+        panic!("missed disk transition")
     }
     if task == "stage" || task == "create" {
         initialize(&dir, &policy(), &fake(&dir)).unwrap();
@@ -1091,10 +1104,16 @@ fn disk_requires_a_device_and_an_inode_count() {
 fn replacement_and_damage_cannot_authorize_work() {
     let dir = setup();
     let a = open(&dir.0);
+    let other = setup();
+    fs::rename(dir.0.join(DATABASE), dir.0.join("old")).unwrap();
+    fs::rename(other.0.join(DATABASE), dir.0.join(DATABASE)).unwrap();
+    assert_eq!(a.order(), Err(Error::Storage));
+    fs::rename(dir.0.join("old"), dir.0.join(DATABASE)).unwrap();
     let replacement = setup();
     let old = dir.0.with_extension("original");
     fs::rename(&dir.0, &old).unwrap();
     fs::rename(&replacement.0, &dir.0).unwrap();
+    fs::rename(old.join(DATABASE), dir.0.join(DATABASE)).unwrap();
     let _original = Scratch(old);
     assert_eq!(a.order(), Err(Error::Storage));
     let db = storage::connect(&dir.0.join(DATABASE)).unwrap();
@@ -1123,4 +1142,166 @@ fn a_fence_during_measurement_prevents_a_commit() {
         open(&a.dir);
     }));
     assert_eq!(a.reserve(&claim(&dir.0, 1, 1)), Err(Lost));
+}
+
+fn disk_pool() -> Scratch {
+    let dir = files();
+    let mut p = policy();
+    p.ceilings.scratch_bytes = 1 << 20;
+    initialize(&dir.0, &p, &fake(&dir.0)).unwrap();
+    dir
+}
+
+fn disk_owner(dir: &Path) -> Controller {
+    let mut a = open(dir);
+    a.computer.disk = Some((2 << 20, 1000));
+    a
+}
+
+fn disk_claim(dir: &Path) -> Claim {
+    let mut c = claim(dir, 1, 10);
+    c.limits.scratch_bytes = 1 << 19;
+    c
+}
+
+fn output(id: Id) -> Output {
+    Output::drain(id, io::repeat(17).take(10000), 10000, || Ok(Capture::Keep)).unwrap()
+}
+
+#[test]
+fn cleanup_measures_the_inode_and_keeps_the_excerpt_charged() {
+    let dir = disk_pool();
+    let a = disk_owner(&dir.0);
+    let b = disk_owner(&dir.0);
+    let c = disk_claim(&dir.0);
+    let id = c.attempt;
+    a.reserve(&c).unwrap();
+    assert_eq!(b.stage(id, b"input"), Err(Ownership));
+    a.stage(id, &[3; 65536]).unwrap();
+    let path = dir.0.join(format!("stage-{}", id.hex()));
+    let held = File::open(&path).unwrap();
+    let allocated = held.metadata().unwrap().blocks() * 512;
+    assert!(allocated >= 65536);
+    assert!(
+        a.db()
+            .unwrap()
+            .execute("INSERT INTO release VALUES(?,'unstarted')", [id.0])
+            .is_err()
+    );
+    waiting(&a, id);
+    a.start(id).unwrap();
+    assert_eq!(b.retain(output(id)), Err(Ownership));
+    assert_eq!(a.retain(output(id)), Err(Running));
+    group(&dir.0, "one/cgroup.events", "populated 0");
+    a.retain(output(id)).unwrap();
+    assert!(a.retain(output(id)).is_err());
+    let lock = DirectoryLock::new(held.try_clone().unwrap()).unwrap();
+    assert_eq!(a.release(id), Err(Busy));
+    drop(lock);
+    assert_eq!(a.usage(id).unwrap(), None);
+    let mut db = b.db().unwrap();
+    let reading = b.measure(&db).unwrap();
+    a.release(id).unwrap();
+    assert_eq!(
+        reading.assess(&b.begin(&mut db).unwrap(), 10, None, false),
+        Err(Busy)
+    );
+    assert_eq!(held.metadata().unwrap().blocks(), 0);
+    assert_eq!(held.metadata().unwrap().nlink(), 0);
+    assert!(!path.exists());
+    let usage = b.usage(id).unwrap().unwrap();
+    assert_eq!(
+        usage,
+        Usage {
+            staged: allocated,
+            reclaimed: Some(allocated),
+            retained: 4096,
+            streamed: Some(10000),
+            digest: Some(Id::of(&[17; 10000])),
+            suppressed: false
+        }
+    );
+    let mut next = claim(&dir.0, 2, 1);
+    next.limits.scratch_bytes = 1 << 20;
+    assert_eq!(b.reserve(&next), Err(Short(ScratchBytes, 4096)));
+    next.limits.scratch_bytes -= 4096;
+    b.reserve(&next).unwrap();
+}
+
+#[test]
+fn no_replacement_can_authorize_deletion_even_after_reboot() {
+    for kind in ["missing", "changed", "replacement", "link", "hardlink"] {
+        let dir = disk_pool();
+        let a = disk_owner(&dir.0);
+        let c = disk_claim(&dir.0);
+        a.reserve(&c).unwrap();
+        a.stage(c.attempt, b"private").unwrap();
+        let path = dir.0.join(format!("stage-{}", c.attempt.hex()));
+        let other = dir.0.join("unrelated");
+        fs::write(&other, b"keep").unwrap();
+        match kind {
+            "missing" => fs::remove_file(&path).unwrap(),
+            "changed" => fs::write(&path, [0; 39]).unwrap(),
+            "replacement" => {
+                fs::rename(&path, dir.0.join("old")).unwrap();
+                fs::copy(dir.0.join("old"), &path).unwrap();
+            }
+            "link" => {
+                fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink(&other, &path).unwrap();
+            }
+            _ => fs::hard_link(&path, dir.0.join("also")).unwrap(),
+        }
+        assert_eq!(a.release(c.attempt), Err(Ownership), "{kind}");
+        drop(a);
+        write(&dir.0, BOOT, "00000000-0000-0000-0000-000000000002");
+        assert_eq!(Controller::on(&dir.0, fake(&dir.0)).err(), Some(Ownership));
+        assert_eq!(path.exists(), kind != "missing");
+        assert_eq!(fs::read(other).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn interrupt_staging_and_reclamation_with_a_live_peer() {
+    for step in [
+        "register",
+        "publish",
+        "published",
+        "retain",
+        "removing",
+        "unlink",
+        "reclaimed",
+        "release",
+    ] {
+        for after in [false, true] {
+            let dir = disk_pool();
+            let peer = disk_owner(&dir.0);
+            let mut other = claim(&dir.0, 2, 10);
+            other.limits.scratch_bytes = 1 << 18;
+            peer.reserve(&other).unwrap();
+            peer.stage(other.attempt, b"peer").unwrap();
+            let live = dir.0.join(format!("stage-{}", other.attempt.hex()));
+            let before = fs::read(&live).unwrap();
+            let status = child(&dir.0, "disk")
+                .env("ADMISSION_KILL", format!("{step}-{after}"))
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            assert_eq!(status.signal(), Some(9), "{step}-{after}");
+            let id = disk_claim(&dir.0).attempt;
+            let first = disk_owner(&dir.0);
+            let receipt = first.usage(id).unwrap().unwrap();
+            let kept = matches!(step, "removing" | "unlink" | "reclaimed" | "release")
+                || (step == "retain" && after);
+            assert_eq!(receipt.retained, if kept { 4096 } else { 0 });
+            assert_eq!(first.order().unwrap(), [other.attempt]);
+            assert!(!dir.0.join(format!("stage-{}", id.hex())).exists());
+            drop(first);
+            let second = disk_owner(&dir.0);
+            assert_eq!(second.usage(id).unwrap(), Some(receipt));
+            assert_eq!(second.order().unwrap(), [other.attempt]);
+            assert_eq!(fs::read(live).unwrap(), before);
+            peer.release(other.attempt).unwrap();
+        }
+    }
 }

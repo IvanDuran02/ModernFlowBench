@@ -1,7 +1,9 @@
 //! Concurrent admission for trusted controllers on one Linux computer.
 mod computer;
 mod output;
+mod staging;
 pub use output::{Capture, Output};
+pub use staging::Usage;
 #[cfg(test)]
 mod tests;
 
@@ -98,8 +100,21 @@ fn install(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("v1.sql"))?;
     db.execute_batch(include_str!("v2.sql"))?;
     db.execute_batch(include_str!("v3.sql"))?;
+    db.execute_batch(include_str!("v4.sql"))?;
     for table in [
-        "pool", "policy", "lease", "term", "start", "ready", "release", "lost",
+        "pool",
+        "policy",
+        "lease",
+        "term",
+        "start",
+        "ready",
+        "release",
+        "lost",
+        "stage",
+        "published",
+        "removing",
+        "reclaimed",
+        "diagnostic",
     ] {
         for action in ["UPDATE", "DELETE"] {
             db.execute_batch(&format!(
@@ -186,6 +201,7 @@ fn commit(tx: Transaction, step: &str) -> Result<()> {
 pub struct Controller {
     dir: PathBuf,
     folder: File,
+    database: File,
     computer: Computer,
     parent: String,
     boot: String,
@@ -200,7 +216,7 @@ fn connect(dir: &Path, computer: &Computer) -> Result<(Connection, String)> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let reference = Connection::open_in_memory()?;
     install(&reference)?;
-    if version != 3 || storage::schema(&db)? != storage::schema(&reference)? {
+    if version != 4 || storage::schema(&db)? != storage::schema(&reference)? {
         return Err(Error::Version);
     }
     let (machine, parent): (String, String) =
@@ -223,6 +239,15 @@ impl Controller {
 
     fn on(dir: &Path, computer: Computer) -> Result<Self> {
         let folder = storage::protected(dir)?;
+        let database = File::from(
+            linux::openat(
+                &folder,
+                DATABASE,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?,
+        );
         let (mut db, parent) = connect(dir, &computer)?;
         computer.groups()?;
         if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
@@ -262,6 +287,7 @@ impl Controller {
         let owner = Self {
             dir: dir.into(),
             folder,
+            database,
             computer,
             parent,
             boot,
@@ -276,7 +302,9 @@ impl Controller {
 
     fn db(&self) -> Result<Connection> {
         storage::protected(&self.dir)?;
-        if !storage::is_at(&self.folder, &self.dir) {
+        if !storage::is_at(&self.folder, &self.dir)
+            || !storage::is_at(&self.database, &self.dir.join(DATABASE))
+        {
             return Err(Error::Storage);
         }
         let (db, parent) = connect(&self.dir, &self.computer)?;
@@ -303,14 +331,21 @@ impl Controller {
     }
 
     fn recover(&self, db: &mut Connection) -> Result<()> {
-        // Reboot proves termination even when the controller file is missing.
+        // A reboot ends the processes, never the files. Only this recovery
+        // path can proceed without the former controller's lock.
+        if db
+            .prepare("SELECT 1 FROM active WHERE boot!=?")?
+            .exists([&self.boot])?
         {
-            let tx = self.begin(db)?;
-            if tx.execute(
-                "INSERT INTO release SELECT attempt,'restarted' FROM active WHERE boot!=?",
-                [&self.boot],
-            )? > 0
-            {
+            let _guard = storage::lock(&self.dir)?;
+            let attempts = db
+                .prepare("SELECT attempt FROM active WHERE boot!=? ORDER BY number")?
+                .query_map([&self.boot], |r| Ok(Id(r.get(0)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for attempt in attempts {
+                self.cleanup(db, attempt)?;
+                let tx = self.begin(db)?;
+                tx.execute("INSERT INTO release VALUES(?,'restarted')", [attempt.0])?;
                 commit(tx, "restarted")?;
             }
         }
@@ -382,6 +417,7 @@ impl Controller {
                 }
                 _ => continue,
             };
+            self.cleanup(db, Id(attempt))?;
             let tx = self.begin(db)?;
             tx.execute("INSERT INTO release VALUES(?,?)", (attempt, proof))?;
             commit(tx, proof)?;
@@ -439,6 +475,7 @@ impl Controller {
             }
             _ => return Err(Error::Running),
         };
+        self.cleanup(&mut db, attempt)?;
         let tx = self.begin(&mut db)?;
         if self.owned(&tx, attempt)?.1 != job {
             return Err(Error::Running);
@@ -467,7 +504,11 @@ struct Reading {
 }
 
 fn revision(db: &Connection) -> Result<i64> {
-    Ok(db.query_row("SELECT sum(revision) FROM pressure", [], |r| r.get(0))?)
+    Ok(db.query_row(
+        "SELECT sum(revision)+(SELECT count(*) FROM release) FROM pressure",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 impl Controller {
@@ -780,6 +821,14 @@ impl Reading {
                     .ok_or(Error::Storage)?;
             }
         }
+        // A released diagnostic still occupies policy capacity. Its actual
+        // storage is already absent from the free-space reading.
+        let retained: u64 = tx.query_row(
+            "SELECT coalesce(sum(length(excerpt)),0)
+            FROM diagnostic JOIN release USING(attempt)",
+            [],
+            |r| r.get(0),
+        )?;
         let mut levels = self.free.fields().map(|(pool, _)| (pool, Pressure::Normal));
         let mut emergency = None;
         let mut refusal = None;
@@ -836,8 +885,14 @@ impl Reading {
                 continue;
             }
             let extra = if starting { 0 } else { demand };
+            let persistent = if pool == Pool::ScratchBytes {
+                retained
+            } else {
+                0
+            };
             let ceiling = held[i]
-                .checked_add(extra)
+                .checked_add(persistent)
+                .and_then(|n| n.checked_add(extra))
                 .ok_or(Error::Storage)?
                 .saturating_sub(cap);
             let live = margin

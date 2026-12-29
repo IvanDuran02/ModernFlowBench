@@ -819,20 +819,70 @@ fn a_worker_is_not_blamed_for_what_others_did() {
     }
 }
 
+// A journal flush can stall the coordinator for the entire one-second trial.
+// Only a measured gap with this reason can take the place of a timeout.
+fn matches_end(expected: End, end: End, detail: Option<&str>, paused_ms: Option<u64>) -> bool {
+    if end == expected {
+        // A stall during shutdown is recorded after the verdict is known.
+        // A cancellation or memory kill also keeps its own verdict.
+        return matches!(paused_ms, Some(0 | 1_000..));
+    }
+    expected == End::Timeout
+        && end == End::Interrupted
+        && detail == Some("nobody listened for a while")
+        && matches!(paused_ms, Some(1_000..))
+}
+
+// Check every sample. A genuine stall cannot prove the ordinary outcome, so
+// take one fresh sample after a stall. A broken poll or heartbeat fails twice.
+pub(super) fn check_end(expected: End, case: impl std::fmt::Debug, run: impl Fn() -> Trial) {
+    let trial = run();
+    let report = trial.report();
+    let detail = report.detail.as_deref();
+    assert!(
+        matches_end(expected, report.end, detail, report.paused_ms),
+        "expected {expected:?} for {case:?}, got {report:?}"
+    );
+    if report.paused_ms != Some(0) {
+        let ordinary = run();
+        let report = ordinary.report();
+        assert_eq!(
+            (report.end, report.paused_ms),
+            (expected, Some(0)),
+            "second sample for {case:?} {report:?}"
+        );
+    }
+}
+
+#[test]
+fn only_a_measured_stall_can_replace_a_timeout() {
+    use End::{Cancelled, Interrupted, OutOfMemory, Timeout};
+    let gap = Some("nobody listened for a while");
+    for end in [Timeout, OutOfMemory, Interrupted, Cancelled] {
+        assert!(matches_end(end, end, None, Some(0)));
+        assert!(matches_end(end, end, None, Some(1_000)));
+        assert!(matches_end(end, end, None, Some(1_205)));
+        assert!(!matches_end(end, end, None, Some(999)));
+        assert!(!matches_end(end, end, None, None));
+    }
+    assert!(matches_end(Timeout, Interrupted, gap, Some(1_000)));
+    assert!(matches_end(Timeout, Interrupted, gap, Some(1_100)));
+    for paused in [None, Some(0), Some(999)] {
+        assert!(!matches_end(Timeout, Interrupted, gap, paused));
+    }
+    for detail in [None, Some("Storage"), Some("nobody listened")] {
+        assert!(!matches_end(Timeout, Interrupted, detail, Some(1_000)));
+    }
+    assert!(!matches_end(Cancelled, Interrupted, gap, Some(1_000)));
+    assert!(!matches_end(Timeout, Cancelled, gap, Some(1_000)));
+}
+
 /// It may have waited for something that the kernel killed. The time of a
 /// provider belongs to its workflow.
 #[test]
 fn a_late_worker_is_not_always_to_blame() {
     let plan = hasty();
-    for (exit, end) in [
-        ((None, Some(0)), End::Timeout),
-        ((None, Some(1)), End::OutOfMemory),
-        ((None, None), End::Interrupted),
-        // It ended while the provider was busy.
-        ((Some(1), Some(0)), End::Timeout),
-        ((Some(127), Some(0)), End::Interrupted),
-        ((Some(129), Some(0)), End::Interrupted),
-    ] {
+    let wait = |exit| {
         let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
         *fake.0.exit.lock().unwrap() = exit;
         let account = Account::new(1, 1);
@@ -843,9 +893,18 @@ fn a_late_worker_is_not_always_to_blame() {
             (demand(), "text".to_owned())
         };
         let inference = account.inference(&turn, &mut slow).unwrap();
-        let trial = runner.run(turn, Some(inference), &never()).unwrap();
-        assert_eq!(trial.report().end, end);
-        assert_eq!(trial.report().paused_ms, Some(0));
+        runner.run(turn, Some(inference), &never()).unwrap()
+    };
+    for (exit, end) in [
+        ((None, Some(0)), End::Timeout),
+        ((None, Some(1)), End::OutOfMemory),
+        ((None, None), End::Interrupted),
+        // It ended while the provider was busy.
+        ((Some(1), Some(0)), End::Timeout),
+        ((Some(127), Some(0)), End::Interrupted),
+        ((Some(129), Some(0)), End::Interrupted),
+    ] {
+        check_end(end, exit, || wait(exit));
     }
 }
 
@@ -965,22 +1024,22 @@ fn a_slow_broker_reply_counts_towards_the_deadline() {
 #[test]
 fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
     let plan = hasty();
-    // Silence, a flood of allowed messages, and an answer that is too late.
-    let works: [fn(&mut Inside, &Value); 3] = [
-        |inside, _| assert_eq!(inside.line(), None),
-        |inside, _| {
+    type Script = fn(&mut Inside, &Value);
+    let works: [(&str, Script); 3] = [
+        ("silence", |inside, _| assert_eq!(inside.line(), None)),
+        ("request flood", |inside, _| {
             for id in 1.. {
                 if inside.ask(id).is_none() {
                     break;
                 }
             }
-        },
-        |inside, _| {
+        }),
+        ("late answer", |inside, _| {
             sleep(Duration::from_millis(1200));
             inside.answer();
-        },
+        }),
     ];
-    let check = &|work: fn(&mut Inside, &Value)| {
+    let run = &|case: &str, work: Script| {
         let fake = Fake::new(work);
         let account = Account::new(1 << 40, 1 << 40);
         let mut runner = fake.create_for(&plan, &account).unwrap();
@@ -992,13 +1051,20 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
         let inference = account.inference(&turn, &mut script);
         let began = Instant::now();
         let trial = runner.run(turn, inference.ok(), &never()).unwrap();
-        assert_eq!(trial.report().end, End::Timeout);
-        assert!((1000..5000).contains(&trial.report().duration_ms.unwrap()));
-        assert!(began.elapsed() < Duration::from_secs(5));
+        let report = trial.report();
+        assert!(
+            matches!(report.duration_ms, Some(1000..5000)),
+            "{case} {report:?}"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{case} {report:?}"
+        );
+        trial
     };
     std::thread::scope(|scope| {
-        for work in works {
-            scope.spawn(move || check(work));
+        for (case, work) in works {
+            scope.spawn(move || check_end(End::Timeout, case, || run(case, work)));
         }
     });
 
@@ -1294,8 +1360,9 @@ fn a_worker_is_not_blamed_if_its_files_cannot_be_read() {
 /// The time of a trial can end while a request is prepared.
 #[test]
 fn nothing_is_sent_after_the_end() {
-    let (plan, cancel) = (hasty(), never());
-    for end in [End::Timeout, End::Cancelled] {
+    let plan = hasty();
+    let prepare = |end| {
+        let cancel = never();
         let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
         let account = Account::new(1, 1);
         let mut runner = fake.create_for(&plan, &account).unwrap();
@@ -1309,9 +1376,12 @@ fn nothing_is_sent_after_the_end() {
         };
         let inference = account.inference(&turn, &mut script).unwrap();
         let trial = runner.run(turn, Some(inference), &cancel).unwrap();
-        assert_eq!(trial.report().end, end);
         assert!(trial.report().operations.is_empty());
         assert_eq!(account.broker.calls(), Ok(0));
+        trial
+    };
+    for end in [End::Timeout, End::Cancelled] {
+        check_end(end, "preparing a request", || prepare(end));
     }
 }
 
@@ -1495,8 +1565,12 @@ fn every_arm_gets_the_same_inference_after_reopening() {
 
 #[test]
 fn revocation_ends_the_conversation() {
-    let plan = hasty();
-    for action in ["answer", "ask", "wait", "stopping"] {
+    // Give the first reply time to arrive even after a stall. We still
+    // require revocation to end an ordinary wait within one second.
+    let mut request = request();
+    request.config.timeout_seconds = 5;
+    let plan = lock_plan(request);
+    let run = |action: &'static str| {
         let account = Arc::new(Account::new(2, 2));
         let other = account.clone();
         let fake = Fake::new(move |inside, _| {
@@ -1528,7 +1602,7 @@ fn revocation_ends_the_conversation() {
         assert_eq!(
             (report.end, report.detail.as_deref()),
             (End::Interrupted, Some("Revoked")),
-            "{action}"
+            "{action} {report:?}"
         );
         assert!(report.answer.is_none() && trial.result().is_none());
         assert_eq!(
@@ -1536,8 +1610,15 @@ fn revocation_ends_the_conversation() {
             (1, 1, Ok(1))
         );
         if action == "wait" {
-            assert!(report.duration_ms.unwrap() < 1000);
+            assert!(
+                report.duration_ms.unwrap() < 1000 + report.paused_ms.unwrap(),
+                "{report:?}"
+            );
         }
+        trial
+    };
+    for action in ["answer", "ask", "wait", "stopping"] {
+        check_end(End::Interrupted, action, || run(action));
     }
 }
 

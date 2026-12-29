@@ -619,26 +619,43 @@ impl Drop for Unit {
     }
 }
 
-#[test]
-fn polling_a_live_group_is_not_a_pause() {
-    let scratch = crate::broker::tests::Scratch::new();
-    let events = scratch.0.join("cgroup.events");
-    fs::write(&events, "populated 1\n").unwrap();
+#[cfg(test)]
+fn test_unit(folder: &Path, state: &str) -> Box<Unit> {
+    let events = folder.join("cgroup.events");
+    fs::write(&events, state).unwrap();
     let group = Group {
         events: File::open(&events).unwrap(),
         memory: File::open(&events).unwrap(),
-        kill: File::create(scratch.0.join("cgroup.kill")).unwrap(),
+        kill: File::create(folder.join("cgroup.kill")).unwrap(),
     };
     let (stream, _) = UnixStream::pair().unwrap();
     let (status, _) = UnixStream::pair().unwrap();
-    let unit = Unit {
+    Box::new(Unit {
         name: "test".into(),
         stream,
         status,
         group,
-        project: Some(File::open(&scratch.0).unwrap()),
+        project: Some(File::open(folder).unwrap()),
         client: Client(Command::new("/usr/bin/true").env_clear().spawn().unwrap()),
-    };
+    })
+}
+
+#[test]
+fn a_pause_after_the_last_poll_counts_until_the_stop() {
+    let scratch = crate::broker::tests::Scratch::new();
+    let unit = test_unit(&scratch.0, "populated 0\n");
+    // One poll sees the empty group. The coordinator then stalls for 1.1 s.
+    let watch = Watch::scripted(&[5, 1_105]);
+    let stopped = unit.stop(Some(&watch)).unwrap();
+    assert_eq!(stopped.at, 1_105);
+    assert_eq!(watch.paused_ms(stopped.at as u64), 1_100);
+}
+
+#[test]
+fn polling_a_live_group_is_not_a_pause() {
+    let scratch = crate::broker::tests::Scratch::new();
+    let events = scratch.0.join("cgroup.events");
+    let unit = test_unit(&scratch.0, "populated 1\n");
     let start = super::Reading::now();
     let watch = Watch::new(start);
     // The worker closed its socket but the group is still populated.
@@ -650,7 +667,7 @@ fn polling_a_live_group_is_not_a_pause() {
             sleep(Duration::from_millis(1_100));
             fs::write(&events, "populated 0\n").unwrap();
         });
-        Box::new(unit).stop(Some(&watch)).unwrap()
+        unit.stop(Some(&watch)).unwrap()
     });
     assert!(stopped.at - stopping >= 1_000);
     let duration = stopped.at - start.ms();

@@ -1308,7 +1308,7 @@ answer("done")
     assert!(!files.contains_key("target/tool"));
 }
 
-/// Three paired measurements per arm. The two scripts, plans and worker
+/// Five paired measurements per arm. The two scripts, plans and worker
 /// limits are identical. Only the coordinator's recording is switched off.
 #[test]
 #[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
@@ -1332,8 +1332,6 @@ with open(data, "ab") as f:
     f.write(b"x" * ((96 << 20) - sum(os.stat(path).st_size for path in paths)))
 assert len(paths + extra) == 20000
 assert sum(os.stat(path).st_size for path in paths + extra) == 96 << 20
-# The second walk can reuse old digests, including on coarse clocks.
-time.sleep(2)
 infer(1, "first")
 start = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
 with open(data, "r+b") as f:
@@ -1351,7 +1349,9 @@ time.sleep(2)
 "#,
     );
     let mut rows = BTreeMap::<String, [_; 2]>::new();
-    for recording in [false, true, true, false, false, true] {
+    // Alternate which run goes first. Take the median of five pairs to
+    // reduce the effect of isolated slow launches on a shared host.
+    for recording in (0..5).flat_map(|pair| [pair % 2 == 1, pair % 2 == 0]) {
         let scratch = Scratch::new();
         let account = Account::new(6, 2);
         let mut runner = Runner::create(
@@ -1391,14 +1391,26 @@ time.sleep(2)
                     .unwrap();
                 assert_eq!(activity.commands().unwrap().len(), 1);
                 let seen = activity.observed().get().unwrap();
-                let cost = recording::sampler::COST.get();
-                println!(
-                    "{arm}: {ms} ms enabled, {elapsed:?} end to end, samples {:?} elapsed {:?} coordinator CPU, group {:?} ms {:?} bytes, states {:?}",
-                    cost.elapsed, cost.cpu, seen.cpu_ms, seen.peak_memory_bytes, seen.file_states
-                );
+                println!("{arm}: {ms} ms enabled, {elapsed:?} end to end");
+                let costs = recording::sampler::COSTS.take();
+                assert_eq!(costs.len(), 2);
                 assert_eq!(seen.file_states.len(), 2);
-                assert_eq!(seen.file_states[0].1.get(), Ok(&1));
-                assert_eq!(seen.file_states[1].1.get(), Ok(&2));
+                let mut next = 1;
+                for (cost, (_, state)) in costs.iter().zip(&seen.file_states) {
+                    println!(
+                        "{arm} sample {} us elapsed {} us coordinator CPU, state {:?}",
+                        cost.elapsed.as_micros(),
+                        cost.cpu.as_micros(),
+                        state.get()
+                    );
+                    match state.get() {
+                        Ok(n) => {
+                            assert_eq!(*n, next);
+                            next += 1;
+                        }
+                        Err(why) => assert_eq!(why, suite::activity::Reason::Limit),
+                    }
+                }
             } else {
                 println!("{arm}: {ms} ms disabled, {elapsed:?} end to end");
             }
@@ -1408,9 +1420,73 @@ time.sleep(2)
     for (arm, [mut off, mut on]) in rows {
         off.sort_unstable();
         on.sort_unstable();
-        assert_eq!((off.len(), on.len()), (3, 3));
-        let change = 100. * (on[1].0 as f64 / off[1].0 as f64 - 1.);
+        assert_eq!((off.len(), on.len()), (5, 5));
+        let change = 100. * (on[2].0 as f64 / off[2].0 as f64 - 1.);
         println!("{arm} median duration change {change:.3}%");
         assert!(change < 1.);
     }
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_second_mapped_write_between_replies_changes_the_observed_state() {
+    use suite::activity::Reason;
+    // The first write can dirty the page. A later write to the same mapping
+    // can then leave every timestamp unchanged, even after several seconds.
+    let script = worker(
+        r#"
+import mmap
+with open("cache.db", "w+b") as data:
+    data.truncate(1)
+    with mmap.mmap(data.fileno(), 1, access=mmap.ACCESS_WRITE) as mapping:
+        mapping[:] = b"a"
+        time.sleep(2.1)
+        start = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+        infer(1, "before")
+        mapping[:] = b"b"
+        infer(2, "after")
+        end = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+        with open("/tmp/mfb-activity-1.json", "w") as f:
+            json.dump(dict(format="activity-report-1",commands=[dict(start_ms=start,end_ms=end,
+                steps=["pytest"],cwd="/work",status="passed",start_state=1,end_state=1)],final_state=1),f)
+        answer(os.pread(data.fileno(), 1, 0).decode())
+        time.sleep(2)
+"#,
+    );
+    let scratch = Scratch::new();
+    let plan = locked();
+    let account = Account::new(2, 2);
+    let mut runner = Runner::create(
+        &scratch.0.join("run"),
+        &plan,
+        setup().stamp,
+        &script,
+        account.limits(),
+    )
+    .unwrap();
+    let turn = runner.turn().unwrap().unwrap();
+    let mut respond = |_: &str| {
+        broker::tests::concurrent::before_reply(&account.broker, || {
+            sleep(Duration::from_millis(500))
+        });
+        (demand(), "ok".into())
+    };
+    let inference = account.inference(&turn, &mut respond).unwrap();
+    let trial = runner.run(turn, Some(inference), &never()).unwrap();
+    assert_eq!(answer(&trial), "b");
+    let activity = runner
+        .activity(&runner.receipts().unwrap()[0])
+        .unwrap()
+        .unwrap();
+    let states = &activity.observed().get().unwrap().file_states;
+    assert_eq!(states.len(), 2);
+    assert_eq!(states[0].1.get(), Ok(&1));
+    assert_eq!(states[1].1.get(), Ok(&2));
+    let summary = activity.summary();
+    let checks = summary.checks.get().unwrap();
+    assert_eq!(checks.passed, 1);
+    assert_eq!(
+        checks.final_version.get().unwrap_err(),
+        Reason::ConcurrentChange
+    );
 }

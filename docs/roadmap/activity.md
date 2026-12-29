@@ -158,9 +158,11 @@ Both launches use `systemd-run --pipe --wait --quiet --collect`. Quiet mode supp
 
 The coordinator starts a read-only walk 50 ms into a model wait. It keeps a state only if the walk finishes at least 50 ms before the reply. This avoids replacing a harness reading at a check boundary with one from a different source. Shorter waits than 100 ms have no sample. A late or cancelled walk leaves a missing reading at the intended sampling point. A separate coordinator thread does the work. It never holds up a reply or the watch.
 
-The walk uses the same descriptors and mount restrictions as [final capture](../trials.md#what-counts-as-the-edit). It skips reserved generated folders and never changes permissions. Compare names, file contents, owner executable bits and exact link text. Never follow a link. Keep hashes in memory within this attempt and save only local state numbers. Reuse a file digest only when the device, inode, size, mode, modification and change timestamps still match. Reread entries dated within the preceding whole second of the last sample, since a coarse clock can give successive writes the same timestamp.
+The walk uses the same descriptors and mount restrictions as [final capture](../trials.md#what-counts-as-the-edit). It skips reserved generated folders and never changes permissions. Compare names, file contents, owner executable bits and exact link text. Never follow a link. Read every file again on each walk. Keep the tree digests in memory during this attempt and save only local state numbers. A [sandbox test](../../crates/bench-cli/src/trial/lab.rs) writes twice through the same shared memory mapping. The second write between samples must change the observed state even when the file timestamps stay the same.
 
-The same 500 ms and 96 MiB limits apply to each walk in every arm. Reaching a budget gives `limit`. An inaccessible entry, special file or change in a file or folder's metadata during its read gives `unavailable`. The walk cannot provide an atomic snapshot. Changes between reads may escape observation. No sample establishes that a background command started or stopped.
+Every arm uses the same budgets. Exceeding 500 ms, 20,000 files or 96 MiB gives `limit`. An entry outside the capture rules, such as a file over 16 MiB or more than 64 nested folders, gives `unavailable`. So does an inaccessible entry, a special file or a detected change in a file or folder's metadata during its read.
+
+A walk takes time and cannot give an atomic snapshot. A write through a shared mapping can leave metadata unchanged and go unnoticed during a sample. A change and a restoration between samples can also escape detection. No sample establishes that a background command started or stopped.
 
 ### How the library handles a report
 
@@ -211,27 +213,27 @@ If another command overlapped a check, compare the check's start and end states 
 
 When the harness reports a check running alone, its own file claims may include output from the check. Only differing coordinator readings from the start through the finish give `concurrent_change` in this case. The coordinator cannot tell output from an unreported edit. For example, if it sees state 7 at the start and 8 at the finish, it cannot establish which version the check tested. This holds even without an intermediate reading. The reported pass or failure still counts. A single reading or several identical readings inside the check do not affect its result.
 
-Equal file state numbers from one source promise equal file names, contents, executable bits and link text. A harness can lie about this. A source that can only establish that files were touched must use different numbers, so `changed` can mean possibly changed. Prefer the observation at each boundary. Either source can show a change between its own samples. Never compare a reported number with an observed one. Changes between samples can go unseen. Missing evidence leaves the affected measure empty with `missing_state`, `different_sources` or the measurement's reason. A tie that prevents choosing the preceding or last check gives `ambiguous_order`.
+Equal observed state numbers mean the walks read the same names, contents, executable bits and link text, subject to the [limits of a live walk](#sampling-files). Equal reported numbers are a claim by the harness. A source that can only establish that files were touched must use different numbers, so `changed` can mean possibly changed. Prefer the observation at each boundary. Either source can show a change between its own samples. Never compare a reported number with an observed one. Changes between samples can go unseen. Missing evidence leaves the affected measure empty with `missing_state`, `different_sources` or the measurement's reason. A tie that prevents choosing the preceding or last check gives `ambiguous_order`.
 
 Run `cargo test --locked -p modernflowbench-core --lib suite::activity` and `.venv/bin/python -I scripts/check-activity.py`. The [Python calculation](../../scripts/check-activity.py) counts individual milliseconds. The Rust calculation visits only interval boundaries. Both check the same private document digests, hand answers and [shell examples](../../crates/bench-core/src/suite/activity/shell-examples.json). Each shell example gives the input step, reported status, expected group, stored status and retained labels in that order.
 
 ### Recording cost
 
-Run the [trial lab](../trials.md#reproduce) on a dedicated Linux machine. This test alternates recording off and on in three pairs for each arm. Each run uses the same plan, memory limit and scripted worker. The worker fills its live tree to exactly 20,000 files and 96 MiB, waits two seconds for coarse timestamps to age, makes two 800 ms model requests with one same-size edit between them and leaves a report in scratch. Both samples must see the right state.
+Run the [trial lab](../trials.md#reproduce) on a dedicated Linux machine. This test compares recording off and on in five pairs per arm, alternating which runs first. Each run uses the same plan, memory limit and scripted worker. The worker fills its live tree to exactly 20,000 files and 96 MiB, makes two 800 ms model requests with one same-size edit between them and leaves a report in scratch. The lab prints the cost of each walk and any missing state. When both walks finish within budget they must see different states.
 
 ```sh
 cargo test --release --locked -p modernflowbench --lib trial::lab::activity_cost_at_the_suite_limits -- --ignored --exact --nocapture
 ```
 
-On 29 December 2026, the median recorded duration changed by less than 1% in each arm. These are small differences between independent runs on one machine. A decrease can come from timing noise. The two walks run during model waits, so their CPU time matters separately when several trials share a computer.
+On 29 December 2026, the median attempt duration changed by less than 1% in each arm. These small differences on one machine can come from timing noise. Each arm had five attempts with recording off and five with it on. All 30 walks finished within budget and detected the expected state. The slowest took 179 ms. A slower machine may reach the 500 ms limit and leave a state missing.
 
-| Arm | Median off | Median on | Change | Median elapsed for both walks | Median coordinator CPU for both walks |
+| Arm | Median off | Median on | Change | Median elapsed per sample | Median coordinator CPU per sample |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Bare | 3,838 ms | 3,857 ms | +0.50% | 226 ms | 224 ms |
-| Ordinary | 3,849 ms | 3,846 ms | −0.08% | 225 ms | 223 ms |
-| Portable current | 3,839 ms | 3,839 ms | 0.00% | 218 ms | 217 ms |
+| Bare | 1,829 ms | 1,829 ms | 0.00% | 164.9 ms | 164.2 ms |
+| Ordinary | 1,827 ms | 1,822 ms | −0.27% | 172.1 ms | 171.4 ms |
+| Portable current | 1,826 ms | 1,821 ms | −0.27% | 168.7 ms | 168.0 ms |
 
-The lab also times `Runner::run` end to end, including sandbox setup, final capture and journal writes outside the attempt clock. Median elapsed time changed by +0.51% for bare, −0.41% for ordinary and −0.49% for portable current. Recording adds no memory to the worker's group. The coordinator pays for a metadata cache and file hashes.
+The lab also times `Runner::run` end to end, including sandbox setup, final capture and journal writes outside the attempt clock. Median elapsed time changed by less than 0.01% for bare, −0.64% for ordinary and −0.42% for portable current. The walks run during model waits. Their CPU and memory costs fall on the coordinator and matter when several trials share a computer.
 
 ## Done when
 

@@ -1,7 +1,7 @@
 //! Only the coordinator pays for a sample. No reply, heartbeat or worker
 //! shutdown waits for this thread. Readings close to either edge of a model
 //! wait could hide a harness boundary in the same millisecond, so omit them.
-use super::{File, LIMIT, Measurement, Reading, Reason, boot_ms, files::sampling::Cache};
+use super::{File, LIMIT, Measurement, Reading, Reason, boot_ms, files::sampling::States};
 use modernflowbench_core::suite::GeneratedDirs;
 use std::{
     collections::BTreeMap,
@@ -21,7 +21,7 @@ struct Request {
 struct Samples {
     rows: BTreeMap<usize, (i64, Measurement<u64>)>,
     #[cfg(test)]
-    cost: Cost,
+    costs: Vec<Cost>,
 }
 
 #[cfg(test)]
@@ -33,7 +33,7 @@ pub(in crate::trial) struct Cost {
 
 #[cfg(test)]
 thread_local! {
-    pub(in crate::trial) static COST: std::cell::Cell<Cost>=std::cell::Cell::default();
+    pub(in crate::trial) static COSTS: std::cell::Cell<Vec<Cost>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -58,7 +58,7 @@ impl Sampler {
         let (requests, pending) = mpsc::sync_channel::<Request>(1);
         let thread = Builder::new()
             .spawn(move || {
-                let mut cache = Cache::default();
+                let mut states = States::default();
                 let mut samples = Samples::default();
                 for Request { index, ended } in pending {
                     if ended.recv_timeout(Duration::from_millis(MARGIN))
@@ -69,12 +69,14 @@ impl Sampler {
                     let cancelled = || !matches!(ended.try_recv(), Err(mpsc::TryRecvError::Empty));
                     #[cfg(test)]
                     let start = (std::time::Instant::now(), cpu());
-                    let sample = cache.sample(&root, policy.as_ref(), &cancelled);
+                    let sample = states.sample(&root, policy.as_ref(), &cancelled);
                     samples.rows.insert(index, (boot_ms(), sample));
                     #[cfg(test)]
                     {
-                        samples.cost.elapsed += start.0.elapsed();
-                        samples.cost.cpu += cpu() - start.1;
+                        samples.costs.push(Cost {
+                            elapsed: start.0.elapsed(),
+                            cpu: cpu() - start.1,
+                        });
                     }
                 }
                 samples
@@ -105,7 +107,7 @@ impl Sampler {
             })
             .unwrap_or_default();
         #[cfg(test)]
-        COST.set(samples.cost);
+        COSTS.set(samples.costs);
         let mut states = vec![];
         for (index, &[start, end]) in model.iter().enumerate() {
             if end - start < 2 * MARGIN {

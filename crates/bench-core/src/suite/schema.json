@@ -16,6 +16,7 @@
     { "$ref": "#/$defs/preflight" },
     { "$ref": "#/$defs/policy" },
     { "$ref": "#/$defs/plan" },
+    { "$ref": "#/$defs/plan2" },
     { "$ref": "#/$defs/setup" },
     { "$ref": "#/$defs/trial" },
     { "$ref": "#/$defs/capture" },
@@ -499,6 +500,27 @@
           }
         },
         "calls": { "$ref": "#/$defs/calls" }
+      }
+    },
+    "plan2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "suite_digest", "components", "request", "calls", "generated_dirs"],
+      "properties": {
+        "format": { "const": "locked-plan-2" },
+        "suite_digest": { "$ref": "#/$defs/sha" },
+        "components": { "$ref": "#/$defs/components" },
+        "request": { "$ref": "#/$defs/plan/properties/request" },
+        "calls": { "$ref": "#/$defs/calls" },
+        "generated_dirs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["names", "source_dirs"],
+          "properties": {
+            "names": { "const": [".cache", ".dart_tool", ".pytest_cache", ".venv", "__pycache__", "build", "dist", "node_modules", "target"] },
+            "source_dirs": { "type": "array", "items": { "$ref": "#/$defs/path" }, "uniqueItems": true }
+          }
+        }
       }
     },
     "setup": {

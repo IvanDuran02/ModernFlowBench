@@ -43,6 +43,110 @@ fn document(objects: &Objects, id: &str) -> Value {
 }
 
 #[test]
+fn original_plans_capture_all_files_and_reproduce_the_original_grade() {
+    use crate::suite::{Grade, Grader, Stamp, plan::legacy_plan};
+    let plan = legacy_plan();
+    assert!(plan.generated_dirs().is_none());
+    let run = Run::new(&plan, setup()).unwrap();
+    let files = after(&plan, 0, &[("target/output", Some("kept"))]);
+    let trial = run.record(&plan, report(0), Some(&files)).unwrap();
+    assert!(
+        trial
+            .result()
+            .unwrap()
+            .files()
+            .contains_key("target/output")
+    );
+
+    // These addresses are from the original lock_suite example at 695d02b.
+    let fixture = Fixture::load();
+    let example = fixture.trials(&plan, &run).unwrap().remove(0);
+    let attempt = "c8219b72d8ac566be74b2390602e9722c2c10cb4bedfd2e877aac9c9b9b968ed";
+    let capture = "f8bfaa8f0e64929a3b073c6eb64b2c33c5f3ca79495a05fbe0c0541f3c18d553";
+    let id = "687b0e22db28c18d9f58dfc5e72f97f80890d3013ad6a22909b81a6b7da6f576";
+    let trial = run
+        .trial(&plan, attempt, Some(capture), |key| {
+            Some(example.objects().get(key)?.to_vec())
+        })
+        .unwrap();
+    let stamp = Stamp {
+        namespace: "c".repeat(32).try_into().unwrap(),
+        created_ms: 4,
+    };
+    let mut driver = Parcel;
+    let mut grader = Grader::check(&plan, &run, stamp, &mut driver).unwrap();
+    let grade = grader.grade(&trial).unwrap().unwrap();
+    assert_eq!(grade.digest(), id);
+    let again = Grade::reopen(&plan, &run, &trial, id, |key| {
+        Some(grade.objects().get(key)?.to_vec())
+    })
+    .unwrap();
+    assert_eq!(again.record()["outcome"]["status"], "pass");
+}
+
+#[test]
+fn sparse_output_counters_never_wrap() {
+    let mut total = Omitted::default();
+    total.add(strict::SAFE - 1).unwrap();
+    total.add(1).unwrap();
+    assert_eq!(
+        total,
+        Omitted {
+            files: 2,
+            bytes: strict::SAFE
+        }
+    );
+    assert_eq!(total.add(1), Err(Refusal::Limit("omitted")));
+    assert_eq!(total.add(u64::MAX), Err(Refusal::Limit("omitted")));
+}
+
+#[test]
+fn a_submitted_edit_cannot_reintroduce_generated_output() {
+    let mut fixture = Fixture::load();
+    fixture.0["project"]["a/dist/source"] = json!("old");
+    let draft = fixture
+        .propose(crate::suite::fixture::request(), &mut Parcel)
+        .unwrap();
+    let digest = draft.digest().to_owned();
+    let plan = draft.lock(&digest).unwrap();
+    let run = Run::new(&plan, setup()).unwrap();
+    for n in 0..plan.schedule().len() {
+        for path in [
+            "b/dist/file",
+            "target/tool",
+            "src/pkg/__pycache__/a.pyc",
+            "a/node_modules/bin/b",
+        ] {
+            let left = after(&plan, n, &[(path, Some("planted"))]);
+            assert_eq!(
+                run.record(&plan, report(n), Some(&left)).err(),
+                Some(Refusal::Format("edit"))
+            );
+        }
+        // Files named like a directory, unexpected leftovers and real changes
+        // under a tracked dist/ are all part of the submitted edit.
+        for value in [None, Some("changed")] {
+            let changes = [
+                ("a/dist/source", value),
+                ("a/dist/new", Some("new")),
+                ("build", Some("script")),
+                ("build2/left", Some("unknown")),
+            ];
+            let left = after(&plan, n, &changes);
+            let trial = run.record(&plan, report(n), Some(&left)).unwrap();
+            let result = trial.result().unwrap().files();
+            for (path, text) in changes {
+                assert_eq!(result.get(path).map(File::bytes), text.map(str::as_bytes));
+            }
+        }
+        let left = after(&plan, n, &[("tests/target/trick", Some("bad"))]);
+        let trial = run.record(&plan, report(n), Some(&left)).unwrap();
+        assert_eq!(trial.edit().unwrap().protected(), ["tests/target/trick"]);
+        assert!(trial.result().is_none());
+    }
+}
+
+#[test]
 fn every_arm_is_graded_on_the_complete_project() {
     let fixture = Fixture::load();
     let (base, plan) = (fixture.tree().unwrap(), locked());

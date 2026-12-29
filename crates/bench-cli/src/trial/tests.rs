@@ -271,6 +271,37 @@ fn lock_plan(request: modernflowbench_core::suite::Request) -> Locked {
 }
 
 #[test]
+fn capture_uses_the_plan_even_if_the_worker_rewrites_ignore_rules() {
+    let mut fixture = Fixture::load();
+    fixture.0["project"]["a/dist/tracked"] = json!("old");
+    let draft = fixture.propose(request(), &mut Parcel).unwrap();
+    let digest = draft.digest().to_owned();
+    let plan = draft.lock(&digest).unwrap();
+    let fake = Fake::new(|inside, _| {
+        let root = &inside.project;
+        fs::write(root.join(".gitignore"), "*\n!b/dist/\n").unwrap();
+        fs::write(root.join("a/dist/tracked"), "edited").unwrap();
+        fs::create_dir_all(root.join("b/dist")).unwrap();
+        fs::write(root.join("b/dist/planted"), "poison").unwrap();
+        std::os::unix::fs::symlink("/usr", root.join("b/dist/link")).unwrap();
+        inside.answer();
+    });
+    let mut runner = fake.create(&plan).unwrap();
+    for _ in plan.schedule() {
+        let trial = run_next(&mut runner).unwrap();
+        let patch = trial.edit().unwrap().patch();
+        assert_eq!(
+            patch.paths().collect::<Vec<_>>(),
+            [".gitignore", "a/dist/tracked"]
+        );
+        assert!(trial.objects().iter().all(|(_, bytes)| bytes != b"poison"));
+        let result = trial.result().unwrap().files();
+        assert_eq!(result["a/dist/tracked"].bytes(), b"edited");
+        assert!(!result.contains_key("b/dist/planted"));
+    }
+}
+
+#[test]
 fn every_place_is_used_once_and_in_order() {
     let plan = locked();
     let tasks = Arc::new(Mutex::new(Vec::new()));

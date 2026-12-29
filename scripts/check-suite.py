@@ -229,8 +229,12 @@ def derive(fixture, request):
     unknown = sorted(row["component_id"] for row in components if row["state"] == "unknown" and row["material"])
     unknown += [f"expected.{part}" for part in ("model_id", "model_release", "harness_id", "harness_version", "effort")
                 if identity[part] is None]
-    index = objects.keep(dict(format="locked-plan-1", suite_digest=suite, components=fixture["components"],
-                              request=request, calls=calls))
+    # Neither the original files nor any control uses an output directory.
+    # Every case protects tests/ including any generated folders inside it.
+    generated = dict(names=[".cache", ".dart_tool", ".pytest_cache", ".venv", "__pycache__",
+                            "build", "dist", "node_modules", "target"], source_dirs=["tests"])
+    index = objects.keep(dict(format="locked-plan-2", suite_digest=suite, components=fixture["components"],
+                              request=request, calls=calls, generated_dirs=generated))
     policy = dict(
         format="plan-policy-1", approvals=[], config=config, portable=portable, order="order-1", seed=request["seed"],
         timeout="equal_deadline", holdout=None, max_retries=0, resource="synthetic", matched_blockers=unknown,
@@ -268,7 +272,8 @@ def derive(fixture, request):
     assert len(schedule) == len(cells) == len(kept) * len(arms) * config["repetitions"] > 0
     return objects, plan, dict(
         plan_digest=plan, suite_digest=suite, stamp=request["stamp"], expected=identity, primary=primary, tasks=tasks,
-        cells=len(schedule), policy=policy, preflight=preflight, profiles=profiles, rejected=rejected)
+        cells=len(schedule), policy=policy, preflight=preflight, profiles=profiles, rejected=rejected,
+        generated_dirs=generated)
 
 
 def derive_run(fixture, plan, plan_objects, setup):
@@ -513,6 +518,9 @@ samples["verifier-1"] = dict(format="verifier-1", recipe="rewards", script_diges
 private.validate(samples["isolated-grade-evidence-1"])
 private.validate(samples["verifier-1"])
 samples["profile-components-1"] = fixture["components"]
+samples["locked-plan-1"] = dict(samples["locked-plan-2"], format="locked-plan-1")
+del samples["locked-plan-1"]["generated_dirs"]
+private.validate(samples["locked-plan-1"])
 assert samples.keys() == {row["properties"]["format"]["const"]
                           for row in private.schema["$defs"].values()
                           if "format" in row.get("properties", {})}
@@ -563,6 +571,13 @@ invalid = {
         lambda d: d.update(matched_blockers=["expected.luck"])],
     "locked-plan-1": [
         lambda d: d["request"].pop("portable"), lambda d: d.update(suite_digest="0"),
+        lambda d: d.update(generated_dirs={})],
+    "locked-plan-2": [
+        lambda d: d.pop("generated_dirs"), lambda d: d.update(format="locked-plan-1"),
+        lambda d: d["generated_dirs"].update(names=["src"]),
+        lambda d: d["generated_dirs"].update(source_dirs=["../tests"]),
+        lambda d: d["generated_dirs"].update(source_dirs=["tests", "tests"]),
+        lambda d: d["generated_dirs"].update(ignore_file=".gitignore"),
         lambda d: d["request"]["expected"].update(effort="")],
     "run-setup-2": [
         lambda d: d["setup"]["limits"].pop("inference"),

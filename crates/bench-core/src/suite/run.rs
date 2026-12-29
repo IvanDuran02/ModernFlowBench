@@ -5,7 +5,7 @@ use super::{
     File, Patch, Refusal, Result, Tree,
     case::leak,
     inventory::digest,
-    plan::Locked,
+    plan::{Locked, folders},
     records::{Namespace, Objects, Sha, Stamp, fetch, field},
     strict,
     tree::{collides, entry},
@@ -16,6 +16,28 @@ use std::collections::BTreeMap;
 
 /// Requests for inference in one trial, so that its record always fits.
 pub const MAX_OPERATIONS: usize = 10_000;
+
+/// Directory entries excluded from an edit by the plan. Count each name
+/// once, including a symbolic link's own length, never its destination.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Omitted {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+impl Omitted {
+    /// Include one non-directory entry. Sparse lengths need not fit in a
+    /// JSON counter, even with a small sandbox memory limit.
+    pub fn add(&mut self, bytes: u64) -> Result<()> {
+        if self.files >= strict::SAFE || bytes > strict::SAFE.saturating_sub(self.bytes) {
+            return Err(Refusal::Limit("omitted"));
+        }
+        self.files += 1;
+        self.bytes += bytes;
+        Ok(())
+    }
+}
 
 /// Whether this status shows that a worker ran and ended on its own. The shell
 /// that starts it uses 126 and 127 if it cannot, and 128 and the number of a
@@ -235,6 +257,16 @@ impl Locked {
         let guarded = &case.ok_or(Refusal::Format("task"))?.protected;
 
         let patch = Patch::between(start, left);
+        // Capture must have removed all generated output. Enforce this
+        // independently when recording and replaying a stored edit.
+        if let Some(policy) = self.generated_dirs()
+            && patch
+                .paths()
+                .flat_map(folders)
+                .any(|dir| policy.matches(dir))
+        {
+            return Err(Refusal::Format("edit"));
+        }
         let among = |rules: &[String]| {
             let touches = |path: &&str| rules.iter().any(|rule| collides(rule, path));
             patch.paths().filter(touches).map(str::to_owned).collect()

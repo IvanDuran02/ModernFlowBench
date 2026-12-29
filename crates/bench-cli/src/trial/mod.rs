@@ -524,12 +524,12 @@ impl<'p> Runner<'p> {
                 report.answer = Some(answer);
                 // The worker may have used the time for more changes.
                 let files = if stopped.at < deadline {
-                    files::read(&project, &start.source)
+                    files::capture(&project, &start.source, self.plan.generated_dirs())
                 } else {
                     Err(Problem::Host("stopped after the deadline".into()))
                 };
                 let (end, problem) = match files {
-                    Ok(tree) => {
+                    Ok((tree, _omitted)) => {
                         left = Some(tree);
                         (End::Collected, None)
                     }

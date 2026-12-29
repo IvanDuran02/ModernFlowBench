@@ -19,7 +19,7 @@ Each step consumes the proof from the one before it. Skipping a step does not co
 | `Draft` | Every kept task works in every selected arm. A task that fails in one arm leaves all arms. |
 | `Locked` | A person confirmed the digest of this exact draft. Only now does a schedule exist. |
 
-Show `Draft::review` before asking for confirmation. It shows what is compared, the requested agent, the settings, the tasks, open questions, rejected cases, lost coverage and what happens to each component in each arm.
+Show `Draft::review` before asking for confirmation. It shows what is compared, the requested agent, the settings, the tasks, open questions, rejected cases, lost coverage, what happens to each component in each arm and [which folders are for output](#reserve-build-folders).
 
 ## Write a case
 
@@ -86,6 +86,14 @@ A case that cannot prove itself is quarantined with one of these reasons.
 The [filename rules](../crates/bench-core/src/context.rs) shared with discovery report files that an agent might load. Each of them needs an owner before a plan can exist. Files that belong to a blocked component are left out of every arm. A replaced or unknown component cannot own project files, so that no arm loses them without a visible reason. Declare project settings as `blocked_host`, and as `material` if they could change results. Known agent files cannot count as documentation. Files that can start programs, such as `.mcp.json`, `.vscode/mcp.json` or hook settings, cannot count as documentation, instructions, skills or memory. Instructions, skills and memory in state `available` must be nothing but text. Agents also read [settings from Markdown](../crates/bench-core/src/suite/markdown.rs), such as hooks or another model in the front matter, and run commands written as `` !`command` ``. The planner refuses these commands, a fence of three backticks immediately followed by `!` anywhere in the text, invalid UTF-8 and NUL. Front matter has to be a plain list of known fields between two lines that are exactly `---`. Other openings or ends, such as `---json`, `+++` or `...`, and control characters or unusual line separators in it are refused, because other programs could read them differently. Spaces, empty lines, byte order marks and control characters before it change nothing. Home files have stricter rules, because the benchmark writes them itself. Each must be a Markdown file (`.md` or `.mdc`) in UTF-8 without the executable bit, inside the folder of a known agent such as `.codex` or `.claude`. Its place has to match the kind of the component. Skills are in `skills/<name>/`, memory is below a folder named `memory` or `memories`, and everything else counts as instructions. Known credential files and private keys are refused. These rules apply to every listed file, even if no selected arm uses it. Declare a skill that needs scripts, or a customization in another place, as `blocked_host` for now.
 
 **If a material part is blocked,** a plan with `current` is refused. Setting `portable` accepts an arm without the listed parts. That arm is named `portable_current` and recorded as an ablation, so no report can present it as the full setup. A material part in state `unknown`, or an unknown part of the requested agent, does not stop a plan. It appears in `matched_blockers`, and a later report must not call the arms matched while that list has entries.
+
+## Reserve build folders
+
+The plan reserves directories named `.cache`, `.dart_tool`, `.pytest_cache`, `.venv`, `__pycache__`, `build`, `dist`, `node_modules` or `target` for temporary output. Names match exactly, at any depth. A file named `build` and a directory named `build-tools` are ordinary source. Ignore files have no say.
+
+The review lists exceptions as project-relative paths. If the complete snapshot, a scripted edit or a protected rule uses a reserved name, the outermost matching folder at that path and **everything below it** stay under the source rules. Protected subtrees stay visible too, even if someone adds a cache inside one. The planner decides once for all tasks and arms before anyone runs, including files that a profile hides. Reopening derives the same exceptions again.
+
+For example, tracking `a/dist/index.js` keeps additions, changes and deletions in `a/dist/` visible. A new `b/dist/` is still output. A new source file there would be left out along with the build products. Check these paths before locking. If a task needs such a directory, include it in the snapshot or a scripted solution, or leave that task out. [Capture](trials.md#what-counts-as-the-edit) keeps only totals for discarded output.
 
 ## Exclude symmetrically
 
@@ -213,10 +221,13 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 | | `approvals`, `holdout`, `max_retries` | Always `[]`, `null` and 0. |
 | | `order`, `seed`, `timeout`, `resource` | `order-1` and its seed, the same deadline for every arm, and `synthetic`. |
 | | `portable`, `matched_blockers` | Whether missing parts were accepted, and what prevents a matched claim. |
-| | `index_digest` | The `locked-plan-1` document. |
-| `locked-plan-1` | `suite_digest`, `components`, `calls` | The suite, the complete component list and every driver call of the preflight. |
+| | `index_digest` | The locked plan index, including its capture policy when present. |
+| `locked-plan-1`, `locked-plan-2` | `suite_digest`, `components`, `calls` | The suite, the complete component list and every driver call of the preflight. |
 | | `request.expected` | The requested model, release, harness, version and effort. `null` means unknown. |
 | | `request.stamp`, `config`, `seed`, `portable` | Name and time of the plan, and the settings repeated in its policy. |
+| `locked-plan-2` only | `generated_dirs.names`, `generated_dirs.source_dirs` | Sorted lists of reserved directory names and exceptions, without trailing slashes. Exceptions cover the entire subtree. |
+
+New proposals use `locked-plan-2`. A `locked-plan-1` index keeps the original whole-tree capture rules. It has no reserved folders. Reopen old plans, trials and grades under their original digests. Making a new proposal for the same project requires a fresh confirmation.
 
 ## Limits
 

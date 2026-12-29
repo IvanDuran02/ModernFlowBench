@@ -12,7 +12,7 @@ const CHAIN: &str = "Remove the symbolic link loop or shorten the chain to at mo
 
 /// A parent step after a named component could undo a link instead of a
 /// directory. Accept parent steps only while still in the link's own ancestry.
-fn destination(path: &str, target: &str) -> Result<String, &'static str> {
+pub(super) fn destination(path: &str, target: &str) -> Result<String, &'static str> {
     if target.is_empty() || target.len() > MAX_TARGET || target.starts_with('/') {
         return Err(INVALID);
     }

@@ -1136,33 +1136,138 @@ fn source_links_must_belong_to_the_arm_and_managed_links_are_evidence() {
         let mut files = start.files().clone();
         files.insert("AGENTS.md".into(), File::new(false, b"new rules"));
         files.insert("rates".into(), File::link("AGENTS.md"));
-        assert!(matches!(record(files.clone()), Err(Refusal::Link(..))));
+        let missing = Some(Refusal::Link(
+            "rates".into(),
+            "A source link is missing its target.",
+        ));
+        assert_eq!(record(files.clone()).err(), missing);
         // A missing destination cannot become valid through restoration.
         files.remove("AGENTS.md");
         let stopped = |files: &_| run.record_files(&plan, report(n), Some(files));
-        assert!(matches!(stopped(&files), Err(Refusal::Link(..))));
+        assert_eq!(stopped(&files).err(), missing);
 
         let mut files = start.files().clone();
-        files.insert("CLAUDE.md".into(), File::link("missing"));
-        let dangling = stopped(&files).unwrap();
-        let replay = run
-            .trial(&plan, dangling.attempt(), dangling.capture(), |id| {
-                dangling.objects().get(id).map(<[u8]>::to_vec)
-            })
-            .unwrap();
-        assert_eq!(replay.edit(), dangling.edit());
-        assert_eq!(replay.result(), Some(&fixture.tree().unwrap()));
-
-        // Evidence must still satisfy the path and target restrictions.
-        for target in ["/outside", "../outside", "CLAUDE.md", "src", "rates/."] {
+        // The same text is evidence on a managed path, never a source link.
+        for target in [
+            "missing",
+            "/outside",
+            "../outside",
+            "CLAUDE.md",
+            "src",
+            "rates/.",
+            &("./".repeat(1024) + "src/parcel.c"),
+            &"x".repeat(4095),
+        ] {
             files.insert("CLAUDE.md".into(), File::link(target));
-            assert!(
-                matches!(stopped(&files), Err(Refusal::Link(..))),
-                "{target}"
-            );
+            let trial = stopped(&files).unwrap();
+            let reopened = run
+                .trial(&plan, trial.attempt(), trial.capture(), |id| {
+                    trial.objects().get(id).map(<[u8]>::to_vec)
+                })
+                .unwrap();
+            assert_eq!(reopened.result(), Some(&fixture.tree().unwrap()));
+            assert_eq!(reopened.edit(), trial.edit());
+            let mut rows = reopened.edit().unwrap().patch().files();
+            assert_eq!(rows.next(), Some(("CLAUDE.md", Some(&File::link(target)))));
+            assert_eq!(rows.next(), None);
+            assert!(reopened.report().detail.is_none());
+            assert!(Tree::new(files.clone()).is_err());
+
+            let mut source = start.files().clone();
+            source.insert("rates".into(), File::link(target));
+            assert!(matches!(stopped(&source), Err(Refusal::Link(..))));
         }
-        files.insert("CLAUDE.md".into(), File::link(&"x".repeat(2049)));
+        // Name, conflict and recording limits still apply to evidence.
+        files.insert("CLAUDE.md".into(), File::link(&"x".repeat(4096)));
         assert!(matches!(stopped(&files), Err(Refusal::Link(..))));
+        files.insert("CLAUDE.md".into(), File::link("anything"));
+        for path in ["CLAUDE.md/child", "docs/../rules"] {
+            files.insert(path.into(), File::new(false, b"text"));
+            assert_eq!(stopped(&files).err(), Some(Refusal::Path(path.into())));
+            files.remove(path);
+        }
+    }
+}
+
+#[test]
+fn managed_edits_leave_the_same_result_in_every_arm() {
+    let mut seed = 0x001e_af52_u32;
+    let mut pick = |count: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as usize % count
+    };
+    let text = || Some(File::new(false, b"new"));
+    let link = |target| Some(File::link(target));
+    let managed = [
+        ("AGENTS.md", None),
+        ("AGENTS.md", link("CLAUDE.md")),
+        ("CLAUDE.md", link("AGENTS.md")),
+        ("AGENTS.md/child", text()),
+        ("CLAUDE.md", link("/outside")),
+        ("README.md", link("docs")),
+        ("docs", text()),
+        ("docs", link("README.md")),
+        ("docs/pricing.md", link("../README.md")),
+        ("docs/pricing.md", text()),
+    ];
+    let source = [
+        (RATES, text()),
+        (RATES, None),
+        ("rates", text()),
+        ("rates", link("AGENTS.md")),
+        ("rates", link("docs/pricing.md")),
+        ("rates", link("src/parcel.c")),
+        ("rates", link("price")),
+        ("new", link("missing")),
+    ];
+    // Replace a file or a whole directory, just as a worker could on disk.
+    let apply = |files: &mut BTreeMap<String, File>, (path, file): &(&str, Option<File>)| {
+        files.retain(|name, _| !collides(name, path));
+        if let Some(file) = file {
+            files.insert((*path).into(), file.clone());
+        }
+    };
+    for linked in [false, true] {
+        let mut fixture = Fixture::load();
+        fixture.component("pricing_docs")["paths"] = json!(["docs/pricing.md"]);
+        fixture.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
+        if linked {
+            fixture.0["links"] = json!({"CLAUDE.md":"AGENTS.md", "price":"rates", "rates":RATES});
+        } else {
+            fixture.0["project"]["CLAUDE.md"] = json!("rules");
+        }
+        let draft = fixture
+            .propose(crate::suite::fixture::request(), &mut Parcel)
+            .unwrap();
+        let id = draft.digest().to_owned();
+        let plan = draft.lock(&id).unwrap();
+        let arms = ["bare", "ordinary", "portable_current"].map(|arm| {
+            (
+                cell(&plan, "heavy", arm),
+                plan.start(arm).unwrap().source.files(),
+            )
+        });
+        // Compare the full tree given to the grader, or the exact refusal.
+        let judge = |n, files: &_| plan.judge_files(n, files).map(|edit| edit.result);
+        let unchanged = judge(arms[0].0, arms[0].1).unwrap();
+        for _ in 0..512 {
+            let edits = (0..=pick(3))
+                .map(|_| &managed[pick(managed.len())])
+                .collect::<Vec<_>>();
+            let mixed = &source[pick(source.len())];
+            let mut ordinary = arms[0].1.clone();
+            apply(&mut ordinary, mixed);
+            let expected = judge(arms[0].0, &ordinary);
+            for (n, start) in arms {
+                let mut left = start.clone();
+                for change in &edits {
+                    apply(&mut left, change);
+                }
+                assert_eq!(judge(n, &left).as_ref(), Ok(&unchanged), "{n} {edits:?}");
+                apply(&mut left, mixed);
+                assert_eq!(judge(n, &left), expected, "{n} {edits:?} {mixed:?}");
+            }
+        }
     }
 }
 

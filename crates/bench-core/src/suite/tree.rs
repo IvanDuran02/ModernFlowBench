@@ -194,9 +194,9 @@ impl Tree {
             None
         }
     }
-    // Evidence can include managed links whose destination was removed.
-    // Validate every name and target before deciding which rows to grade.
-    pub(super) fn inspect(files: &BTreeMap<String, File>) -> Result<BTreeMap<&str, Option<&str>>> {
+    // Size, names and file/folder collisions apply even to private evidence.
+    // Only entries that will form a tree need link resolution.
+    pub(super) fn check_entries(files: &BTreeMap<String, File>) -> Result<()> {
         if files.values().any(|f| f.bytes.len() > MAX_FILE) {
             return Err(Refusal::Limit(
                 "A project file exceeds 16 MiB. Split the file or select a smaller root.",
@@ -210,11 +210,12 @@ impl Tree {
         if let Some(path) = files.keys().find(wrong) {
             return Err(Refusal::Path(path.clone()));
         }
-        links::inspect(files, File::target, |_| false)
-            .map_err(|(path, reason)| Refusal::Link(path.into(), reason))
+        Ok(())
     }
     pub fn new(files: BTreeMap<String, File>) -> Result<Self> {
-        let edges = Self::inspect(&files)?;
+        Self::check_entries(&files)?;
+        let edges = links::inspect(&files, File::target, |_| false)
+            .map_err(|(path, reason)| Refusal::Link(path.into(), reason))?;
         let mut links = BTreeMap::new();
         for (path, dest) in edges {
             let name = dest.ok_or_else(|| {

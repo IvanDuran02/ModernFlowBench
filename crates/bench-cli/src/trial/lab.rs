@@ -1064,6 +1064,9 @@ assert os.readlink("alias") == "bin/tool"
 assert os.readlink("bin/tool") == "../pkg/target/tool"
 os.unlink("bin/tool")
 os.symlink(".././src/rates.def","bin/tool")
+if os.path.lexists("AGENTS.md"):
+    os.unlink("AGENTS.md")
+os.symlink("/" + "x" * 4094, "AGENTS.md")
 os.mkdir("target")
 os.symlink("/outside","target/tool")
 answer("done")
@@ -1073,6 +1076,18 @@ answer("done")
     let omitted = trial.report().omitted.as_ref().unwrap();
     assert_eq!((omitted.files, omitted.bytes), (1, 8));
     let files = trial.result().unwrap().files();
+    let edit = trial.edit().unwrap();
+    assert_eq!(edit.managed(), ["AGENTS.md"]);
+    let (_, entry) = edit
+        .patch()
+        .files()
+        .find(|(path, _)| *path == "AGENTS.md")
+        .unwrap();
+    assert_eq!(entry.unwrap().target().unwrap().len(), 4095);
+    assert_eq!(
+        files["AGENTS.md"],
+        fixture.tree().unwrap().files()["AGENTS.md"]
+    );
     assert_eq!(files["alias"].target(), Some("bin/tool"));
     assert_eq!(files["bin/tool"].target(), Some(".././src/rates.def"));
     assert_eq!(files["pkg/target/tool"].bytes(), b"tracked");

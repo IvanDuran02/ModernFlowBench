@@ -5,6 +5,7 @@ use super::{
     File, Patch, Refusal, Result, Tree,
     case::leak,
     inventory::digest,
+    links,
     plan::{GeneratedDirs, Locked, folders},
     records::{Namespace, Objects, Sha, Stamp, fetch, field},
     strict,
@@ -323,7 +324,7 @@ impl Locked {
         let case = entries.find(|case| *case.task == *cell.task_id);
         let guarded = &case.ok_or(Refusal::Format("task"))?.protected;
 
-        let edges = Tree::inspect(left)?;
+        Tree::check_entries(left)?;
         let patch = Patch::from_files(start, left);
         // Capture must have removed all generated output. Enforce this
         // independently when recording and replaying a stored edit.
@@ -335,34 +336,46 @@ impl Locked {
         {
             return Err(Refusal::Format("edit"));
         }
-        for (path, dest) in edges {
-            if self.is_managed(path) {
-                continue;
+        let among = |rules: &[String]| {
+            let touches = |path: &&str| rules.iter().any(|rule| collides(rule, path));
+            patch.paths().filter(touches).map(str::to_owned).collect()
+        };
+        let managed: Vec<String> = among(&self.draft().managed);
+        // A worker may have left a loop, a folder alias or an absolute
+        // target. Keep only its text, up to the Linux symlink limit.
+        for path in &managed {
+            if let Some(text) = left.get(path).and_then(File::target)
+                && text.len() > 4095
+            {
+                return Err(Refusal::Link(
+                    path.clone(),
+                    "Link text exceeds 4,095 bytes.",
+                ));
             }
+        }
+        let kept = patch.without(&managed);
+        // Only a changed source link can introduce a step into managed
+        // context. Check it before restoring context from the full project.
+        // Applying the remaining edit below checks every complete chain.
+        for (path, file) in kept.files() {
+            let Some(text) = file.and_then(File::target) else {
+                continue;
+            };
             if !start.is_link(path) {
                 return Err(Refusal::Link(
                     path.into(),
                     "New project links are not allowed.",
                 ));
             }
-            // A retained source edit must not point at context restored
-            // from a different arm when the full project is reconstructed.
-            let dest = dest.ok_or_else(|| {
-                Refusal::Link(path.into(), "A source link is missing its target.")
-            })?;
-            if self.is_managed(dest) {
+            let dest = links::destination(path, text)
+                .map_err(|reason| Refusal::Link(path.into(), reason))?;
+            if self.is_managed(&dest) {
                 return Err(Refusal::Link(
                     path.into(),
-                    "A source link cannot point at managed context.",
+                    "A source link is missing its target.",
                 ));
             }
         }
-        let among = |rules: &[String]| {
-            let touches = |path: &&str| rules.iter().any(|rule| collides(rule, path));
-            patch.paths().filter(touches).map(str::to_owned).collect()
-        };
-        let managed: Vec<String> = among(&self.draft().managed);
-        let kept = patch.without(&managed);
         Ok(Edit {
             protected: among(guarded),
             result: kept.apply(&suite.env.tree)?,
@@ -505,8 +518,8 @@ impl Run {
         self.record_files(plan, report, left.map(Tree::files))
     }
 
-    /// Record the stopped project before it is a buildable tree. A managed
-    /// link may be dangling here. The graded tree is always complete.
+    /// Record stopped entries. Managed link text is private evidence only.
+    /// Only the checked result tree can go to a verifier.
     pub fn record_files(
         &self,
         plan: &Locked,

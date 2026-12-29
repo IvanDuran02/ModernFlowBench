@@ -2139,17 +2139,22 @@ fn unused(_: &str) -> (Simulated, String) {
 
 #[test]
 fn managed_link_edits_never_decide_the_grade_of_any_arm() {
+    use modernflowbench_core::suite::File as Source;
     use std::os::unix::fs::symlink;
     let mut fixture = Fixture::load();
     fixture.0["cases"]
         .as_array_mut()
         .unwrap()
         .retain(|case| case["candidate"]["task_id"] == "heavy");
+    let prepare = |fixture: &Fixture| {
+        let proposed = fixture.propose(request(), &mut Parcel).unwrap();
+        let digest = proposed.digest().to_owned();
+        (proposed.lock(&digest).unwrap(), fixture.tree().unwrap())
+    };
+    let plain = prepare(&fixture);
     fixture.0["links"] = json!({"CLAUDE.md":"AGENTS.md", "rates":"src/rates.def"});
     fixture.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
-    let proposed = fixture.propose(request(), &mut Parcel).unwrap();
-    let digest = proposed.digest().to_owned();
-    let plan = proposed.lock(&digest).unwrap();
+    let linked = prepare(&fixture);
     let solution = fixture.case("heavy", "solutions")["reference"]["src/rates.def"]["data"]
         .as_str()
         .unwrap()
@@ -2164,8 +2169,25 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
         "replace with text",
         "dangling managed",
         "dangling source",
+        "loop through instructions",
+        "replace target with folder",
+        "link to docs",
+        "absolute managed",
     ] {
+        // The plain project has no links and only the bare arm lacks docs.
+        let (plan, original) = if change == "link to docs" {
+            &plain
+        } else {
+            &linked
+        };
         for correct in [false, true] {
+            let mut graded = original.files().clone();
+            if correct {
+                graded.insert(
+                    "src/rates.def".into(),
+                    Source::new(false, solution.as_bytes()),
+                );
+            }
             let fix = correct.then(|| solution.to_owned());
             let fake = Fake::new(move |inside, _| {
                 let root = &inside.project;
@@ -2193,11 +2215,29 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
                         unlink(&root.join("rates"));
                         symlink("missing", root.join("rates")).unwrap();
                     }
+                    "loop through instructions" => {
+                        unlink(&target);
+                        symlink("CLAUDE.md", target).unwrap();
+                    }
+                    "replace target with folder" => {
+                        unlink(&target);
+                        fs::create_dir(&target).unwrap();
+                        fs::write(target.join("child"), "new rules").unwrap();
+                    }
+                    "link to docs" => {
+                        let readme = root.join("README.md");
+                        unlink(&readme);
+                        symlink("docs", readme).unwrap();
+                    }
+                    "absolute managed" => {
+                        unlink(&link);
+                        symlink("/private/notes", link).unwrap();
+                    }
                     _ => unreachable!(),
                 }
                 inside.answer();
             });
-            let mut runner = fake.create(&plan).unwrap();
+            let mut runner = fake.create(plan).unwrap();
             let mut arms = BTreeSet::new();
             let invalid = change == "dangling source";
             for place in plan.schedule() {
@@ -2217,9 +2257,15 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
                 let edit = trial.edit().unwrap();
                 let expected = match (change, arm.as_str()) {
                     ("delete target", "portable_current")
-                    | ("restore link", "portable_current") => vec!["AGENTS.md"],
+                    | ("restore link", "portable_current")
+                    | ("loop through instructions", _) => vec!["AGENTS.md"],
                     ("delete target", _) => vec![],
                     ("restore link", _) => vec!["AGENTS.md", "CLAUDE.md"],
+                    ("replace target with folder", "portable_current") => {
+                        vec!["AGENTS.md", "AGENTS.md/child"]
+                    }
+                    ("replace target with folder", _) => vec!["AGENTS.md/child"],
+                    ("link to docs", _) => vec!["README.md"],
                     _ => vec!["CLAUDE.md"],
                 };
                 assert_eq!(edit.managed(), expected, "{arm} {change}");
@@ -2231,12 +2277,7 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
                         .unwrap();
                     assert_eq!(file.unwrap().target(), Some("missing"));
                 }
-                let files = trial.result().unwrap().files();
-                assert_eq!(files["CLAUDE.md"].target(), Some("AGENTS.md"));
-                assert_eq!(
-                    files["AGENTS.md"],
-                    fixture.tree().unwrap().files()["AGENTS.md"]
-                );
+                assert_eq!(trial.result().unwrap().files(), &graded, "{arm} {change}");
             }
             assert_eq!(
                 arms,
@@ -2246,7 +2287,7 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
             drop(runner);
             // Grade the reopened evidence from the journal, including the
             // dangling link that cannot appear in a complete project.
-            let store = grading::Grades::open(&dir, &plan).unwrap();
+            let store = grading::Grades::open(&dir, plan).unwrap();
             let stamp = Stamp {
                 namespace: "c".repeat(32).try_into().unwrap(),
                 created_ms: 5,

@@ -18,7 +18,7 @@ use crate::broker::{
 use files::Problem;
 use modernflowbench_core::suite::{
     Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, Namespace, Proof, Quota, Refusal, Report, Run,
-    Setup, Sha, Stamp, Tree, Trial, own_exit,
+    Setup, Sha, Stamp, TRIAL_GRACE_SECONDS as GRACE_SECONDS, Tree, Trial, own_exit,
 };
 use rusqlite::Connection;
 use sandbox::{Host, Spec, Systemd};
@@ -38,8 +38,6 @@ use std::{
 
 pub use journal::Receipt;
 
-/// How much longer than its worker a sandbox may live without a coordinator.
-const GRACE_SECONDS: u64 = 60;
 /// Memory that a worker needs at least, besides its own file and those of its
 /// arm. The lab checks that this is enough for a script.
 const LEAST_MEMORY: u64 = 32 << 20;

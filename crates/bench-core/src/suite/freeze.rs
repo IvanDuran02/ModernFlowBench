@@ -45,6 +45,18 @@ impl Environment {
         if stack.len() > MAX_STACK {
             return Err(Refusal::Limit("stack"));
         }
+        // Both verifier-1 recipes materialize regular files only. This also
+        // runs when a frozen suite or plan is rechecked with a new driver.
+        if let Some(path) = tree.links.keys().next()
+            && driver
+                .verifier()
+                .is_some_and(|pin| pin["format"] == "verifier-1")
+        {
+            return Err(Refusal::Link(
+                path.clone(),
+                "The built-in Parcel and Rewards verifiers cannot build symbolic links. Select a project with regular files only.",
+            ));
+        }
         let identity = Sha::try_from(driver.identity())?;
         let mut session = Session::new(driver, &identity, vec![], Objects::default())?;
         let runs = [session.call(&tree, &[], 0)?, session.call(&tree, &[], 0)?];

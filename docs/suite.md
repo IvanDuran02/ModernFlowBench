@@ -258,7 +258,7 @@ An older reader can still open plain suites. It refuses a linked suite. Use a re
 - **Contents.** Names and places decide what counts as text for an agent. The rule about settings in Markdown knows the syntax that common agents document today. An agent with another syntax could still start a program that a file names.
 - **Leaks.** The marker finds exact copies of grader files. It misses encoded, partial or paraphrased copies.
 - **Trust.** A digest identifies a plan. It does not show who made it. Someone who can replace both the stored objects and the confirmed digest can invent evidence. Only `recheck` runs the project again.
-- **Drivers.** The in-process driver imitates one small C program. The lab builds that program, not arbitrary projects.
+- **Drivers.** The in-process driver imitates one small C program. The built-in [Parcel and Rewards verifiers](grading.md#isolated-verifier) require regular files. A linked project needs a driver that supports links.
 - **Agents.** [Trials](trials.md) apply the managed and protected paths to what a worker changed. Files of a trial that belong to another user, for example after a rootless container, are not supported. No suite here says anything about a real workflow.
 
 ### How the project limits were chosen

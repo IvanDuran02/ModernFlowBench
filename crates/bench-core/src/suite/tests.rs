@@ -2062,3 +2062,34 @@ fn project_limits_count_every_name_and_target_byte() {
         "16 MiB",
     );
 }
+
+#[test]
+fn both_builtin_verifiers_refuse_links_before_the_first_build() {
+    struct Builtin(&'static str);
+    impl Driver for Builtin {
+        fn identity(&self) -> String {
+            Parcel.identity()
+        }
+        fn verifier(&self) -> Option<Value> {
+            Some(json!({"format":"verifier-1", "recipe":self.0}))
+        }
+        fn observe(&mut self, _: &Tree, _: &[Query<'_>], _: u64) -> Observation {
+            panic!("no build should start")
+        }
+    }
+    let mut fixture = alone("heavy");
+    fixture.0["links"] = json!({"rates":"src/rates.def"});
+    let plan = lock(propose(&fixture, request()).unwrap());
+    let check = |refusal| {
+        let Some(Refusal::Link(path, reason)) = refusal else {
+            panic!("expected a link refusal")
+        };
+        assert_eq!(path, "rates");
+        assert!(reason.contains("verifiers") && reason.contains("symbolic links"));
+    };
+    for recipe in ["parcel", "rewards"] {
+        let mut driver = Builtin(recipe);
+        check(fixture.suite(&mut driver).err());
+        check(plan.recheck(fixture::setup().stamp, &mut driver).err());
+    }
+}

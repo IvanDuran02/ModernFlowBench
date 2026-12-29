@@ -2,7 +2,7 @@
 
 [Controller](../crates/bench-cli/src/supervisor/mod.rs) · [Journal](../crates/bench-cli/src/supervisor/v1.sql) · [Resource gates](roadmap/resources.md) · [Environment gates](roadmap/environments.md)
 
-The [M2.8 admission library](admission.md) lets independent scripted runs share one Linux resource pool. This first slice accepts two built-in source variants and one pinned dependency. It exercises admission, durable ownership and cleanup on Linux. Ordinary tests simulate a job's demand. A separate opt-in lab compiles the same inputs under kernel limits. Neither path accepts a project recipe, installs software, invokes a model or publishes data. The CLI is unchanged.
+This first slice accepts two built-in source variants and one pinned dependency. It exercises admission, durable ownership and cleanup on Linux. Ordinary tests simulate a job's demand. A separate opt-in lab compiles the same inputs under kernel limits. Neither path accepts a project recipe, installs software, invokes a model or publishes data. The CLI is unchanged. The [M2.8 admission library](admission.md) builds on it and lets independent scripted runs share one Linux resource pool.
 
 ## From approval to release
 

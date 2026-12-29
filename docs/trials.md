@@ -146,6 +146,7 @@ Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user s
 - **Trust.** The kernel, systemd, Bubblewrap and the user account of the coordinator are trusted. A bug in the kernel could let a worker out. For projects that you do not trust, a [virtual machine](vm-lab.md) is the stronger boundary, and it is not connected yet.
 - **Visible.** A worker can see which programs are installed in `/usr`, and what the kernel tells everyone about the computer. An update of the system between two trials changes the tools of the later one. Nothing notices that yet.
 - **Memory.** All files count towards the memory limit. A dependency cache or a large build can need more than fits.
+- **Build output.** Files that a worker's own build or test leaves in the project count as part of its result. A symbolic link or too many files make the trial `unusable`, even if the change is correct. [Issue 17](https://github.com/IvanDuran02/ModernFlowBench/issues/17) tracks this.
 - **Disk.** One trial adds at most the changed files, up to 64 MiB, and its records. Nothing is deleted during a run.
 - **Time.** The deadline follows the clock of the computer, including sleep. A trial without an answer after a sleep is not held against the worker, but its place is used up. Pauses of less than a second count as its time, and so does a provider that is slow. A worker that shares the computer with other programs has less of it.
 - **Workers.** Only scripts have run here. No agent has, and nothing here says anything about a real workflow. Live checks belong to M2.6b.

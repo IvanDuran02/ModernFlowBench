@@ -1,6 +1,6 @@
 # Contributing to ModernFlowBench
 
-M2 adds local preflight, a [synthetic provider broker](docs/broker.md), [offline adapters](docs/adapters.md), a [synthetic supervisor](docs/supervisor.md), a [suite planner](docs/suite.md) and [confined trials](docs/trials.md) to the trusted offline demo. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](docs/roadmap/README.md) for later work. See [preflight](docs/preflight.md) for current capabilities.
+M2 adds local preflight, a [synthetic provider broker](docs/broker.md), [offline adapters](docs/adapters.md), a [synthetic supervisor](docs/supervisor.md), a [suite planner](docs/suite.md), [confined trials](docs/trials.md), [independent grading](docs/grading.md) and [shared admission](docs/admission.md) to the trusted offline demo. See the [M0 freeze](plan/m0/README.md) for the four contracts and the [roadmap](docs/roadmap/README.md) for what works today and what comes next. See [preflight](docs/preflight.md) for current capabilities.
 
 ## Development setup
 

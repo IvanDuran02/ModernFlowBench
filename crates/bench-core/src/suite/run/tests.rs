@@ -1986,6 +1986,77 @@ mod subscriptions {
     }
 
     #[test]
+    fn token_absence_reasons_survive_a_repeat() {
+        use CallOutcome::{Accepted, Refused, Uncertain};
+        let plan = subscription_plan();
+        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let stamp = Stamp {
+            namespace: "c".repeat(32).try_into().unwrap(),
+            created_ms: 4,
+        };
+        let mut parcel = Parcel;
+        let mut grader = Grader::check(&plan, &run, stamp, &mut parcel).unwrap();
+        let mut grade = |rows: &[(CallOutcome, Option<u64>)], repeat: bool| {
+            let (mut r, mut p) = attempted();
+            if repeat {
+                p.retry_of = Some(r.attempt.clone());
+                p.gap_ms = Measure::known(10);
+                p.provider_limit = None;
+                r.attempt = "1".repeat(32).try_into().unwrap();
+            }
+            r.operations.clear();
+            p.calls.clear();
+            for (i, &(outcome, count)) in rows.iter().enumerate() {
+                let op: Sha = format!("{:064x}", i + if repeat { 10 } else { 0 })
+                    .try_into()
+                    .unwrap();
+                r.operations.push(op.clone());
+                let mut call = ProviderCall::unreported(op, outcome, Measure::known(0));
+                if let Some(n) = count {
+                    call.input_tokens = Measure::known(n);
+                    call.cached_input_tokens = Measure::known(n);
+                    call.output_tokens = Measure::known(n);
+                    call.reasoning_tokens = Measure::known(n);
+                }
+                p.calls.push(call);
+            }
+            let trial = run.record_subscription(&plan, r, None, p).unwrap();
+            grader.grade(&trial).unwrap().unwrap().cell().clone()
+        };
+        let unsupported = (Accepted, None);
+        let zero = (Accepted, Some(0));
+        let partial = &[(Accepted, Some(80)), unsupported][..];
+        for (first, second, expected) in [
+            (partial, &[unsupported][..], Missing::Partial),
+            (partial, &[(Uncertain, None)], Missing::Partial),
+            (&[], &[unsupported, unsupported], Missing::Unsupported),
+            (&[(Refused, None)], &[unsupported], Missing::Unsupported),
+            (&[unsupported], &[], Missing::Unsupported),
+            (&[zero], &[unsupported], Missing::Partial),
+            (&[unsupported], &[zero], Missing::Partial),
+            (&[unsupported], &[(Uncertain, None)], Missing::Missing),
+        ] {
+            let cells = run
+                .cells(&plan, vec![grade(first, false), grade(second, true)])
+                .unwrap();
+            let usage = &cells[0].record()["usage"];
+            assert_eq!(usage["duration_ms"]["value"], 24);
+            for key in [
+                "input_tokens",
+                "cached_input_tokens",
+                "output_tokens",
+                "reasoning_tokens",
+            ] {
+                assert_eq!(
+                    usage[key],
+                    json!(Measure::<u64>::unknown(expected)),
+                    "{first:?} {second:?} {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn per_call_totals_keep_unknown_parts_and_the_original_attempt() {
         let plan = subscription_plan();
         let run = Run::restore(&plan, setup_for_plan()).unwrap();

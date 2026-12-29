@@ -1,6 +1,6 @@
 # Providers, subscriptions and T3
 
-[Roadmap](README.md) · Proposed M2 acceptance contract · [Frozen CLI](../../plan/m0/04-cli.md)
+[Roadmap](README.md) · Acceptance contract, tested with fakes in M2 and live in [M3](README.md#m3-work-packages) · [Frozen CLI](../../plan/m0/04-cli.md)
 
 **Reuse the user's selection and supported sign-in. Start a fresh session for every independent attempt.** T3 Code is a launcher and orchestrator. Codex is one possible harness. The service, model, effort, billing route and context sources are separate choices. Benchmarking an executable directly answers a different question from benchmarking the complete T3 workflow.
 

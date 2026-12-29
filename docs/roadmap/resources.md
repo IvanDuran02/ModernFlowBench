@@ -1,6 +1,6 @@
 # Hardware, storage and recovery
 
-[Roadmap](README.md) · Proposed M2 controller behavior · [Frozen contracts](../../plan/m0/02-laws.md)
+[Roadmap](README.md) · Design, built in part in M2 and continued in [M3](README.md#m3-work-packages) · [Frozen contracts](../../plan/m0/02-laws.md)
 
 **A large simulation must fit even when it fails.** Estimate before launch, enforce limits outside the job and reconcile what remains. Apply this to dependency builds, setup, calibration, agents, services, independent verification, regrades and cleanup. A one-worker setting alone cannot contain a single large job.
 
@@ -69,7 +69,7 @@ The first slot requires at least 54 GiB free including reserves. With 50 GiB ava
 | --- | --- |
 | CPU and memory | Put the entire process tree under supervisor-controlled Linux cgroups with CPU quota, memory, swap and PID limits. Include runtime helpers in their own bounded groups. Record CPU time, throttling, peak memory, swap, pressure and OOM events. Report controller RSS, concurrent worker RSS and group memory separately. |
 | Disk and I/O | Use quota-backed storage or dedicated bounded filesystems for writable layers, volumes, caches, emulator images, temporary files and logs. Bound bytes and inodes. Limit runtime log duplication. Constrain I/O where required. Measure physical allocation, logical bytes written, peaks, free space, inode use and residuals per pool. |
-| Time and devices | Enforce phase deadlines and the frozen cell clock. Track queue, prepare, worker, grading and cleanup separately. Lease accelerators and device slots exclusively where sharing would affect results. Include GPU memory and local inference services when applicable. |
+| Time and devices | Enforce phase deadlines and the frozen cell clock. Track queue, prepare, worker, grading and cleanup separately. The [activity record](activity.md) divides the worker phase further. Lease accelerators and device slots exclusively where sharing would affect results. Include GPU memory and local inference services when applicable. |
 | Evidence | Stream through bounded buffers. Separate structured check evidence from diagnostics. Bound record length, event count, uncompressed bytes, compression workspace and total retained bytes. Prevent worker writes to the journal and reserve space for recovery. |
 
 Probe actual enforcement on the target backend with a disposable job. An advisory free-space poll cannot replace a quota. If a required control is unavailable, block before work with `2 unsupported` and show the missing capability or suitable runner. Do not run natively as a fallback. Keep journal and emergency capacity outside worker reach.

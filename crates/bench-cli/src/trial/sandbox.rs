@@ -297,7 +297,7 @@ impl Host for Systemd {
     }
 
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
-        Self::launch(spec, None).map(|(room, _)| room)
+        Self::launch(spec, None).map(|(room, _, _)| room)
     }
 
     fn clear(&self, name: &str) -> Result<Proof> {
@@ -341,7 +341,7 @@ impl Systemd {
     pub(super) fn launch(
         spec: &Spec<'_>,
         pin: Option<(File, &str)>,
-    ) -> Result<(Box<dyn Room>, u64)> {
+    ) -> Result<(Box<dyn Room>, File, u64)> {
         let mut worker =
             File::from(memfd_create("worker", MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?);
         worker.write_all(spec.worker)?;
@@ -379,11 +379,6 @@ impl Systemd {
         let client = Client(client.map_err(|_| Error::Sandbox("needs systemd"))?);
         let expected = pin.map(|(_, group)| group);
         let (group, project, allocated) = enter(spec, &stream, &status, expected)?;
-        if expected.is_some() {
-            // Bubblewrap has copied the adapter with --ro-bind-data. The
-            // waiting shell still has the original memfd open on descriptor 4.
-            worker.set_len(0)?;
-        }
         let room = Box::new(Unit {
             name: spec.name.to_owned(),
             stream,
@@ -392,7 +387,7 @@ impl Systemd {
             client,
             status,
         });
-        Ok((room, allocated))
+        Ok((room, worker, allocated))
     }
 }
 
@@ -518,22 +513,27 @@ fn recovery_recognizes_a_pin_moved_by_the_shell() {
 /// The manager may already have reused a unit name. Pin the group before
 /// checking for the private staging handle in its trusted waiting shell.
 pub(super) fn clear_pinned(path: &str, pin: &File) -> Result<Proof> {
+    clear_pinned_at(Path::new("/"), path, pin)
+}
+
+fn clear_pinned_at(root: &Path, path: &str, pin: &File) -> Result<Proof> {
     let m = pin.metadata()?;
     let (dev, ino) = (m.dev(), m.ino());
     let end = Instant::now() + Duration::from_secs(3);
-    let folder = Path::new("/sys/fs/cgroup").join(&path[1..]);
+    let folder = root.join("sys/fs/cgroup").join(&path[1..]);
     while Instant::now() < end {
         if !folder.try_exists()? {
             return Ok(Proof::Absent);
         }
-        if let Ok(group) = Group::open(path) {
+        if let Ok(group) = Group::open_in(&folder) {
             if group.empty(Instant::now(), None) {
                 return Ok(Proof::Absent);
             }
             if let Ok(pids) = fs::read_to_string(folder.join("cgroup.procs")) {
                 for pid in pids.lines().filter_map(|p| p.parse::<u32>().ok()) {
-                    if holds_pin(Path::new(&format!("/proc/{pid}/fd")), dev, ino)
-                        && fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                    let process = root.join(format!("proc/{pid}"));
+                    if holds_pin(&process.join("fd"), dev, ino)
+                        && fs::read_to_string(process.join("cgroup"))
                             .is_ok_and(|s| s.trim_end() == format!("0::{path}"))
                         && group.end(end, None)
                     {
@@ -547,6 +547,38 @@ pub(super) fn clear_pinned(path: &str, pin: &File) -> Result<Proof> {
     Err(Error::Stuck(path.into()))
 }
 
+#[test]
+fn recovery_empties_a_group_with_the_pin_on_descriptor_ten() {
+    let dir = crate::broker::tests::Scratch::new();
+    let folder = dir.0.join("sys/fs/cgroup/jobs/one");
+    let process = dir.0.join("proc/42");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(process.join("fd")).unwrap();
+    fs::write(process.join("cgroup"), "0::/jobs/one\n").unwrap();
+    File::create(process.join("fd/5")).unwrap();
+    let pin = File::create(process.join("fd/10")).unwrap();
+    fs::write(folder.join("cgroup.procs"), "42\n").unwrap();
+    File::create(folder.join("memory.events")).unwrap();
+    let kill = folder.join("cgroup.kill");
+    File::create(&kill).unwrap();
+    let events = folder.join("cgroup.events");
+    fs::write(&events, "populated 1\n").unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let end = Instant::now() + Duration::from_secs(3);
+            while fs::read(&kill).unwrap() != b"1" {
+                assert!(Instant::now() < end, "group was never stopped");
+                sleep(TICK);
+            }
+            fs::write(&events, "populated 0\n").unwrap();
+        });
+        assert_eq!(
+            clear_pinned_at(&dir.0, "/jobs/one", &pin),
+            Ok(Proof::Emptied)
+        );
+    });
+}
+
 /// The control group of a service. No process can leave it.
 struct Group {
     kill: File,
@@ -557,6 +589,9 @@ struct Group {
 impl Group {
     fn open(path: &str) -> std::io::Result<Self> {
         let folder = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+        Self::open_in(&folder)
+    }
+    fn open_in(folder: &Path) -> std::io::Result<Self> {
         let mut writable = OpenOptions::new();
         Ok(Self {
             kill: writable.write(true).open(folder.join("cgroup.kill"))?,

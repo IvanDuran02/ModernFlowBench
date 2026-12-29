@@ -20,6 +20,15 @@ SHARDS = range(1, 5)
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
 CASES = [
+    ("cli", "trial/sandbox.rs", 'holds_pin(&process.join("fd"), dev, ino)',
+     'fs::metadata(process.join("fd/5")).is_ok_and(|m| (m.dev(), m.ino()) == (dev, ino))',
+     "recovery_empties_a_group_with_the_pin_on_descriptor_ten"),
+    ("cli", "trial/pooled.rs", "worker.set_len(0)?;", "",
+     "pooled_start_frees_the_worker_copy_and_respects_the_group_limit"),
+    ("cli", "trial/pooled.rs", "record_files(id, bytes, spec.memory)", "record_files(id, bytes, 0)",
+     "pooled_start_frees_the_worker_copy_and_respects_the_group_limit"),
+    ("cli", "trial/pooled.rs", "fresh(|| owner.record_files(id, bytes, spec.memory))?;", "",
+     "pooled_start_frees_the_worker_copy_and_respects_the_group_limit"),
     ("cli", "admission/worker.rs", "| Error::Short(Pool::RamBytes, _)", "",
      "a_waiting_trial_rechecks_memory_after_a_peer_finishes_writing"),
     ("cli", "admission/worker.rs", "| Error::Paused(Pool::RamBytes, _)", "",

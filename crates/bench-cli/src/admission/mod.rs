@@ -7,7 +7,7 @@ pub use output::{Capture, Output};
 pub use staging::Usage;
 pub use worker::Observation;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::broker::{
     self, Id,
@@ -413,6 +413,8 @@ impl Controller {
             return Err(Error::Storage);
         }
         let (db, parent) = connect(&self.dir, &self.computer)?;
+        // An in-place restore can keep both inodes and the schema but
+        // change which group these reservations protect.
         if self.boot != self.computer.boot()?
             || self.parent != parent
             || db
@@ -510,6 +512,8 @@ impl Controller {
     }
 
     fn reconcile(&self, db: &mut Connection, id: &str) -> Result<()> {
+        // Group names can recur after a reboot. Keep this proof local to
+        // the current boot even if the earlier reboot pass missed a row.
         let jobs = db
             .prepare("SELECT attempt,job FROM active WHERE controller=? AND boot=?")?
             .query_map((id, &self.boot), |r| {

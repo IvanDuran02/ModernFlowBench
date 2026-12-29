@@ -67,6 +67,14 @@ fn waiting(a: &Controller, id: Id) {
     a.prepare(id, JOB).unwrap();
     group(&a.dir, "one/cgroup.events", "populated 1");
 }
+pub(crate) fn waiting_trial() -> (Scratch, Controller, Id) {
+    let dir = setup();
+    let owner = open(&dir.0);
+    let c = claim(&dir.0, 1, 100);
+    owner.reserve(&c).unwrap();
+    waiting(&owner, c.attempt);
+    (dir, owner, c.attempt)
+}
 fn all(n: u64) -> Limits {
     Limits {
         cpu_millis: n,
@@ -766,15 +774,27 @@ fn recovery_requires_a_job_inside_the_pool() {
 #[test]
 fn only_reboot_recovery_can_return_a_claim_from_another_boot() {
     let dir = setup();
-    let mut b = open(&dir.0);
-    let a = open(&dir.0);
-    let c = claim(&dir.0, 1, 100);
-    a.reserve(&c).unwrap();
+    let b = open(&dir.0);
     let mut db = b.db().unwrap();
-    // Isolate ordinary reconciliation from the separate reboot pass.
-    b.boot = Id::of(b"other boot").hex();
-    b.reconcile(&mut db, &a.id).unwrap();
-    assert_eq!(a.order().unwrap(), [c.attempt]);
+    // A stale row left over after the reboot pass must still get the
+    // correct proof. An empty group on this boot says nothing about it.
+    let owner = Id::of(b"former owner").hex();
+    db.execute(
+        "INSERT INTO lease(attempt,controller,boot,cpu,ram,processes,scratch,files)
+         VALUES(zeroblob(32),?,?,1,1,1,0,0)",
+        (&owner, Id::of(b"other boot").hex()),
+    )
+    .unwrap();
+    db.execute("INSERT INTO term VALUES(zeroblob(32),100)", [])
+        .unwrap();
+    db.execute("INSERT INTO start VALUES(zeroblob(32),?)", [JOB])
+        .unwrap();
+    b.reconcile(&mut db, &owner).unwrap();
+    assert!(b.order().unwrap().is_empty());
+    let proof: String = db
+        .query_row("SELECT proof FROM release", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(proof, "restarted");
 }
 
 #[test]
@@ -804,8 +824,13 @@ fn release_rechecks_the_job_before_committing() {
 #[test]
 fn a_controller_cannot_switch_parent_groups() {
     let dir = setup();
-    let mut a = open(&dir.0);
-    a.parent = "/user/previous".into();
+    let a = open(&dir.0);
+    let other = files();
+    let mut p = policy();
+    p.parent = "/user/other".into();
+    initialize(&other.0, &p, &fake(&other.0)).unwrap();
+    // Restoring another pool in place keeps the original inode.
+    fs::copy(other.0.join(DATABASE), dir.0.join(DATABASE)).unwrap();
     assert_eq!(a.order(), Err(Lost));
 }
 

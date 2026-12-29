@@ -11,7 +11,9 @@ The first preparation library builds a synthetic Rust library twice in separate 
 3. Show the entire `Proposal::review()` privately. Confirm its digest only after checking the inputs, tools, unpinned files, arguments and limits. Give `Proposal::build` that confirmation, a private [suite store](suite.md#reopen-and-recheck) outside the project, and the available [capacity](supervisor.md#from-approval-to-release). A changed recipe needs a fresh confirmation. A decoded record carries no permission.
 4. Each build receives a fresh read-only copy in `/work`, read-only tools, no network and an empty `/tmp` for home and scratch. The host passes the argument list over standard input to a fixed helper inside Bubblewrap. The helper starts the program directly with no input and discards its output. Only a bounded file digest or a failure signal comes back. The two SHA-256 digests must match. A reproducible artifact alone gives no evidence of correctness. The project controls its contents.
 
-The service checks CPU, memory, swap and task limits before starting Bubblewrap. The user service manager stops the whole group after 30 seconds and the client gives up after 35 seconds. The caller holds the slot through teardown and must account separately for staging the source copy in the store. This path does not reserve a shared pool or enforce a separate inode quota.
+The service checks CPU, memory, swap and task limits before starting Bubblewrap. Outside the sandbox it checks the control group's `pids.events` for denied tasks after the build. Inside the sandbox the helper checks for exhausted scratch blocks and inodes when the program exits. This check can miss a transient shortage if the program frees space before exiting. A nonzero exit alone cannot establish that a task should be excluded.
+
+The user service manager stops the whole group after 30 seconds and the client gives up after 35 seconds. The caller holds the slot through teardown and must account separately for staging the source copy in the store. This path does not reserve a shared pool or enforce a separate inode quota.
 
 ## Which tools are pinned
 
@@ -21,9 +23,11 @@ Preparation streams at most 2 GiB of tools through SHA-256. `Installation::verif
 
 ## What the lab measured
 
-On one Arch Linux x86-64 host with Rust 1.100.0, the release controller took 475 ms to resolve and hash 92 files (608,638,311 bytes) and construct the proposal. Checking their metadata took 68 µs on average over 100 calls in the same process. This was one run with no attempt to clear the filesystem cache.
+On one Arch Linux x86-64 host with Rust 1.100.0, the release controller took 702 ms to resolve and hash 93 files (608,714,031 bytes) and construct the proposal. Checking their metadata took 75 µs on average over 100 calls in the same process. This was one run with no attempt to clear the filesystem cache.
 
 With the default development profile the same source gave different Rust archives in two clean builds. The template disables incremental compilation. Both fresh builds then produced the same archive. The synthetic build script checked the read-only work tree and created a marker that must be absent at the start of each build. Removing the required README caused a build failure. This library has no external packages.
+
+The build script also checked Cargo's choice of GCC and saw only loopback interfaces. Separate synthetic programs linked the output directory to `/usr/bin`, used up the task allowance and filled the scratch disk. The controller refused the linked output and identified each exhausted resource.
 
 ## Private prepared-environment-1
 
@@ -36,7 +40,7 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 | `lockfiles` | Up to 1,024 project-relative paths mapped to SHA-256 of the file bytes. |
 | `recipe.root` | Project-relative working directory. Empty means the project root. |
 | `recipe.argv` | 1 to 128 UTF-8 strings of at most 4,096 bytes each, without NUL. The first names a pinned executable. |
-| `recipe.artifact` | Path below `/tmp/out`. The build must produce a regular file of 1 byte to 16 MiB. |
+| `recipe.artifact` | Path below `/tmp/out`. The build must produce a regular file of 1 byte to 16 MiB. The helper refuses links from `out` through the final component. |
 | `recipe.packages_digest`, `recipe.services_digest` | SHA-256 references to separate package and service inputs. Both must be null to build in this version of the controller. |
 | `tools` | Up to 4,096 absolute paths under `/usr` or `/tools`. Each names `sha256` of the exact contents, positive file size `bytes` and Boolean `executable`. |
 | `unpinned` | `["/usr"]`. The paths in `tools` are exceptions. |
@@ -47,7 +51,7 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 
 | Refusal | Next step |
 | --- | --- |
-| `Invalid`, `Limit` | Check the named path, argument, lock or size against the dictionary. |
+| `Invalid`, `Limit` | Check the named path, argument, lock or size against the dictionary. For `tasks` reduce concurrency. For `scratch` reduce temporary output. |
 | `Unsupported` | Use an installed Linux x86-64 toolchain and a standalone library. |
 | `Tool` | Restore the named tool at the same sandbox path or review the updated installation. |
 | `Root` | Select a directory containing files in the source snapshot. |
@@ -56,7 +60,7 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 | `Storage` | Check the private store, space and [leftovers](suite.md#clean-up-leftovers). |
 | `Sandbox` | Check systemd, Bubblewrap and the limits. |
 | `Artifact` | Check the named output, its path under `/tmp/out` and its size. |
-| `Build` | The program returned a nonzero status. Check the lockfile, inputs and arguments. |
+| `Build` | The program returned a nonzero status. Check resource use, lockfile, inputs and arguments. |
 | `Unstable` | Remove variable inputs from the build or use a reproducible output file. |
 
 ## Reproduce

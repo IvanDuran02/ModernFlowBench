@@ -1,6 +1,6 @@
 """Only the trusted launcher's own arguments are visible here."""
 import json
-import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -13,8 +13,24 @@ def enforced(group, limits):
             and int((group / "pids.max").read_text()) == limits["tasks"])
 
 
+def launch(group, limits, args):
+    if not enforced(group, limits):
+        return None
+    # Keep one observer outside the sandbox. A denied fork can look like
+    # an ordinary build failure, even when the command handles the error.
+    with subprocess.Popen(["/usr/bin/bwrap", *args], stdout=subprocess.PIPE) as child:
+        answer = child.stdout.read(65)
+        if len(answer) > 64 or child.wait() != 0:
+            return None
+    events = dict(line.split() for line in (group / "pids.events").read_text().splitlines())
+    if int(events["max"]):
+        return b"tasks"
+    return answer
+
+
 if __name__ == "__main__":
     group = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().strip().split("::")[1])
-    if not enforced(group, json.loads(sys.argv[1])):
+    answer = launch(group, json.loads(sys.argv[1]), sys.argv[2:])
+    if answer is None:
         sys.exit(1)
-    os.execv("/usr/bin/bwrap", sys.argv[2:])
+    sys.stdout.buffer.write(answer)

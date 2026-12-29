@@ -345,6 +345,57 @@ fn rust_library() {
         without_readme.build(&confirm, &store, capacity()).err(),
         Some(Error::Build)
     );
+    // Use the same real service with small synthetic programs. In particular
+    // a denied fork or a full scratch disk must not become a project error.
+    for (script, expected) in [
+        (
+            "import os\nos.symlink('/usr/bin', '/tmp/out')",
+            Error::Artifact("env".into()),
+        ),
+        (
+            r#"import threading
+stop = threading.Event()
+try:
+    for _ in range(48):
+        threading.Thread(target=stop.wait).start()
+finally:
+    stop.set()
+"#,
+            Error::Limit("tasks"),
+        ),
+        (
+            r#"import os
+with open('/tmp/fill', 'wb') as f:
+    usage = os.statvfs('/tmp')
+    os.posix_fallocate(f.fileno(), 0, usage.f_bavail * usage.f_frsize)
+    f.write(b'x')
+"#,
+            Error::Limit("scratch"),
+        ),
+    ] {
+        let recipe = Recipe {
+            root: String::new(),
+            argv: ["/usr/bin/python3", "-I", "-S", "-c", script]
+                .map(str::to_owned)
+                .into(),
+            artifact: "env".into(),
+            packages_digest: None,
+            services_digest: None,
+        };
+        let probe = Proposal::new(
+            b"probe",
+            project(),
+            &[],
+            recipe,
+            Installation::system().unwrap(),
+        )
+        .unwrap();
+        let digest = probe.review().digest();
+        assert_eq!(
+            probe.build(&digest, &store, capacity()).err(),
+            Some(expected)
+        );
+    }
     store.tidy().unwrap();
 }
 
@@ -405,6 +456,8 @@ fn preparation_requires_the_service_and_one_artifact() {
     let hash = "a".repeat(64);
     for (text, error) in [
         ("failed", Error::Build),
+        ("tasks", Error::Limit("tasks")),
+        ("scratch", Error::Limit("scratch")),
         ("missing", Error::Artifact(recipe.artifact.clone())),
         ("", Error::Sandbox),
         ("ok", Error::Sandbox),

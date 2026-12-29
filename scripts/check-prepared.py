@@ -3,9 +3,12 @@
 from copy import deepcopy
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import runpy
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from jsonschema import Draft202012Validator as Validator
 
@@ -53,31 +56,59 @@ for name, value in [("argv", []), ("root", ".."), ("artifact", "/tmp/file"), ("s
 
 # Check the trusted helpers with plain files. No sandbox or project process.
 helpers = root.parents[3] / "bench-cli/src/prepare"
-enforced = runpy.run_path(str(helpers / "limits.py"))["enforced"]
-artifact = runpy.run_path(str(helpers / "build.py"))["artifact"]
+launch = runpy.run_path(str(helpers / "limits.py"))["launch"]
+outcome = runpy.run_path(str(helpers / "build.py"))["outcome"]
 with tempfile.TemporaryDirectory() as folder:
     group = Path(folder)
     controls = {"cpu.max": "100 100", "memory.max": str(512 << 20), "memory.swap.max": "0", "pids.max": "48"}
     for name, value in controls.items():
         (group / name).write_text(value)
-    assert enforced(group, expected["limits"]), "matching limits"
-    for name, value in controls.items():
-        (group / name).write_text("1 2" if name == "cpu.max" else "1")
-        assert not enforced(group, expected["limits"]), f"changed {name}"
-        (group / name).write_text(value)
+    events = group / "pids.events"
+    events.write_text("max 0\n")
+    with patch("subprocess.Popen") as start:
+        child = start.return_value.__enter__.return_value
+        child.wait.return_value = 0
+        child.stdout.read.return_value = b"failed"
+        for name, value in controls.items():
+            (group / name).write_text("1 2" if name == "cpu.max" else "1")
+            assert launch(group, expected["limits"], []) is None, f"changed {name}"
+            assert not start.called, f"launched with changed {name}"
+            (group / name).write_text(value)
+        assert launch(group, expected["limits"], []) == b"failed", "matching limits"
+        assert start.call_args.args[0] == ["/usr/bin/bwrap"], "wrong launcher"
+        events.write_text("max 1\n")
+        assert launch(group, expected["limits"], []) == b"tasks", "denied fork"
+        child.wait.return_value = 1
+        assert launch(group, expected["limits"], []) is None, "sandbox failure"
+        child.wait.return_value = 0
+        child.stdout.read.return_value = b"1" * 65
+        assert launch(group, expected["limits"], []) is None, "long response"
 
-    output = group / "output"
-    assert artifact(output) is None, "missing output"
-    # A link named below has the same length as the target's contents.
-    # Only the regular-file check should reject it.
+    out = group / "out"
+    out.mkdir()
+    output = out / "output"
+    assert outcome(0, group, "output") == "missing", "missing output"
     output.write_text("output")
-    assert artifact(output) == digest("output"), "wrong artifact"
-    link = group / "link"
-    link.symlink_to("output")
-    assert artifact(link) is None, "linked output"
+    assert outcome(0, group, "output") == digest("output"), "wrong artifact"
+    assert outcome(1, group, "output") == "failed", "project failure"
+    assert outcome(-9, group, "output") == "", "killed program"
+    with patch("stat.S_ISREG", return_value=False):
+        assert outcome(0, group, "output") == "missing", "irregular output"
+    (out / "link").symlink_to("output")
+    assert outcome(0, group, "link") == "missing", "linked output"
+    (out / "sub").symlink_to(".")
+    assert outcome(0, group, "sub/output") == "missing", "linked folder"
+    with patch.object(os, "statvfs") as space:
+        for blocks, files in [(0, 1), (1, 0)]:
+            space.return_value = SimpleNamespace(f_bavail=blocks, f_files=2, f_favail=files)
+            assert outcome(1, group, "output") == "scratch", "full scratch space"
     with output.open("wb") as target:
         target.truncate((16 << 20) + 1)
-    assert artifact(output) is None, "oversized output"
+    assert outcome(0, group, "output") == "missing", "oversized output"
     output.write_bytes(b"")
-    assert artifact(output) is None, "empty output"
+    assert outcome(0, group, "output") == "missing", "empty output"
+    output.write_text("output")
+    out.rename(group / "elsewhere")
+    out.symlink_to("elsewhere")
+    assert outcome(0, group, "output") == "missing", "linked output root"
 print("Private preparation record, build limits and output checks passed.")

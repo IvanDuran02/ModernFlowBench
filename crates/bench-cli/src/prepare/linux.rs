@@ -66,7 +66,6 @@ pub(super) fn command(tools: &Tools, source: &Path, nonce: u128) -> Command {
     ])
     .arg(json!(LIMITS).to_string())
     .args([
-        "/usr/bin/bwrap",
         "--die-with-parent",
         "--new-session",
         "--unshare-all",
@@ -170,6 +169,12 @@ pub(super) fn result(complete: bool, answer: Vec<u8>, recipe: &Recipe) -> Result
     }
     if answer == b"failed" {
         return Err(Error::Build);
+    }
+    if answer == b"tasks" {
+        return Err(Error::Limit("tasks"));
+    }
+    if answer == b"scratch" {
+        return Err(Error::Limit("scratch"));
     }
     if answer == b"missing" {
         return Err(Error::Artifact(recipe.artifact.clone()));

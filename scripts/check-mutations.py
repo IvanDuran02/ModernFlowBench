@@ -698,6 +698,8 @@ CASES = [
      "bounded_folder_rows_do_not_depend_on_iteration_order"),
     ("core", "suite/run/output.rs", "else if valid_path(path)", "else if true",
      "bounded_folder_rows_do_not_depend_on_iteration_order"),
+    ("cli", "trial/files.rs", "Omitted::for_policy(policy)", "Omitted::default()",
+     "a_new_trial_on_the_first_output_policy_records_only_totals"),
     ("cli", "trial/files.rs", "&& folders.last().is_some_and(|p| !p.generated)", "",
      "only_outermost_output_roots_get_private_rows"),
     ("cli", "trial/files.rs", "before = (omitted.files, omitted.bytes);", "",

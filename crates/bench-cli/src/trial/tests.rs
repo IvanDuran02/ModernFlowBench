@@ -271,6 +271,30 @@ fn lock_plan(request: modernflowbench_core::suite::Request) -> Locked {
 }
 
 #[test]
+fn a_new_trial_on_the_first_output_policy_records_only_totals() {
+    let plan = fixture::totals_plan();
+    let fake = Fake::new(|inside, _| {
+        for name in ["target", ".tox"] {
+            let dir = inside.project.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("file"), "data").unwrap();
+        }
+        inside.answer();
+    });
+    let trial = run_next(&mut fake.create(&plan).unwrap()).unwrap();
+    assert_eq!(trial.report().end, End::Collected, "{:?}", trial.report());
+    assert_eq!(
+        trial.edit().unwrap().patch().paths().collect::<Vec<_>>(),
+        [".tox/file"]
+    );
+    assert_eq!(json!(trial.report().omitted), json!({"files":1,"bytes":4}));
+    let runner = fake.open(&plan).unwrap();
+    let reopened = runner.trial(&runner.receipts().unwrap()[0]).unwrap();
+    assert_eq!(reopened.report(), trial.report());
+    assert_eq!(reopened.attempt(), trial.attempt());
+}
+
+#[test]
 fn capture_uses_the_plan_even_if_the_worker_rewrites_ignore_rules() {
     let mut fixture = Fixture::load();
     fixture.0["project"]["a/dist/tracked"] = json!("old");

@@ -694,15 +694,17 @@ pub(super) fn legacy_plan() -> Locked {
     )
 }
 
-#[cfg(test)]
-pub(super) fn totals_plan() -> Locked {
+/// Reopen the first locked-plan-2 example, which counted only total files and bytes.
+#[cfg(any(test, feature = "fixture-tests"))]
+#[must_use]
+pub fn totals_plan() -> Locked {
     old_example(
         Format::Current,
         "dfc9d25e9d5095289e3b1d1ea0a5fdc00124732e19fc06a36a87530a83cf64ef",
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fixture-tests"))]
 fn old_example(format: Format, digest: &str) -> Locked {
     use super::fixture::{Fixture, Parcel, request};
     let fixture = Fixture::load();

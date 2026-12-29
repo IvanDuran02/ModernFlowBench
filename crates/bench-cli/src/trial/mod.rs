@@ -164,8 +164,9 @@ pub struct Runner<'p> {
 }
 
 impl<'p> Runner<'p> {
-    /// Start a run in a new folder. The parent has to exist. `worker` is an
-    /// executable file that runs with nothing but `/usr` of this system.
+    /// Start a run in a new folder. The path has to be absolute without `..`,
+    /// and its parent has to exist. `worker` is an executable file that runs
+    /// with nothing but `/usr` of this system.
     pub fn create(
         dir: &Path,
         plan: &'p Locked,

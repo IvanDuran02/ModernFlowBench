@@ -87,12 +87,14 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 
 `Runner::run` refuses a lease for anything else, and a route that is billed per use, because a plan cannot limit money yet. The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
 
+The script of the provider runs to its end before the coordinator notices that. Until then the worker can go on, for at most about one minute after the deadline, but nothing that it does then counts. Live providers need a way to be interrupted, which belongs to M2.6b.
+
 ## When something is refused
 
 | Refusal | Next step |
 | --- | --- |
 | `Refused` | See the [reasons of the planner](suite.md#when-something-is-refused). `Limit("worker")` means an empty worker file or one above 16 MiB. `Leak("worker")` means that this file contains a grader marker. A run that was made with such a file can still be read, but it starts nothing. `Config("limits")` means a limit below 1, a size that is not a multiple of the memory page of this computer (usually 4,096 bytes), or too little memory. After the files of the largest arm, 32 MiB and the size of the worker have to be left. `Mismatch` means another plan, or a journal or records that do not belong to this run. |
-| `Storage` | The folder or journal is missing, damaged, moved, linked or open to other users, or the disk is full. Put the folder back where it was, or restore a complete copy. |
+| `Storage` | The path is relative or contains `..`. Use an absolute one. Or the folder or journal is missing, damaged, moved, linked or open to other users, or the disk is full. Put the folder back where it was, or restore a complete copy. |
 | `Exists` | There is something at this path. Open it if it is a run, or choose another path. |
 | `Version` | Another build started this run, with another journal or sandbox. Finish it with that build, or start a new run. |
 | `Busy` | Another process has this run open. |

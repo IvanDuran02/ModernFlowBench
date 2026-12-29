@@ -428,6 +428,14 @@ fn a_run_belongs_to_one_plan_folder_and_coordinator() {
     assert_eq!(fake.open(&plan).err(), Some(Error::Storage));
     assert!(!fake.dir().exists());
 
+    // Such a path can lead to another place later.
+    let name = fake.0.scratch.0.file_name().unwrap();
+    let dir = fake.0.scratch.0.join("..").join(name).join("run");
+    let host = Box::new(fake.clone());
+    let refused = Runner::create_on(host, &dir, &plan, setup().stamp, WORKER, setup().limits);
+    assert_eq!(refused.err(), Some(Error::Storage));
+    assert!(!fake.dir().exists());
+
     let mut runner = fake.create(&plan).unwrap();
     assert_eq!(fake.create(&plan).err(), Some(Error::Exists));
     assert_eq!(fake.open(&plan).err(), Some(Error::Busy));

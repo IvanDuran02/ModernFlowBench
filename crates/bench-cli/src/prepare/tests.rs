@@ -1,3 +1,4 @@
+mod discovery;
 mod http;
 mod packages;
 use super::*;

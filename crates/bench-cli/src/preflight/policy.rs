@@ -27,7 +27,7 @@ impl Default for Limits {
     }
 }
 
-use modernflowbench::adapters::selection::{Declaration, label};
+use crate::adapters::selection::{Declaration, label};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -30,9 +30,10 @@ pub struct Scan {
     subdirectory: Option<String>,
     bytes: u64,
     files: BTreeMap<String, Row>,
+    pub(super) retained: Option<BTreeMap<String, modernflowbench_core::suite::File>>,
     directories: BTreeSet<String>,
     context: BTreeSet<String>,
-    excluded: BTreeSet<String>,
+    pub(super) excluded: BTreeSet<String>,
     stack: BTreeSet<&'static str>,
     signals: BTreeMap<&'static str, usize>,
     examples: BTreeMap<&'static str, String>,
@@ -51,6 +52,7 @@ impl Scan {
             subdirectory: None,
             bytes: 0,
             files: BTreeMap::new(),
+            retained: None,
             directories: BTreeSet::new(),
             context: BTreeSet::new(),
             excluded: BTreeSet::new(),
@@ -190,6 +192,16 @@ impl Scan {
             return Err(LIMIT);
         }
         let id = hash(path.as_bytes());
+        if let Some(files) = &mut self.retained {
+            use modernflowbench_core::suite::File;
+            if let Some(reason) = Tree::size_limit(files.len() + 1, self.bytes) {
+                return Err(Problem("project_too_large", reason));
+            }
+            let file = target
+                .as_deref()
+                .map_or_else(|| File::new(exec, data), File::link);
+            files.insert(path.to_owned(), file);
+        }
         let content = hash(data);
         let kind = if target.is_some() {
             "link"
@@ -481,6 +493,14 @@ mod tests {
         bytes.limits.bytes = 8 << 20;
         bytes.add("first", false, &vec![0; 8 << 20]).unwrap();
         assert!(bytes.add("next", false, b"x").is_err());
+        let mut keep = Scan::new(Policy::load(None).unwrap(), "test".into());
+        keep.retained = Some(BTreeMap::new());
+        keep.bytes = 96 << 20;
+        assert_eq!(
+            keep.add("extra", false, b"x").unwrap_err().0,
+            "project_too_large"
+        );
+        assert!(keep.retained.unwrap().is_empty());
         let mut paths = Scan::new(Policy::load(None).unwrap(), "test".into());
         paths.path_bytes = (24 << 20) - 2;
         paths.account_path("a", false).unwrap();

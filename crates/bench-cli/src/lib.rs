@@ -3,6 +3,8 @@ pub mod adapters;
 pub mod admission;
 pub mod broker;
 mod ids;
+pub mod output;
+pub mod preflight;
 pub mod prepare;
 pub mod supervisor;
 use ids::Namespace;

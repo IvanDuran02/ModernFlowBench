@@ -33,7 +33,7 @@ impl Controller {
         self.stage_input(attempt, input).map(drop)
     }
 
-    pub(super) fn stage_input(&self, attempt: Id, input: &[u8]) -> Result<File> {
+    pub(crate) fn stage_input(&self, attempt: Id, input: &[u8]) -> Result<File> {
         let mut db = self.db()?;
         let (deadline, job, limits) = self.owned(&db, attempt)?;
         self.valid(attempt, deadline, self.clock.now())?;
@@ -268,6 +268,21 @@ impl Controller {
             }
             Err(_) => return Err(Error::Ownership),
         };
+        // A delayed launcher can populate its group between the first
+        // observation and acquiring the last inherited staging lock.
+        let job: Option<String> = db
+            .query_row(
+                "SELECT job FROM active WHERE attempt=? AND boot=?",
+                (id.0, &self.boot),
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(job) = job
+            && self.computer.populated(&job) != Ok(false)
+        {
+            return Err(Error::Running);
+        }
         if !removing {
             let tx = self.begin(db)?;
             tx.execute("INSERT INTO removing VALUES(?)", [id.0])?;

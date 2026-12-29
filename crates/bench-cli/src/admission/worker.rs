@@ -23,12 +23,48 @@ pub struct Observation {
     pub usage: Usage,
     pub memory_peak: u64,
     pub process_peak: u64,
+    pub oom_kills: u64,
+    pub throttled_periods: u64,
 }
 
 struct Scope {
     client: Child,
     kill: Option<File>,
     stream: UnixStream,
+}
+
+pub(crate) fn verify_limits(group: &Path, memory: u64, tasks: u64, percent: u64) -> Result<()> {
+    let read = |name: &str| fs::read_to_string(group.join(name)).map_err(|_| Error::Group);
+    let equals = |name, expected: u64| read(name).is_ok_and(|s| s.trim() == expected.to_string());
+    let quota = read("cpu.max")?;
+    let mut fields = quota.split_whitespace();
+    let mut number = || {
+        fields
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or(Error::Group)
+    };
+    let (cpu, period) = (number()?, number()?);
+    if !equals("memory.max", memory)
+        || !equals("memory.swap.max", 0)
+        || !equals("pids.max", tasks)
+        || fields.next().is_some()
+        || cpu == 0
+        || u128::from(cpu) * 100 != u128::from(period) * u128::from(percent)
+    {
+        return Err(Error::Group);
+    }
+    Ok(())
+}
+
+fn event(group: &Path, file: &str, key: &str) -> Result<u64> {
+    fs::read_to_string(group.join(file))?
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(' ')?;
+            (name == key).then(|| value.parse().ok()).flatten()
+        })
+        .ok_or(Error::Unmeasured("event"))
 }
 
 impl Scope {
@@ -119,19 +155,15 @@ impl Scope {
     // Refuse a different slice or a silently ignored quota. Pin the kill
     // descriptor while the child is still blocked at the handshake.
     fn verify(&mut self, group: &Path) -> Result<()> {
-        let read = |name: &str| fs::read_to_string(group.join(name)).map_err(|_| Error::Group);
-        let equals =
-            |name, expected: u64| read(name).is_ok_and(|s| s.trim() == expected.to_string());
-        let quota = read("cpu.max")?;
-        let mut quota = quota.split_whitespace();
-        let cpu = quota.next().and_then(|q| q.parse::<u64>().ok());
-        if !equals("memory.max", MEMORY)
-            || !equals("memory.swap.max", 0)
-            || !equals("pids.max", TASKS)
-            || cpu.is_none_or(|n| n == 0 || Some(n) != quota.next().and_then(|p| p.parse().ok()))
+        let membership = fs::read_to_string(format!("/proc/{}/cgroup", self.client.id()))?;
+        if membership.trim_end().strip_prefix("0::")
+            != group
+                .to_str()
+                .and_then(|p| p.strip_prefix("/sys/fs/cgroup"))
         {
             return Err(Error::Group);
         }
+        verify_limits(group, MEMORY, TASKS, 100)?;
         self.kill = Some(
             OpenOptions::new()
                 .write(true)
@@ -196,7 +228,7 @@ impl Drop for Scope {
 
 // Publication and teardown by another controller can invalidate a sample.
 // No task has been sent at any call site that retries an authorization.
-fn fresh<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+pub(crate) fn fresh<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
     let until = boot_ms() + 1000;
     loop {
         match operation() {
@@ -211,6 +243,16 @@ fn fresh<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
 }
 
 impl Controller {
+    pub(crate) fn reserve_job(&self, claim: &Claim) -> Result<Levels> {
+        match fresh(|| self.reserve(claim)) {
+            Err(Error::Interrupted) => {
+                self.release(claim.attempt)?;
+                Err(Error::Interrupted)
+            }
+            result => result,
+        }
+    }
+
     /// Run in separate controllers to exercise concurrent jobs. An attempt
     /// can be used once, including after a lost connection to its worker.
     pub fn run_fixture(
@@ -247,7 +289,7 @@ impl Controller {
             scratch: Some(self.dir.clone()),
             deadline_boot_ms: deadline,
         };
-        let levels = fresh(|| self.reserve(&claim))?;
+        let levels = self.reserve_job(&claim)?;
         let execute = || {
             let snapshot = fixture.snapshot();
             let data = [snapshot.source(), snapshot.dependency()].concat();
@@ -283,7 +325,10 @@ impl Controller {
                         .set(suppress.get() || levels.iter().any(|(_, l)| *l != Pressure::Normal));
                     last = now;
                 }
-                Ok(if suppress.get() {
+                self.valid(attempt, deadline, boot_ms())?;
+                Ok(if cancel.load(Ordering::Relaxed) {
+                    Capture::Cancel
+                } else if suppress.get() {
                     Capture::Suppress
                 } else {
                     Capture::Keep
@@ -311,7 +356,7 @@ impl Controller {
             if Id(digest) != Id::of(&data) {
                 return Err(Error::Interrupted);
             }
-            let output = Output::drain(attempt, (&room.stream).take(bytes), bytes, &mut check)?;
+            let mut output = Output::drain(attempt, (&room.stream).take(bytes), bytes, &mut check)?;
             if output.bytes() != bytes {
                 return Err(Error::Interrupted);
             }
@@ -320,14 +365,34 @@ impl Controller {
                 file.take(64).read_to_string(&mut buf)?;
                 buf.trim().parse().map_err(|_| Error::Unmeasured("peak"))
             };
-            let peaks = (counter(&mut memory)?, counter(&mut processes)?);
+            let peaks = (
+                counter(&mut memory)?,
+                counter(&mut processes)?,
+                event(&path, "memory.events", "oom_kill")?,
+                event(&path, "cpu.stat", "nr_throttled")?,
+            );
+            if check()? == Capture::Cancel {
+                return Err(Error::Interrupted);
+            }
             room.stream.write_all(b"A")?;
             Output::drain(attempt, &room.stream, 0, &mut check)?;
             point("stop", false);
             room.wait()?;
+            // The scope can still be draining after the client exits.
+            let until = Instant::now() + Duration::from_secs(3);
+            while self.computer.populated(&job) != Ok(false) {
+                if Instant::now() >= until {
+                    return Err(Error::Running);
+                }
+                sleep(TICK);
+            }
             point("stop", true);
             if check()? == Capture::Cancel {
                 return Err(Error::Interrupted);
+            }
+            if suppress.get() {
+                output.suppressed = true;
+                output.excerpt.clear();
             }
             drop(room);
             self.retain(output)?;
@@ -345,11 +410,13 @@ impl Controller {
                 }
             }
         }
-        let (memory_peak, process_peak) = outcome?;
+        let (memory_peak, process_peak, oom_kills, throttled_periods) = outcome?;
         Ok(Observation {
             usage: self.usage(attempt)?.ok_or(Error::Storage)?,
             memory_peak,
             process_peak,
+            oom_kills,
+            throttled_periods,
         })
     }
 }
@@ -359,6 +426,30 @@ mod tests {
     use super::*;
     use crate::broker::tests::Scratch;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn require_all_cgroup_limits() {
+        let dir = Scratch::new();
+        for (file, value) in [
+            ("memory.max", "128"),
+            ("memory.swap.max", "0"),
+            ("pids.max", "32"),
+            ("cpu.max", "50000 100000"),
+        ] {
+            fs::write(dir.0.join(file), value).unwrap();
+        }
+        assert_eq!(verify_limits(&dir.0, 128, 32, 50), Ok(()));
+        for (memory, tasks, cpu) in [(129, 32, 50), (128, 33, 50), (128, 32, 100)] {
+            assert_eq!(verify_limits(&dir.0, memory, tasks, cpu), Err(Error::Group));
+        }
+        for invalid in ["max 1", "0 0", "50 100 1", "50"] {
+            fs::write(dir.0.join("cpu.max"), invalid).unwrap();
+            assert_eq!(verify_limits(&dir.0, 128, 32, 50), Err(Error::Group));
+        }
+        fs::write(dir.0.join("cpu.max"), "50 100").unwrap();
+        fs::write(dir.0.join("memory.swap.max"), "1").unwrap();
+        assert_eq!(verify_limits(&dir.0, 128, 32, 50), Err(Error::Group));
+    }
 
     fn pool() -> Scratch {
         let dir = Scratch(PathBuf::from(format!(
@@ -494,7 +585,15 @@ mod tests {
         let dir = pool();
         let a = Controller::open(&dir.0).unwrap();
         let cancel = AtomicBool::new(false);
-        for mode in ["storage", "files", "processes", "memory", "wait", "verify"] {
+        for mode in [
+            "storage",
+            "files",
+            "processes",
+            "memory",
+            "cpu",
+            "wait",
+            "verify",
+        ] {
             let id = Id::of(mode.as_bytes());
             let result = std::thread::scope(|scope| {
                 if matches!(mode, "wait" | "verify") {
@@ -514,11 +613,15 @@ mod tests {
             });
             cancel.store(false, Ordering::Relaxed);
             eprintln!("{mode}: {result:?}");
-            if matches!(mode, "memory" | "wait" | "verify") {
+            if matches!(mode, "wait" | "verify") {
                 assert_eq!(result.unwrap_err(), Error::Interrupted);
                 assert_eq!(a.usage(id).unwrap().unwrap().streamed, None);
             } else {
                 let report = result.unwrap();
+                assert_eq!(report.oom_kills, u64::from(mode == "memory"));
+                if mode == "cpu" {
+                    assert!(report.throttled_periods > 0);
+                }
                 if mode == "processes" {
                     assert_eq!(report.process_peak, TASKS);
                 }

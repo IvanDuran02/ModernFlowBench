@@ -17,6 +17,22 @@ WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
 CASES = [
+    ("cli", "admission/staging.rs", "self.computer.populated(&job) != Ok(false)", "false",
+     "cleanup_measures_the_inode_and_keeps_the_excerpt_charged"),
+    ("cli", "admission/worker.rs", "self.release(claim.attempt)?;", "",
+     "late_reservation_is_returned_before_launch"),
+    ("cli", "admission/worker.rs", "!equals(\"memory.max\", memory)", "false",
+     "require_all_cgroup_limits"),
+    ("cli", "admission/worker.rs", "!equals(\"memory.swap.max\", 0)", "false",
+     "require_all_cgroup_limits"),
+    ("cli", "admission/worker.rs", "!equals(\"pids.max\", tasks)", "false",
+     "require_all_cgroup_limits"),
+    ("cli", "admission/worker.rs", "fields.next().is_some()", "false",
+     "require_all_cgroup_limits"),
+    ("cli", "admission/worker.rs", "cpu == 0", "false",
+     "require_all_cgroup_limits"),
+    ("cli", "admission/worker.rs", "u128::from(cpu) * 100 != u128::from(period) * u128::from(percent)", "false",
+     "require_all_cgroup_limits"),
     ("cli", "admission/mod.rs", "usage.scratch_bytes = size", "usage.scratch_bytes = 0",
      "staging_checks_again_and_counts_its_own_blocks_once"),
     ("cli", "admission/staging.rs", "SELECT 1 FROM stage WHERE attempt=?", "SELECT 1 FROM stage WHERE attempt IS NOT ?",

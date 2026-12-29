@@ -1193,6 +1193,9 @@ fn cleanup_measures_the_inode_and_keeps_the_excerpt_charged() {
     a.start(id).unwrap();
     assert_eq!(b.retain(output(id)), Err(Ownership));
     assert_eq!(a.retain(output(id)), Err(Running));
+    // The first end check could have preceded a delayed spawn.
+    assert_eq!(a.cleanup(&mut a.db().unwrap(), id), Err(Running));
+    assert!(path.exists());
     group(&dir.0, "one/cgroup.events", "populated 0");
     a.retain(output(id)).unwrap();
     assert!(a.retain(output(id)).is_err());
@@ -1347,4 +1350,16 @@ fn staging_checks_again_and_counts_its_own_blocks_once() {
     assert_eq!(Controller::on(&dir.0, fake(&dir.0)).err(), Some(Busy));
     drop(input);
     assert!(disk_owner(&dir.0).order().unwrap().is_empty());
+}
+
+#[test]
+fn late_reservation_is_returned_before_launch() {
+    let dir = setup();
+    let a = open(&dir.0);
+    DELAY.set(Some((true, 100)));
+    assert_eq!(
+        a.reserve_job(&claim(&dir.0, 1, 10)),
+        Err(Error::Interrupted)
+    );
+    assert!(a.order().unwrap().is_empty());
 }

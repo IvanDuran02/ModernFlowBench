@@ -18,8 +18,21 @@ if mode == "wait":
         sys.exit(3)
     time.sleep(60)
 if mode == "memory":
-    pages = bytearray(192 << 20)
-    sys.exit(4)
+    if not os.fork():
+        pages = bytearray(192 << 20)
+        sys.exit(4)
+    if os.wait()[1] != 9:
+        sys.exit(9)
+if mode == "cpu":
+    for _ in range(3):
+        if not os.fork():
+            until = time.monotonic() + 1
+            while time.monotonic() < until:
+                pass
+            sys.exit(0)
+    for _ in range(3):
+        if os.wait()[1]:
+            sys.exit(10)
 if mode == "processes":
     try:
         for _ in range(48):

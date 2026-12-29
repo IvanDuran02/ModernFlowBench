@@ -518,7 +518,10 @@
           "additionalProperties": false,
           "required": ["names", "source_dirs"],
           "properties": {
-            "names": { "const": [".cache", ".dart_tool", ".mypy_cache", ".pytest_cache", ".venv", "__pycache__", "build", "dist", "node_modules", "target", "venv"] },
+            "names": { "enum": [
+              [".cache", ".dart_tool", ".mypy_cache", ".pytest_cache", ".venv", "__pycache__", "build", "dist", "node_modules", "target", "venv"],
+              [".cache", ".dart_tool", ".git", ".gradle", ".hypothesis", ".mypy_cache", ".next", ".nox", ".nuxt", ".parcel-cache", ".pytest_cache", ".ruff_cache", ".svelte-kit", ".tox", ".turbo", ".venv", "__pycache__", "build", "dist", "node_modules", "target", "venv"]
+            ] },
             "source_dirs": { "type": "array", "items": { "$ref": "#/$defs/path" }, "uniqueItems": true }
           }
         }
@@ -576,6 +579,14 @@
       "properties": { "format": { "const": "trial-1" } },
       "unevaluatedProperties": false
     },
+    "outputCounts": {
+      "type": "object",
+      "required": ["files", "bytes"],
+      "properties": { "files": { "type": "integer", "minimum": 0, "maximum": 100000 }, "bytes": { "$ref": "#/$defs/count" } },
+      "if": { "properties": { "files": { "const": 0 } } },
+      "then": { "properties": { "bytes": { "const": 0 } } }
+    },
+    "outputRow": { "$ref": "#/$defs/outputCounts", "unevaluatedProperties": false },
     "trial2": {
       "$ref": "#/$defs/trialFields",
       "unevaluatedProperties": false,
@@ -590,12 +601,29 @@
         },
         "omitted": {
           "description": "Required for a collected trial under locked-plan-2. Absent under locked-plan-1.",
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["files", "bytes"],
-          "properties": { "files": { "type": "integer", "minimum": 0, "maximum": 100000 }, "bytes": { "$ref": "#/$defs/count" } },
-          "if": { "properties": { "files": { "const": 0 } } },
-          "then": { "properties": { "bytes": { "const": 0 } } }
+          "$ref": "#/$defs/outputCounts",
+          "unevaluatedProperties": false,
+          "properties": {
+            "folders": {
+              "description": "Required with the expanded locked list. Earlier captures only have totals.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["paths", "caches", "unlisted"],
+              "properties": {
+                "paths": {
+                  "type": "object", "maxProperties": 16,
+                  "propertyNames": { "$ref": "#/$defs/path", "pattern": "(^|/)(build|dist|node_modules|target|venv)$", "not": { "pattern": "[\\x00-\\x1f\\x7f-\\x9f]" } },
+                  "additionalProperties": { "$ref": "#/$defs/outputRow" }
+                },
+                "caches": {
+                  "type": "object",
+                  "propertyNames": { "enum": [".cache", ".dart_tool", ".git", ".gradle", ".hypothesis", ".mypy_cache", ".next", ".nox", ".nuxt", ".parcel-cache", ".pytest_cache", ".ruff_cache", ".svelte-kit", ".tox", ".turbo", ".venv", "__pycache__"] },
+                  "additionalProperties": { "$ref": "#/$defs/outputRow" }
+                },
+                "unlisted": { "$ref": "#/$defs/count" }
+              }
+            }
+          }
         }
       },
       "dependentSchemas": {

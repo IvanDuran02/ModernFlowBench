@@ -42,7 +42,7 @@ On pre-provisioned tools both cycles needed zero downloads, manual service start
 | Generic executable | **Offline only.** [v1 framing and process tests](adapters.md) check session isolation, bounds and refusal. The v2 worker is scripted. No arbitrary executable route is enabled. |
 | Codex | **Offline only.** The [pinned 0.180.0 binary](roadmap/feasibility.md#account-and-tool-boundary) ran in two namespaces against a loopback fake. Each returned 8 input and 4 output tokens, no authorization header and unknown identity. Live enhanced execution is blocked pending authorized mediation and issuer evidence. |
 | T3 selection / execution | **Simulated / untested.** Import tests cover challenge expiry, ambiguity and replay. No authenticated live bridge or T3 worker ran. Do not label these results Astra Medium. |
-| Subscription / metered | **Live blocked.** Synthetic rejection, drift, lost replies and reservation tests only. Require [issuer proof through settlement](roadmap/providers.md#metering-and-limits) and separate spend authorization before a live test. Never substitute an API route. |
+| Subscription / metered | **Live blocked in M2.** Synthetic rejection, drift, lost replies and reservation tests only. M3.6 connects a [subscription that the user has set up](roadmap/providers.md#metering-and-limits) after a separate approval. API keys need a spending limit and come later. Never substitute an API route. |
 | Android | **Untested on device.** Synthetic fencing only. The full Flutter, API, database and emulator failure matrix needs a dedicated runner. |
 
 ## Audit scope and rollback

@@ -33,6 +33,8 @@ The issuer advertises the largest request cap it can enforce in the selected uni
 
 The provider contract must cover the entire settlement horizon, which can extend beyond the launch deadline. All deadlines use Linux boot time in milliseconds including suspend. Reset or elapsed wall time never grants more capacity. After reboot an old throttle returns `NewWindowRequired` and permanently blocks that window because its retry time cannot be compared to the new boot clock. Even settlement cannot lift this pause. A new issuer window needs fresh approval and a new plan. An account balance alone cannot authorize usage. The simulation assumes one trusted source of window IDs and limits. Independent clients and unrelated account traffic require separate provider evidence before live support.
 
+These are the rules of the offline broker. [M3.4 changes them for subscriptions](roadmap/providers.md#metering-and-limits).
+
 ## Persistence and recovery
 
 Use a dedicated, pre-provisioned 0700 directory on trusted local storage, outside all checkouts. One coordinator holds an exclusive directory lock for its lifetime and serializes changes to the ledger. All controllers sharing a pool must use it. Separate directories or machines do not coordinate. Private SQLite files are 0600. Links, mounted files and files that others can use are refused in their place. Never copy the ledger into an execution environment or publish it.

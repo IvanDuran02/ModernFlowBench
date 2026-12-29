@@ -6,7 +6,7 @@
 
 ## Feasibility tests
 
-Begin M2.0 by reviewing each provider's current authentication and billing documentation. For each layout record the issuer, scope, validity and enforcement of [proof against paid overage](#metering-and-limits), or mark the zero-cap route blocked. Record the source and review date. A fake provider can test the refusal path but cannot qualify a real subscription.
+Begin M2.0 by reviewing each provider's current authentication and billing documentation. Record the source and review date. A fake provider can test the refusal path but cannot qualify a real subscription.
 
 M2.0 should try the following layouts with synthetic credentials, a fake service and planted markers. Start with a trusted harness and a remote tool executor. Accept a layout only after demonstrating confinement. Keep the enhanced adapter closed if all fail.
 
@@ -33,7 +33,7 @@ For each layout record build, auth modes, enforcement granularity, reachable too
 | T3 selection import (`selection_import`) | First offer provider alias, model and options for confirmation as a trusted preset. ModernFlowBench starts the harness. | Agent-relayed values remain declared even after confirmation. Leave missing effort and service tier unknown. Label the result with the actual harness. |
 | T3 execution (`t3_execution`) | A future T3-side integration would start the fresh session with T3's own instructions and tools through a controlled connection. | Require independent fresh sessions, scoped authentication and confined tools. A fork, resumed chat or shared worktree cannot prove these. |
 | T3 using a signed-in CLI | Use the supported CLI sign-in through its trusted adapter. Show which connection will actually serve the request. | If the T3 and CLI routes differ, offer the CLI separately. Never label a terminal run as the T3 experience. |
-| Standalone enhanced harness | First target is Codex with structured lifecycle and usage events. Let its supported login flow handle missing or expired auth outside the repo. | A fresh session ID alone cannot prove absence of global instructions, memory, plugins, retrieval or persistent tools. |
+| Standalone enhanced harness | First OpenCode, then Codex, both with structured lifecycle and usage events. Let its supported login flow handle missing or expired auth outside the repo. | A fresh session ID alone cannot prove absence of global instructions, memory, plugins, retrieval or persistent tools. |
 | Generic noninteractive executable | Trusted preset pins executable, argument array, working directory, prompt via stdin, timeout and output protocol. No shell interpolation. | Run untrusted executables inside the worker with no credentials. Self-reported identity stays declared. Require mediated inference or provably free offline operation. |
 | API, enterprise proxy or local inference | Bind a selected endpoint and credential reference in trusted settings. Allow a local service on a scoped channel. | Verify routing, charge policy and shared state. Reserve local inference RAM and accelerator capacity. No automatic switch between subscription, credits, API and local models. |
 
@@ -69,24 +69,45 @@ Keep a private evidence record for each field with source, version, scope, obser
 
 ### Metering and limits
 
-For each provider, document the authoritative proof type and issuer, identity binding, validity period, revocation behavior and supported limits. Accept a route contract that excludes paid overage for the full operation or a provider-enforced zero-overage grant bound to the requests. Validate at each dispatch, renewal and resume. Require coverage through settlement of any in-flight work. A balance snapshot, UI preference or stale permission is never sufficient, even if just read. Null or expired evidence blocks the zero-cap route, including unattended execution. No provider qualifies by default.
+**The user sets up the provider, and ModernFlowBench uses it as it is.** A subscription is the normal case. ModernFlowBench does not manage accounts, credits or top-ups, and it does not ask the provider for proof that a subscription can never cost more. Those settings belong to the user.
 
-Test a change to paid credits mid-run, null policy fields, concurrent usage on a second machine and account substitution during refresh. Stop new calls on lost proof and reconcile prior requests. Local reservations cover only the coordinated runner. Other clients may consume account allowance. For included subscription usage set basis `subscription` and dollar cost to null with an explicit reason. A zero incremental charge ceiling is distinct from the cost of the subscription.
+Before a run, one screen shows the provider, the model, whether the user declared a subscription or an API key, the number of attempts and the largest possible number of model calls. For a subscription it also says that the settings of the provider decide what happens at its limit. The user approves two things separately there, sending the data and using the allowance. Both approvals hold for one locked plan.
+
+Every attempt has its own limit on time and on model calls. Reaching one of these counts for the agent, as before. Reaching the limit of the provider does not.
+
+For subscription usage set basis `subscription` and the dollar cost to null with that reason. Unknown extra charges are never reported as zero.
+
+**No dollar limit for subscriptions.** The frozen rules allow only [provably free execution](../../plan/m0/01-data.md#outcomes-and-units) under the default spending limit of zero. Subscriptions depart from that on purpose, because nobody can prove that they stay free. That needs a new plan version with a migration note, which is part of M3.4. Such a plan says that the user declared a subscription and that no dollar limit applies. [G05](../../plan/m0/02-laws.md) then checks that the limits on time and calls hold across tools, retries and child agents, and that an API key without an enforceable limit is still refused. Existing plans keep their limit of zero and stay with the synthetic provider.
+
+**The [offline broker](../broker.md) is stricter today.** It demands a guarantee from its simulated provider, and it ties a plan to one allowance window, so the same plan is refused after a reset. For subscriptions, M3.4 replaces the guarantee with the declaration of the user and the limit on calls. It also lets a plan go on in the next window of the same account.
+
+#### When the allowance runs out
+
+1. Start no further attempt. Never switch the provider, the model or the billing route, and never buy anything.
+2. Record the interrupted attempt as `invalid/infra`. Keep every finished result. The blocked places stay open, and the report shows them as missing. They become `unrun` only when the user closes the run.
+3. Tell the user which limit was reached, when it resets if the provider says so, how many attempts are missing and how to continue.
+4. Continue later with the same locked plan. The open places run then. The new plan version can also allow one repeat of an attempt that a provider limit interrupted. Without it, that pair stays incomplete, because plans have no retries today.
+
+This needs a provider that stops at its limit. Some subscriptions can go on with a paid balance if the user turned that on, for example with [Use balance in OpenCode](https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/console/go.mdx). Then the run goes on as well.
+
+**Short rate limits.** The run waits visibly before its next call. The wait is part of the frozen `duration_ms`, and the [activity record](activity.md#what-to-record) shows it as a group of its own. If an attempt with such a wait misses its deadline, record `invalid/infra`. Never attribute a delay of the provider to the agent.
+
+Test all of this with a fake provider. Let the allowance run out before, during and after a call, and continue after a reset. Also test a short rate limit, a deadline during the wait, an expired sign-in and a changed account.
 
 | Situation | Required behavior |
 | --- | --- |
-| Subscription with demonstrated no paid spillover | Allow a zero incremental charge ceiling only with proof that overage and paid fallback are disabled. Still require disclosure and permission to consume allowance. Show quota units, window, reset and attribution when available. |
-| Shared subscription or background traffic | An account-wide change of 12 units during a run is an account observation. Attribute only traceable per-request usage. Show unknown for the rest. A hard quota request requires enforceability. |
-| Metered calls or automatic credits | Default charge ceiling is zero. Require an approved cap and a provider-enforced bound or a proven worst-case reservation including hidden calls, tools, retries and children. Otherwise return `2 budget_unenforceable` before sending anything. Cancellation alone cannot bound charges. |
-| Throttling or exhausted allowance | Pause the route and show retry timing. If trusted throttling prevents adjudication, record `invalid/infra` for dispatched work and `unrun` for blocked cells. Preserve conclusive outcomes. Do not attribute the provider delay to a task timeout. Never purchase credits or reroute. Retry only a proven infrastructure failure under the frozen retry policy. Default retries are zero. |
+| Subscription | Use it after the approvals above. Show quota units, window and reset if the provider reports them. |
+| Shared subscription or background traffic | An account-wide change of 12 units during a run is an account observation. Attribute only traceable per-request usage. Show unknown for the rest. |
+| API key | Not part of M3. The frozen rules apply. The default spending limit is zero, so the user sets one first. If it cannot be enforced across hidden calls, tools, retries and children, return `2 budget_unenforceable` before sending anything. |
+| Used-up allowance or rate limit | See [above](#when-the-allowance-runs-out). Preserve conclusive outcomes. Retry only a proven infrastructure failure, and only if the locked plan allows it. |
 | Missing or delayed receipt | Keep the reservation outstanding. Reconcile with authoritative evidence. Do not count uncertainty as free, repeat a possible charge automatically or erase a failed attempt. |
 
-Example in USD millionths. With a 500,000 ceiling, 180,000 settled and 200,000 reserved, only 120,000 remains. Refuse a new 150,000 reservation. If the outstanding request settles at 130,000, 190,000 becomes available. Reserve atomically across controllers sharing the allowance. A provider limit shared with unrelated work needs independent attribution and a bound for this run. Keep authoring and pilot probes separately authorized and accounted.
+Example in USD millionths. With a 500,000 ceiling, 180,000 settled and 200,000 reserved, only 120,000 remains. Refuse a new 150,000 reservation. If the outstanding request settles at 130,000, 190,000 becomes available. Reserve atomically across controllers sharing the allowance. A spending limit shared with unrelated work needs independent attribution and a bound for this run. Keep authoring and pilot probes separately authorized and accounted.
 
 Keep billed, estimated, subscription and unknown bases distinct. Track cached input and reasoning as subsets when applicable. An inclusive parent total of 800 tokens with a 300-token child is 800. An exclusive parent of 800 plus that child is 1,100. Unknown inclusion yields unknown total. Preserve partial coverage. Never derive a dollar price from a subscription quota or present an estimate as an invoice.
 
 ## Evidence before enabling a route
 
 1. Use a fake launcher, simulated account and canary secrets. Exercise every refusal, leaked marker, host-tool request, stale token, conflicting account, cancellation, replay and rate-limit path. Inspect files, logs, process inputs, events and exports for leaks. Assert zero calls on rejected requests.
-2. With separate permission and a bounded budget, use a disposable public fixture and two fresh sessions. For the Astra Medium route, verify the selected model and effort from reliable events, reset evidence, allowed tool reach, metering and cancellation. Missing confirmation leaves that route unverified. Never send private source as a probe.
+2. With permission and within the approved number of calls, use a disposable public fixture, two fresh sessions and a low-cost model. Verify the selected model and effort from reliable events, reset evidence, allowed tool reach, usage and cancellation. Missing confirmation leaves that route unverified. Never send private source as a probe.
 3. Repeat for each supported selection import, T3 execution and standalone route using its own chosen model. Verify model and effort on every live route. Record differences, including inaccessible controls. Force a mid-run fallback using a fake, lose the final receipt and resume twice. Require unchanged denominators, no duplicate dispatch and no matched claim. Save redacted capability results, never a reusable credential.

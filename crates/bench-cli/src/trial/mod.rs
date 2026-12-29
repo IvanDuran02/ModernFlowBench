@@ -417,6 +417,10 @@ impl<'p> Runner<'p> {
         journal::lease(&db, &turn.attempt, turn.cell, &boot()?)?;
         self.point("leased")?;
         let name = service(&turn.attempt);
+        let opening = boot_ms();
+        #[cfg(test)]
+        let opening = opening - tests::OPENING_MS.take();
+        let service_end = opening + 1000 * (seconds + GRACE_SECONDS) as i64;
         let opened = self.host.open(&Spec {
             name: &name,
             worker: &self.worker,
@@ -425,6 +429,7 @@ impl<'p> Runner<'p> {
             memory,
             seconds: seconds + GRACE_SECONDS,
         });
+        let open_ms = boot_ms() - opening;
         // Until the launch is written down, the worker has not got its task and
         // this place in the schedule stays free.
         let room = match opened {
@@ -442,31 +447,37 @@ impl<'p> Runner<'p> {
             }
         };
         self.point("opened")?;
-        // The sandbox can take time to open. Leave the place free if consent
-        // ended before the worker received its task.
-        if let Some(pool) = pool
-            && let Err((_, detail)) = pool.check(pooled::Phase::Handoff)
-        {
+        // Opening can consume the time needed to run and stop the worker.
+        if let Err((_, detail)) = pooled::before_launch(
+            pool,
+            inference.as_deref(),
+            cancel,
+            seconds,
+            service_end,
+            open_ms,
+        ) {
             report.proof = room.stop(None)?.proof;
             report.detail = Some(detail);
-            return self.finish(report, None);
-        }
-        if let Some(approval) = &inference
-            && let Err((_, detail)) = approval.valid()
-        {
-            report.proof = room.stop(None)?.proof;
-            report.detail = Some(detail);
-            return self.finish(report, None);
-        }
-        if pool.is_some() && cancel.load(Ordering::Relaxed) {
-            report.proof = room.stop(None)?.proof;
-            report.detail = Some("cancelled".into());
             return self.finish(report, None);
         }
         journal::launch(&db, &turn.attempt)?;
         self.point("launched")?;
 
-        let start_time = Reading::now();
+        let start_time =
+            match pooled::handoff(pool, inference.as_deref(), cancel, seconds, service_end) {
+                Ok(start) => start,
+                Err((end, detail)) => {
+                    let stopped = room.stop(None)?;
+                    report.end = end;
+                    report.detail = Some(detail);
+                    report.proof = stopped.proof;
+                    // The coordinator was present but the worker never started.
+                    report.duration_ms = Some(0);
+                    report.paused_ms = Some(0);
+                    (report.exit_code, report.oom_kills) = (stopped.exit_code, stopped.oom_kills);
+                    return self.finish(report, None);
+                }
+            };
         let began = start_time.ms();
         let deadline = began + 1000 * seconds as i64;
         let mut talk = Talk {
@@ -622,6 +633,11 @@ impl<'p> Runner<'p> {
     /// Tests lose the coordinator here.
     #[cfg(test)]
     fn point(&self, name: &str) -> Result<()> {
+        if name == "launched"
+            && let Some(action) = tests::LAUNCHED.take()
+        {
+            action();
+        }
         if self.host.pool().is_some()
             && std::env::var("MFB_POOL_KILL").is_ok_and(|step| step == name)
         {
@@ -732,11 +748,12 @@ impl Talk<'_> {
         task: &[u8],
         mut inference: Option<&mut Inference<'_>>,
     ) -> Ended<String> {
-        if let Some(pool) = self.pool {
-            pool.check(pooled::Phase::Handoff)?;
-        }
-        // The first line starts the worker.
-        self.send(b"\n", inference.as_deref())?;
+        // Until this line is sent the worker cannot run.
+        self.send(b"\n", inference.as_deref())
+            .map_err(|reason| match reason {
+                (End::Timeout, _) => (End::Interrupted, "deadline before first write".into()),
+                other => other,
+            })?;
         self.send(task, inference.as_deref())?;
         for number in 1.. {
             let line = self.receive(inference.as_deref())?;

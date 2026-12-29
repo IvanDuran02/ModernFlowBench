@@ -9,6 +9,7 @@ use Pool::*;
 use std::{cell::Cell, os::unix::fs::DirBuilderExt};
 
 mod initial_files;
+mod monitor;
 
 const PARENT: &str = "/user/jobs";
 const JOB: &str = "/user/jobs/one";
@@ -21,9 +22,15 @@ fn write(root: &Path, key: &str, value: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, value).unwrap();
 }
-fn group(root: &Path, key: &str, value: &str) {
+pub(crate) fn group(root: &Path, key: &str, value: &str) {
     write(root, &format!("{GROUPS}{PARENT}/{key}"), value);
 }
+
+pub(crate) fn miss_one_counter(owner: &Controller) {
+    group(&owner.dir, "pids.current", "");
+    HOOK.set(Some(|owner| group(&owner.dir, "pids.current", "0")));
+}
+
 fn fake(dir: &Path) -> Computer {
     Computer {
         root: dir.into(),
@@ -63,18 +70,69 @@ fn files() -> Scratch {
     }
     dir
 }
+pub(crate) fn pending_handoff() -> (Scratch, Controller, Id) {
+    let dir = setup();
+    let a = open(&dir.0);
+    let job = memory_job(&dir.0, 1);
+    a.reserve(&job).unwrap();
+    waiting(&a, job.attempt);
+    a.start(job.attempt).unwrap();
+    group(&dir.0, "memory.max", "115");
+    group(&dir.0, "memory.current", "85");
+    (dir, a, job.attempt)
+}
+
 fn waiting(a: &Controller, id: Id) {
     a.prepare(id, JOB).unwrap();
     group(&a.dir, "one/cgroup.events", "populated 1");
 }
-pub(crate) fn waiting_trial() -> (Scratch, Controller, Id) {
-    let dir = setup();
-    let owner = open(&dir.0);
-    let c = claim(&dir.0, 1, 100);
-    owner.reserve(&c).unwrap();
-    waiting(&owner, c.attempt);
-    (dir, owner, c.attempt)
+
+// Publish the peer's file credit just after the first refusal at each
+// launch step. A retry must take a new measurement to see it.
+thread_local! {
+    static WRITING: Cell<Option<(Controller, u8)>> = const { Cell::new(None) };
 }
+
+pub(crate) fn waiting_trial() -> (Scratch, Controller, Id) {
+    let dir = files();
+    let mut p = policy();
+    p.ceilings = all(160);
+    p.ceilings.cpu_millis = 2000;
+    p.ceilings.scratch_bytes = 256 << 20;
+    initialize(&dir.0, &p, &fake(&dir.0)).unwrap();
+    group(&dir.0, "memory.max", "175"); // claims of 100 + 3 × 20 and a margin of 15
+    let controller = || {
+        let mut machine = fake(&dir.0);
+        machine.disk = Some((512 << 20, 1000));
+        Controller::on(&dir.0, machine).unwrap()
+    };
+    let owner = controller();
+    let peer = controller();
+    for n in 2..=4 {
+        let mut c = memory_job(&dir.0, n);
+        c.limits.ram_bytes = 20;
+        c.deadline_boot_ms = crate::broker::boot_ms() + 60_000;
+        peer.reserve(&c).unwrap();
+        peer.prepare(c.attempt, &format!("{PARENT}/peer-{n}"))
+            .unwrap();
+        populate(&dir.0, &format!("peer-{n}"));
+    }
+    let pool = instance(&owner.db().unwrap()).unwrap();
+    group(&dir.0, "memory.current", "10");
+    WRITING.set(Some((peer, 2)));
+    (dir, owner, pool)
+}
+
+pub(crate) fn populate(dir: &Path, name: &str) {
+    group(dir, &format!("{name}/cgroup.events"), "populated 1");
+    group(
+        dir,
+        &format!("{name}/memory.stat"),
+        "active_anon 0\ninactive_anon 0",
+    );
+    group(dir, &format!("{name}/pids.current"), "1");
+}
+
 fn all(n: u64) -> Limits {
     Limits {
         cpu_millis: n,
@@ -475,7 +533,7 @@ fn start_rechecks_headroom_and_requires_disjoint_populated_groups() {
 
 thread_local! {
     static DELAY: Cell<Option<(bool, i64)>> = const { Cell::new(None) };
-    static HOOK: Cell<Option<fn(&Controller)>> = const { Cell::new(None) };
+    pub(crate) static HOOK: Cell<Option<fn(&Controller)>> = const { Cell::new(None) };
 }
 pub fn delay(owner: &Controller, after: bool) {
     if let Some((phase, now)) = DELAY.get()
@@ -539,7 +597,7 @@ fn repeated_emergencies_invalidate_older_readings() {
     let earlier = a.measure(&db).unwrap();
     assert_eq!(b.pressure().unwrap()[3].1, Pressure::Emergency);
     let tx = a.begin(&mut db).unwrap();
-    assert_eq!(earlier.assess(&tx, 20, Some(all(5)), false), Err(Busy));
+    assert_eq!(earlier.assess(&tx, 20, Check::Reserve(all(5))), Err(Busy));
 }
 
 pub fn during_measure(owner: &Controller) {
@@ -548,6 +606,22 @@ pub fn during_measure(owner: &Controller) {
     }
 }
 pub fn interrupt(step: &str, after: bool) {
+    if after && let Some((peer, mut n)) = WRITING.take() {
+        match (step, n) {
+            ("pressure", _) => {
+                peer.record_files(Id::of(&[n]), 10, 10).unwrap();
+                n += 1;
+            }
+            // Begin another copy just before prepare, then again before
+            // start. The last reading includes the launcher's own 40.
+            ("published", 3) => group(&peer.dir, "memory.current", "20"),
+            ("prepare", 4) => group(&peer.dir, "memory.current", "70"),
+            _ => (),
+        }
+        if n <= 4 {
+            WRITING.set(Some((peer, n)));
+        }
+    }
     // All four databases must be staged before anyone can publish.
     if step == "create"
         && !after
@@ -1388,7 +1462,7 @@ fn cleanup_measures_the_inode_and_keeps_the_excerpt_charged() {
     let reading = b.measure(&db).unwrap();
     a.release(id).unwrap();
     assert_eq!(
-        reading.assess(&b.begin(&mut db).unwrap(), 10, None, false),
+        reading.assess(&b.begin(&mut db).unwrap(), 10, Check::Pressure),
         Err(Busy)
     );
     assert_eq!(held.metadata().unwrap().blocks(), 0);
@@ -1422,7 +1496,7 @@ fn cleanup_measures_the_inode_and_keeps_the_excerpt_charged() {
     let reading = a.measure(&db).unwrap();
     b.release(next.attempt).unwrap();
     assert_eq!(
-        reading.assess(&a.begin(&mut db).unwrap(), 10, None, false),
+        reading.assess(&a.begin(&mut db).unwrap(), 10, Check::Pressure),
         Err(Busy)
     );
 }
@@ -1563,7 +1637,10 @@ fn only_the_recorded_pool_and_group_can_prove_a_return() {
     owner.reserve(&claim).unwrap();
     assert_eq!(owner.verify_returned(pool, &[id]), Err(Running));
     assert!(owner.binding(pool, id, "one").unwrap().is_none());
+    let db = owner.db().unwrap();
+    let before = owner.measure(&db).unwrap();
     owner.stage(id, b"pin").unwrap();
+    assert_eq!(before.assess(&db, 10, Check::Pressure), Err(Busy));
     waiting(&owner, id);
     assert_eq!(
         owner.binding(pool, id, "elsewhere/one").unwrap_err(),
@@ -1573,11 +1650,13 @@ fn only_the_recorded_pool_and_group_can_prove_a_return() {
     let (job, file) = owner.binding(pool, id, "one").unwrap().unwrap();
     assert_eq!(job, JOB);
     assert!(storage::is_at(&file, &dir.0.join(staging::name(id))));
+    let published = owner.measure(&db).unwrap();
     owner
         .db()
         .unwrap()
         .execute("INSERT INTO removing VALUES(?)", [id.0])
         .unwrap();
+    assert_eq!(published.assess(&db, 10, Check::Pressure), Err(Busy));
     assert_eq!(owner.binding(pool, id, "one").unwrap_err(), Ownership);
     group(&dir.0, "one/cgroup.events", "populated 0");
     owner.release(id).unwrap();

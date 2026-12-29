@@ -129,12 +129,22 @@ fn disappeared(suffix: &str, meta: &fs::Metadata) -> bool {
 }
 
 pub(crate) fn connect(path: &Path) -> Result<Connection> {
+    connect_with_retry(path, None)
+}
+
+pub(crate) fn connect_with_retry(
+    path: &Path,
+    retry: Option<fn(i32) -> bool>,
+) -> Result<Connection> {
     let (dir, name) = path.parent().zip(path.file_name()).ok_or(Error::Storage)?;
     private(&File::open(dir)?, name)?;
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    if retry.is_some() {
+        db.busy_handler(retry)?;
+    }
     db.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_ROW)?;
     db.execute_batch(
         "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;

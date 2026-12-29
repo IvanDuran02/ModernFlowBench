@@ -15,7 +15,7 @@ fn both_arms_get_only_the_pages_written_outside_the_group_limit() {
         let before = a.measure(&a.db().unwrap()).unwrap();
         a.record_files(c.attempt, written, 60).unwrap();
         let db = a.db().unwrap();
-        assert_eq!(before.assess(&db, 10, None, false), Err(Busy));
+        assert_eq!(before.assess(&db, 10, Check::Pressure), Err(Busy));
         let bytes: u64 = db
             .query_row("SELECT bytes FROM initial_files", [], |r| r.get(0))
             .unwrap();

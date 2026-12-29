@@ -230,8 +230,23 @@ pub struct Controller {
     _lock: DirectoryLock,
 }
 
+// Competing controllers leave short gaps between writers. A long backoff
+// can miss every gap until the reading expires, even during the opening
+// checks. Keep the five seconds of total sleep in one-millisecond steps.
+fn retry_lock(previous: i32) -> bool {
+    retry_lock_with(previous, std::thread::sleep)
+}
+
+fn retry_lock_with(previous: i32, sleep: impl FnOnce(std::time::Duration)) -> bool {
+    if previous >= 5000 {
+        return false;
+    }
+    sleep(std::time::Duration::from_millis(1));
+    true
+}
+
 fn connect(dir: &Path, computer: &Computer) -> Result<(Connection, String)> {
-    let db = storage::connect(&dir.join(DATABASE))?;
+    let db = storage::connect_with_retry(&dir.join(DATABASE), Some(retry_lock))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let reference = Connection::open_in_memory()?;
     install(&reference)?;
@@ -544,6 +559,10 @@ impl Controller {
         let mut db = self.db()?;
         self.recover(&mut db)?;
         let tx = self.begin(&mut db)?;
+        self.ordered(&tx)
+    }
+
+    fn ordered(&self, tx: &Transaction<'_>) -> Result<Vec<Id>> {
         let mut query = tx.prepare(
             "SELECT attempt FROM active ORDER BY (fenced OR deadline<=?) DESC,number DESC",
         )?;
@@ -610,20 +629,37 @@ fn limits(r: &rusqlite::Row) -> rusqlite::Result<Limits> {
 
 struct Reading {
     at: i64,
-    revision: i64,
+    revision: Revision,
     free: Limits,
     total: Limits,
     used: HashMap<i64, Limits>,
 }
 
-fn revision(db: &Connection) -> Result<i64> {
+struct Revision {
+    pressure: i64,
+    allocations: i64,
+}
+
+fn revision(db: &Connection) -> Result<Revision> {
     Ok(db.query_row(
-        "SELECT sum(revision)+(SELECT count(*) FROM release)
+        "SELECT sum(revision), (SELECT count(*) FROM release)
             +(SELECT count(*) FROM published)+(SELECT count(*) FROM removing)
             +(SELECT count(*) FROM initial_files) FROM pressure",
         [],
-        |r| r.get(0),
+        |r| {
+            Ok(Revision {
+                pressure: r.get(0)?,
+                allocations: r.get(1)?,
+            })
+        },
     )?)
+}
+
+enum Check {
+    Pressure,
+    Running,
+    Reserve(Limits),
+    Start(Limits),
 }
 
 impl Controller {
@@ -755,7 +791,7 @@ impl Controller {
         let mut db = self.db()?;
         let reading = self.measure(&db)?;
         let tx = self.begin(&mut db)?;
-        let levels = reading.assess(&tx, self.clock.now(), None, false)?.0;
+        let levels = reading.assess(&tx, self.clock.now(), Check::Pressure)?.0;
         self.checked_commit(tx, "pressure", None, Some(&reading))?;
         Ok(levels)
     }
@@ -793,7 +829,7 @@ impl Controller {
         if claim.deadline_boot_ms > now.saturating_add(DAY) {
             return Err(Error::Expired);
         }
-        let (levels, refusal) = reading.assess(&tx, now, Some(l), false)?;
+        let (levels, refusal) = reading.assess(&tx, now, Check::Reserve(l))?;
         if let Some(error) = refusal {
             self.checked_commit(tx, "pressure", None, Some(&reading))?;
             return Err(error);
@@ -903,7 +939,7 @@ impl Controller {
             .exists([attempt.0])? {
             return Err(Error::Ownership);
         }
-        let (levels, refusal) = reading.assess(&tx, now, Some(l), true)?;
+        let (levels, refusal) = reading.assess(&tx, now, Check::Start(l))?;
         if let Some(error) = refusal {
             self.checked_commit(tx, "pressure", None, Some(&reading))?;
             return Err(error);
@@ -985,17 +1021,18 @@ impl Reading {
 
     // A new lease since measurement gets no usage credit. A released lease
     // disappears from both sums. Never credit a reused group name.
-    fn assess(
-        &self,
-        tx: &Connection,
-        now: i64,
-        claim: Option<Limits>,
-        starting: bool,
-    ) -> Result<(Levels, Option<Error>)> {
-        // An older observation must never clear a newer emergency.
-        if self.stale(now) || revision(tx)? != self.revision {
+    fn assess(&self, tx: &Connection, now: i64, check: Check) -> Result<(Levels, Option<Error>)> {
+        let current = revision(tx)?;
+        let changed = current.allocations != self.revision.allocations;
+        let overlap = changed || current.pressure != self.revision.pressure;
+        if self.stale(now) || (overlap && !matches!(check, Check::Running)) {
             return Err(Error::Busy);
         }
+        let (claim, starting) = match check {
+            Check::Reserve(l) => (l, false),
+            Check::Start(l) => (l, true),
+            Check::Pressure | Check::Running => (Limits::default(), false),
+        };
         let mut held = [0u64; 5];
         let mut outstanding = [0u64; 5];
         let mut active = tx.prepare(
@@ -1046,6 +1083,22 @@ impl Reading {
             } else {
                 pressure_level(gone, cap, old)
             };
+            // Only an already running job may lose a pressure race. Its own
+            // fresh reading must agree on emergencies. Suppress diagnostics
+            // without publishing a superseded level or freeing any capacity.
+            if overlap {
+                if (old == Pressure::Emergency as u8) != (host == Pressure::Emergency)
+                    || (changed && host == Pressure::Emergency)
+                {
+                    return Err(Error::Busy);
+                }
+                levels[i].1 = if host == Pressure::Emergency {
+                    host
+                } else {
+                    Pressure::SuppressDiagnostics
+                };
+                continue;
+            }
             if old != host as u8 || host != Pressure::Normal {
                 tx.execute(
                     "UPDATE pressure SET level=?,revision=revision+1 WHERE resource=?",
@@ -1075,7 +1128,7 @@ impl Reading {
                 needed = needed.max(reclaim);
             }
             levels[i].1 = level;
-            let demand = claim.unwrap_or_default().fields()[i].1;
+            let demand = claim.fields()[i].1;
             if demand == 0 || refusal.is_some() {
                 continue;
             }

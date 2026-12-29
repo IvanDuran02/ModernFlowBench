@@ -40,7 +40,7 @@ impl<'p> Runner<'p> {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
     Handoff,
     Running,
@@ -52,6 +52,8 @@ pub(super) struct Pooled {
     pool: PathBuf,
     identity: Id,
     slot: RefCell<Option<Slot>>,
+    #[cfg(test)]
+    machine: Option<tests::Machine>,
 }
 
 struct Slot {
@@ -60,6 +62,10 @@ struct Slot {
     group: String,
     deadline: i64,
     checked: i64,
+}
+
+fn interrupted(error: admission::Error) -> (End, String) {
+    (End::Interrupted, format!("admission {error:?}"))
 }
 
 fn demand(limits: &Limits) -> Result<Resources> {
@@ -80,6 +86,8 @@ impl Pooled {
             pool: pool.into(),
             identity: admission::identity(pool, volume)?,
             slot: RefCell::default(),
+            #[cfg(test)]
+            machine: None,
         }))
     }
 
@@ -93,8 +101,29 @@ impl Pooled {
         Ok(())
     }
 
+    fn controller(&self) -> Result<Controller> {
+        #[cfg(test)]
+        if let Some(machine) = &self.machine {
+            return Ok(machine.owner.take().unwrap());
+        }
+        Ok(fresh(|| Controller::open(&self.pool))?)
+    }
+
+    fn launch(
+        &self,
+        spec: &Spec<'_>,
+        pin: File,
+        group: &str,
+    ) -> Result<(Box<dyn Room>, File, u64)> {
+        #[cfg(test)]
+        if let Some(machine) = &self.machine {
+            return machine.launch(&self.pool, spec);
+        }
+        Systemd::launch(spec, Some((pin, group)))
+    }
+
     pub(super) fn reserve(&self, turn: &Turn, limits: &Limits, seconds: u64) -> Result<()> {
-        let owner = fresh(|| Controller::open(&self.pool))?;
+        let owner = self.controller()?;
         let attempt = Id::bind(("trial", &*turn.attempt));
         let group = owner.job(self.identity, &service(&turn.attempt))?;
         let deadline = seconds
@@ -131,20 +160,20 @@ impl Pooled {
     }
 
     pub(super) fn check(&self, phase: Phase) -> Ended<()> {
+        fresh(|| self.observe(phase)).map_err(interrupted)
+    }
+
+    fn observe(&self, phase: Phase) -> std::result::Result<(), admission::Error> {
         let mut slot = self.slot.borrow_mut();
-        let interrupted = |error| (End::Interrupted, format!("admission {error:?}"));
-        let slot = slot
-            .as_mut()
-            .ok_or_else(|| interrupted(admission::Error::Lost))?;
+        let slot = slot.as_mut().ok_or(admission::Error::Lost)?;
         let now = boot_ms();
         if phase != Phase::Running || now - slot.checked >= 100 {
-            slot.owner
-                .monitor(slot.attempt, phase == Phase::Handoff)
-                .map_err(interrupted)?;
-            slot.checked = now;
+            slot.owner.observe(slot.attempt, phase == Phase::Handoff)?;
+            // A slow observation must not immediately trigger another one.
+            slot.checked = boot_ms();
         }
         if boot_ms() >= slot.deadline {
-            return Err(interrupted(admission::Error::Expired));
+            return Err(admission::Error::Expired);
         }
         Ok(())
     }
@@ -154,6 +183,109 @@ impl Pooled {
             return Ok(());
         };
         Ok(slot.owner.return_job(slot.attempt)?)
+    }
+}
+
+// Keep 40 s of the 60 s grace period for shutdown (up to 30 s) and
+// collection. The service, pool, lease and login can expire at different
+// times. All must cover the full trial.
+const CLEANUP_MS: i64 = 40_000;
+
+fn latest_start(
+    pool: Option<&Pooled>,
+    approval: Option<&Inference<'_>>,
+    seconds: u64,
+    service_end: i64,
+) -> Ended<i64> {
+    let mut end = service_end;
+    if let Some(pool) = pool {
+        let slot = pool.slot.borrow();
+        end = end.min(
+            slot.as_ref()
+                .ok_or_else(|| interrupted(admission::Error::Lost))?
+                .deadline,
+        );
+    }
+    if let Some(a) = approval {
+        let covered = a
+            .broker
+            .handoff_deadline(&a.lease, a.request_cap)
+            .map_err(|error| (End::Interrupted, format!("{error:?}")))?;
+        end = end.min(covered);
+    }
+    Ok(end - 1000 * seconds as i64 - CLEANUP_MS)
+}
+
+fn check(cancel: &AtomicBool, now: i64, until: i64) -> Ended<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err((End::Cancelled, "cancelled".into()));
+    }
+    if now >= until {
+        return Err((End::Interrupted, "deadline before handoff".into()));
+    }
+    Ok(())
+}
+
+pub(super) fn before_launch(
+    pool: Option<&Pooled>,
+    approval: Option<&Inference<'_>>,
+    cancel: &AtomicBool,
+    seconds: u64,
+    service_end: i64,
+    open_ms: i64,
+) -> Ended<()> {
+    if let Some(pool) = pool {
+        pool.check(Phase::Handoff)?;
+    }
+    let until = latest_start(pool, approval, seconds, service_end)?;
+    check(cancel, boot_ms(), until).map_err(|(end, mut detail)| {
+        if end == End::Interrupted && open_ms >= 1000 * GRACE_SECONDS as i64 - CLEANUP_MS {
+            detail = format!(
+                "opening the sandbox took too long ({}.{:03} seconds)",
+                open_ms / 1000,
+                open_ms % 1000
+            );
+        }
+        (end, detail)
+    })
+}
+
+fn wait_until(began: i64, latest: i64) -> i64 {
+    latest.min(began + 10_000)
+}
+
+// The durable launch uses up the cell. Start the worker clock only
+// after the last uncontested reading, with consent still in force.
+pub(super) fn handoff(
+    pool: Option<&Pooled>,
+    approval: Option<&Inference<'_>>,
+    cancel: &AtomicBool,
+    seconds: u64,
+    service_end: i64,
+) -> Ended<Reading> {
+    #[cfg(test)]
+    let waiting = tests::WAITING.take();
+    #[cfg(test)]
+    let pool = pool.or(waiting.as_ref());
+
+    let began = boot_ms();
+    loop {
+        let latest = latest_start(pool, approval, seconds, service_end)?;
+        let until = wait_until(began, latest);
+        check(cancel, boot_ms(), until)?;
+        if let Some(pool) = pool {
+            match pool.observe(Phase::Handoff) {
+                Err(error) if admission::worker::retry_reading(error) => {
+                    std::thread::sleep(sandbox::TICK);
+                    continue;
+                }
+                Err(error) => return Err(interrupted(error)),
+                Ok(()) => (),
+            }
+        }
+        let start = Reading::now();
+        check(cancel, start.ms(), until)?;
+        return Ok(start);
     }
 }
 
@@ -189,8 +321,8 @@ impl Host for Pooled {
         let slot = slot.as_ref().ok_or(Error::Stale)?;
         let (owner, id) = (&slot.owner, slot.attempt);
         let pin = fresh(|| owner.stage_input(id, &id.0))?;
-        fresh(|| owner.prepare(id, &slot.group))?;
-        let (room, worker, bytes) = Systemd::launch(spec, Some((pin, &slot.group)))?;
+        owner.prepare_job(id, &slot.group)?;
+        let (room, worker, bytes) = self.launch(spec, pin, &slot.group)?;
         start(owner, id, spec, worker, bytes)?;
         Ok(room)
     }
@@ -206,20 +338,322 @@ fn start(owner: &Controller, id: Id, spec: &Spec<'_>, worker: File, bytes: u64) 
 }
 
 #[cfg(test)]
+use tests::boot_ms;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admission::tests::HOOK;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static WAITING: Cell<Option<Pooled>> = const { Cell::new(None) };
+        static REPORTS: Cell<u32> = const { Cell::new(0) };
+        static DURING: Cell<i64> = const { Cell::new(0) };
+        static ELAPSED: Cell<i64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn boot_ms() -> i64 {
+        broker::boot_ms() + ELAPSED.get()
+    }
+
+    fn compete(owner: &Controller) {
+        owner.pressure().unwrap();
+        REPORTS.set(REPORTS.get() - 1);
+        if REPORTS.get() != 0 {
+            HOOK.set(Some(compete));
+        }
+    }
+
+    fn waiting() -> (crate::broker::tests::Scratch, Pooled) {
+        let (dir, owner, attempt) = admission::tests::pending_handoff();
+        let slot = Slot {
+            owner,
+            attempt,
+            group: String::new(),
+            deadline: boot_ms() + 60_000,
+            checked: boot_ms(),
+        };
+        let pool = Pooled {
+            dir: dir.0.clone(),
+            pool: dir.0.clone(),
+            identity: Id::of(b"pool"),
+            slot: RefCell::new(Some(slot)),
+            machine: None,
+        };
+        (dir, pool)
+    }
+
+    #[test]
+    fn a_recorded_launch_waits_for_an_uncontested_handoff() {
+        use super::super::tests::{Fake, check_end_with_detail, hasty};
+        let plan = hasty();
+        for end in [End::Collected, End::Timeout] {
+            check_end_with_detail(end, None, "after a long handoff", || {
+                let fake = Fake::new(move |inside, _| {
+                    if end == End::Collected {
+                        inside.answer();
+                    } else {
+                        assert_eq!(inside.line(), None);
+                    }
+                });
+                let mut runner = fake.create(&plan).unwrap();
+                let turn = runner.turn().unwrap().unwrap();
+                // Attach the pool only for the final check. Even the minimum
+                // wait of 27 ticks exceeds the entire one-second trial.
+                let (_dir, pool) = waiting();
+                WAITING.set(Some(pool));
+                REPORTS.set(27);
+                HOOK.set(Some(compete));
+                let trial = runner.run(turn, None, &AtomicBool::new(false)).unwrap();
+                assert_eq!(REPORTS.get(), 0);
+                let duration = trial.report().duration_ms.unwrap();
+                if trial.report().paused_ms == Some(0) {
+                    assert_eq!(duration >= 1000, end == End::Timeout);
+                }
+                trial
+            });
+        }
+    }
+
+    #[test]
+    fn a_retry_cannot_restart_the_ten_second_wait() {
+        let (_dir, pool) = waiting();
+        let cancel = AtomicBool::new(false);
+        let service_end = boot_ms() + 61_000;
+        HOOK.set(Some(|owner| {
+            owner.pressure().unwrap();
+            // Advancing the clock takes us to the wait limit. The service
+            // and reservation would still have time for another reading.
+            ELAPSED.set(10_000);
+            HOOK.set(Some(|_| panic!("extra reading after the wait expired")));
+        }));
+        let result = handoff(Some(&pool), None, &cancel, 1, service_end);
+        assert_eq!(ELAPSED.take(), 10_000);
+        HOOK.take();
+        assert_eq!(
+            result.err(),
+            Some((End::Interrupted, "deadline before handoff".into()))
+        );
+    }
+
+    #[test]
+    fn a_worker_still_waiting_for_its_first_line_cannot_time_out() {
+        use super::super::tests::{Fake, hasty};
+        let plan = hasty();
+        let fake = Fake::new(|_, _| panic!("worker started"));
+        let mut runner = fake.create(&plan).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let (_dir, pool) = waiting();
+        // The reservation has time left, but not for the plan plus cleanup.
+        pool.slot.borrow_mut().as_mut().unwrap().deadline = boot_ms() + 40_500;
+        WAITING.set(Some(pool));
+        let trial = runner.run(turn, None, &AtomicBool::new(false)).unwrap();
+        let r = trial.report();
+        assert_eq!(r.end, End::Interrupted);
+        assert_eq!(r.detail.as_deref(), Some("deadline before handoff"));
+        assert_eq!((r.duration_ms, r.paused_ms), (Some(0), Some(0)));
+        assert_eq!(r.pause_reason(), None);
+        assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+        assert_eq!(
+            runner
+                .trial(&runner.receipts().unwrap()[0])
+                .unwrap()
+                .report(),
+            r
+        );
+
+        // Even a deadline passed between the final reading and the first
+        // socket write cannot turn an unstarted worker into a failed answer.
+        let (stream, mut worker) = UnixStream::pair().unwrap();
+        worker.set_nonblocking(true).unwrap();
+        let mut talk = Talk {
+            pool: None,
+            db: &Connection::open_in_memory().unwrap(),
+            plan: &plan,
+            stream: &stream,
+            session: "one",
+            received: Vec::new(),
+            deadline: 10,
+            cancel: &AtomicBool::new(false),
+            watch: Watch::scripted(&[10]),
+        };
+        assert_eq!(talk.run(b"task\n", None).unwrap_err().0, End::Interrupted);
+        assert_eq!(
+            worker.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn the_service_and_lease_must_cover_work_and_cleanup() {
+        use super::super::tests::{Account, Fake};
+        let cancel = AtomicBool::new(false);
+        let plan = modernflowbench_core::suite::fixture::locked();
+        let fake = Fake::new(|_, _| unreachable!());
+        let turn = fake.create(&plan).unwrap().turn().unwrap().unwrap();
+        let account = Account::new(100, 10);
+        let mut script = |_: &str| unreachable!();
+        let mut a = account.inference(&turn, &mut script).unwrap();
+        assert_eq!(wait_until(100, 159_000), 10_100);
+        assert_eq!(wait_until(100, 2_000), 2_000);
+        let deadline = a.lease.terms().deadline_boot_ms;
+        let err = Some((End::Interrupted, "deadline before handoff".into()));
+        assert_eq!(
+            handoff(None, None, &cancel, 1, boot_ms() + 40_500).err(),
+            err
+        );
+        // The service has time but the synthetic lease only lasts 1800 s.
+        assert_eq!(
+            handoff(None, Some(&a), &cancel, 1800, deadline + 60_000).err(),
+            err
+        );
+        // The synthetic account only guarantees requests of up to two units.
+        a.request_cap = 3;
+        assert_eq!(
+            latest_start(None, Some(&a), 1, deadline),
+            Err((End::Interrupted, "Unenforceable".into()))
+        );
+        let (_dir, pool) = waiting();
+        // A reading that took the last of the available time is unusable.
+        HOOK.set(Some(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(250))
+        }));
+        assert_eq!(
+            handoff(Some(&pool), None, &cancel, 1, boot_ms() + 41_200).err(),
+            err
+        );
+        HOOK.take();
+    }
+
+    #[test]
+    fn the_pool_check_can_notice_cancellation_before_launch() {
+        static CANCEL: AtomicBool = AtomicBool::new(false);
+        let (_dir, pool) = waiting();
+        HOOK.set(Some(|_| CANCEL.store(true, Ordering::Relaxed)));
+        let ready = before_launch(Some(&pool), None, &CANCEL, 1, boot_ms() + 61_000, 0);
+        assert!(CANCEL.swap(false, Ordering::Relaxed));
+        assert_eq!(ready, Err((End::Cancelled, "cancelled".into())));
+    }
+
+    #[test]
+    fn the_launch_requires_a_current_reading_and_enough_pool_time() {
+        let (_dir, pool) = waiting();
+        let cancel = AtomicBool::new(false);
+        let ready = || before_launch(Some(&pool), None, &cancel, 1, boot_ms() + 61_000, 0);
+        // A competing report can keep a running worker going. It cannot
+        // authorize a launch. The check must read again.
+        HOOK.set(Some(|owner| {
+            owner.pressure().unwrap();
+            HOOK.set(Some(|_| REPORTS.set(2)));
+        }));
+        ready().unwrap();
+        assert_eq!(REPORTS.get(), 2);
+        pool.slot.borrow_mut().as_mut().unwrap().deadline = boot_ms() + 40_500;
+        assert_eq!(
+            ready(),
+            Err((End::Interrupted, "deadline before handoff".into()))
+        );
+    }
+
+    #[test]
+    fn a_handoff_wait_stops_on_lost_consent_cancellation_or_emergency() {
+        use super::super::tests::{Account, Fake};
+        let (dir, pool) = waiting();
+        let cancel = AtomicBool::new(false);
+        let plan = modernflowbench_core::suite::fixture::locked();
+        let fake = Fake::new(|_, _| unreachable!());
+        let turn = fake.create(&plan).unwrap().turn().unwrap().unwrap();
+        let account = Account::new(100, 10);
+        let mut script = |_: &str| unreachable!();
+        let approval = account.inference(&turn, &mut script).unwrap();
+        approval.broker.revoke(&approval.lease).unwrap();
+        let wait = |a| {
+            handoff(Some(&pool), a, &cancel, 1, boot_ms() + 60_000)
+                .err()
+                .unwrap()
+        };
+        HOOK.set(Some(|_| panic!("late pressure check")));
+        assert_eq!(wait(Some(&approval)).0, End::Interrupted);
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(wait(None).0, End::Cancelled);
+        HOOK.take();
+        cancel.store(false, Ordering::Relaxed);
+        admission::tests::group(&dir.0, "memory.current", "106");
+        // An actual emergency is final. A retry would see another reading.
+        HOOK.set(Some(|_| HOOK.set(Some(|_| panic!("retried emergency")))));
+        assert_eq!(wait(None), interrupted(admission::Error::Interrupted));
+        HOOK.take();
+    }
+
+    #[test]
+    fn a_missing_counter_during_handoff_is_measured_again() {
+        let (_dir, pool) = waiting();
+        HOOK.set(Some(admission::tests::miss_one_counter));
+        handoff(
+            Some(&pool),
+            None,
+            &AtomicBool::new(false),
+            1,
+            boot_ms() + 60_000,
+        )
+        .unwrap();
+        assert!(HOOK.take().is_none());
+    }
+
+    #[test]
+    fn the_monitor_interval_starts_after_the_measurement() {
+        let (_dir, pool) = waiting();
+        HOOK.set(Some(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            DURING.set(boot_ms());
+        }));
+        pool.check(Phase::Handoff).unwrap();
+        assert!(DURING.get() > 0);
+        assert!(pool.slot.borrow().as_ref().unwrap().checked >= DURING.get());
+
+        // The next running check is due 100 ms after that observation.
+        pool.slot.borrow_mut().as_mut().unwrap().checked -= 100;
+        HOOK.set(Some(|_| DURING.set(0)));
+        pool.check(Phase::Running).unwrap();
+        assert_eq!(DURING.get(), 0);
+    }
+
+    // Replace only the host readings and the systemd sandbox. The test
+    // goes through the same Pooled::reserve and Host::open as the runner.
+    pub(super) struct Machine {
+        pub(super) owner: Cell<Option<Controller>>,
+        fake: super::super::tests::Fake,
+        worker: File,
+    }
+
+    impl Machine {
+        pub(super) fn launch(
+            &self,
+            dir: &Path,
+            spec: &Spec<'_>,
+        ) -> Result<(Box<dyn Room>, File, u64)> {
+            admission::tests::populate(dir, spec.name);
+            Ok((self.fake.open(spec)?, self.worker.try_clone()?, 45))
+        }
+    }
 
     #[test]
     fn pooled_start_frees_the_worker_copy_and_respects_the_group_limit() {
         use rustix::fs::{MemfdFlags, memfd_create};
         use std::os::unix::fs::MetadataExt;
-        let (dir, owner, id) = admission::tests::waiting_trial();
+        let (dir, owner, identity) = admission::tests::waiting_trial();
         let plan = modernflowbench_core::suite::fixture::locked();
+        let fake = super::super::tests::Fake::new(|_, _| unreachable!());
+        let runner = fake.create(&plan).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let mut limits = super::super::tests::setup().limits;
+        limits.memory_bytes = 100;
         let spec = Spec {
-            name: "one",
-            worker: b"adapter",
-            start: plan.start(&plan.schedule()[0].arm_id).unwrap(),
-            limits: &super::super::tests::setup().limits,
+            name: &service(&turn.attempt),
+            worker: b"worker",
+            start: plan.start(&turn.place.arm_id).unwrap(),
+            limits: &limits,
             memory: 60,
             seconds: 10,
         };
@@ -227,8 +661,22 @@ mod tests {
         worker.write_all(spec.worker).unwrap();
         let shell = worker.try_clone().unwrap();
         assert!(shell.metadata().unwrap().blocks() > 0);
-        start(&owner, id, &spec, worker, 45).unwrap();
+        let pool = Pooled {
+            dir: dir.0.clone(),
+            pool: dir.0.clone(),
+            identity,
+            slot: RefCell::default(),
+            machine: Some(Machine {
+                owner: Cell::new(Some(owner)),
+                fake,
+                worker,
+            }),
+        };
+        pool.reserve(&turn, &limits, 60).unwrap();
+        let room = pool.open(&spec).unwrap();
+        room.stop(None).unwrap();
         assert_eq!(shell.metadata().unwrap().blocks(), 0);
+        let id = Id::bind(("trial", &*turn.attempt));
         let db = crate::broker::storage::connect(&dir.0.join("pool.sqlite3")).unwrap();
         let credit: u64 = db
             .query_row(

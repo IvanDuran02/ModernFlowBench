@@ -61,7 +61,7 @@ impl Controller {
         {
             return Err(Error::Duplicate);
         }
-        let (_, refusal) = reading.assess(&tx, self.clock.now(), Some(limits), true)?;
+        let (_, refusal) = reading.assess(&tx, self.clock.now(), Check::Start(limits))?;
         self.checked_commit(tx, "allocate", Some((attempt, deadline)), Some(&reading))?;
         if let Some(error) = refusal {
             return Err(error);

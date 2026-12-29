@@ -10,7 +10,7 @@ Call `Runner::create_pooled(pool, dir, plan, stamp, worker, limits)` once per ru
 
 Each attempt reserves ten millicores per CPU percentage point, the declared memory and task limits, 208 MiB of scratch and eight file slots. Scratch covers a 96 MiB capture, a rollback copy and 16 MiB for staging and metadata. Persistent trial evidence stays in the run journal under the fixed budget. The worker writes only to memory-backed mounts. Its cgroup has the declared memory less the largest arm’s input allowance, as in M2.6. The coordinator checks the actual group, CPU quota, memory, zero swap and task limit before copying inputs. The trusted service shell holds a locked file across startup and closes that handle in the sandbox.
 
-A service starts with no task. The coordinator checks admission before launch and again before sending the task. It polls pressure during the conversation and after stopping the group. An interruption after dispatch uses the existing trial outcome rules. The original broker owns approval, dispatch and uncertain charges. On recovery, the full recorded group and an inherited handle to the pinned staging inode must identify a live service before a kill. A name collision alone authorizes nothing. The runner checks every prior lease against the pool’s release records, including a crash after the result commit. It refuses to proceed if cleanup remains uncertain.
+A service starts with no task. The coordinator checks admission before launch and again before sending the task. After recording the launch it retries only `Busy`, within the [handoff time limit](trials.md#one-trial). The worker clock starts after this wait. The coordinator polls pressure during the conversation and after stopping the group. An interruption after dispatch uses the existing trial outcome rules. The original broker owns approval, dispatch and uncertain charges. On recovery, the full recorded group and an inherited handle to the pinned staging inode must identify a live service before a kill. A name collision alone authorizes nothing. The runner checks every prior lease against the pool’s release records, including a crash after the result commit. It refuses to proceed if cleanup remains uncertain.
 
 ## Use one pool
 
@@ -25,7 +25,7 @@ Use one user, one stable machine ID, one host cgroup v2 hierarchy, one parent gr
 
 ## What fits
 
-[Measurements](../crates/bench-cli/src/admission/computer.rs) precede the immediate SQLite transaction. A reading over one second old or superseded by a pressure transition or a repeated adverse reading needs a retry. Check freshness and the deadline on both sides of a commit. A delayed commit can leave a record without granting authority. The sole owner then blocks further use of that attempt, except for cleanup. For every resource, use the lowest applicable host and ancestor limit, including the parent. An unlisted controller adds no limit at that level. A listed controller must supply its values. The kernel value `max` removes that bound.
+[Measurements](../crates/bench-cli/src/admission/computer.rs) precede the immediate SQLite transaction. A reading over one second old always needs a retry. A pressure transition or repeated adverse report also invalidates any earlier measurement for admission or handoff. Check freshness and the deadline on both sides of a commit. A delayed commit can leave a record without granting authority. The sole owner then blocks further use of that attempt, except for cleanup. For every resource, use the lowest applicable host and ancestor limit, including the parent. An unlisted controller adds no limit at that level. A listed controller must supply its values. The kernel value `max` removes that bound.
 
 - CPU uses online processors, effective CPU sets and quota divided by period, rounded down to millicores.
 - RAM uses `MemAvailable` and the lower of `memory.high` and `memory.max`, less current usage excluding inactive file pages.
@@ -38,13 +38,13 @@ Outstanding means the claim less observed usage, with a floor of zero. For each 
 
 Linux charges the initial project and home files to the coordinator. Before the worker gets a task, the coordinator measures how many blocks the writes used on each private tmpfs. It also frees the temporary copy of the worker after Bubblewrap has copied it into the group. The pool credits the smaller of the bytes in the measured blocks and the claim minus the verified group limit. A one-byte file can use a whole page.
 
-Another controller can see the drop in free memory while a copy is in progress. On a memory shortage or pause, the pooled launcher retries with fresh readings for up to one second before refusing. An emergency stops the launch immediately.
+Another controller can see the drop in free memory while a copy is in progress. The pooled launcher retries with fresh readings for up to one second after the first memory shortage or pause. An emergency stops the launch immediately.
 
 For example, with a 256 MiB claim and an 80 MiB group limit, an arm that uses 150 MiB of blocks gets 150 MiB of credit. An arm using 100 MiB gets 100 MiB. Both workers still have 80 MiB for their work. Deleting inputs cannot increase that limit, so the credit can safely stay until release. Only active attempts get credit. A crash before recording the blocks earns none. Every controller checks actual free memory for emergencies before applying credit.
 
 The worker’s memory limit covers files it creates, including [generated output omitted from the edit](trials.md#what-counts-as-the-edit). Capture counts logical lengths after the worker stops. Those counts never change the initial file credit. The pool gives no credit for the kernel memory used by directory entries in the starting project or generated output.
 
-Allow about 100 MiB of extra room per 100,000 short names across concurrent trials, based on the [Arch Linux measurement in #48](https://github.com/IvanDuran02/ModernFlowBench/issues/48), and measure again for longer names or other kernels. A memory refusal before the lease limits how many trials can run at once but leaves the cell free and changes no result or grade.
+Allow about 112 MiB of extra room per 100,000 short names across concurrent trials. In [Arch Linux tests](https://github.com/IvanDuran02/ModernFlowBench/issues/48), 100 MiB sometimes fell short. Measure again for longer names or other kernels. A memory refusal before the lease limits how many trials can run at once but leaves the cell free and changes no result or grade.
 
 ## Pressure and recovery
 
@@ -58,7 +58,13 @@ Separately, shared admission checks the share of each ceiling the computer can n
 | Pause | At least 90% missing | Below 80% |
 | Emergency | Availability below emergency space | Below 90% missing |
 
-A falling level can still leave a lower restriction in force. Pause blocks new claims needing that resource. Emergency blocks reserve, prepare and start. Capacity refusals still commit pressure changes. `order()` reconciles and lists active attempts for possible cancellation. Fenced or expired attempts come first. Within each class the newest reservation comes first. Both built-in runners withhold every new handoff in emergency. A running coordinator interrupts its job if it heads this list. It samples again before cancelling more work. Lost jobs remain charged until proven stopped. The policy alone cannot kill other controllers’ processes.
+A measurement while a peer copies files can push missing RAM to 90%. If the file credit later brings it back to 80–89%, the pause stays in effect until it falls below 80%. This can [delay a new claim](https://github.com/IvanDuran02/ModernFlowBench/issues/48) even after the files fit.
+
+A falling level can still leave a lower restriction in force. Pause blocks new claims needing that resource. Emergency blocks reserve, prepare and start. Capacity refusals still commit pressure changes. `order()` reconciles and lists active attempts for possible cancellation. Fenced or expired attempts come first. Within each class the newest reservation comes first. Both built-in runners withhold every new handoff in emergency. In an emergency, a running coordinator reconciles lost jobs and samples again. It checks the order in the same transaction as that second reading and interrupts its job only if it heads the list. Lost jobs remain charged until proven stopped. The policy alone cannot kill other controllers’ processes.
+
+Pool connections check a busy database lock at one-millisecond intervals, with up to five seconds of sleep per lock. If the first reading expires while waiting, the one-second retry window starts at that failure. The expired reading cannot authorize work.
+
+While a job is running, another controller may report pressure, change an allocation or release a job during the measurement. The running job can continue with optional capture suppressed if its own fresh reading agrees with the shared report about emergencies. Even at normal pressure a concurrent release can therefore suppress the resource probe’s optional excerpt. Pooled trials do not use that excerpt. That check cannot change shared pressure, admit work or authorize a handoff. After a change in file credit, staging or releases, the pool needs a new reading before it can cancel a job. The monitor checks ownership and the deadline even when readings overlap.
 
 Each controller locks an anonymous file before publishing its name. Another controller that obtains the lock records permanent loss before inspecting jobs. A missing lock file alone proves nothing. Expiry alone frees nothing. Open, reserve and order repeat recovery. Only three proofs release claims.
 
@@ -109,7 +115,7 @@ The [base schema](../crates/bench-cli/src/admission/v1.sql) plus [preparation](.
 | instance | singleton 1, nonce of 32 random bytes bound into the pooled trial sandbox digest |
 | pool | singleton 1, machine SHA-256 hex of the 32 lowercase machine ID digits, parent group path |
 | policy | resource 0 CPU millicores, 1 RAM bytes, 2 task count, 3 scratch bytes, 4 inode count. ceiling, emergency and growth use that unit |
-| pressure | resource as above, level 0 normal, 1 suppress diagnostics, 2 pause, 3 emergency. revision counts transitions and repeated adverse readings |
+| pressure | resource as above, level 0 normal, 1 suppress diagnostics, 2 pause, 3 emergency. revision counts transitions and repeated adverse reports |
 | lease | number in reservation order, attempt as 32 bytes, controller as SHA-256 hex of a random nonce, boot as SHA-256 hex of the boot UUID text. cpu, ram, processes, scratch and files use policy units in order |
 | scratch_pressure | attempt, resource 3 or 4, level 0 through 2 as above, needed bytes or files to leave pause |
 | term | attempt, deadline in boot milliseconds. The largest deadline applies |

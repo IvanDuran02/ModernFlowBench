@@ -206,6 +206,28 @@ pub(super) fn document(trial: &Trial, pin: &str, evidence: Option<Evidence>) -> 
     let missing =
         |reason| Activity::record_pinned(attempt.clone(), Reading::missing(reason), None, pin);
     let Some(evidence) = evidence else {
+        // A failed handoff spent the launch but never started the worker.
+        // The coordinator measured zero work. Recovery has no duration.
+        if trial.report().duration_ms == Some(0) {
+            let unknown = Reading::missing(Reason::Unavailable);
+            let empty = Observed {
+                duration_ms: 0,
+                pauses: vec![],
+                model: vec![],
+                provider_limit: vec![],
+                between_calls: vec![],
+                cutoff_ms: None,
+                file_states: vec![],
+                cpu_ms: unknown.clone(),
+                peak_memory_bytes: unknown,
+            };
+            return Ok(Activity::record_pinned(
+                attempt,
+                Reading::known(empty),
+                None,
+                pin,
+            )?);
+        }
         return Ok(missing(absent(trial.report()))?);
     };
     let seen = match evidence.seen {

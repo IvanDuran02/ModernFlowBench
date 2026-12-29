@@ -75,7 +75,8 @@ impl<T> Reading<T> {
     }
 }
 
-/// All offsets are milliseconds since launch. Intervals exclude their end.
+/// Offsets start at the first write to the worker, after any pool wait.
+/// Intervals use milliseconds and exclude their end.
 /// Only supply a cutoff for a coordinator stop outside a model request.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Observed {

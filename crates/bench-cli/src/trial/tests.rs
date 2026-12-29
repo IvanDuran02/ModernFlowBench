@@ -38,7 +38,7 @@ pub(super) struct Inside {
 }
 
 impl Inside {
-    fn line(&mut self) -> Option<String> {
+    pub(super) fn line(&mut self) -> Option<String> {
         let (mut line, mut byte) = (Vec::new(), [0]);
         while self.stream.read(&mut byte).ok()? == 1 {
             if byte == *b"\n" {
@@ -55,7 +55,7 @@ impl Inside {
         let line = json!({"version":2,"session":self.session,name:value});
         self.write(format!("{line}\n").as_bytes());
     }
-    fn answer(&mut self) {
+    pub(super) fn answer(&mut self) {
         self.send("answer", &json!("done"));
     }
     /// An answer with spaces up to this length.
@@ -2549,6 +2549,10 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
     }
 }
 
+pub(super) fn saved(inside: &Inside) -> PathBuf {
+    inside.project.with_file_name("tmp").join(recording::NAME)
+}
+
 mod activity {
     use super::*;
     use modernflowbench_core::suite::activity::{Activity, MAX_REPORT_BYTES, Reason};
@@ -2558,10 +2562,6 @@ mod activity {
             .activity(&runner.receipts().unwrap()[0])
             .unwrap()
             .unwrap()
-    }
-
-    fn saved(inside: &Inside) -> PathBuf {
-        inside.project.with_file_name("tmp").join(recording::NAME)
     }
 
     #[test]

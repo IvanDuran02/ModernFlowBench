@@ -431,6 +431,7 @@ impl<'p> Runner<'p> {
         journal::lease(&db, &turn.attempt, turn.cell, &boot()?)?;
         self.point("leased")?;
         let name = service(&turn.attempt);
+        let service_end = boot_ms() + 1000 * (seconds + GRACE_SECONDS) as i64;
         let opened = self.host.open(&Spec {
             name: &name,
             worker: &self.worker,
@@ -480,15 +481,31 @@ impl<'p> Runner<'p> {
         journal::launch(&db, &turn.attempt)?;
         self.point("launched")?;
 
+        let start_time =
+            match pooled::handoff(pool, inference.as_deref(), cancel, seconds, service_end) {
+                Ok(start) => start,
+                Err((end, detail)) => {
+                    let stopped = room.stop(None)?;
+                    report.end = end;
+                    report.detail = Some(detail);
+                    report.proof = stopped.proof;
+                    // The coordinator was present but the worker never started.
+                    report.duration_ms = Some(0);
+                    report.paused_ms = Some(0);
+                    (report.exit_code, report.oom_kills) = (stopped.exit_code, stopped.oom_kills);
+                    return self.finish(report, None, None);
+                }
+            };
+        // Activity, the watch and the deadline share one origin. Waiting
+        // for the pool after the launch record is outside the worker's time.
+        let began = start_time.ms();
+        let deadline = began + 1000 * seconds as i64;
         let record = self.plan.activity_rules_digest().is_some() && recording::enabled();
         let sampler = if record && inference.is_some() {
             recording::sampler::Sampler::start(room.sample_root(), self.plan.generated_dirs())
         } else {
             None
         };
-        let start_time = Reading::now();
-        let began = start_time.ms();
-        let deadline = began + 1000 * seconds as i64;
         let mut talk = Talk {
             pool,
             db: &db,
@@ -776,11 +793,12 @@ impl Talk<'_> {
         task: &[u8],
         mut inference: Option<&mut Inference<'_>>,
     ) -> Ended<String> {
-        if let Some(pool) = self.pool {
-            pool.check(pooled::Phase::Handoff)?;
-        }
-        // The first line starts the worker.
-        self.send(b"\n", inference.as_deref())?;
+        // Until this line is sent the worker cannot run.
+        self.send(b"\n", inference.as_deref())
+            .map_err(|reason| match reason {
+                (End::Timeout, _) => (End::Interrupted, "deadline before first write".into()),
+                other => other,
+            })?;
         self.send(task, inference.as_deref())?;
         for number in 1.. {
             let line = self.receive(inference.as_deref())?;

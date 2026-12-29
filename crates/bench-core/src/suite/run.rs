@@ -285,6 +285,7 @@ fn consistent(report: &Report, edited: bool, limit: u64) -> bool {
 
 impl Run {
     pub fn new(plan: &Locked, setup: Setup) -> Result<Self> {
+        plan.draft().suite.check_controls(&plan.draft().suite)?;
         setup.stamp.check()?;
         let limits = &setup.limits;
         let sizes = [limits.memory_bytes, limits.project_bytes, limits.home_bytes];

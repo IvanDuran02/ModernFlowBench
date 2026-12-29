@@ -30,11 +30,12 @@ Every millisecond of an attempt belongs to exactly one group.
 | Checks | Tests, builds, type checks and linters |
 | Mixed | One command that combines a check with other work, such as an edit, a test run and a commit |
 | Other tools | Reading, searching, editing and all other commands |
+| Provider limit | Waiting because the provider allows no call at the moment, for example during a rate limit |
 | Model | Waiting for the model while no command runs |
 | Idle | Nothing known was running |
 | Unknown | The evidence is missing |
 
-If several things run at once, the time goes to the group that comes first in this table. Together the groups add up to the `duration_ms` of the attempt. Shares leave out paused time, so a sleeping laptop never looks like testing.
+If several things run at once, the time goes to the group that comes first in this table. Together the groups add up to the `duration_ms` of the attempt. Shares leave out paused time and provider limits, so a sleeping laptop or a rate limit never looks like work.
 
 The closest thing to actual work is the time for other tools and the model. It includes thinking about a failed test, because nothing tells that apart from thinking about the change.
 

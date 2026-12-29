@@ -71,37 +71,43 @@ Keep a private evidence record for each field with source, version, scope, obser
 
 **The user sets up the provider, and ModernFlowBench uses it as it is.** A subscription is the normal case. ModernFlowBench does not manage accounts, credits or top-ups, and it does not ask the provider for proof that a subscription can never cost more. Those settings belong to the user.
 
-Before a run, show the provider, the model, whether the user declared a subscription or an API key, the number of attempts and the largest possible number of model calls. For a subscription, say that the settings of the provider decide what happens when the allowance runs out. The user approves this once per locked plan. Every attempt also has a limit on time and on model calls.
+Before a run, one screen shows the provider, the model, whether the user declared a subscription or an API key, the number of attempts and the largest possible number of model calls. For a subscription it also says that the settings of the provider decide what happens at its limit. The user approves two things separately there, sending the data and using the allowance. Both approvals hold for one locked plan.
+
+Every attempt has its own limit on time and on model calls. Reaching one of these counts for the agent, as before. Reaching the limit of the provider does not.
 
 For subscription usage set basis `subscription` and the dollar cost to null with that reason. Unknown extra charges are never reported as zero.
 
-The offline [broker](../broker.md) still demands a guarantee from its simulated provider. M3.6 replaces this for subscriptions with the declaration of the user and the limit on calls.
+**No dollar limit for subscriptions.** The frozen rules allow only [provably free execution](../../plan/m0/01-data.md#outcomes-and-units) under the default spending limit of zero. Subscriptions depart from that on purpose, because nobody can prove that they stay free. That needs a new plan version with a migration note, which is part of M3.4. Such a plan says that the user declared a subscription and that no dollar limit applies. [G05](../../plan/m0/02-laws.md) then checks that the limits on time and calls hold across tools, retries and child agents, and that an API key without an enforceable limit is still refused. Existing plans keep their limit of zero and stay with the synthetic provider.
+
+**The [offline broker](../broker.md) is stricter today.** It demands a guarantee from its simulated provider, and it ties a plan to one allowance window, so the same plan is refused after a reset. For subscriptions, M3.4 replaces the guarantee with the declaration of the user and the limit on calls. It also lets a plan go on in the next window of the same account.
 
 #### When the allowance runs out
 
 1. Start no further attempt. Never switch the provider, the model or the billing route, and never buy anything.
-2. Record the interrupted attempt as `invalid/infra` and the blocked ones as `unrun`. This is never a failure of an agent. Keep every finished result.
+2. Record the interrupted attempt as `invalid/infra`. Keep every finished result. The blocked places stay open, and the report shows them as missing. They become `unrun` only when the user closes the run.
 3. Tell the user which limit was reached, when it resets if the provider says so, how many attempts are missing and how to continue.
-4. Continue later with the same locked plan. The blocked attempts then run. The interrupted one is repeated only if the plan allowed a retry before it was locked. Until every pair is complete, the report shows the gaps and names no winner.
+4. Continue later with the same locked plan. The open places run then. The new plan version can also allow one repeat of an attempt that a provider limit interrupted. Without it, that pair stays incomplete, because plans have no retries today.
 
-A short rate limit works the same way, but the run waits visibly before its next call instead of stopping. The wait is recorded apart from the time of the agent.
+This needs a provider that stops at its limit. Some subscriptions can go on with a paid balance if the user turned that on, for example with [Use balance in OpenCode](https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/console/go.mdx). Then the run goes on as well.
 
-Test this with a fake provider. Let the allowance run out before, during and after a call. Also test a short rate limit, an expired sign-in and a changed account.
+**Short rate limits.** The run waits visibly before its next call. The wait is part of the frozen `duration_ms`, and the [activity record](activity.md#what-to-record) shows it as a group of its own. If an attempt with such a wait misses its deadline, record `invalid/infra`. Never attribute a delay of the provider to the agent.
+
+Test all of this with a fake provider. Let the allowance run out before, during and after a call, and continue after a reset. Also test a short rate limit, a deadline during the wait, an expired sign-in and a changed account.
 
 | Situation | Required behavior |
 | --- | --- |
-| Subscription | Use it after the approval above. Show quota units, window and reset if the provider reports them. |
+| Subscription | Use it after the approvals above. Show quota units, window and reset if the provider reports them. |
 | Shared subscription or background traffic | An account-wide change of 12 units during a run is an account observation. Attribute only traceable per-request usage. Show unknown for the rest. |
 | API key | Not part of M3. The frozen rules apply. The default spending limit is zero, so the user sets one first. If it cannot be enforced across hidden calls, tools, retries and children, return `2 budget_unenforceable` before sending anything. |
-| Used-up allowance or rate limit | See [above](#when-the-allowance-runs-out). Retry only a proven infrastructure failure under the frozen retry policy. Default retries are zero. |
+| Used-up allowance or rate limit | See [above](#when-the-allowance-runs-out). Preserve conclusive outcomes. Retry only a proven infrastructure failure, and only if the locked plan allows it. |
 | Missing or delayed receipt | Keep the reservation outstanding. Reconcile with authoritative evidence. Do not count uncertainty as free, repeat a possible charge automatically or erase a failed attempt. |
 
-Example in USD millionths. With a 500,000 ceiling, 180,000 settled and 200,000 reserved, only 120,000 remains. Refuse a new 150,000 reservation. If the outstanding request settles at 130,000, 190,000 becomes available. Reserve atomically across controllers sharing the allowance. A provider limit shared with unrelated work needs independent attribution and a bound for this run. Keep authoring and pilot probes separately authorized and accounted.
+Example in USD millionths. With a 500,000 ceiling, 180,000 settled and 200,000 reserved, only 120,000 remains. Refuse a new 150,000 reservation. If the outstanding request settles at 130,000, 190,000 becomes available. Reserve atomically across controllers sharing the allowance. A spending limit shared with unrelated work needs independent attribution and a bound for this run. Keep authoring and pilot probes separately authorized and accounted.
 
 Keep billed, estimated, subscription and unknown bases distinct. Track cached input and reasoning as subsets when applicable. An inclusive parent total of 800 tokens with a 300-token child is 800. An exclusive parent of 800 plus that child is 1,100. Unknown inclusion yields unknown total. Preserve partial coverage. Never derive a dollar price from a subscription quota or present an estimate as an invoice.
 
 ## Evidence before enabling a route
 
 1. Use a fake launcher, simulated account and canary secrets. Exercise every refusal, leaked marker, host-tool request, stale token, conflicting account, cancellation, replay and rate-limit path. Inspect files, logs, process inputs, events and exports for leaks. Assert zero calls on rejected requests.
-2. With permission, use a disposable public fixture, two fresh sessions and a low-cost model. Verify the selected model and effort from reliable events, reset evidence, allowed tool reach, usage and cancellation. Missing confirmation leaves that route unverified. Never send private source as a probe.
+2. With permission and within the approved number of calls, use a disposable public fixture, two fresh sessions and a low-cost model. Verify the selected model and effort from reliable events, reset evidence, allowed tool reach, usage and cancellation. Missing confirmation leaves that route unverified. Never send private source as a probe.
 3. Repeat for each supported selection import, T3 execution and standalone route using its own chosen model. Verify model and effort on every live route. Record differences, including inaccessible controls. Force a mid-run fallback using a fake, lose the final receipt and resume twice. Require unchanged denominators, no duplicate dispatch and no matched claim. Save redacted capability results, never a reusable credential.

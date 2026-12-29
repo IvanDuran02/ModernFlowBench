@@ -4,7 +4,7 @@
 
 ## Account and tool boundary
 
-**Changed on 2026-12-29.** Subscriptions no longer need proof against paid overage. The user sets up the provider, and a run [stops safely](providers.md#when-the-allowance-runs-out) when the allowance runs out. The rest of this record still applies.
+**Changed on 2026-12-29.** Subscriptions no longer need proof against paid overage. The user sets up the provider, and a run [stops safely](providers.md#when-the-allowance-runs-out) when the provider reports that the allowance has run out. The rest of this record still applies.
 
 The [Codex authentication guide](https://developers.openai.com/codex/auth/) distinguishes subscription and API access. [Codex pricing](https://developers.openai.com/codex/pricing/) describes continued usage with credits. As of this review neither reference established a request-bound guarantee against paid overage. Across all layouts, issuer, scope, validity through settlement and enforcement remain unknown for a live zero-overage grant. Refuse zero-cap subscription use until all four are proven. Reject a metered route without an enforceable ceiling covering every call. Never substitute an API account for a subscription. No T3 execution, automatic selection import or account state was tested.
 

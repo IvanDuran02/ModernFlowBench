@@ -34,7 +34,17 @@ Use one user, one stable machine ID, one host cgroup v2 hierarchy, one parent gr
 
 For each positive demand, add it to all active reservations and compare with the ceiling. Separately add it to emergency space, fixed growth and outstanding amounts and compare with live availability. Report the larger deficit in the first affected resource. Start already has a reservation, so it adds nothing. All five claims commit together.
 
-Outstanding means the claim less observed usage, with a floor of zero. For each populated group, including one waiting to start, read active plus inactive anonymous pages in bytes and the current task count before and after measuring availability. Credit the smaller observation for each. Refuse unreadable usage. Credit at most the claim. Never raise available capacity above total host memory, task limits or any ancestor limit. CPU gets no credit. Only a verified, published staging file gets disk credit for its allocated blocks and one inode. Publication, removal and release invalidate older readings. Other disk use can count twice until release. So do the project files and the worker that a coordinator writes into a sandbox, because Linux charges their memory to the coordinator. [Issue 28](https://github.com/IvanDuran02/ModernFlowBench/issues/28) tracks this. Samples cannot prevent changes between reads or replace hard quotas.
+Outstanding means the claim less observed usage, with a floor of zero. For each populated group, including one waiting to start, read active plus inactive anonymous pages in bytes and the current task count before and after measuring availability. Credit the smaller observation for each. Refuse unreadable usage. Credit at most the claim. Never raise available capacity above total host memory, task limits or any ancestor limit. CPU gets no credit. Only a verified, published staging file gets disk credit for its allocated blocks and one inode. Publication, removal and release invalidate older readings. Other disk use can count twice until release. Samples cannot prevent changes between reads or replace hard quotas.
+
+Linux charges the initial project and home files to the coordinator. Before the worker gets a task, the coordinator measures how many blocks the writes used on each private tmpfs. It also frees the temporary copy of the worker after Bubblewrap has copied it into the group. The pool credits the smaller of the bytes in the measured blocks and the claim minus the verified group limit. A one-byte file can use a whole page.
+
+Another controller can see the drop in free memory while a copy is in progress. On a memory shortage or pause, the pooled launcher retries with fresh readings for up to one second before refusing. An emergency stops the launch immediately.
+
+For example, with a 256 MiB claim and an 80 MiB group limit, an arm that uses 150 MiB of blocks gets 150 MiB of credit. An arm using 100 MiB gets 100 MiB. Both workers still have 80 MiB for their work. Deleting inputs cannot increase that limit, so the credit can safely stay until release. Only active attempts get credit. A crash before recording the blocks earns none. Every controller checks actual free memory for emergencies before applying credit.
+
+The worker’s memory limit covers files it creates, including [generated output omitted from the edit](trials.md#what-counts-as-the-edit). Capture counts logical lengths after the worker stops. Those counts never change the initial file credit. The pool gives no credit for the kernel memory used by directory entries in the starting project or generated output.
+
+Allow about 100 MiB of extra room per 100,000 short names across concurrent trials, based on the [Arch Linux measurement in #48](https://github.com/IvanDuran02/ModernFlowBench/issues/48), and measure again for longer names or other kernels. A memory refusal before the lease limits how many trials can run at once but leaves the cell free and changes no result or grade.
 
 ## Pressure and recovery
 
@@ -72,7 +82,7 @@ Staged files also require cleanup before release. Creation writes a random 32-by
 | --- | --- |
 | Busy | Wait for the writer or inherited file lock to close. Retry with a fresh reading and a valid deadline. |
 | Storage | Stop and inspect permissions, journal integrity, free space and filesystem support. Preserve all evidence. |
-| Version | Use a matching reader. Preserve the original for offline migration. |
+| Version | Preserve the pool. Finish or recover its jobs with the matching version, then create a new pool in a fresh directory. |
 | Exists | Open the existing pool. |
 | Computer | Return to the original machine and verify its identity. |
 | Invalid | Correct the path, units, signs or integer bounds. |
@@ -90,9 +100,9 @@ Staged files also require cleanup before release. Creation writes a random 32-by
 | Paused(pool, amount) | Check host headroom and each paused job. The amount is the larger of the host deficit and total units those jobs must shed. Report fresh counters and recheck the claim. |
 | Emergency(pool, amount) | Stop admissions. Restore this many units to leave emergency, reconcile and check for pause. |
 
-## Private format admission-pool-6
+## Private format admission-pool-7
 
-The [base schema](../crates/bench-cli/src/admission/v1.sql) plus [preparation](../crates/bench-cli/src/admission/v2.sql), [quota observations](../crates/bench-cli/src/admission/v3.sql), [staging](../crates/bench-cli/src/admission/v4.sql), [discard](../crates/bench-cli/src/admission/v5.sql) and [pool identity](../crates/bench-cli/src/admission/v6.sql) create `pool.sqlite3` at user version 6. These are installation steps on empty tables. Earlier private revisions cannot be resumed or upgraded in place. The supervisor locks its directory for life and abandons active work on resume. Sharing its journal would require a new lock model and a migration. This journal is separate. Keep it private. Unknown schemas and versions are refused.
+The [base schema](../crates/bench-cli/src/admission/v1.sql) plus [preparation](../crates/bench-cli/src/admission/v2.sql), [quota observations](../crates/bench-cli/src/admission/v3.sql), [staging](../crates/bench-cli/src/admission/v4.sql), [discard](../crates/bench-cli/src/admission/v5.sql), [pool identity](../crates/bench-cli/src/admission/v6.sql) and [initial files](../crates/bench-cli/src/admission/v7.sql) create `pool.sqlite3` at user version 7. These are installation steps on empty tables. Earlier private revisions cannot be resumed or upgraded in place. The supervisor locks its directory for life and abandons active work on resume. Sharing its journal would require a new lock model and a migration. This journal is separate. Keep it private. Unknown schemas and versions are refused.
 
 | Record | Fields and units |
 | --- | --- |
@@ -105,6 +115,7 @@ The [base schema](../crates/bench-cli/src/admission/v1.sql) plus [preparation](.
 | term | attempt, deadline in boot milliseconds. The largest deadline applies |
 | start | attempt, unique job group path bound before allocation |
 | ready | attempt authorized once to receive its task |
+| initial_files | attempt from start, bytes of memory credited for the private input mounts after the writes and before ready. One immutable row per pooled trial, with no file names or content |
 | stage | attempt, device and inode in decimal text, SHA-256 digest of prefix and input as 32 bytes, allocated bytes |
 | published | attempt, inode change time in Unix seconds and nanoseconds within that second |
 | removing | attempt with deletion intent |
@@ -137,7 +148,7 @@ cargo test --locked --release -p modernflowbench --lib admission::worker::tests:
 
 ## Evidence and limits
 
-Two problems are known. On systems where `/bin/sh` is Dash, such as Ubuntu, recovery cannot stop a pooled worker that outlived its coordinator ([#36](https://github.com/IvanDuran02/ModernFlowBench/issues/36)). On any system, the probe job of the resource lab can be lost after one of its processes runs out of memory ([#37](https://github.com/IvanDuran02/ModernFlowBench/issues/37)).
+Recovery now checks all open handles for the staging lock, including when Dash moves it. The resource probe sets `OOMPolicy=continue` so that it can report a child’s memory failure. On Arch Linux the recovery lab passed and the quota lab passed three consecutive runs. The first [hosted Linux labs run](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/labs.yml) on `main` after these changes merge will provide the remaining Ubuntu evidence for [#22](https://github.com/IvanDuran02/ModernFlowBench/issues/22), [#36](https://github.com/IvanDuran02/ModernFlowBench/issues/36) and [#37](https://github.com/IvanDuran02/ModernFlowBench/issues/37).
 
 On one shared Linux host, three fresh release runs each drained four simultaneous streams of 512 MiB without line breaks. The mutation suite was running at the time. Elapsed time includes launch and cleanup. Controller peak RSS comes from `/proc/self/status` (`VmHWM`). Each worker group’s `memory.peak` includes its helpers. These measurements describe this lab only.
 
@@ -149,7 +160,9 @@ On one shared Linux host, three fresh release runs each drained four simultaneou
 
 Each job reclaimed a 4096-byte stage and retained a 4096-byte excerpt plus its journal records. The separate open-handle test confirms zero blocks after cleanup and checks that the retained excerpt alone can prevent admission. In the final paired trial run each journal grew from 65,536 to 73,728 allocated bytes. The lab counts filesystem blocks in 512-byte units.
 
-Two independent scripted trials overlapped while their service shells held separate locked files. Each resumed at the next cell. A conflicting service survived a refused launch. The trial lab killed a coordinator at seven points, from lease to committed result. Each case reopened twice with exactly one receipt. The resource lab killed a controller immediately before and after 15 operations with a second real job running. The live peer stayed intact.
+Two pooled sandboxes on Arch Linux each held 20,000 input files with 96 MiB of content, split evenly between the project and home mounts. Both were active before the workers started deleting files. Each worker counted 182,534,144 allocated bytes in its files, exactly the credit the pool recorded. Each group had a limit of 65,421,312 bytes under a 256 MiB claim. An injected test puts two claims at the exact memory boundary and checks that the second controller sees the first controller’s credit.
+
+Two independent scripted trials overlapped while their service shells held separate locked files. Each resumed at the next cell. A conflicting service survived a refused launch. The trial lab killed a coordinator at eight points, including after both mounts were filled and just before their credit was committed. Each case reopened twice with exactly one receipt. The resource lab killed a controller immediately before and after 15 operations with a second real job running. The live peer stayed intact.
 
 The lab observed CPU throttling, a kernel OOM kill, a 32-task peak, tmpfs exhaustion, 4096 small files and cancellation of a detached child. The small-file test measures fan-out. Only injected tests exhaust the host inode pool. Worker temporary files use memory quotas. This is a finite synthetic lab with trusted coordinators and a pre-budgeted evidence set. It offers no per-mount inode quota or isolation from independent users consuming host space.
 

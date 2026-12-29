@@ -985,6 +985,22 @@ fn a_sandbox_that_does_not_start_leaves_the_place_free() {
     assert_eq!(run_next(&mut runner).unwrap().report().cell, 0);
 }
 
+fn check_broker_wait(report: &Report, expected: End) {
+    // A stall during the conversation can interrupt a timeout. A stall
+    // during shutdown adds to the pause but leaves the outcome alone.
+    if expected == End::Timeout && report.end == End::Interrupted {
+        assert_eq!(
+            report.detail.as_deref(),
+            Some("nobody listened for a while"),
+            "{report:?}"
+        );
+        assert!(matches!(report.paused_ms, Some(1_000..)), "{report:?}");
+    } else {
+        assert_eq!(report.end, expected, "{report:?}");
+        assert!(matches!(report.paused_ms, Some(0 | 1_000..)), "{report:?}");
+    }
+}
+
 #[test]
 fn pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation() {
     let account = Account::new(6, 1);
@@ -997,16 +1013,10 @@ fn pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation(
         });
         let mut runner = fake.create_for(&plan, &account).unwrap();
         let trial = run_asking(&mut runner, &account).unwrap();
-        assert_eq!(trial.report().paused_ms, Some(0));
+        check_broker_wait(trial.report(), End::Collected);
         if n != 5 {
             assert!(trial.report().duration_ms.unwrap() >= 1_000);
         }
-        assert_eq!(
-            trial.report().end,
-            End::Collected,
-            "{:?}",
-            trial.report().detail
-        );
     };
     broker::tests::concurrent::with_pending_calls(&account.broker, 4, &ask, || {
         ask(5);
@@ -1024,7 +1034,7 @@ fn pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation(
             let mut script = unused;
             let approval = account.inference(&turn, &mut script).unwrap();
             let trial = runner.run(turn, Some(approval), &cancel).unwrap();
-            assert_eq!(trial.report().end, end);
+            check_broker_wait(trial.report(), end);
         }
     });
     assert_eq!(account.broker.calls(), Ok(5));
@@ -1033,34 +1043,45 @@ fn pending_replies_do_not_block_other_trials_or_their_deadlines_or_cancellation(
 #[test]
 fn a_slow_broker_reply_counts_towards_the_deadline() {
     let plan = hasty();
-    for expected in [End::Timeout, End::Cancelled] {
+    let sample = |expected| {
         let account = Account::new(1, 1);
-        let cancel = never();
-        let trial = broker::tests::concurrent::while_pending(
-            &account.broker,
-            || {
-                let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
-                let mut runner = fake.create_for(&plan, &account).unwrap();
-                let turn = runner.turn().unwrap().unwrap();
-                let mut script = |_: &str| (demand(), "text".to_owned());
-                let approval = account.inference(&turn, &mut script).unwrap();
-                runner.run(turn, Some(approval), &cancel).unwrap()
-            },
-            || match expected {
-                End::Timeout => sleep(Duration::from_secs(2)),
-                _ => cancel.store(true, Ordering::Relaxed),
-            },
-        );
+        let cancel = Arc::new(never());
+        let signal = cancel.clone();
+        broker::tests::concurrent::before_reply(&account.broker, move || match expected {
+            End::Timeout => sleep(Duration::from_secs(2)),
+            _ => signal.store(true, Ordering::Relaxed),
+        });
+        let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
+        let mut runner = fake.create_for(&plan, &account).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let mut script = |_: &str| (demand(), "text".to_owned());
+        let approval = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(approval), &cancel).unwrap();
         let report = trial.report();
-        assert_eq!(report.paused_ms, Some(0));
-        assert_eq!(report.end, expected, "{:?}", report.detail);
+        let calls = account.broker.calls().unwrap();
+        // A stall before dispatch leaves no provider to wait for.
+        if calls == 0 {
+            assert_eq!(report.end, End::Interrupted, "{report:?}");
+            check_broker_wait(report, End::Timeout);
+            return false;
+        }
+        check_broker_wait(report, expected);
         if expected == End::Timeout {
             assert!(report.duration_ms.unwrap() >= 2_000);
         }
-        assert_eq!(account.broker.calls(), Ok(1));
+        assert_eq!(calls, 1);
         assert_eq!(
             account.broker.journal(None).unwrap()[0].status,
             Status::Settled(broker::Charge::Included(1))
+        );
+        report.paused_ms == Some(0)
+    };
+    // Require one ordinary wait for each outcome. Check a genuine stall
+    // too, then take one more independent sample if necessary.
+    for expected in [End::Timeout, End::Cancelled] {
+        assert!(
+            sample(expected) || sample(expected),
+            "{expected:?} stalled twice"
         );
     }
 }

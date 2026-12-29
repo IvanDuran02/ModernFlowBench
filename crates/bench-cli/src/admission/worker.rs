@@ -68,16 +68,11 @@ fn event(group: &Path, file: &str, key: &str) -> Result<u64> {
 }
 
 impl Scope {
-    fn launch(name: &str, input: File, mode: &str, bytes: u64) -> Result<Self> {
-        let (stream, peer) = UnixStream::pair()?;
-        stream.set_read_timeout(Some(TICK))?;
-        stream.set_write_timeout(Some(TICK))?;
-        let client = Command::new("/usr/bin/systemd-run")
+    fn command(name: &str, mode: &str, bytes: u64, runtime: &std::ffi::OsStr) -> Command {
+        let mut command = Command::new("/usr/bin/systemd-run");
+        command
             .env_clear()
-            .env(
-                "XDG_RUNTIME_DIR",
-                std::env::var_os("XDG_RUNTIME_DIR").ok_or(Error::Group)?,
-            )
+            .env("XDG_RUNTIME_DIR", runtime)
             .current_dir("/")
             .args([
                 "--user",
@@ -91,6 +86,9 @@ impl Scope {
                 "MemoryMax=128M",
                 "-p",
                 "MemorySwapMax=0",
+                // The memory probe loses a child and must still report the result.
+                "-p",
+                "OOMPolicy=continue",
                 "-p",
                 "TasksMax=32",
                 "-p",
@@ -140,7 +138,16 @@ impl Scope {
                 WORKER,
                 mode,
                 &bytes.to_string(),
-            ])
+            ]);
+        command
+    }
+
+    fn launch(name: &str, input: File, mode: &str, bytes: u64) -> Result<Self> {
+        let (stream, peer) = UnixStream::pair()?;
+        stream.set_read_timeout(Some(TICK))?;
+        stream.set_write_timeout(Some(TICK))?;
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or(Error::Group)?;
+        let client = Self::command(name, mode, bytes, &runtime)
             .stdin(input)
             .stdout(Stdio::from(OwnedFd::from(peer)))
             .stderr(Stdio::null())
@@ -226,17 +233,19 @@ impl Drop for Scope {
     }
 }
 
-// Publication and teardown by another controller can invalidate a sample.
-// No task has been sent at any call site that retries an authorization.
+// A peer may be between writing its private mounts and recording the bytes.
+// Give it the same brief retry window as publication and teardown. Every
+// retry measures again, before any handoff. Emergencies stop immediately.
 pub(crate) fn fresh<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
     let until = boot_ms() + 1000;
     loop {
         match operation() {
-            Err(Error::Busy | Error::Unmeasured("populated" | "memory.stat" | "pids.current"))
-                if boot_ms() < until =>
-            {
-                sleep(TICK)
-            }
+            Err(
+                Error::Busy
+                | Error::Unmeasured("populated" | "memory.stat" | "pids.current")
+                | Error::Short(Pool::RamBytes, _)
+                | Error::Paused(Pool::RamBytes, _),
+            ) if boot_ms() < until => sleep(TICK),
             other => return other,
         }
     }
@@ -444,6 +453,16 @@ pub(crate) mod tests {
     use super::*;
     use crate::broker::tests::Scratch;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn probe_survives_its_child_running_out_of_memory() {
+        let command = Scope::command("test", "memory", 512, "/run".as_ref());
+        let scope: Vec<_> = command
+            .get_args()
+            .take_while(|s| *s != "/usr/bin/bwrap")
+            .collect();
+        assert!(scope.windows(2).any(|p| p == ["-p", "OOMPolicy=continue"]));
+    }
 
     #[test]
     fn require_all_cgroup_limits() {

@@ -213,17 +213,21 @@ impl Tree {
         Ok(())
     }
     pub fn new(files: BTreeMap<String, File>) -> Result<Self> {
+        Self::checked(
+            files,
+            "Select the missing link target or remove the link before building a suite.",
+        )
+    }
+    pub(super) fn checked(
+        files: BTreeMap<String, File>,
+        missing_target: &'static str,
+    ) -> Result<Self> {
         Self::check_entries(&files)?;
         let edges = links::inspect(&files, File::target, |_| false)
             .map_err(|(path, reason)| Refusal::Link(path.into(), reason))?;
         let mut links = BTreeMap::new();
         for (path, dest) in edges {
-            let name = dest.ok_or_else(|| {
-                Refusal::Link(
-                    path.into(),
-                    "Select the missing link target or remove the link before building a suite.",
-                )
-            })?;
+            let name = dest.ok_or_else(|| Refusal::Link(path.into(), missing_target))?;
             links.insert(path.into(), name.into());
         }
         Ok(Self {

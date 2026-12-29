@@ -95,6 +95,8 @@ For `CLAUDE.md -> AGENTS.md`, list **both names** in the same instructions compo
 
 If a protected path is a link, protect its target too, all the way to the regular file. Otherwise an edit at the destination would change the protected input.
 
+The planner allows protected paths to overlap managed files or folders. Scripted edits must still avoid both. For a [worker trial](trials.md), the grader restores all managed files from the full project. Only changes to the remaining source count against the protected paths.
+
 ## Reserve build folders
 
 The plan reserves these directory names for output. Names match exactly at any depth. A file named `build`, a directory named `build-tools` and folders such as `bin`, `out`, `vendor` and `coverage` stay in the edit. Ignore files have no say.

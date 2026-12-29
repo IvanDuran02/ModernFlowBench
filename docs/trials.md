@@ -83,8 +83,8 @@ For example, suppose the project has `CLAUDE.md -> AGENTS.md` in a managed compo
 
 For example, discovery flags `bin/tool -> ../target/debug/tool` if the build is expected to produce the destination. A suite needs that destination up front. Selecting it makes `target/` source for every arm. If a worker instead points an existing source link into a new output folder, the destination is absent after output is removed. The coordinator refuses the edit and never copies the generated file back.
 
-- **Protected paths** are named by the author of the case. An edit that touches one is kept and must not be graded.
-- **Grader markers** in a changed file, a file name or the answer show that the worker has seen a file of the grader. That edit must not be graded either.
+- **Protected paths** are named by the author of the case. The coordinator checks them after setting managed edits aside. If anything left touches a protected path, it keeps the edit and prevents grading. For example, if the case protects `docs/` and the arms manage `docs/AGENTS.md`, changing that file alone is allowed. Changing an ordinary file such as `docs/api.md` prevents grading in every arm.
+- **Grader markers** in a changed file, a file name or the answer show that the worker has seen a file of the grader. They prevent grading even in managed edits.
 
 `Trial::result` gives the complete project with the edit, or nothing if it must not be graded. [Offline grading](grading.md) rechecks the suite, records the verdict and can close the run. Once closed, the runner cannot launch another worker.
 
@@ -165,7 +165,7 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 | | `omitted.folders.unlisted` | Number of outermost directories in neither map. This includes paths beyond the first 16 and paths the project cannot represent, such as names with control characters or invalid UTF-8, or paths over 2,048 bytes. Their files and bytes still count in the totals. |
 | | `omitted_reason` | In place of the counts, `no_capture` if there is no edit to inspect or `legacy_plan` if the plan captured the whole project. Absent when the counts are present. |
 | | `proof` | Why nothing runs any more. `emptied` if the control group was killed and is empty or gone, `absent` if the service manager does not know the service, `restarted` if the computer has started again since. |
-| | `protected`, `managed` | Changed paths of each kind. |
+| | `protected`, `managed` | Changed paths of each kind. New trials list a managed path only under `managed`. |
 | | `marked` | A path with a grader marker, `answer` for the answer, or `null`. |
 | `edit-1` | `files` | Per changed path the executable flag and content digest, or `null` if it was deleted. |
 | `edit-2` | `files` | As above, with at least one `link <sha256>` row. The digest names a separate object containing the exact UTF-8 target text. |
@@ -177,6 +177,8 @@ The expanded list requires `omitted.folders` whenever there is a capture. Earlie
 Earlier `trial-1` records lack both pause fields. They reopen without rewriting any object or digest. For an old measured duration, `Report::paused_ms` is `None` and `Report::pause_reason()` returns `Some("not_recorded")`. For a missing duration the same reasons apply as in `trial-2`. New trials in an old run use `trial-2`.
 
 Both `trial-1` and the first `trial-2` records predate the output policy. They have neither `omitted` nor `omitted_reason`. Only `locked-plan-1` can reopen that combination. `Report::omitted_reason()` supplies the reason on read, preserving the original bytes and digests.
+
+Earlier trials could list the same change under both `managed` and `protected`. Replay checks both lists against the original edit and keeps the original decision to withhold grading.
 
 A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
 

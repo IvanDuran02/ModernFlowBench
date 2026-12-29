@@ -660,7 +660,18 @@ fn a_paused_coordinator_does_not_blame_the_worker() {
     for (folder, plan) in [("short", hasty()), ("long", locked())] {
         let (scratch, limits) = (Scratch::new(), setup().limits);
         let dir = scratch.0.join(folder);
-        let worker = worker("time.sleep(0.4)\nsend(answer='done')\ntime.sleep(60)");
+        let worker = worker(
+            r#"
+start = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+time.sleep(0.4)
+end = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+with open("/tmp/mfb-activity-1.json", "w") as f:
+    json.dump(dict(format="activity-report-1", commands=[dict(start_ms=start,end_ms=end,
+        steps=["pytest"],cwd="/work",status="passed",start_state=1,end_state=1)],final_state=1), f)
+send(answer='done')
+time.sleep(60)
+"#,
+        );
         drop(Runner::create(&dir, &plan, setup().stamp, &worker, limits).unwrap());
         let mut child = Command::new(std::env::current_exe().unwrap());
         let name = "trial::lab::a_paused_coordinator_does_not_blame_the_worker";
@@ -693,7 +704,20 @@ fn a_paused_coordinator_does_not_blame_the_worker() {
         let summary = activity.summary();
         let split = summary.split.get().unwrap();
         assert_eq!(split.paused_ms, paused);
-        assert_eq!(Some(paused + split.unknown_ms), report.duration_ms);
+        let seen = activity.observed().get().unwrap();
+        assert_eq!(seen.cutoff_ms, None);
+        let check = &activity.commands().unwrap()[0];
+        let covered: u64 = seen
+            .pauses
+            .iter()
+            .map(|&[a, b]| check.end_ms.min(b).saturating_sub(check.start_ms.max(a)))
+            .sum();
+        assert!(covered > 0);
+        assert_eq!(split.checks_ms + covered, check.end_ms - check.start_ms);
+        assert_eq!(
+            Some(paused + split.checks_ms + split.idle_ms),
+            report.duration_ms
+        );
         assert!(
             (1_450..=report.duration_ms.unwrap()).contains(&paused),
             "{report:?}"

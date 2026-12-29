@@ -99,11 +99,15 @@ impl Watch {
         }))
     }
 
-    /// Start at zero and advance both clocks to each supplied millisecond.
+    /// Start at zero. Each pair gives boot and awake milliseconds.
     #[cfg(test)]
-    pub(super) fn scripted(times: &[i64]) -> Self {
-        let sample = |ms| Reading::read(|_| ms * NS_PER_MS);
-        let watch = Self::new(sample(0));
+    pub(super) fn scripted(times: &[(i64, i64)]) -> Self {
+        let sample = |(boot, awake)| Reading {
+            boot: boot * NS_PER_MS,
+            before: awake * NS_PER_MS,
+            after: awake * NS_PER_MS,
+        };
+        let watch = Self::new(sample((0, 0)));
         watch.0.lock().unwrap().readings = times.iter().copied().map(sample).collect();
         watch
     }
@@ -228,6 +232,25 @@ mod tests {
             .observe(Reading::read(|_| 2_000_000_000));
         assert!(watch.absent());
         assert_eq!(watch.paused_ms(2_000), 1_000);
+    }
+
+    #[test]
+    fn too_many_pauses_leave_the_timeline_empty_but_keep_the_trial_total() {
+        let watch = Watch::scripted(&[]);
+        for ms in 1..=10_002 {
+            watch.0.lock().unwrap().observe(Reading {
+                boot: ms * NS_PER_MS,
+                before: 0,
+                after: 0,
+            });
+            if ms == 10_000 {
+                assert_eq!(watch.intervals(10_000).unwrap().len(), 10_000);
+            }
+        }
+        assert_eq!(watch.0.lock().unwrap().pauses.len(), 10_001);
+        assert!(watch.intervals(10_002).is_none());
+        assert_eq!(watch.paused_ms(10_002), 10_002);
+        assert!(!watch.absent());
     }
 
     #[test]

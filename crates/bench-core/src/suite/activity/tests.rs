@@ -783,6 +783,23 @@ fn a_partial_report_preserves_only_bounded_commands() {
     assert_eq!(partial.commands().unwrap()[0].invocation, 1);
     assert_eq!(measures(&case)["first_check_ms"]["reason"], "missing_end");
     let mut doc: Value = serde_json::from_slice(&partial.bytes()).unwrap();
+    // The omitted start consumes at least one of the 4096 command slots.
+    let mut full = doc.clone();
+    let rows = full["reported"]["value"]["commands"]
+        .as_array_mut()
+        .unwrap();
+    *rows = vec![rows[0].clone(); 4095];
+    assert!(reopen(full.to_string().as_bytes()).is_ok());
+    let rows = full["reported"]["value"]["commands"]
+        .as_array_mut()
+        .unwrap();
+    rows.push(rows[0].clone());
+    assert!(reopen(full.to_string().as_bytes()).is_err());
+    full["reported"]["value"]
+        .as_object_mut()
+        .unwrap()
+        .remove("missing_end_from_ms");
+    assert!(reopen(full.to_string().as_bytes()).is_ok());
     let mut excessive = doc.clone();
     for row in excessive["reported"]["value"]["commands"]
         .as_array_mut()

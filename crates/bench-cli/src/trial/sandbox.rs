@@ -759,7 +759,7 @@ fn a_pause_after_the_last_poll_counts_until_the_stop() {
     let scratch = crate::broker::tests::Scratch::new();
     let unit = test_unit(&scratch.0, "populated 0\n");
     // One poll sees the empty group. The coordinator then stalls for 1.1 s.
-    let watch = Watch::scripted(&[5, 1_105]);
+    let watch = Watch::scripted(&[(5, 5), (1_105, 1_105)]);
     let stopped = unit.stop(Some(&watch)).unwrap();
     assert_eq!(stopped.at, 1_105);
     assert_eq!(watch.paused_ms(stopped.at as u64), 1_100);

@@ -261,10 +261,20 @@ mod tests {
             exit_code: None,
             oom_kills: Some(0),
         };
-        let watch = Watch::scripted(&[500, 1500, 2200, 3000]);
-        for _ in 0..4 {
+        // Two short sleeps during the check. Any single gap of a second
+        // would interrupt the trial instead of timing out.
+        let ticks = [
+            (500, 500),
+            (1000, 500),
+            (1550, 550),
+            (2200, 1200),
+            (3000, 2000),
+        ];
+        let watch = Watch::scripted(&ticks);
+        for _ in ticks {
             watch.look();
         }
+        assert!(!watch.absent());
         let mut recorder = Recorder::new(7000);
         recorder.request(7000);
         recorder.allowance_wait(7000, 7300);

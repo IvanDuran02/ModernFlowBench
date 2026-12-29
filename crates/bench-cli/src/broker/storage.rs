@@ -141,6 +141,18 @@ pub(crate) fn connect(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+/// Open a database that has exactly the first version of a schema.
+pub(crate) fn database(path: &Path, schema_v1: &str) -> Result<Connection> {
+    let db = connect(path)?;
+    let reference = Connection::open_in_memory()?;
+    reference.execute_batch(schema_v1)?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version != 1 || schema(&db)? != schema(&reference)? {
+        return Err(Error::Version);
+    }
+    Ok(db)
+}
+
 pub(crate) fn schema(db: &Connection) -> Result<String> {
     Ok(db.query_row(
         "SELECT coalesce(group_concat(sql,char(10)),'') FROM

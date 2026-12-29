@@ -2,7 +2,7 @@
 //! Library only: no command can run a suite or plan yet.
 use crate::broker::{
     self,
-    storage::{self, DirectoryLock, connect, is_at, schema},
+    storage::{self, DirectoryLock, connect, is_at},
 };
 use modernflowbench_core::suite::{
     Cases, Environment, Locked, MAX_BLOB, MAX_JSON, Objects, Refusal, Start, Suite, Tree,
@@ -87,6 +87,7 @@ impl From<broker::Error> for Error {
     fn from(error: broker::Error) -> Self {
         match error {
             broker::Error::Busy => Self::Busy,
+            broker::Error::Version => Self::Version,
             _ => Self::Storage,
         }
     }
@@ -214,14 +215,7 @@ impl Store {
     /// show what was there before someone replaced or restored the file.
     fn database(&self) -> Result<Connection> {
         self.stayed()?;
-        let db = connect(&self.dir.join(NAME))?;
-        let reference = Connection::open_in_memory()?;
-        reference.execute_batch(V1)?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version != 1 || schema(&db)? != schema(&reference)? {
-            return Err(Error::Version);
-        }
-        Ok(db)
+        Ok(storage::database(&self.dir.join(NAME), V1)?)
     }
 
     pub fn save_suite(&mut self, suite: &Suite) -> Result<()> {
@@ -544,7 +538,7 @@ fn marked(folder: &File) -> io::Result<bool> {
 }
 
 /// Tree paths cannot leave `root`, and `create_new` never follows a link.
-fn write(root: &Path, tree: &Tree) -> io::Result<()> {
+pub(crate) fn write(root: &Path, tree: &Tree) -> io::Result<()> {
     let mut folders = DirBuilder::new();
     folders.mode(0o700).recursive(true).create(root)?;
     for (path, file) in tree.files() {

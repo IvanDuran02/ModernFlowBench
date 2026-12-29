@@ -235,7 +235,7 @@ CASES = [
      "authored_folders_are_read_without_following_or_waiting_for_anything"),
     ("cli", "suite/mod.rs", "|| meta.nlink() != 1", "",
      "authored_folders_are_read_without_following_or_waiting_for_anything"),
-    ("cli", "suite/mod.rs", "|| schema(&db)? != schema(&reference)?", "",
+    ("cli", "broker/storage.rs", "|| schema(&db)? != schema(&reference)?", "",
      "a_changed_store_is_refused"),
     ("cli", "suite/mod.rs", "&& !same.exists(params![id, bytes])?", "&& false",
      "a_changed_store_is_refused"),

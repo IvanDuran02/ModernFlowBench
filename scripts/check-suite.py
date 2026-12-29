@@ -566,7 +566,7 @@ samples["verifier-1"] = dict(format="verifier-1", recipe="rewards", script_diges
                              tasks=32, cpu_percent=100, timeout_seconds=60)
 private.validate(samples["isolated-grade-evidence-1"])
 private.validate(samples["verifier-1"])
-pin = dict(format="verifier-2", prepared_digest="a" * 64, snapshot_digest="b" * 64,
+pin = dict(format="verifier-2", question_timeout_seconds=2, prepared_digest="a" * 64, snapshot_digest="b" * 64,
            script_digest="c" * 64, isolation="bubblewrap", probe={"rust_function": "cost"},
            regression={"target": "rates", "names": ["small", "zero"]},
            limits=dict(memory_bytes=512 << 20, scratch_bytes=256 << 20, cpu_percent=100,
@@ -704,9 +704,11 @@ invalid = {
     "verifier-2": [
         lambda d: d.update(format="verifier-3"), lambda d: d.update(isolation="none"),
         lambda d: d.pop("prepared_digest"), lambda d: d.update(snapshot_digest="changed"),
+        lambda d: d.update(question_timeout_seconds=0), lambda d: d.pop("question_timeout_seconds"),
         lambda d: d.update(probe="rust_function"), lambda d: d["probe"].update(rust_function="cost()"),
         lambda d: d["regression"].update(names=[]), lambda d: d["regression"].update(target="--all"),
         lambda d: d["regression"].update(names=["same", "same"]), lambda d: d.pop("regression"),
+        lambda d: d["limits"].update(memory_bytes=500000000), lambda d: d["limits"].update(scratch_bytes=1048577),
         *(lambda d, k=k: d["limits"].update({k: 0}) for k in pin["limits"])],
     "verifier-1": [
         lambda d: d.update(recipe="shell"), lambda d: d.update(isolation="none"),

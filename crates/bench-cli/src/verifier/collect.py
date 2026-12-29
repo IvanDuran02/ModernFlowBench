@@ -23,7 +23,9 @@ def checked_tests(output, expected):
     lines = [f"running {count} {noun}", *(f"test {name} ... ok" for name in names)]
     head = "\n".join(lines) + "\n\n"
     end = f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in "
-    return re.fullmatch(re.escape(head + end) + r"[0-9]+\.[0-9]+s", output.strip("\n")) is not None
+    # libtest annotates a successful #[should_panic] on the test line.
+    normal = output.replace(" - should panic ... ok\n", " ... ok\n")
+    return re.fullmatch(re.escape(head + end) + r"[0-9]+\.[0-9]+s", normal.strip("\n")) is not None
 
 
 def counter(group, file, field):
@@ -33,6 +35,13 @@ def counter(group, file, field):
 
 def deadline(*_):
     raise TimeoutError()
+
+
+def prefer_sandbox():
+    # Run in the forked child of this single-threaded observer. Even when
+    # most memory is in shared files, keep the outside observer alive to
+    # read the cgroup's evidence. The entire sandbox inherits this setting.
+    Path("/proc/self/oom_score_adj").write_text("1000")
 
 
 def launch_target(group, args, until, command, data, bound, binary=None):
@@ -56,7 +65,8 @@ def launch_target(group, args, until, command, data, bound, binary=None):
         try:
             child = stack.enter_context(subprocess.Popen(
                 ["/usr/bin/bwrap", *options, *args, *command], pass_fds=inherited,
-                stdin=payload(data), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+                stdin=payload(data), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                preexec_fn=prefer_sandbox))
         finally:
             os.close(writer)
         if not json.loads(report.readline())["child-pid"]:
@@ -73,13 +83,22 @@ def launch_target(group, args, until, command, data, bound, binary=None):
             return None
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
-        code, = [r["exit-code"] for r in map(json.loads, report) if "exit-code" in r]
         after = counter(group, "pids.events", "max"), counter(group, "memory.events", "oom_kill")
+        # An OOM kill can take Bubblewrap itself after a successful launch.
+        # Without that evidence, a missing exit report is a verifier fault.
+        if after[1] > before[1]:
+            return None
+        code, = [r["exit-code"] for r in map(json.loads, report) if "exit-code" in r]
         return output if code == 0 and before == after else None
 
 
 def collect(job, run):
     recipe = job["recipe"]
+    # The probe is a separate Rust consumer. Its dependency must supply
+    # linkable object code and use the same panic strategy as rustc.
+    profile = [arg for name in ("dev", "release")
+               for setting in ('panic="unwind"', 'lto="off"')
+               for arg in ("--config", f"profile.{name}.{setting}")]
     if "tests" in job:
         tests = job["tests"]
         command = ["/tools/bin/cargo", "test", "--frozen", "--jobs", "1", "--target-dir", "/tmp/out",
@@ -87,18 +106,29 @@ def collect(job, run):
         for index, arg in enumerate(recipe["argv"]):
             if arg == "--config":
                 command += [arg, recipe["argv"][index + 1]]
-        command += ["--", "--test-threads=1", "--color", "never", "--format", "pretty"]
+        command += [*profile, "--", "--test-threads=1", "--color", "never", "--format", "pretty"]
         root = str(Path("/work") / recipe["root"])
         output = run(["--chdir", root, *command], b"", 1 << 20)
         return {"tests": output is not None and checked_tests(output.decode(errors="replace"), tests["names"])}
 
     inputs = job.pop("inputs")
     command = ["/usr/bin/python3", "-I", "-S", "-c", BUILD]
+    if not inputs:
+        # The new interface might not exist on the original project.
+        # Health is a build check. Both solution controls must still link.
+        built = run(command, json.dumps({"recipe": recipe}).encode(), 5)
+        return {"answers": []} if built == b"built" else "broken"
+    if job["probe"] != "executable":
+        job["recipe"] = dict(recipe, argv=recipe["argv"] + profile)
     binary = run(command, json.dumps(job).encode(), BINARY)
+    if binary == b"probe-unavailable" and job["probe"] != "executable":
+        return {"answers": [None] * len(inputs)}
     if not binary or not binary.startswith(b"\x7fELF"):
         return "broken"
     answers = []
-    size = 0
+    # No question can displace the answer to another, even when a response
+    # requires escaping in JSON. Leave room for the envelope and check IDs.
+    share = (7 << 20) // max(1, len(inputs))
     for question in inputs:
         output = run(["/probe"], question.encode(), ANSWER, binary)
         try:
@@ -106,14 +136,19 @@ def collect(job, run):
         except UnicodeDecodeError:
             answer = None
         length = len(json.dumps(answer))
-        if size + length > 7 << 20:
-            # This is candidate output. Require a healthy baseline before
-            # treating it as a missing response, as for the per-answer cap.
+        if length > share:
             answer = None
-        else:
-            size += length
         answers.append(answer)
     return {"answers": answers}
+
+
+def observe(group, args, job, seconds, per_question):
+    # The build, each question and the test target start fresh clocks.
+    def run(command, data, bound, binary=None):
+        until = time.monotonic() + (seconds if binary is None else per_question)
+        return launch_target(group, args, until, command, data, bound, binary)
+
+    return collect(job, run)
 
 
 def main():
@@ -123,11 +158,6 @@ def main():
         sys.exit(1)
     signal.signal(signal.SIGALRM, deadline)
     job = json.load(sys.stdin)
-    until = time.monotonic() + limits["timeout_seconds"] - 5
-
-    def run(*args):
-        if time.monotonic() >= until:
-            return None
-        return launch_target(group, sys.argv[2:], until, *args)
-
-    json.dump(collect(job, run), sys.stdout)
+    seconds = job.pop("stage_seconds")
+    per_question = job.pop("question_seconds")
+    json.dump(observe(group, sys.argv[2:], job, seconds, per_question), sys.stdout)

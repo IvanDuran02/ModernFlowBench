@@ -33,6 +33,7 @@ pub fn review(
     probe: Probe,
     regression: Option<RustTests>,
     limits: prepared::Limits,
+    question_timeout_seconds: u64,
 ) -> Result<Verification> {
     Record::read(&prepared.bytes(), &prepared.digest()).map_err(Error::Invalid)?;
     if prepared.recipe.packages_digest.is_some() || prepared.recipe.services_digest.is_some() {
@@ -55,6 +56,7 @@ pub fn review(
         prepared.snapshot_digest.clone(),
         script.try_into().expect("sha256"),
         limits,
+        question_timeout_seconds,
         probe,
         regression,
     )
@@ -86,7 +88,13 @@ impl<'a> Project<'a> {
         if pin.digest() != approved {
             return Err(Error::Approval);
         }
-        let pin = review(prepared, pin.probe, pin.regression, pin.limits)?;
+        let pin = review(
+            prepared,
+            pin.probe,
+            pin.regression,
+            pin.limits,
+            pin.question_timeout_seconds,
+        )?;
         let identity = pin.digest();
         if approved != identity || *pin.snapshot_digest != *base.digest() {
             return Err(Error::Approval);
@@ -103,7 +111,7 @@ impl<'a> Project<'a> {
         })
     }
 
-    fn run(&self, tree: &Tree, job: Value) -> Option<Response> {
+    fn run(&self, tree: &Tree, launch: impl FnOnce(&Path) -> Option<Response>) -> Option<Response> {
         let limits = &self.pin.limits;
         self.capacity
             .admit(Limits {
@@ -126,7 +134,7 @@ impl<'a> Project<'a> {
             .source()
             .canonicalize()
             .ok()
-            .and_then(|source| service(&self.tools, &source, limits, job));
+            .and_then(|source| launch(&source));
         drop(files);
         self.store.tidy().ok()?;
         self.tools.check().ok()?;
@@ -204,7 +212,7 @@ impl Driver for Project<'_> {
             &self.pin,
             tree,
             queries,
-            |source, job| self.run(source, job),
+            |source, job| self.run(source, |path| service(&self.tools, path, &self.pin, job)),
         )
         .unwrap_or(Observation::Lost)
     }
@@ -218,34 +226,43 @@ enum Response {
     Tests(bool),
 }
 
-fn service(
+fn command(
     tools: &Tools,
     source: &Path,
-    limits: &prepared::Limits,
-    job: Value,
-) -> Option<Response> {
-    let mut random = [0; 16];
-    File::open("/dev/urandom")
-        .ok()?
-        .read_exact(&mut random)
-        .ok()?;
+    pin: &Verification,
+    questions: usize,
+    nonce: u128,
+) -> Command {
     let script = format!(
         "__name__ = 'verify'\n{}\nBUILD = {}\n{COLLECT}\nmain()",
         linux::CHECK,
         json!(BUILD)
     );
     let mut run = Command::new(linux::TIMEOUT);
-    let mut service_limits = limits.clone();
+    let mut service_limits = pin.limits.clone();
+    service_limits.timeout_seconds += questions as u64 * pin.question_timeout_seconds;
     // Let the outside observer classify a deadline before systemd reaps it.
     service_limits.timeout_seconds += 5;
     linux::service(
         &mut run,
         tools,
         source,
-        u128::from_be_bytes(random),
+        nonce,
         Some((&script, &service_limits)),
     );
-    let mut child = run
+    run
+}
+
+fn service(tools: &Tools, source: &Path, pin: &Verification, mut job: Value) -> Option<Response> {
+    let mut random = [0; 16];
+    File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut random)
+        .ok()?;
+    let questions = job["inputs"].as_array().map_or(0, Vec::len);
+    job["stage_seconds"] = json!(pin.limits.timeout_seconds);
+    job["question_seconds"] = json!(pin.question_timeout_seconds);
+    let mut child = command(tools, source, pin, questions, u128::from_be_bytes(random))
         .env("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")?)
         .spawn()
         .ok()?;
@@ -263,12 +280,44 @@ fn service(
     serde_json::from_slice(&reply).ok()
 }
 
-fn test_input(path: &str) -> bool {
-    path.split('/').any(|part| part == "tests")
-        || [".cargo/config", ".cargo/config.toml"].iter().any(|name| {
-            path.strip_suffix(name)
-                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
-        })
+fn test_input(tree: &Tree, path: &str) -> bool {
+    if [".cargo/config", ".cargo/config.toml"].iter().any(|name| {
+        path.strip_suffix(name)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+    }) {
+        return true;
+    }
+    // A path dependency can itself live under tests/. Its manifest and
+    // implementation are build inputs. Its own tests are still test inputs.
+    let mut tests = false;
+    for (i, _) in path.match_indices('/') {
+        let dir = &path[..i];
+        if Path::new(dir).ends_with("tests") {
+            tests = true;
+        } else if tests && tree.files().contains_key(&format!("{dir}/Cargo.toml")) {
+            tests = false;
+        }
+    }
+    tests
+}
+
+fn cargo_target(base: &Tree, edited: &Tree, path: &str) -> bool {
+    // Cargo resolves every [[test]] without a path, even for --test other.
+    // Preserve only the name of an added target, never its source.
+    let (manifest, tail) = if let Some((dir, name)) = path.rsplit_once("/tests/") {
+        (format!("{dir}/Cargo.toml"), name)
+    } else if let Some(name) = path.strip_prefix("tests/") {
+        ("Cargo.toml".to_owned(), name)
+    } else {
+        return false;
+    };
+    let name = tail
+        .strip_suffix("/main.rs")
+        .or_else(|| tail.strip_suffix(".rs"));
+    name.is_some_and(|s| !s.contains('/'))
+        && edited.files().contains_key(&manifest)
+        && (edited.is_link(&manifest)
+            || edited.files().get(&manifest) != base.files().get(&manifest))
 }
 
 /// Select original test files by name and their entire original link chain.
@@ -276,7 +325,7 @@ fn test_input(path: &str) -> bool {
 fn restored(base: &Tree, edited: &Tree) -> Option<Tree> {
     let edges = links::inspect(base.files(), |f| f.target(), |_| false).ok()?;
     let mut restore = BTreeSet::new();
-    for path in base.files().keys().filter(|p| test_input(p)) {
+    for path in base.files().keys().filter(|p| test_input(base, p)) {
         let mut name = path.as_str();
         while restore.insert(name) {
             let Some(Some(dest)) = edges.get(name) else {
@@ -286,11 +335,21 @@ fn restored(base: &Tree, edited: &Tree) -> Option<Tree> {
         }
     }
     let mut files = edited.files().clone();
-    files.retain(|path, _| {
-        !test_input(path)
-            && !path
-                .match_indices('/')
-                .any(|(i, _)| restore.contains(&path[..i]))
+    files.retain(|path, file| {
+        if path
+            .match_indices('/')
+            .any(|(i, _)| restore.contains(&path[..i]))
+        {
+            return false;
+        }
+        if !test_input(edited, path) {
+            return true;
+        }
+        if !base.files().contains_key(path) && cargo_target(base, edited, path) {
+            *file = modernflowbench_core::suite::File::new(false, b"");
+            return true;
+        }
+        false
     });
     for name in restore {
         for (i, _) in name.match_indices('/') {

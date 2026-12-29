@@ -868,6 +868,7 @@ mod project {
             f.tree().unwrap().digest().to_owned().try_into().unwrap(),
             "b".repeat(64).try_into().unwrap(),
             LIMITS,
+            2,
             Probe::RustSource(source),
             Some(RustTests {
                 target: "rates".into(),
@@ -898,8 +899,11 @@ mod project {
             ("/format", json!("verifier-3")),
             ("/prepared_digest", json!("")),
             ("/limits/memory_bytes", json!(32 << 20)),
+            ("/limits/memory_bytes", json!(500000000)),
+            ("/limits/scratch_bytes", json!(1048577)),
             ("/limits/scratch_bytes", json!(513 << 20)),
             ("/limits/timeout_seconds", json!(0)),
+            ("/question_timeout_seconds", json!(0)),
             ("/limits/tasks", json!(4097)),
             ("/limits/cpu_percent", json!(0)),
             ("/probe", json!({"rust_function":"f()"})),
@@ -970,8 +974,10 @@ mod project {
         let run = Run::new(&plan, setup()).unwrap();
         let mut files = left(&plan, "reference").files().clone();
         files.insert("manifest".into(), File::new(false, b"after"));
+        files.insert("AGENTS.md/Cargo.toml".into(), File::new(false, b"ignored"));
         let tree = Tree::new(files).unwrap();
         let trial = run.record(&plan, report(&plan), Some(&tree)).unwrap();
+        assert_eq!(trial.edit().unwrap().managed(), ["AGENTS.md/Cargo.toml"]);
         assert_eq!(changed_manifests(&plan, &trial), ["nested/Cargo.toml"]);
     }
 

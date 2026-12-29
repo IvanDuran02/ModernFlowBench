@@ -29,7 +29,12 @@ def compile_probe(recipe, probe):
     for option in recipe["argv"]:
         if option.startswith("target.x86_64-unknown-linux-gnu.linker="):
             args += ["-C", "linker=" + json.loads(option.split("=", 1)[1])]
-    subprocess.run(args, input=source.encode(), stdout=subprocess.DEVNULL, check=True)
+    result = subprocess.run(args, input=source.encode(), stdout=subprocess.DEVNULL)
+    if result.returncode != 0:
+        # Cargo built the project. The requested interface is unavailable.
+        # This marker cannot supply any answers.
+        sys.stdout.buffer.write(b"probe-unavailable")
+        sys.exit(0)
     return Path(output)
 
 
@@ -37,6 +42,12 @@ job = json.load(sys.stdin)
 recipe = job["recipe"]
 os.chdir(Path("/work") / recipe["root"])
 subprocess.run(recipe["argv"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+if "probe" not in job:
+    artifact = (Path("/tmp/out") / recipe["artifact"]).lstat()
+    if not stat.S_ISREG(artifact.st_mode) or not artifact.st_size:
+        sys.exit(1)
+    sys.stdout.buffer.write(b"built")
+    sys.exit(0)
 binary = compile_probe(recipe, job["probe"])
 fd = os.open(binary, os.O_PATH | os.O_NOFOLLOW)
 file = os.fstat(fd)

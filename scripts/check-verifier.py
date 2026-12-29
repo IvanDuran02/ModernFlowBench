@@ -4,9 +4,11 @@ import io
 import json
 import os
 import runpy
+import stat
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 if not __debug__:
@@ -20,6 +22,7 @@ tests = dict(target="rates", names=["small", "zero"])
 summary = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
 body = "\nrunning 2 tests\ntest small ... ok\ntest zero ... ok\n\n" + summary + "\n\n"
 assert check(body, tests["names"]), "exact test inventory"
+assert check(body.replace("small ...", "small - should panic ..."), tests["names"]), "expected panic"
 for bad in ["", "PASS", summary, body + "PASS", body.replace("zero", "small"), body.replace("zero", "other"),
             body.replace(" ... ok", " ... ignored"), body.replace("2 passed", "1 passed"), body.replace(summary, "")]:
     assert not check(bad, tests["names"]), "missing, extra, duplicate or ignored test"
@@ -27,11 +30,13 @@ assert not check(body, []), "empty test inventory"
 
 recipe = dict(root="sub", argv=["/tools/bin/cargo", "build", "--config", "setting"])
 job = dict(recipe=recipe, tests=tests)
+profile = ["--config", 'profile.dev.panic="unwind"', "--config", 'profile.dev.lto="off"',
+           "--config", 'profile.release.panic="unwind"', "--config", 'profile.release.lto="off"']
 
 
 def regression(command, data, bound):
     assert command == ["--chdir", "/work/sub", "/tools/bin/cargo", "test", "--frozen", "--jobs", "1",
-                       "--target-dir", "/tmp/out", "--test", "rates", "--config", "setting",
+                       "--target-dir", "/tmp/out", "--test", "rates", "--config", "setting", *profile,
                        "--", "--test-threads=1", "--color", "never", "--format", "pretty"], "fixed test runner"
     assert data == b"" and bound == 1 << 20, "test process has no question"
     return body.encode()
@@ -63,10 +68,73 @@ def hidden():
 assert collect(hidden(), target) == {"answers": ['{"strict_pass":true}', None, None]}, "bind raw answers only"
 assert seen == [b"one", b"two", b"three"], "one input per sandbox"
 assert collect(hidden(), lambda *_: b"PASS") == "broken", "no executable"
-large = dict(hidden(), inputs=["x"] * 112)
-full = b"x" * 65536
-rows = collect(large, lambda *args: full if len(args) == 4 else binary)["answers"]
-assert all(rows[:-1]) and rows[-1] is None, "total encoded answers stop at seven MiB"
+
+
+def health(command, data, bound):
+    assert json.loads(data) == {"recipe": recipe}, "no probe at the initial health check"
+    return b"built"
+
+
+assert collect(dict(hidden(), inputs=[]), health) == {"answers": []}, "health only needs the build"
+assert collect(dict(hidden(), inputs=[]), lambda *_: None) == "broken", "an initial build is required"
+
+
+def compile_job(build, mode=stat.S_IFREG, size=8):
+    build["recipe"]["artifact"] = "debug/libunits.rlib"
+    result = io.BytesIO()
+    artifact = SimpleNamespace(st_mode=mode, st_size=size)
+    with patch("sys.stdin", io.StringIO(json.dumps(build))), patch("sys.stdout", io.TextIOWrapper(result)), \
+            patch("os.chdir"), patch.object(Path, "lstat", return_value=artifact), patch("subprocess.run") as run:
+        run.side_effect = [subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 1)]
+        try:
+            runpy.run_path(str(helpers / "compile.py"))
+        except SystemExit as error:
+            return error.code, result.getvalue(), run.call_count
+        except OSError as error:
+            raise AssertionError("probe output unavailable") from error
+        raise AssertionError("no build observation")
+
+
+assert compile_job(dict(recipe=recipe.copy())) == (0, b"built", 1), "health skips the probe compiler"
+for mode, size in [(stat.S_IFLNK, 4), (stat.S_IFREG, 0)]:
+    assert compile_job(dict(recipe=recipe.copy()), mode, size)[0] == 1, "health requires a real artifact"
+
+
+def unavailable(command, data, bound):
+    build = json.loads(data)
+    assert build["recipe"]["argv"] == recipe["argv"] + profile, "linkable Rust library"
+    code, result, calls = compile_job(build)
+    assert code == 0 and calls == 2, "only the separate probe failed"
+    return result
+
+
+assert collect(dict(hidden(), probe={"rust_function": "cost"}), unavailable) == {
+    "answers": [None] * 3}, "a missing public interface never breaks the project build"
+assert collect(hidden(), lambda *_: b"probe-unavailable") == "broken", "native builds need an artifact"
+for inputs in (["big"] * 112 + ["small"], ["small"] + ["big"] * 112):
+    large = dict(hidden(), inputs=inputs)
+    rows = collect(large, lambda *args: (b"x" * 65536 if args[1] == b"big" else b"ok")
+                   if len(args) == 4 else binary)["answers"]
+    assert rows == ["ok" if s == "small" else None for s in inputs], "equal shares of seven MiB"
+
+
+def time_slices():
+    observe = observer["observe"]
+    clock = 0
+
+    def launch(group, args, until, command, data, bound, program):
+        nonlocal clock
+        assert until - clock == (7 if program is None else 2), "independent time per question"
+        clock = until
+        if program is None:
+            return binary
+        return None if data == b"one" else b"ok"
+
+    with patch.dict(observe.__globals__, launch_target=launch), patch("time.monotonic", lambda: clock):
+        assert observe(None, [], hidden(), 7, 2) == {"answers": [None, "ok", "ok"]}, "one late question"
+
+
+time_slices()
 
 
 def simulate(status=0, output=b"answer", tasks=0, oom=0, timeout=False, launched=1, report=True):
@@ -83,6 +151,10 @@ def simulate(status=0, output=b"answer", tasks=0, oom=0, timeout=False, launched
             assert argv[:2] == ["/usr/bin/bwrap", "--json-status-fd"], "observe sandbox exit"
             assert os.read(kwargs["stdin"], 100) == b"question", "single target input"
             assert kwargs["stderr"] == subprocess.DEVNULL, "discard diagnostics"
+            with patch.object(Path, "write_text", autospec=True) as write:
+                assert kwargs.get("preexec_fn"), "set the sandbox OOM preference"
+                kwargs["preexec_fn"]()
+                assert write.call_args.args == (Path("/proc/self/oom_score_adj"), "1000"), "protect observer"
             os.write(int(argv[2]), json.dumps({"child-pid": launched}).encode() + b"\n")
             if report:
                 os.write(int(argv[2]), json.dumps({"exit-code": status}).encode() + b"\n")
@@ -93,6 +165,10 @@ def simulate(status=0, output=b"answer", tasks=0, oom=0, timeout=False, launched
 
 
 assert simulate() == b"answer", "observed response"
+try:
+    assert simulate(oom=1, report=False) is None, "observed OOM kill after launch"
+except ValueError as error:
+    raise AssertionError("OOM kill took the exit reporter") from error
 for bad in [dict(status=1), dict(tasks=1), dict(oom=1), dict(timeout=True), dict(output=b"answer!")]:
     assert simulate(**bad) is None, "crash, denied resources, timeout or extra output"
 for bad in [dict(launched=0), dict(report=False)]:

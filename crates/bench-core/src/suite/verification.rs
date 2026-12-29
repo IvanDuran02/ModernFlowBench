@@ -37,6 +37,7 @@ pub struct Verification {
     pub snapshot_digest: Sha,
     pub script_digest: Sha,
     pub limits: Limits,
+    pub question_timeout_seconds: u64,
     pub probe: Probe,
     pub regression: Option<RustTests>,
 }
@@ -55,6 +56,7 @@ impl Verification {
         snapshot_digest: Sha,
         script_digest: Sha,
         limits: Limits,
+        question_timeout_seconds: u64,
         probe: Probe,
         regression: Option<RustTests>,
     ) -> Result<Self> {
@@ -65,6 +67,7 @@ impl Verification {
             snapshot_digest,
             script_digest,
             limits,
+            question_timeout_seconds,
             probe,
             regression,
         };
@@ -77,10 +80,13 @@ impl Verification {
         if self.format != "verifier-2"
             || self.isolation != "bubblewrap"
             || !(64 << 20..=64 << 30).contains(&limits.memory_bytes)
+            || !limits.memory_bytes.is_multiple_of(4096)
             || !(1 << 20..=limits.memory_bytes).contains(&limits.scratch_bytes)
+            || !limits.scratch_bytes.is_multiple_of(4096)
             || !(8..=4096).contains(&limits.tasks)
             || !(1..=6400).contains(&limits.cpu_percent)
             || !(1..=3600).contains(&limits.timeout_seconds)
+            || !(1..=3600).contains(&self.question_timeout_seconds)
         {
             return Err(Refusal::Config("verifier limits"));
         }

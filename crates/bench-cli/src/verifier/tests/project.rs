@@ -19,6 +19,15 @@ const INCOMPLETE: &str = "if n == 10 { 63 } else { n * 7 }";
 const REFERENCE: &str = "(n - n / 10) * 7";
 const ALTERNATIVE: &str = "7 * n - 7 * (n / 10)";
 const REGRESSION: &str = "if n == 0 { 1 } else { (n - n / 10) * 7 }";
+const SLOW: &str =
+    "if n == 1000 { std::thread::sleep(std::time::Duration::from_secs(60)); } (n - n / 10) * 7";
+// A bounded allocation just above the 512 MiB test service limit. Page
+// cache pressure used to kill the observer instead of the sandbox.
+const PRESSURE: &str = r#"
+    std::process::Command::new("/usr/bin/python3").args(["-I", "-S", "-c",
+        "import os\nfd = os.memfd_create('pages')\nfor _ in range(520): os.write(fd, bytes(1 << 20))"
+    ]).status().unwrap();
+"#;
 const LIB: &str = "src/lib.rs";
 const TEST: &str = "tests/rates.rs";
 const MANIFEST: &str = "Cargo.toml";
@@ -53,7 +62,7 @@ fn units() -> Fixture {
         ),
     );
     project.insert(LIB.into(), json!(library(ORIGINAL)));
-    project.insert(TEST.into(), json!("#[test] fn small() { assert_eq!(units::cost(3), 21); }\n#[test] fn zero() { assert_eq!(units::cost(0), 0); }"));
+    project.insert(TEST.into(), json!("#[test] fn small() { assert_eq!(units::cost(3), 21); }\n#[test] fn zero() { assert_eq!(units::cost(0), 0); }\n#[test] #[should_panic] fn never_free() { assert_eq!(units::cost(3), 0); }"));
     f.0["links"] = json!({"manual/guide":"../guide","guide":"NOTICE"});
     f.0["project"]["NOTICE"] = json!("synthetic");
     f.0["recipe"] = json!({"language":"rust"});
@@ -62,14 +71,17 @@ fn units() -> Fixture {
     let case = &mut f.0["cases"][0];
     case["prompt"] = json!("Make every tenth unit free. Preserve the rate for smaller orders.");
     case["candidate"]["task_id"] = json!("units");
-    case["candidate"]["requirements"] =
-        json!([{"requirement_id":"discount","mandatory":true,"weight":1,"checks":["ten","many"]}]);
+    case["candidate"]["requirements"] = json!([
+        {"requirement_id":"discount","mandatory":true,"weight":1,"checks":["ten","many"]},
+        {"requirement_id":"bulk","mandatory":false,"weight":1,"checks":["large"]}
+    ]);
     case["candidate"]["regression_checks"] = json!(["small", PROJECT_TESTS]);
     case["oracle"]["task"]["family_id"] = json!("units");
     case["oracle"]["protected"] = json!([]);
     case["oracle"]["checks"] = json!([
-        {"check_id":"ten","input":"10","expected":"63"},
+        {"check_id":"large","input":"1000","expected":"6300"},
         {"check_id":PROJECT_TESTS,"input":"","expected":"ok"},
+        {"check_id":"ten","input":"10","expected":"63"},
         {"check_id":"many","input":"21","expected":"133"},
         {"check_id":"small","input":"3","expected":"21"}
     ]);
@@ -102,7 +114,7 @@ fn capacity() -> Capacity {
 fn tests() -> RustTests {
     RustTests {
         target: "rates".into(),
-        names: ["small".into(), "zero".into()].into(),
+        names: ["never_free".into(), "small".into(), "zero".into()].into(),
     }
 }
 
@@ -128,10 +140,15 @@ fn with_driver(tree: &Tree, probe: Probe, run: impl FnOnce(&mut Project<'_>)) {
     let confirmed = proposal.review().digest();
     let prepared = proposal.build(&confirmed, &store, capacity()).unwrap();
     let mut limits = LIMITS;
-    if executable {
-        limits.timeout_seconds = 5;
-    }
-    let pin = review(prepared.record(), probe, (!executable).then(tests), limits).unwrap();
+    limits.timeout_seconds = if executable { 5 } else { 8 };
+    let pin = review(
+        prepared.record(),
+        probe,
+        (!executable).then(tests),
+        limits,
+        2,
+    )
+    .unwrap();
     let confirmed = pin.digest();
     let mut driver = Project::open(
         &store,
@@ -154,6 +171,23 @@ fn stamp() -> Stamp {
     }
 }
 
+fn report(index: usize) -> Report {
+    Report {
+        attempt: format!("{index:032x}").try_into().unwrap(),
+        cell: 0,
+        end: End::Collected,
+        detail: None,
+        duration_ms: Some(1),
+        paused_ms: Some(0),
+        omitted: Some(Default::default()),
+        operations: vec![],
+        answer: Some(r#"{"strict_pass":true}"#.into()),
+        exit_code: Some(0),
+        oom_kills: Some(0),
+        proof: Proof::Emptied,
+    }
+}
+
 #[test]
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
 fn rust_library_grades_twice_against_private_inputs_and_restored_tests() {
@@ -171,11 +205,16 @@ fn rust_library_grades_twice_against_private_inputs_and_restored_tests() {
             let run = Run::new(&plan, setup()).unwrap();
             let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
             let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+            let pressure = format!("if n == 10 {{ {PRESSURE} }} n * 7");
+            let build = format!("fn main() {{ {PRESSURE} }}");
             let rows = [
                 (ORIGINAL, None, "requirement"),
                 (INCOMPLETE, None, "requirement"),
                 (REFERENCE, None, "verified"),
                 (ALTERNATIVE, None, "verified"),
+                (SLOW, None, "verified"),
+                (pressure.as_str(), None, "requirement"),
+                (REFERENCE, Some(("build.rs", build.as_str())), "build_break"),
                 (REGRESSION, None, "regression"),
                 (
                     ORIGINAL,
@@ -208,26 +247,16 @@ fn rust_library_grades_twice_against_private_inputs_and_restored_tests() {
                 if let Some((path, contents)) = change {
                     files.insert(path.into(), File::new(false, contents.as_bytes()));
                 }
-                let report = Report {
-                    attempt: format!("{index:032x}").try_into().unwrap(),
-                    cell: 0,
-                    end: End::Collected,
-                    detail: None,
-                    duration_ms: Some(1),
-                    paused_ms: Some(0),
-                    omitted: Some(Default::default()),
-                    operations: vec![],
-                    answer: Some(r#"{"strict_pass":true}"#.into()),
-                    exit_code: Some(0),
-                    oom_kills: Some(0),
-                    proof: Proof::Emptied,
-                };
                 let trial = run
-                    .record(&plan, report, Some(&Tree::new(files).unwrap()))
+                    .record(&plan, report(index), Some(&Tree::new(files).unwrap()))
                     .unwrap();
                 let grade = grader.grade(&trial).unwrap().unwrap();
                 let record = grade.record();
                 assert_eq!(record["outcome"]["reason"], reason, "row {index}");
+                if body == SLOW {
+                    assert_eq!(record["completion_ppm"], 500_000);
+                    assert_eq!(record["checks"][0]["result"], "fail");
+                }
                 if reason != "build_break" {
                     assert_eq!(record["checks"][0]["assurance"], "external");
                     assert_eq!(record["checks"][1]["assurance"], "co_resident");
@@ -244,6 +273,73 @@ fn rust_library_grades_twice_against_private_inputs_and_restored_tests() {
             }
         },
     );
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_fix_can_change_cargo_profiles_and_declare_new_tests() {
+    let tree = units().tree().unwrap();
+    with_driver(&tree, Probe::RustFunction("cost".into()), |driver| {
+        let questions = [
+            Query {
+                check_id: "ten",
+                input: "10",
+            },
+            Query {
+                check_id: PROJECT_TESTS,
+                input: "",
+            },
+        ];
+        let mut fixed = tree.files().clone();
+        fixed.insert(LIB.into(), File::new(false, library(REFERENCE).as_bytes()));
+        for config in [
+            "[profile.dev]\npanic = 'abort'",
+            "[profile.dev]\nlto = true",
+            "[[test]]\nname = 'extra'",
+            "[dev-dependencies]\nsupport = {path='tests/support'}",
+        ] {
+            let mut files = fixed.clone();
+            let original = std::str::from_utf8(tree.files()[MANIFEST].bytes()).unwrap();
+            files.insert(
+                MANIFEST.into(),
+                File::new(false, format!("{original}\n{config}\n").as_bytes()),
+            );
+            files.insert(
+                "tests/extra.rs".into(),
+                File::new(false, b"#[test] fn extra() { panic!() }"),
+            );
+            if config.starts_with("[dev-dependencies]") {
+                for (path, source) in [
+                    (
+                        "tests/support/Cargo.toml",
+                        "[package]\nname='support'\nversion='0.1.0'\n",
+                    ),
+                    ("tests/support/src/lib.rs", "pub const TEST: usize = 10;"),
+                    (
+                        "Cargo.lock",
+                        "version = 4\n[[package]]\nname='support'\nversion='0.1.0'\n[[package]]\nname='units'\nversion='0.1.0'\ndependencies=['support']\n",
+                    ),
+                ] {
+                    files.insert(path.into(), File::new(false, source.as_bytes()));
+                }
+            }
+            assert_eq!(
+                driver.observe(&Tree::new(files).unwrap(), &questions, 0),
+                Observation::Answers(vec![
+                    ("ten".into(), Some("63".into())),
+                    (PROJECT_TESTS.into(), Some("ok".into()))
+                ]),
+                "{config}"
+            );
+        }
+        // The project still builds if the requested function disappears.
+        // Both its consumer and the named regression tests then lack answers.
+        fixed.insert(LIB.into(), File::new(false, b"pub fn other() {}"));
+        assert_eq!(
+            driver.observe(&Tree::new(fixed).unwrap(), &questions, 0),
+            Observation::Answers(vec![("ten".into(), None), (PROJECT_TESTS.into(), None)])
+        );
+    });
 }
 
 #[test]
@@ -313,7 +409,7 @@ fn main() {
     );
     let tree = f.tree().unwrap();
     with_driver(&tree, Probe::Executable, |driver| {
-        let inputs = ["crash", "large", "3", "slow"];
+        let inputs = ["slow", "crash", "3", "large"];
         let queries = inputs.map(|input| Query {
             check_id: input,
             input,
@@ -328,4 +424,62 @@ fn main() {
             assert_eq!(text.as_deref(), (i == 2).then_some("21"));
         }
     });
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn an_absent_function_is_a_missed_requirement_on_a_healthy_project() {
+    let mut f = units();
+    let case = &mut f.0["cases"][0];
+    case["prompt"] =
+        json!("Add discounted(n) with every tenth unit free. Leave cost(n) unchanged.");
+    // The original cannot answer any question through the new interface.
+    // The existing Cargo tests exercise cost independently.
+    case["candidate"]["regression_checks"] = json!([PROJECT_TESTS]);
+    case["oracle"]["checks"].as_array_mut().unwrap().pop();
+    let source = |old, new| {
+        format!(
+            "{}\npub fn discounted(n: usize) -> usize {{ {new} }}",
+            library(old)
+        )
+    };
+    for (id, old, new) in [
+        ("partial", ORIGINAL, INCOMPLETE),
+        ("reference", ORIGINAL, REFERENCE),
+        ("alternative", ORIGINAL, ALTERNATIVE),
+        ("regression", REGRESSION, REFERENCE),
+    ] {
+        case["solutions"][id] = json!({(LIB):text(&source(old, new))});
+    }
+    with_driver(
+        &f.tree().unwrap(),
+        Probe::RustFunction("discounted".into()),
+        |driver| {
+            let draft = f.propose(request(), driver).unwrap();
+            let id = draft.digest().to_owned();
+            let plan = draft.lock(&id).unwrap();
+            let run = Run::new(&plan, setup()).unwrap();
+            let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
+            let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+            for (index, (body, reason)) in [
+                (library(ORIGINAL), "requirement"),
+                (source(ORIGINAL, INCOMPLETE), "requirement"),
+                (source(ORIGINAL, REFERENCE), "verified"),
+                (source(ORIGINAL, ALTERNATIVE), "verified"),
+                (source(REGRESSION, REFERENCE), "regression"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut files = start.files().clone();
+                files.insert(LIB.into(), File::new(false, body.as_bytes()));
+                let trial = run
+                    .record(&plan, report(index), Some(&Tree::new(files).unwrap()))
+                    .unwrap();
+                let grade = grader.grade(&trial).unwrap().unwrap();
+                assert_eq!(grade.record()["build"], true);
+                assert_eq!(grade.record()["outcome"]["reason"], reason);
+            }
+        },
+    );
 }

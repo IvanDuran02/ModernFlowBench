@@ -106,6 +106,7 @@ fn main() -> Result<()> {
         "b".repeat(64).try_into()?,
         "c".repeat(64).try_into()?,
         LIMITS,
+        2,
         Probe::RustFunction("cost".into()),
         Some(RustTests {
             target: "rates".into(),

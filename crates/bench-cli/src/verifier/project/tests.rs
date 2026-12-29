@@ -43,6 +43,54 @@ fn restore_only_the_original_test_and_runner_inputs() {
     assert!(restored(&base, &Tree::new(files).unwrap()).is_none());
 }
 
+#[test]
+fn keep_path_dependencies_and_cargo_target_names_without_added_test_code() {
+    let file = File::new(false, b"source");
+    let base = Tree::new(
+        [
+            ("Cargo.toml".into(), File::new(false, b"old")),
+            ("sub/Cargo.toml".into(), File::new(false, b"old")),
+            ("tests/rates.rs".into(), File::new(false, b"original")),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let mut files = base.files().clone();
+    for path in [
+        "Cargo.toml",
+        "sub/Cargo.toml",
+        "tests/rates.rs",
+        "tests/extra.rs",
+        "tests/support/Cargo.toml",
+        "tests/support/src/lib.rs",
+        "tests/support/tests/extra.rs",
+        "tests/support/.cargo/config",
+        "tests/fixture.txt",
+        "sub/tests/more/main.rs",
+        "sub/tests/more/helper.rs",
+    ] {
+        files.insert(path.into(), file.clone());
+    }
+    let clean = restored(&base, &Tree::new(files).unwrap()).unwrap();
+    let mut expected = base.files().clone();
+    for path in [
+        "Cargo.toml",
+        "sub/Cargo.toml",
+        "tests/support/Cargo.toml",
+        "tests/support/src/lib.rs",
+    ] {
+        expected.insert(path.into(), file.clone());
+    }
+    for path in [
+        "tests/extra.rs",
+        "sub/tests/more/main.rs",
+        "tests/support/tests/extra.rs",
+    ] {
+        expected.insert(path.into(), File::new(false, b""));
+    }
+    assert_eq!(clean.files(), &expected);
+}
+
 fn example() -> (Record, Tree) {
     let example: Value = serde_json::from_str(include_str!(
         "../../../../bench-core/src/suite/prepared/example.json"
@@ -68,9 +116,59 @@ fn example() -> (Record, Tree) {
 }
 
 #[test]
+fn the_observer_needs_its_own_time_and_survives_an_oom_kill() {
+    let tools = Installation::default().verify(&Default::default()).unwrap();
+    let (record, _) = example();
+    let pin = review(&record, Probe::Executable, None, prepared::LIMITS, 3).unwrap();
+    for (questions, seconds) in [(0, 35), (1, 38), (20, 95)] {
+        let cmd = command(&tools, Path::new("/source"), &pin, questions, 0);
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(args[1], (seconds + 5).to_string());
+        assert!(args.contains(&format!("RuntimeMaxSec={seconds}").as_str()));
+        assert!(args.contains(&"OOMPolicy=continue"));
+        assert!(!args.contains(&"OOMPolicy=kill"));
+    }
+}
+
+#[test]
+fn every_service_needs_capacity_for_its_actual_source_tree() {
+    let (record, base) = example();
+    let pin = review(&record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
+    let dir = crate::broker::tests::Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let mut driver = Project {
+        store: &store,
+        base: &base,
+        recipe: &record.recipe,
+        tools: Installation::default().verify(&Default::default()).unwrap(),
+        identity: pin.digest(),
+        pin,
+        capacity: Capacity {
+            available: Limits {
+                cpu_millis: 1000,
+                ram_bytes: 512 << 20,
+                processes: 48,
+                scratch_bytes: 256 << 20,
+                files: base.files().len() as u64 + 1,
+            },
+            committed: Limits::default(),
+            emergency: Limits::default(),
+            enforced: true,
+        },
+    };
+    let mut files = base.files().clone();
+    files.insert("extra".into(), File::new(false, b"x"));
+    let bigger = Tree::new(files).unwrap();
+    assert!(driver.run(&bigger, |_| panic!("no room")).is_none());
+    assert!(driver.run(&base, |_| Some(Response::Tests(true))).is_some());
+    driver.capacity.enforced = false;
+    assert!(driver.run(&base, |_| panic!("limits inactive")).is_none());
+}
+
+#[test]
 fn both_the_review_and_original_snapshot_are_required_before_installation() {
     let (mut record, base) = example();
-    let pin = review(&record, Probe::Executable, None, prepared::LIMITS).unwrap();
+    let pin = review(&record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
     let dir = crate::broker::tests::Scratch::new();
     let store = Store::create(&dir.0.join("store")).unwrap();
     let capacity = Capacity {
@@ -116,20 +214,21 @@ fn both_the_review_and_original_snapshot_are_required_before_installation() {
             &record,
             Probe::RustFunction("cost".into()),
             None,
-            prepared::LIMITS
+            prepared::LIMITS,
+            2
         )
         .is_err()
     );
     record.recipe.packages_digest = Some("a".repeat(64).try_into().unwrap());
-    assert!(review(&record, Probe::Executable, None, prepared::LIMITS).is_err());
+    assert!(review(&record, Probe::Executable, None, prepared::LIMITS, 2).is_err());
     record.recipe.services_digest = record.recipe.packages_digest.take();
-    assert!(review(&record, Probe::Executable, None, prepared::LIMITS).is_err());
+    assert!(review(&record, Probe::Executable, None, prepared::LIMITS, 2).is_err());
 }
 
 #[test]
 fn collector_keeps_check_names_private_and_never_trusts_a_report() {
     let (record, base) = example();
-    let mut pin = review(&record, Probe::Executable, None, prepared::LIMITS).unwrap();
+    let mut pin = review(&record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
     let tests = RustTests {
         target: "rates".into(),
         names: ["small".into()].into(),

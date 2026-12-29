@@ -511,6 +511,8 @@ CASES = [
      "every_arm_gets_the_same_inference_after_reopening"),
     ("cli", "trial/mod.rs", "            self.check(inference)?;\n            let end", "            self.valid()?;\n            let end",
      "revocation_ends_the_conversation"),
+    ("cli", "trial/mod.rs", "if cancel.load(Ordering::Relaxed) {", "if false {",
+     "cancellation_counts_until_the_worker_has_stopped"),
     ("cli", "trial/mod.rs", "ended = Err(reason);", "let _ = reason;", "revocation_ends_the_conversation"),
     ("core", "suite/run.rs", "(1..=self.units).contains(&self.units_per_request)", "true", "the_setup_bounds_every_trials_requests"),
     ("core", "suite/run.rs", "(1..=MAX_OPERATIONS as u64).contains(&self.requests)", "true", "the_setup_bounds_every_trials_requests"),

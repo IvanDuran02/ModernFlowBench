@@ -898,6 +898,49 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
     assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
 }
 
+/// A read can end in EOF after the last poll. Cancellation can also
+/// arrive while the coordinator is stopping a worker that already answered.
+#[test]
+fn cancellation_counts_until_the_worker_has_stopped() {
+    let plan = locked();
+    for action in ["eof", "answer", "invalid", "unsettled"] {
+        let cancel = Arc::new(never());
+        let during_read = cancel.clone();
+        let fake = Fake::new(move |inside, _| match action {
+            "eof" => {
+                sleep(Duration::from_millis(10));
+                during_read.store(true, Ordering::Relaxed);
+            }
+            "answer" => inside.answer(),
+            "invalid" => inside.write(b"invalid\n"),
+            _ => assert_eq!(inside.ask(1), None),
+        });
+        let stopping = cancel.clone();
+        *fake.0.stopping.lock().unwrap() =
+            Some(Box::new(move || stopping.store(true, Ordering::Relaxed)));
+        let account = Account::new(1, 1);
+        let uncertain = action == "unsettled";
+        let mut runner = if uncertain {
+            fake.create_for(&plan, &account)
+        } else {
+            fake.create(&plan)
+        }
+        .unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let mut lost = |_: &str| (Simulated::Lost { units: 1 }, "reply".into());
+        let inference = uncertain.then(|| account.inference(&turn, &mut lost).unwrap());
+        let trial = runner.run(turn, inference, &cancel).unwrap();
+        let expected = if uncertain {
+            End::Unsettled
+        } else {
+            End::Cancelled
+        };
+        assert_eq!(trial.report().end, expected, "{action}");
+        assert_eq!(trial.report().operations.len(), usize::from(uncertain));
+        assert!(trial.report().answer.is_none() && trial.result().is_none());
+    }
+}
+
 /// Somebody else can use a journal for longer than a trial may take. The worker
 /// cannot do anything about that.
 #[test]

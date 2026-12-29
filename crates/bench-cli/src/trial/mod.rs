@@ -462,15 +462,19 @@ impl<'p> Runner<'p> {
                 ended = Err(marked("request"));
             }
         }
-        // Revocation can race with the last socket read or the stop itself.
-        // Preserve evidence of an unsettled dispatch or a cancellation.
+        // Cancellation or revocation can race with the last socket operation
+        // or the stop itself. Never hide an unsettled dispatch.
         if matches!(
             ended,
             Ok(_) | Err((End::Exited | End::Timeout | End::Protocol | End::Refused, _))
-        ) && let Some(approval) = inference
-            && let Err(reason) = approval.valid()
-        {
-            ended = Err(reason);
+        ) {
+            if cancel.load(Ordering::Relaxed) {
+                ended = Err((End::Cancelled, "cancelled".into()));
+            } else if let Some(approval) = inference
+                && let Err(reason) = approval.valid()
+            {
+                ended = Err(reason);
+            }
         }
         report.operations = journal::operations(&db, &turn.attempt)?;
         report.proof = stopped.proof;

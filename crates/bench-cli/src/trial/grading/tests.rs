@@ -553,3 +553,52 @@ fn a_closed_schedule_never_launches_again() {
         Err(Error::Refused(Refusal::Config("closed run")))
     ));
 }
+
+#[test]
+#[ignore = "requires the dedicated Linux verifier lab"]
+fn sealed_trials_regrade_with_the_isolated_compiler() {
+    use crate::verifier::{Recipe, Verifier};
+    let plan = locked();
+    let dir = stored(&plan, 3);
+    let run_bytes = fs::read(dir.0.join("run.sqlite3")).unwrap();
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let mut parcel = Parcel;
+    let mut scripted = store.check(stamp(4), &mut parcel).unwrap();
+    for receipt in store.receipts().unwrap() {
+        scripted.grade(&receipt).unwrap();
+    }
+    let original = store.close(None).unwrap();
+    let mut verifier = Verifier::new(Recipe::Parcel).unwrap();
+    let identity = verifier.identity().try_into().unwrap();
+    let mut checked = store.check(stamp(5), &mut verifier).unwrap();
+    for id in original.iter().filter_map(|row| row.selected()) {
+        let grade = checked.regrade(id).unwrap();
+        let first = store.reopen(id).unwrap();
+        assert_eq!(grade.record()["outcome"], first.record()["outcome"]);
+        if grade.record()["checks"][0].is_object() {
+            assert_eq!(grade.record()["checks"][0]["assurance"], "external");
+            assert_eq!(first.record()["checks"][0]["assurance"], "synthetic");
+        }
+    }
+    drop(verifier);
+    let second = store.close(Some(&identity)).unwrap();
+    assert_ne!(original[0].digest(), second[0].digest());
+    drop(store);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    assert_eq!(store.cells(None).unwrap()[0].digest(), original[0].digest());
+    assert_eq!(
+        store.cells(Some(&identity)).unwrap()[0].digest(),
+        second[0].digest()
+    );
+    assert_eq!(run_bytes, fs::read(dir.0.join("run.sqlite3")).unwrap());
+    let db = store.database().unwrap();
+    db.execute_batch("DROP TRIGGER object_delete").unwrap();
+    assert_eq!(
+        db.execute("DELETE FROM object WHERE id=?", [&*identity])
+            .unwrap(),
+        1
+    );
+    db.execute_batch("CREATE TRIGGER object_delete BEFORE DELETE ON object BEGIN SELECT RAISE(ABORT,'append only'); END;").unwrap();
+    assert!(store.cells(Some(&identity)).is_err());
+    assert!(store.cells(None).is_ok());
+}

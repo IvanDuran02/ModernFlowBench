@@ -115,5 +115,5 @@ The [compiler check](../scripts/check-types.py) verifies that a caller cannot cr
 The optional [compiler lab](suite.md#reproduce) compares GCC grades with scripted grades. The comparison wrapper keeps synthetic assurance. The second lab exercises the pinned verifier, including false success, duplicate writes, a forged audit field and an unexpected database exit.
 
 ```sh
-cargo test --locked -p modernflowbench --lib -- --ignored --test-threads=1 suite::lab verifier::tests
+cargo test --locked -p modernflowbench --lib -- --ignored --test-threads=1 suite::lab verifier::tests trial::grading
 ```

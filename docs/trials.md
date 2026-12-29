@@ -114,7 +114,7 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 | | `setup.limits` | `memory_bytes` for everything together. `project_bytes` and `home_bytes`, which a worker can add to the files of its arm. `scratch_bytes` for `/tmp`, and again for `/dev/shm`. `cpu_percent`, where 100 is one processor. `tasks`, a count of processes and threads. All sizes are multiples of the memory page. |
 | `trial-1` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |
 | | `end`, `detail` | [How it ended](#how-a-trial-ends), and a text for people or `null`. The text can contain names that the worker chose. |
-| | `duration_ms` | From the launch to the end of the conversation, in milliseconds. `null` if nobody measured it. |
+| | `duration_ms` | From the launch until nothing of the worker ran any more, in milliseconds. `null` if nobody measured it. |
 | | `exit_code` | Status of the worker, 0 to 255. After a signal it is 128 and the number of the signal. `null` if the worker did not end on its own. |
 | | `oom_kills` | How many processes of the sandbox the kernel killed for lack of memory. `null` if nobody counted them. |
 | | `operations` | Requests, in order, at most 10,000. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |

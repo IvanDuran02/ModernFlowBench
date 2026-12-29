@@ -474,6 +474,8 @@ CASES = [
      "nothing_is_sent_while_a_journal_is_busy"),
     ("cli", "trial/mod.rs", "_ => Err((End::Interrupted, detail)),", "_ => Err((End::Refused, detail)),",
      "a_worker_is_not_blamed_for_the_broker"),
+    ("cli", "trial/mod.rs", "u64::try_from(stopped.at - began)", "u64::try_from(0)",
+     "changes_after_the_deadline_do_not_count"),
     ("cli", "trial/mod.rs", "if number > MOST_REQUESTS as u64 {", "if false {", "a_worker_cannot_ask_for_ever"),
     ("cli", "trial/mod.rs", "run: self.run.digest().to_owned(),", "run: String::new(),", "a_journal_belongs_to_one_run"),
     ("cli", "trial/mod.rs", "let valid = inference.broker.validate_lease(lease, cap);",

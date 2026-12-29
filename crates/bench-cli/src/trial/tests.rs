@@ -856,7 +856,8 @@ fn trial_scope(runner: &Runner<'_>) -> Scope {
     turn.scope(id(1), route(Billing::Subscription))
 }
 
-/// The files count as they are when nothing can change them any more.
+/// The files count as they are when nothing can change them any more, and so
+/// does the time.
 #[test]
 fn changes_after_the_deadline_do_not_count() {
     let plan = hasty();
@@ -870,7 +871,8 @@ fn changes_after_the_deadline_do_not_count() {
         let trial = run_next(&mut fake.create(&plan).unwrap()).unwrap();
         let report = trial.report();
         assert_eq!(report.end, end);
-        assert!(report.answer.is_some() && report.duration_ms.unwrap() < 1000);
+        assert!(report.answer.is_some());
+        assert_eq!(report.duration_ms.unwrap() >= 1000, late);
         assert_eq!(trial.edit().is_some(), !late);
     }
 }

@@ -409,7 +409,6 @@ impl<'p> Runner<'p> {
             cancel,
         };
         let ended = talk.run(&task, inference);
-        report.duration_ms = u64::try_from(boot_ms() - began).ok();
         self.point("answered")?;
         // A worker can close the conversation and go on.
         let left_early = matches!(ended, Err((End::Exited, _))) && !room.ended();
@@ -417,6 +416,7 @@ impl<'p> Runner<'p> {
         let stopped = room.stop()?;
         report.operations = journal::operations(&db, &turn.attempt)?;
         report.proof = stopped.proof;
+        report.duration_ms = u64::try_from(stopped.at - began).ok();
         (report.exit_code, report.oom_kills) = (stopped.exit_code, stopped.oom_kills);
         let project = stopped.project;
         self.point("stopped")?;

@@ -407,16 +407,25 @@ fn a_fix_can_change_cargo_profiles_and_declare_new_tests() {
         for config in [
             "[profile.dev]\npanic = 'abort'",
             "[profile.dev]\nlto = true",
+            "[build]\nrustflags=['-Cpanic=abort']",
+            "[build]\ntarget='x86_64-unknown-linux-gnu'",
             "[[test]]\nname = 'extra'",
             DEPENDENCY,
             "[[bin]]\nname='helper'\npath='tests/bin/helper.rs'",
         ] {
             let mut files = fixed.clone();
-            let original = std::str::from_utf8(tree.files()[MANIFEST].bytes()).unwrap();
-            files.insert(
-                MANIFEST.into(),
-                File::new(false, format!("{original}\n{config}\n").as_bytes()),
-            );
+            if config.starts_with("[build]") {
+                files.insert(
+                    ".cargo/config.toml".into(),
+                    File::new(false, config.as_bytes()),
+                );
+            } else {
+                let original = std::str::from_utf8(tree.files()[MANIFEST].bytes()).unwrap();
+                files.insert(
+                    MANIFEST.into(),
+                    File::new(false, format!("{original}\n{config}\n").as_bytes()),
+                );
+            }
             files.insert(
                 "tests/extra.rs".into(),
                 File::new(false, b"#[test] fn extra() { panic!() }"),

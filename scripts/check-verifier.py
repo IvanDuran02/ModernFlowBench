@@ -79,16 +79,26 @@ assert collect(dict(hidden(), inputs=[]), health) == {"answers": []}, "health on
 assert collect(dict(hidden(), inputs=[]), lambda *_: None) == "broken", "an initial build is required"
 
 
-def compile_job(build, mode=stat.S_IFREG, size=8):
+def compile_job(build, mode=stat.S_IFREG, size=8, explicit_target=False):
     build["recipe"]["artifact"] = "debug/libunits.rlib"
     result = io.BytesIO()
     artifact = SimpleNamespace(st_mode=mode, st_size=size)
     with patch("sys.stdin", io.StringIO(json.dumps(build))), patch("sys.stdout", io.TextIOWrapper(result)), \
-            patch("os.chdir"), patch.object(Path, "lstat", return_value=artifact), patch("subprocess.run") as run:
-        run.side_effect = [subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 1)]
+            patch("os.chdir"), patch.object(Path, "exists", return_value=not explicit_target), \
+            patch.object(Path, "lstat", return_value=artifact), patch("subprocess.run") as run:
+        run.side_effect = [subprocess.CompletedProcess([], code) for code in (0, 1, 1)]
         try:
             runpy.run_path(str(helpers / "compile.py"))
         except SystemExit as error:
+            if "probe" in build:
+                commands = [call.args[0] for call in run.call_args_list[1:]]
+                assert len(commands) == 2, "retry a failed link with abort"
+                first, retry = commands
+                assert retry == first + ["-C", "panic=abort"], "keep the same flags on retry"
+                target = "x86_64-unknown-linux-gnu/" if explicit_target else ""
+                folder = f"/tmp/out/{target}debug"
+                assert f"subject={folder}/libunits.rlib" in first, "link the native artifact"
+                assert f"dependency={folder}/deps" in first, "dependencies follow the library"
             return error.code, result.getvalue(), run.call_count
         except OSError as error:
             raise AssertionError("probe output unavailable") from error
@@ -104,7 +114,8 @@ def unavailable(command, data, bound):
     build = json.loads(data)
     assert build["recipe"]["argv"] == recipe["argv"] + profile, "linkable Rust library"
     code, result, calls = compile_job(build)
-    assert code == 0 and calls == 2, "only the separate probe failed"
+    assert code == 0 and calls == 3, "only the separate probe failed"
+    assert compile_job(build, explicit_target=True) == (code, result, calls), "explicit native target"
     return result
 
 

@@ -13,9 +13,10 @@ use crate::broker::{
     self, Billing, Broker, Id, Purpose, Request, Route, Scope, Simulated, Status, boot_ms,
     storage::{DirectoryLock, is_at, lock},
 };
+use files::Problem;
 use modernflowbench_core::suite::{
-    Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, Namespace, Proof, Refusal, Report, Run, Setup,
-    Sha, Stamp, Tree, Trial,
+    Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, MAX_OPERATIONS, Namespace, Proof, Refusal,
+    Report, Run, Setup, Sha, Stamp, Tree, Trial,
 };
 use rusqlite::Connection;
 use sandbox::{Host, Spec, Systemd};
@@ -33,6 +34,8 @@ pub use journal::Receipt;
 
 /// How much longer than its worker a sandbox may live without a coordinator.
 const GRACE_SECONDS: u64 = 60;
+/// Requests in one trial. Tests cannot wait for that many.
+const MOST_REQUESTS: usize = if cfg!(test) { 20 } else { MAX_OPERATIONS };
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -52,11 +55,13 @@ pub enum Error {
     Sandbox(&'static str),
     /// Nobody can tell whether this service has ended.
     Stuck(String),
-    /// The trial is recorded, but the broker could not end its approval.
-    Unrevoked,
+    /// The broker could not end the approval. The trial is recorded, unless
+    /// this names another error.
+    Unrevoked(Option<Box<Error>>),
     /// Another attempt took this turn.
     Stale,
-    /// This permission belongs to another attempt, or the plan forbids it.
+    /// This permission belongs to something else or has ended, or the plan
+    /// forbids it.
     Scope,
 }
 pub type Result<T> = std::result::Result<T, Error>;
@@ -92,6 +97,8 @@ pub struct Turn {
     cell: usize,
     place: Cell,
     attempt: Namespace,
+    /// Digest of the setup, because another run can have the same plan.
+    run: String,
     plan: Id,
     data: Id,
 }
@@ -268,6 +275,7 @@ impl<'p> Runner<'p> {
             cell,
             place: self.plan.schedule().get(cell)?.clone(),
             attempt,
+            run: self.run.digest().to_owned(),
             plan: Id::bind(("plan", plan)),
             data: Id::bind(("trial-data-1", plan, worker)),
         })
@@ -293,18 +301,31 @@ impl<'p> Runner<'p> {
 
     /// Run one worker to its end. After an error it either never started, or
     /// nobody knows yet how it ended. Then its sandbox is stopped, and the next
-    /// call or [`Runner::open`] records that.
+    /// call or [`Runner::open`] records that. The approval ends in any case.
     pub fn run(
         &mut self,
         turn: Turn,
         mut inference: Option<Inference<'_>>,
         cancel: &AtomicBool,
     ) -> Result<Trial> {
+        let result = self.carry_out(&turn, inference.as_mut(), cancel);
+        match inference.map(|own| own.broker.revoke(&own.lease)) {
+            Some(Err(_)) => Err(Error::Unrevoked(result.err().map(Box::new))),
+            _ => result,
+        }
+    }
+
+    fn carry_out(
+        &self,
+        turn: &Turn,
+        inference: Option<&mut Inference<'_>>,
+        cancel: &AtomicBool,
+    ) -> Result<Trial> {
         self.recover()?;
         let db = self.database()?;
         // A turn of another run can have the same number.
         let next = self.at(journal::launched(&db)?, turn.attempt.clone());
-        if next.as_ref() != Some(&turn) {
+        if next.as_ref() != Some(turn) {
             return Err(Error::Stale);
         }
         if let Some(inference) = &inference {
@@ -314,6 +335,11 @@ impl<'p> Runner<'p> {
             if paid || scope != turn.scope(scope.principal, scope.route) {
                 return Err(Error::Scope);
             }
+            let valid = inference.broker.validate_lease(&inference.lease);
+            valid.map_err(|error| match error {
+                broker::Error::Storage => Error::Storage,
+                _ => Error::Scope,
+            })?;
         }
         let space = rustix::fs::fstatvfs(self.lock.folder()).map_err(io::Error::from)?;
         if space.f_bavail.saturating_mul(space.f_frsize) < 2 * MAX_BYTES as u64 {
@@ -369,23 +395,23 @@ impl<'p> Runner<'p> {
         self.point("launched")?;
 
         let began = boot_ms();
+        let deadline = began + 1000 * seconds as i64;
         let mut talk = Talk {
             db: &db,
             stream: room.stream(),
             session: &turn.attempt,
             received: Vec::new(),
-            deadline: began + 1000 * seconds as i64,
+            deadline,
             cancel,
         };
-        let ended = talk.run(&task, inference.as_mut());
+        let ended = talk.run(&task, inference);
         report.duration_ms = u64::try_from(boot_ms() - began).ok();
-        report.operations = journal::operations(&db, &turn.attempt)?;
-        // No more requests, then no more processes, then the files.
-        let revoked = inference.map(|own| own.broker.revoke(&own.lease));
         self.point("answered")?;
         // A worker can close the conversation and go on.
         let left_early = matches!(ended, Err((End::Exited, _))) && !room.ended();
+        // Everything else can take time, so it has to wait.
         let stopped = room.stop()?;
+        report.operations = journal::operations(&db, &turn.attempt)?;
         report.proof = stopped.proof;
         (report.exit_code, report.oom_kills) = (stopped.exit_code, stopped.oom_kills);
         let project = stopped.project;
@@ -394,14 +420,23 @@ impl<'p> Runner<'p> {
         match ended {
             Ok(answer) => {
                 report.answer = Some(answer);
-                match files::read(&project, &start.source) {
-                    Ok(tree) => (report.end, left) = (End::Collected, Some(tree)),
-                    Err(problem) => {
-                        // Names of files can be anything, even commands for a terminal.
-                        let problem = problem.escape_debug().to_string();
-                        (report.end, report.detail) = (End::Unusable, Some(problem));
+                // The worker may have used the time for more changes.
+                let files = if stopped.at < deadline {
+                    files::read(&project, &start.source)
+                } else {
+                    Err(Problem::Host("stopped after the deadline".into()))
+                };
+                let (end, problem) = match files {
+                    Ok(tree) => {
+                        left = Some(tree);
+                        (End::Collected, None)
                     }
-                }
+                    Err(Problem::Rule(text)) => (End::Unusable, Some(text)),
+                    Err(Problem::Host(text)) => (End::Interrupted, Some(text)),
+                };
+                // Names of files can be anything, even commands for a terminal.
+                let problem = problem.map(|text| text.escape_debug().to_string());
+                (report.end, report.detail) = (end, problem);
             }
             // The worker is not to blame if something else ended it.
             Err((End::Exited, detail)) => {
@@ -416,11 +451,7 @@ impl<'p> Runner<'p> {
             Err((end, detail)) => (report.end, report.detail) = (end, Some(detail)),
         }
         drop(project);
-        let trial = self.finish(report, left.as_ref())?;
-        match revoked {
-            Some(Err(_)) => Err(Error::Unrevoked),
-            _ => Ok(trial),
-        }
+        self.finish(report, left.as_ref())
     }
 
     /// Record how an attempt ended. Nothing of it runs any more.
@@ -535,6 +566,9 @@ impl Talk<'_> {
             }
             let refused = || (End::Refused, "inference was not approved".to_owned());
             let inference = inference.as_mut().ok_or_else(refused)?;
+            if number > MOST_REQUESTS as u64 {
+                return Err((End::Refused, "too many requests".into()));
+            }
             let text = self.infer(inference, number, &input)?;
             let output = wire::output(self.session, number, &text);
             // The worker is not to blame for what a provider returns.
@@ -562,18 +596,26 @@ impl Talk<'_> {
         let operation = request.operation();
         journal::operation(self.db, self.session, &operation.hex())
             .map_err(|error| (End::Interrupted, format!("{error:?}")))?;
-        let result = to.broker.infer(&to.lease, request, simulated);
+        // Both journals can take time as well, so the broker asks once more.
+        let valid = || self.valid().is_ok();
+        let result = to.broker.infer_while(&to.lease, request, simulated, &valid);
+        let Err(error) = result else {
+            return Ok(text);
+        };
+        let detail = format!("{error:?}");
         // Only the journal of the broker knows whether anything was sent.
         let entry = to.broker.entry(operation);
         let sent = !matches!(entry, Err(broker::Error::Denied));
         let settled = entry.is_ok_and(|entry| matches!(entry.status, Status::Settled(_)));
-        let end = if sent && !settled {
-            End::Unsettled
-        } else {
-            End::Refused
-        };
-        result.map_err(|error| (end, format!("{error:?}")))?;
-        Ok(text)
+        if sent && !settled {
+            return Err((End::Unsettled, detail));
+        }
+        self.valid()?;
+        // Nothing but the number of its requests is up to the worker.
+        match error {
+            broker::Error::Exhausted => Err((End::Refused, detail)),
+            _ => Err((End::Interrupted, detail)),
+        }
     }
 
     /// Fails as soon as this attempt has to end.

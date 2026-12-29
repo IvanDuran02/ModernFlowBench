@@ -462,7 +462,8 @@ invalid = {
         lambda d: d.update(answer_digest=None), lambda d: d.update(proof="assumed"), lambda d: d.update(cell=-1),
         lambda d: d.update(duration_ms=-1), lambda d: d.update(operations=["1"]),
         lambda d: d.update(managed=["../a"]), lambda d: d.update(attempt="1"), lambda d: d.pop("marked"),
-        lambda d: d.update(exit_code=-1), lambda d: d.update(oom_kills="1"),
+        lambda d: d.update(exit_code=-1), lambda d: d.update(exit_code=256), lambda d: d.update(oom_kills="1"),
+        lambda d: d.update(operations=["1" * 64] * 10001),
         lambda d: d.update(empty, end="exited", exit_code=None),
         lambda d: d.update(empty, end="out_of_memory", oom_kills=0)],
     "edit-1": [

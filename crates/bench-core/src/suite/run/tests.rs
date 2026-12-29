@@ -175,6 +175,19 @@ fn a_report_has_to_be_consistent() {
         };
         assert_eq!(refused(endless, Some(&left)), expected);
     }
+    let id = "a".repeat(64);
+    for (requests, code, expected) in [
+        (MAX_OPERATIONS, 255, None),
+        (MAX_OPERATIONS + 1, 0, wrong.clone()),
+        (0, 256, wrong.clone()),
+    ] {
+        let extreme = Report {
+            operations: vec![id.clone().try_into().unwrap(); requests],
+            exit_code: Some(code),
+            ..report(0)
+        };
+        assert_eq!(refused(extreme, Some(&left)), expected);
+    }
     // Without this evidence, somebody else could have ended the worker.
     for end in [End::Exited, End::OutOfMemory] {
         let guess = Report { end, ..report(0) };

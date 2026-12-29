@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Requests for inference in one trial, so that its record always fits.
+pub const MAX_OPERATIONS: usize = 10_000;
+
 /// What one trial may use. The same for every trial of a run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -306,7 +309,9 @@ impl Run {
             _ => true,
         };
         let numbers = [report.duration_ms, report.exit_code, report.oom_kills];
-        let safe = numbers.iter().flatten().all(|n| *n <= strict::SAFE);
+        let safe = numbers.iter().flatten().all(|n| *n <= strict::SAFE)
+            && report.exit_code.is_none_or(|code| code <= 255)
+            && report.operations.len() <= MAX_OPERATIONS;
         let complete = collected == left.is_some() && (!collected || report.answer.is_some());
         if !(founded && safe && complete) {
             return Err(Refusal::Format("report"));

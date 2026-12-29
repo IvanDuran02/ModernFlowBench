@@ -6,7 +6,7 @@ use super::{
     files::{entries, path},
     wire::ARGUMENT,
 };
-use crate::suite::write;
+use crate::{broker::boot_ms, suite::write};
 use modernflowbench_core::{
     inventory::digest,
     suite::{Limits, Proof, Start, Tree},
@@ -78,6 +78,8 @@ pub(super) trait Room {
 
 pub(super) struct Stopped {
     pub proof: Proof,
+    /// When nothing ran any more, in milliseconds since the computer started.
+    pub at: i64,
     /// Status of the worker, if it ended on its own.
     pub exit_code: Option<u64>,
     /// How often the kernel killed something in it for lack of memory.
@@ -474,6 +476,7 @@ impl Room for Unit {
         if !self.group.end(end) {
             return Err(stuck());
         }
+        let at = boot_ms();
         // The service manager has seen it as well when this ends.
         while self.client.0.try_wait()?.is_none() {
             if Instant::now() >= end {
@@ -486,6 +489,7 @@ impl Room for Unit {
         let seen = events.ok().and_then(|text| count(&text, "oom_kill"));
         Ok(Stopped {
             proof: Proof::Emptied,
+            at,
             exit_code,
             oom_kills: reported.or(seen),
             project,

@@ -387,12 +387,24 @@ impl Broker {
         s.store.validate_lease(lease, s.now())
     }
 
+    /// Fails if this broker has never issued the lease.
     pub fn revoke(&self, lease: &Lease) -> Result<()> {
         self.state()?.store.revoke(Some(lease.id))
     }
     /// The only send path. Commit the full intent before the fake service
     /// observes a request. Never retry the send from a receipt or on resume.
     pub fn infer(&self, lease: &Lease, request: Request, response: Simulated) -> Result<Charge> {
+        self.infer_while(lease, request, response, &|| true)
+    }
+    /// The same for a controller with limits of its own. They are checked after
+    /// everything that can take time, right before the request is sent.
+    pub(crate) fn infer_while(
+        &self,
+        lease: &Lease,
+        request: Request,
+        response: Simulated,
+        allowed: &dyn Fn() -> bool,
+    ) -> Result<Charge> {
         let mut s = self.state()?;
         if Some(lease.login) != s.login {
             return Err(Error::Revoked);
@@ -408,7 +420,8 @@ impl Broker {
         if let Some(now) = s.after_commit.take() {
             s.time = Some(now);
         }
-        if let Err(error) = s.check(lease.terms, request.request_cap) {
+        let valid = s.check(lease.terms, request.request_cap);
+        if let Err(error) = valid.and_then(|()| allowed().then_some(()).ok_or(Error::Expired)) {
             s.store.record(Receipt {
                 operation: op,
                 route: request.scope.route,

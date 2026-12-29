@@ -213,9 +213,11 @@ impl Room for FakeRoom {
             check();
         }
         self.worker.take().unwrap().join().expect("worker");
+        let at = boot_ms();
         let (exit_code, oom_kills) = *self.fake.0.exit.lock().unwrap();
         Ok(Stopped {
             proof: Proof::Emptied,
+            at,
             exit_code,
             oom_kills,
             project: File::open(&self.project)?,
@@ -765,7 +767,10 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
         let mut runner = fake.create(&plan).unwrap();
         let account = Account::new(1 << 40, 1 << 40);
         let turn = runner.turn().unwrap().unwrap();
-        let mut script = |_: &str| (demand(), "text".into());
+        let mut script = |_: &str| {
+            sleep(Duration::from_millis(100));
+            (demand(), "text".into())
+        };
         let inference = account.inference(&turn, &mut script);
         let began = Instant::now();
         let trial = runner.run(turn, inference.ok(), &never()).unwrap();
@@ -796,6 +801,101 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
         cancel.store(false, Ordering::Relaxed);
     }
     assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+}
+
+/// Somebody else can use a journal for longer than a trial may take.
+#[test]
+fn nothing_is_sent_while_a_journal_is_busy() {
+    let plan = hasty();
+    let check = &|broker: bool| {
+        let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
+        let mut runner = fake.create(&plan).unwrap();
+        let account = Account::new(1, 1);
+        let turn = runner.turn().unwrap().unwrap();
+        let journal = if broker {
+            account.scratch.0.join("runner.sqlite3")
+        } else {
+            fake.dir().join("run.sqlite3")
+        };
+        let mut script = |_: &str| {
+            let other = Connection::open(&journal).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            spawn(move || {
+                sleep(Duration::from_millis(1200));
+                drop(other);
+            });
+            (demand(), "text".to_owned())
+        };
+        let inference = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        assert_eq!(trial.report().end, End::Timeout);
+        assert_eq!(trial.report().operations.len(), 1);
+        assert_eq!(account.broker.calls(), Ok(0));
+        // Nobody has to reconcile it.
+        account
+            .lease(Scope {
+                attempt: id(1),
+                ..trial_scope(&runner)
+            })
+            .unwrap();
+    };
+    std::thread::scope(|scope| {
+        for broker in [true, false] {
+            scope.spawn(move || check(broker));
+        }
+    });
+}
+fn trial_scope(runner: &Runner<'_>) -> Scope {
+    let turn = runner.turn().unwrap().unwrap();
+    turn.scope(id(1), route(Billing::Subscription))
+}
+
+/// The files count as they are when nothing can change them any more.
+#[test]
+fn changes_after_the_deadline_do_not_count() {
+    let plan = hasty();
+    for (late, end) in [(false, End::Collected), (true, End::Interrupted)] {
+        let fake = Fake::new(|inside, _| inside.answer());
+        *fake.0.stopping.lock().unwrap() = Some(Box::new(move || {
+            if late {
+                sleep(Duration::from_millis(1100));
+            }
+        }));
+        let trial = run_next(&mut fake.create(&plan).unwrap()).unwrap();
+        let report = trial.report();
+        assert_eq!(report.end, end);
+        assert!(report.answer.is_some() && report.duration_ms.unwrap() < 1000);
+        assert_eq!(trial.edit().is_some(), !late);
+    }
+}
+
+/// Only a process of its own can run out of handles without disturbing others.
+#[test]
+fn a_worker_is_not_blamed_if_its_files_cannot_be_read() {
+    const CHILD: &str = "MFB_TEST_HANDLES";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let name = "trial::tests::a_worker_is_not_blamed_if_its_files_cannot_be_read";
+        crate::suite::tests::ran_one_test(child.args(["--exact", name]).env(CHILD, "1"));
+        return;
+    }
+    let plan = locked();
+    let fake = Fake::new(|inside, _| {
+        let folder = inside.project.join("d/".repeat(55));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("file"), "text").unwrap();
+        inside.answer();
+    });
+    let mut runner = fake.create(&plan).unwrap();
+    let limit = |current| rustix::process::Rlimit {
+        current: Some(current),
+        maximum: rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum,
+    };
+    for (handles, end) in [(48, End::Interrupted), (256, End::Collected)] {
+        rustix::process::setrlimit(rustix::process::Resource::Nofile, limit(handles)).unwrap();
+        let trial = run_next(&mut runner).unwrap();
+        assert_eq!(trial.report().end, end, "{:?}", trial.report().detail);
+    }
 }
 
 /// The time of a trial can end while a request is prepared.
@@ -836,11 +936,71 @@ fn an_approval_that_does_not_end_is_reported() {
         BEGIN SELECT RAISE(ABORT,'broken'); END";
     journal.execute(broken, []).unwrap();
     let failed = runner.run(turn, Some(inference), &never()).err();
-    assert_eq!(failed, Some(Error::Unrevoked));
+    assert_eq!(failed, Some(Error::Unrevoked(None)));
     // The trial itself went well.
     let receipt = &runner.receipts().unwrap()[0];
     assert_eq!(runner.trial(receipt).unwrap().report().end, End::Collected);
     assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+
+    // The same goes for a worker that never started.
+    let approve = |turn: &Turn| {
+        let account = Account::new(1, 1);
+        let lease = account.lease(turn.scope(id(1), route(Billing::Subscription)));
+        (account, lease.unwrap())
+    };
+    let turn = runner.turn().unwrap().unwrap();
+    let (account, lease) = approve(&turn);
+    let journal = Connection::open(account.scratch.0.join("runner.sqlite3")).unwrap();
+    journal.execute(broken, []).unwrap();
+    let broker = &account.broker;
+    let script = &mut unused;
+    let inference = Inference {
+        broker,
+        lease,
+        request_cap: 1,
+        script,
+    };
+    let failed = runner.run(turn, Some(inference), &AtomicBool::new(true));
+    assert_eq!(failed.err(), Some(Error::Unrevoked(None)));
+    let receipt = &runner.receipts().unwrap()[1];
+    assert_eq!(runner.trial(receipt).unwrap().report().end, End::NotStarted);
+
+    // Another broker cannot end it, and has never approved it.
+    let turn = runner.turn().unwrap().unwrap();
+    let (account, lease) = approve(&turn);
+    let (another, _) = approve(&turn);
+    let broker = &another.broker;
+    let inference = Inference {
+        broker,
+        lease,
+        request_cap: 1,
+        script,
+    };
+    let failed = runner.run(turn, Some(inference), &never()).err();
+    let scope = Some(Box::new(Error::Scope));
+    assert_eq!(failed, Some(Error::Unrevoked(scope)));
+    assert_eq!(runner.receipts().unwrap().len(), 2);
+    drop(account);
+}
+
+/// An approval that has ended is noticed before a place is used up.
+#[test]
+fn an_approval_has_to_be_valid_at_the_start() {
+    let plan = locked();
+    let fake = Fake::new(|_, _| ());
+    let mut runner = fake.create(&plan).unwrap();
+    let account = Account::new(1, 1);
+    let mut script = unused;
+    // One that nobody uses ends as well, so there is enough for the next.
+    let turn = runner.turn().unwrap().unwrap();
+    drop(account.inference(&turn, &mut script).unwrap());
+    let turn = runner.turn().unwrap().unwrap();
+    let inference = account.inference(&turn, &mut script).unwrap();
+    account.broker.sign_out().unwrap();
+    let refused = runner.run(turn, Some(inference), &never()).err();
+    assert_eq!(refused, Some(Error::Scope));
+    assert_eq!(fake.events(), Vec::<String>::new());
+    assert!(runner.receipts().unwrap().is_empty());
 }
 
 /// Another run can have the same plan, worker and limits.
@@ -854,6 +1014,10 @@ fn a_journal_belongs_to_one_run() {
     let host = Box::new(theirs.clone());
     let limits = setup().limits;
     drop(Runner::create_on(host, &theirs.dir(), &plan, stamp, WORKER, limits).unwrap());
+    // A turn belongs to one of them as well.
+    let foreign = theirs.open(&plan).unwrap().turn().unwrap().unwrap();
+    let refused = runner.run(foreign, None, &never()).err();
+    assert_eq!(refused, Some(Error::Stale));
     let turn = runner.turn().unwrap().unwrap();
     let [from, to] = [&theirs, &ours].map(|fake| fake.dir().join("run.sqlite3"));
     fs::copy(from, to).unwrap();
@@ -1013,14 +1177,15 @@ fn inference_needs_approval_for_exactly_this_attempt() {
     });
     let mut runner = fake.create(&plan).unwrap();
     let account = Account::new(2, 2);
-    // The approval has ended before the sandbox stops.
+    // Nothing that can take time happens before the sandbox stops.
     let ledger = account.scratch.0.join("runner.sqlite3");
-    *fake.0.stopping.lock().unwrap() = Some(Box::new(move || {
+    let active = move || {
         let ledger = Connection::open(&ledger).unwrap();
         let active = "SELECT count(*) FROM lease WHERE revoked=0";
-        let active = ledger.query_row(active, [], |row| row.get::<_, i64>(0));
-        assert_eq!(active, Ok(0));
-    }));
+        ledger.query_row(active, [], |row| row.get::<_, i64>(0))
+    };
+    let during = active.clone();
+    *fake.0.stopping.lock().unwrap() = Some(Box::new(move || assert_eq!(during(), Ok(1))));
     let mut calls = 0;
     let mut script = |input: &str| {
         calls += 1;
@@ -1032,6 +1197,8 @@ fn inference_needs_approval_for_exactly_this_attempt() {
     assert_eq!(trial.report().end, End::Collected);
     assert_eq!(trial.report().operations.len(), 2);
     assert_eq!(account.broker.calls(), Ok(2));
+    assert_eq!(active(), Ok(0));
+    *fake.0.stopping.lock().unwrap() = None;
 
     // Approval of anything else does not count, and it ends anyway.
     let turns = [(); 5].map(|()| runner.turn().unwrap().unwrap());
@@ -1199,9 +1366,60 @@ fn a_request_that_was_never_sent_is_settled() {
     let trial = runner.run(turn, Some(inference), &never()).unwrap();
     let report = trial.report();
     let ended = (report.end, report.detail.as_deref());
-    assert_eq!(ended, (End::Refused, Some("Expired")));
+    assert_eq!(ended, (End::Interrupted, Some("Expired")));
     assert_eq!(report.operations.len(), 1);
     assert_eq!(account.broker.calls(), Ok(0));
+}
+
+/// Neither the journal of the broker nor the approval is up to the worker.
+#[test]
+fn a_worker_is_not_blamed_for_the_broker() {
+    let plan = locked();
+    for (signed_out, detail) in [(false, "Storage"), (true, "Revoked")] {
+        let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
+        let mut runner = fake.create(&plan).unwrap();
+        let account = Account::new(1, 1);
+        let turn = runner.turn().unwrap().unwrap();
+        let mut script = |_: &str| {
+            if signed_out {
+                account.broker.sign_out().unwrap();
+            } else {
+                let ledger = account.scratch.0.join("runner.sqlite3");
+                let broken = "CREATE TRIGGER broken BEFORE INSERT ON dispatch
+                    BEGIN SELECT RAISE(ABORT,'broken'); END";
+                let ledger = Connection::open(ledger).unwrap();
+                ledger.execute(broken, []).unwrap();
+            }
+            (demand(), "text".to_owned())
+        };
+        let inference = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        let report = trial.report();
+        let ended = (report.end, report.detail.as_deref());
+        assert_eq!(ended, (End::Interrupted, Some(detail)));
+        assert_eq!(account.broker.calls(), Ok(0));
+    }
+}
+
+/// The record of a trial has to hold all of its requests.
+#[test]
+fn a_worker_cannot_ask_for_ever() {
+    let plan = locked();
+    let fake = Fake::new(|inside, _| {
+        let first = MOST_REQUESTS as u64 + 1;
+        let refused = (1..=first).find(|id| inside.ask(*id).is_none());
+        assert_eq!(refused, Some(first));
+    });
+    let mut runner = fake.create(&plan).unwrap();
+    let account = Account::new(1 << 40, 1 << 40);
+    let turn = runner.turn().unwrap().unwrap();
+    let mut script = |_: &str| (demand(), "text".into());
+    let inference = account.inference(&turn, &mut script).unwrap();
+    let trial = runner.run(turn, Some(inference), &never()).unwrap();
+    let report = trial.report();
+    let ended = (report.end, report.detail.as_deref());
+    assert_eq!(ended, (End::Refused, Some("too many requests")));
+    assert_eq!(report.operations.len(), MOST_REQUESTS);
 }
 
 fn unused(_: &str) -> (Simulated, String) {

@@ -213,10 +213,18 @@ impl Store {
     }
 
     pub(super) fn revoke(&mut self, id: Option<Id>) -> Result<()> {
+        let id = id.map(Id::hex);
         let tx = self.db.transaction_with_behavior(Immediate)?;
+        if id.is_some()
+            && !tx
+                .prepare("SELECT 1 FROM lease WHERE id=?")?
+                .exists([&id])?
+        {
+            return Err(Error::Denied);
+        }
         tx.execute(
             "UPDATE lease SET revoked=1 WHERE revoked=0 AND (?1 IS NULL OR id=?1)",
-            [id.map(Id::hex)],
+            [id],
         )?;
         release(&tx)?;
         tx.commit()?;

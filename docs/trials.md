@@ -9,12 +9,12 @@ This is a library for trusted Rust callers. No command starts a worker yet. Work
 ## One trial
 
 1. **Ask for a turn.** `Runner::turn` names the next place in the schedule and a random attempt. It allows nothing yet.
-2. **Approve inference.** `Turn::scope` describes what has to be approved in the broker. Without an approval the worker still runs, but its first request ends the trial.
+2. **Approve inference.** `Turn::scope` describes what has to be approved in the broker. Without an approval the worker still runs, but its first request ends the trial. An approval that has already ended is refused before anything starts.
 3. **Start.** `Runner::run` records the attempt, prepares the sandbox and copies the files of the arm into it. The worker does not run yet.
 4. **Launch.** The launch is recorded first. Then the worker gets its task. From here on, this place in the schedule is used up.
 5. **Talk.** The worker can ask for inference, one request after the other, until it gives an answer. Anything else ends the trial.
-6. **Stop.** The approval is revoked. Then the kernel kills every process of the sandbox at once, including those that left the session of the worker.
-7. **Capture.** Only a stopped sandbox gives access to its files. They are read completely or not at all, compared with the files that the arm started with, and recorded.
+6. **Stop.** The kernel kills every process of the sandbox at once, including those that left the session of the worker. This comes first, because the worker can change its files until then.
+7. **Capture.** Only a stopped sandbox gives access to its files. They are read completely or not at all, compared with the files that the arm started with, and recorded. At the end the approval is revoked.
 
 Every place is used once and in order. The code checks this, and so does the database. There are no retries.
 
@@ -38,10 +38,10 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | `exited` | The worker ended on its own without an answer. | `failed` |
 | `out_of_memory` | No answer, and the kernel killed something in the sandbox for lack of memory. The worker, the limit or other programs on this computer can be the reason. | `uncertain` |
 | `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow, or a worker that shut the connection down and went on. | `failed` |
-| `refused` | Inference without approval, beyond it or after it. Nothing is open at the provider. | `failed` |
+| `refused` | The worker asked for inference without an approval, for more than was approved, or more than 10,000 times. Nothing is open at the provider. | `failed` |
 | `timeout` | No answer before the deadline of the plan. It starts with the launch and includes the time that inference takes. A worker that only closes its output ends here too. | `failed` |
-| `unsettled` | A request may have used allowance, and no receipt came back. [Reconcile it](broker.md) before the allowance is free again. | `uncertain` |
-| `interrupted` | The coordinator was lost after the launch or could not write its journal, something outside ended the sandbox, or the provider returned a text that the protocol cannot carry. The worker is not to blame, and its files do not count. | `uncertain` |
+| `unsettled` | A request may have used allowance, and no receipt came back, also if the time was over by then. [Reconcile it](broker.md) before the allowance is free again. | `uncertain` |
+| `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The approval ended early, the broker failed before it sent a request, or the provider returned a text that the protocol cannot carry. | `uncertain` |
 | `cancelled` | Somebody cancelled it after the launch. | `cancelled` |
 | `not_started` | The worker never got its task. The place stays free, and the next turn gets it. | `cancelled` |
 
@@ -83,7 +83,7 @@ Everything from the worker is untrusted, and so is every file that it leaves. Al
 
 A scope names one attempt, one plan, one route and what leaves the computer. The data is the same for all attempts of a plan, because the broker binds each plan to one. It covers every prompt and every file of the plan and the program that reads them. With another worker it has to be decided again.
 
-`Runner::run` refuses a lease for anything else, and a route that is billed per use, because a plan cannot limit money yet. The lease ends with the trial, also if the trial fails. The broker checks every request on its own and keeps what was used.
+`Runner::run` refuses a lease for anything else, and a route that is billed per use, because a plan cannot limit money yet. The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
 
 ## When something is refused
 
@@ -97,9 +97,9 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 | `Space` | Free at least 128 MiB where the run is stored. |
 | `Sandbox` | The sandbox failed before the launch, so the place is still free. A text with `needs` names what is [missing](#requirements). `needs a user session` means that the service manager of the user does not answer. Log in as that user, or run `loginctl enable-linger`. `did not start` can mean that user namespaces are forbidden, or that the memory limit is too low. |
 | `Stuck` | Look at the named service with `systemctl --user status`. End it, then open the run again. |
-| `Unrevoked` | The trial is recorded, but the broker could not end its approval. Check the folder and disk of the broker. Until this works or the approval expires, its allowance is not free. |
-| `Stale` | Another attempt took this place. Ask for a new turn. |
-| `Scope` | The approval belongs to another attempt, plan or worker, or the route costs money. Approve the scope of this turn. |
+| `Unrevoked` | The broker could not end the approval, or has never issued it. Check that it is the right broker, and check its folder and disk. Until this works or the approval expires, its allowance is not free. The trial is recorded, unless this contains another error. |
+| `Stale` | Another attempt took this place, or the turn belongs to another run. Ask for a new turn. |
+| `Scope` | The approval belongs to another attempt, plan, worker or broker, has ended or is paused, or the route costs money. Approve the scope of this turn. |
 
 ## Private formats
 
@@ -117,7 +117,7 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 | | `duration_ms` | From the launch to the end of the conversation, in milliseconds. `null` if nobody measured it. |
 | | `exit_code` | Status of the worker, 0 to 255. After a signal it is 128 and the number of the signal. `null` if the worker did not end on its own. |
 | | `oom_kills` | How many processes of the sandbox the kernel killed for lack of memory. `null` if nobody counted them. |
-| | `operations` | Requests, in order. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |
+| | `operations` | Requests, in order, at most 10,000. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |
 | | `answer_digest`, `edit_digest` | The bytes of the answer and the `edit-1` document. `null` if there is none. |
 | | `proof` | Why nothing runs any more. `emptied` if the control group was killed and is empty or gone, `absent` if the service manager does not know the service, `restarted` if the computer has started again since. |
 | | `protected`, `managed` | Changed paths of each kind. |

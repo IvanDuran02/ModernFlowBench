@@ -19,8 +19,15 @@ const MAX_ENTRIES: usize = 50_000;
 /// Paths of a tree cannot be deeper.
 const MAX_DEPTH: usize = 65;
 
-/// Why the files are not an edit. The text is for people.
-type Problem = String;
+/// Why there is no edit. The text is for people.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Problem {
+    /// The worker left something that is not allowed.
+    Rule(String),
+    /// This computer could not read it. The worker is not to blame.
+    Host(String),
+}
+use Problem::{Host, Rule};
 
 /// A path that leads to an open file or folder, whatever its name is now.
 pub(super) fn path(file: &File) -> PathBuf {
@@ -56,7 +63,7 @@ pub(super) fn read(root: &File, start: &Tree) -> Result<Tree, Problem> {
     let mut free = entries(start) + MAX_ENTRIES;
     let (mut files, mut bytes) = (BTreeMap::new(), 0);
     let mut open = |handle: File, path: String| {
-        let names = names(&handle, &mut free).map_err(|e| format!("{path}: {e}"))?;
+        let names = names(&handle, &path, &mut free)?;
         let folder = Folder {
             handle,
             path,
@@ -65,7 +72,7 @@ pub(super) fn read(root: &File, start: &Tree) -> Result<Tree, Problem> {
         Ok::<_, Problem>(folder)
     };
     let top = root.metadata().and_then(|meta| readable(root, &meta));
-    let top = top.map_err(|error| error.to_string())?;
+    let top = top.map_err(|error| Host(error.to_string()))?;
     let mut folders = vec![open(top, String::new())?];
     while let Some(folder) = folders.last_mut() {
         let Some(name) = folder.names.pop() else {
@@ -74,10 +81,10 @@ pub(super) fn read(root: &File, start: &Tree) -> Result<Tree, Problem> {
         };
         let Ok(text) = name.to_str() else {
             let folder = &folder.path;
-            return Err(format!("{folder}: a name is not UTF-8"));
+            return Err(Rule(format!("{folder}: a name is not UTF-8")));
         };
         let place = format!("{}{text}", folder.path);
-        let failed = |error: io::Error| format!("{place}: {error}");
+        let failed = |error: io::Error| Host(format!("{place}: {error}"));
         // Look at it without opening it. A FIFO would wait for ever.
         let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let inside = ResolveFlags::BENEATH | ResolveFlags::NO_XDEV;
@@ -85,16 +92,16 @@ pub(super) fn read(root: &File, start: &Tree) -> Result<Tree, Problem> {
         let handle = File::from(handle.map_err(|error| failed(error.into()))?);
         let meta = handle.metadata().map_err(failed)?;
         if meta.uid() != owner {
-            return Err(format!("{place}: belongs to another user"));
+            return Err(Rule(format!("{place}: belongs to another user")));
         }
         let (kind, mode) = (meta.file_type(), meta.mode());
         if !kind.is_dir() && !kind.is_file() {
-            return Err(format!("{place}: neither a file nor a folder"));
+            return Err(Rule(format!("{place}: neither a file nor a folder")));
         }
         let file = readable(&handle, &meta).map_err(failed)?;
         if kind.is_dir() {
             if folders.len() >= MAX_DEPTH {
-                return Err(format!("{place}: nested too deeply"));
+                return Err(Rule(format!("{place}: nested too deeply")));
             }
             folders.push(open(file, format!("{place}/"))?);
             continue;
@@ -104,14 +111,14 @@ pub(super) fn read(root: &File, start: &Tree) -> Result<Tree, Problem> {
             .unwrap_or(usize::MAX)
             .min(MAX_FILE + 1);
         if meta.len() > MAX_FILE as u64 || bytes > MAX_BYTES || files.len() >= MAX_FILES {
-            return Err(format!("{place}: too many files or bytes"));
+            return Err(Rule(format!("{place}: too many files or bytes")));
         }
         let mut contents = Vec::new();
         let read = file.take(MAX_FILE as u64).read_to_end(&mut contents);
         read.map_err(failed)?;
         files.insert(place, suite::File::new(mode & 0o100 != 0, &contents));
     }
-    Tree::new(files).map_err(|refusal| format!("{refusal:?}"))
+    Tree::new(files).map_err(|refusal| Rule(format!("{refusal:?}")))
 }
 
 /// Open what a handle leads to, even if the worker has taken away its own
@@ -125,15 +132,16 @@ fn readable(handle: &File, meta: &Metadata) -> io::Result<File> {
     File::open(path(handle))
 }
 
-fn names(folder: &File, free: &mut usize) -> Result<Vec<CString>, Problem> {
+fn names(folder: &File, place: &str, free: &mut usize) -> Result<Vec<CString>, Problem> {
     let mut found = Vec::new();
-    for entry in Dir::read_from(folder).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
+    let failed = |error| Host(format!("{place}: {error}"));
+    for entry in Dir::read_from(folder).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
         if [c".", c".."].contains(&entry.file_name()) {
             continue;
         }
-        let left = free.checked_sub(1).ok_or("too many files and folders")?;
-        *free = left;
+        let left = free.checked_sub(1);
+        *free = left.ok_or_else(|| Rule(format!("{place}: too many files and folders")))?;
         found.push(entry.file_name().to_owned());
     }
     Ok(found)
@@ -260,7 +268,10 @@ mod tests {
         ];
         for (n, (change, problem)) in table.into_iter().enumerate() {
             let found = start(change).1.unwrap_err();
-            assert!(found.contains(problem), "{n}: {found}");
+            assert!(
+                matches!(&found, Rule(text) if text.contains(problem)),
+                "{n}: {found:?}"
+            );
         }
     }
 }

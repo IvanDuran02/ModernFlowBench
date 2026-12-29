@@ -340,6 +340,46 @@ fn pressure_has_memory_across_controllers() {
 }
 
 #[test]
+fn a_small_jobs_quota_can_pause_a_large_disk() {
+    use Pressure::{Normal, Pause, SuppressDiagnostics};
+    let dir = setup();
+    let a = open(&dir.0);
+    let b = open(&dir.0);
+    let c = claim(&dir.0, 1, 10);
+    let next = claim(&dir.0, 2, 1);
+    a.reserve(&c).unwrap();
+    assert_eq!(a.report_scratch(c.attempt, 0, 0), Err(Invalid));
+    waiting(&a, c.attempt);
+    assert_eq!(b.report_scratch(c.attempt, 0, 0), Err(Ownership));
+    for (usage, level) in [
+        (7, Normal),
+        (8, SuppressDiagnostics),
+        (9, Pause),
+        (8, Pause),
+        (7, SuppressDiagnostics),
+        (6, Normal),
+    ] {
+        assert_eq!(
+            a.report_scratch(c.attempt, usage, 0).unwrap(),
+            [level, Normal]
+        );
+        assert_eq!(b.pressure().unwrap()[3].1, level);
+        if level == Pause {
+            assert_eq!(b.reserve(&next), Err(Paused(ScratchBytes, usage - 7)));
+        }
+    }
+    a.report_scratch(c.attempt, 0, 10).unwrap();
+    assert_eq!(b.reserve(&next), Err(Paused(Files, 3)));
+    b.reserve(&memory_job(&dir.0, 3)).unwrap();
+    a.start(c.attempt).unwrap();
+    drop(a);
+    let observer = open(&dir.0);
+    assert_eq!(observer.reserve(&next), Err(Paused(Files, 3)));
+    group(&dir.0, "one/cgroup.events", "populated 0");
+    assert_eq!(observer.reserve(&next).unwrap()[4].1, Normal);
+}
+
+#[test]
 fn only_the_owner_can_extend_or_return_a_live_claim() {
     let dir = setup();
     let a = open(&dir.0);
@@ -684,7 +724,7 @@ fn journal_rules_and_version_are_checked() {
     }
     db.execute_batch("PRAGMA user_version=1").unwrap();
     assert_eq!(a.order(), Err(Version));
-    db.execute_batch("PRAGMA user_version=2; DROP TRIGGER proof")
+    db.execute_batch("PRAGMA user_version=3; DROP TRIGGER proof")
         .unwrap();
     assert_eq!(a.order(), Err(Version));
 }
@@ -779,6 +819,9 @@ fn child_process() {
     if task != "unstarted" {
         waiting(&a, c.attempt);
         a.start(c.attempt).unwrap();
+        if task == "scratch" {
+            a.report_scratch(c.attempt, 1, 0).unwrap();
+        }
         a.renew(c.attempt, 200).unwrap();
         if task != "restarted" {
             group(&dir, "one/cgroup.events", "populated 0");
@@ -886,7 +929,16 @@ fn processes_share_the_last_slots_and_keep_a_killed_winners_claim() {
 
 fn state(db: &Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
     [
-        "pool", "policy", "pressure", "lease", "term", "start", "release", "lost", "ready",
+        "pool",
+        "policy",
+        "pressure",
+        "lease",
+        "term",
+        "start",
+        "release",
+        "lost",
+        "ready",
+        "scratch_pressure",
     ]
     .map(|table| {
         let mut q = db
@@ -909,6 +961,7 @@ fn sigkill_around_each_commit_recovers_twice() {
         "link",
         "reserve",
         "prepare",
+        "scratch",
         "start",
         "renew",
         "release",
@@ -953,7 +1006,11 @@ fn sigkill_around_each_commit_recovers_twice() {
                 })
                 .unwrap()
             };
-            let held = matches!(step, "start" | "renew");
+            let held = matches!(step, "start" | "renew" | "scratch");
+            if step == "scratch" {
+                assert_eq!(count("scratch_pressure"), 2 * usize::from(after));
+                assert_eq!(second.pressure().unwrap()[3].1 == Pressure::Pause, after);
+            }
             if step == "prepare" {
                 assert_eq!(count("start"), usize::from(after));
             }

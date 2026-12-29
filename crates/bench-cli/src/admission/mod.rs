@@ -94,6 +94,7 @@ fn point(_step: &str, _after: bool) {
 fn install(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("v1.sql"))?;
     db.execute_batch(include_str!("v2.sql"))?;
+    db.execute_batch(include_str!("v3.sql"))?;
     for table in [
         "pool", "policy", "lease", "term", "start", "ready", "release", "lost",
     ] {
@@ -196,7 +197,7 @@ fn connect(dir: &Path, computer: &Computer) -> Result<(Connection, String)> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let reference = Connection::open_in_memory()?;
     install(&reference)?;
-    if version != 2 || storage::schema(&db)? != storage::schema(&reference)? {
+    if version != 3 || storage::schema(&db)? != storage::schema(&reference)? {
         return Err(Error::Version);
     }
     let (machine, parent): (String, String) =
@@ -498,6 +499,46 @@ impl Controller {
         })
     }
 
+    /// Report trusted quota counters while staging or running a group.
+    /// This is a pressure signal only. It never increases available capacity.
+    pub fn report_scratch(&self, attempt: Id, bytes: u64, files: u64) -> Result<[Pressure; 2]> {
+        let mut db = self.db()?;
+        let tx = self.begin(&mut db)?;
+        let (_, job, limits) = self.owned(&tx, attempt)?;
+        if job.is_none() || limits.scratch_bytes == 0 {
+            return Err(Error::Invalid);
+        }
+        let mut levels = [Pressure::Normal; 2];
+        for (index, (used, cap)) in [(bytes, limits.scratch_bytes), (files, limits.files)]
+            .into_iter()
+            .enumerate()
+        {
+            let resource = index + 3;
+            let old: u8 = tx
+                .query_row(
+                    "SELECT level FROM scratch_pressure WHERE attempt=? AND resource=?",
+                    (attempt.0, resource),
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let level = pressure_level(used, cap, old);
+            let needed = if level == Pressure::Pause {
+                // Largest whole amount strictly below 80 percent.
+                used - ((u128::from(cap) * 80 - 1) / 100) as u64
+            } else {
+                0
+            };
+            tx.execute(
+                "INSERT INTO scratch_pressure VALUES(?,?,?,?)
+                 ON CONFLICT(attempt,resource) DO UPDATE SET level=excluded.level,needed=excluded.needed",
+                (attempt.0, resource, level as u8, needed))?;
+            levels[index] = level;
+        }
+        commit(tx, "scratch")?;
+        Ok(levels)
+    }
+
     pub fn pressure(&self) -> Result<Levels> {
         let mut db = self.db()?;
         let reading = self.measure(&db)?;
@@ -689,6 +730,17 @@ impl Controller {
     }
 }
 
+fn pressure_level(used: u64, cap: u64, old: u8) -> Pressure {
+    let at = |percent: u128| u128::from(used) * 100 >= u128::from(cap) * percent;
+    if at(90) || (old >= 2 && at(80)) {
+        Pressure::Pause
+    } else if at(80) || (old >= 1 && at(70)) {
+        Pressure::SuppressDiagnostics
+    } else {
+        Pressure::Normal
+    }
+}
+
 impl Reading {
     fn stale(&self, now: i64) -> bool {
         now < self.at || now - self.at > 1000
@@ -736,24 +788,41 @@ impl Reading {
             let credit = held[i] - outstanding[i];
             let supply = free.saturating_add(credit).min(self.total.fields()[i].1);
             let gone = cap.saturating_sub(supply.saturating_sub(margin));
-            let at = |percent: u128| u128::from(gone) * 100 >= u128::from(cap) * percent;
-            let level = if free < reserve || (old == 3 && free <= margin + cap / 10) {
+            let host = if free < reserve || (old == 3 && free <= margin + cap / 10) {
                 emergency.get_or_insert(Error::Emergency(pool, margin + cap / 10 + 1 - free));
                 Pressure::Emergency
-            } else if at(90) || (old >= 2 && at(80)) {
-                Pressure::Pause
-            } else if at(80) || (old >= 1 && at(70)) {
-                Pressure::SuppressDiagnostics
             } else {
-                Pressure::Normal
+                pressure_level(gone, cap, old)
             };
-            levels[i].1 = level;
-            if old != level as u8 || level != Pressure::Normal {
+            if old != host as u8 || host != Pressure::Normal {
                 tx.execute(
                     "UPDATE pressure SET level=?,revision=revision+1 WHERE resource=?",
-                    (level as u8, i),
+                    (host as u8, i),
                 )?;
             }
+            let mut level = host;
+            let mut needed = if host == Pressure::Pause {
+                margin + cap / 5 + 1 - supply
+            } else {
+                0
+            };
+            if matches!(pool, Pool::ScratchBytes | Pool::Files) {
+                let (worst, reclaim): (u8, u64) = tx.query_row(
+                    "SELECT coalesce(max(level),0),coalesce(sum(needed),0)
+                     FROM scratch_pressure JOIN active USING(attempt) WHERE resource=?",
+                    [i],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if worst > host as u8 {
+                    level = if worst == 2 {
+                        Pressure::Pause
+                    } else {
+                        Pressure::SuppressDiagnostics
+                    };
+                }
+                needed = needed.max(reclaim);
+            }
+            levels[i].1 = level;
             let demand = claim.unwrap_or_default().fields()[i].1;
             if demand == 0 || refusal.is_some() {
                 continue;
@@ -770,7 +839,7 @@ impl Reading {
                 .saturating_sub(supply);
             let short = ceiling.max(live);
             if !starting && level == Pressure::Pause {
-                refusal = Some(Error::Paused(pool, margin + cap / 5 + 1 - supply));
+                refusal = Some(Error::Paused(pool, needed));
             } else if short > 0 {
                 refusal = Some(Error::Short(pool, short));
             }

@@ -10,7 +10,7 @@ Use one user, one stable machine ID, one host cgroup v2 hierarchy, one parent gr
 2. Each controller calls `Controller::open(dir)`. This checks the journal and reconciles prior owners. Keep the handle alive. Serialize its calls and never pass it to a child.
 3. Call `reserve(&claim)` with a new attempt ID, positive CPU, memory and process limits, and a deadline in boot milliseconds including suspend. Use `broker::boot_ms()`. Allow at most 24 hours ahead. Give a scratch directory on the pool filesystem and positive byte and file limits. For no disk use, omit the path and set both to zero. Keep the path and its mount stable.
 4. Call `prepare(attempt, group)` with a unique absent or empty group strictly inside the parent. Only after success may the controller populate it. Never queue a launch that could still create a process after the owner exits. Its entire tree must stay there. Never nest active job groups, reuse their names, move their processes or repopulate an empty group. The job must wait for its task and exit on controller loss while waiting. Call `start(attempt)` before sending anything. It checks live capacity again. On failure, withhold the task and tear down the waiting job. Enforce the deadline independently.
-5. Check the returned pressure levels on reserve, prepare and start. Call `pressure()` for a fresh reading. Only the owner may `renew(attempt, later_deadline)` before expiry. The same 24-hour bound applies.
+5. Check the returned pressure levels on reserve, prepare and start. Call `pressure()` for fresh host values. During staging and execution, call `report_scratch(attempt, bytes, files)` with trusted quota counters for each disk job. Only the owner may `renew(attempt, later_deadline)` before expiry. The same 24-hour bound applies.
 6. After the job ends, close all handles, including handles to files in memory. Call `release(attempt)` even after expiry. An unused reservation can be returned directly. A committed attempt ID can never be reserved again.
 
 ## What fits
@@ -28,7 +28,9 @@ Outstanding means the claim less observed usage, with a floor of zero. For each 
 
 ## Pressure and recovery
 
-The [roadmap](roadmap/resources.md#enforcement-and-measurement) proposes per-attempt storage thresholds. For shared admission we apply those percentages to the share of each ceiling the computer can no longer supply. This leaves the last slot usable on a healthy computer. Add the same bounded usage credit before measuring lost capacity. Use raw free space for the emergency check and its recovery threshold. Subtract emergency space and growth from availability. Clamp the remainder to zero through the ceiling. The missing fraction of the ceiling determines the level.
+The [roadmap](roadmap/resources.md#enforcement-and-measurement) sets thresholds for each attempt. A report of at least 80% of its byte or file allowance suppresses diagnostics. At 90% the pool pauses new disk jobs. The pause ends below 80% and the warning below 70%. Controllers share the last reported level until a new observation or proven release. The library cannot observe unreported writes or enforce a quota. The backend must provide those observations and enforce hard limits.
+
+Separately, shared admission checks the share of each ceiling the computer can no longer supply. This leaves the last slot usable on a healthy computer. Add the same bounded usage credit before measuring lost capacity. Use raw free space for the emergency check and its recovery threshold. Subtract emergency space and growth from availability. Clamp the remainder to zero through the ceiling. The missing fraction of the ceiling determines the level.
 
 | Level | Enter | Leave |
 | --- | --- | --- |
@@ -36,7 +38,7 @@ The [roadmap](roadmap/resources.md#enforcement-and-measurement) proposes per-att
 | Pause | At least 90% missing | Below 80% |
 | Emergency | Availability below emergency space | Below 90% missing |
 
-A falling level can still leave a lower restriction in force. Pause blocks new claims needing that resource. Emergency blocks every reservation and start. Capacity refusals still commit pressure changes. `order()` reconciles and lists active attempts for possible cancellation. Fenced or expired attempts come first. Within each class the newest reservation comes first. This part kills nothing.
+A falling level can still leave a lower restriction in force. Pause blocks new claims needing that resource. Emergency blocks reserve, prepare and start. Capacity refusals still commit pressure changes. `order()` reconciles and lists active attempts for possible cancellation. Fenced or expired attempts come first. Within each class the newest reservation comes first. This part kills nothing.
 
 Each controller locks an anonymous file before publishing its name. Another controller that obtains the lock records permanent loss before inspecting jobs. A missing lock file alone proves nothing. Expiry alone frees nothing. Open, reserve and order repeat recovery. Only three proofs release claims.
 
@@ -66,12 +68,12 @@ These proofs cover the job under the caller contract. They do not show that pers
 | Running | Stop the entire group or restore visibility and retry release. |
 | Unmeasured(name) | Restore the named kernel value, host view or supported local storage. |
 | Short(pool, amount) | Wait for capacity or review the workload and ceiling. The amount is the deficit in pool units. |
-| Paused(pool, amount) | Restore this many units to leave pause. Recheck the full claim. |
+| Paused(pool, amount) | Check host headroom and each paused job. The amount is the larger of the host deficit and total units those jobs must shed. Report fresh counters and recheck the claim. |
 | Emergency(pool, amount) | Stop admissions. Restore this many units to leave emergency, reconcile and check for pause. |
 
-## Private format admission-pool-2
+## Private format admission-pool-3
 
-The [base schema](../crates/bench-cli/src/admission/v1.sql) and [second revision](../crates/bench-cli/src/admission/v2.sql) create `pool.sqlite3` with user version 2. The unpublished first revision lacks a safe preparation step. It cannot be resumed or upgraded in place. The supervisor locks its directory for life and abandons active work on resume. Sharing its journal would require a new lock model and a migration. This journal is separate. Keep it private. Unknown schemas and versions are refused.
+The [base schema](../crates/bench-cli/src/admission/v1.sql), [preparation step](../crates/bench-cli/src/admission/v2.sql) and [quota observations](../crates/bench-cli/src/admission/v3.sql) create `pool.sqlite3` with user version 3. The unpublished first revision lacks a safe preparation step. The second lacks quota observations. Neither can be resumed or upgraded in place. The supervisor locks its directory for life and abandons active work on resume. Sharing its journal would require a new lock model and a migration. This journal is separate. Keep it private. Unknown schemas and versions are refused.
 
 | Record | Fields and units |
 | --- | --- |
@@ -79,6 +81,7 @@ The [base schema](../crates/bench-cli/src/admission/v1.sql) and [second revision
 | policy | resource 0 CPU millicores, 1 RAM bytes, 2 task count, 3 scratch bytes, 4 inode count. ceiling, emergency and growth use that unit |
 | pressure | resource as above, level 0 normal, 1 suppress diagnostics, 2 pause, 3 emergency. revision counts transitions and repeated adverse readings |
 | lease | number in reservation order, attempt as 32 bytes, controller as SHA-256 hex of a random nonce, boot as SHA-256 hex of the boot UUID text. cpu, ram, processes, scratch and files use policy units in order |
+| scratch_pressure | attempt, resource 3 or 4, level 0 through 2 as above, needed bytes or files to leave pause |
 | term | attempt, deadline in boot milliseconds. The largest deadline applies |
 | start | attempt, unique job group path bound before allocation |
 | ready | attempt authorized once to receive its task |
@@ -86,7 +89,7 @@ The [base schema](../crates/bench-cli/src/admission/v1.sql) and [second revision
 | lost | controller identity |
 | controller-&lt;identity&gt; | 32 random bytes, locked while the controller lives |
 
-Only pressure changes in place. The active view excludes released attempts and adds the group, latest deadline and loss flag.
+Only pressure and scratch_pressure change in place. Each closed controller adds its own loss record on recovery. The active view excludes released attempts and adds the group, latest deadline and loss flag.
 
 ## Reproduce
 

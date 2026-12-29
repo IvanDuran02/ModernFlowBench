@@ -38,18 +38,23 @@ const FIELDS: [&str; 29] = [
 /// Whether an agent that loads this file gets nothing but text. This reads
 /// front matter line by line. Whatever it cannot follow counts as a setting.
 pub(super) fn only_text(text: &str) -> bool {
-    let text = text.trim_start_matches('\u{feff}').trim_start();
+    let text = text.trim_start_matches(blank);
     !runs_command(text) && describes(text)
+}
+
+/// Some programs also skip a byte order mark, wherever it is.
+fn blank(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
 }
 
 /// Agents replace these with the output of the command before anyone reads the
 /// file. In the middle of a word they mean nothing, as in `println!`.
 fn runs_command(text: &str) -> bool {
     let mut inline = text.match_indices("!`").map(|(at, _)| &text[..at]);
-    inline.any(|before| before.chars().next_back().is_none_or(char::is_whitespace))
+    inline.any(|before| before.chars().next_back().is_none_or(blank))
         || text
             .lines()
-            .any(|line| line.trim_start().starts_with("```!"))
+            .any(|line| line.trim_start_matches(blank).starts_with("```!"))
 }
 
 fn describes(text: &str) -> bool {
@@ -121,6 +126,10 @@ fn settings_are_told_apart_from_text() {
         "---\nname: a\nhooks:\n  PreToolUse: []\n---\n",
         "\n\n---\nhooks: {}\n---\n",
         "\u{feff}---\nhooks: {}\n---\n",
+        " \u{feff}---\nhooks: {}\n---\n",
+        "\u{feff}\n\u{feff} ---\nhooks: {}\n---\n",
+        "Today is\u{feff}!`date`.\n",
+        "Text\n\u{feff}```!\nnode --version\n```\n",
         "---\n\"hooks\": {}\n---\n",
         "---\n? hooks\n: {}\n---\n",
         "---\n{hooks: {}}\n---\n",

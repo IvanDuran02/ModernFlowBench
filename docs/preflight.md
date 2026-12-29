@@ -45,12 +45,12 @@ Only `version` is required. Supply all three positive integer limits together, e
 
 ## Private inventory format
 
-The [frozen inventory and manifest](../plan/m0/01-data.md#private-lifecycle) reference SHA-256 digests of compact JSON files. The manifest pins the inventory and the set of sidecar digests. The following local sidecars belong to producer `preflight_2`. They are sensitive, even with hashed paths.
+The [frozen inventory and manifest](../plan/m0/01-data.md#private-lifecycle) reference SHA-256 digests of compact JSON files. The manifest pins the inventory and the set of sidecar digests. The following local sidecars belong to producer `preflight_3`. They are sensitive, even with hashed paths. Producer `preflight_2` recognized fewer context files, so its context index can differ for the same source.
 
 | File | Meaning |
 | --- | --- |
 | `snapshot.json` | Map of relative UTF-8 path hashes to executable bit, space and SHA-256 of exact file contents. |
-| `exclusions.json`, `context.json` | Sorted path hashes of explicitly skipped entries and potential context sources. Presence never proves activation. |
+| `exclusions.json`, `context.json` | Sorted path hashes of explicitly skipped entries and potential context sources. The [shared filename rules](../crates/bench-core/src/context.rs) cover READMEs, known agent instruction files and agent directories. Presence never proves activation, and an unlisted file can still influence an agent. |
 | `discovery.json` | Version 2 selection and revision where applicable, effective limits, policy digest, scope, counts, bytes, sensitive findings, manifest roots and heuristic indicators. Each indicator has one example path hash in `indicator_examples`. Execution eligibility is always false. |
 
 Signals come from filenames and a few content markers. They can miss secrets, build systems and dependencies. A missing indicator cannot clear a project for sharing. Workspace, Make target, runtime pin, test, service and migration hints need human review. Resolving the dependency graph, provisioning protected CI, executing projects and implementing the [runner ledger design](roadmap/resources.md#runner-state) remain separate work.

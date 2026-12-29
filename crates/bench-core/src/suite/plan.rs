@@ -1,0 +1,519 @@
+//! Preflight tasks in the selected arms, drop incompatible ones from all arms,
+//! then lock the complete matrix.
+use super::{
+    Refusal, Result,
+    case::leak,
+    driver::{Call, Driver, Observation, Replay, Session},
+    freeze::{Entry, Suite, agree},
+    inventory::digest,
+    profile::{Components, Profile, Start},
+    records::{Id, Objects, Stamp, fetch, field},
+    strict::{self, SAFE},
+    tree::Tree,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_CELLS: u64 = 50_000;
+
+/// Effective settings. The defaults come from the frozen v1.0 configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub config_version: String,
+    pub profiles: Vec<Profile>,
+    pub repetitions: u64,
+    pub timeout_seconds: u64,
+    pub max_workers: u64,
+    pub max_spend_usd_micros: u64,
+    pub fail_on_new_regression: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            config_version: "1.0".into(),
+            profiles: vec![Profile::Bare, Profile::Ordinary, Profile::Current],
+            repetitions: 1,
+            timeout_seconds: 900,
+            max_workers: 1,
+            max_spend_usd_micros: 0,
+            fail_on_new_regression: false,
+        }
+    }
+}
+
+/// The requested agent. An unknown part stays `None` and is never guessed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    pub model_id: Option<Id>,
+    pub model_release: Option<Id>,
+    pub harness_id: Option<Id>,
+    pub harness_version: Option<Id>,
+    pub effort: Option<Id>,
+}
+
+impl Identity {
+    /// Reasons why two arms cannot be called matched: unknown components of
+    /// the setup and unknown parts of the agent.
+    fn unknown(&self, mut components: Vec<String>) -> Vec<String> {
+        let parts = [
+            ("model_id", &self.model_id),
+            ("model_release", &self.model_release),
+            ("harness_id", &self.harness_id),
+            ("harness_version", &self.harness_version),
+            ("effort", &self.effort),
+        ];
+        let missing = parts.iter().filter(|(_, part)| part.is_none());
+        components.extend(missing.map(|(name, _)| format!("expected.{name}")));
+        components
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub stamp: Stamp,
+    pub config: Config,
+    /// Decides the order of the schedule and nothing else.
+    pub seed: u64,
+    pub expected: Identity,
+    /// Accept a current arm without the material parts that are blocked. The
+    /// arm gets another name, so it is never reported as the full setup.
+    pub portable: bool,
+}
+
+impl Request {
+    fn check(&self) -> Result<BTreeSet<Profile>> {
+        let config = &self.config;
+        let profiles: BTreeSet<_> = config.profiles.iter().copied().collect();
+        let require = |ok: bool, field| ok.then_some(()).ok_or(Refusal::Config(field));
+        self.stamp.check()?;
+        require(config.config_version == "1.0", "config_version")?;
+        require(
+            profiles.len() == config.profiles.len()
+                && profiles.len() >= 2
+                && profiles.contains(&Profile::Ordinary),
+            "profiles",
+        )?;
+        require((1..=100).contains(&config.repetitions), "repetitions")?;
+        require(
+            (1..=86_400).contains(&config.timeout_seconds),
+            "timeout_seconds",
+        )?;
+        require((1..=64).contains(&config.max_workers), "max_workers")?;
+        require(self.seed <= SAFE, "seed")?;
+        // No provider can enforce a spending limit yet.
+        if config.max_spend_usd_micros > 0 {
+            return Err(Refusal::Unenforceable);
+        }
+        Ok(profiles)
+    }
+}
+
+/// One scheduled trial. The matrix holds every combination exactly once.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Cell {
+    pub task_id: String,
+    pub arm_id: String,
+    pub repetition: u64,
+}
+
+/// `order-1`. Each repetition visits every task once and keeps its arms next
+/// to each other. Arm order is reversed between neighboring tasks and rounds,
+/// so slow drift does not favor one arm.
+pub(super) fn order(seed: u64, tasks: &[&str], arms: &[&str], repetitions: u64) -> Vec<Cell> {
+    let key = |parts: Value| digest(&json!(["order-1", seed, parts]));
+    let mut lanes = arms.to_vec();
+    lanes.sort_by_key(|arm| key(json!(["arm", arm])));
+    let mut tasks = tasks.to_vec();
+    tasks.sort_by_key(|task| key(json!(["task", task])));
+    let mut cells = Vec::new();
+    for (round, repetition) in (1..=repetitions).enumerate() {
+        let mut visits: Vec<_> = tasks.iter().enumerate().collect();
+        visits.sort_by_key(|(_, task)| key(json!(["round", repetition, task])));
+        for (rank, task) in visits {
+            let mut lanes = lanes.clone();
+            let turns = (rank / 2 + round / 2) % lanes.len();
+            lanes.rotate_left(turns);
+            if (rank + round) % 2 == 1 {
+                lanes.reverse();
+            }
+            cells.extend(lanes.into_iter().map(|arm| Cell {
+                task_id: (*task).into(),
+                arm_id: arm.into(),
+                repetition,
+            }));
+        }
+    }
+    cells
+}
+
+/// A task that no arm will run, and the first arm that could not run it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Exclusion {
+    pub task_id: String,
+    /// `None` when the reason does not depend on one arm.
+    pub arm_id: Option<String>,
+    pub reason: &'static str,
+}
+
+struct Arm {
+    id: &'static str,
+    profile: Profile,
+    start: Start,
+}
+
+/// The selected arms in canonical order, each different from the baseline.
+fn select(
+    components: &Components,
+    tree: &Tree,
+    profiles: &BTreeSet<Profile>,
+    portable: bool,
+) -> Result<Vec<Arm>> {
+    let blocked = components.blocked();
+    let partial = profiles.contains(&Profile::Current) && !blocked.is_empty();
+    match (partial, portable) {
+        (true, false) => return Err(Refusal::Incomplete(blocked)),
+        (false, true) => return Err(Refusal::Config("portable")),
+        _ => (),
+    }
+    let baseline = components.start(tree, Profile::Ordinary)?;
+    let mut arms = Vec::new();
+    for profile in profiles.iter().copied() {
+        let start = components.start(tree, profile)?;
+        let id = match profile {
+            Profile::Bare => "bare",
+            Profile::Ordinary => "ordinary",
+            Profile::Current if partial => "portable_current",
+            Profile::Current => "current",
+        };
+        if profile != Profile::Ordinary && start == baseline {
+            return Err(Refusal::NoDifference(id));
+        }
+        arms.push(Arm { id, profile, start });
+    }
+    Ok(arms)
+}
+
+/// The first arm that cannot give a fair result for this task, and why.
+fn unfit<'a>(
+    entry: &Entry,
+    base: &Tree,
+    arms: &'a [Arm],
+    session: &mut Session<'_>,
+    seed: u64,
+) -> Result<Option<(&'a str, &'static str)>> {
+    let queries = entry.case.queries();
+    for arm in arms {
+        // Excluding a task needs proof as well: the same result twice.
+        let mut differs = |tree: &Tree, expected: &str| {
+            let seen = session.observe(base, tree, &queries, seed)?;
+            if seen.digest == expected {
+                return Ok(None);
+            }
+            let lost = seen.what == Observation::Lost;
+            if lost || session.observe(base, tree, &queries, seed)? != seen {
+                return Err(Refusal::Unverified(entry.case.task.to_string(), arm.id));
+            }
+            Ok(Some(seen.what))
+        };
+        let edited = entry.case.reference().apply(&arm.start.source)?;
+        let reason = match differs(&arm.start.source, &entry.noop)? {
+            Some(Observation::Broken) => "build_break",
+            Some(_) => "baseline_changed",
+            None if differs(&edited, &entry.reference)?.is_some() => "reference_rejected",
+            None => continue,
+        };
+        return Ok(Some((arm.id, reason)));
+    }
+    Ok(None)
+}
+
+/// Tasks and weights before and after exclusion, per stratum.
+fn coverage(entries: &[Entry], lost: &BTreeSet<&str>) -> Value {
+    let mut strata = BTreeMap::<&str, [u64; 4]>::new();
+    for case in entries.iter().map(|entry| &entry.case) {
+        let kept = u64::from(!lost.contains(&*case.task));
+        let row = strata.entry(&case.info.stratum).or_default();
+        let add = [1, kept, case.info.weight, kept * case.info.weight];
+        row.iter_mut().zip(add).for_each(|(sum, n)| *sum += n);
+    }
+    let rows = strata
+        .into_iter()
+        .map(|(stratum, [tasks, kept, weight, kept_weight])| {
+            json!({"stratum":stratum,"tasks":tasks,"kept_tasks":kept,"weight":weight,
+            "kept_weight":kept_weight})
+        });
+    rows.collect()
+}
+
+/// `locked-plan-1`. What a plan adds to its suite, and everything the driver
+/// saw during the preflight.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Index {
+    format: String,
+    suite_digest: String,
+    components: Value,
+    request: Request,
+    calls: Vec<Call>,
+}
+
+impl Suite {
+    /// Apply the profiles and keep the tasks that work in every arm. A person reviews
+    /// the draft and confirms its digest before anything can be scheduled.
+    pub fn propose(
+        &self,
+        components: &[u8],
+        request: Request,
+        driver: &mut dyn Driver,
+    ) -> Result<Draft> {
+        let identity = &self.env.identity;
+        let mut session = Session::new(driver, identity, vec![], Objects::default())?;
+        let profiles = request.check()?;
+        let components = Components::decode(components, &self.env.tree)?;
+        if let Some(path) = leak(&self.markers, components.home()) {
+            return Err(Refusal::Leak(path));
+        }
+        let arms = select(&components, &self.env.tree, &profiles, request.portable)?;
+        let (config, repetitions) = (&request.config, request.config.repetitions);
+        if (self.entries.len() * arms.len()) as u64 * repetitions > MAX_CELLS {
+            return Err(Refusal::Limit("cells"));
+        }
+
+        let mut excluded = Vec::new();
+        for entry in &self.entries {
+            let managed = |path: &str| components.managed(path, &profiles);
+            let found = if entry.case.edited().any(managed) {
+                Some((None, "managed_path"))
+            } else {
+                let found = unfit(entry, &self.env.tree, &arms, &mut session, self.seed)?;
+                found.map(|(arm, reason)| (Some(arm.to_owned()), reason))
+            };
+            excluded.extend(found.map(|(arm_id, reason)| Exclusion {
+                task_id: entry.case.task.to_string(),
+                arm_id,
+                reason,
+            }));
+        }
+        let lost: BTreeSet<_> = excluded.iter().map(|e| &*e.task_id).collect();
+        if lost.len() == self.entries.len() {
+            return Err(Refusal::NoContrast(excluded));
+        }
+        let cases = self.entries.iter().map(|entry| &entry.case);
+        let kept: Vec<_> = cases.filter(|case| !lost.contains(&*case.task)).collect();
+        let names: Vec<_> = kept.iter().map(|case| &*case.task).collect();
+        let lanes: Vec<_> = arms.iter().map(|arm| arm.id).collect();
+        let schedule = order(request.seed, &names, &lanes, repetitions);
+        let tasks = kept.iter().map(|case| {
+            json!({"task_id":case.task,"family_id":case.info.family_id,
+                "stratum":case.info.stratum,"episode_id":null,"step_index":null,
+                "weight":case.info.weight,"category":case.info.category,"origin":"authored"})
+        });
+
+        let Session {
+            calls, mut objects, ..
+        } = session;
+        let index = Index {
+            format: "locked-plan-1".into(),
+            suite_digest: self.digest().into(),
+            components: components.document.clone(),
+            request: request.clone(),
+            calls,
+        };
+        let policy = json!({"format":"plan-policy-1","approvals":[],"config":config,
+            "portable":request.portable,"order":"order-1","seed":request.seed,
+            "timeout":"equal_deadline","holdout":null,"max_retries":0,"resource":"synthetic",
+            "matched_blockers":request.expected.unknown(components.unknown()),
+            "index_digest":objects.keep(&json!(index))});
+        let preflight = json!({"format":"preflight-1","driver_digest":self.env.identity,
+            "seed":self.seed,"excluded":excluded,"coverage":coverage(&self.entries, &lost)});
+        let workflow = objects.keep(&json!({"format":"workflow-1","workflow":"solo"}));
+        let [policy_digest, preflight_digest] = [&policy, &preflight].map(|d| objects.keep(d));
+        let mut inputs = vec![
+            policy_digest.clone(),
+            field(&policy, "index_digest").into(),
+            preflight_digest.clone(),
+            workflow.clone(),
+        ];
+        let mut records = Vec::new();
+        let mut profiles = Vec::new();
+        for arm in &arms {
+            let document = components.describe(arm.id, arm.profile, &arm.start);
+            let digest = objects.keep(&document);
+            let (profile, treatment) = match arm.id {
+                "portable_current" => ("ablation", "other"),
+                standard => (standard, "none"),
+            };
+            records.push(
+                json!({"arm_id":arm.id,"profile":profile,"treatment":treatment,
+                "expected":request.expected,"profile_digest":digest,"workflow_digest":workflow,
+                "isolation":"synthetic"}),
+            );
+            profiles.push(document);
+            inputs.push(digest);
+        }
+        // Current is the question. Bare answers it only when current is absent.
+        let treatment = lanes.iter().rfind(|arm| **arm != "ordinary");
+        let plan = json!({"kind":"plan","plan_id":request.stamp.id("plan"),
+            "suite_id":self.env.stamp.id("suite"),"protocol":"1.0","reducer":"paired-1",
+            "design":"tasks","purpose":"pilot",
+            "primary":{"baseline":"ordinary","treatment":treatment},
+            "arms":records,"tasks":tasks.collect::<Vec<_>>(),"repetitions":repetitions,
+            "schedule":schedule,"budget":"deadline","cell_limit":1000 * config.timeout_seconds,
+            "global_usd_micros":0,"timeout_seconds":config.timeout_seconds,
+            "max_workers":config.max_workers,"max_retries":0,
+            "fail_on_new_regression":config.fail_on_new_regression,
+            "policy_digest":policy_digest,"preflight_digest":preflight_digest});
+        let inputs: Vec<_> = inputs.iter().map(String::as_str).collect();
+        let [primary, tasks] = ["primary", "tasks"].map(|field| plan[field].clone());
+        let digest = objects.record(&request.stamp, plan, &[self.digest()], &inputs);
+        objects.readable()?;
+        Ok(Draft {
+            review: json!({"plan_digest":digest,"suite_digest":self.digest(),
+                "stamp":request.stamp,"expected":request.expected,"primary":primary,
+                "tasks":tasks,"cells":schedule.len(),"policy":policy,"preflight":preflight,
+                "profiles":profiles,"rejected":self.rejected()}),
+            starts: arms.into_iter().map(|arm| (arm.id, arm.start)).collect(),
+            suite: self.clone(),
+            index,
+            excluded,
+            schedule,
+            objects,
+            digest,
+        })
+    }
+}
+
+/// A complete proposal. It cannot be scheduled before it is confirmed.
+pub struct Draft {
+    pub(super) suite: Suite,
+    index: Index,
+    starts: BTreeMap<&'static str, Start>,
+    excluded: Vec<Exclusion>,
+    schedule: Vec<Cell>,
+    review: Value,
+    pub(super) objects: Objects,
+    digest: String,
+}
+
+impl Draft {
+    #[must_use]
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    #[must_use]
+    pub fn suite_digest(&self) -> &str {
+        self.suite.digest()
+    }
+    /// What a person has to see before confirming the digest: the comparison,
+    /// the requested agent, settings, open questions, lost coverage and the
+    /// treatment of every component.
+    #[must_use]
+    pub fn review(&self) -> &Value {
+        &self.review
+    }
+    #[must_use]
+    pub fn excluded(&self) -> &[Exclusion] {
+        &self.excluded
+    }
+    /// `confirmed` is the digest that a person approved.
+    pub fn lock(self, confirmed: &str) -> Result<Locked> {
+        if confirmed == self.digest {
+            Ok(Locked { draft: self })
+        } else {
+            Err(Refusal::Mismatch)
+        }
+    }
+}
+
+/// A confirmed plan with every record behind it. Only this can be scheduled.
+pub struct Locked {
+    draft: Draft,
+}
+
+impl Locked {
+    #[must_use]
+    pub fn draft(&self) -> &Draft {
+        &self.draft
+    }
+    /// Every task × arm × repetition exactly once, in dispatch order.
+    #[must_use]
+    pub fn schedule(&self) -> &[Cell] {
+        &self.draft.schedule
+    }
+    #[must_use]
+    pub fn start(&self, arm: &str) -> Option<&Start> {
+        self.draft.starts.get(arm)
+    }
+    #[must_use]
+    pub fn prompt(&self, task: &str) -> Option<&str> {
+        let mut entries = self.draft.suite.entries.iter();
+        let entry = entries.find(|entry| *entry.case.task == *task)?;
+        Some(&entry.case.prompt)
+    }
+    /// Every record behind the plan and its suite, and everything `reopen` needs.
+    #[must_use]
+    pub fn objects(&self) -> Objects {
+        self.draft.suite.objects().clone().with(&self.draft.objects)
+    }
+
+    /// Build a plan again from stored objects. `confirmed` is trusted. The
+    /// objects are not, and neither is any conclusion recorded in them.
+    pub fn reopen(
+        confirmed: &str,
+        mut object: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Self> {
+        let plan = fetch(confirmed, &mut object)?;
+        let policy = fetch(field(&plan, "policy_digest"), &mut object)?;
+        let index = fetch(field(&policy, "index_digest"), &mut object)?;
+        let index: Index = strict::typed(&index, "plan")?;
+        if index.format != "locked-plan-1" {
+            return Err(Refusal::Format("plan"));
+        }
+        let suite = Suite::reopen(&index.suite_digest, &mut object)?;
+        let mut replay = Replay::load(&suite.env.identity, &index.calls, &mut object)?;
+        let stamp = index.request.stamp.clone();
+        let plan = index.propose(&suite, stamp, &mut replay)?.lock(confirmed)?;
+        plan.draft.objects.stored(&mut object)?;
+        Ok(plan)
+    }
+
+    /// Repeat every control and every preflight with another driver. Returns
+    /// a draft with the new evidence, which needs its own confirmation. `stamp`
+    /// names its records. A different decision about any case or task is
+    /// refused.
+    pub fn recheck(&self, stamp: Stamp, driver: &mut dyn Driver) -> Result<Draft> {
+        if stamp.namespace == self.draft.index.request.stamp.namespace {
+            return Err(Refusal::Config("namespace"));
+        }
+        let suite = self.draft.suite.recheck(stamp.clone(), driver)?;
+        let again = self.draft.index.propose(&suite, stamp, driver);
+        let excluded = match &again {
+            Ok(draft) => &draft.excluded,
+            Err(Refusal::NoContrast(excluded)) => excluded,
+            Err(_) => return again,
+        };
+        let decisions = |excluded: &[Exclusion]| {
+            let why = |e: &Exclusion| (e.arm_id.clone(), e.reason);
+            let rows = excluded.iter();
+            rows.map(|e| (e.task_id.clone(), why(e))).collect()
+        };
+        agree(&decisions(&self.draft.excluded), &decisions(excluded))?;
+        again
+    }
+}
+
+impl Index {
+    fn propose(&self, suite: &Suite, stamp: Stamp, driver: &mut dyn Driver) -> Result<Draft> {
+        let components = self.components.to_string();
+        let request = Request {
+            stamp,
+            ..self.request.clone()
+        };
+        suite.propose(components.as_bytes(), request, driver)
+    }
+}

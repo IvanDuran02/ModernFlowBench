@@ -579,6 +579,14 @@ fn private_storage_rejects_rebinding_and_schema_drift() {
     fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(Broker::resume(&dir.0, id(0)).is_err());
     fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+    // SQLite would write its journal into the other file.
+    let (other, journal) = (dir.0.join("other"), dir.0.join("runner.sqlite3-journal"));
+    fs::write(&other, "").unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&other, &journal).unwrap();
+    assert!(Broker::resume(&dir.0, id(0)).is_err());
+    fs::remove_file(journal).unwrap();
+    assert!(Broker::resume(&dir.0, id(0)).is_ok());
     fs::hard_link(dir.file(), dir.0.join("alias")).unwrap();
     assert!(Broker::resume(&dir.0, id(0)).is_err());
     fs::remove_file(dir.0.join("alias")).unwrap();

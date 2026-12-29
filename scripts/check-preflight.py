@@ -80,6 +80,9 @@ def check(base):
     (repo / "Cargo.toml").write_text("[workspace]\n")
     (repo / "Makefile").write_text("run: TEST_SENTINEL\n")
     (repo / "AGENTS.md").write_text("TEST_SENTINEL")
+    (repo / "Readme.rst").write_text("TEST_SENTINEL")
+    (repo / ".kiro").mkdir()
+    (repo / ".kiro/product.md").write_text("TEST_SENTINEL")
     (repo / ".env").write_text("TEST_SENTINEL")
     (repo / "backend").mkdir()
     (repo / "backend/go.mod").touch()
@@ -96,6 +99,9 @@ def check(base):
     inv, detail = invoke("discover", working)
     assert inv["stack"] == ["compose", "dart", "flutter", "go", "make", "rust"]
     assert inv["vcs"] == "plain" and detail["indicators"]["sensitive_candidates"] == 1
+    context = sorted(hashlib.sha256(name).hexdigest() for name in (b"AGENTS.md", b"Readme.rst", b".kiro/product.md"))
+    assert inv["context_index_digest"] == hashlib.sha256(
+        json.dumps(context, separators=(",", ":")).encode()).hexdigest()
     assert detail["version"] == 2 and not detail["eligible_for_execution"]
     for key in ("service_declarations", "make_targets", "runtime_pins", "workspaces", "flutter_sdk"):
         assert detail["indicators"][key] == 1

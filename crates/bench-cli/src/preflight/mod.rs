@@ -328,7 +328,7 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
     }
     hashes.sort();
     hashes.dedup();
-    let manifest = json!({"schema_version":"1.0","kind":"manifest","producer":"preflight_2",
+    let manifest = json!({"schema_version":"1.0","kind":"manifest","producer":"preflight_3",
         "created_ms":SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|STATE)?.as_millis(),
         "artifact_kind":"inventory","artifact_digest":digest(&inv),"inputs":[],"blobs":hashes});
     for (name, value) in [("inventory.json", inv), ("manifest.json", manifest)] {

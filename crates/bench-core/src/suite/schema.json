@@ -1,0 +1,447 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Authored suites and locked plans, private formats",
+  "description": "Private documents only. The frozen v1.0 records refer to them by digest. docs/suite.md explains each field.",
+  "oneOf": [
+    { "$ref": "#/$defs/oracle" },
+    { "$ref": "#/$defs/solutions" },
+    { "$ref": "#/$defs/components" },
+    { "$ref": "#/$defs/observation" },
+    { "$ref": "#/$defs/health" },
+    { "$ref": "#/$defs/evidence" },
+    { "$ref": "#/$defs/rejections" },
+    { "$ref": "#/$defs/suite" },
+    { "$ref": "#/$defs/workflow" },
+    { "$ref": "#/$defs/profile" },
+    { "$ref": "#/$defs/preflight" },
+    { "$ref": "#/$defs/policy" },
+    { "$ref": "#/$defs/plan" }
+  ],
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+    "sha": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "count": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "weight": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "path": { "type": "string", "minLength": 1, "maxLength": 2048, "not": { "pattern": "(^|/)(\\.{0,2}|\\.[gG][iI][tT])(/|$)" } },
+    "rule": { "type": "string", "minLength": 1, "maxLength": 2049, "not": { "pattern": "^/|//|(^|/)(\\.{1,2}|\\.[gG][iI][tT])(/|$)" } },
+    "canary": { "type": "string", "pattern": "^mfb-canary-[0-9a-f]{32}$" },
+    "text": { "type": "string", "maxLength": 65536 },
+    "file": {
+      "oneOf": [
+        { "$ref": "#/$defs/content", "properties": { "encoding": { "const": "utf8" } } },
+        { "$ref": "#/$defs/content", "properties": { "encoding": { "const": "hex" }, "data": { "pattern": "^([0-9a-f]{2})*$" } } }
+      ]
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["exec", "encoding", "data"],
+      "properties": { "exec": { "type": "boolean" }, "encoding": {}, "data": { "type": "string" } }
+    },
+    "edit": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/path" },
+      "additionalProperties": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/file" }] }
+    },
+    "stamp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["namespace", "created_ms"],
+      "properties": {
+        "namespace": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+        "created_ms": { "$ref": "#/$defs/count" }
+      }
+    },
+    "observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "seen"],
+      "properties": {
+        "format": { "const": "observation-1" },
+        "seen": {
+          "oneOf": [
+            { "enum": ["broken", "lost"] },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["answers"],
+              "properties": {
+                "answers": {
+                  "type": "array",
+                  "maxItems": 1000,
+                  "items": {
+                    "type": "array",
+                    "prefixItems": [{ "$ref": "#/$defs/id" }, { "anyOf": [{ "$ref": "#/$defs/text" }, { "type": "null" }] }],
+                    "items": false,
+                    "minItems": 2
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "runs": { "type": "array", "items": { "$ref": "#/$defs/sha" }, "minItems": 2, "maxItems": 2 },
+    "calls": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["request_digest", "seen_digest"],
+        "properties": { "request_digest": { "$ref": "#/$defs/sha" }, "seen_digest": { "$ref": "#/$defs/sha" } }
+      }
+    },
+    "oracle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "canary", "task", "protected", "checks"],
+      "properties": {
+        "format": { "const": "authored-oracle-1" },
+        "canary": { "$ref": "#/$defs/canary" },
+        "task": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["family_id", "stratum", "weight", "category"],
+          "properties": {
+            "family_id": { "$ref": "#/$defs/id" },
+            "stratum": { "$ref": "#/$defs/id" },
+            "weight": { "$ref": "#/$defs/weight" },
+            "category": { "enum": ["bug", "feature", "refactor", "ui", "perf", "integration", "tests", "docs", "other"] }
+          }
+        },
+        "protected": { "type": "array", "items": { "$ref": "#/$defs/rule" } },
+        "checks": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["check_id", "input", "expected"],
+            "properties": {
+              "check_id": { "$ref": "#/$defs/id" },
+              "input": { "$ref": "#/$defs/text" },
+              "expected": { "$ref": "#/$defs/text" }
+            }
+          }
+        }
+      }
+    },
+    "solutions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "canary", "partial", "reference", "alternative", "regression"],
+      "properties": {
+        "format": { "const": "authored-solutions-1" },
+        "canary": { "$ref": "#/$defs/canary" },
+        "partial": { "$ref": "#/$defs/edit" },
+        "reference": { "$ref": "#/$defs/edit" },
+        "alternative": { "$ref": "#/$defs/edit" },
+        "regression": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/edit" }] }
+      }
+    },
+    "components": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "components"],
+      "properties": {
+        "format": { "const": "profile-components-1" },
+        "components": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["component_id", "kind", "state", "material", "paths", "files"],
+            "properties": {
+              "component_id": { "$ref": "#/$defs/id" },
+              "kind": { "$ref": "#/$defs/kind" },
+              "state": { "enum": ["available", "essential", "replaced", "blocked_credential", "blocked_host", "unknown"] },
+              "material": { "type": "boolean" },
+              "paths": { "type": "array", "items": { "$ref": "#/$defs/rule" }, "uniqueItems": true },
+              "files": {
+                "type": "object",
+                "propertyNames": { "$ref": "#/$defs/path" },
+                "additionalProperties": { "$ref": "#/$defs/file", "properties": { "exec": { "const": false } } }
+              }
+            },
+            "allOf": [
+              {
+                "if": { "properties": { "kind": { "const": "documentation" } } },
+                "then": { "properties": { "state": { "enum": ["available", "essential"] }, "paths": { "minItems": 1 } } }
+              },
+              {
+                "if": { "properties": { "kind": { "enum": ["instructions", "skill", "memory"] } } },
+                "then": { "properties": { "state": { "enum": ["available", "blocked_credential", "blocked_host", "unknown"] } } }
+              },
+              {
+                "if": { "properties": { "kind": { "enum": ["plugin", "hook", "mcp"] } } },
+                "then": { "properties": { "state": { "enum": ["blocked_credential", "blocked_host", "unknown"] } } }
+              },
+              {
+                "if": { "properties": { "kind": { "enum": ["defaults", "permissions"] } } },
+                "then": { "properties": { "state": { "enum": ["replaced", "blocked_credential", "blocked_host", "unknown"] } } }
+              },
+              {
+                "if": { "properties": { "kind": { "enum": ["instructions", "skill", "memory"] }, "state": { "const": "available" } } },
+                "then": { "anyOf": [{ "properties": { "paths": { "minItems": 1 } } }, { "properties": { "files": { "minProperties": 1 } } }] },
+                "else": { "properties": { "files": { "maxProperties": 0 } } }
+              },
+              {
+                "if": { "properties": { "state": { "enum": ["replaced", "unknown"] } } },
+                "then": { "properties": { "paths": { "maxItems": 0 } } }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "kind": { "enum": ["documentation", "instructions", "skill", "memory", "plugin", "hook", "mcp", "defaults", "permissions"] },
+    "workflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "workflow"],
+      "properties": { "format": { "const": "workflow-1" }, "workflow": { "const": "solo" } }
+    },
+    "health": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "driver_digest", "tree_digest", "runs"],
+      "properties": {
+        "format": { "const": "health-1" },
+        "driver_digest": { "$ref": "#/$defs/sha" },
+        "tree_digest": { "$ref": "#/$defs/sha" },
+        "runs": { "$ref": "#/$defs/runs" }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "candidate_id", "control_id", "driver_digest", "seed", "tree_digest", "runs"],
+      "properties": {
+        "format": { "const": "control-evidence-1" },
+        "candidate_id": { "$ref": "#/$defs/id" },
+        "control_id": { "enum": ["noop", "partial", "reference", "alternative", "regression"] },
+        "driver_digest": { "$ref": "#/$defs/sha" },
+        "seed": { "$ref": "#/$defs/count" },
+        "tree_digest": { "$ref": "#/$defs/sha" },
+        "runs": { "$ref": "#/$defs/runs" }
+      }
+    },
+    "rejections": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "index_digest", "rejected"],
+      "properties": {
+        "format": { "const": "rejections-1" },
+        "index_digest": { "$ref": "#/$defs/sha" },
+        "rejected": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["candidate_id", "validation_id", "reason"],
+            "properties": {
+              "candidate_id": { "$ref": "#/$defs/id" },
+              "validation_id": { "$ref": "#/$defs/id" },
+              "reason": {
+                "enum": [
+                  "unverified", "unstable", "base_regression", "already_met", "reference_rejected",
+                  "alternative_rejected", "partial_accepted", "partial_unchanged", "regression_missed"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "suite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "stamp", "stack", "recipe", "files", "driver_digest", "candidates", "seed", "calls"],
+      "properties": {
+        "format": { "const": "frozen-suite-1" },
+        "stamp": { "$ref": "#/$defs/stamp" },
+        "stack": { "type": "array", "items": { "$ref": "#/$defs/id" }, "maxItems": 1000, "uniqueItems": true },
+        "recipe": { "type": "object", "propertyNames": { "$ref": "#/$defs/id" }, "additionalProperties": { "type": "string" } },
+        "files": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/path" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["exec", "digest"],
+            "properties": { "exec": { "type": "boolean" }, "digest": { "$ref": "#/$defs/sha" } }
+          }
+        },
+        "driver_digest": { "$ref": "#/$defs/sha" },
+        "candidates": { "type": "array", "items": { "type": "object" }, "minItems": 1, "maxItems": 1000 },
+        "seed": { "$ref": "#/$defs/count" },
+        "calls": { "$ref": "#/$defs/calls" }
+      }
+    },
+    "arm": { "enum": ["bare", "ordinary", "current", "portable_current"] },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "arm_id", "source_digest", "home_digest", "components"],
+      "properties": {
+        "format": { "const": "profile-1" },
+        "arm_id": { "$ref": "#/$defs/arm" },
+        "source_digest": { "$ref": "#/$defs/sha" },
+        "home_digest": { "$ref": "#/$defs/sha" },
+        "components": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/id" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["disposition", "reason", "material", "kind"],
+            "properties": {
+              "disposition": { "enum": ["retained", "replaced", "dropped", "unknown"] },
+              "reason": {
+                "enum": [
+                  null, "needed_to_build", "same_in_every_arm", "needs_credential", "needs_host_access",
+                  "not_determined", "outside_profile"
+                ]
+              },
+              "material": { "type": "boolean" },
+              "kind": { "$ref": "#/$defs/kind" }
+            },
+            "if": { "properties": { "disposition": { "not": { "const": "retained" } } } },
+            "then": { "properties": { "reason": { "type": "string" } } }
+          }
+        }
+      }
+    },
+    "preflight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "driver_digest", "seed", "excluded", "coverage"],
+      "properties": {
+        "format": { "const": "preflight-1" },
+        "driver_digest": { "$ref": "#/$defs/sha" },
+        "seed": { "$ref": "#/$defs/count" },
+        "excluded": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["task_id", "arm_id", "reason"],
+            "properties": {
+              "task_id": { "$ref": "#/$defs/id" },
+              "arm_id": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/arm" }] },
+              "reason": { "enum": ["managed_path", "build_break", "baseline_changed", "reference_rejected"] }
+            }
+          }
+        },
+        "coverage": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["stratum", "tasks", "kept_tasks", "weight", "kept_weight"],
+            "properties": {
+              "stratum": { "$ref": "#/$defs/id" },
+              "tasks": { "$ref": "#/$defs/weight" },
+              "kept_tasks": { "$ref": "#/$defs/count" },
+              "weight": { "$ref": "#/$defs/weight" },
+              "kept_weight": { "$ref": "#/$defs/count" }
+            }
+          }
+        }
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "config_version", "profiles", "repetitions", "timeout_seconds", "max_workers", "max_spend_usd_micros",
+        "fail_on_new_regression"
+      ],
+      "properties": {
+        "config_version": { "const": "1.0" },
+        "profiles": {
+          "type": "array",
+          "items": { "enum": ["bare", "ordinary", "current"] },
+          "contains": { "const": "ordinary" },
+          "minItems": 2,
+          "uniqueItems": true
+        },
+        "repetitions": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+        "max_workers": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "max_spend_usd_micros": { "const": 0 },
+        "fail_on_new_regression": { "type": "boolean" }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format", "approvals", "config", "portable", "order", "seed", "timeout", "holdout", "max_retries", "resource",
+        "matched_blockers", "index_digest"
+      ],
+      "properties": {
+        "format": { "const": "plan-policy-1" },
+        "approvals": { "const": [] },
+        "config": { "$ref": "#/$defs/config" },
+        "portable": { "type": "boolean" },
+        "order": { "const": "order-1" },
+        "seed": { "$ref": "#/$defs/count" },
+        "timeout": { "const": "equal_deadline" },
+        "holdout": { "const": null },
+        "max_retries": { "const": 0 },
+        "resource": { "const": "synthetic" },
+        "matched_blockers": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "anyOf": [
+              { "$ref": "#/$defs/id" },
+              { "enum": ["expected.model_id", "expected.model_release", "expected.harness_id", "expected.harness_version", "expected.effort"] }
+            ]
+          }
+        },
+        "index_digest": { "$ref": "#/$defs/sha" }
+      }
+    },
+    "plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "suite_digest", "components", "request", "calls"],
+      "properties": {
+        "format": { "const": "locked-plan-1" },
+        "suite_digest": { "$ref": "#/$defs/sha" },
+        "components": { "$ref": "#/$defs/components" },
+        "request": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stamp", "config", "seed", "expected", "portable"],
+          "properties": {
+            "stamp": { "$ref": "#/$defs/stamp" },
+            "config": { "$ref": "#/$defs/config" },
+            "seed": { "$ref": "#/$defs/count" },
+            "expected": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["model_id", "model_release", "harness_id", "harness_version", "effort"],
+              "properties": {
+                "model_id": { "$ref": "#/$defs/maybe" },
+                "model_release": { "$ref": "#/$defs/maybe" },
+                "harness_id": { "$ref": "#/$defs/maybe" },
+                "harness_version": { "$ref": "#/$defs/maybe" },
+                "effort": { "$ref": "#/$defs/maybe" }
+              }
+            },
+            "portable": { "type": "boolean" }
+          }
+        },
+        "calls": { "$ref": "#/$defs/calls" }
+      }
+    },
+    "maybe": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] }
+  }
+}

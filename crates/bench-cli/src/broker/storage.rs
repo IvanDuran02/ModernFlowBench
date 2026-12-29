@@ -1,18 +1,26 @@
 //! One coordinator owns a protected local directory. The directory lock
 //! spans external calls, but a SQLite write transaction never does.
 use super::{Error, Id, Result};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
-use rustix::fs::{FlockOperation, flock};
+use modernflowbench_core::suite::MAX_JSON;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, limits::Limit};
+use rustix::fs::{FlockOperation, Mode, OFlags, ResolveFlags, flock, openat2};
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
-    io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Component, Path},
+    io::{self, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Component, Path, PathBuf},
 };
 
 pub(super) const V1: &str = include_str!("v1.sql");
 const V2: &str = include_str!("v2.sql");
 const NAME: &str = "runner.sqlite3";
+/// The largest document of a suite with its digest and what SQLite adds to a
+/// row. No query reads more than that from a damaged file, not even its schema.
+pub(crate) const MAX_ROW: i32 = MAX_JSON as i32 + 1024;
 
 pub(super) struct Store {
     pub db: Connection,
@@ -25,6 +33,30 @@ pub(super) struct Store {
 pub(crate) struct DirectoryLock {
     handle: File,
     owner: u32,
+}
+
+impl DirectoryLock {
+    /// Fails with `WouldBlock` while someone else has locked this folder.
+    pub(crate) fn new(handle: File) -> io::Result<Self> {
+        flock(&handle, FlockOperation::NonBlockingLockExclusive)?;
+        let owner = std::process::id();
+        Ok(Self { handle, owner })
+    }
+    /// Leads to the locked folder itself, even after it was renamed. Works in
+    /// this process only, and only while the lock exists.
+    pub(crate) fn path(&self) -> PathBuf {
+        format!("/proc/self/fd/{}", self.handle.as_raw_fd()).into()
+    }
+    pub(crate) fn folder(&self) -> &File {
+        &self.handle
+    }
+}
+
+/// Whether `path` leads to this open file or folder. Links are not followed.
+pub(crate) fn is_at(handle: &File, path: &Path) -> bool {
+    let id = |meta: fs::Metadata| (meta.dev(), meta.ino());
+    let found = fs::symlink_metadata(path).map(id);
+    found.is_ok_and(|found| handle.metadata().map(id).is_ok_and(|id| id == found))
 }
 
 impl Drop for DirectoryLock {
@@ -53,30 +85,45 @@ pub(crate) fn lock(dir: &Path) -> Result<DirectoryLock> {
             return Err(Error::Storage);
         }
     }
-    let handle = File::open(dir)?;
-    flock(&handle, FlockOperation::NonBlockingLockExclusive).map_err(|e| match e {
-        rustix::io::Errno::AGAIN => Error::Busy,
+    DirectoryLock::new(File::open(dir)?).map_err(|error| match error.kind() {
+        io::ErrorKind::WouldBlock => Error::Busy,
         _ => Error::Storage,
-    })?;
-    Ok(DirectoryLock {
-        handle,
-        owner: std::process::id(),
     })
 }
 
-pub(crate) fn connect(path: &Path) -> Result<Connection> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != rustix::process::geteuid().as_raw()
-    {
-        return Err(Error::Storage);
+/// SQLite opens the files next to a database without looking at them first. It
+/// would write through a hard link or a mount into another file, and wait for a
+/// FIFO.
+pub(crate) fn private(dir: &File, database: impl AsRef<OsStr>) -> Result<()> {
+    // This looks at a file without opening it.
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut name = database.as_ref().to_owned();
+        name.push(suffix);
+        let file = openat2(dir, name, flags, Mode::empty(), ResolveFlags::NO_XDEV);
+        let meta = match file.map_err(io::Error::from) {
+            Err(error) if !suffix.is_empty() && error.kind() == io::ErrorKind::NotFound => continue,
+            file => File::from(file?).metadata()?,
+        };
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.mode() & 0o077 != 0
+            || meta.uid() != rustix::process::geteuid().as_raw()
+        {
+            return Err(Error::Storage);
+        }
     }
+    Ok(())
+}
+
+pub(crate) fn connect(path: &Path) -> Result<Connection> {
+    let (dir, name) = path.parent().zip(path.file_name()).ok_or(Error::Storage)?;
+    private(&File::open(dir)?, name)?;
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_ROW)?;
     db.execute_batch(
         "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;
         PRAGMA recursive_triggers=ON; PRAGMA synchronous=EXTRA; PRAGMA temp_store=MEMORY;",

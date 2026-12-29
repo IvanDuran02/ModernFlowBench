@@ -7,6 +7,7 @@ use ids::Namespace;
 mod records;
 pub mod render;
 mod store;
+pub mod suite;
 
 use modernflowbench_core::{
     Outcome,

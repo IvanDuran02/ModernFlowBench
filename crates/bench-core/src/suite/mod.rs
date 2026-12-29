@@ -1,0 +1,118 @@
+//! Authored suites, profile application and locked plans.
+//!
+//! [`Environment`] → [`Cases`] → [`Validated`] → [`Suite`] → [`Draft`] →
+//! [`Locked`]. Each step consumes proof from the one before it. Cases cannot
+//! be frozen before their controls ran:
+//!
+//! ```compile_fail,E0599
+//! use modernflowbench_core::suite::*;
+//! fn unproven(cases: Cases) -> Result<Suite> {
+//!     cases.freeze()
+//! }
+//! ```
+//! ```
+//! use modernflowbench_core::suite::*;
+//! fn proven(cases: Cases, driver: &mut dyn Driver) -> Result<Suite> {
+//!     cases.validate(driver, 7)?.freeze()
+//! }
+//! ```
+//!
+//! A draft has no schedule until someone confirms its digest, and nothing
+//! outside this module can construct a locked plan:
+//!
+//! ```compile_fail,E0599
+//! use modernflowbench_core::suite::*;
+//! fn unconfirmed(draft: Draft) -> usize {
+//!     draft.schedule().len()
+//! }
+//! ```
+//! ```
+//! use modernflowbench_core::suite::*;
+//! fn confirmed(draft: Draft, digest: &str) -> Result<usize> {
+//!     Ok(draft.lock(digest)?.schedule().len())
+//! }
+//! ```
+//! ```compile_fail,E0451
+//! use modernflowbench_core::suite::*;
+//! fn forged(draft: Draft) -> Locked {
+//!     Locked { draft }
+//! }
+//! ```
+mod case;
+mod driver;
+#[cfg(any(test, feature = "fixture-tests"))]
+pub mod fixture;
+mod freeze;
+mod plan;
+mod profile;
+mod records;
+mod strict;
+#[cfg(test)]
+mod tests;
+mod tree;
+
+use crate::{context, inventory};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+
+pub use driver::{Driver, Observation, Query};
+pub use freeze::{Cases, Environment, MAX_BLOB, Rejection, Suite, Validated};
+pub use plan::{Cell, Config, Draft, Exclusion, Identity, Locked, Request};
+pub use profile::{Profile, Start};
+pub use records::{Id, Namespace, Objects, Sha, Stamp};
+pub use strict::MAX_JSON;
+pub use tree::{File, MAX_FILE, Patch, Tree};
+
+pub type Result<T> = std::result::Result<T, Refusal>;
+
+/// Why a step was refused. `docs/suite.md` lists a next step for each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// A document or string does not have the named format.
+    Format(&'static str),
+    /// The named input is larger than supported.
+    Limit(&'static str),
+    /// An unsafe path, or one that is both a file and a folder.
+    Path(String),
+    /// Bytes for this SHA-256 are missing or different.
+    Blob(String),
+    /// A candidate record or its grader files are inconsistent.
+    Case(String, &'static str),
+    /// Something a worker can read contains a grader marker.
+    Leak(String),
+    /// The project does not build twice in a row without edits.
+    Unhealthy,
+    /// Another driver produced the earlier evidence, or this one changed.
+    Driver,
+    NoEligibleCase(Vec<Rejection>),
+    Component(String, &'static str),
+    /// No component owns this file, but an agent might load it.
+    Unreviewed(String),
+    /// Material parts of the current setup are blocked.
+    Incomplete(Vec<String>),
+    /// The arm starts with the same files as the ordinary arm.
+    NoDifference(&'static str),
+    Config(&'static str),
+    /// A spending limit was set that nothing can enforce.
+    Unenforceable,
+    /// The driver gave no repeatable result for this task and arm, or for the
+    /// `controls` of this case.
+    Unverified(String, &'static str),
+    /// Every eligible task was excluded.
+    NoContrast(Vec<Exclusion>),
+    /// The result has another digest than the one that was confirmed.
+    Mismatch,
+    /// A second driver decided differently about these cases or tasks.
+    Disagreement(BTreeSet<String>),
+}
+
+/// A checked string did not have the named type's format.
+impl From<&'static str> for Refusal {
+    fn from(name: &'static str) -> Self {
+        Self::Format(name)
+    }
+}
+
+pub(crate) fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}

@@ -4,7 +4,6 @@
 import json
 import runpy
 import subprocess
-import sys
 from pathlib import Path
 
 import yaml
@@ -20,6 +19,28 @@ completed = runner["completed"]
 verify = runner["verify_shards"]
 
 
+def check_failures():
+    def caught(output, code=101, test="parent"):
+        return runner["caught_failure"](subprocess.CompletedProcess([], code, output), test)
+
+    status = "test admission::tests::parent ... FAILED\n"
+    split = "test admission::tests::parent ... thread 'child' panicked\nFAILED\n"
+    failures = "\nfailures:\n    admission::tests::parent\n\ntest result: FAILED. 0 passed; 1 failed\n"
+    assert caught(status + failures), "ordinary Rust failure"
+    assert caught(split + failures), "child output can split the status line"
+    assert not caught(status + failures, code=0), "require a nonzero exit"
+    assert not caught("error: could not compile"), "build failure"
+    assert not caught("running 0 tests\n\ntest result: ok. 0 passed"), "no matching tests"
+    assert not caught("test tests::parent ... FAILED\n\ntest result: FAILED."), "no final failure list"
+    assert not caught(status + failures + "\ntest result: ok. 1 passed"), "child failure only"
+    assert not caught(status + failures + failures.replace("parent", "parent_child")), "wrong parent"
+    assert caught(failures, test="memory.rs"), "integration test binary"
+    assert caught("\nAssertionError: incorrect result", test="check.py"), "Python failure"
+
+
+check_failures()
+
+
 def rejected(check, *args):
     try:
         check(*args)
@@ -28,7 +49,12 @@ def rejected(check, *args):
     raise AssertionError(f"{check.__name__} accepted incomplete or failed work")
 
 
-jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+assert workflow.get("concurrency") == {
+    "group": "ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",
+    "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+}, "only supersede earlier runs of the same pull request"
+jobs = workflow["jobs"]
 shards = jobs["shards"]["strategy"]["matrix"]["shard"]
 gate = jobs["regressions"]
 assert gate["needs"] == "shards" and gate["if"] == "${{ always() }}", "the final check must always run"
@@ -53,7 +79,9 @@ for n, part in zip(shards, parts):
         outputs[f"shard_{n}"] = completed(part, reversed(results))
         rejected(completed, part, results[:-1])
         rejected(completed, part, results + [results[0]])
-assert set(outputs) == jobs["shards"]["outputs"].keys(), "declare all completion outputs"
+assert jobs["shards"]["outputs"] == {
+    key: "${{ steps.check.outputs." + key + " }}" for key in outputs
+}, "each job must publish its own completion output"
 verify({"result": "success", "outputs": outputs})
 for result in ["cancelled", "skipped", "failure"]:
     rejected(verify, {"result": result, "outputs": outputs})
@@ -65,13 +93,20 @@ for key, value in outputs.items():
     for wrong in ["", ",".join(entries[:-1]), ",".join(entries[:-1] + entries[:1])]:
         rejected(verify, {"result": "success", "outputs": {**outputs, key: wrong}})
 
-# Exercise the real entry point too. A missing share must fail even with a successful matrix.
+# Run the checked workflow command. A successful matrix can still be missing a share.
 incomplete = outputs.copy()
 incomplete.popitem()
-for reports, success in [(outputs, True), (incomplete, False)]:
-    jobs_json = json.dumps({"result": "success", "outputs": reports})
-    result = subprocess.run([sys.executable, "-I", "scripts/check-mutations.py", "--verify-shards"],
-                            cwd=ROOT, env={"MUTATION_JOBS": jobs_json}, capture_output=True, timeout=10)
-    assert (result.returncode == 0) == success, "the command must enforce complete coverage"
+for status, reports, message in [
+    ("success", outputs, f"All {len(cases)} regressions were caught across {len(shards)} jobs"),
+    ("success", incomplete, "Missing or incorrect mutation results"),
+    ("cancelled", outputs, "Mutation jobs did not succeed: cancelled"),
+]:
+    jobs_json = json.dumps({"result": status, "outputs": reports})
+    result = subprocess.run(step["run"].split(), cwd=ROOT, env={"MUTATION_JOBS": jobs_json},
+                            capture_output=True, text=True, timeout=10)
+    if status == "success" and reports == outputs:
+        assert result.returncode == 0 and message in result.stdout, result
+    else:
+        assert result.returncode != 0 and message in result.stderr, result
 
 print(f"All {len(cases)} mutations covered exactly once in shares of {list(map(len, parts))}.")

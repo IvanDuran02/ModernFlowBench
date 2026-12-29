@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
-SHARDS = range(1, 5)
+SHARDS = range(1, 7)
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
@@ -1105,12 +1105,22 @@ CASES = [
      "only_a_measured_stall_can_replace_a_timeout"),
     ("cli", "trial/tests.rs", "matches!(paused_ms, Some(0 | 1_000..))", "paused_ms.is_some()",
      "only_a_measured_stall_can_replace_a_timeout"),
-    ("cli", "trial/tests.rs", "expected == End::Timeout\n        && end == End::Interrupted", "end == End::Interrupted",
+    ("cli", "trial/tests.rs", "(expected == End::Timeout || exit_detail.is_some())", "true",
      "only_a_measured_stall_can_replace_a_timeout"),
     ("cli", "trial/tests.rs", '&& detail == Some("nobody listened for a while")', "",
      "only_a_measured_stall_can_replace_a_timeout"),
     ("cli", "trial/tests.rs", "matches!(paused_ms, Some(1_000..))", "paused_ms.is_some()",
      "only_a_measured_stall_can_replace_a_timeout"),
+    ("cli", "trial/tests.rs", " || exit_detail.is_some()", "",
+     "only_a_measured_stall_can_replace_an_exit"),
+    ("cli", "trial/tests.rs", " && exit_detail.is_none_or(|wanted| detail == Some(wanted))", "",
+     "only_a_measured_stall_can_replace_an_exit"),
+    ("cli", "trial/tests.rs", "Some(Box::new(move || sleep(Duration::from_millis(delay_ms))))",
+     "Some(Box::new(|| ()))", "revocation_ends_the_conversation"),
+    ("cli", "trial/tests.rs", "waited.is_some_and(|time| time < limit)",
+     "Duration::from_millis(report.duration_ms.unwrap()) < limit", "revocation_ends_the_conversation"),
+    ("cli", "trial/tests.rs", "if waited.unwrap() < Duration::from_secs(1)",
+     "if trial.report().duration_ms.unwrap() < 1000", "revocation_ends_the_conversation"),
     ("cli", "trial/mod.rs", "journal::launch(&db, &turn.attempt)?;", "", "every_place_is_used_once_and_in_order"),
     ("cli", "trial/mod.rs", "report.proof = self.host.clear(&name)?;", "",
      "a_sandbox_that_does_not_start_leaves_the_place_free"),
@@ -1301,7 +1311,23 @@ CASES = [
     ("cli", "trial/wire.rs", "frame.version != VERSION ||", "", "executable_v2_is_closed"),
     ("cli", "trial/wire.rs", "shape.is_object() &&", "", "executable_v2_is_closed"),
     ("core", "suite/run.rs", "if !quota || !sizes.iter().chain(&others).all(useful)", "if false", "a_report_has_to_be_consistent"),
+    ("repo", "scripts/check-preflight.py", "/proc/{scan.pid}/status", "/proc/self/status",
+     "check-scan-memory.py"),
+    ("repo", "scripts/check-preflight.py", "0 < peak < 256 * 1024", "peak < 256 * 1024",
+     "check-scan-memory.py"),
+    ("repo", "scripts/check-preflight.py", "0 < peak < 256 * 1024", "peak > 0", "check-scan-memory.py"),
     # Split literals keep each mutation target unique in this file.
+    ("repo", "scripts/check-mutations.py", "if result." "returncode == 0:", "if False:",
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'summary.startswith(' '"FAILED.")', 'True',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'name.rsplit("::", ' '1)[-1] == test', 'test in name',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", "if not header " "or not summary.", "if not summary.",
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", "for name in " "failures.split())",
+     'for name in ' 'failures.split()) and " ... FAILED" in output',
+     "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", "indices[shard - 1" "::len(SHARDS)]", "indices[shard::len(SHARDS)]",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'jobs["result"] ' '!= "success"', "False",
@@ -1312,6 +1338,16 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "if: ${{ always() }}", "if: ${{ success() }}",
      "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "github.event.pull_request.number || github.run_id", "github.ref",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "${{ github.event_name == 'pull_request' }}", "true",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "shard: [1, 2, 3, 4, 5, 6]", "shard: [1, 2, 3, 4, 5]",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "steps.check.outputs.shard_6", "steps.check.outputs.shard_5",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py --verify-shards", "run: true",
+     "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "--verify-shards", "--help", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "toJSON(needs.shards)", "toJSON(needs)", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py",
@@ -1321,6 +1357,18 @@ CASES = [
     ("cli", "verifier/sandbox.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
     ("cli", "supervisor/lab.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
     ("cli", "broker/tests.rs", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("cli", "admission/worker.rs", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("cli", "trial/sandbox.rs", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("cli", "trial/sandbox.rs", '"--symlink", target, link', '"--symlink", link, target', "check-linux-labs.py"),
+    ("repo", "scripts/lab/pilot-library.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "27 4 * * *", "27 4 * * 1", "check-linux-labs.py"),
+    ("cli", "tests.rs", "fn offline_replay()", "#[ignore]\nfn offline_replay()", "check-linux-labs.py"),
+    ("core", "lib.rs", "pub mod suite;",
+     "pub mod suite;\n#[cfg(test)] mod trial { mod lab { #[test] #[ignore] fn missing() {} } }",
+     "check-linux-labs.py"),
+    ("repo", "CONTRIBUTING.md", "supervisor::tests::stack_isolation_cold_and_warm", "stale", "check-linux-labs.py"),
+    ("cli", "admission/worker.rs", '"admission::worker::tests::crash_child"', '"missing"', "check-linux-labs.py"),
+    ("repo", ".github/workflows/ci.yml", "render::instrumented_hostile_report", "missing", "check-linux-labs.py"),
     ("repo", "scripts/lab/probe-codex.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
     ("repo", ".github/workflows/labs.yml", "workflow_dispatch:", "pull_request:", "check-linux-labs.py"),
     ("repo", ".github/workflows/labs.yml", "refs/heads/main", "refs/heads/other", "check-linux-labs.py"),
@@ -1881,16 +1929,33 @@ def prepare(base):
     """Copy the sources and require that every test passes without a mistake."""
     base.mkdir()
     (base / "tmp").mkdir(mode=0o700)
-    for filename in ["Cargo.toml", "Cargo.lock"]:
+    for filename in ["Cargo.toml", "Cargo.lock", "CONTRIBUTING.md"]:
         shutil.copy(ROOT / filename, base)
     for folder in ["crates", "plan", "scripts", ".github"]:
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)
     for crate, test in [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"),
                         ("core", "check-suite.py"), ("repo", "check-mutation-shards.py"),
-                        ("repo", "check-linux-labs.py")]:
+                        ("repo", "check-linux-labs.py"), ("repo", "check-scan-memory.py")]:
         baseline = run(base, crate, test)
         if baseline.returncode:
             raise RuntimeError(baseline.stdout)
+
+
+def caught_failure(result, test):
+    if result.returncode == 0:
+        return False
+    if test.endswith(".py"):
+        return "\nAssertionError: " in result.stdout
+
+    # A child can write between a test's name and its status. Use libtest's
+    # final list instead, after the parent has waited for its children.
+    output, _, summary = result.stdout.rpartition("\ntest result: ")
+    _, header, failures = output.rpartition("\nfailures:\n")
+    if not header or not summary.startswith("FAILED."):
+        return False
+    # A .rs target selects a whole integration test binary.
+    return any(test.endswith(".rs") or name.rsplit("::", 1)[-1] == test
+               for name in failures.split())
 
 
 def replay(work, cases, indices):
@@ -1906,8 +1971,7 @@ def replay(work, cases, indices):
         try:
             path.write_text(original.replace(old, new))
             result = run(work, crate, test)
-            sign = {".py": "\nAssertionError: ", ".rs": " ... FAILED"}.get(test[-3:], f"::{test} ... FAILED")
-            if not result.returncode or sign not in result.stdout:
+            if not caught_failure(result, test):
                 raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}")
             print(f"{test} caught the regression in {filename}", flush=True)
             caught.append(i)

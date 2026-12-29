@@ -149,6 +149,56 @@ fn files_that_do_not_fit_into_the_project_are_no_edit() {
 }
 
 #[test]
+fn the_setup_bounds_every_trials_requests() {
+    let plan = locked();
+    let left = after(&plan, 0, &[]);
+    let mut config = setup();
+    let quota = Quota {
+        requests: 1,
+        units: 2,
+        units_per_request: 2,
+    };
+    for bad in [
+        Quota {
+            requests: 0,
+            ..quota
+        },
+        Quota {
+            requests: MAX_OPERATIONS as u64 + 1,
+            ..quota
+        },
+        Quota {
+            units: 1 << 53,
+            ..quota
+        },
+        Quota {
+            units_per_request: 0,
+            ..quota
+        },
+        Quota {
+            units_per_request: 3,
+            ..quota
+        },
+    ] {
+        config.limits.inference = Some(bad);
+        assert_eq!(
+            Run::new(&plan, config.clone()).err(),
+            Some(Refusal::Config("limits"))
+        );
+    }
+    for allowance in [None, Some(quota)] {
+        config.limits.inference = allowance;
+        let run = Run::new(&plan, config.clone()).unwrap();
+        for n in 0..=2 {
+            let mut row = report(0);
+            row.operations = vec![row.operations[0].clone(); n];
+            let expected = n <= usize::from(allowance.is_some());
+            assert_eq!(run.record(&plan, row, Some(&left)).is_ok(), expected);
+        }
+    }
+}
+
+#[test]
 fn a_report_has_to_be_consistent() {
     let plan = locked();
     let run = Run::new(&plan, setup()).unwrap();

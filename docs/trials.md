@@ -9,7 +9,7 @@ This is a library for trusted Rust callers. No command starts a worker yet. Work
 ## One trial
 
 1. **Ask for a turn.** `Runner::turn` names the next place in the schedule and a random attempt. It allows nothing yet.
-2. **Approve inference.** `Turn::scope` describes what has to be approved in the broker. Without an approval the worker still runs, but its first request ends the trial. An approval that has already ended is refused before anything starts.
+2. **Approve inference.** `Turn::scope` describes what has to be approved in the broker. The run fixes one inference budget for every arm. With inference disabled, workers run without approval and the first request ends the trial. Otherwise every turn needs a fresh approval matching that budget.
 3. **Start.** `Runner::run` records the attempt, prepares the sandbox and copies the files of the arm into it. The worker does not run yet.
 4. **Launch.** The launch is recorded first. Then the worker gets its task. From here on, this place in the schedule is used up.
 5. **Talk.** The worker can ask for inference, one request after the other, until it gives an answer. Anything else ends the trial.
@@ -38,14 +38,16 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | `exited` | The worker ended without an answer, with a status that only it can have chosen. | `failed` |
 | `out_of_memory` | The worker ended without an answer or was too late, and the kernel killed something in the sandbox for lack of memory. The worker, the limit or other programs on this computer can be the reason. | `uncertain` |
 | `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow, or a worker that shut the connection down and went on. | `failed` |
-| `refused` | The worker asked for inference without an approval, for more than was approved, or more than 10,000 times. Nothing is open at the provider. | `failed` |
+| `refused` | The worker asked for inference without an approval, for more than was approved, or more times than the run allows. Nothing is open at the provider. | `failed` |
 | `timeout` | No answer before the deadline of the plan. It starts with the launch and includes the time that inference takes. A worker that only closes its output ends here too, and so does one that gives up while a provider is busy for too long. | `failed` |
 | `unsettled` | A request may have used allowance, and no receipt came back, also if the time was over by then. [Reconcile it](broker.md) before the allowance is free again. | `uncertain` |
 | `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The worker gave no answer, and for a second or more nobody listened to it, because the computer slept, the coordinator was paused or another program blocked a journal. The time of a provider does not count as that. It ended by a signal, and nobody knows who sent it. Nobody could tell whether the kernel killed something for lack of memory. Its status was 126 or 127, which can mean that it never started, for example because its interpreter is not in `/usr`. A reply contained a grader marker, or a message from the worker that is not its answer, also one that was too long or not finished. The approval ended early, the broker failed before it sent a request, or the provider returned a text that the protocol cannot carry. The `detail` of the record says which it was, except after a lost coordinator. | `uncertain` |
-| `cancelled` | Somebody cancelled it after the launch. | `cancelled` |
+| `cancelled` | The coordinator saw a cancellation after launch or at its final check after stopping the worker. An unsettled dispatch still counts as `unsettled`. | `cancelled` |
 | `not_started` | The worker never got its task. The place stays free, and the next turn gets it. | `cancelled` |
 
 The phase is `failed` only if the evidence points to the worker. A worker can cause some of the uncertain ends itself, for example with a signal to itself. Many of them in one arm are therefore a finding of their own, and no reason to leave those trials out.
+
+**Incomplete messages.** Before recording a worker failure, the coordinator checks the unfinished message for literal grader markers. After stopping the sandbox it also checks up to another 524,288 bytes queued in the socket, including markers split across the two buffers. It cannot detect bytes beyond this bound or bytes the worker never wrote.
 
 **After a crash,** `Runner::open` first stops whatever is left of the last attempt. Then it records it as `interrupted` or `not_started` and continues with the next free place. If the service manager cannot say whether everything has stopped, opening fails and nothing is recorded. A sandbox also ends on its own about one minute after the deadline, even if nobody comes back. If the coordinator is lost while a sandbox still starts, its worker finds nobody at the other end and does not run.
 
@@ -77,7 +79,7 @@ Every message is one JSON object in UTF-8 on a line of its own, at most 524,288 
 | | `infer.input` | Text | What the provider would get. |
 | Reply, to the worker | `output.id` | Integer | The request that this answers. |
 | | `output.text` | Text | What the provider would return. |
-| Answer, to the coordinator | `answer` | Text | The last message. Nothing after it is read. |
+| Answer, to the coordinator | `answer` | Text | The last message. Nothing after it is interpreted. |
 
 Everything from the worker is untrusted, and so is every file that it leaves. All fields are private. None may appear in a report, telemetry or publication.
 
@@ -85,7 +87,9 @@ Everything from the worker is untrusted, and so is every file that it leaves. Al
 
 A scope names one attempt, one plan, one route and what leaves the computer. The data is the same for all attempts of a plan, because the broker binds each plan to one. It covers every prompt and every file of the plan and the program that reads them. With another worker it has to be decided again.
 
-`Runner::run` refuses a lease for anything else, and a route that is billed per use, because a plan cannot limit money yet. The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
+`Runner::run` refuses a lease for anything else, and a route that is billed per use, because a plan cannot limit money yet. The lease and the login must cover the plan timeout plus 60 seconds when checked before preparation. Every turn must match the saved request count, total units and per-request cap, even after reopening. A mismatch leaves the place free. The coordinator checks consent while reading and writing, before and after the provider callback and after stopping the worker. If approval ends early, the result cannot be graded.
+
+The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
 
 The script of the provider runs to its end before the coordinator notices that. Until then the worker can go on, for at most about one minute after the deadline, but nothing that it does then counts. Live providers need a way to be interrupted, which belongs to M2.6b.
 
@@ -93,7 +97,7 @@ The script of the provider runs to its end before the coordinator notices that. 
 
 | Refusal | Next step |
 | --- | --- |
-| `Refused` | See the [reasons of the planner](suite.md#when-something-is-refused). `Limit("worker")` means an empty worker file or one above 16 MiB. `Leak("worker")` means that this file contains a grader marker. A run that was made with such a file can still be read, but it starts nothing. `Config("limits")` means a limit below 1, a size that is not a multiple of the memory page of this computer (usually 4,096 bytes), or too little memory. After the files of the largest arm, 32 MiB and the size of the worker have to be left. `Mismatch` means another plan, or a journal or records that do not belong to this run. |
+| `Refused` | See the [reasons of the planner](suite.md#when-something-is-refused). `Limit("worker")` means an empty worker file or one above 16 MiB. `Leak("worker")` means that this file contains a grader marker. A run that was made with such a file can still be read, but it starts nothing. `Config("limits")` means a limit below 1, a size that is not a multiple of the memory page of this computer (usually 4,096 bytes), too little memory, or an invalid inference budget. After the files of the largest arm, 32 MiB and the size of the worker have to be left. `Mismatch` means another plan, or a journal or records that do not belong to this run. |
 | `Storage` | The path is relative or contains `..`. Use an absolute one. Or the folder or journal is missing, damaged, moved, linked or open to other users, or the disk is full. Put the folder back where it was, or restore a complete copy. |
 | `Exists` | There is something at this path. Open it if it is a run, or choose another path. |
 | `Version` | Another build started this run, with another journal or sandbox. Finish it with that build, or start a new run. |
@@ -103,7 +107,7 @@ The script of the provider runs to its end before the coordinator notices that. 
 | `Stuck` | Look at the named service with `systemctl --user status`. End it, then open the run again. |
 | `Unrevoked` | The broker could not end the approval, or has never issued it. Check that it is the right broker, and check its folder and disk. The approval still ends when it expires, when the user signs out of the broker, or when the broker is closed and opened again. The last two end every other approval as well. Until then its allowance is not free. The trial is recorded, unless this contains another error. |
 | `Stale` | Another attempt took this place, or the turn belongs to another run. Ask for a new turn. |
-| `Scope` | The approval belongs to another attempt, plan, worker or broker, has ended or is paused, or the route costs money. Or it was already used for a request, or one request may use more than was approved or than the provider can enforce. Approve the scope of this turn, with enough for one request. |
+| `Scope` | The approval belongs to another attempt, plan, worker or broker, has ended or is paused, or the route costs money. Or it was already used for a request, or one request may use more than was approved or than the provider can enforce. Match the inference settings of the run and approve this turn with enough time on both the lease and the login. |
 
 ## Private formats
 
@@ -111,11 +115,12 @@ The script of the provider runs to its end before the coordinator notices that. 
 
 | Format | Field | Meaning and units |
 | --- | --- | --- |
-| `run-setup-1` | `plan_digest` | The confirmed plan. |
+| `run-setup-2` | `plan_digest` | The confirmed plan. |
 | | `setup.stamp` | `namespace` is random and names the run. `created_ms` is its start in Unix milliseconds. |
 | | `setup.worker_digest` | The bytes of the worker. |
 | | `setup.sandbox_digest` | How the sandbox is set up, without the limits. It does not cover the programs in `/usr`. |
 | | `setup.limits` | `memory_bytes` for everything together. `project_bytes` and `home_bytes`, which a worker can add to the files of its arm. `scratch_bytes` for `/tmp`, and again for `/dev/shm`. `cpu_percent`, where 100 is one processor. `tasks`, a count of processes and threads. All sizes are multiples of the memory page. |
+| | `setup.limits.inference` | `null` disables inference. Otherwise `requests` allows 1 to 10,000 calls per trial. `units` is the total subscription allowance per trial. Each call needs at least `units_per_request` remaining, from 1 to `units`. |
 | `trial-1` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |
 | | `end`, `detail` | [How it ended](#how-a-trial-ends), and a text for people or `null`. The text can contain names that the worker chose. |
 | | `duration_ms` | From the launch until nothing of the worker ran any more, in milliseconds. `null` if nobody measured it. |

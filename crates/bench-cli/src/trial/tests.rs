@@ -10,7 +10,7 @@ use crate::broker::{
 };
 use modernflowbench_core::suite::{
     MAX_FILES,
-    fixture::{Fixture, Parcel, locked, request, setup},
+    fixture::{self, Fixture, Parcel, locked, request},
 };
 use serde_json::{Value, json};
 use std::{
@@ -21,6 +21,13 @@ use std::{
 };
 
 const WORKER: &[u8] = b"worker";
+
+/// Most test workers run without access to inference.
+pub(super) fn setup() -> Setup {
+    let mut setup = fixture::setup();
+    setup.limits.inference = None;
+    setup
+}
 
 /// What a worker has.
 pub(super) struct Inside {
@@ -121,6 +128,9 @@ impl Fake {
     }
     pub(super) fn create<'p>(&self, plan: &'p Locked) -> Result<Runner<'p>> {
         self.create_with(plan, WORKER, setup().limits)
+    }
+    fn create_for<'p>(&self, plan: &'p Locked, account: &Account) -> Result<Runner<'p>> {
+        self.create_with(plan, WORKER, account.limits())
     }
     fn create_with<'p>(
         &self,
@@ -224,6 +234,7 @@ impl Room for FakeRoom {
             exit_code,
             oom_kills,
             project: File::open(&self.project)?,
+            unread: sandbox::unread(&self.stream),
         })
     }
 }
@@ -234,6 +245,13 @@ pub(super) fn never() -> AtomicBool {
 fn run_next(runner: &mut Runner<'_>) -> Result<Trial> {
     let turn = runner.turn()?.expect("a free place");
     runner.run(turn, None, &never())
+}
+/// The same with an approval.
+fn run_asking(runner: &mut Runner<'_>, account: &Account) -> Result<Trial> {
+    let turn = runner.turn()?.expect("a free place");
+    let mut script = |_: &str| (demand(), "text".into());
+    let inference = account.inference(&turn, &mut script).expect("an approval");
+    runner.run(turn, Some(inference), &never())
 }
 /// A plan whose workers have one second.
 pub(super) fn hasty() -> Locked {
@@ -337,14 +355,14 @@ fn a_lost_coordinator_repeats_nothing() {
                 inside.ask(1);
                 inside.answer();
             });
-            let mut runner = fake.create(&plan).unwrap();
-            run_next(&mut runner).unwrap();
-            fake.events();
             let account = Account::new(1, 1);
+            let mut runner = fake.create_for(&plan, &account).unwrap();
+            let mut script = |_: &str| (demand(), "text".into());
+            run_asking(&mut runner, &Account::new(1, 1)).unwrap();
+            fake.events();
             let turn = runner.turn().unwrap().unwrap();
             let attempt = turn.attempt.clone();
             runner.crash = Some(point);
-            let mut script = |_: &str| (demand(), "text".into());
             let inference = account.inference(&turn, &mut script).ok();
             let lost = runner.run(turn, inference, &never()).err();
             assert_eq!(lost, Some(Error::Stuck(point.into())));
@@ -387,7 +405,8 @@ fn a_lost_coordinator_repeats_nothing() {
             assert_eq!(asked.len(), usize::from(launched && point != "launched"));
 
             let next = 1 + usize::from(launched);
-            assert_eq!(run_next(&mut runner).unwrap().report().cell, next);
+            let trial = run_asking(&mut runner, &Account::new(1, 1)).unwrap();
+            assert_eq!(trial.report().cell, next);
         }
     }
 }
@@ -774,8 +793,8 @@ fn a_late_worker_is_not_always_to_blame() {
     ] {
         let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
         *fake.0.exit.lock().unwrap() = exit;
-        let mut runner = fake.create(&plan).unwrap();
         let account = Account::new(1, 1);
+        let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
         let mut slow = |_: &str| {
             sleep(Duration::from_millis(1200));
@@ -840,8 +859,8 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
     ];
     let check = &|work: fn(&mut Inside, &Value)| {
         let fake = Fake::new(work);
-        let mut runner = fake.create(&plan).unwrap();
         let account = Account::new(1 << 40, 1 << 40);
+        let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
         let mut script = |_: &str| {
             sleep(Duration::from_millis(100));
@@ -879,6 +898,49 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
     assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
 }
 
+/// A read can end in EOF after the last poll. Cancellation can also
+/// arrive while the coordinator is stopping a worker that already answered.
+#[test]
+fn cancellation_counts_until_the_worker_has_stopped() {
+    let plan = locked();
+    for action in ["eof", "answer", "invalid", "unsettled"] {
+        let cancel = Arc::new(never());
+        let during_read = cancel.clone();
+        let fake = Fake::new(move |inside, _| match action {
+            "eof" => {
+                sleep(Duration::from_millis(10));
+                during_read.store(true, Ordering::Relaxed);
+            }
+            "answer" => inside.answer(),
+            "invalid" => inside.write(b"invalid\n"),
+            _ => assert_eq!(inside.ask(1), None),
+        });
+        let stopping = cancel.clone();
+        *fake.0.stopping.lock().unwrap() =
+            Some(Box::new(move || stopping.store(true, Ordering::Relaxed)));
+        let account = Account::new(1, 1);
+        let uncertain = action == "unsettled";
+        let mut runner = if uncertain {
+            fake.create_for(&plan, &account)
+        } else {
+            fake.create(&plan)
+        }
+        .unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let mut lost = |_: &str| (Simulated::Lost { units: 1 }, "reply".into());
+        let inference = uncertain.then(|| account.inference(&turn, &mut lost).unwrap());
+        let trial = runner.run(turn, inference, &cancel).unwrap();
+        let expected = if uncertain {
+            End::Unsettled
+        } else {
+            End::Cancelled
+        };
+        assert_eq!(trial.report().end, expected, "{action}");
+        assert_eq!(trial.report().operations.len(), usize::from(uncertain));
+        assert!(trial.report().answer.is_none() && trial.result().is_none());
+    }
+}
+
 /// Somebody else can use a journal for longer than a trial may take. The worker
 /// cannot do anything about that.
 #[test]
@@ -886,8 +948,8 @@ fn nothing_is_sent_while_a_journal_is_busy() {
     let plan = hasty();
     let check = &|broker: bool, broken: bool| {
         let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
-        let mut runner = fake.create(&plan).unwrap();
         let account = Account::new(1, 1);
+        let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
         let journals = [fake.dir().join("run.sqlite3"), account.journal()];
         let mut script = busy(&journals[usize::from(broker)], broken);
@@ -929,8 +991,8 @@ fn a_pause_is_not_held_against_a_worker() {
         });
         fake.0.lasting.store(lasting, Ordering::Relaxed);
         *fake.0.exit.lock().unwrap() = (Some(1), Some(0));
-        let mut runner = fake.create(&plan).unwrap();
         let account = Account::new(1, 1);
+        let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
         let mut script = busy(&account.journal(), false);
         let inference = account.inference(&turn, &mut script).unwrap();
@@ -939,8 +1001,6 @@ fn a_pause_is_not_held_against_a_worker() {
     }
 }
 
-/// Only a process of its own can stand still without disturbing others. It does
-/// so while the provider is busy, which takes no time in this test.
 #[test]
 fn no_moment_is_missing_next_to_a_provider() {
     for takes in [0, 200] {
@@ -956,6 +1016,35 @@ fn no_moment_is_missing_next_to_a_provider() {
     }
 }
 
+/// Simulate a coordinator that only resumes from its last read at EOF.
+/// Unlike the sandbox socket this one has no periodic wakeup.
+#[test]
+fn a_pause_during_the_final_read_is_seen() {
+    let (stream, mut worker) = UnixStream::pair().unwrap();
+    let plan = locked();
+    let db = Connection::open_in_memory().unwrap();
+    let child = spawn(move || {
+        let mut start = [0; 2];
+        worker.read_exact(&mut start).unwrap();
+        sleep(Duration::from_millis(ABSENT_MS as u64 + 200));
+    });
+    let mut talk = Talk {
+        db: &db,
+        plan: &plan,
+        stream: &stream,
+        session: "session",
+        received: Vec::new(),
+        deadline: boot_ms() + 10_000,
+        cancel: &never(),
+        watch: Watch::new(boot_ms()),
+    };
+    assert_eq!(talk.run(b"x", None).unwrap_err().0, End::Exited);
+    child.join().unwrap();
+    assert!(talk.watch.absent.into_inner());
+}
+
+/// Only a process of its own can stand still without disturbing others. It does
+/// so while the provider is busy, which takes no time in this test.
 #[test]
 fn a_pause_is_not_the_time_of_a_provider() {
     const CHILD: &str = "MFB_TEST_PAUSE";
@@ -967,8 +1056,8 @@ fn a_pause_is_not_the_time_of_a_provider() {
     }
     let plan = hasty();
     let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
-    let mut runner = fake.create(&plan).unwrap();
     let account = Account::new(1, 1);
+    let mut runner = fake.create_for(&plan, &account).unwrap();
     let turn = runner.turn().unwrap().unwrap();
     let mut paused = |_: &str| {
         let process = std::process::id();
@@ -1071,8 +1160,8 @@ fn nothing_is_sent_after_the_end() {
     let (plan, cancel) = (hasty(), never());
     for end in [End::Timeout, End::Cancelled] {
         let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
-        let mut runner = fake.create(&plan).unwrap();
         let account = Account::new(1, 1);
+        let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
         let mut script = |_: &str| {
             match end {
@@ -1093,8 +1182,8 @@ fn nothing_is_sent_after_the_end() {
 fn an_approval_that_does_not_end_is_reported() {
     let plan = locked();
     let fake = Fake::new(|inside, _| inside.answer());
-    let mut runner = fake.create(&plan).unwrap();
     let account = Account::new(1, 1);
+    let mut runner = fake.create_for(&plan, &account).unwrap();
     let turn = runner.turn().unwrap().unwrap();
     let mut script = unused;
     let inference = account.inference(&turn, &mut script).unwrap();
@@ -1155,8 +1244,8 @@ fn an_approval_that_does_not_end_is_reported() {
 fn an_approval_has_to_be_valid_at_the_start() {
     let plan = locked();
     let fake = Fake::new(|_, _| ());
-    let mut runner = fake.create(&plan).unwrap();
     let account = Account::new(1, 1);
+    let mut runner = fake.create_for(&plan, &account).unwrap();
     let mut script = unused;
     // One that nobody uses ends as well, so there is enough for the next.
     let turn = runner.turn().unwrap().unwrap();
@@ -1167,22 +1256,62 @@ fn an_approval_has_to_be_valid_at_the_start() {
     let refused = runner.run(turn, Some(inference), &never()).err();
     assert_eq!(refused, Some(Error::Scope));
 
-    // A cap that no request can stay below would look like the worker's fault.
-    for cap in [-1, 0, 2, 3] {
-        let account = Account::new(1, 1);
+    // An arm with another allowance or less time could win or lose by that.
+    let turn = runner.turn().unwrap().unwrap();
+    assert_eq!(runner.run(turn, None, &never()).err(), Some(Error::Scope));
+    for (n, change) in [
+        |terms: &mut Terms, _: &mut i64| terms.allowance = 2,
+        |terms: &mut Terms, _: &mut i64| terms.max_calls -= 1,
+        |_: &mut Terms, cap: &mut i64| *cap = 2,
+        |_: &mut Terms, cap: &mut i64| *cap = 0,
+        |_: &mut Terms, cap: &mut i64| *cap = -1,
+        |terms: &mut Terms, _: &mut i64| terms.deadline_boot_ms = boot_ms() + 60_000,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let account = Account::new(2, 1);
         let turn = runner.turn().unwrap().unwrap();
-        let mut inference = account.inference(&turn, &mut script).unwrap();
-        inference.request_cap = cap;
+        let mut terms = account.terms(turn.scope(id(1), route(Billing::Subscription)));
+        let mut request_cap = 1;
+        change(&mut terms, &mut request_cap);
+        let consent = account.broker.approve(terms, true, true).unwrap();
+        let inference = Inference {
+            broker: &account.broker,
+            lease: account.broker.reserve(terms, consent).unwrap(),
+            request_cap,
+            script: &mut script,
+        };
         let refused = runner.run(turn, Some(inference), &never()).err();
-        assert_eq!(refused, Some(Error::Scope), "{cap}");
+        assert_eq!(refused, Some(Error::Scope), "{n}");
     }
+
+    // Approval alone cannot keep an expiring login alive.
+    let account = Account::new(1, 1);
+    let turn = runner.turn().unwrap().unwrap();
+    let inference = account.inference(&turn, &mut script).unwrap();
+    account
+        .broker
+        .refresh(Session {
+            route: route(Billing::Subscription),
+            window: id(10),
+            expires_boot_ms: boot_ms() + 60_000,
+            guaranteed_through_ms: boot_ms() + 3_600_000,
+            proof: Some(Enforcement::IncludedOnly {
+                max_enforceable_request_units: 2,
+            }),
+        })
+        .unwrap();
+    assert_eq!(
+        runner.run(turn, Some(inference), &never()).err(),
+        Some(Error::Scope)
+    );
 
     // Nor may an earlier request take a part of it, or be missing here.
     for earlier in [demand(), Simulated::Lost { units: 1 }] {
-        let account = Account::new(2, 2);
+        let account = Account::new(1, 1);
         let turn = runner.turn().unwrap().unwrap();
-        let mut inference = account.inference(&turn, &mut script).unwrap();
-        inference.request_cap = 1;
+        let inference = account.inference(&turn, &mut script).unwrap();
         let request = Request {
             scope: inference.lease.scope(),
             request: id(9),
@@ -1195,6 +1324,84 @@ fn an_approval_has_to_be_valid_at_the_start() {
     }
     assert_eq!(fake.events(), Vec::<String>::new());
     assert!(runner.receipts().unwrap().is_empty());
+}
+
+#[test]
+fn every_arm_gets_the_same_inference_after_reopening() {
+    let plan = locked();
+    let fake = Fake::new(|inside, _| {
+        inside.ask(1).unwrap();
+        inside.ask(2).unwrap();
+        inside.answer();
+    });
+    let account = Account::new(2 * plan.schedule().len() as i64, 2);
+    drop(fake.create_for(&plan, &account).unwrap());
+    for cell in 0..plan.schedule().len() {
+        let mut runner = fake.open(&plan).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let mut script = unused;
+        let mut inference = account.inference(&turn, &mut script).unwrap();
+        inference.request_cap = 2;
+        assert_eq!(
+            runner.run(turn, Some(inference), &never()).err(),
+            Some(Error::Scope)
+        );
+        let trial = run_asking(&mut runner, &account).unwrap();
+        let report = trial.report();
+        assert_eq!(
+            (report.cell, report.end, report.operations.len()),
+            (cell, End::Collected, 2)
+        );
+    }
+    assert_eq!(account.broker.calls(), Ok(2 * plan.schedule().len() as u64));
+}
+
+#[test]
+fn revocation_ends_the_conversation() {
+    let plan = hasty();
+    for action in ["answer", "ask", "wait", "stopping"] {
+        let account = Arc::new(Account::new(2, 2));
+        let other = account.clone();
+        let fake = Fake::new(move |inside, _| {
+            inside.ask(1).unwrap();
+            if action != "stopping" {
+                other.broker.sign_out().unwrap();
+            }
+            match action {
+                "wait" => assert_eq!(inside.line(), None),
+                "ask" => assert_eq!(inside.ask(2), None),
+                _ => inside.answer(),
+            }
+        });
+        if action == "stopping" {
+            let other = account.clone();
+            *fake.0.stopping.lock().unwrap() =
+                Some(Box::new(move || other.broker.sign_out().unwrap()));
+        }
+        let mut runner = fake.create_for(&plan, &account).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let mut calls = 0;
+        let mut script = |_: &str| {
+            calls += 1;
+            (demand(), "reply".into())
+        };
+        let inference = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        let report = trial.report();
+        assert_eq!(
+            (report.end, report.detail.as_deref()),
+            (End::Interrupted, Some("Revoked")),
+            "{action}"
+        );
+        assert!(report.answer.is_none() && trial.result().is_none());
+        assert_eq!(
+            (report.operations.len(), calls, account.broker.calls()),
+            (1, 1, Ok(1))
+        );
+        if action == "wait" {
+            assert!(report.duration_ms.unwrap() < 1000);
+        }
+    }
 }
 
 /// No part of the conversation may carry anything from the grader.
@@ -1252,6 +1459,39 @@ fn no_grader_marker_reaches_a_worker() {
         assert_eq!(detail, Some("the request has a grader marker"));
     }
 
+    // The worker writes a marker only after the coordinator has started
+    // the callback, and closes its socket before the reply.
+    let (start, ready) = mpsc::channel();
+    let ready = Mutex::new(ready);
+    let (done, wrote) = mpsc::channel();
+    let queued = marker.clone();
+    let fake = Fake::new(move |inside, _| {
+        inside.send("infer", &json!({"id":1, "input":"question"}));
+        ready
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        inside.write(queued.as_bytes());
+        inside.stream.shutdown(std::net::Shutdown::Both).unwrap();
+        done.send(()).unwrap();
+    });
+    let account = Account::new(1, 1);
+    let mut runner = fake.create_for(&plan, &account).unwrap();
+    let turn = runner.turn().unwrap().unwrap();
+    let mut script = |_: &str| {
+        start.send(()).unwrap();
+        wrote.recv_timeout(Duration::from_secs(5)).unwrap();
+        (demand(), "reply".into())
+    };
+    let inference = account.inference(&turn, &mut script).unwrap();
+    let trial = runner.run(turn, Some(inference), &never()).unwrap();
+    assert_eq!(trial.report().end, End::Interrupted);
+    assert_eq!(
+        trial.report().detail.as_deref(),
+        Some("the request has a grader marker")
+    );
+
     // Whatever is wrong with a request, this comes first.
     let request = |id: u64, input: &str| json!({"id":id,"input":input});
     for request in [request(1, &marker), request(2, &marker), json!([marker])] {
@@ -1271,8 +1511,8 @@ fn no_grader_marker_reaches_a_worker() {
             inside.send("infer", &input);
             assert_eq!(inside.line(), None);
         });
-        let mut runner = fake.create(&plan).unwrap();
         let account = Account::new(1, 1);
+        let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
         let mut script = |_: &str| (demand(), format!("See {marker}."));
         let inference = account.inference(&turn, &mut script).unwrap();
@@ -1400,7 +1640,22 @@ fn route(billing: Billing) -> Route {
     }
 }
 
+/// In one attempt.
+const REQUESTS: i64 = 20;
+
 impl Account {
+    /// What every attempt gets.
+    pub(super) fn limits(&self) -> Limits {
+        let inference = Some(Quota {
+            requests: REQUESTS as u64,
+            units: self.each as u64,
+            units_per_request: 1,
+        });
+        Limits {
+            inference,
+            ..setup().limits
+        }
+    }
     pub(super) fn new(limit: i64, each: i64) -> Self {
         Self::with(limit, each, Billing::Subscription)
     }
@@ -1433,17 +1688,20 @@ impl Account {
             scratch,
         }
     }
-    fn lease(&self, scope: Scope) -> broker::Result<broker::Lease> {
-        let terms = Terms {
+    fn terms(&self, scope: Scope) -> Terms {
+        Terms {
             scope,
             window: id(10),
             plan_limit: self.limit,
             account_limit: self.limit,
             allowance: self.each,
-            max_calls: 1 << 20,
-            deadline_boot_ms: boot_ms() + 600_000,
-            settle_by_boot_ms: boot_ms() + 700_000,
-        };
+            max_calls: REQUESTS,
+            deadline_boot_ms: boot_ms() + 1_800_000,
+            settle_by_boot_ms: boot_ms() + 2_400_000,
+        }
+    }
+    fn lease(&self, scope: Scope) -> broker::Result<broker::Lease> {
+        let terms = self.terms(scope);
         let consent = self.broker.approve(terms, true, true)?;
         self.broker.reserve(terms, consent)
     }
@@ -1474,8 +1732,8 @@ fn inference_needs_approval_for_exactly_this_attempt() {
         }
         inside.answer();
     });
-    let mut runner = fake.create(&plan).unwrap();
     let account = Account::new(2, 2);
+    let mut runner = fake.create_for(&plan, &account).unwrap();
     // Nothing that can take time happens before the sandbox stops.
     let ledger = account.scratch.0.join("runner.sqlite3");
     let active = move || {
@@ -1512,7 +1770,7 @@ fn inference_needs_approval_for_exactly_this_attempt() {
             3 => scope.purpose = Purpose::Evaluation,
             _ => (),
         }
-        let account = Account::with(1, 1, billing);
+        let account = Account::with(2, 2, billing);
         let inference = Inference {
             broker: &account.broker,
             lease: account.lease(scope).unwrap(),
@@ -1537,8 +1795,8 @@ fn a_whole_run_stays_within_its_approval() {
         inside.ask(1).unwrap();
         inside.answer();
     });
-    let mut runner = fake.create(&plan).unwrap();
     let account = Account::new(plan.schedule().len() as i64, 1);
+    let mut runner = fake.create_for(&plan, &account).unwrap();
     let mut data = None;
     while let Some(turn) = runner.turn().unwrap() {
         let scope = turn.scope(id(1), route(Billing::Subscription));
@@ -1601,8 +1859,8 @@ fn a_refused_or_unsettled_request_ends_the_trial() {
             assert_eq!(inside.ask(*last), None);
             inside.answer();
         });
-        let mut runner = fake.create(&plan).unwrap();
         let account = Account::new(1, 1);
+        let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
         let mut script = |input: &str| script(input);
         let inference = account.inference(&turn, &mut script).unwrap();
@@ -1641,8 +1899,8 @@ fn a_request_needs_a_journal() {
         assert_eq!(inside.ask(1), None);
     });
     *dir.lock().unwrap() = fake.dir();
-    let mut runner = fake.create(&plan).unwrap();
     let account = Account::new(1, 1);
+    let mut runner = fake.create_for(&plan, &account).unwrap();
     let turn = runner.turn().unwrap().unwrap();
     let mut script = |_: &str| (demand(), "text".into());
     let inference = account.inference(&turn, &mut script).unwrap();
@@ -1656,8 +1914,8 @@ fn a_request_needs_a_journal() {
 fn a_request_that_was_never_sent_is_settled() {
     let plan = locked();
     let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
-    let mut runner = fake.create(&plan).unwrap();
     let account = Account::new(1, 1);
+    let mut runner = fake.create_for(&plan, &account).unwrap();
     expire_before_sending(&account.broker);
     let turn = runner.turn().unwrap().unwrap();
     let mut script = |_: &str| (demand(), "text".into());
@@ -1676,8 +1934,8 @@ fn a_worker_is_not_blamed_for_the_broker() {
     let plan = locked();
     for (n, detail) in ["Storage", "Revoked", "Throttled"].into_iter().enumerate() {
         let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
-        let mut runner = fake.create(&plan).unwrap();
         let account = Account::new(2, 1);
+        let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
         // Another plan uses the same account.
         let other = Scope {
@@ -1722,12 +1980,12 @@ fn a_worker_is_not_blamed_for_the_broker() {
 fn a_worker_cannot_ask_for_ever() {
     let plan = locked();
     let fake = Fake::new(|inside, _| {
-        let first = MOST_REQUESTS as u64 + 1;
+        let first = REQUESTS as u64 + 1;
         let refused = (1..=first).find(|id| inside.ask(*id).is_none());
         assert_eq!(refused, Some(first));
     });
-    let mut runner = fake.create(&plan).unwrap();
     let account = Account::new(1 << 40, 1 << 40);
+    let mut runner = fake.create_for(&plan, &account).unwrap();
     let turn = runner.turn().unwrap().unwrap();
     let mut script = |_: &str| (demand(), "text".into());
     let inference = account.inference(&turn, &mut script).unwrap();
@@ -1735,7 +1993,7 @@ fn a_worker_cannot_ask_for_ever() {
     let report = trial.report();
     let ended = (report.end, report.detail.as_deref());
     assert_eq!(ended, (End::Refused, Some("too many requests")));
-    assert_eq!(report.operations.len(), MOST_REQUESTS);
+    assert_eq!(report.operations.len(), REQUESTS as usize);
 }
 
 fn unused(_: &str) -> (Simulated, String) {

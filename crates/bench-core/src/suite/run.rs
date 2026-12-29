@@ -41,6 +41,28 @@ pub struct Limits {
     pub cpu_percent: u64,
     /// Processes and threads.
     pub tasks: u64,
+    /// `None` if no worker may ask for any.
+    pub inference: Option<Quota>,
+}
+
+/// Inference available to each worker in a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quota {
+    /// At most [`MAX_OPERATIONS`].
+    pub requests: u64,
+    /// Subscription units for the whole trial.
+    pub units: u64,
+    /// The broker reserves this many units before each request.
+    pub units_per_request: u64,
+}
+
+impl Quota {
+    fn useful(&self) -> bool {
+        (1..=MAX_OPERATIONS as u64).contains(&self.requests)
+            && (1..=strict::SAFE).contains(&self.units)
+            && (1..=self.units).contains(&self.units_per_request)
+    }
 }
 
 /// What all trials of a run have in common.
@@ -133,7 +155,7 @@ pub struct Report {
     pub proof: Proof,
 }
 
-/// `run-setup-1`. The run record and all of its trials refer to it.
+/// `run-setup-2`. The run record and all of its trials refer to it.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetupDocument {
@@ -240,7 +262,7 @@ impl Locked {
 pub struct Run {
     setup: Setup,
     plan_digest: String,
-    /// Digest of the `run-setup-1` document.
+    /// Digest of the `run-setup-2` document.
     digest: String,
     pub(super) record: String,
     objects: Objects,
@@ -248,7 +270,7 @@ pub struct Run {
 
 /// Whether something like this can have happened to a worker with `limit`
 /// milliseconds. Nobody may blame it without evidence that it was at fault.
-fn consistent(report: &Report, edited: bool, limit: u64) -> bool {
+fn consistent(report: &Report, edited: bool, limit: u64, requests: u64) -> bool {
     let answered = report.answer.is_some();
     let asked = !report.operations.is_empty();
     let killed = report.oom_kills.is_some_and(|kills| kills > 0);
@@ -280,7 +302,7 @@ fn consistent(report: &Report, edited: bool, limit: u64) -> bool {
         && edited == (report.end == End::Collected)
         && numbers.iter().flatten().all(|n| *n <= strict::SAFE)
         && report.exit_code.is_none_or(|code| code <= 255)
-        && report.operations.len() <= MAX_OPERATIONS
+        && report.operations.len() as u64 <= requests
 }
 
 impl Run {
@@ -295,13 +317,14 @@ impl Run {
         let sizes = [limits.memory_bytes, limits.project_bytes, limits.home_bytes];
         let others = [limits.scratch_bytes, limits.cpu_percent, limits.tasks];
         let useful = |limit: &u64| (1..=strict::SAFE).contains(limit);
-        if !sizes.iter().chain(&others).all(useful) {
+        let quota = limits.inference.as_ref().is_none_or(Quota::useful);
+        if !quota || !sizes.iter().chain(&others).all(useful) {
             return Err(Refusal::Config("limits"));
         }
         let mut objects = Objects::default();
         let plan_digest = plan.draft().digest();
         let document = SetupDocument {
-            format: "run-setup-1".into(),
+            format: "run-setup-2".into(),
             plan_digest: plan_digest.to_owned().try_into()?,
             setup,
         };
@@ -359,7 +382,13 @@ impl Run {
         self.check_plan(plan)?;
         let cell = plan.schedule().get(report.cell);
         let cell = cell.ok_or(Refusal::Format("cell"))?;
-        if !consistent(&report, left.is_some(), 1000 * plan.timeout_seconds()) {
+        let requests = self.setup.limits.inference.map_or(0, |q| q.requests);
+        if !consistent(
+            &report,
+            left.is_some(),
+            1000 * plan.timeout_seconds(),
+            requests,
+        ) {
             return Err(Refusal::Format("report"));
         }
         let edit = left.map(|left| plan.judge(report.cell, left)).transpose()?;

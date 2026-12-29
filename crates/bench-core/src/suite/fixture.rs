@@ -157,7 +157,8 @@ pub fn setup() -> Setup {
     let setup = json!({"stamp":{"namespace":"d".repeat(32),"created_ms":3},
         "worker_digest":hash(b"worker"),"sandbox_digest":hash(b"sandbox"),
         "limits":{"memory_bytes":1 << 28,"project_bytes":1 << 26,"home_bytes":1 << 24,
-            "scratch_bytes":1 << 24,"cpu_percent":100,"tasks":32}});
+            "scratch_bytes":1 << 24,"cpu_percent":100,"tasks":32,
+            "inference":{"requests":10000,"units":10000,"units_per_request":1}}});
     serde_json::from_value(setup).expect("setup")
 }
 

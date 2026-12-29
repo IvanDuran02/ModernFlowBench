@@ -155,6 +155,9 @@ impl Lease {
     pub fn scope(&self) -> Scope {
         self.terms.scope
     }
+    pub(crate) fn terms(&self) -> Terms {
+        self.terms
+    }
 }
 
 /// Trusted synthetic provider outcomes. Only the trusted simulator can
@@ -383,10 +386,12 @@ impl Broker {
     }
     /// The same for a controller that has not used the lease yet. Each of its
     /// requests may use up to `cap`.
-    pub(crate) fn validate_new_lease(&self, lease: &Lease, cap: i64) -> Result<()> {
+    pub(crate) fn validate_new_lease(&self, lease: &Lease, cap: i64, through: i64) -> Result<()> {
         let s = self.valid_lease(lease, cap)?;
-        if cap > lease.terms.allowance {
-            return Err(Error::Unenforceable);
+        if lease.terms.deadline_boot_ms < through
+            || s.session.ok_or(Error::Denied)?.expires_boot_ms < through
+        {
+            return Err(Error::Expired);
         }
         s.store.unused(lease)
     }
@@ -398,6 +403,17 @@ impl Broker {
         s.check(lease.terms, cap)?;
         s.store.validate_lease(lease, s.now())?;
         Ok(s)
+    }
+
+    /// Check continued consent between calls. A temporary throttle on new
+    /// requests does not revoke an existing approval.
+    pub(crate) fn validate_active(&self, lease: &Lease, cap: i64) -> Result<()> {
+        let s = self.state()?;
+        if Some(lease.login) != s.login {
+            return Err(Error::Revoked);
+        }
+        s.check(lease.terms, cap)?;
+        s.store.validate_active(lease, s.now())
     }
 
     /// Fails if this broker has never issued the lease.

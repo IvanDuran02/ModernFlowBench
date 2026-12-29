@@ -16,8 +16,8 @@ use crate::broker::{
 };
 use files::Problem;
 use modernflowbench_core::suite::{
-    Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, MAX_OPERATIONS, Namespace, Proof, Refusal,
-    Report, Run, Setup, Sha, Stamp, Tree, Trial, own_exit,
+    Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, Namespace, Proof, Quota, Refusal, Report, Run,
+    Setup, Sha, Stamp, Tree, Trial, own_exit,
 };
 use rusqlite::Connection;
 use sandbox::{Host, Spec, Systemd};
@@ -44,8 +44,6 @@ const GRACE_SECONDS: u64 = 60;
 const LEAST_MEMORY: u64 = 32 << 20;
 /// A worker that nobody listened to for this long may have needed that time.
 const ABSENT_MS: i64 = 1000;
-/// Requests in one trial. Tests cannot wait for that many.
-const MOST_REQUESTS: usize = if cfg!(test) { 20 } else { MAX_OPERATIONS };
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -144,6 +142,24 @@ pub struct Inference<'a> {
     /// What the synthetic provider does with an input, and the text that a
     /// worker gets if its request was accepted.
     pub script: &'a mut dyn FnMut(&str) -> (Simulated, String),
+}
+
+impl Inference<'_> {
+    fn quota(&self) -> Result<Quota> {
+        let terms = self.lease.terms();
+        let units = |n: i64| u64::try_from(n).map_err(|_| Error::Scope);
+        Ok(Quota {
+            requests: units(terms.max_calls)?,
+            units: units(terms.allowance)?,
+            units_per_request: units(self.request_cap)?,
+        })
+    }
+
+    fn valid(&self) -> Ended<()> {
+        self.broker
+            .validate_active(&self.lease, self.request_cap)
+            .map_err(|error| (End::Interrupted, format!("{error:?}")))
+    }
 }
 
 impl Drop for Inference<'_> {
@@ -325,7 +341,7 @@ impl<'p> Runner<'p> {
     fn carry_out(
         &self,
         turn: &Turn,
-        inference: Option<&mut Inference<'_>>,
+        mut inference: Option<&mut Inference<'_>>,
         cancel: &AtomicBool,
     ) -> Result<Trial> {
         self.recover()?;
@@ -337,7 +353,14 @@ impl<'p> Runner<'p> {
         if next.as_ref() != Some(turn) {
             return Err(Error::Stale);
         }
+        // Every arm gets the same, and for all of its time.
+        let approved = inference.as_deref().map(Inference::quota).transpose()?;
+        if approved != self.run.setup().limits.inference {
+            return Err(Error::Scope);
+        }
+        let seconds = self.plan.timeout_seconds();
         if let Some(inference) = &inference {
+            let through = boot_ms() + 1000 * (seconds + GRACE_SECONDS) as i64;
             let scope = inference.lease.scope();
             // The plan has no money to spend, and nothing could enforce more.
             let paid = scope.route.billing != Billing::Subscription;
@@ -345,7 +368,7 @@ impl<'p> Runner<'p> {
                 return Err(Error::Scope);
             }
             let (lease, cap) = (&inference.lease, inference.request_cap);
-            let valid = inference.broker.validate_new_lease(lease, cap);
+            let valid = inference.broker.validate_new_lease(lease, cap, through);
             valid.map_err(|error| match error {
                 broker::Error::Storage => Error::Storage,
                 _ => Error::Scope,
@@ -361,7 +384,6 @@ impl<'p> Runner<'p> {
         let task = wire::task(&turn.attempt, model, prompt).ok_or(Refusal::Limit("prompt"))?;
         let setup = self.run.setup();
         let memory = memory(self.plan, &setup.limits, &self.worker)?;
-        let seconds = self.plan.timeout_seconds();
         let mut report = Report {
             attempt: turn.attempt.clone(),
             cell: turn.cell,
@@ -403,6 +425,15 @@ impl<'p> Runner<'p> {
             }
         };
         self.point("opened")?;
+        // The sandbox can take time to open. Leave the place free if consent
+        // ended before the worker received its task.
+        if let Some(approval) = &inference
+            && let Err((_, detail)) = approval.valid()
+        {
+            report.proof = room.stop()?.proof;
+            report.detail = Some(detail);
+            return self.finish(report, None);
+        }
         journal::launch(&db, &turn.attempt)?;
         self.point("launched")?;
 
@@ -418,13 +449,36 @@ impl<'p> Runner<'p> {
             cancel,
             watch: Watch::new(began),
         };
-        let ended = talk.run(&task, inference);
+        let mut ended = talk.run(&task, inference.as_deref_mut());
         let absent = talk.watch.absent.into_inner();
+        let mut received = talk.received;
         self.point("answered")?;
         // A worker can close the conversation and go on.
         let left_early = matches!(ended, Err((End::Exited, _))) && !room.ended();
         // Everything else can take time, so it has to wait.
         let stopped = room.stop()?;
+        // A worker may have written while the provider was busy. Look for
+        // markers across the boundary between the partial line and the socket.
+        if let Err((End::Exited | End::Protocol | End::Refused | End::Timeout, _)) = ended {
+            received.extend(stopped.unread);
+            if self.plan.leaks(&received) {
+                ended = Err(marked("request"));
+            }
+        }
+        // Cancellation or revocation can race with the last socket operation
+        // or the stop itself. Never hide an unsettled dispatch.
+        if matches!(
+            ended,
+            Ok(_) | Err((End::Exited | End::Timeout | End::Protocol | End::Refused, _))
+        ) {
+            if cancel.load(Ordering::Relaxed) {
+                ended = Err((End::Cancelled, "cancelled".into()));
+            } else if let Some(approval) = inference
+                && let Err(reason) = approval.valid()
+            {
+                ended = Err(reason);
+            }
+        }
         report.operations = journal::operations(&db, &turn.attempt)?;
         report.proof = stopped.proof;
         report.duration_ms = u64::try_from(stopped.at - began).ok();
@@ -654,15 +708,7 @@ impl Talk<'_> {
         let ended = self.converse(task, inference);
         // It can also end right after a pause.
         self.watch.look();
-        match ended {
-            // Nobody has looked at a message that is too long, late or cut off.
-            Err((End::Exited | End::Protocol | End::Refused | End::Timeout, _))
-                if self.plan.leaks(&self.received) =>
-            {
-                Err(marked("request"))
-            }
-            ended => ended,
-        }
+        ended
     }
 
     fn converse(
@@ -671,10 +717,10 @@ impl Talk<'_> {
         mut inference: Option<&mut Inference<'_>>,
     ) -> Ended<String> {
         // The first line starts the worker.
-        self.send(b"\n")?;
-        self.send(task)?;
+        self.send(b"\n", inference.as_deref())?;
+        self.send(task, inference.as_deref())?;
         for number in 1.. {
-            let line = self.receive()?;
+            let line = self.receive(inference.as_deref())?;
             let message = wire::message(self.session, &line);
             // Whoever knows a marker has seen something that it must not see.
             // That matters more than anything else about a request.
@@ -696,7 +742,8 @@ impl Talk<'_> {
             }
             let refused = || (End::Refused, "inference was not approved".to_owned());
             let inference = inference.as_mut().ok_or_else(refused)?;
-            if number > MOST_REQUESTS as u64 {
+            // The broker refuses that as well, but this comes before the journal.
+            if number > inference.lease.terms().max_calls as u64 {
                 return Err((End::Refused, "too many requests".into()));
             }
             let text = self.infer(inference, number, &input)?;
@@ -708,7 +755,7 @@ impl Talk<'_> {
                     "the reply is empty, too long or has a NUL".into(),
                 )
             };
-            self.send(&output.ok_or_else(wrong)?)?;
+            self.send(&output.ok_or_else(wrong)?, Some(inference))?;
         }
         unreachable!("the loop only returns")
     }
@@ -719,8 +766,11 @@ impl Talk<'_> {
             request: Id::bind((number, input)),
             request_cap: to.request_cap,
         };
+        to.valid()?;
+        self.valid()?;
         // Only the provider may take its time.
         let (simulated, text) = self.watch.during(|| (to.script)(input));
+        to.valid()?;
         // That can take time. Nothing is sent once the trial has to end.
         self.valid()?;
         // If this coordinator is lost, its successor still knows the request.
@@ -767,13 +817,13 @@ impl Talk<'_> {
     }
 
     /// The next line. A worker that never ends it gets no more memory.
-    fn receive(&mut self) -> Ended<Vec<u8>> {
+    fn receive(&mut self, inference: Option<&Inference<'_>>) -> Ended<Vec<u8>> {
         let mut part = [0; 1 << 14];
         let mut searched = 0;
         loop {
             let end = self.received[searched..].iter().position(|b| *b == b'\n');
             // An answer that comes too late does not count.
-            self.valid()?;
+            self.check(inference)?;
             let end = end.map(|end| end + searched);
             let size = end.unwrap_or(self.received.len()) + 1;
             if size > wire::MAX_FRAME {
@@ -795,10 +845,19 @@ impl Talk<'_> {
         }
     }
 
+    // The broker holds its lock during the final dispatch check, so that
+    // callback uses valid() alone. Socket I/O also checks the approval.
+    fn check(&self, inference: Option<&Inference<'_>>) -> Ended<()> {
+        if let Some(approval) = inference {
+            approval.valid()?;
+        }
+        self.valid()
+    }
+
     /// A worker that does not read cannot hold this up.
-    fn send(&mut self, mut bytes: &[u8]) -> Ended<()> {
+    fn send(&mut self, mut bytes: &[u8], inference: Option<&Inference<'_>>) -> Ended<()> {
         while !bytes.is_empty() {
-            self.valid()?;
+            self.check(inference)?;
             match self.stream.write(bytes) {
                 Ok(n) => bytes = &bytes[n..],
                 Err(error) if again(&error) => (),

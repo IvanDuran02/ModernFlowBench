@@ -8,7 +8,7 @@
 //! fn unchecked(plan: &Locked, run: &Run, checked: Suite, driver: &mut dyn Driver, trial: &Trial)
 //!     -> Result<Option<Grade>>
 //! {
-//!     Grader { plan, run, checked, driver }.grade(trial)
+//!     Grader { plan, run, checked, verifier: None, driver }.grade(trial)
 //! }
 //! ```
 //! ```

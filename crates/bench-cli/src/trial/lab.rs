@@ -1,7 +1,7 @@
 //! Hostile workers in the real sandbox. None of them uses the network or any
 //! account, and nothing here is started by ordinary tests.
 use super::{
-    tests::{Account, Fake, demand, hasty, never, setup},
+    tests::{Account, Fake, check_end, demand, hasty, never, setup},
     *,
 };
 use crate::{broker::tests::Scratch, suite::tests::ran_one_test};
@@ -410,12 +410,8 @@ send(answer="done")
                 let body = format!("{WRITERS}\n{last}\ntime.sleep(60)");
                 let trial = trial_of(plan, &body, cancel, act);
                 let report = trial.report();
-                assert_eq!(
-                    (report.end, report.exit_code),
-                    (end, exit_code),
-                    "{report:?}"
-                );
-                assert_eq!(report.paused_ms, Some(0), "{report:?}");
+                check_end(report, end, last);
+                assert_eq!(report.exit_code, exit_code, "{report:?}");
                 let killed = report.oom_kills.is_some_and(|kills| kills > 0);
                 assert_eq!(killed, end == End::OutOfMemory, "{report:?}");
                 let outside = report.detail.as_deref() == Some("ended from outside");

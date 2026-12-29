@@ -786,6 +786,45 @@ fn a_worker_is_not_blamed_for_what_others_did() {
     }
 }
 
+// A journal flush can stall the coordinator for the entire one-second trial.
+// Only a measured gap with this reason can take the place of a timeout.
+fn matches_end(expected: End, end: End, detail: Option<&str>, paused_ms: Option<u64>) -> bool {
+    if end == expected {
+        return paused_ms == Some(0);
+    }
+    expected == End::Timeout
+        && end == End::Interrupted
+        && detail == Some("nobody listened for a while")
+        && matches!(paused_ms, Some(1_000..))
+}
+
+pub(super) fn check_end(report: &Report, expected: End, case: impl std::fmt::Debug) {
+    let detail = report.detail.as_deref();
+    assert!(
+        matches_end(expected, report.end, detail, report.paused_ms),
+        "expected {expected:?} for {case:?}, got {report:?}"
+    );
+}
+
+#[test]
+fn only_a_measured_stall_can_replace_a_timeout() {
+    use End::{Cancelled, Interrupted, Timeout};
+    let gap = Some("nobody listened for a while");
+    assert!(matches_end(Timeout, Timeout, None, Some(0)));
+    assert!(!matches_end(Timeout, Timeout, None, None));
+    assert!(!matches_end(Timeout, Timeout, None, Some(1_000)));
+    assert!(matches_end(Timeout, Interrupted, gap, Some(1_000)));
+    assert!(matches_end(Timeout, Interrupted, gap, Some(1_100)));
+    for paused in [None, Some(0), Some(999)] {
+        assert!(!matches_end(Timeout, Interrupted, gap, paused));
+    }
+    for detail in [None, Some("Storage"), Some("nobody listened")] {
+        assert!(!matches_end(Timeout, Interrupted, detail, Some(1_000)));
+    }
+    assert!(!matches_end(Cancelled, Interrupted, gap, Some(1_000)));
+    assert!(!matches_end(Timeout, Cancelled, gap, Some(1_000)));
+}
+
 /// It may have waited for something that the kernel killed. The time of a
 /// provider belongs to its workflow.
 #[test]
@@ -811,8 +850,7 @@ fn a_late_worker_is_not_always_to_blame() {
         };
         let inference = account.inference(&turn, &mut slow).unwrap();
         let trial = runner.run(turn, Some(inference), &never()).unwrap();
-        assert_eq!(trial.report().end, end);
-        assert_eq!(trial.report().paused_ms, Some(0));
+        check_end(trial.report(), end, exit);
     }
 }
 
@@ -852,22 +890,22 @@ fn a_sandbox_that_does_not_start_leaves_the_place_free() {
 #[test]
 fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
     let plan = hasty();
-    // Silence, a flood of allowed messages, and an answer that is too late.
-    let works: [fn(&mut Inside, &Value); 3] = [
-        |inside, _| assert_eq!(inside.line(), None),
-        |inside, _| {
+    type Script = fn(&mut Inside, &Value);
+    let works: [(&str, Script); 3] = [
+        ("silence", |inside, _| assert_eq!(inside.line(), None)),
+        ("request flood", |inside, _| {
             for id in 1.. {
                 if inside.ask(id).is_none() {
                     break;
                 }
             }
-        },
-        |inside, _| {
+        }),
+        ("late answer", |inside, _| {
             sleep(Duration::from_millis(1200));
             inside.answer();
-        },
+        }),
     ];
-    let check = &|work: fn(&mut Inside, &Value)| {
+    let check = &|case: &str, work: Script| {
         let fake = Fake::new(work);
         let account = Account::new(1 << 40, 1 << 40);
         let mut runner = fake.create_for(&plan, &account).unwrap();
@@ -879,13 +917,20 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
         let inference = account.inference(&turn, &mut script);
         let began = Instant::now();
         let trial = runner.run(turn, inference.ok(), &never()).unwrap();
-        assert_eq!(trial.report().end, End::Timeout);
-        assert!((1000..5000).contains(&trial.report().duration_ms.unwrap()));
-        assert!(began.elapsed() < Duration::from_secs(5));
+        let report = trial.report();
+        check_end(report, End::Timeout, case);
+        assert!(
+            matches!(report.duration_ms, Some(1000..5000)),
+            "{case} {report:?}"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{case} {report:?}"
+        );
     };
     std::thread::scope(|scope| {
-        for work in works {
-            scope.spawn(move || check(work));
+        for (case, work) in works {
+            scope.spawn(move || check(case, work));
         }
     });
 
@@ -1174,7 +1219,7 @@ fn nothing_is_sent_after_the_end() {
         };
         let inference = account.inference(&turn, &mut script).unwrap();
         let trial = runner.run(turn, Some(inference), &cancel).unwrap();
-        assert_eq!(trial.report().end, end);
+        check_end(trial.report(), end, "preparing a request");
         assert!(trial.report().operations.is_empty());
         assert_eq!(account.broker.calls(), Ok(0));
     }

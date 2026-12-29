@@ -73,12 +73,17 @@ enum Example {
     Original,
     Uneven,
     Ungated,
+    Missing,
+    Unrun,
     Timeout,
 }
 
 fn study(example: Example) -> Locked {
     let mut settings = request();
-    settings.config.fail_on_new_regression = example != Example::Ungated;
+    settings.config.fail_on_new_regression = matches!(
+        example,
+        Example::Original | Example::Uneven | Example::Timeout
+    );
     settings.config.repetitions = if example == Example::Uneven { 3 } else { 1 };
     settings.config.timeout_seconds = 2;
     let draft = Fixture::load().propose(settings, &mut Parcel).unwrap();
@@ -97,12 +102,14 @@ fn record(dir: &Path, plan: &Locked, count: usize, example: Example) {
         let heavy = place.task_id == "heavy";
         let round = place.repetition;
         let uneven = example == Example::Uneven;
-        let lost = (example == Example::Original && arm == "bare" && !heavy)
-            || (uneven && arm == "portable_current" && heavy && round > 1);
+        let lost =
+            (matches!(example, Example::Original | Example::Missing) && arm == "bare" && !heavy)
+                || (uneven && arm == "portable_current" && heavy && round > 1);
         let timeout = example == Example::Timeout && arm == "bare";
         let collected = !lost && !timeout;
         let duration = match (uneven, heavy, arm) {
             _ if timeout => 2_000,
+            _ if example == Example::Missing => 100,
             (true, false, "ordinary") => 1_000,
             (true, false, _) => 850,
             (true, true, "portable_current") => 200,
@@ -182,6 +189,16 @@ fn record(dir: &Path, plan: &Locked, count: usize, example: Example) {
                 _ => report["commands"] = json!([]),
             }
         }
+        if example == Example::Missing && arm == "ordinary" && !heavy {
+            // 20 ms for a completed check, 7 ms for mixed work and no
+            // known end for the last command.
+            report["commands"].as_array_mut().unwrap().extend([
+                json!({"start_ms":40,"end_ms":47,"steps":[["pytest"],["cat","file"]],"cwd":"/work",
+                    "status":"passed","start_state":1,"end_state":1}),
+                json!({"start_ms":60,"end_ms":null,"steps":[["pytest"]],"cwd":"/work",
+                    "status":"background","start_state":1,"end_state":null}),
+            ]);
+        }
         let reported = arm != "bare" && !(uneven && round == 3 && !heavy && arm != "ordinary");
         let activity = Activity::record(
             trial.attempt().to_owned().try_into().unwrap(),
@@ -214,6 +231,32 @@ impl Driver for Later {
             Parcel.observe(tree, queries, seed)
         }
     }
+}
+
+fn regrade(store: &Grades<'_>, cells: &[CellRecord]) -> Sha {
+    let key = Later.identity().try_into().unwrap();
+    let mut parcel = Later;
+    let mut checked = store.check(setup().stamp, &mut parcel).unwrap();
+    for cell in cells {
+        checked.regrade(cell.selected().unwrap()).unwrap();
+    }
+    assert!(Report::read(store, Some(&key), None).is_err());
+    store.close(Some(&key)).unwrap();
+    key
+}
+
+fn check_timing(summary: &str, rows: &str, secondary: bool) {
+    if secondary {
+        assert!(summary.contains("Time covers 1 round on 1 task with verdicts"));
+    } else {
+        assert!(summary.contains("Time covers 2 rounds on 2 tasks with verdicts"));
+        assert!(summary.contains(concat!(
+            "ordinary   total 300 ms (includes pauses)   ",
+            "weighted mean 133 ms (includes pauses)   ",
+            "reported check share 11.2676%"
+        )));
+    }
+    assert!(rows.contains("Harness checks 1 passed, 0 failed"));
 }
 
 #[test]
@@ -279,6 +322,7 @@ fn report_from_private_journals() {
                 for output in [&text, &html] {
                     assert!(output.contains("lies between -100 and 100 percentage points"));
                     assert_eq!(output.contains("Open run."), name == "open");
+                    assert!(!output.contains("the run is still open"));
                     assert_eq!(
                         output.contains("Secondary comparison."),
                         name == "secondary"
@@ -294,6 +338,7 @@ fn report_from_private_journals() {
                     }
                     for output in [&text, &html] {
                         let (summary, rows) = output.split_once("Final check reported").unwrap();
+                        check_timing(summary, rows, arm.is_some());
                         assert!(summary.contains(
                             "Cargo manifest changes unknown (not recorded by this version)"
                         ));
@@ -372,14 +417,7 @@ fn report_from_private_journals() {
         export("closed", None, None);
         if count == all {
             export("secondary", None, Some("bare"));
-            let key = Later.identity().try_into().unwrap();
-            let mut parcel = Later;
-            let mut checked = store.check(setup().stamp, &mut parcel).unwrap();
-            for cell in &cells {
-                checked.regrade(cell.selected().unwrap()).unwrap();
-            }
-            assert!(Report::read(&store, Some(&key), None).is_err());
-            store.close(Some(&key)).unwrap();
+            let key = regrade(&store, &cells);
             export("regrade", Some(&key), None);
         }
     }
@@ -394,6 +432,8 @@ fn report_gate_and_task_weights() {
     for (name, example) in [
         ("uneven", Example::Uneven),
         ("ungated", Example::Ungated),
+        ("missing", Example::Missing),
+        ("unrun", Example::Unrun),
         ("timeout", Example::Timeout),
     ] {
         let plan = study(example);
@@ -401,27 +441,33 @@ fn report_gate_and_task_weights() {
         std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
             .create(&dir)
             .unwrap();
-        record(&dir, &plan, plan.schedule().len(), example);
+        let launched = if example == Example::Unrun {
+            4
+        } else {
+            plan.schedule().len()
+        };
+        record(&dir, &plan, launched, example);
         fs::write(
             dir.join("plan.json"),
             plan.objects().get(plan.draft().digest()).unwrap(),
         )
         .unwrap();
         let store = Grades::open(&dir, &plan).unwrap();
-        let read = |mode: &str| {
-            let report = Report::read(&store, None, None).unwrap();
+        let read = |mode: &str, key: Option<&Sha>| {
+            let report = Report::read(&store, key, None).unwrap();
             report.export(&dir.join(mode)).unwrap();
             let doc = serde_json::to_value(&report).unwrap();
             assert_eq!(doc["basis"], "synthetic");
             (doc, report)
         };
         if example == Example::Ungated {
-            let (doc, report) = read("open");
+            let (doc, report) = read("open", None);
             assert_eq!(doc["evaluation_exit_code"], 3);
             assert!(report.text().contains("Open run."));
+            assert!(report.text().contains("incomplete (exit 3)"));
         }
-        store.close(None).unwrap();
-        let (doc, report) = read("closed");
+        let cells = store.close(None).unwrap();
+        let (doc, report) = read("closed", None);
         match example {
             Example::Ungated => {
                 assert_eq!(doc["evaluation_exit_code"], 0);
@@ -437,6 +483,36 @@ fn report_gate_and_task_weights() {
                     }
                 }
                 assert!(!report.text().contains("failed its regression gate"));
+                let key = regrade(&store, &cells);
+                let (again, _) = read("regrade", Some(&key));
+                assert_eq!(again["evaluation_exit_code"], 0);
+                assert_eq!(again["sealed"], true);
+                assert_ne!(again["arms"], doc["arms"]);
+            }
+            Example::Missing | Example::Unrun => {
+                assert_eq!(doc["sealed"], true);
+                assert_eq!(doc["evaluation_exit_code"], 3);
+                for output in [report.text(), report.html()] {
+                    assert!(output.contains("incomplete (exit 3) because a verdict is missing"));
+                    if example == Example::Missing {
+                        assert!(output.contains("Time (partly reported)"));
+                        assert!(output.contains("checks 20 ms, mixed 7 ms"));
+                    }
+                }
+                if example == Example::Missing {
+                    // Tied durations keep the pause of the scheduled place at each rank.
+                    let pauses: Vec<_> = plan
+                        .schedule()
+                        .iter()
+                        .filter(|p| p.arm_id == "ordinary")
+                        .map(|p| if p.task_id == "heavy" { 15 } else { 0 })
+                        .collect();
+                    let ordinary = &doc["arms"][0];
+                    assert_eq!(ordinary["p50"]["ms"], 100);
+                    assert_eq!(ordinary["p95"]["ms"], 100);
+                    assert_eq!(ordinary["p50"]["paused_ms"], pauses[0]);
+                    assert_eq!(ordinary["p95"]["paused_ms"], pauses[1]);
+                }
             }
             Example::Timeout => {
                 assert_eq!(doc["evaluation_exit_code"], 3);

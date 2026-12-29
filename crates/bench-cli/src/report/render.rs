@@ -315,9 +315,6 @@ impl Report {
                 "A matched comparison needs verified worker settings and complete verdicts.".into(),
             );
         }
-        if !self.sealed {
-            lines.push("Open run. These results can change.".into());
-        }
         if self.regrade.is_some() {
             lines.push("Exploratory regrade. The original evaluation stands.".into());
         }
@@ -327,14 +324,22 @@ impl Report {
         if self.evaluation_exit_code == 1 {
             lines.push("The original run failed its regression gate.".into());
         }
-        if let Some(reason) = self.incomplete_reason {
+        if !self.sealed {
+            let note = if self.evaluation_exit_code == 3 {
+                "Open run. The original evaluation is incomplete (exit 3)."
+            } else {
+                "Open run. These results can change."
+            };
+            lines.push(note.into());
+        } else if let Some(reason) = self.incomplete_reason {
             lines.push(format!(
                 "The original evaluation is incomplete (exit 3) because {reason}."
             ));
         }
         lines.push("Synthetic run. Harness reports can be incomplete or wrong. These results describe what happened and cannot show cause.".into());
-        lines.push(format!("Time covers {} rounds on {} tasks with verdicts in both arms. Check shares use {} rounds with both reports.",
-            self.paired_rounds, self.paired_tasks, self.reported_rounds));
+        let count = |n, unit| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+        lines.push(format!("Time covers {} on {} with verdicts in both arms. Check shares use {} with both reports.",
+            count(self.paired_rounds, "round"), count(self.paired_tasks, "task"), count(self.reported_rounds, "round")));
         lines.extend(self.arms.iter().map(Arm::time));
         if !common.is_empty() {
             let messages = common.iter().cloned().collect::<Vec<_>>().join(", ");

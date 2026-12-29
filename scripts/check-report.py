@@ -198,6 +198,13 @@ def check(folder, run, grades, plan):
     for key, value in wanted.items():
         assert report[key] == value, (folder.name, key, report[key], value)
     assert report == wanted
+    if folder.parent.name in ("missing", "unrun"):
+        assert not plan["fail_on_new_regression"] and report["sealed"]
+        missing = [row["status"] for row in rows if row["status"] not in ("pass", "fail")]
+        assert missing == (["invalid"] if folder.parent.name == "missing" else ["unrun", "unrun"])
+        assert report["evaluation_exit_code"] == 3
+    if folder.parent.name == "ungated" and folder.name == "regrade":
+        assert report["evaluation_exit_code"] == 0 and report["regrade"]
     assert stat.S_IMODE(folder.stat().st_mode) == 0o700
     assert {p.name for p in folder.iterdir()} == {"report.json", "report.html", "junit.xml"}
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in folder.iterdir())
@@ -231,7 +238,8 @@ with tempfile.TemporaryDirectory() as tmp:
     examples = Path(tmp) / "examples"
     for name, modes in {
         "full": ["closed", "secondary", "regrade"], "partial": ["open", "closed"], "empty": ["open", "closed"],
-        "uneven": ["closed"], "ungated": ["open", "closed"], "timeout": ["closed"],
+        "uneven": ["closed"], "ungated": ["open", "closed", "regrade"], "timeout": ["closed"],
+        "missing": ["closed"], "unrun": ["closed"],
     }.items():
         root = examples if name in ("full", "partial", "empty") else Path(tmp)
         directory = root / name
@@ -241,4 +249,4 @@ with tempfile.TemporaryDirectory() as tmp:
             for mode in modes:
                 check(directory / mode, run, grades, plan)
 assert not validate.is_valid(json.loads((ROOT / "plan/m0/examples/report.json").read_text()))
-print("All eleven reports agree with an independent calculation from the stored grades.")
+print("All fourteen reports agree with an independent calculation from the stored grades.")

@@ -27,11 +27,14 @@ pub struct Omitted {
 }
 
 impl Omitted {
+    /// All files and directories inside output roots share one allowance.
+    pub const MAX_ENTRIES: usize = 100_000;
+
     /// Include one non-directory entry. Sparse lengths need not fit in a
     /// JSON counter, even with a small sandbox memory limit.
     pub fn add(&mut self, bytes: u64) -> Result<()> {
         let total = self.bytes.saturating_add(bytes);
-        if self.files >= strict::SAFE || total > strict::SAFE {
+        if self.files >= Self::MAX_ENTRIES as u64 || total > strict::SAFE {
             return Err(Refusal::Limit("omitted"));
         }
         self.files += 1;

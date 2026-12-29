@@ -99,7 +99,7 @@ fn sparse_output_counters_never_wrap() {
     assert_eq!(total.add(1), Err(Refusal::Limit("omitted")));
     assert_eq!(total.add(u64::MAX), Err(Refusal::Limit("omitted")));
     let mut full = Omitted {
-        files: strict::SAFE,
+        files: Omitted::MAX_ENTRIES as u64,
         bytes: 0,
     };
     assert_eq!(full.add(0), Err(Refusal::Limit("omitted")));

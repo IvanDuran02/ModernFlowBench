@@ -64,8 +64,8 @@ pub(super) fn read(root: &File, start: &Tree) -> Result<Tree, Problem> {
     capture(root, start, None).map(|(tree, _)| tree)
 }
 
-/// Read the source and account for output separately. The same traversal
-/// bounds and descriptor checks apply to both, even inside a cache.
+/// Read the source and account for output separately. Both walks are
+/// bounded and use the same descriptor checks, even inside a cache.
 pub(super) fn capture(
     root: &File,
     start: &Tree,
@@ -73,10 +73,16 @@ pub(super) fn capture(
 ) -> Result<(Tree, Omitted), Problem> {
     let owner = rustix::process::geteuid().as_raw();
     let mut free = entries(start) + MAX_ENTRIES;
+    let mut output_free = Omitted::MAX_ENTRIES;
     let (mut files, mut bytes) = (BTreeMap::new(), 0);
     let mut omitted = Omitted::default();
     let mut open = |handle: File, path: String, generated| {
-        let names = names(&handle, &path, &mut free)?;
+        let remaining = if generated {
+            &mut output_free
+        } else {
+            &mut free
+        };
+        let names = names(&handle, &path, remaining)?;
         let folder = Folder {
             handle,
             path,
@@ -120,9 +126,6 @@ pub(super) fn capture(
         }
         if !kind.is_dir() && !kind.is_file() {
             return Err(Rule(format!("{place}: neither a file nor a folder")));
-        }
-        if policy.is_some() && kind.is_file() && meta.nlink() != 1 {
-            return Err(Rule(format!("{place}: hard link")));
         }
         let file = readable(&handle, &meta).map_err(failed)?;
         let generated = folder.generated;
@@ -215,10 +218,13 @@ mod tests {
         );
         // An old plan never skipped the link, even below a known name.
         assert!(matches!(read(&root, &Tree::default()), Err(Rule(_))));
-        let alias = scratch.0.join("alias");
-        fs::hard_link(output.join(weird), &alias).unwrap();
-        assert!(matches!(collect(), Err(Rule(s)) if s.contains("hard link")));
-        fs::remove_file(alias).unwrap();
+        // A workspace package can be hard-linked into node_modules.
+        // Each source name is still read and checked as a regular file.
+        fs::hard_link(scratch.0.join("build"), output.join("copy")).unwrap();
+        let (linked, skipped) = collect().unwrap();
+        assert_eq!(linked, source);
+        assert_eq!(skipped.files, omitted.files + 1);
+        assert_eq!(skipped.bytes, omitted.bytes + 1);
         for name in ["dist", "pkg/target", "pkg/node_modules.bak/tool", "tests"] {
             let link = scratch.0.join(name);
             symlink("node_modules", &link).unwrap();
@@ -227,6 +233,27 @@ mod tests {
         }
         fs::create_dir_all(output.join("d/".repeat(MAX_DEPTH))).unwrap();
         assert!(matches!(collect(), Err(Rule(s)) if s.contains("nested too deeply")));
+    }
+
+    #[test]
+    fn caches_share_one_limit_apart_from_source() {
+        let plan = suite::fixture::locked();
+        let scratch = Scratch::new();
+        let root = File::open(&scratch.0).unwrap();
+        let collect = || capture(&root, &Tree::default(), plan.generated_dirs());
+        let dirs = ["target", "node_modules"].map(|dir| scratch.0.join(dir));
+        for dir in &dirs {
+            fs::create_dir(dir).unwrap();
+        }
+        for n in 0..Omitted::MAX_ENTRIES {
+            File::create(dirs[n % 2].join(n.to_string())).unwrap();
+        }
+        let (source, omitted) = collect().unwrap();
+        assert_eq!(source, Tree::default());
+        assert_eq!(omitted.files, 100_000);
+        assert_eq!(omitted.bytes, 0);
+        File::create(dirs[0].join("extra")).unwrap();
+        assert!(matches!(collect(), Err(Rule(s)) if s.contains("too many files and folders")));
     }
 
     #[test]

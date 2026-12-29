@@ -14,21 +14,34 @@ def put(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
 
+roots = {"link": ".", "nested link": "packages/a", "test link": "tests/e2e",
+         "tracked link": "tools/build"}
 if case == "clean":
     pass
 elif case == "binary":
     os.mkdir("build")
     subprocess.run(["gcc", "-std=c23", "src/parcel.c", "-o", "build/parcel"], check=True)
-elif case in ("link", "nested link"):
-    root = Path("packages/a" if case == "nested link" else ".")
-    tool = root / "node_modules/.bin/tool"
+elif case in roots:
+    tool = Path(roots[case]) / "node_modules/.bin/tool"
     tool.parent.mkdir(parents=True)
     tool.symlink_to("../pkg/tool")
-elif case == "venv":
-    subprocess.run([sys.executable, "-Im", "venv", "--without-pip", ".venv"], check=True)
-    assert Path(".venv/lib64").is_symlink()
+elif case in (".venv", "venv"):
+    subprocess.run([sys.executable, "-Im", "venv", "--without-pip", case], check=True)
+    assert (Path(case) / "lib64").is_symlink()
 elif case == "nested cache":
     put("src/pkg/__pycache__/pkg.pyc", b"unchecked")
+elif case == "test cache":
+    sys.path.insert(0, "tests")
+    import test_rates
+    assert Path(test_rates.__cached__).is_file()
+elif case == "tracked cache":
+    put("tools/build/__pycache__/gen.pyc", b"unchecked")
+elif case == "linked original":
+    Path("node_modules/.pnpm").mkdir(parents=True)
+    os.link("src/parcel.c", "node_modules/.pnpm/parcel.c")
+elif case == "linked edit":
+    os.mkdir("dist")
+    os.link("src/rates.def", "dist/rates.def")
 elif case == "poison":
     put("build/trap.h", b"#error reused worker file\n")
 elif case == "source link":
@@ -39,10 +52,12 @@ elif case == "source size":
 elif case.endswith(" MiB"):
     put("build/cache", b"x" * (int(case.split()[0]) << 20))
 else:
-    root = "unexpected" if case == "source count" else "crates/a/target"
-    count = 300 if case == "source count" else int(case)
+    folders = {"source count": "unexpected", "mypy": ".mypy_cache", "51000": "node_modules"}
+    root = folders.get(case, "crates/a/target")
+    count = 300 if case in ("source count", "mypy") else int(case)
+    Path(root).mkdir(parents=True)
     for n in range(count):
-        put(f"{root}/{n}", b"x")
+        Path(f"{root}/{n}").write_bytes(b"" if case == "51000" else b"x")
 send(answer="done")
 "##;
 
@@ -50,6 +65,8 @@ send(answer="done")
 #[ignore = "dedicated Linux lab with systemd, Bubblewrap, Python venv and GCC"]
 fn build_output_does_not_change_a_verified_grade() {
     let mut fixture = Fixture::load().without_material_gaps();
+    fixture.0["project"]["tests/test_rates.py"] = json!("assert 2 + 2 == 4\n");
+    fixture.0["project"]["tools/build/gen.py"] = json!("# tracked generator\n");
     fixture.0["cases"]
         .as_array_mut()
         .unwrap()
@@ -61,7 +78,7 @@ fn build_output_does_not_change_a_verified_grade() {
     ));
     let mut driver = Verifier::new(Recipe::Parcel).unwrap();
     let mut config = request();
-    config.config.repetitions = 5;
+    config.config.repetitions = 8;
     config.config.timeout_seconds = 15;
     config.portable = false;
     let draft = fixture.propose(config, &mut driver).unwrap();
@@ -93,14 +110,23 @@ fn build_output_does_not_change_a_verified_grade() {
         "clean",
         "binary",
         "link",
+        ".venv",
         "venv",
         "200",
         "7 MiB",
         "300",
         "9 MiB",
         "10001",
+        "51000",
+        "mypy",
         "nested cache",
         "nested link",
+        "test cache",
+        "test link",
+        "tracked cache",
+        "tracked link",
+        "linked original",
+        "linked edit",
         "poison",
         "source link",
         "source size",

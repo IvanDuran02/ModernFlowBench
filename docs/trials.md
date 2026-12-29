@@ -59,7 +59,7 @@ An edit is the difference between the arm's starting files and the source left i
 
 The [locked list of build folders](suite.md#reserve-build-folders) applies at every depth and in every arm. Inside them the coordinator counts entries using metadata only. It never opens a file for reading or follows a link. As with scratch space, the contents are unavailable for later inspection, including for grader markers. An unexpected file elsewhere stays in the edit, even if a build produced it or the worker added it to `.gitignore`.
 
-The coordinator refuses a symbolic link in place of a build folder. A new plan also refuses a source file with multiple hard links, so a build product cannot be linked back into the source. The scorer rejects a submitted patch under a reserved folder, including when it reopens a trial. The [verifier](grading.md#isolated-verifier) rebuilds from the complete snapshot with the source edit applied.
+The coordinator refuses a symbolic link in place of a build folder. If a tool hard-links a source file into a cache, the coordinator still reads and checks the bytes at the source path. It counts the cache name as output. The [verifier](grading.md#isolated-verifier) rebuilds from the complete snapshot with the source edit applied. It gets independent files. The scorer rejects a submitted patch under a reserved folder, including when it reopens a trial.
 
 - **Managed paths** belong to a component that some arm lacks, such as `AGENTS.md` or a README that the bare arm does not have. Changes there are kept as evidence, but no arm is graded on them. Otherwise an arm could win or lose because of a file that others never had.
 - **Protected paths** are named by the author of the case. An edit that touches one is kept and must not be graded.
@@ -150,7 +150,7 @@ Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user s
 - **Trust.** The kernel, systemd, Bubblewrap and the user account of the coordinator are trusted. A bug in the kernel could let a worker out. For projects that you do not trust, a [virtual machine](vm-lab.md) is the stronger boundary, and it is not connected yet.
 - **Visible.** A worker can see which programs are installed in `/usr`, and what the kernel tells everyone about the computer. An update of the system between two trials changes the tools of the later one. Nothing notices that yet.
 - **Memory.** All files count towards the memory limit. A dependency cache or a large build can need more than fits.
-- **Capture.** The worker can add 50,000 files and folders. The entire walk, including output, allows 64 levels of directories and counters up to 2^53 − 1. The [project size limits](suite.md#limits) apply to the remaining files. A larger source tree can still exceed the [verifier's limits](grading.md#isolated-verifier) and give `invalid/grader`. Put build products in a reserved directory or in scratch space.
+- **Capture.** The worker can add 50,000 files and folders, including the roots of output directories. Inside those directories, new plans allow another 100,000 entries in total. The entire walk allows 64 levels of directories and counters up to 2^53 − 1. The [project size limits](suite.md#limits) apply to the remaining files. A larger source tree can still exceed the [verifier's limits](grading.md#isolated-verifier) and give `invalid/grader`. For larger caches, point the tool directly at scratch space. A symbolic link from `target` to `/tmp/target` makes the trial `unusable`.
 - **Disk.** One trial adds at most the changed files, up to 64 MiB, and its records. Nothing is deleted during a run.
 - **Time.** The deadline follows the clock of the computer, including sleep. A trial without an answer after a sleep is not held against the worker, but its place is used up. If the answer still comes in time, the trial counts and its duration includes the sleep, which no record shows. [Issue 26](https://github.com/IvanDuran02/ModernFlowBench/issues/26) tracks this. Pauses of less than a second count as its time, and so does a provider that is slow. A worker that shares the computer with other programs has less of it.
 - **Workers.** Only scripts have run here. No agent has, and nothing here says anything about a real workflow. Live checks belong to M2.6b.
@@ -174,7 +174,7 @@ cargo test --locked -p modernflowbench --lib trial::lab -- --ignored
 
 ### Build output lab
 
-The [Parcel test](../crates/bench-cli/src/trial/pilot/output.rs) also needs Python's `venv` module and the [isolated verifier](grading.md#isolated-verifier). On Arch Linux the same rate edit earned `pass/verified` in all twelve cases. Only `src/rates.def` entered the patch. Each grade reopened from the journal.
+The [Parcel test](../crates/bench-cli/src/trial/pilot/output.rs) also needs Python's `venv` module and the [isolated verifier](grading.md#isolated-verifier). On Arch Linux the same rate edit earned `pass/verified` in all 21 cases. Only `src/rates.def` entered the patch. Each grade reopened from the journal.
 
 Giving GCC the planted header directly broke the build. Outside the policy, a link and a file one byte above 16 MiB each gave `fail/abandoned`. The verifier refused 300 unexpected source files with `invalid/grader`.
 

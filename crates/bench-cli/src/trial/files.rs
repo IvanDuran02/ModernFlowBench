@@ -1,5 +1,5 @@
 //! Read what a worker left, after everything that could write there has ended.
-use modernflowbench_core::suite::{self, GeneratedDirs, MAX_FILE, Omitted, Tree};
+use modernflowbench_core::suite::{self, Locked, MAX_FILE, Omitted, Tree};
 use rustix::fs::{Dir, Mode, OFlags, ResolveFlags, openat2};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -59,16 +59,20 @@ struct Folder {
 /// Inspect an entire sandbox in tests, including files outside the project.
 #[cfg(test)]
 pub(super) fn read(root: &File, start: &Tree) -> Result<Tree, Problem> {
-    capture(root, start, None).map(|(tree, _)| tree)
+    let (files, _) = capture(root, start, None)?;
+    Tree::new(files).map_err(|refusal| Rule(format!("{refusal:?}")))
 }
+
+pub(super) type Source = BTreeMap<String, suite::File>;
 
 /// Read the source and account for output separately. Both walks are
 /// bounded and use the same descriptor checks, even inside a cache.
 pub(super) fn capture(
     root: &File,
     start: &Tree,
-    policy: Option<&GeneratedDirs>,
-) -> Result<(Tree, Omitted), Problem> {
+    plan: Option<&Locked>,
+) -> Result<(Source, Omitted), Problem> {
+    let policy = plan.and_then(Locked::generated_dirs);
     let owner = rustix::process::geteuid().as_raw();
     let mut free = entries(start) + MAX_ENTRIES;
     let mut output_free = Omitted::MAX_ENTRIES;
@@ -157,22 +161,19 @@ pub(super) fn capture(
             )));
         }
         if !kind.is_file() {
-            // Only a link in this arm's starting tree can be retargeted.
-            // Never pass its handle to readable, even if the target is absent.
+            // Never pass a link to readable. A cache may hold another
+            // hard link to this entry, so read the text at each source name.
             if !kind.is_symlink() {
                 return Err(Rule(format!("{place}: neither a file nor a folder")));
-            }
-            if !start.is_link(&place) {
-                return Err(Rule(format!("{place}: new project links are not allowed")));
-            }
-            if meta.nlink() != 1 {
-                return Err(Rule(format!("{place}: multiply linked symbolic link")));
             }
             let target = rustix::fs::readlinkat(handle, "", Vec::new())
                 .map_err(|error| failed(error.into()))?;
             let target = target
                 .to_str()
                 .map_err(|_| Rule(format!("{place}: link target is not UTF-8")))?;
+            if !start.is_link(&place) && !plan.is_some_and(|p| p.is_managed(&place)) {
+                return Err(Rule(format!("{place}: new project links are not allowed")));
+            }
             files.insert(place, suite::File::link(target));
             continue;
         }
@@ -182,8 +183,9 @@ pub(super) fn capture(
         read.map_err(failed)?;
         files.insert(place, suite::File::new(mode & 0o100 != 0, &contents));
     }
-    let source = Tree::new(files).map_err(|refusal| Rule(format!("{refusal:?}")))?;
-    Ok((source, omitted))
+    // Only the plan can tell whether a dangling link is managed evidence.
+    // Run::record_files validates these entries before storing the edit.
+    Ok((files, omitted))
 }
 
 /// Open what a handle leads to, even if the worker has taken away its own
@@ -225,7 +227,7 @@ mod tests {
         let plan = suite::fixture::locked();
         let scratch = Scratch::new();
         let root = File::open(&scratch.0).unwrap();
-        let collect = || capture(&root, &Tree::default(), plan.generated_dirs());
+        let collect = || capture(&root, &Tree::default(), Some(&plan));
         let output = scratch.0.join("pkg/node_modules/.bin");
         fs::create_dir_all(&output).unwrap();
         symlink("/etc/passwd", output.join("tool")).unwrap();
@@ -241,8 +243,8 @@ mod tests {
             fs::write(scratch.0.join(name), "*").unwrap();
         }
         let (source, omitted) = collect().unwrap();
-        assert_eq!(source.files().len(), left.len());
-        assert!(left.iter().all(|name| source.files().contains_key(*name)));
+        assert_eq!(source.len(), left.len());
+        assert!(left.iter().all(|name| source.contains_key(*name)));
         assert_eq!((omitted.files, omitted.bytes), (5, (1 << 40) + 11 + 4 + 2));
         // An old plan never skipped the link, even below a known name.
         assert!(matches!(read(&root, &Tree::default()), Err(Rule(_))));
@@ -275,16 +277,18 @@ mod tests {
         ]))
         .unwrap();
         write(&scratch.0, &start).unwrap();
-        let collect = || capture(&root, &start, plan.generated_dirs());
+        let collect = || capture(&root, &start, Some(&plan));
         let cache = scratch.0.join("target");
         fs::create_dir(&cache).unwrap();
         symlink("/outside", cache.join("tool")).unwrap();
         let (same, omitted) = collect().unwrap();
-        assert_eq!(same, start);
+        assert_eq!(&same, start.files());
         assert_eq!((omitted.files, omitted.bytes), (1, 8));
         let alias = scratch.0.join("alias");
         fs::hard_link(&alias, cache.join("alias")).unwrap();
-        assert!(matches!(collect(),Err(Rule(s)) if s.contains("multiply linked")));
+        let (same, copies) = collect().unwrap();
+        assert_eq!(&same, start.files());
+        assert_eq!((copies.files, copies.bytes), (2, 16));
         fs::remove_file(cache.join("alias")).unwrap();
 
         for target in [
@@ -298,7 +302,10 @@ mod tests {
             fs::remove_file(&alias).unwrap();
             symlink(target, &alias).unwrap();
             assert!(
-                matches!(collect(),Err(Rule(s)) if s.contains("Link")),
+                matches!(
+                    Tree::new(collect().unwrap().0),
+                    Err(suite::Refusal::Link(..))
+                ),
                 "{target}"
             );
         }
@@ -307,15 +314,12 @@ mod tests {
         assert!(matches!(collect(),Err(Rule(s)) if s.contains("UTF-8")));
         fs::remove_file(&alias).unwrap();
         symlink("source", &alias).unwrap();
-        assert_eq!(
-            collect().unwrap().0.files()["alias"].target(),
-            Some("source")
-        );
+        assert_eq!(collect().unwrap().0["alias"].target(), Some("source"));
         fs::remove_file(&alias).unwrap();
         fs::write(&alias, "source").unwrap();
-        assert!(!collect().unwrap().0.is_link("alias"));
+        assert!(collect().unwrap().0["alias"].target().is_none());
         fs::remove_file(scratch.0.join("bin/tool")).unwrap();
-        assert!(!collect().unwrap().0.files().contains_key("bin/tool"));
+        assert!(!collect().unwrap().0.contains_key("bin/tool"));
     }
 
     #[test]
@@ -323,7 +327,7 @@ mod tests {
         let plan = suite::fixture::locked();
         let scratch = Scratch::new();
         let root = File::open(&scratch.0).unwrap();
-        let collect = || capture(&root, &Tree::default(), plan.generated_dirs());
+        let collect = || capture(&root, &Tree::default(), Some(&plan));
         let write = |path: &str, text: &str| {
             let file = scratch.0.join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -342,7 +346,7 @@ mod tests {
         fs::create_dir_all(odd.join("build")).unwrap();
         fs::write(odd.join("build/x"), "b").unwrap();
         let (source, total) = collect().unwrap();
-        assert_eq!(source.files().keys().collect::<Vec<_>>(), ["src/kept"]);
+        assert_eq!(source.keys().collect::<Vec<_>>(), ["src/kept"]);
         assert_eq!(
             serde_json::json!(total),
             serde_json::json!({
@@ -355,8 +359,21 @@ mod tests {
         fs::write(odd.join("source"), "c").unwrap();
         assert!(matches!(collect(), Err(Rule(s)) if s.contains("not UTF-8")));
         fs::remove_file(odd.join("source")).unwrap();
+        symlink("../src/kept", odd.join("link")).unwrap();
+        assert!(matches!(collect(), Err(Rule(s)) if s.contains("source name is not UTF-8")));
+        fs::remove_file(odd.join("link")).unwrap();
+        symlink(
+            std::ffi::OsStr::from_bytes(b"\xff/build/x"),
+            scratch.0.join("alias"),
+        )
+        .unwrap();
+        assert!(matches!(collect(), Err(Rule(s)) if s.contains("link target is not UTF-8")));
+        fs::remove_file(scratch.0.join("alias")).unwrap();
         write(".git", "gitdir: ../other");
-        assert!(matches!(collect(), Err(Rule(_))));
+        assert!(matches!(
+            Tree::new(collect().unwrap().0),
+            Err(suite::Refusal::Path(path)) if path == ".git"
+        ));
     }
 
     #[test]
@@ -364,7 +381,7 @@ mod tests {
         let plan = suite::fixture::locked();
         let scratch = Scratch::new();
         let root = File::open(&scratch.0).unwrap();
-        let collect = || capture(&root, &Tree::default(), plan.generated_dirs());
+        let collect = || capture(&root, &Tree::default(), Some(&plan));
         let dirs = ["target", "node_modules"].map(|dir| scratch.0.join(dir));
         for dir in &dirs {
             fs::create_dir(dir).unwrap();
@@ -373,7 +390,7 @@ mod tests {
             File::create(dirs[n % 2].join(n.to_string())).unwrap();
         }
         let (source, omitted) = collect().unwrap();
-        assert_eq!(source, Tree::default());
+        assert!(source.is_empty());
         assert_eq!(omitted.files, 100_000);
         assert_eq!(omitted.bytes, 0);
         File::create(dirs[0].join("extra")).unwrap();

@@ -156,6 +156,12 @@ pub(super) fn valid_rule(rule: &str) -> bool {
     valid_path(rule.strip_suffix('/').unwrap_or(rule))
 }
 
+fn blocks(files: &BTreeMap<String, File>, path: &str) -> bool {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    path.match_indices('/')
+        .any(|(end, _)| files.contains_key(&path[..end]))
+}
+
 /// Relative paths and files, checked for escapes, collisions and size.
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
@@ -188,7 +194,9 @@ impl Tree {
             None
         }
     }
-    pub fn new(files: BTreeMap<String, File>) -> Result<Self> {
+    // Evidence can include managed links whose destination was removed.
+    // Validate every name and target before deciding which rows to grade.
+    pub(super) fn inspect(files: &BTreeMap<String, File>) -> Result<BTreeMap<&str, Option<&str>>> {
         if files.values().any(|f| f.bytes.len() > MAX_FILE) {
             return Err(Refusal::Limit(
                 "A project file exceeds 16 MiB. Split the file or select a smaller root.",
@@ -198,16 +206,16 @@ impl Tree {
         if let Some(reason) = Self::size_limit(files.len(), bytes) {
             return Err(Refusal::Limit(reason));
         }
-        let mut tree = Self {
-            files,
-            ..Self::default()
-        };
-        let wrong = |path: &&String| !valid_path(path) || tree.blocks(path);
-        if let Some(path) = tree.files.keys().find(wrong) {
+        let wrong = |path: &&String| !valid_path(path) || blocks(files, path);
+        if let Some(path) = files.keys().find(wrong) {
             return Err(Refusal::Path(path.clone()));
         }
-        let edges = links::inspect(&tree.files, File::target, |_| false)
-            .map_err(|(path, reason)| Refusal::Link(path.into(), reason))?;
+        links::inspect(files, File::target, |_| false)
+            .map_err(|(path, reason)| Refusal::Link(path.into(), reason))
+    }
+    pub fn new(files: BTreeMap<String, File>) -> Result<Self> {
+        let edges = Self::inspect(&files)?;
+        let mut links = BTreeMap::new();
         for (path, dest) in edges {
             let name = dest.ok_or_else(|| {
                 Refusal::Link(
@@ -215,9 +223,13 @@ impl Tree {
                     "Select the missing link target or remove the link before building a suite.",
                 )
             })?;
-            tree.links.insert(path.into(), name.into());
+            links.insert(path.into(), name.into());
         }
-        Ok(tree)
+        Ok(Self {
+            files,
+            links,
+            digest: OnceLock::new(),
+        })
     }
     #[must_use]
     pub fn has_links(&self) -> bool {
@@ -230,9 +242,7 @@ impl Tree {
     /// Whether nothing can be at this path, because a file is in the place of a
     /// folder above it. A path that ends with `/` means the same without it.
     pub(super) fn blocks(&self, path: &str) -> bool {
-        let path = path.strip_suffix('/').unwrap_or(path);
-        path.match_indices('/')
-            .any(|(end, _)| self.files.contains_key(&path[..end]))
+        blocks(&self.files, path)
     }
     #[must_use]
     pub fn files(&self) -> &BTreeMap<String, File> {
@@ -302,7 +312,10 @@ impl Patch {
     /// Files a profile removed beforehand are not part of the edit.
     #[must_use]
     pub fn between(start: &Tree, end: &Tree) -> Self {
-        let (start, end) = (&start.files, &end.files);
+        Self::from_files(start, &end.files)
+    }
+    pub(super) fn from_files(start: &Tree, end: &BTreeMap<String, File>) -> Self {
+        let start = &start.files;
         let deleted = start.keys().filter(|path| !end.contains_key(*path));
         let changed = end
             .iter()
@@ -315,6 +328,9 @@ impl Patch {
         )
     }
     pub fn apply(&self, base: &Tree) -> Result<Tree> {
+        Tree::new(self.apply_files(base))
+    }
+    pub(super) fn apply_files(&self, base: &Tree) -> BTreeMap<String, File> {
         let mut files = base.files.clone();
         for (path, file) in &self.0 {
             match file {
@@ -322,7 +338,7 @@ impl Patch {
                 None => files.remove(path),
             };
         }
-        Tree::new(files)
+        files
     }
     #[must_use]
     pub fn is_empty(&self) -> bool {

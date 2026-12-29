@@ -302,8 +302,19 @@ impl Edit {
 }
 
 impl Locked {
+    /// Changes here are evidence only. This includes restoring a name that
+    /// the current arm did not receive.
+    #[must_use]
+    pub fn is_managed(&self, path: &str) -> bool {
+        self.draft().managed.iter().any(|rule| collides(rule, path))
+    }
+
     /// Judge what is left of a trial. Fails if it cannot be an edit.
     pub fn judge(&self, cell: usize, left: &Tree) -> Result<Edit> {
+        self.judge_files(cell, left.files())
+    }
+
+    fn judge_files(&self, cell: usize, left: &BTreeMap<String, File>) -> Result<Edit> {
         let cell = self.schedule().get(cell).ok_or(Refusal::Format("cell"))?;
         let arm = Refusal::Format("arm");
         let start = &self.start(&cell.arm_id).ok_or(arm)?.source;
@@ -312,7 +323,8 @@ impl Locked {
         let case = entries.find(|case| *case.task == *cell.task_id);
         let guarded = &case.ok_or(Refusal::Format("task"))?.protected;
 
-        let patch = Patch::between(start, left);
+        let edges = Tree::inspect(left)?;
+        let patch = Patch::from_files(start, left);
         // Capture must have removed all generated output. Enforce this
         // independently when recording and replaying a stored edit.
         if let Some(policy) = self.generated_dirs()
@@ -323,19 +335,24 @@ impl Locked {
         {
             return Err(Refusal::Format("edit"));
         }
-        for (path, dest) in &left.links {
+        for (path, dest) in edges {
+            if self.is_managed(path) {
+                continue;
+            }
             if !start.is_link(path) {
                 return Err(Refusal::Link(
-                    path.clone(),
+                    path.into(),
                     "New project links are not allowed.",
                 ));
             }
             // A retained source edit must not point at context restored
             // from a different arm when the full project is reconstructed.
-            let managed = |name| self.draft().managed.iter().any(|rule| collides(rule, name));
-            if !managed(path) && managed(dest) {
+            let dest = dest.ok_or_else(|| {
+                Refusal::Link(path.into(), "A source link is missing its target.")
+            })?;
+            if self.is_managed(dest) {
                 return Err(Refusal::Link(
-                    path.clone(),
+                    path.into(),
                     "A source link cannot point at managed context.",
                 ));
             }
@@ -485,6 +502,17 @@ impl Run {
     /// source after applying the plan's output policy. Only [`End::Collected`]
     /// has a source tree. Include its output counts in [`Report::omitted`].
     pub fn record(&self, plan: &Locked, report: Report, left: Option<&Tree>) -> Result<Trial> {
+        self.record_files(plan, report, left.map(Tree::files))
+    }
+
+    /// Record the stopped project before it is a buildable tree. A managed
+    /// link may be dangling here. The graded tree is always complete.
+    pub fn record_files(
+        &self,
+        plan: &Locked,
+        report: Report,
+        left: Option<&BTreeMap<String, File>>,
+    ) -> Result<Trial> {
         self.record_current(plan, report, left, true)
     }
 
@@ -492,7 +520,7 @@ impl Run {
         &self,
         plan: &Locked,
         report: Report,
-        left: Option<&Tree>,
+        left: Option<&BTreeMap<String, File>>,
         include_reason: bool,
     ) -> Result<Trial> {
         match (report.duration_ms, report.paused_ms) {
@@ -517,7 +545,7 @@ impl Run {
         &self,
         plan: &Locked,
         report: Report,
-        left: Option<&Tree>,
+        left: Option<&BTreeMap<String, File>>,
         format: TrialFormat,
     ) -> Result<Trial> {
         self.check_plan(plan)?;
@@ -546,7 +574,9 @@ impl Run {
         ) {
             return Err(Refusal::Format("report"));
         }
-        let edit = left.map(|left| plan.judge(report.cell, left)).transpose()?;
+        let edit = left
+            .map(|left| plan.judge_files(report.cell, left))
+            .transpose()?;
         let mut objects = Objects::default();
         let edit_digest = edit.as_ref().map(|edit| edit.keep(&mut objects));
         let answer = report.answer.as_ref();
@@ -663,7 +693,7 @@ impl Run {
                 let cell = plan.schedule().get(seen.cell);
                 let start = cell.and_then(|cell| plan.start(&cell.arm_id));
                 let start = &start.ok_or(Refusal::Format("cell"))?.source;
-                Some(Patch::load(&edit.format, &edit.files, &mut blob)?.apply(start)?)
+                Some(Patch::load(&edit.format, &edit.files, &mut blob)?.apply_files(start))
             }
             None => None,
         };

@@ -2136,3 +2136,138 @@ fn a_worker_cannot_ask_for_ever() {
 fn unused(_: &str) -> (Simulated, String) {
     unreachable!()
 }
+
+#[test]
+fn managed_link_edits_never_decide_the_grade_of_any_arm() {
+    use std::os::unix::fs::symlink;
+    let mut fixture = Fixture::load();
+    fixture.0["cases"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|case| case["candidate"]["task_id"] == "heavy");
+    fixture.0["links"] = json!({"CLAUDE.md":"AGENTS.md", "rates":"src/rates.def"});
+    fixture.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
+    let proposed = fixture.propose(request(), &mut Parcel).unwrap();
+    let digest = proposed.digest().to_owned();
+    let plan = proposed.lock(&digest).unwrap();
+    let solution = fixture.case("heavy", "solutions")["reference"]["src/rates.def"]["data"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let unlink = |path: &Path| match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        result => result.unwrap(),
+    };
+    for change in [
+        "delete target",
+        "restore link",
+        "replace with text",
+        "dangling managed",
+        "dangling source",
+    ] {
+        for correct in [false, true] {
+            let fix = correct.then(|| solution.to_owned());
+            let fake = Fake::new(move |inside, _| {
+                let root = &inside.project;
+                if let Some(text) = &fix {
+                    fs::write(root.join("src/rates.def"), text).unwrap();
+                }
+                let link = root.join("CLAUDE.md");
+                let target = root.join("AGENTS.md");
+                match change {
+                    "delete target" => unlink(&target),
+                    "restore link" => {
+                        unlink(&link);
+                        fs::write(target, "new rules").unwrap();
+                        symlink("AGENTS.md", link).unwrap();
+                    }
+                    "replace with text" => {
+                        unlink(&link);
+                        fs::write(link, "ordinary text").unwrap();
+                    }
+                    "dangling managed" => {
+                        unlink(&link);
+                        symlink("missing", link).unwrap();
+                    }
+                    "dangling source" => {
+                        unlink(&root.join("rates"));
+                        symlink("missing", root.join("rates")).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                inside.answer();
+            });
+            let mut runner = fake.create(&plan).unwrap();
+            let mut arms = BTreeSet::new();
+            let invalid = change == "dangling source";
+            for place in plan.schedule() {
+                let arm = &place.arm_id;
+                arms.insert(arm.as_str());
+                let trial = run_next(&mut runner).unwrap();
+                if invalid {
+                    assert_eq!(trial.report().end, End::Unusable, "{arm}");
+                    continue;
+                }
+                assert_eq!(
+                    trial.report().end,
+                    End::Collected,
+                    "{arm} {change}: {:?}",
+                    trial.report().detail
+                );
+                let edit = trial.edit().unwrap();
+                let expected = match (change, arm.as_str()) {
+                    ("delete target", "portable_current")
+                    | ("restore link", "portable_current") => vec!["AGENTS.md"],
+                    ("delete target", _) => vec![],
+                    ("restore link", _) => vec!["AGENTS.md", "CLAUDE.md"],
+                    _ => vec!["CLAUDE.md"],
+                };
+                assert_eq!(edit.managed(), expected, "{arm} {change}");
+                if change == "dangling managed" {
+                    let (_, file) = edit
+                        .patch()
+                        .files()
+                        .find(|(name, _)| *name == "CLAUDE.md")
+                        .unwrap();
+                    assert_eq!(file.unwrap().target(), Some("missing"));
+                }
+                let files = trial.result().unwrap().files();
+                assert_eq!(files["CLAUDE.md"].target(), Some("AGENTS.md"));
+                assert_eq!(
+                    files["AGENTS.md"],
+                    fixture.tree().unwrap().files()["AGENTS.md"]
+                );
+            }
+            assert_eq!(
+                arms,
+                BTreeSet::from(["bare", "ordinary", "portable_current"])
+            );
+            let dir = runner.dir.clone();
+            drop(runner);
+            // Grade the reopened evidence from the journal, including the
+            // dangling link that cannot appear in a complete project.
+            let store = grading::Grades::open(&dir, &plan).unwrap();
+            let stamp = Stamp {
+                namespace: "c".repeat(32).try_into().unwrap(),
+                created_ms: 5,
+            };
+            let mut driver = Parcel;
+            let mut checked = store.check(stamp, &mut driver).unwrap();
+            let mut outcomes = Vec::new();
+            for receipt in store.receipts().unwrap() {
+                let grade = checked.grade(&receipt).unwrap().unwrap();
+                outcomes.push(grade.record()["outcome"].clone());
+            }
+            assert_eq!(outcomes.len(), 3);
+            assert!(
+                outcomes.iter().all(|o| o == &outcomes[0]),
+                "{change} {correct} {outcomes:?}"
+            );
+            assert_eq!(
+                outcomes[0]["status"],
+                if correct && !invalid { "pass" } else { "fail" }
+            );
+            assert_eq!(outcomes[0]["reason"] == "abandoned", invalid);
+        }
+    }
+}

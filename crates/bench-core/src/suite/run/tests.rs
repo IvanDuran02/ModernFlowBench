@@ -83,10 +83,10 @@ fn original_plans_capture_all_files_and_reproduce_the_original_grade() {
     let start = &plan.start("bare").unwrap().source;
     let left = first.edit().unwrap().patch().apply(start).unwrap();
     let original = run
-        .derive(&plan, old, Some(&left), TrialFormat::Legacy)
+        .derive(&plan, old, Some(left.files()), TrialFormat::Legacy)
         .unwrap();
     let early = run
-        .record_current(&plan, first.report().clone(), Some(&left), false)
+        .record_current(&plan, first.report().clone(), Some(left.files()), false)
         .unwrap();
     let stamp = Stamp {
         namespace: "c".repeat(32).try_into().unwrap(),
@@ -369,7 +369,7 @@ fn counts_belong_to_captures_with_a_policy() {
         ..report(0)
     };
     assert_eq!(
-        run.derive(&plan, row, Some(&left), TrialFormat::Legacy)
+        run.derive(&plan, row, Some(left.files()), TrialFormat::Legacy)
             .err(),
         Some(Refusal::Format("trial"))
     );
@@ -877,7 +877,7 @@ fn original_trials_reopen_without_inventing_a_pause_measurement() {
         ..report(0)
     };
     let trial = run
-        .derive(&plan, old.clone(), Some(&left), TrialFormat::Legacy)
+        .derive(&plan, old.clone(), Some(left.files()), TrialFormat::Legacy)
         .unwrap();
     let attempt = document(trial.objects(), trial.attempt());
     let seen = document(trial.objects(), field(&attempt, "evidence_digest"));
@@ -1050,7 +1050,7 @@ fn a_forged_conclusion_is_noticed() {
 }
 
 #[test]
-fn only_the_arms_own_links_can_be_retargeted_and_replayed() {
+fn source_links_must_belong_to_the_arm_and_managed_links_are_evidence() {
     let mut fixture = Fixture::load();
     fixture.0["links"] = json!({"rates":"src/rates.def", "CLAUDE.md":"AGENTS.md"});
     fixture.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
@@ -1123,7 +1123,7 @@ fn only_the_arms_own_links_can_be_retargeted_and_replayed() {
         ] {
             let mut files = start.files().clone();
             files.insert(path.into(), File::link(target));
-            if path == "CLAUDE.md" && arm == "portable_current" {
+            if path == "CLAUDE.md" {
                 let trial = record(files).unwrap();
                 assert_eq!(trial.edit().unwrap().managed(), ["CLAUDE.md"]);
                 assert_eq!(trial.result(), Some(&fixture.tree().unwrap()));
@@ -1136,7 +1136,33 @@ fn only_the_arms_own_links_can_be_retargeted_and_replayed() {
         let mut files = start.files().clone();
         files.insert("AGENTS.md".into(), File::new(false, b"new rules"));
         files.insert("rates".into(), File::link("AGENTS.md"));
-        assert!(matches!(record(files), Err(Refusal::Link(..))));
+        assert!(matches!(record(files.clone()), Err(Refusal::Link(..))));
+        // A missing destination cannot become valid through restoration.
+        files.remove("AGENTS.md");
+        let stopped = |files: &_| run.record_files(&plan, report(n), Some(files));
+        assert!(matches!(stopped(&files), Err(Refusal::Link(..))));
+
+        let mut files = start.files().clone();
+        files.insert("CLAUDE.md".into(), File::link("missing"));
+        let dangling = stopped(&files).unwrap();
+        let replay = run
+            .trial(&plan, dangling.attempt(), dangling.capture(), |id| {
+                dangling.objects().get(id).map(<[u8]>::to_vec)
+            })
+            .unwrap();
+        assert_eq!(replay.edit(), dangling.edit());
+        assert_eq!(replay.result(), Some(&fixture.tree().unwrap()));
+
+        // Evidence must still satisfy the path and target restrictions.
+        for target in ["/outside", "../outside", "CLAUDE.md", "src", "rates/."] {
+            files.insert("CLAUDE.md".into(), File::link(target));
+            assert!(
+                matches!(stopped(&files), Err(Refusal::Link(..))),
+                "{target}"
+            );
+        }
+        files.insert("CLAUDE.md".into(), File::link(&"x".repeat(2049)));
+        assert!(matches!(stopped(&files), Err(Refusal::Link(..))));
     }
 }
 

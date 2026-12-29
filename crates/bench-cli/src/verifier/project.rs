@@ -247,6 +247,7 @@ fn command(
         &mut run,
         tools,
         source,
+        None,
         nonce,
         Some((&script, &service_limits)),
     );

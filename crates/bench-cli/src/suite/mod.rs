@@ -104,9 +104,8 @@ pub fn import(environment: Environment, folder: &Path) -> Result<Cases> {
     Ok(environment.import(&manifest, blob)?)
 }
 
-/// Read a regular file inside `root`. A longer file ends one byte after `max`,
-/// so that the caller notices.
-fn read(root: impl AsFd, path: &str, max: usize) -> Option<Vec<u8>> {
+/// Pin a single regular file without opening a device or pipe.
+pub(crate) fn regular(root: impl AsFd, path: &str) -> Option<File> {
     let flags = OFlags::PATH | OFlags::CLOEXEC;
     let inside = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
     let handle = File::from(openat2(root, path, flags, Mode::empty(), inside).ok()?);
@@ -114,6 +113,13 @@ fn read(root: impl AsFd, path: &str, max: usize) -> Option<Vec<u8>> {
     if !meta.is_file() || meta.nlink() != 1 {
         return None;
     }
+    Some(handle)
+}
+
+/// Read a regular file inside `root`. A longer file ends one byte after `max`,
+/// so that the caller notices.
+pub(crate) fn read(root: impl AsFd, path: &str, max: usize) -> Option<Vec<u8>> {
+    let handle = regular(root, path)?;
     // Reopen the checked inode, so that a FIFO can never take its place.
     let file = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd())).ok()?;
     let mut bytes = Vec::new();

@@ -11,12 +11,18 @@ use std::{
 
 pub(crate) const CHECK: &str = include_str!("limits.py");
 const BUILD: &str = include_str!("build.py");
+const VENDORED: &str = concat!(
+    include_str!("rust/vendor.py"),
+    "\n",
+    include_str!("build.py")
+);
 pub(crate) const TIMEOUT: &str = "/usr/bin/timeout";
 
 pub(crate) fn identity() -> Sha {
     digest(&json!([
         CHECK,
         BUILD,
+        include_str!("rust/vendor.py"),
         include_str!("linux.rs"),
         include_str!("mod.rs"),
         include_str!("tools.rs"),
@@ -26,9 +32,21 @@ pub(crate) fn identity() -> Sha {
     .expect("sha256")
 }
 
-pub(super) fn configure(run: &mut Command, tools: &Tools, source: &Path, nonce: u128) {
-    service(run, tools, source, nonce, None);
-    run.args(["/usr/bin/python3", "-I", "-S", "-c", BUILD]);
+pub(super) fn configure(
+    run: &mut Command,
+    tools: &Tools,
+    source: &Path,
+    packages: Option<&Path>,
+    nonce: u128,
+) {
+    service(run, tools, source, packages, nonce, None);
+    run.args([
+        "/usr/bin/python3",
+        "-I",
+        "-S",
+        "-c",
+        if packages.is_some() { VENDORED } else { BUILD },
+    ]);
 }
 
 /// The observer runs outside Bubblewrap. Preparation has one fixed build
@@ -37,6 +55,7 @@ pub(crate) fn service(
     run: &mut Command,
     tools: &Tools,
     source: &Path,
+    packages: Option<&Path>,
     nonce: u128,
     verifier: Option<(&str, &modernflowbench_core::suite::prepared::Limits)>,
 ) {
@@ -126,6 +145,9 @@ pub(crate) fn service(
     .arg("--ro-bind")
     .arg(source)
     .arg("/work");
+    if let Some(dir) = packages {
+        run.arg("--ro-bind").arg(dir).arg("/packages");
+    }
     for (target, path) in tools.mounts() {
         run.arg("--ro-bind").arg(path).arg(target);
     }
@@ -137,7 +159,7 @@ pub(crate) fn service(
         .stderr(Stdio::null());
 }
 
-pub(super) fn build(tools: &Tools, source: &Path, recipe: &Recipe) -> Result<Sha> {
+pub(super) fn build(tools: &Tools, source: &Path, packages: &Path, recipe: &Recipe) -> Result<Sha> {
     let mut random = [0; 16];
     let failed = |_| Error::Sandbox;
     File::open("/dev/urandom")
@@ -145,7 +167,13 @@ pub(super) fn build(tools: &Tools, source: &Path, recipe: &Recipe) -> Result<Sha
         .map_err(failed)?;
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or(Error::Sandbox)?;
     let mut run = Command::new(TIMEOUT);
-    configure(&mut run, tools, source, u128::from_be_bytes(random));
+    configure(
+        &mut run,
+        tools,
+        source,
+        recipe.packages_digest.as_ref().map(|_| packages),
+        u128::from_be_bytes(random),
+    );
     let mut child = run
         .env("XDG_RUNTIME_DIR", runtime)
         .spawn()
@@ -183,6 +211,11 @@ pub(super) fn result(complete: bool, answer: Vec<u8>, recipe: &Recipe) -> Result
     }
     if answer == b"scratch" {
         return Err(Error::Limit("scratch"));
+    }
+    if answer == b"archive" {
+        return Err(Error::Unsupported(
+            "Cargo archive layout or expansion limit",
+        ));
     }
     if answer == b"missing" {
         return Err(Error::Artifact(recipe.artifact.clone()));

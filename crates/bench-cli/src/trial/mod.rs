@@ -231,6 +231,7 @@ impl<'p> Runner<'p> {
         let db = journal::open(dir)?;
         let object = |id: &str| journal::object(&db, id);
         let run = Run::reopen(plan, &journal::setup(&db)?, object)?;
+        grading::require_open(dir, &run)?;
         // Later trials would not be comparable with the earlier ones.
         if host.digest() != *run.setup().sandbox_digest {
             return Err(Error::Version);

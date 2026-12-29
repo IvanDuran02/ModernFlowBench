@@ -534,3 +534,22 @@ fn closing_is_atomic_and_cells_are_append_only() {
         assert!(store.cells(None).is_err());
     }
 }
+
+#[test]
+fn a_closed_schedule_never_launches_again() {
+    use crate::trial::{Runner, tests::Fake};
+    let plan = locked();
+    let host = Fake::new(|_, _| panic!("closed"));
+    let dir = host.create(&plan).unwrap().dir.clone();
+    let open = || Runner::open_on(Box::new(host.clone()), &dir, &plan);
+    drop(Grades::open(&dir, &plan).unwrap());
+    drop(open().unwrap());
+    let store = Grades::open(&dir, &plan).unwrap();
+    let rows = store.close(None).unwrap();
+    assert!(rows.iter().all(|cell| cell.selected().is_none()));
+    drop(store);
+    assert!(matches!(
+        open(),
+        Err(Error::Refused(Refusal::Config("closed run")))
+    ));
+}

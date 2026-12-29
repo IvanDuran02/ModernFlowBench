@@ -1,6 +1,7 @@
 //! The synthetic parcel project from `fixture.json`, with an in-process driver
 //! that imitates its C build. Nothing here runs project code.
-pub use super::plan::totals_plan;
+pub use super::plan::{legacy_plan, totals_plan};
+pub use super::run::legacy_trial;
 use super::{
     Cases, Config, Draft, Driver, Environment, File, Id, Locked, Observation, Proof, Query, Report,
     Request, Result, Run, Setup, Suite, Tree, Trial, hash,

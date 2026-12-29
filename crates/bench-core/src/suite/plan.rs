@@ -716,8 +716,9 @@ impl Index {
 
 /// The portable example as written before output capture. Its digest also
 /// pins the exact policy, manifest inputs and preflight of that build.
-#[cfg(test)]
-pub(super) fn legacy_plan() -> Locked {
+#[cfg(any(test, feature = "fixture-tests"))]
+#[must_use]
+pub fn legacy_plan() -> Locked {
     old_example(
         Format::Legacy,
         false,

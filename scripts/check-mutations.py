@@ -2387,6 +2387,12 @@ CASES = [
 
 # M3.5. A private report must preserve the full schedule and mark pauses.
 CASES += [
+    ("cli", "trial/grading/cells.rs", 'if journal::unfinished(&self.trials()?)?.is_some()', 'if false',
+     "a_pending_attempt_needs_recovery"),
+    ("cli", "report/mod.rs", 'activity.is_none().then_some("not_recorded")', 'None',
+     "older_journals_keep_pause_warnings_on_both_summaries"),
+    ("cli", "report/render.rs", 'if let Some(reason) = p.pause_reason', 'if let Some(reason) = None::<&str>',
+     "older_journals_keep_pause_warnings_on_both_summaries"),
     ("cli", "report/mod.rs", 'if policy["format"] != "plan-policy-1"', 'if false',
      "a_new_policy_cannot_silently_use_the_single_attempt_reducer"),
     ("cli", "report/mod.rs", "b.min(end).saturating_sub(a)", "b.saturating_sub(a)",

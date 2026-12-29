@@ -25,6 +25,9 @@ impl Grades<'_> {
     /// Read without cancelling the rest of the schedule. A named regrade
     /// must already be sealed. Never substitute the original for a regrade.
     pub fn snapshot(&self, regrade: Option<&Sha>) -> Result<Snapshot<'_>> {
+        if journal::unfinished(&self.trials()?)?.is_some() {
+            return Err(Refusal::Config("attempt still running or needs recovery").into());
+        }
         let sealed = present(&self.database()?, ORIGINAL)?;
         let cells = if sealed || regrade.is_some() {
             self.cells(regrade)?

@@ -63,7 +63,7 @@ use crate::{broker::tests::Scratch, report::Report};
 use modernflowbench_core::suite::{
     File, Observation, Proof, Query, Report as TrialReport, Run, Tree,
     activity::{Activity, Observed, Reading, Reason},
-    fixture::{Fixture, request},
+    fixture::{Fixture, legacy_plan, legacy_trial, request},
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -439,6 +439,94 @@ fn report_gate_and_task_weights() {
                 }
             }
             Example::Original => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn a_pending_attempt_needs_recovery() {
+    let dir = Scratch::new();
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    {
+        let _lock = journal::install(&dir.0, run.digest(), run.objects()).unwrap();
+        let db = journal::open(&dir.0).unwrap();
+        let id = "1".repeat(32);
+        journal::lease(&db, &id, 0, "test").unwrap();
+        journal::launch(&db, &id).unwrap();
+    }
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    assert!(matches!(
+        Report::read(&store, None, None),
+        Err(Error::Refused(Refusal::Config(
+            "attempt still running or needs recovery"
+        )))
+    ));
+}
+
+#[test]
+fn older_journals_keep_pause_warnings_on_both_summaries() {
+    let dir = Scratch::new();
+    let plan = legacy_plan();
+    let run = Run::new(&plan, setup()).unwrap();
+    {
+        let _lock = journal::install(&dir.0, run.digest(), run.objects()).unwrap();
+        let mut db = journal::open(&dir.0).unwrap();
+        db.execute_batch("DROP TABLE activity; PRAGMA user_version=1;")
+            .unwrap();
+        for cell in 0..plan.schedule().len() {
+            let report = TrialReport {
+                cell,
+                attempt: format!("{cell:032x}").try_into().unwrap(),
+                end: End::Exited,
+                detail: None,
+                answer: None,
+                exit_code: Some(1),
+                duration_ms: Some(850),
+                paused_ms: None,
+                omitted: None,
+                oom_kills: Some(0),
+                operations: vec![],
+                proof: Proof::Emptied,
+            };
+            journal::lease(&db, &report.attempt, cell, "test").unwrap();
+            journal::launch(&db, &report.attempt).unwrap();
+            let trial = legacy_trial(&run, &plan, report).unwrap();
+            journal::finish(&mut db, &trial, None).unwrap();
+            let read =
+                |id| serde_json::from_slice::<Value>(&journal::object(&db, id).unwrap()).unwrap();
+            let evidence = read(trial.attempt())["evidence_digest"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(read(&evidence)["format"], "trial-1");
+        }
+    }
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let mut parcel = Parcel;
+    let mut checked = store.check(setup().stamp, &mut parcel).unwrap();
+    for receipt in store.receipts().unwrap() {
+        checked.grade(&receipt).unwrap();
+    }
+    store.close(None).unwrap();
+    let report = Report::read(&store, None, None).unwrap();
+    let doc = serde_json::to_value(&report).unwrap();
+    assert_eq!(
+        doc["places"][0]["attempts"][0]["activity_reason"],
+        "not_recorded"
+    );
+    for arm in doc["arms"].as_array().unwrap() {
+        assert_eq!(arm["paired"]["pause_reason"], "not_recorded");
+        assert!(arm["paired"]["includes_pause"].is_null());
+    }
+    for output in [report.text(), report.html()] {
+        let summaries: Vec<_> = output
+            .lines()
+            .filter(|l| l.contains("weighted mean"))
+            .collect();
+        assert_eq!(summaries.len(), 2);
+        for summary in summaries {
+            assert_eq!(summary.matches("(pause unknown, not recorded)").count(), 2);
         }
     }
 }

@@ -1,14 +1,16 @@
 name: Linux labs
 
 on:
-  push:
-    branches: [feat/m3-0b-portable-checks]
+  schedule:
+    - cron: '27 4 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   labs:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:

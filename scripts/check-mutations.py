@@ -933,6 +933,22 @@ CASES = [
     ("cli", "supervisor/lab.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
     ("cli", "broker/tests.rs", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
     ("repo", "scripts/lab/probe-codex.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "workflow_dispatch:", "pull_request:", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "refs/heads/main", "refs/heads/other", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "contents: read", "contents: write", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "actions/checkout@", "actions/checkout@v7 #", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "persist-credentials: false", "persist-credentials: true",
+     "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "RUSTUP_TOOLCHAIN: stable", "TOKEN: ${{ secrets.EXAMPLE }}",
+     "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "-ge 15", "-ge 14", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "bash scripts/lab/linux.sh", "true", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "set -euo pipefail", "set -eu", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "--release", "", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "[1-9][0-9]*", "[0-9]+", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "lab verifier::tests::", "", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "--skip suite::lab::a_mounted_folder_is_never_emptied", "--skip a_",
+     "check-linux-labs.py"),
 ]
 
 

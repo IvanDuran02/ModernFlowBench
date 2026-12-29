@@ -52,6 +52,35 @@ Run `.venv/bin/python -I scripts/check-mutations.py` to check all known mistakes
 
 CI divides the full list among four jobs on every run, including release checks. To repeat one job locally, append `--shard 1`, `--shard 2`, `--shard 3` or `--shard 4`. Each job takes every fourth entry starting at its own position and reports the indices it caught. **Detection of known mistakes** requires all four jobs to succeed and every entry to appear exactly once. Setup checks the split and simulates incomplete results without rebuilding the mutations.
 
+### Linux labs
+
+[Linux labs](.github/workflows/labs.yml) runs daily and on manual dispatch from `main` on a fresh Ubuntu 26.04 runner. It has read-only repository access, uses no secrets and runs separately from pull requests. Check the [latest results](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/labs.yml) or the Linux labs badge in the README.
+
+Run `bash scripts/lab/linux.sh` only in a trusted checkout on a disposable x86-64 Linux host. It runs the real sandbox, broker, supervisor build, isolated grading, scripted pilots and most [admission tests](docs/admission.md#reproduce) in release mode. They intentionally trigger memory and task limits and kill disposable processes. Each memory measurement starts a fresh test process. A failed group or a filter that matches no tests fails the run.
+
+The labs need the [sandbox requirements](docs/trials.md#requirements), local storage in `/var/tmp`, cgroup v2 with peak counters, GCC 15 or newer, and system Python with SQLite and venv. The Ubuntu runner provides all of this without extra packages. It had GCC 15.2.0, systemd 259 and Bubblewrap 0.11.1 when this was written. Each run prints its versions.
+
+These labs cannot run on the hosted machine. The browser test runs in ordinary CI.
+
+| Test | Why not | Where to run it | Last successful run (UTC) |
+| --- | --- | --- | --- |
+| `admission::worker::tests::concurrent_scopes` | Needs 4.1 CPUs, and the runner has 4 | [Admission lab](docs/admission.md#reproduce) | Arch Linux, 2026-12-29, `1e8cf03` |
+| `suite::lab::a_mounted_folder_is_never_emptied` | AppArmor allows Bubblewrap but not a plain `unshare` | [Suite lab](docs/suite.md#reproduce) | Arch Linux, 2026-12-29, `1e8cf03` |
+| `broker::tests::adapters::isolated_codex` | Needs the pinned Codex 0.180.0 | [Codex lab with a fake provider](docs/adapters.md#codex-evidence-and-tests) | Arch Linux, 2026-12-29, `e97b814` |
+| `supervisor::tests::vm_resource_probes` and `supervisor::tests::vm_outlives_controller_then_expires` | Need KVM, one exact kernel and pinned archives | [VM lab](docs/vm-lab.md#reproduce-on-a-dedicated-host) | Arch Linux, 2026-12-29, `bc8097c` |
+| `supervisor::tests::stack_isolation_cold_and_warm` | Needs the same host and the pinned stack guest | [Environment lab](docs/environment-lab.md#reproduce) | Arch Linux, 2026-12-29, `bc8097c` |
+
+These labs currently fail on Ubuntu because of a known bug. `linux.sh` leaves them out until it is fixed.
+
+| Test | Issue | Last successful run (UTC) |
+| --- | --- | --- |
+| `trial::lab::pooled_recovery_keeps_exactly_one_receipt` | [#36](https://github.com/IvanDuran02/ModernFlowBench/issues/36) | Arch Linux, 2026-12-29, `1e8cf03` |
+| `admission::worker::tests::quotas_and_tree_shutdown` | [#37](https://github.com/IvanDuran02/ModernFlowBench/issues/37), fails in some runs only | Arch Linux, 2026-12-29, `1e8cf03` |
+
+To switch a lab on, add it to [linux.sh](scripts/lab/linux.sh) or remove its `--skip` there, update the expected list in [check-linux-labs.py](scripts/check-linux-labs.py) and delete its row here. `./setup` fails if only one of the two files changes.
+
+Before a release, run the tests of both tables on a suitable host and update the date and commit.
+
 ### Journal compatibility
 
 M1.1 writes SQLite schema version 1. Replay checks every stored artifact, manifest, revision and dispatch against the pinned demo. For a version 0 M1 journal, use the Rust library function `modernflowbench::migrate_legacy` on a private copy with its original namespace (the suffix of the run ID). It verifies the old journal before adding a migration receipt and version stamp in one transaction. Preserve the original and reject unknown versions. This is a library operation. The CLI still accepts only the bundled demo.
@@ -77,7 +106,7 @@ Keep changes focused. Explain the behavior, include the commands you ran and not
 
 [CI](.github/workflows/ci.yml) runs for pull requests, pushes to main and manual dispatches. [Draft release](.github/workflows/release.yml) is triggered by a pushed numeric version tag such as `v0.1.0`. Only maintainers should push release tags.
 
-1. Review the release commit on main, including the workflow, license and version metadata. Check that CI passes and the tag does not already exist.
+1. Review the release commit on main, including the workflow, license and version metadata. Check that CI passes and the tag does not already exist. Confirm [Linux labs](#linux-labs) passed for that commit, dispatching the workflow on main if needed, and complete the manual tests.
 2. Create an annotated tag at the approved commit and push that specific tag. The workflow reruns CI, verifies main ancestry and packages tracked files.
 3. Inspect the draft GitHub release and its notes. Download both assets into one directory and run `sha256sum --check ModernFlowBench.zip.sha256`. Unpack into a new directory and repeat the contributor checks.
 4. Publish the reviewed draft manually when ready. This workflow distributes a source and specification archive. It does not publish to crates.io, deploy a site or upload benchmark data.

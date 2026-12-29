@@ -31,6 +31,8 @@ pub enum Error {
     Uncertain,
     Quarantined,
     Throttled(i64),
+    /// The pause outlasts this attempt. The plan may continue afterwards.
+    RetryTooLate(i64),
     NewWindowRequired,
     /// Rate limits stopped this plan for this window. Other plans may
     /// continue when the shared pause ends.
@@ -159,7 +161,7 @@ pub struct Session {
 }
 
 pub struct Lease {
-    subscription: Option<Id>,
+    subscription: Option<subscription::Grant>,
     login: Id,
     id: Id,
     terms: Terms,
@@ -549,12 +551,15 @@ impl Broker {
         s.check(lease.terms, request.request_cap, declared)?;
         let op = request.operation();
         let now = s.now();
+        lease.in_time(now)?;
         s.store.dispatch(lease, request, now)?;
         #[cfg(test)]
         if let Some(now) = s.after_commit.take() {
             s.time = Some(now);
         }
-        let valid = s.check(lease.terms, request.request_cap, declared);
+        let valid = s
+            .check(lease.terms, request.request_cap, declared)
+            .and_then(|()| lease.in_time(s.now()));
         if let Err(error) =
             valid.and_then(|()| monitor.allowed().then_some(()).ok_or(Error::Expired))
         {
@@ -586,8 +591,14 @@ impl Broker {
         };
         if let Some(limit) = refusal {
             let now = s.now();
-            let error = s.store.refuse(receipt, limit, lease, now)?;
-            s.validate_active(lease, 1)?;
+            let current = s
+                .validate_active(lease, 1)
+                .and_then(|()| lease.in_time(now))
+                .and_then(|()| monitor.allowed().then_some(()).ok_or(Error::Expired));
+            let error = s
+                .store
+                .refuse(receipt, limit, lease, now, current.is_ok())?;
+            current?;
             return Err(error);
         }
         s.store.record(receipt)?;

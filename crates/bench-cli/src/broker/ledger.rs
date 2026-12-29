@@ -117,8 +117,8 @@ fn check_pool(
 }
 
 fn check_active(db: &Connection, lease: &Lease, now: i64, boot: &str, epoch: i64) -> Result<()> {
-    if let Some(binding) = lease.subscription {
-        subscription::granted(db, lease.scope().plan, binding)?;
+    if let Some(grant) = lease.subscription {
+        subscription::granted(db, lease.scope().plan, grant.binding)?;
     }
     let active = db
         .prepare(
@@ -176,7 +176,7 @@ impl Store {
         t: Terms,
         now: i64,
         login: Id,
-        subscription: Option<Id>,
+        subscription: Option<subscription::Grant>,
     ) -> Result<Lease> {
         if t.allowance <= 0 || t.max_calls <= 0 || t.plan_limit <= 0 || t.account_limit <= 0 {
             return Err(Error::Unenforceable);
@@ -205,8 +205,8 @@ impl Store {
             login,
             subscription,
         };
-        if let Some(binding) = subscription {
-            subscription::granted(&tx, scope.plan, binding)?;
+        if let Some(grant) = subscription {
+            subscription::granted(&tx, scope.plan, grant.binding)?;
         } else {
             let binding = Id::bind((
                 scope.principal,
@@ -286,15 +286,16 @@ impl Store {
     }
 
     pub(super) fn dispatch(&mut self, lease: &Lease, request: Request, now: i64) -> Result<()> {
-        // A longer attempt can have received a retry time that leaves this
-        // one no time to run. Roll back the unsent operation before stopping.
-        match self.try_dispatch(lease, request, now) {
-            Err(Error::Throttled(until))
-                if lease.subscription.is_some() && until >= lease.terms.deadline_boot_ms =>
-            {
-                Err(subscription::stop_plan(&self.db, lease)?)
+        // A peer's pause can outlast this attempt even when it leaves
+        // time for the peer. The unsent operation has been rolled back.
+        match (self.try_dispatch(lease, request, now), lease.subscription) {
+            (Err(Error::Throttled(until)), Some(grant)) if until >= grant.deadline => {
+                if until.saturating_sub(now) >= grant.timeout_ms {
+                    return Err(subscription::stop_plan(&self.db, lease)?);
+                }
+                Err(Error::RetryTooLate(until))
             }
-            result => result,
+            (result, _) => result,
         }
     }
 
@@ -394,10 +395,12 @@ impl Store {
         limit: Refusal,
         lease: &Lease,
         now: i64,
+        active: bool,
     ) -> Result<Error> {
         let tx = self.db.transaction_with_behavior(Immediate)?;
         let blocked = Self::record_receipt(&tx, r)?;
-        let decision = subscription::refused(&tx, r.operation, limit, lease, now, &self.boot)?;
+        let decision =
+            subscription::refused(&tx, r.operation, limit, lease, now, &self.boot, active)?;
         tx.commit()?;
         if blocked {
             return Err(Error::Quarantined);

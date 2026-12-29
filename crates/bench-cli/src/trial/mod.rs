@@ -496,6 +496,9 @@ impl<'p> Runner<'p> {
         // for the pool after the launch record is outside the worker's time.
         let began = start_time.ms();
         let deadline = began + 1000 * seconds as i64;
+        if let Some(approval) = &mut inference {
+            approval.lease.begin_attempt(began);
+        }
         let record = self.plan.activity_rules_digest().is_some() && recording::enabled();
         let sampler = if record && inference.is_some() {
             recording::sampler::Sampler::start(room.sample_root(), self.plan.generated_dirs())

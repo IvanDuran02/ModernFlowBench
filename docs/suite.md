@@ -234,13 +234,23 @@ An older reader can still open plain suites. It refuses a linked suite. Use a re
 
 ## Limits
 
-- **Size.** 10,000 project files, 16 MiB per file and 64 MiB together. 1,000 cases with 4 MiB per file and 64 MiB together, 1,000 checks per case, 1,000 stack identifiers and 32 MiB per document. 250,000 values in each imported document, because small values need far more memory than text. 32 MiB of different observations per suite and per plan. 50,000 cells, counted before exclusions. Trees stay in memory, so larger repositories are refused for now. The planner's own work grows with files times cases. With 10,000 files and 100 cases, reopening a plan took 6 seconds in a release build.
+- **Project size.** At most 20,000 files and links, 16 MiB per file and 96 MiB together. Each link counts once with its own target bytes. The limits apply to the original project, each arm, the edits applied to them and the complete tree used for grading. Leave room for additions. If a project exceeds a limit, choose a smaller self-contained root and repeat discovery with `--working-tree`, or select a smaller complete revision.
+- **Other limits.** 1,000 cases with 4 MiB per file and 64 MiB of case inputs together, 1,000 checks per case, 1,000 stack identifiers and 32 MiB per document. 250,000 values in each imported document, because small values need far more memory than text. 32 MiB of different observations per suite and per plan. 50,000 cells, counted before exclusions.
+- **Directory links.** [Issue 32](https://github.com/IvanDuran02/ModernFlowBench/issues/32) tracks internal folder aliases. A directory could expose many files under unreviewed names, so use individual file links for now.
 - **Declarations.** Only project files are compared with the component list, and only by name. Forgotten documentation that is not named like a README, a missing global skill or a wrong `material` flag goes unnoticed.
 - **Contents.** Names and places decide what counts as text for an agent. The rule about settings in Markdown knows the syntax that common agents document today. An agent with another syntax could still start a program that a file names.
 - **Leaks.** The marker finds exact copies of grader files. It misses encoded, partial or paraphrased copies.
 - **Trust.** A digest identifies a plan. It does not show who made it. Someone who can replace both the stored objects and the confirmed digest can invent evidence. Only `recheck` runs the project again.
 - **Drivers.** The in-process driver imitates one small C program. The lab builds that program, not arbitrary projects.
 - **Agents.** [Trials](trials.md) apply the managed and protected paths to what a worker changed. Files of a trial that belong to another user, for example after a rootless container, are not supported. No suite here says anything about a real workflow.
+
+### How the project limits were chosen
+
+Trees stay in memory. The planner repeats work for each case and each profile. The sandbox also needs space rounded up to whole pages for each file. The [admission pool](admission.md) reserves disk for an edit and its rollback copy.
+
+On one Linux machine with 4 KiB pages, we added distinct, evenly sized files to the five-case Parcel fixture. The release probe locked three arms, reopened the plan from memory and ran one scripted trial in Bubblewrap. The worker used the last KiB of the 96 MiB allowance. The complete result had exactly 20,000 entries. Lock took 1.04 s, reopen 1.05 s and the trial 0.73 s. The coordinator peaked at 299 MiB of resident memory (305,944 KiB). The project used 156 MiB in `/work`. Rounding up the inputs and allowing for directory entries reserved 176 MiB of the fixture's 256 MiB trial budget, leaving 80 MiB for the worker.
+
+For comparison, we also tested two other project limits with a worker that made no edit and the same 1 KiB of headroom. At 10,000 files and 64 MiB the plan took 0.46 s to reopen and the coordinator peaked at 201 MiB. At 20,000 files and 128 MiB it took 1.11 s with a peak of 391 MiB. We chose 96 MiB to leave room for the worker and other coordinators. These measurements use short paths, five cases and one machine. Many tiny files, long paths or more cases can cost more.
 
 ## Reproduce
 
@@ -258,4 +268,10 @@ The lab needs user systemd with cgroup limits, Bubblewrap, user namespaces and G
 cargo test --locked -p modernflowbench --lib suite::lab -- --ignored
 ```
 
-All four lab tests passed on Arch Linux with GCC 16.2.1, Bubblewrap 0.13.1 and systemd 263.
+All four suite lab tests passed on Arch Linux with GCC 16.2.1, Bubblewrap 0.13.1 and systemd 263.
+
+To repeat the size measurement with the [trial lab](trials.md#requirements), run the test alone so the coordinator's memory high-water mark belongs to this test.
+
+```sh
+cargo test --release --locked -p modernflowbench --lib trial::lab::a_project_at_the_suite_limits -- --ignored --exact --nocapture
+```

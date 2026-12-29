@@ -140,10 +140,11 @@ fn files_that_do_not_fit_into_the_project_are_no_edit() {
     let run = Run::new(&plan, setup()).unwrap();
     // Alone they fit, but not next to the documentation that this arm lacks.
     let large = File::new(false, &vec![0; crate::suite::MAX_FILE]);
-    let files = (0..4).map(|n| (format!("f{n}"), large.clone()));
+    let files = (0..6).map(|n| (format!("f{n}"), large.clone()));
     let left = Tree::new(files.collect()).unwrap();
     let n = cell(&plan, "heavy", "bare");
-    let refused = Some(Refusal::Limit("tree"));
+    let refused = Tree::size_limit(6, (96 << 20) + 1).map(Refusal::Limit);
+    assert!(refused.is_some());
     assert_eq!(plan.judge(n, &left).err(), refused);
     assert_eq!(run.record(&plan, report(n), Some(&left)).err(), refused);
 }

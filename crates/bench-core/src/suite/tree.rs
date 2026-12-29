@@ -10,8 +10,8 @@ use std::{
 };
 
 pub const MAX_FILE: usize = 16 << 20;
-pub const MAX_FILES: usize = 10_000;
-pub const MAX_BYTES: usize = 64 << 20;
+pub const MAX_FILES: usize = 20_000;
+pub const MAX_BYTES: usize = 96 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -174,12 +174,29 @@ impl PartialEq for Tree {
 impl Eq for Tree {}
 
 impl Tree {
+    /// The first project limit exceeded by this selection. Discovery can
+    /// still save a larger inventory and explain how to narrow the scope.
+    #[must_use]
+    pub fn size_limit(entries: usize, bytes: u64) -> Option<&'static str> {
+        if entries > MAX_FILES {
+            Some("A suite accepts at most 20,000 files and links. Select a smaller project root.")
+        } else if bytes > MAX_BYTES as u64 {
+            Some(
+                "A suite accepts at most 96 MiB of project files and link text. Select a smaller project root.",
+            )
+        } else {
+            None
+        }
+    }
     pub fn new(files: BTreeMap<String, File>) -> Result<Self> {
-        if files.len() > MAX_FILES
-            || files.values().any(|f| f.bytes.len() > MAX_FILE)
-            || files.values().map(|f| f.bytes.len()).sum::<usize>() > MAX_BYTES
-        {
-            return Err(Refusal::Limit("tree"));
+        if files.values().any(|f| f.bytes.len() > MAX_FILE) {
+            return Err(Refusal::Limit(
+                "A project file exceeds 16 MiB. Split the file or select a smaller root.",
+            ));
+        }
+        let bytes = files.values().map(|f| f.bytes.len() as u64).sum();
+        if let Some(reason) = Self::size_limit(files.len(), bytes) {
+            return Err(Refusal::Limit(reason));
         }
         let mut tree = Self {
             files,

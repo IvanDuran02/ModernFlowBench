@@ -1,5 +1,5 @@
 use super::*;
-use modernflowbench_core::context;
+use modernflowbench_core::{context, suite::Tree};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Instant,
@@ -405,6 +405,10 @@ impl Scan {
             "Working tree including ignored files except documented exclusions."
         };
         let mut guidance = String::new();
+        if let Some(reason) = Tree::size_limit(self.files.len(), self.bytes) {
+            guidance.push('\n');
+            guidance.push_str(reason);
+        }
         if edges.values().any(Option::is_none) {
             guidance.push_str("\nSome link targets are missing. Check links in private discovery.json before building a suite.");
         }

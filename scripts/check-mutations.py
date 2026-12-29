@@ -506,6 +506,12 @@ CASES = [
     ("cli", "suite/mod.rs", "if let Some(target) = file.target() {",
      "if let Some(target) = file.target().filter(|_| false) {",
      "a_reopened_store_copies_the_links_of_each_arm_literally"),
+    ("core", "suite/tree.rs", "entries > MAX_FILES", "entries > MAX_FILES + 1",
+     "project_limits_count_every_name_and_target_byte"),
+    ("core", "suite/tree.rs", "bytes > MAX_BYTES as u64", "bytes > MAX_BYTES as u64 + 1",
+     "project_limits_count_every_name_and_target_byte"),
+    ("core", "suite/tree.rs", "f.bytes.len() > MAX_FILE", "f.bytes.len() > MAX_FILE + 1",
+     "project_limits_count_every_name_and_target_byte"),
     # Profiles, exclusions and locked plans.
     ("core", "suite/profile.rs", "return Err(Refusal::Unreviewed(path.clone()));", "continue;",
      "component_documents_cannot_hide_or_smuggle_files"),

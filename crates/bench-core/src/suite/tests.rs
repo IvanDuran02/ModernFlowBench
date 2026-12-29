@@ -642,15 +642,6 @@ fn trees_refuse_escapes_and_collisions() {
     for paths in [&["a", "a/b"][..], &["a", "a-b", "a/b/c"]] {
         assert!(matches!(tree(paths), Err(Refusal::Path(_))), "{paths:?}");
     }
-    let large = |n: usize, size: usize| {
-        let file = File::new(false, &vec![0; size]);
-        Tree::new((0..n).map(|i| (i.to_string(), file.clone())).collect()).err()
-    };
-    assert_eq!(large(4, MAX_FILE), None);
-    assert_eq!(large(1, MAX_FILE + 1), Some(Refusal::Limit("tree")));
-    assert_eq!(large(5, MAX_FILE), Some(Refusal::Limit("tree")));
-    assert_eq!(large(10_000, 1), None);
-    assert_eq!(large(10_001, 0), Some(Refusal::Limit("tree")));
     // Contents stay out of assertion and panic messages.
     let secret = File::new(true, b"hunter2");
     assert_eq!(format!("{secret:?}"), format!("1 {}", hash(b"hunter2")));
@@ -1923,5 +1914,34 @@ fn only_the_linked_suite_revision_can_contain_links() {
             index["files"]["extra"] = json!({"link":hash(b"AGENTS.md")});
         }),
         Some(Refusal::Format("suite"))
+    );
+}
+
+#[test]
+fn project_limits_count_every_name_and_target_byte() {
+    let refusal = |files, limit: &str| {
+        let Err(Refusal::Limit(message)) = Tree::new(files) else {
+            panic!("expected size refusal")
+        };
+        assert!(
+            message.contains(limit) && message.contains("smaller"),
+            "{message}"
+        );
+    };
+    let file = File::new(false, &vec![0; 16 << 20]);
+    let mut files = BTreeMap::from([("src".into(), file.clone())]);
+    for i in 1..20_000 {
+        files.insert(i.to_string(), File::new(false, b""));
+    }
+    Tree::new(files.clone()).unwrap();
+    files.insert("alias".into(), File::link("src"));
+    refusal(files, "20,000");
+    let mut files: BTreeMap<_, _> = (0..6).map(|i| (i.to_string(), file.clone())).collect();
+    Tree::new(files.clone()).unwrap();
+    files.insert("alias".into(), File::link("0"));
+    refusal(files, "96 MiB");
+    refusal(
+        BTreeMap::from([("x".into(), File::new(false, &vec![0; (16 << 20) + 1]))]),
+        "16 MiB",
     );
 }

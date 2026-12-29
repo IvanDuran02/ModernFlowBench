@@ -23,7 +23,7 @@ BENCH = Path(args[0]).resolve() if args else ROOT / "target/release/bench"
 
 
 # Mutations run in disposable source copies with no release binary.
-if not args and not BENCH.exists():
+if not args and "--large" not in sys.argv and not BENCH.exists():
     subprocess.run(["cargo", "build", "--offline", "--locked", "--bin", "bench"], cwd=ROOT, check=True)
     BENCH = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve() / "debug/bench"
 
@@ -81,6 +81,11 @@ def check(base):
             assert inv[field + "_digest"] == sha(path / (name + ".json"))
         assert not any(b"TEST_SENTINEL" in p.read_bytes() for p in path.iterdir())
         detail = json.loads((path / "discovery.json").read_bytes())
+        for exceeded, limit in [(detail["files"] > 20_000, b"20,000 files and links"),
+                                (detail["bytes"] > 96 << 20, b"96 MiB")]:
+            if exceeded:
+                assert limit in proc.stderr and b"smaller project root" in proc.stderr, proc
+                break
         if detail["version"] == 3:
             assert manifest["producer"] == "preflight_4", manifest
             private.validate(detail)
@@ -465,6 +470,15 @@ def check(base):
         before = set(state.iterdir())
         assert b"finding limit" in invoke("discover", working, root=many, reason="unsupported")
         assert set(state.iterdir()) == before
+        # The suite byte limit is independent of its entry limit. Discovery
+        # can save a complete inventory in either case and warns about scope.
+        bulky = base / "bulky"
+        bulky.mkdir()
+        for n in range(6):
+            with (bulky / str(n)).open("wb") as file:
+                file.truncate(16 << 20)
+        (bulky / "one-more").symlink_to("0")
+        assert invoke("discover", working, root=bulky)[1]["bytes"] == (96 << 20) + 1
         large = base / "large"
         large.mkdir()
         payload = b"x" * 1024

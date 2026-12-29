@@ -250,7 +250,10 @@ mod tests {
             (&|root| sparse(root, "huge", MAX_FILE + 1), "too many"),
             (&|root| sparse(root, "huge", 1 << 40), "too many"),
             (
-                &|root| (0..4).for_each(|n| sparse(root, &format!("large{n}"), MAX_FILE)),
+                &|root| {
+                    (0..MAX_BYTES / MAX_FILE)
+                        .for_each(|n| sparse(root, &format!("large{n}"), MAX_FILE))
+                },
                 "too many",
             ),
             (

@@ -678,7 +678,7 @@ fn an_edit_that_does_not_fit_the_project_is_unusable() {
     let trial = run_next(&mut fake.create(&plan).unwrap()).unwrap();
     assert_eq!(trial.report().end, End::Unusable);
     let detail = trial.report().detail.as_deref();
-    assert_eq!(detail, Some("Limit(\"tree\")"));
+    assert!(detail.is_some_and(|text| text.contains("20,000") && text.contains("smaller")));
 }
 
 #[test]

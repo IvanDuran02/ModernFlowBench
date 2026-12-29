@@ -66,8 +66,10 @@ fn describes(text: &str) -> bool {
         if line == "---" {
             return true;
         }
-        // Other parsers end a line here, and find a field in the rest of it.
-        if line.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+        // Other programs end a line at some of these, and find a field in the
+        // rest of it.
+        let ends = |c: char| c != '\t' && c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+        if line.contains(ends) {
             return false;
         }
         let item = line == "-" || line.starts_with("- ");
@@ -92,7 +94,7 @@ fn settings_are_told_apart_from_text() {
         "Plain text with `println!` and `a!`b.\n",
         "Wow! `This` is fine.\n\n```sh\necho hi!\n```\n",
         "# Title\n\n---\n\nhooks: only a word below a line\n",
-        "---\nname: rates\ndescription: Check prices.\n---\n\nText\n",
+        "---\nname:\trates\ndescription: Check prices.\n---\n\nText\n",
         "---\r\nname: rates\r\n---\r\nText\r\n",
         "\u{feff}---\ndescription: >\n  Several\n\n  lines\nglobs:\n- src/*.rs\n- tests/*.rs\n# Note\nmetadata:\n  hooks: inert here\n   \n---\nText\n",
         "---\n---\nhooks: below the end\n",
@@ -105,6 +107,9 @@ fn settings_are_told_apart_from_text() {
         "---\nname: a\rhooks: {}\n---\n",
         "---\nname: a\u{85}hooks: {}\n---\n",
         "---\nname: a\u{2028}hooks: {}\n---\n",
+        "---\nname: a\u{c}hooks: {}\n---\n",
+        "---\nname: a\u{1e}hooks: {}\n---\n",
+        "---\nname: a\u{2029}hooks: {}\n---\n",
         "---\nname: a\u{2028}\n---\n",
         "---\u{2028}\nname: a\n---\n",
         "---\nname: a\n-hooks: {}\n---\n",

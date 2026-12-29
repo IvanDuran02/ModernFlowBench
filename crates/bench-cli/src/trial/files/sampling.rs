@@ -401,15 +401,18 @@ mod tests {
             fs::create_dir(&container).unwrap();
             let path = container.join("main");
             fs::write(&path, "x").unwrap();
+            // Even on a coarse clock, a write now will change the timestamp.
+            let item = scratch.0.join(target);
+            File::open(&item)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
             let change = |_: &str| {
-                let item = scratch.0.join(target);
                 if item == path {
-                    fs::write(item, "new").unwrap();
-                    return;
+                    fs::write(&item, "y").unwrap();
+                } else {
+                    fs::write(item.join("other"), "y").unwrap();
                 }
-                // A mode change is visible even on a coarse filesystem clock.
-                let mode = fs::metadata(&item).unwrap().mode();
-                fs::set_permissions(item, fs::Permissions::from_mode(mode ^ 0o020)).unwrap();
             };
             assert_eq!(
                 states.scan(&root, None, &|| false, TIME, (2, 100), Some(&change)),

@@ -40,7 +40,15 @@ CASES = [
      "a_walk_cancelled_during_hashing_has_no_state"),
     ("cli", "trial/files.rs", "let stamp = if live {", "let stamp = if false {",
      "changing_a_file_or_its_directory_during_a_read_discards_the_sample"),
-    ("cli", "trial/files/sampling.rs", "hash.update(&buffer[..n]);", "hash.update(stamp.modified.0.to_be_bytes());",
+    ("cli", "trial/files/sampling.rs",
+     "modified: (meta.mtime(), meta.mtime_nsec()),\n            changed: (meta.ctime(), meta.ctime_nsec()),",
+     "modified: (0, 0), changed: (0, 0),",
+     "changing_a_file_or_its_directory_during_a_read_discards_the_sample"),
+    ("cli", "trial/files/sampling.rs", "self.files.insert(name, (stamp.mode, content));",
+     "thread_local! { static LAST: std::cell::Cell<Option<(Stamp, DigestBytes)>> = const { std::cell::Cell::new(None) }; }\n"
+     "let old = LAST.replace(Some((Stamp::new(meta), content)));\n"
+     "let digest = old.filter(|(key, _)| *key == stamp).map_or(content, |(_, saved)| saved);\n"
+     "self.files.insert(name, (stamp.mode, digest));",
      "identical_stamps_do_not_allow_reusing_a_digest"),
     ("cli", "trial/recording.rs", 'report.end == End::NotStarted', 'false',
      "a_slow_open_leaves_the_place_free_when_time_is_short"),

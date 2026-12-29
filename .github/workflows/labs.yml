@@ -1,0 +1,36 @@
+name: Linux labs
+
+on:
+  push:
+    branches: [feat/m3-0b-portable-checks]
+
+permissions:
+  contents: read
+
+jobs:
+  labs:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Inspect the hosted runner before checkout
+        run: |
+          uname -sr
+          /usr/bin/gcc -dumpfullversion
+          /usr/bin/python3 -I -c 'import sqlite3, venv; print(sqlite3.sqlite_version)'
+          /usr/bin/systemd --version
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          cat /proc/self/attr/current
+          if unshare --user --map-root-user --mount true; then echo 'Mount namespace available'; fi
+          if command -v bwrap; then
+            /usr/bin/bwrap --version
+            /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --ro-bind /usr /usr \
+              --symlink usr/lib /lib --symlink usr/lib64 /lib64 /usr/bin/true || echo 'Bubblewrap failed'
+          else
+            apt-cache policy bubblewrap
+          fi
+          echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-unset}"
+          loginctl show-user "$(id -u)" -p State -p Linger || echo 'No login session'
+          systemctl show "user@$(id -u).service" -p ActiveState -p DelegateControllers
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          systemctl --user show -p Version,ControlGroup
+          cat "/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value)/cgroup.controllers"

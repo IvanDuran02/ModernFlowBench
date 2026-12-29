@@ -48,9 +48,9 @@ def outcome(status, scratch, name):
         return "scratch"
     if status > 0:
         return "failed"
-    if status == 0:
-        return artifact(scratch, name) or "missing"
-    return ""
+    if status < 0:
+        return f"signal:{-status}"
+    return artifact(scratch, name) or "missing"
 
 
 if __name__ == "__main__":

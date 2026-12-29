@@ -418,6 +418,10 @@ fn rust_library() {
     // a denied fork or a full scratch disk must not become a project error.
     for (script, expected) in [
         (
+            "import signal\nsignal.raise_signal(signal.SIGTERM)",
+            Error::Signal(15),
+        ),
+        (
             "import os\nos.symlink('/usr/bin', '/tmp/out')",
             Error::Artifact("env".into()),
         ),
@@ -527,6 +531,11 @@ fn preparation_requires_the_service_and_one_artifact() {
         ("failed", Error::Build),
         ("tasks", Error::Limit("tasks")),
         ("scratch", Error::Limit("scratch")),
+        ("signal:15", Error::Signal(15)),
+        ("signal:64", Error::Signal(64)),
+        ("signal:0", Error::Sandbox),
+        ("signal:65", Error::Sandbox),
+        ("signal:09", Error::Sandbox),
         ("missing", Error::Artifact(recipe.artifact.clone())),
         ("", Error::Sandbox),
         ("ok", Error::Sandbox),
@@ -537,10 +546,12 @@ fn preparation_requires_the_service_and_one_artifact() {
             Err(error)
         );
     }
-    assert_eq!(
-        linux::result(false, hash.clone().into_bytes(), &recipe),
-        Err(Error::Sandbox)
-    );
+    for answer in [hash.as_str(), "signal:9", "scratch", "failed"] {
+        assert_eq!(
+            linux::result(false, answer.as_bytes().to_vec(), &recipe),
+            Err(Error::Sandbox)
+        );
+    }
     assert_eq!(
         &*linux::result(true, hash.clone().into_bytes(), &recipe).unwrap(),
         hash
@@ -554,13 +565,20 @@ fn launch_only_uses_the_confined_helper() {
     program(&file);
     let tools = fake(&file).inspect().unwrap();
     let source = Path::new("/fixture");
-    let launch = linux::command(&tools, source, 1);
+    let mut launch = std::process::Command::new(linux::TIMEOUT);
+    launch.env("MFB_TEST_UNRELATED", "remove");
+    linux::configure(&mut launch, &tools, source, 1);
     let args: Vec<_> = launch.get_args().map(|arg| arg.to_str().unwrap()).collect();
     assert_eq!(launch.get_program(), "/usr/bin/timeout");
+    assert_eq!(launch.get_current_dir(), Some(Path::new("/")));
+    assert!(launch.get_envs().next().is_none());
+    assert!(args.starts_with(&["--kill-after=2", "35", "/usr/bin/systemd-run"]));
     assert!(!args.contains(&"--share-net"));
     for value in [
         "--user",
+        "--pipe",
         "--wait",
+        "--working-directory=/",
         "--expand-environment=no",
         "MemoryMax=536870912",
         "MemorySwapMax=0",
@@ -569,21 +587,40 @@ fn launch_only_uses_the_confined_helper() {
         "RuntimeMaxSec=30",
         "KillMode=control-group",
         "OOMPolicy=kill",
+        "LimitCORE=0",
+        "TimeoutStopSec=1",
         "KeyringMode=private",
         "SystemCallFilter=~@keyring",
         "SystemCallErrorNumber=EPERM",
         "SystemCallArchitectures=native",
         "--die-with-parent",
+        "--new-session",
         "--unshare-all",
+        "--unshare-user",
         "--disable-userns",
         "--clearenv",
     ] {
         assert!(args.contains(&value), "{value}");
     }
+    let limits = serde_json::json!(LIMITS).to_string();
     for row in [
-        &["--setenv", "PATH", "/tools/bin:/usr/bin"][..],
+        &[
+            "/usr/bin/env",
+            "-i",
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-c",
+            include_str!("limits.py"),
+            &limits,
+            "--die-with-parent",
+        ][..],
+        &["--setenv", "PATH", "/tools/bin:/usr/bin"],
+        &["--setenv", "HOME", "/tmp"],
+        &["--proc", "/proc", "--ro-bind", "/dev/null", "/proc/keys"],
+        &["--dev-bind", "/dev/null", "/dev/null"],
         &["--ro-bind", "/usr", "/usr"],
-        &["--ro-bind", "/fixture", "/work"][..],
+        &["--ro-bind", "/fixture", "/work"],
         &["--ro-bind", file.to_str().unwrap(), "/tools/bin/cargo"],
         &["--size", "268435456", "--tmpfs", "/tmp"],
         &["--remount-ro", "/", "--chdir", "/work"],

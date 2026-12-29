@@ -91,7 +91,7 @@ with tempfile.TemporaryDirectory() as folder:
     output.write_text("output")
     assert outcome(0, group, "output") == digest("output"), "wrong artifact"
     assert outcome(1, group, "output") == "failed", "project failure"
-    assert outcome(-9, group, "output") == "", "killed program"
+    assert outcome(-9, group, "output") == "signal:9", "killed program"
     with patch("stat.S_ISREG", return_value=False):
         assert outcome(0, group, "output") == "missing", "irregular output"
     (out / "link").symlink_to("output")

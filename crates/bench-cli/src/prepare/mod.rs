@@ -29,6 +29,7 @@ pub enum Error {
     Storage,
     Sandbox,
     Build,
+    Signal(u8),
     Artifact(String),
     Unstable,
 }

@@ -11,7 +11,7 @@ The first preparation library builds a synthetic Rust library twice in separate 
 3. Show the entire `Proposal::review()` privately. Confirm its digest only after checking the inputs, tools, unpinned files, arguments and limits. Give `Proposal::build` that confirmation, a private [suite store](suite.md#reopen-and-recheck) outside the project, and the available [capacity](supervisor.md#from-approval-to-release). A changed recipe needs a fresh confirmation. A decoded record carries no permission.
 4. Each build receives a fresh read-only copy in `/work`, read-only tools, no network and an empty `/tmp` for home and scratch. The host passes the argument list over standard input to a fixed helper inside Bubblewrap. The helper starts the program directly with no input and discards its output. Only a bounded file digest or a failure signal comes back. The two SHA-256 digests must match. A reproducible artifact alone gives no evidence of correctness. The project controls its contents.
 
-The service checks CPU, memory, swap and task limits before starting Bubblewrap. Outside the sandbox it checks the control group's `pids.events` for denied tasks after the build. Inside the sandbox the helper checks for exhausted scratch blocks and inodes when the program exits. This check can miss a transient shortage if the program frees space before exiting. A nonzero exit alone cannot establish that a task should be excluded.
+The service checks CPU, memory, swap and task limits before starting Bubblewrap. Outside the sandbox it checks the control group's `pids.events` for denied tasks after the build. The helper can report full scratch space only if it survives to inspect the filesystem and finds no free blocks or inodes at exit. It can miss a transient shortage if the program frees space before exiting. A nonzero exit alone cannot establish that a task should be excluded.
 
 The user service manager stops the whole group after 30 seconds and the client gives up after 35 seconds. The caller holds the slot through teardown and must account separately for staging the source copy in the store. This path does not reserve a shared pool or enforce a separate inode quota.
 
@@ -62,9 +62,10 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 | `Approval` | Review the current record and confirm its digest. |
 | `Capacity` | Supply the shortfall in the named pool or wait for capacity. |
 | `Storage` | Check the private store, space and [leftovers](suite.md#clean-up-leftovers). |
-| `Sandbox` | Check systemd, Bubblewrap and the limits. |
+| `Sandbox` | Check systemd, Bubblewrap and the limits. Creating many small files can exhaust memory before the helper can report a shortage of inodes. |
 | `Artifact` | Check the named output, its path under `/tmp/out` and its size. |
 | `Build` | The program returned a nonzero status. Check resource use, lockfile, inputs and arguments. |
+| `Signal` | The build program was terminated by the reported Linux signal. Check the cause and resource use before retrying. |
 | `Unstable` | Remove variable inputs from the build or use a reproducible output file. |
 
 ## Reproduce

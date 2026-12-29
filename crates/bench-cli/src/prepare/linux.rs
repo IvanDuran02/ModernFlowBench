@@ -11,6 +11,7 @@ use std::{
 
 const CHECK: &str = include_str!("limits.py");
 const BUILD: &str = include_str!("build.py");
+pub(super) const TIMEOUT: &str = "/usr/bin/timeout";
 
 pub(super) fn identity() -> Sha {
     digest(&json!([
@@ -25,8 +26,7 @@ pub(super) fn identity() -> Sha {
     .expect("sha256")
 }
 
-pub(super) fn command(tools: &Tools, source: &Path, nonce: u128) -> Command {
-    let mut run = Command::new("/usr/bin/timeout");
+pub(super) fn configure(run: &mut Command, tools: &Tools, source: &Path, nonce: u128) {
     run.args(["--kill-after=2", "35", "/usr/bin/systemd-run"])
         .arg(format!("--unit=mfb-prepare-{nonce:032x}"))
         .args([
@@ -127,7 +127,6 @@ pub(super) fn command(tools: &Tools, source: &Path, nonce: u128) -> Command {
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
-    run
 }
 
 pub(super) fn build(tools: &Tools, source: &Path, recipe: &Recipe) -> Result<Sha> {
@@ -137,7 +136,8 @@ pub(super) fn build(tools: &Tools, source: &Path, recipe: &Recipe) -> Result<Sha
         .and_then(|mut f| f.read_exact(&mut random))
         .map_err(failed)?;
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or(Error::Sandbox)?;
-    let mut run = command(tools, source, u128::from_be_bytes(random));
+    let mut run = Command::new(TIMEOUT);
+    configure(&mut run, tools, source, u128::from_be_bytes(random));
     let mut child = run
         .env("XDG_RUNTIME_DIR", runtime)
         .spawn()
@@ -179,8 +179,12 @@ pub(super) fn result(complete: bool, answer: Vec<u8>, recipe: &Recipe) -> Result
     if answer == b"missing" {
         return Err(Error::Artifact(recipe.artifact.clone()));
     }
-    String::from_utf8(answer)
-        .map_err(|_| Error::Sandbox)?
-        .try_into()
-        .map_err(|_| Error::Sandbox)
+    let text = String::from_utf8(answer).map_err(|_| Error::Sandbox)?;
+    if let Some(code) = text.strip_prefix("signal:") {
+        return match code.parse::<u8>() {
+            Ok(number @ 1..=64) if code == number.to_string() => Err(Error::Signal(number)),
+            _ => Err(Error::Sandbox),
+        };
+    }
+    text.try_into().map_err(|_| Error::Sandbox)
 }

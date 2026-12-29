@@ -167,7 +167,7 @@ mod tests {
             // The worker works in the folder after the coordinator opened it.
             change(&scratch.0);
             let found = read(&root, &tree);
-            for folder in ["", "b"] {
+            for folder in ["", "b", "b/d"] {
                 let _ = fs::set_permissions(scratch.0.join(folder), Permissions::from_mode(0o700));
             }
             (tree, found)

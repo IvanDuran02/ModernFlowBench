@@ -5,6 +5,7 @@
 //! disposable sandbox, answers its requests, stops everything in the sandbox,
 //! and only then reads what the worker left.
 mod files;
+pub mod grading;
 mod journal;
 mod sandbox;
 mod wire;

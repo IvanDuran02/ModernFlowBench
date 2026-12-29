@@ -487,12 +487,12 @@ used = resource.getrusage(resource.RUSAGE_CHILDREN)
 before = used.ru_utime + used.ru_stime
 def spin():
     end = time.monotonic() + 1
-    for _ in range(4):
+    for _ in range(12):
         if os.fork() == 0:
             while time.monotonic() < end:
                 pass
             os._exit(0)
-    for _ in range(4):
+    for _ in range(12):
         os.wait()
     used = resource.getrusage(resource.RUSAGE_CHILDREN)
     return used.ru_utime + used.ru_stime - before

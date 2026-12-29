@@ -1239,6 +1239,14 @@ fn cleanup_measures_the_inode_and_keeps_the_excerpt_charged() {
     assert_eq!(after.retained, 0);
     assert_eq!(after.digest, usage.digest);
     b.reserve(&next).unwrap();
+    // This lease has no stage. Release alone must invalidate earlier
+    // readings, independently of the removal-intent revision.
+    let reading = a.measure(&db).unwrap();
+    b.release(next.attempt).unwrap();
+    assert_eq!(
+        reading.assess(&a.begin(&mut db).unwrap(), 10, None, false),
+        Err(Busy)
+    );
 }
 
 #[test]

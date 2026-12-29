@@ -83,10 +83,22 @@ fn original_plans_capture_all_files_and_reproduce_the_original_grade() {
     let start = &plan.start("bare").unwrap().source;
     let left = first.edit().unwrap().patch().apply(start).unwrap();
     let original = run
-        .derive(&plan, old, Some(left.files()), TrialFormat::Legacy)
+        .derive(
+            &plan,
+            old,
+            Some(left.files()),
+            TrialFormat::Legacy,
+            Protection::All,
+        )
         .unwrap();
     let early = run
-        .record_current(&plan, first.report().clone(), Some(left.files()), false)
+        .record_current(
+            &plan,
+            first.report().clone(),
+            Some(left.files()),
+            false,
+            Protection::All,
+        )
         .unwrap();
     let stamp = Stamp {
         namespace: "c".repeat(32).try_into().unwrap(),
@@ -326,7 +338,9 @@ fn a_missing_capture_explains_why_there_are_no_counts() {
         Some("no_capture")
     );
     // Missing both fields is only possible under a legacy plan.
-    let forged = run.record_current(&plan, row, None, false).unwrap();
+    let forged = run
+        .record_current(&plan, row, None, false, Protection::All)
+        .unwrap();
     assert_eq!(reopen(&forged).err(), Some(Refusal::Mismatch));
 }
 
@@ -369,8 +383,14 @@ fn counts_belong_to_captures_with_a_policy() {
         ..report(0)
     };
     assert_eq!(
-        run.derive(&plan, row, Some(left.files()), TrialFormat::Legacy)
-            .err(),
+        run.derive(
+            &plan,
+            row,
+            Some(left.files()),
+            TrialFormat::Legacy,
+            Protection::All
+        )
+        .err(),
         Some(Refusal::Format("trial"))
     );
     let mut full = Omitted {
@@ -877,7 +897,13 @@ fn original_trials_reopen_without_inventing_a_pause_measurement() {
         ..report(0)
     };
     let trial = run
-        .derive(&plan, old.clone(), Some(left.files()), TrialFormat::Legacy)
+        .derive(
+            &plan,
+            old.clone(),
+            Some(left.files()),
+            TrialFormat::Legacy,
+            Protection::All,
+        )
         .unwrap();
     let attempt = document(trial.objects(), trial.attempt());
     let seen = document(trial.objects(), field(&attempt, "evidence_digest"));
@@ -978,6 +1004,7 @@ fn a_forged_conclusion_is_noticed() {
     let changes: &[(Change, Refusal)] = &[
         (&|d| d["protected"] = json!([]), Refusal::Mismatch),
         (&|d| d["managed"] = json!(["a"]), Refusal::Mismatch),
+        (&|d| d["managed"] = json!(["tests/a"]), Refusal::Mismatch),
         (&|d| d["marked"] = json!("answer"), Refusal::Mismatch),
         (&|d| d["end"] = json!("timeout"), Refusal::Format("report")),
         (
@@ -1192,6 +1219,54 @@ fn source_links_must_belong_to_the_arm_and_managed_links_are_evidence() {
 }
 
 #[test]
+fn replay_keeps_the_original_decision_on_protected_context() {
+    use crate::suite::{Grade, Grader, Stamp};
+    let mut fixture = Fixture::load();
+    fixture.case("heavy", "oracle")["protected"] = json!(["AGENTS.md", "docs/", "tests/"]);
+    let draft = fixture
+        .propose(crate::suite::fixture::request(), &mut Parcel)
+        .unwrap();
+    let id = draft.digest().to_owned();
+    let plan = draft.lock(&id).unwrap();
+    let run = Run::new(&plan, setup()).unwrap();
+    let n = cell(&plan, "heavy", "portable_current");
+    let left = after(&plan, n, &[("AGENTS.md", None), ("docs/pricing.md", None)]);
+    let old = run
+        .record_current(&plan, report(n), Some(left.files()), true, Protection::All)
+        .unwrap();
+    let new = run.record(&plan, report(n), Some(&left)).unwrap();
+    let stamp = Stamp {
+        namespace: "c".repeat(32).try_into().unwrap(),
+        created_ms: 4,
+    };
+    let mut driver = Parcel;
+    let mut grader = Grader::check(&plan, &run, stamp, &mut driver).unwrap();
+    for (trial, protected) in [(&old, true), (&new, false)] {
+        let reopened = run
+            .trial(&plan, trial.attempt(), trial.capture(), |key| {
+                Some(trial.objects().get(key)?.to_vec())
+            })
+            .unwrap();
+        let edit = reopened.edit().unwrap();
+        assert_eq!(edit.managed(), ["AGENTS.md", "docs/pricing.md"]);
+        assert_eq!(
+            edit.protected(),
+            if protected { edit.managed() } else { &[] }
+        );
+        assert_eq!(reopened.result().is_none(), protected);
+        let grade = grader.grade(trial).unwrap().unwrap();
+        let again = Grade::reopen(&plan, &run, &reopened, grade.digest(), |key| {
+            Some(grade.objects().get(key)?.to_vec())
+        })
+        .unwrap();
+        assert_eq!(
+            again.record()["outcome"]["reason"] == "uncertain",
+            protected
+        );
+    }
+}
+
+#[test]
 fn managed_edits_leave_the_same_result_in_every_arm() {
     let mut seed = 0x001e_af52_u32;
     let mut pick = |count: usize| {
@@ -1211,6 +1286,8 @@ fn managed_edits_leave_the_same_result_in_every_arm() {
         ("docs", link("README.md")),
         ("docs/pricing.md", link("../README.md")),
         ("docs/pricing.md", text()),
+        (".agents/skills/rates/private/note", text()),
+        (".agents/skills/rates", text()),
     ];
     let source = [
         (RATES, text()),
@@ -1221,6 +1298,8 @@ fn managed_edits_leave_the_same_result_in_every_arm() {
         ("rates", link("src/parcel.c")),
         ("rates", link("price")),
         ("new", link("missing")),
+        ("docs/api.md", text()),
+        ("tests/hidden.c", text()),
     ];
     // Replace a file or a whole directory, just as a worker could on disk.
     let apply = |files: &mut BTreeMap<String, File>, (path, file): &(&str, Option<File>)| {
@@ -1232,6 +1311,14 @@ fn managed_edits_leave_the_same_result_in_every_arm() {
     for linked in [false, true] {
         let mut fixture = Fixture::load();
         fixture.component("pricing_docs")["paths"] = json!(["docs/pricing.md"]);
+        // Protect a managed file, a parent folder, and a folder inside
+        // a managed directory. Ordinary siblings remain protected.
+        fixture.case("heavy", "oracle")["protected"] = json!([
+            "AGENTS.md",
+            "docs/",
+            ".agents/skills/rates/private/",
+            "tests/"
+        ]);
         fixture.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
         if linked {
             fixture.0["links"] = json!({"CLAUDE.md":"AGENTS.md", "price":"rates", "rates":RATES});
@@ -1249,9 +1336,33 @@ fn managed_edits_leave_the_same_result_in_every_arm() {
                 plan.start(arm).unwrap().source.files(),
             )
         });
-        // Compare the full tree given to the grader, or the exact refusal.
-        let judge = |n, files: &_| plan.judge_files(n, files).map(|edit| edit.result);
+        // Compare both the full tree and the decision to withhold it.
+        let judge = |n, files: &_| {
+            plan.judge_files(n, files, Protection::Unmanaged)
+                .map(|edit| (edit.result, edit.protected))
+        };
         let unchanged = judge(arms[0].0, arms[0].1).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let marker = fixture.case("heavy", "oracle")["canary"].as_str().unwrap();
+        for (n, _) in arms {
+            let changes = [
+                ("AGENTS.md", Some("changed")),
+                ("docs/api.md", Some("changed")),
+            ];
+            let left = after(&plan, n, &changes);
+            let edit = plan.judge(n, &left).unwrap();
+            assert_eq!(edit.managed(), ["AGENTS.md"]);
+            assert_eq!(edit.protected(), ["docs/api.md"]);
+            assert!(
+                run.record(&plan, report(n), Some(&left))
+                    .unwrap()
+                    .result()
+                    .is_none()
+            );
+            let left = after(&plan, n, &[("AGENTS.md", Some(marker))]);
+            let trial = run.record(&plan, report(n), Some(&left)).unwrap();
+            assert_eq!((trial.marked(), trial.result()), (Some("AGENTS.md"), None));
+        }
         for _ in 0..512 {
             let edits = (0..=pick(3))
                 .map(|_| &managed[pick(managed.len())])

@@ -302,6 +302,12 @@ impl Edit {
     }
 }
 
+enum Protection {
+    Unmanaged,
+    // Replay only. Earlier trials checked the entire patch.
+    All,
+}
+
 impl Locked {
     /// Changes here are evidence only. This includes restoring a name that
     /// the current arm did not receive.
@@ -312,10 +318,15 @@ impl Locked {
 
     /// Judge what is left of a trial. Fails if it cannot be an edit.
     pub fn judge(&self, cell: usize, left: &Tree) -> Result<Edit> {
-        self.judge_files(cell, left.files())
+        self.judge_files(cell, left.files(), Protection::Unmanaged)
     }
 
-    fn judge_files(&self, cell: usize, left: &BTreeMap<String, File>) -> Result<Edit> {
+    fn judge_files(
+        &self,
+        cell: usize,
+        left: &BTreeMap<String, File>,
+        protection: Protection,
+    ) -> Result<Edit> {
         let cell = self.schedule().get(cell).ok_or(Refusal::Format("cell"))?;
         let arm = Refusal::Format("arm");
         let start = &self.start(&cell.arm_id).ok_or(arm)?.source;
@@ -336,11 +347,11 @@ impl Locked {
         {
             return Err(Refusal::Format("edit"));
         }
-        let among = |rules: &[String]| {
+        let among = |patch: &Patch, rules: &[String]| {
             let touches = |path: &&str| rules.iter().any(|rule| collides(rule, path));
             patch.paths().filter(touches).map(str::to_owned).collect()
         };
-        let managed: Vec<String> = among(&self.draft().managed);
+        let managed: Vec<String> = among(&patch, &self.draft().managed);
         // A worker may have left a loop, a folder alias or an absolute
         // target. Keep only its text, up to the Linux symlink limit.
         for path in &managed {
@@ -354,6 +365,11 @@ impl Locked {
             }
         }
         let kept = patch.without(&managed);
+        // Grading restores managed files from the full project in every arm.
+        let protected = match protection {
+            Protection::Unmanaged => among(&kept, guarded),
+            Protection::All => among(&patch, guarded),
+        };
         const MISSING_TARGET: &str = "A source link is missing its target.";
         // Only a changed source link can introduce a step into managed
         // context. Check it before restoring context from the full project.
@@ -375,7 +391,7 @@ impl Locked {
             }
         }
         Ok(Edit {
-            protected: among(guarded),
+            protected,
             result: Tree::checked(kept.apply_files(&suite.env.tree), MISSING_TARGET)?,
             managed,
             patch,
@@ -524,7 +540,7 @@ impl Run {
         report: Report,
         left: Option<&BTreeMap<String, File>>,
     ) -> Result<Trial> {
-        self.record_current(plan, report, left, true)
+        self.record_current(plan, report, left, true, Protection::Unmanaged)
     }
 
     fn record_current(
@@ -533,6 +549,7 @@ impl Run {
         report: Report,
         left: Option<&BTreeMap<String, File>>,
         include_reason: bool,
+        protection: Protection,
     ) -> Result<Trial> {
         match (report.duration_ms, report.paused_ms) {
             (Some(total), Some(paused)) if paused <= total => (),
@@ -549,7 +566,7 @@ impl Run {
                 None
             },
         };
-        self.derive(plan, report, left, format)
+        self.derive(plan, report, left, format, protection)
     }
 
     fn derive(
@@ -558,6 +575,7 @@ impl Run {
         report: Report,
         left: Option<&BTreeMap<String, File>>,
         format: TrialFormat,
+        protection: Protection,
     ) -> Result<Trial> {
         self.check_plan(plan)?;
         let filtered = plan.generated_dirs().is_some();
@@ -586,7 +604,7 @@ impl Run {
             return Err(Refusal::Format("report"));
         }
         let edit = left
-            .map(|left| plan.judge_files(report.cell, left))
+            .map(|left| plan.judge_files(report.cell, left, protection))
             .transpose()?;
         let mut objects = Objects::default();
         let edit_digest = edit.as_ref().map(|edit| edit.keep(&mut objects));
@@ -728,13 +746,26 @@ impl Run {
             oom_kills: seen.oom_kills,
             proof: seen.proof,
         };
+        let left = left.as_ref();
         let trial = match seen.format {
-            TrialFormat::Legacy => self.derive(plan, report, left.as_ref(), TrialFormat::Legacy)?,
+            TrialFormat::Legacy => self.derive(plan, report, left, seen.format, Protection::All)?,
             TrialFormat::Current { omitted_reason, .. } => {
                 // The first trial-2 records predate both output fields.
                 // Only locked-plan-1 can have records from that period.
                 let with_reason = plan.generated_dirs().is_some() || omitted_reason.is_some();
-                self.record_current(plan, report, left.as_ref(), with_reason)?
+                // Only older records can list the same change twice. This
+                // selects the rule to try, never the result. Recompute both
+                // lists from the edit and check the exact digests below.
+                let overlap = seen
+                    .protected
+                    .iter()
+                    .any(|p| seen.managed.binary_search(p).is_ok());
+                let protection = if !with_reason || overlap {
+                    Protection::All
+                } else {
+                    Protection::Unmanaged
+                };
+                self.record_current(plan, report, left, with_reason, protection)?
             }
         };
         if trial.attempt != attempt || trial.capture.as_deref() != capture {

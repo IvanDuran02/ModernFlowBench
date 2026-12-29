@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
-SHARDS = range(1, 9)
+SHARDS = range(1, 7)
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
@@ -1382,9 +1382,9 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "${{ github.event_name == 'pull_request' }}", "true",
      "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "shard: [1, 2, 3, 4, 5, 6, 7, 8]", "shard: [1, 2, 3, 4, 5, 6, 7]",
+    ("repo", ".github/workflows/ci.yml", "shard: [1, 2, 3, 4, 5, 6]", "shard: [1, 2, 3, 4, 5]",
      "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "steps.check.outputs.shard_8", "steps.check.outputs.shard_7",
+    ("repo", ".github/workflows/ci.yml", "steps.check.outputs.shard_6", "steps.check.outputs.shard_5",
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py --verify-shards", "run: true",
      "check-mutation-shards.py"),

@@ -139,7 +139,7 @@ The paths of a trial work in this process only, and only while the trial exists.
 | `Path` | Use a relative path without `.`, `..`, `.git` or control characters. A path cannot be both a file and a folder. |
 | `Blob` | Supply the exact bytes for this SHA-256 as a regular file with one link. If this happens while reopening, restore the stored objects from a trusted copy. |
 | `Case` | Fix the named part of the candidate. See the next table. |
-| `Leak` | Remove the grader marker from the named file or prompt. Check whether other grader contents were copied with it. |
+| `Leak` | Remove the grader marker from the named file, prompt or model identifier. Check whether other grader contents were copied with it. |
 | `Unhealthy` | Repair the project, recipe or driver until the unchanged project builds twice. |
 | `Driver` | Use the driver that checked the environment, or `recheck` with the new one. Do not update the driver or its toolchain while a suite or plan is built. |
 | `NoEligibleCase` | Fix the listed cases. |

@@ -412,6 +412,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
     let session = session.strip_suffix(".service").unwrap();
     let mut talk = Talk {
         db: &db,
+        plan: &locked(),
         stream: room.stream(),
         session,
         received: Vec::new(),

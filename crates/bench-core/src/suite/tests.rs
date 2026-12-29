@@ -980,6 +980,12 @@ fn component_documents_cannot_hide_or_smuggle_files() {
         f.component("project_memory")["files"][path] = text(marker.as_str().unwrap());
     });
     assert_eq!(found, Some(Refusal::Leak(path.into())));
+
+    // The worker gets the name of the model as well.
+    let mut named = request();
+    named.expected.model_id = Some(marker.as_str().unwrap().to_owned().try_into().unwrap());
+    let found = propose(&Fixture::load(), named).err();
+    assert_eq!(found, Some(Refusal::Leak("expected.model_id".into())));
 }
 
 #[test]

@@ -1019,6 +1019,40 @@ fn an_approval_has_to_be_valid_at_the_start() {
     assert!(runner.receipts().unwrap().is_empty());
 }
 
+/// No part of the conversation may carry anything from the grader.
+#[test]
+fn no_grader_marker_reaches_a_worker() {
+    let marker = Fixture::load().case("zero", "oracle")["canary"].clone();
+    let marker = marker.as_str().unwrap().to_owned();
+    let plan = locked();
+    let fake = Fake::new(|_, _| ());
+    let worker = format!("#!/bin/sh\n# {marker}\n");
+    let refused = fake.create_with(&plan, worker.as_bytes(), setup().limits);
+    let leak = Some(Refusal::Leak("worker".into()).into());
+    assert_eq!(refused.err(), leak);
+    assert!(!fake.dir().exists());
+
+    // The request of a worker that has seen one is not sent either.
+    for (what, calls) in [("reply", 1), ("request", 0)] {
+        let input = if what == "request" { &*marker } else { "?" };
+        let input = json!({"id":1,"input":input});
+        let fake = Fake::new(move |inside, _| {
+            inside.send("infer", &input);
+            assert_eq!(inside.line(), None);
+        });
+        let mut runner = fake.create(&plan).unwrap();
+        let account = Account::new(1, 1);
+        let turn = runner.turn().unwrap().unwrap();
+        let mut script = |_: &str| (demand(), format!("See {marker}."));
+        let inference = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        assert_eq!(trial.report().end, End::Interrupted);
+        let detail = format!("the {what} has a grader marker");
+        assert_eq!(trial.report().detail.as_ref(), Some(&detail));
+        assert_eq!(account.broker.calls(), Ok(calls));
+    }
+}
+
 /// Another run can have the same plan, worker and limits.
 #[test]
 fn a_journal_belongs_to_one_run() {

@@ -187,6 +187,9 @@ impl<'p> Runner<'p> {
         if worker.is_empty() || worker.len() > MAX_FILE {
             return Err(Refusal::Limit("worker").into());
         }
+        if plan.leaks(worker) {
+            return Err(Refusal::Leak("worker".into()).into());
+        }
         host.ready()?;
         let sha = |hex: String| Sha::try_from(hex).map_err(Refusal::from);
         let setup = Setup {
@@ -398,6 +401,7 @@ impl<'p> Runner<'p> {
         let deadline = began + 1000 * seconds as i64;
         let mut talk = Talk {
             db: &db,
+            plan: self.plan,
             stream: room.stream(),
             session: &turn.attempt,
             received: Vec::new(),
@@ -562,6 +566,7 @@ fn again(error: &io::Error) -> bool {
 /// allowed, so a refused worker cannot keep asking.
 struct Talk<'a> {
     db: &'a Connection,
+    plan: &'a Locked,
     stream: &'a UnixStream,
     session: &'a str,
     received: Vec<u8>,
@@ -613,6 +618,11 @@ impl Talk<'_> {
             request: Id::bind((number, input)),
             request_cap: to.request_cap,
         };
+        // Whoever knows a marker has seen something that it must not see.
+        let marked = |what| (End::Interrupted, format!("the {what} has a grader marker"));
+        if self.plan.leaks(input.as_bytes()) {
+            return Err(marked("request"));
+        }
         let (simulated, text) = (to.script)(input);
         // That can take time. Nothing is sent once the trial has to end.
         self.valid()?;
@@ -624,7 +634,10 @@ impl Talk<'_> {
         let valid = || self.valid().is_ok();
         let result = to.broker.infer_while(&to.lease, request, simulated, &valid);
         let Err(error) = result else {
-            return Ok(text);
+            return match self.plan.leaks(text.as_bytes()) {
+                true => Err(marked("reply")),
+                false => Ok(text),
+            };
         };
         let detail = format!("{error:?}");
         // Only the journal of the broker knows whether anything was sent.

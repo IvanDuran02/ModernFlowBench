@@ -275,7 +275,10 @@ impl Suite {
         let mut session = Session::new(driver, identity, vec![], Objects::default())?;
         let profiles = request.check()?;
         let components = Components::decode(components, &self.env.tree)?;
-        if let Some(path) = leak(&self.markers, components.home()) {
+        // The worker gets the name of the model along with its task.
+        let model = request.expected.model_id.as_deref().unwrap_or_default();
+        let model = [("expected.model_id", model.as_bytes())].into_iter();
+        if let Some(path) = leak(&self.markers, components.home().chain(model)) {
             return Err(Refusal::Leak(path));
         }
         let arms = select(&components, &self.env.tree, &profiles, request.portable)?;
@@ -466,6 +469,12 @@ impl Locked {
         let mut entries = self.draft.suite.entries.iter();
         let entry = entries.find(|entry| *entry.case.task == *task)?;
         Some(&entry.case.prompt)
+    }
+    /// Whether this contains a grader marker, so that no worker may see it.
+    #[must_use]
+    pub fn leaks(&self, bytes: &[u8]) -> bool {
+        let one = [("", bytes)].into_iter();
+        leak(&self.draft.suite.markers, one).is_some()
     }
     /// Every record behind the plan and its suite, and everything `reopen` needs.
     #[must_use]

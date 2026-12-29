@@ -60,7 +60,29 @@ for sql in ('SELECT count(*) FROM awards WHERE "status" IS NOT NULL',
         raise AssertionError("accepted a double quote")
 fails("SELECT count(*) FROM orders", "query")
 fails("SELECT CAST(x'ff' AS TEXT)", "query-value")
-fails("SELECT length(printf('%100000s', 'x'))", "query-size")
+fails("SELECT length(hex(zeroblob(40000)))", "query-size")
+assert committed("SELECT 'format', NULL AS printf") == [["format", None]]
+with closing(sqlite3.connect(DATABASE)) as db:
+    db.execute("CREATE VIEW label AS SELECT PrInTf('%s', 'ok') AS value")
+    db.execute("CREATE TABLE labels(v, rendered AS (printf('%100000s', v)))")
+    db.execute("INSERT INTO labels(v) VALUES(1)")
+    db.commit()
+assert committed("SELECT v FROM labels") == [[1]]
+if sqlite3.sqlite_version_info < (3, 53, 2):
+    checks = ["SELECT value FROM label", "SELECT rendered FROM labels",
+              "SELECT coalesce(printf('%100000s', 'x'), 'lost')"]
+    if sqlite3.sqlite_version_info >= (3, 38, 0):
+        checks.append("SELECT length(FORMAT('%s', 'ok'))")
+    for sql in checks:
+        try:
+            committed(sql)
+        except ValueError as error:
+            assert "3.53.2" in str(error)
+        else:
+            raise AssertionError("accepted unsafe formatting")
+else:
+    assert committed("SELECT value FROM label") == [["ok"]]
+    assert committed("SELECT FORMAT('%s', 'ok')") == [["ok"]]
 fails("SELECT zeroblob(65537)", "query-size")
 fails("SELECT * FROM wide", "query-columns")
 fails("VALUES " + ",".join(["(0)"] * 17), "query-rows")

@@ -399,6 +399,15 @@ with patch.dict(scope, QUERY="reader", children=MagicMock(return_value=False)), 
     for reason in ["database", "query", "query-size", "query-columns", "query-rows", "query-value"]:
         child.return_value.stdout = json.dumps(reason)
         refused(failure, reason, controller["committed"], "query")
+    child.return_value.stdout = b'"query-format"'
+    try:
+        controller["committed"]("query")
+    except ValueError as error:
+        assert "3.53.2" in str(error), "missing SQLite version"
+    except (RuntimeError, failure) as error:
+        raise AssertionError("formatting needs a compatible reader") from error
+    else:
+        raise AssertionError("accepted unsafe formatting")
     child.return_value.stdout = b'"query-quotes"'
     refused(ValueError, "No double quotes in the supplied SELECT, even in text or comments. "
             "Use [order] for names, single quotes for text and char(34) for the character itself.",
@@ -453,6 +462,37 @@ with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query"
     for action in [sql.SQLITE_ATTACH, sql.SQLITE_DELETE, sql.SQLITE_PRAGMA, sql.SQLITE_RECURSIVE]:
         assert authorize(action) == sql.SQLITE_DENY, "unsafe query"
     assert cursor.fetchmany.call_args == call(17), "bounded row count"
+    for version, allowed in [((3, 53, 1), False), ((3, 53, 2), True)]:
+        with patch.object(sql, "sqlite_version_info", version):
+            schema_check = db.cursor.return_value.execute
+            schema_check.reset_mock()
+            schema_check.return_value = [("labels", "rendered")]
+
+            def formatted(statement):
+                if statement == "query":
+                    check = db.set_authorizer.call_args.args[0]
+                    assert check(sql.SQLITE_READ, "table", "printf", None, None) == sql.SQLITE_OK, "column name"
+                    assert check(sql.SQLITE_FUNCTION, None, "length", None, None) == sql.SQLITE_OK, "ordinary function"
+                    expected = sql.SQLITE_OK if allowed else sql.SQLITE_DENY
+                    assert check(sql.SQLITE_READ, "labels", "rendered", "main", None) == expected, "generated expression"
+                    if check(sql.SQLITE_FUNCTION, None, function, None, "view") == sql.SQLITE_DENY:
+                        raise sql.DatabaseError()
+                return cursor
+
+            db.execute.side_effect = formatted
+            for function in ("PrInTf", "FORMAT"):
+                answer = "[[10]]" if allowed else '"query-format"'
+                try:
+                    assert reader["rows"](db, "query") == answer, "SQLite formatter limit"
+                except sql.Error as error:
+                    raise AssertionError("unclassified formatter refusal") from error
+            assert schema_check.called != allowed, "only older SQLite needs a generated column check"
+            if not allowed:
+                statement = schema_check.call_args.args[0]
+                for part in ("main.sqlite_schema", "pragma_table_xinfo", "c.hidden=2",
+                             "instr(lower(t.sql), 'printf')", "instr(lower(t.sql), 'format')"):
+                    assert part in statement, "virtual generated columns referencing formatters"
+    db.execute.side_effect = None
     for quoted in ('SELECT "order" FROM awards', "SELECT '\"'", 'SELECT 1 /* " */'):
         assert reader["query"](quoted) == '"query-quotes"', "double quote in supplied SELECT"
     assert connect.call_count == 2, "reject double quotes before database recovery"

@@ -3,9 +3,11 @@
 import hashlib
 import json
 import re
+import runpy
 import subprocess
 from collections import Counter
 from copy import deepcopy
+from fractions import Fraction
 from pathlib import Path
 
 from jsonschema import Draft202012Validator as Validator
@@ -185,6 +187,9 @@ def derive(fixture, request):
     suite = objects.record(ms, validations, [rejections, index], kind="suite", suite_id=name("suite"),
                            entries=entries, rejections_digest=rejections)
 
+    if request is None:
+        return objects, suite
+
     # Each arm starts with exactly the files that the fixture lists by hand.
     config, portable, components = request["config"], request["portable"], fixture["components"]["components"]
     blocked = sorted(row["component_id"] for row in components
@@ -327,7 +332,97 @@ def derive_run(fixture, plan, plan_objects, setup):
                 profile_digest=arm["profile_digest"], applied_tree_digest=start, patch_digest=edit_digest,
                 cleanup_digest=evidence, stopped=True)
         trials.append(dict(attempt=attempt, capture=capture, result=result, objects=dict(found)))
-    return dict(digest=root, setup=setup, trials=trials, objects=dict(objects))
+    place = dict(task_id="heavy", arm_id="bare", repetition=3)
+    assert place in record["schedule"] and all(row["place"] != place for row in fixture["trials"])
+    unused, zero, na = Objects(), dict(value=0, reason=None), missing("not_applicable")
+    cell = unused.record(ms, [parent], [], kind="cell", run_id=run, cell=place, attempt_ids=[], grade_id=None,
+                         outcome=dict(status="unrun", strict_pass=None, reason="cancelled", regression="unknown",
+                                      drift="unknown"),
+                         usage=dict(input_tokens=zero, cached_input_tokens=zero, output_tokens=zero,
+                                    reasoning_tokens=zero, cost_usd_micros=zero, duration_ms=na,
+                                    compute_ms=na, peak_rss_bytes=na, basis="synthetic", price_version=None))
+    return dict(digest=root, setup=setup, trials=trials, objects=dict(objects), unrun=dict(digest=cell, objects=unused))
+
+
+def derive_grades(fixture, run):
+    """Repeat the controls in a new namespace. Grade each started trial twice."""
+    checked = deepcopy(fixture)
+    checked.update(namespace="c" * 32, created_ms=4)
+    for case in checked["cases"]:
+        for parent in ("inventory", "environment"):
+            case["candidate"][f"{parent}_id"] = f"{parent}_{checked['namespace']}"
+    controls, suite = derive(checked, None)
+    cases = {case["candidate"]["task_id"]: case for case in fixture["cases"]}
+    for row, trial in zip(fixture["trials"], run["trials"], strict=True):
+        trial["grades"] = []
+        if row["end"] == "not_started":
+            continue
+        objects, calls, checks = Objects(controls), [], []
+        parent = trial["capture"] or trial["attempt"]
+        regression, completion = "unknown", None
+        broken = False
+        if trial["result"]:
+            case = cases[row["place"]["task_id"]]
+            candidate, oracle = case["candidate"], case["oracle"]["checks"]
+            queries = [dict(check_id=c["check_id"], input=c["input"]) for c in oracle]
+            files = dict(fixture["project"])
+            for path, change in row["changes"].items():
+                if path not in row["expected"]["managed"]:
+                    files[path] = change["data"]
+            broken = files["src/rates.def"].startswith("#error")
+            if broken:
+                original_tree = digest(tree(fixture["project"]))
+                seen = objects.keep(dict(format="observation-1", seen="broken"))
+                base = objects.keep(dict(format="observation-1", seen=dict(answers=answers(fixture["project"], queries))))
+                calls = [dict(request_digest=digest([project, queries, 7]), seen_digest=observation)
+                         for project, observation in [(trial["result"], seen), (original_tree, base)] * 2]
+                reason = "build_break"
+            else:
+                for _ in range(2):
+                    seen = objects.keep(dict(format="observation-1", seen=dict(answers=answers(files, queries))))
+                    calls.append(dict(request_digest=digest([trial["result"], queries, 7]), seen_digest=seen))
+                wrong = {name for (name, text), check in zip(answers(files, queries), oracle, strict=True)
+                         if text != check["expected"]}
+                checks = [dict(check_id=c["check_id"], assurance="synthetic",
+                               result="fail" if c["check_id"] in wrong else "pass") for c in oracle]
+                required = candidate["requirements"]
+                met = [r for r in required if wrong.isdisjoint(r["checks"])]
+                completion = round(Fraction(1_000_000 * sum(r["weight"] for r in met), sum(r["weight"] for r in required)))
+                regression = "none" if wrong.isdisjoint(candidate["regression_checks"]) else "major"
+                reason = "verified" if all(r in met or not r["mandatory"] for r in required) else "requirement"
+                if regression == "major":
+                    reason = "regression"
+        elif row["expected"]["phase"] == "failed":
+            reason = "task_timeout" if row["end"] == "timeout" else "abandoned"
+        else:
+            reason = "uncertain"
+        status = {"verified": "pass", "uncertain": "invalid"}.get(reason, "fail")
+        outcome = dict(status=status, strict_pass={"pass": True, "fail": False}.get(status),
+                       reason=reason, regression=regression, drift="unknown")
+        parents = [parent, suite]
+        for original in (False, True):
+            stored = Objects(objects)
+            if original and broken:
+                stored = Objects(controls)
+                calls = None
+                outcome = dict(status="invalid", strict_pass=None, reason="grader", regression="unknown", drift="unknown")
+            evidence = stored.keep(dict(format="grade-evidence-1", attempt_digest=trial["attempt"],
+                                        recheck_digest=suite, original_digest=parents[-1] if original else None,
+                                        calls=calls))
+            grade = stored.record(
+                4, parents, [evidence], kind="grade", grade_id="grade_" + evidence[:32],
+                run_id="run_" + run["setup"]["stamp"]["namespace"], attempt_id="attempt_" + row["attempt"],
+                capture_digest=trial["capture"], verifier_digest=sha("parcel-in-process-1"),
+                build=False if broken and not original else (True if checks else None),
+                checks=[dict(c, evidence_digest=evidence) for c in checks],
+                adjudication_digest=None if checks else evidence, outcome=outcome, completion_ppm=completion)
+            item = json.loads(trial["objects"][trial["attempt"]])
+            cells = Objects()
+            cell = cells.record(4, [trial["attempt"], grade], [], kind="cell", run_id=item["run_id"],
+                                cell=row["place"], attempt_ids=[item["attempt_id"]], grade_id="grade_" + evidence[:32],
+                                outcome=outcome, usage=item["usage"])
+            trial["grades"].append(dict(digest=grade, objects=stored, cell=dict(digest=cell, objects=cells)))
+            parents.append(grade)
 
 
 frozen = validator(ROOT / "plan/m0/schemas/local.schema.json")
@@ -394,6 +489,15 @@ setup = dict(
     limits=dict(memory_bytes=1 << 28, project_bytes=1 << 26, home_bytes=1 << 24, scratch_bytes=1 << 24,
                 cpu_percent=100, tasks=32, inference=dict(requests=10000, units=10000, units_per_request=1)))
 run = derive_run(fixture, bundles["portable"]["plan_digest"], bundles["portable"]["objects"], setup)
+derive_grades(fixture, run)
+validate(run["unrun"]["objects"])
+for trial, stored in zip(run["trials"], bundle["trials"], strict=True):
+    for grade, actual in zip(trial["grades"], stored["grades"], strict=True):
+        validate(grade["objects"])
+        validate(grade["cell"]["objects"])
+        assert grade["cell"] == actual["cell"], "Cell or manifest differs"
+        for id, text in grade["objects"].items():
+            assert actual["objects"].get(id) == text, f"Rust did not store {text}"
 for part in [run, *run["trials"]]:
     validate(part["objects"])
 for part, stored in zip([run, *run["trials"]], [bundle, *bundle["trials"]], strict=True):
@@ -402,6 +506,12 @@ for part, stored in zip([run, *run["trials"]], [bundle, *bundle["trials"]], stri
 assert bundle == run
 
 # Every private format has an example. These changes make each one invalid.
+samples["isolated-grade-evidence-1"] = dict(samples["grade-evidence-1"], format="isolated-grade-evidence-1")
+samples["verifier-1"] = dict(format="verifier-1", recipe="rewards", script_digest=sha("script"),
+                             toolchain_digest=sha("tools"), isolation="bubblewrap", memory_bytes=256 << 20,
+                             tasks=32, cpu_percent=100, timeout_seconds=60)
+private.validate(samples["isolated-grade-evidence-1"])
+private.validate(samples["verifier-1"])
 samples["profile-components-1"] = fixture["components"]
 assert samples.keys() == {row["properties"]["format"]["const"]
                           for row in private.schema["$defs"].values()
@@ -480,6 +590,17 @@ invalid = {
             dict(end="protocol", duration_ms=None, oom_kills=None), dict(end="refused", proof="absent"),
             dict(end="cancelled", answer_digest="0" * 64), dict(end="interrupted", duration_ms=None),
             dict(end="not_started"), dict(end="not_started", duration_ms=None, oom_kills=None)])],
+    "verifier-1": [
+        lambda d: d.update(recipe="shell"), lambda d: d.update(isolation="none"),
+        lambda d: d.update(tasks=0), lambda d: d.pop("script_digest"), lambda d: d.update(toolchain_digest="")],
+    "isolated-grade-evidence-1": [
+        lambda d: d.update(format="isolated-grade-evidence-2"), lambda d: d.pop("attempt_digest"),
+        lambda d: d["calls"].pop()],
+    "grade-evidence-1": [
+        lambda d: d.update(format="grade-evidence-2"), lambda d: d.pop("original_digest"),
+        lambda d: d.update(original_digest="1"), lambda d: d.update(attempt_digest=None),
+        lambda d: d.update(recheck_digest=""), lambda d: d["calls"].pop(),
+        lambda d: d.update(calls=d["calls"] * 3), lambda d: d["calls"][0].update(seen_digest="")],
     "edit-1": [
         lambda d: d["files"].update(a="2 " + "0" * 64), lambda d: d["files"].update(a="text"),
         lambda d: d["files"].update({"/a": None})],
@@ -491,4 +612,13 @@ for name, changes in invalid.items():
         change(document)
         assert not private.is_valid(document), f"{name} accepted change {n}"
     assert not private.is_valid({**samples[name], "extra": 1}), name
-print("Every object of the suite, both plans and the run agrees with an independent derivation.")
+print("Every object of the suite, both plans, the run and its grades agrees with an independent derivation.")
+
+# Exercise the installed parser separately from the independent derivation.
+parse_response = runpy.run_path(str(ROOT / "crates/bench-cli/src/verifier/services.py"))["parse_response"]
+reply = "HTTP/1.0 503 Unavailable\r\n\r\n0\n"
+assert parse_response(reply) == (503, 0)
+assert parse_response("HTTP/1.0 200 OK\r\n\r\n11\n") == (200, 11)
+for malformed in [None, reply.replace("1.0", "1x0"), reply.replace("\r", ""), reply + "PASS", reply[:-1],
+                  reply.replace("0\n", "0000\n"), reply.replace("0\n", "[[503,0,10,0]]\n")]:
+    assert parse_response(malformed) is None, "malformed HTTP response accepted"

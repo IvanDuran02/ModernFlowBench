@@ -276,11 +276,12 @@ impl Case {
         Shown {
             digest: seen.digest.clone(),
             lost: seen.what == Observation::Lost,
+            missing: matches!(&seen.what, Observation::Answers(rows) if rows.iter().any(|(_, answer)| answer.is_none())),
             failed: self.failed(&seen.what),
         }
     }
     /// Checks with a wrong answer, or `None` without a complete set.
-    fn failed(&self, seen: &Observation) -> Option<BTreeSet<&str>> {
+    pub(super) fn failed(&self, seen: &Observation) -> Option<BTreeSet<&str>> {
         let Observation::Answers(answers) = seen else {
             return None;
         };
@@ -289,13 +290,27 @@ impl Case {
         Some(wrong.map(|(check, _)| &*check.check_id).collect())
     }
     /// Every check of a requirement has to pass. Optional ones never decide.
-    fn complete(&self, failed: &BTreeSet<&str>) -> bool {
+    pub(super) fn complete(&self, failed: &BTreeSet<&str>) -> bool {
         let met = |r: &Requirement| !r.checks.iter().any(|c| failed.contains(&**c));
         self.requirements.iter().filter(|r| r.mandatory).all(met)
     }
-    fn preserved(&self, failed: &BTreeSet<&str>) -> bool {
+    pub(super) fn preserved(&self, failed: &BTreeSet<&str>) -> bool {
         !self.regression.iter().any(|c| failed.contains(&**c))
     }
+    /// Count even optional requirements, once each. At most 1,000 weights
+    /// of at most 2^53 - 1, so the scaled numerator fits in i128.
+    pub(super) fn completion(&self, failed: &BTreeSet<&str>) -> Result<i64> {
+        let (mut met, mut total) = (0, 0);
+        for requirement in &self.requirements {
+            let weight = i128::from(requirement.weight);
+            total += weight;
+            if requirement.checks.iter().all(|id| !failed.contains(&**id)) {
+                met += weight;
+            }
+        }
+        crate::score::round(met * 1_000_000, total).map_err(|_| Refusal::Limit("weight"))
+    }
+
     fn status(&self, runs: &Runs<'_>) -> &'static str {
         if runs[0].digest != runs[1].digest || runs[0].lost {
             return "invalid";
@@ -310,14 +325,17 @@ impl Case {
     pub(super) fn prove(&self, base: &Tree, session: &mut Session<'_>, seed: u64) -> Result<Proof> {
         let queries = self.queries();
         let mut runs = BTreeMap::new();
+        let mut calibrated = BTreeMap::new();
         let mut rows = Vec::new();
         for control in &self.controls {
             let tree = control.patch.apply(base)?;
             let mut run = || session.observe(base, &tree, &queries, seed);
             let seen = [self.shown(&run()?), self.shown(&run()?)];
+            let tree_digest = tree.digest();
+            calibrated.insert(tree_digest.to_owned(), seen[0].digest.clone());
             let evidence = session.objects.keep(&json!({"format":"control-evidence-1",
                 "candidate_id":self.id,"control_id":control.id,"seed":seed,
-                "driver_digest":session.identity,"tree_digest":tree.digest(),
+                "driver_digest":session.identity,"tree_digest":tree_digest,
                 "runs":[seen[0].digest,seen[1].digest]}));
             rows.push(
                 json!({"control_id":control.id,"observed":self.status(&seen),
@@ -327,6 +345,8 @@ impl Case {
         }
         Ok(Proof {
             reason: self.rejection(&runs),
+            calibrated,
+            missing: runs["noop"][0].missing,
             noop: runs["noop"][0].digest.clone(),
             reference: runs["reference"][0].digest.clone(),
             rows,
@@ -382,6 +402,7 @@ impl Case {
 struct Shown<'a> {
     digest: String,
     lost: bool,
+    missing: bool,
     failed: Option<BTreeSet<&'a str>>,
 }
 /// Two runs of one control with the same seed.
@@ -392,6 +413,8 @@ pub(super) struct Proof {
     pub(super) rows: Vec<Value>,
     /// Why the case has to stay out. `None` makes it eligible.
     pub(super) reason: Option<&'static str>,
+    pub(super) calibrated: BTreeMap<String, String>,
+    pub(super) missing: bool,
     /// Digests of what the preflight has to see again.
     pub(super) noop: String,
     pub(super) reference: String,

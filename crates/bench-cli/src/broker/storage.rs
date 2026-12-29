@@ -153,13 +153,14 @@ pub(crate) fn connect(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-/// Open a database that has exactly the first version of a schema.
-pub(crate) fn database(path: &Path, schema_v1: &str) -> Result<Connection> {
+/// Open a database that has exactly the supplied schema and version.
+pub(crate) fn database(path: &Path, expected: &str) -> Result<Connection> {
     let db = connect(path)?;
     let reference = Connection::open_in_memory()?;
-    reference.execute_batch(schema_v1)?;
+    reference.execute_batch(expected)?;
+    let required: i64 = reference.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != 1 || schema(&db)? != schema(&reference)? {
+    if version != required || schema(&db)? != schema(&reference)? {
         return Err(Error::Version);
     }
     Ok(db)

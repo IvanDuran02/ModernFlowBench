@@ -1,0 +1,498 @@
+//! Independent grading of stopped trials. Only a successful recheck lends a
+//! driver to the scorer. Replay has no live driver at all.
+//!
+//! A frozen suite alone cannot vouch for a new driver.
+//!
+//! ```compile_fail,E0451
+//! use modernflowbench_core::suite::*;
+//! fn unchecked(plan: &Locked, run: &Run, checked: Suite, driver: &mut dyn Driver, trial: &Trial)
+//!     -> Result<Option<Grade>>
+//! {
+//!     Grader { plan, run, checked, verifier: None, driver }.grade(trial)
+//! }
+//! ```
+//! ```
+//! use modernflowbench_core::suite::*;
+//! fn checked(plan: &Locked, run: &Run, stamp: Stamp, driver: &mut dyn Driver, trial: &Trial)
+//!     -> Result<Option<Grade>>
+//! {
+//!     Grader::check(plan, run, stamp, driver)?.grade(trial)
+//! }
+//! ```
+mod verifier;
+
+use super::{
+    CellRecord, Driver, End, Locked, Objects, Observation, Refusal, Result, Run, Sha, Stamp, Suite,
+    Trial,
+    case::Case,
+    driver::{Call, Replay, Session},
+    records::{fetch, field},
+    strict,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// Evidence for one grade. The rechecked suite holds the control calls.
+/// A missing transcript means the driver could not supply trustworthy bytes.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Evidence {
+    format: String,
+    attempt_digest: Sha,
+    recheck_digest: Sha,
+    original_digest: Option<Sha>,
+    calls: Option<Vec<Call>>,
+}
+
+impl Locked {
+    /// Require a decidable suite before a new dispatch. Older runs can
+    /// still reopen to record the end of an outstanding lease.
+    pub fn check_controls(&self) -> Result<()> {
+        let suite = &self.draft().suite;
+        suite.check_controls(suite)
+    }
+}
+
+/// A driver that agreed with the frozen suite on every control.
+pub struct Grader<'a> {
+    plan: &'a Locked,
+    run: &'a Run,
+    checked: Suite,
+    verifier: Option<Value>,
+    driver: &'a mut dyn Driver,
+}
+
+impl<'a> Grader<'a> {
+    /// Use a fresh stamp for the control evidence. This does not change the
+    /// plan or authorize another dispatch.
+    pub fn check(
+        plan: &'a Locked,
+        run: &'a Run,
+        stamp: Stamp,
+        driver: &'a mut dyn Driver,
+    ) -> Result<Self> {
+        Run::reopen(plan, run.digest(), |id| {
+            Some(run.objects().get(id)?.to_vec())
+        })?;
+        let suite = &plan.draft().suite;
+        let checked = suite.recheck(stamp, driver)?;
+        suite.check_controls(&checked)?;
+        let verifier = driver.verifier();
+        if let Some(pin) = &verifier {
+            verifier::verify(pin, &checked.env.identity)?;
+        }
+        Ok(Self {
+            verifier,
+            plan,
+            run,
+            checked,
+            driver,
+        })
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        &self.checked.env.identity
+    }
+
+    /// Identity of the complete control transcript, including its stamp.
+    #[must_use]
+    pub fn recheck_digest(&self) -> &str {
+        self.checked.digest()
+    }
+
+    /// A place that never started has no grade.
+    pub fn grade(&mut self, trial: &Trial) -> Result<Option<Grade>> {
+        bind(self.plan, self.run, trial)?;
+        if trial.report().end == End::NotStarted {
+            return Ok(None);
+        }
+        derive(
+            self.plan,
+            self.run,
+            trial,
+            &self.checked,
+            self.verifier.as_ref(),
+            Some(self.driver),
+            None,
+        )
+        .map(Some)
+    }
+
+    /// Append an exploratory version derived directly from the original.
+    pub fn regrade(&mut self, trial: &Trial, original: &Grade) -> Result<Grade> {
+        bind(self.plan, self.run, trial)?;
+        if original.original.is_some() || original.attempt != trial.attempt() {
+            return Err(Refusal::Mismatch);
+        }
+        derive(
+            self.plan,
+            self.run,
+            trial,
+            &self.checked,
+            self.verifier.as_ref(),
+            Some(self.driver),
+            Some(original.digest()),
+        )
+    }
+}
+
+// Even an authentic Trial can belong to another run of this plan.
+fn bind(plan: &Locked, run: &Run, trial: &Trial) -> Result<()> {
+    run.trial(plan, trial.attempt(), trial.capture(), |id| {
+        Some(trial.objects().get(id)?.to_vec())
+    })?;
+    Ok(())
+}
+
+/// A frozen grade and the private objects it adds. Its attempt and any
+/// original grade stay in their own stores.
+pub struct Grade {
+    recheck: String,
+    cell: CellRecord,
+    digest: String,
+    attempt: String,
+    original: Option<String>,
+    record: Value,
+    objects: Objects,
+}
+
+impl Grade {
+    #[must_use]
+    pub fn recheck_digest(&self) -> &str {
+        &self.recheck
+    }
+
+    /// The corresponding cell and its manifest, derived on every replay.
+    #[must_use]
+    pub fn cell(&self) -> &CellRecord {
+        &self.cell
+    }
+
+    #[must_use]
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    #[must_use]
+    pub fn record(&self) -> &Value {
+        &self.record
+    }
+    #[must_use]
+    pub fn objects(&self) -> &Objects {
+        &self.objects
+    }
+    #[must_use]
+    pub fn original(&self) -> Option<&str> {
+        self.original.as_deref()
+    }
+
+    fn evidence(
+        record: &Value,
+        object: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<(Evidence, Option<Value>)> {
+        let id = record["adjudication_digest"]
+            .as_str()
+            .unwrap_or_else(|| field(&record["checks"][0], "evidence_digest"));
+        let evidence: Evidence = strict::typed(&fetch(id, object)?, "grade evidence")?;
+        let pin = match evidence.format.as_str() {
+            "grade-evidence-1" => None,
+            "isolated-grade-evidence-1" => Some(fetch(field(record, "verifier_digest"), object)?),
+            _ => return Err(Refusal::Format("grade evidence")),
+        };
+        Ok((evidence, pin))
+    }
+
+    /// Finish another original when this run's verifier is no longer
+    /// installed. Only its recorded controls are replayed. No new check
+    /// result can be claimed for the other trial.
+    pub fn unavailable(&self, plan: &Locked, run: &Run, trial: &Trial) -> Result<Self> {
+        bind(plan, run, trial)?;
+        if self.original.is_some() || !self.cell.belongs_to(run) || self.attempt == trial.attempt()
+        {
+            return Err(Refusal::Mismatch);
+        }
+        let mut object = |id: &str| Some(self.objects.get(id)?.to_vec());
+        let (evidence, pin) = Self::evidence(&self.record, &mut object)?;
+        let suite = &plan.draft().suite;
+        let checked = suite.replay_recheck(&evidence.recheck_digest, &mut object)?;
+        suite.check_controls(&checked)?;
+        derive(plan, run, trial, &checked, pin.as_ref(), None, None)
+    }
+
+    /// Reconstruct every conclusion, including those of the original grade.
+    /// Only the digests and the independently reopened trial are trusted.
+    pub fn reopen(
+        plan: &Locked,
+        run: &Run,
+        trial: &Trial,
+        digest: &str,
+        mut object: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Self> {
+        bind(plan, run, trial)?;
+        Self::read(plan, run, trial, digest, &mut object, true)
+    }
+
+    fn read(
+        plan: &Locked,
+        run: &Run,
+        trial: &Trial,
+        digest: &str,
+        object: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+        allow_parent: bool,
+    ) -> Result<Self> {
+        let record = fetch(digest, object)?;
+        let (evidence, pin) = Self::evidence(&record, object)?;
+        if let Some(parent) = &evidence.original_digest {
+            if !allow_parent {
+                return Err(Refusal::Mismatch);
+            }
+            Self::read(plan, run, trial, parent, object, false)?;
+        }
+        let suite = &plan.draft().suite;
+        let checked = suite.replay_recheck(&evidence.recheck_digest, object)?;
+        suite.check_controls(&checked)?;
+        if evidence.calls.as_ref().is_some_and(|calls| calls.len() > 4) {
+            return Err(Refusal::Format("grade evidence"));
+        }
+        let mut replay = evidence
+            .calls
+            .as_deref()
+            .map(|calls| Replay::load(&checked.env.identity, calls, object))
+            .transpose()?;
+        let driver = replay.as_mut().map(|r| r as &mut dyn Driver);
+        let grade = derive(
+            plan,
+            run,
+            trial,
+            &checked,
+            pin.as_ref(),
+            driver,
+            evidence.original_digest.as_deref(),
+        )?;
+        if grade.digest() != digest {
+            return Err(Refusal::Mismatch);
+        }
+        grade.objects.stored(object)?;
+        Ok(grade)
+    }
+}
+
+struct Decision {
+    reason: &'static str,
+    build: Option<bool>,
+    regression: &'static str,
+    completion: Option<i64>,
+    checks: Vec<Value>,
+}
+
+impl Decision {
+    fn adjudicate(reason: &'static str) -> Self {
+        Self {
+            reason,
+            build: None,
+            regression: "unknown",
+            completion: None,
+            checks: vec![],
+        }
+    }
+
+    fn outcome(&self) -> Value {
+        let (status, pass) = match self.reason {
+            "verified" => ("pass", Some(true)),
+            "uncertain" | "grader" => ("invalid", None),
+            _ => ("fail", Some(false)),
+        };
+        json!({"status":status,"reason":self.reason,"strict_pass":pass,
+            "regression":self.regression,"drift":"unknown"})
+    }
+}
+
+fn score(case: &Case, seen: &Observation) -> Result<Decision> {
+    let Some(failed) = case.failed(seen) else {
+        return Ok(if *seen == Observation::Broken {
+            Decision {
+                build: Some(false),
+                ..Decision::adjudicate("build_break")
+            }
+        } else {
+            Decision::adjudicate("grader")
+        });
+    };
+    let regression = !case.preserved(&failed);
+    let reason = if regression {
+        "regression"
+    } else if !case.complete(&failed) {
+        "requirement"
+    } else {
+        "verified"
+    };
+    let checks = case
+        .queries()
+        .iter()
+        .map(|q| {
+            let result = if failed.contains(q.check_id) {
+                "fail"
+            } else {
+                "pass"
+            };
+            json!({"check_id":q.check_id,"result":result,"assurance":"synthetic"})
+        })
+        .collect();
+    Ok(Decision {
+        reason,
+        build: Some(true),
+        checks,
+        completion: Some(case.completion(&failed)?),
+        regression: if regression { "major" } else { "none" },
+    })
+}
+
+fn observe(
+    suite: &Suite,
+    entry: &super::freeze::Entry,
+    tree: &super::Tree,
+    driver: &mut dyn Driver,
+) -> Result<(Decision, Vec<Call>, Objects)> {
+    let mut session = Session::new(driver, &suite.env.identity, vec![], Objects::default())?;
+    let case = &entry.case;
+    let queries = case.queries();
+    // Trial::result applies the unmanaged delta to the complete project.
+    // Missing output and a broken build both need a contemporaneous
+    // control whose answers reproduce the rechecked suite.
+    let mut healthy = true;
+    let mut run = || -> Result<_> {
+        let seen = session.observe(&suite.env.tree, tree, &queries, suite.seed)?;
+        let missing = matches!(&seen.what, Observation::Answers(rows) if rows.iter().any(|(_, answer)| answer.is_none()));
+        if missing && entry.missing {
+            // An incomplete baseline cannot demonstrate collection on
+            // every input. The reference must answer all of them.
+            let reference = case.reference().apply(&suite.env.tree)?;
+            healthy &= session.call(&reference, &queries, suite.seed)?.digest == entry.reference;
+        } else if missing {
+            let base = session.call(&suite.env.tree, &queries, suite.seed)?;
+            healthy &= base.digest == entry.noop;
+        }
+        if seen.what == Observation::Broken {
+            healthy &= session
+                .calls
+                .last()
+                .is_some_and(|call| call.seen_digest == entry.noop);
+        }
+        Ok(seen)
+    };
+    let (first, second) = (run()?, run()?);
+    let calls = session.calls;
+    // A repeated answer can still contradict the same request during
+    // calibration. This includes an edit that changed nothing.
+    let changed = entry
+        .calibrated
+        .get(tree.digest())
+        .is_some_and(|expected| *expected != first.digest);
+    let decision =
+        if !healthy || first.what == Observation::Lost || second.what == Observation::Lost {
+            Decision::adjudicate("grader")
+        } else if first != second || changed {
+            // Two complete but different results are not evidence that the
+            // verifier failed. Retrying could select a lucky pass.
+            Decision::adjudicate("uncertain")
+        } else {
+            score(case, &first.what)?
+        };
+    Ok((decision, calls, session.objects))
+}
+
+fn derive(
+    plan: &Locked,
+    run: &Run,
+    trial: &Trial,
+    checked: &Suite,
+    pin: Option<&Value>,
+    driver: Option<&mut dyn Driver>,
+    original: Option<&str>,
+) -> Result<Grade> {
+    let report = trial.report();
+    let mut calls = Some(vec![]);
+    let mut objects = Objects::default();
+    let decision = match report.end {
+        End::NotStarted => return Err(Refusal::Mismatch),
+        End::Timeout => Decision::adjudicate("task_timeout"),
+        End::Exited | End::Protocol | End::Unusable | End::Refused => {
+            Decision::adjudicate("abandoned")
+        }
+        End::Cancelled | End::Interrupted | End::OutOfMemory | End::Unsettled => {
+            Decision::adjudicate("uncertain")
+        }
+        End::Collected if trial.result().is_none() => Decision::adjudicate("uncertain"),
+        End::Collected => {
+            let task = &plan.schedule()[report.cell].task_id;
+            let entry = checked
+                .entries
+                .iter()
+                .find(|e| *e.case.task == **task)
+                .ok_or(Refusal::Mismatch)?;
+            let tree = trial.result().ok_or(Refusal::Mismatch)?;
+            let observed = driver.map(|d| observe(checked, entry, tree, d));
+            match observed {
+                Some(Ok((decision, transcript, seen))) => {
+                    calls = Some(transcript);
+                    objects = seen;
+                    decision
+                }
+                // No evidence from a different driver may be kept.
+                Some(Err(Refusal::Driver | Refusal::Limit("answers"))) | None => {
+                    calls = None;
+                    Decision::adjudicate("grader")
+                }
+                Some(Err(error)) => return Err(error),
+            }
+        }
+    };
+    let mut blobs = Vec::new();
+    let format = if let Some(pin) = pin {
+        verifier::verify(pin, &checked.env.identity)?;
+        blobs.push(objects.keep(pin));
+        "isolated-grade-evidence-1"
+    } else {
+        "grade-evidence-1"
+    };
+    let evidence = objects.keep(&json!({"format":format,"attempt_digest":trial.attempt(),
+        "recheck_digest":checked.digest(),"original_digest":original,"calls":calls}));
+    let outcome = decision.outcome();
+    let mut checks = decision.checks;
+    for check in &mut checks {
+        check["evidence_digest"] = json!(evidence);
+        if pin.is_some() {
+            check["assurance"] = json!("external");
+        }
+    }
+    let record = json!({"schema_version":"1.0","kind":"grade","grade_id":format!("grade_{}", &evidence[..32]),
+        "run_id":run.setup().stamp.id("run"),"attempt_id":format!("attempt_{}", &*report.attempt),
+        "capture_digest":trial.capture(),"verifier_digest":checked.env.identity,
+        "build":decision.build,"checks":checks,"adjudication_digest":checks.is_empty().then_some(&evidence),
+        "outcome":outcome,"completion_ppm":decision.completion});
+    let mut parents = vec![trial.capture().unwrap_or(trial.attempt()), checked.digest()];
+    parents.extend(original);
+    blobs.insert(0, evidence);
+    let blobs: Vec<_> = blobs.iter().map(String::as_str).collect();
+    let digest = objects.record(&checked.env.stamp, record.clone(), &parents, &blobs);
+    objects.readable()?;
+    Ok(Grade {
+        recheck: checked.digest().into(),
+        cell: CellRecord::graded(
+            &checked.env.stamp,
+            run,
+            trial,
+            original.is_some(),
+            &record,
+            &digest,
+        )?,
+        digest,
+        record,
+        objects: objects.with(checked.objects()),
+        attempt: trial.attempt().into(),
+        original: original.map(str::to_owned),
+    })
+}
+
+#[cfg(test)]
+mod tests;

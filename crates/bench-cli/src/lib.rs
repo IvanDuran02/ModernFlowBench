@@ -10,6 +10,7 @@ pub mod render;
 mod store;
 pub mod suite;
 pub mod trial;
+pub mod verifier;
 
 use modernflowbench_core::{
     Outcome,

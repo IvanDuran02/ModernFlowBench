@@ -186,6 +186,8 @@ pub struct Rejection {
 pub(super) struct Entry {
     pub(super) case: Case,
     validation_id: String,
+    pub(super) calibrated: BTreeMap<String, String>,
+    pub(super) missing: bool,
     pub(super) noop: String,
     pub(super) reference: String,
 }
@@ -202,8 +204,18 @@ impl Cases {
         let mut entries = Vec::new();
         let mut rejected = Vec::new();
         let mut validations = Vec::new();
+        let mut controls = BTreeSet::new();
         for (n, case) in (1..).zip(self.cases) {
             let proof = case.prove(&env.tree, &mut session, seed)?;
+            for row in &proof.rows {
+                controls.insert((
+                    case.id.to_string(),
+                    (
+                        field(row, "control_id").to_owned(),
+                        field(row, "observed").to_owned(),
+                    ),
+                ));
+            }
             let (quality, disposition) = match proof.reason {
                 None => (json!("B"), "eligible"),
                 // Without evidence there is nothing to rate.
@@ -230,6 +242,8 @@ impl Cases {
                 None => entries.push(Entry {
                     case,
                     validation_id,
+                    calibrated: proof.calibrated,
+                    missing: proof.missing,
                     noop: proof.noop,
                     reference: proof.reference,
                 }),
@@ -242,11 +256,15 @@ impl Cases {
             seed,
             candidates,
             validations,
+            controls,
             entries,
             rejected,
         })
     }
 }
+
+// Case, scripted edit and observed verdict, including quarantined cases.
+type Controls = BTreeSet<(String, (String, String))>;
 
 /// Every case has a recorded result. Some may have been rejected.
 pub struct Validated {
@@ -257,6 +275,7 @@ pub struct Validated {
     /// Digests of all validation records.
     validations: Vec<String>,
     entries: Vec<Entry>,
+    controls: Controls,
     rejected: Vec<Rejection>,
 }
 
@@ -335,6 +354,7 @@ impl Validated {
             seed: self.seed,
             entries: self.entries,
             rejected: self.rejected,
+            controls: self.controls,
             digest,
         })
     }
@@ -349,6 +369,7 @@ pub struct Suite {
     /// Used again by each preflight, so that answers stay comparable.
     pub(super) seed: u64,
     pub(super) entries: Vec<Entry>,
+    controls: Controls,
     rejected: Vec<Rejection>,
     digest: String,
 }
@@ -382,6 +403,33 @@ impl Suite {
         }
         suite.objects().stored(&mut object)?;
         Ok(suite)
+    }
+
+    pub(super) fn check_controls(&self, other: &Self) -> Result<()> {
+        if let Some((case, _)) = other
+            .controls
+            .iter()
+            .find(|(_, (_, status))| status == "invalid")
+        {
+            return Err(Refusal::Unverified(case.clone(), "controls"));
+        }
+        agree(&self.controls, &other.controls)
+    }
+
+    /// Repeat a recheck from its recorded inputs, always against this suite.
+    pub(super) fn replay_recheck(
+        &self,
+        id: &str,
+        object: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Self> {
+        let index = Index::find(id, object)?;
+        let mut replay = Replay::load(&index.driver_digest, &index.calls, object)?;
+        let checked = self.recheck(index.stamp, &mut replay)?;
+        if checked.digest() != id {
+            return Err(Refusal::Mismatch);
+        }
+        checked.objects().stored(object)?;
+        Ok(checked)
     }
 
     /// Repeat every control with another driver, such as the final verifier.

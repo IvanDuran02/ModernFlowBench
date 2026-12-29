@@ -1070,10 +1070,8 @@ answer("done")
 "#;
     let trial = trial_of(&plan, body, &NEVER, &|_| {});
     assert_eq!(answer(&trial), "done");
-    assert_eq!(
-        trial.report().omitted,
-        Some(suite::Omitted { files: 1, bytes: 8 })
-    );
+    let omitted = trial.report().omitted.as_ref().unwrap();
+    assert_eq!((omitted.files, omitted.bytes), (1, 8));
     let files = trial.result().unwrap().files();
     assert_eq!(files["alias"].target(), Some("bin/tool"));
     assert_eq!(files["bin/tool"].target(), Some(".././src/rates.def"));

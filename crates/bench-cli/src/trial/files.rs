@@ -275,7 +275,7 @@ mod tests {
         symlink("/outside", cache.join("tool")).unwrap();
         let (same, omitted) = collect().unwrap();
         assert_eq!(same, start);
-        assert_eq!(omitted, Omitted { files: 1, bytes: 8 });
+        assert_eq!((omitted.files, omitted.bytes), (1, 8));
         let alias = scratch.0.join("alias");
         fs::hard_link(&alias, cache.join("alias")).unwrap();
         assert!(matches!(collect(),Err(Rule(s)) if s.contains("multiply linked")));

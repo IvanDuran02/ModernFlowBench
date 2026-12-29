@@ -4,7 +4,7 @@
 
 How much of a run does an agent spend on tests and builds, and how much on the change itself? Does more checking lead to more correct changes, and when does it stop paying off?
 
-M2 cannot answer this. It records one duration per attempt and the order of the model calls, without their times. The commands in between leave no trace. Nobody can add this to a finished run, so recording has to start with the first real comparison.
+M2 could not answer this. It recorded one duration per attempt and the order of the model calls, without their times. [M3.0](../trials.md#time-and-pauses) adds the pause total. The commands in between leave no trace. Nobody can add this to a finished run, so recording has to start with the first real comparison.
 
 ## Plan
 
@@ -18,7 +18,7 @@ M2 cannot answer this. It records one duration per attempt and the order of the 
 
 Activity never changes a grade. Strict success and the `paired-1` reducer stay as they are.
 
-**Fix [issue 17](https://github.com/IvanDuran02/ModernFlowBench/issues/17) first.** Today the files that a build or a test leaves behind can turn a correct change into a failure. The numbers would then say that testing does harm. [Issue 26](https://github.com/IvanDuran02/ModernFlowBench/issues/26) comes next. A computer that sleeps during an attempt makes it look slow, and no record shows that.
+**Fix [issue 17](https://github.com/IvanDuran02/ModernFlowBench/issues/17) first.** Today the files that a build or a test leaves behind can turn a correct change into a failure. The numbers would then say that testing does harm. Use the private `trial-2` value `paused_ms` for the Paused group. The watch will also need to supply intervals so that pauses take precedence over concurrent activity. An older trial has no pause measurement.
 
 ## What to record
 

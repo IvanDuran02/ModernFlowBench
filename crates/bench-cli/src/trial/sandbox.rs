@@ -2,7 +2,7 @@
 //! Bubblewrap in it. Its files stay in memory. It has no network, and the only
 //! handle that leads out is the socket to the coordinator.
 use super::{
-    Error, Result,
+    Error, Result, Watch,
     files::{entries, path},
     wire::ARGUMENT,
 };
@@ -75,10 +75,10 @@ pub(super) trait Room {
     fn stream(&self) -> &UnixStream;
     /// Whether nothing in it runs any more. After the stream has ended this
     /// waits a while, because processes close their handles before they end.
-    fn ended(&self) -> bool;
+    fn ended(&self, watch: &Watch) -> bool;
     /// End everything in it. Only this gives access to the files, so nobody can
     /// read them while something could still write.
-    fn stop(self: Box<Self>) -> Result<Stopped>;
+    fn stop(self: Box<Self>, watch: Option<&Watch>) -> Result<Stopped>;
 }
 
 pub(super) struct Stopped {
@@ -317,7 +317,7 @@ impl Host for Systemd {
                 (Some(_), Some(path)) if path.ends_with(&format!("/{name}")) => {
                     // It can be gone by now.
                     if let Ok(group) = Group::open(path) {
-                        group.end(end);
+                        group.end(end, None);
                         proof = Proof::Emptied;
                     }
                 }
@@ -459,7 +459,7 @@ pub(super) fn clear_pinned(path: &str, pin: &File) -> Result<Proof> {
             return Ok(Proof::Absent);
         }
         if let Ok(group) = Group::open(path) {
-            if group.empty(Instant::now()) {
+            if group.empty(Instant::now(), None) {
                 return Ok(Proof::Absent);
             }
             if let Ok(pids) = fs::read_to_string(folder.join("cgroup.procs")) {
@@ -468,7 +468,7 @@ pub(super) fn clear_pinned(path: &str, pin: &File) -> Result<Proof> {
                     if pin.is_ok_and(|m| (m.dev(), m.ino()) == (dev, ino))
                         && fs::read_to_string(format!("/proc/{pid}/cgroup"))
                             .is_ok_and(|s| s.trim_end() == format!("0::{path}"))
-                        && group.end(end)
+                        && group.end(end, None)
                     {
                         return Ok(Proof::Emptied);
                     }
@@ -502,8 +502,11 @@ impl Group {
         error.raw_os_error() == Some(Errno::NODEV.raw_os_error())
     }
     /// Whether it is empty or gone, now or before the end of this time.
-    fn empty(&self, end: Instant) -> bool {
+    fn empty(&self, end: Instant, watch: Option<&Watch>) -> bool {
         loop {
+            if let Some(watch) = watch {
+                watch.look();
+            }
             let mut text = [0; 256];
             match self.events.read_at(&mut text, 0) {
                 Ok(n) if count(&text[..n], "populated") == Some(0) => return true,
@@ -515,11 +518,11 @@ impl Group {
     }
     /// Kill everything in it at once, including processes that are just being
     /// made. Returns whether it is empty or gone.
-    fn end(&self, end: Instant) -> bool {
+    fn end(&self, end: Instant, watch: Option<&Watch>) -> bool {
         match self.kill.write_all_at(b"1", 0) {
             Err(error) if Self::gone(&error) => true,
             Err(_) => false,
-            Ok(()) => self.empty(end),
+            Ok(()) => self.empty(end, watch),
         }
     }
 }
@@ -570,10 +573,10 @@ impl Room for Unit {
     fn stream(&self) -> &UnixStream {
         &self.stream
     }
-    fn ended(&self) -> bool {
-        self.group.empty(Instant::now() + LINGER)
+    fn ended(&self, watch: &Watch) -> bool {
+        self.group.empty(Instant::now() + LINGER, Some(watch))
     }
-    fn stop(mut self: Box<Self>) -> Result<Stopped> {
+    fn stop(mut self: Box<Self>, watch: Option<&Watch>) -> Result<Stopped> {
         let end = Instant::now() + PATIENCE;
         let name = self.name.clone();
         let stuck = || Error::Stuck(name.clone());
@@ -583,10 +586,10 @@ impl Room for Unit {
             .memory
             .read_at(&mut events, 0)
             .map(|n| events[..n].to_vec());
-        if !self.group.end(end) {
+        if !self.group.end(end, watch) {
             return Err(stuck());
         }
-        let at = boot_ms();
+        let at = watch.map_or_else(boot_ms, Watch::look);
         // The service manager has seen it as well when this ends.
         while self.client.0.try_wait()?.is_none() {
             if Instant::now() >= end {
@@ -611,9 +614,47 @@ impl Room for Unit {
 impl Drop for Unit {
     fn drop(&mut self) {
         if self.project.is_some() {
-            self.group.end(Instant::now() + PATIENCE);
+            self.group.end(Instant::now() + PATIENCE, None);
         }
     }
+}
+
+#[test]
+fn polling_a_live_group_is_not_a_pause() {
+    let scratch = crate::broker::tests::Scratch::new();
+    let events = scratch.0.join("cgroup.events");
+    fs::write(&events, "populated 1\n").unwrap();
+    let group = Group {
+        events: File::open(&events).unwrap(),
+        memory: File::open(&events).unwrap(),
+        kill: File::create(scratch.0.join("cgroup.kill")).unwrap(),
+    };
+    let (stream, _) = UnixStream::pair().unwrap();
+    let (status, _) = UnixStream::pair().unwrap();
+    let unit = Unit {
+        name: "test".into(),
+        stream,
+        status,
+        group,
+        project: Some(File::open(&scratch.0).unwrap()),
+        client: Client(Command::new("/usr/bin/true").env_clear().spawn().unwrap()),
+    };
+    let start = super::Reading::now();
+    let watch = Watch::new(start);
+    // The worker closed its socket but the group is still populated.
+    assert!(!unit.ended(&watch));
+    // The group also takes time to empty after the final stop request.
+    let stopping = watch.look();
+    let stopped = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            sleep(Duration::from_millis(1_100));
+            fs::write(&events, "populated 0\n").unwrap();
+        });
+        Box::new(unit).stop(Some(&watch)).unwrap()
+    });
+    assert!(stopped.at - stopping >= 1_000);
+    let duration = stopped.at - start.ms();
+    assert_eq!(watch.paused_ms(duration as u64), 0);
 }
 
 #[test]

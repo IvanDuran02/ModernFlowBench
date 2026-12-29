@@ -1,4 +1,4 @@
-use super::{Grades, Result, journal, point};
+use super::{End, Grades, Receipt, Result, journal, point};
 use modernflowbench_core::suite::{CellRecord, Refusal, Sha};
 use rusqlite::{Connection, params};
 
@@ -74,18 +74,30 @@ impl Grades<'_> {
             return Err(Refusal::Mismatch.into());
         }
         let grades = self.database()?;
-        let mut launches = trials.prepare(
-            "SELECT launch.cell,result.record FROM launch LEFT JOIN result USING(attempt)
-             ORDER BY launch.cell",
-        )?;
-        let mut rows = launches.query([])?;
         let mut cells = Vec::with_capacity(self.plan.schedule().len());
+        // Start from results so a missing launch cannot erase an attempt.
+        let mut statements = trials.prepare(
+            "SELECT result.record,result.capture,launch.cell FROM result LEFT JOIN launch USING(attempt)
+             ORDER BY result.rowid",
+        )?;
+        let mut rows = statements.query([])?;
         while let Some(row) = rows.next()? {
-            let index: usize = row.get(0)?;
-            let attempt = row.get::<_, Option<String>>(1)?.ok_or(Refusal::Mismatch)?;
+            let attempt: String = row.get(0)?;
+            let launched: Option<usize> = row.get(2)?;
+            let index = cells.len();
+            if launched.is_none() {
+                let trial = self.trial(&Receipt {
+                    attempt,
+                    capture: row.get(1)?,
+                })?;
+                if trial.report().end != End::NotStarted || trial.report().cell != index {
+                    return Err(Refusal::Mismatch.into());
+                }
+                continue;
+            }
             let digest = super::selected(&grades, &attempt, regrade.map(|id| &**id))?;
             let (trial, grade) = self.read(&digest.ok_or(Refusal::Mismatch)?)?;
-            if index != cells.len()
+            if launched != Some(index)
                 || trial.report().cell != index
                 || trial.attempt() != attempt
                 || grade.original().is_some() != regrade.is_some()
@@ -93,6 +105,9 @@ impl Grades<'_> {
                 return Err(Refusal::Mismatch.into());
             }
             cells.push(grade.cell().clone());
+        }
+        if journal::launched(&trials)? != cells.len() {
+            return Err(Refusal::Mismatch.into());
         }
         Ok(self.run.cells(self.plan, cells)?)
     }

@@ -376,20 +376,51 @@ fn only_a_lost_exploratory_driver_can_retry() {
             .retry(lost.digest())
             .is_err()
     );
+    let mut lost_driver = Lost;
+    let mut same = store.check(stamp(5), &mut lost_driver).unwrap();
+    assert!(matches!(
+        same.retry(lost.digest()),
+        Err(Error::Refused(Refusal::Config("retry recheck")))
+    ));
+    let lost_again = store
+        .check(stamp(6), &mut Lost)
+        .unwrap()
+        .retry(lost.digest())
+        .unwrap();
+    assert_ne!(lost_again.digest(), lost.digest());
+    assert_eq!(
+        store
+            .check(stamp(7), &mut Lost)
+            .unwrap()
+            .retry(lost.digest())
+            .unwrap()
+            .digest(),
+        lost_again.digest()
+    );
+    assert!(matches!(
+        same.retry(lost_again.digest()),
+        Err(Error::Refused(Refusal::Config("retry recheck")))
+    ));
     let mut later = Later;
     let mut checked = store.check(stamp(7), &mut later).unwrap();
     assert_eq!(
         checked.regrade(first.digest()).unwrap().digest(),
-        lost.digest()
+        lost_again.digest()
     );
-    let done = checked.retry(lost.digest()).unwrap();
+    let done = checked.retry(lost_again.digest()).unwrap();
     assert_eq!(done.record()["outcome"]["status"], "fail");
     assert_eq!(done.original(), Some(first.digest()));
     assert_eq!(
-        checked.retry(lost.digest()).unwrap().digest(),
+        checked.retry(lost_again.digest()).unwrap().digest(),
         done.digest()
     );
-    assert!(checked.retry(done.digest()).is_err());
+    assert!(matches!(
+        store
+            .check(stamp(8), &mut Later)
+            .unwrap()
+            .retry(done.digest()),
+        Err(Error::Refused(Refusal::Mismatch))
+    ));
     assert_eq!(
         store
             .lookup(receipt, Some(&Later.identity()))
@@ -400,7 +431,12 @@ fn only_a_lost_exploratory_driver_can_retry() {
     );
     assert_eq!(
         store.digests().unwrap(),
-        [first.digest(), lost.digest(), done.digest()]
+        [
+            first.digest(),
+            lost.digest(),
+            lost_again.digest(),
+            done.digest()
+        ]
     );
 }
 
@@ -708,4 +744,72 @@ fn incomplete_installation_does_not_block_recovery() {
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn a_retry_cannot_replace_a_conclusive_failure_even_with_fresh_evidence() {
+    struct Changed;
+    impl Driver for Changed {
+        fn identity(&self) -> String {
+            Later.identity()
+        }
+        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+            Parcel.observe(tree, queries, seed)
+        }
+    }
+    let plan = locked();
+    let dir = stored(&plan, 3);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let first = original(&store);
+    let receipt = &store.receipts().unwrap()[1];
+    let failed = store
+        .check(stamp(5), &mut Later)
+        .unwrap()
+        .regrade(first.digest())
+        .unwrap();
+    let trial = store.trial(receipt).unwrap();
+    let pass = Grader::check(&plan, &store.run, stamp(6), &mut Changed)
+        .unwrap()
+        .regrade(&trial, &first)
+        .unwrap();
+    assert_eq!(failed.record()["outcome"]["status"], "fail");
+    assert_eq!(pass.record()["outcome"]["status"], "pass");
+    // A second grade can have internally consistent evidence yet be
+    // ineligible for selection because the first verdict was conclusive.
+    let mut db = store.database().unwrap();
+    let tx = db.transaction().unwrap();
+    journal::keep(&tx, pass.objects()).unwrap();
+    tx.execute(
+        "INSERT INTO grade VALUES(?,?,?,?,?,?)",
+        params![
+            pass.digest(),
+            trial.attempt(),
+            trial.capture(),
+            Later.identity(),
+            first.digest(),
+            failed.digest()
+        ],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    assert!(store.reopen(pass.digest()).is_err());
+    assert!(store.lookup(receipt, Some(&Later.identity())).is_err());
+    assert!(store.reopen(failed.digest()).is_ok());
+}
+
+#[test]
+fn a_missing_launch_cannot_turn_a_failure_into_an_unrun_cell() {
+    let plan = locked();
+    let dir = stored(&plan, 3);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let mut parcel = Parcel;
+    let mut batch = store.check(stamp(4), &mut parcel).unwrap();
+    for receipt in store.receipts().unwrap() {
+        batch.grade(&receipt).unwrap();
+    }
+    let db = journal::open(&dir.0).unwrap();
+    db.execute_batch("DROP TRIGGER launch_delete; DELETE FROM launch WHERE cell=1;
+        CREATE TRIGGER launch_delete BEFORE DELETE ON launch BEGIN SELECT RAISE(ABORT,'append only'); END;").unwrap();
+    store.trials().unwrap();
+    assert!(store.close(None).is_err());
 }

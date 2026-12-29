@@ -4,7 +4,7 @@
 
 A [trial](trials.md) records what a worker left. A trusted driver builds those files and asks the questions of the frozen case. The scorer compares each answer with the expected text. Only the scorer sees that text. A worker that prints a verdict gets no credit for it.
 
-This is a Rust library for synthetic projects. It adds no command. The scripted driver gives `synthetic` checks. The [isolated verifier](../crates/bench-cli/src/verifier/mod.rs) gives `external` checks on a dedicated Linux lab host. One fixture compares a C handler's HTTP reply with the records committed by a separate SQLite process. Neither driver needs a provider.
+This is a Rust library for synthetic projects. It adds no command. The scripted parcel driver gives `synthetic` checks. It models rate tables and the help title. It cannot tell whether an arbitrary change to the C source works. Use the compiler lab for that. The [isolated verifier](../crates/bench-cli/src/verifier/mod.rs) gives `external` checks on a dedicated Linux lab host. One fixture compares a C handler's HTTP reply with the records committed by a separate SQLite process. Neither driver needs a provider.
 
 ## Grade a run
 
@@ -22,7 +22,9 @@ In memory, use `Grader::check` with the locked plan and its run. Pass a reopened
 
 The driver gets the complete project with the unmanaged edit. It also gets the check IDs, inputs and suite seed. It builds twice from scratch. It must give the same observation both times. Each answer must carry the full check ID in the frozen order. A missing, repeated, extra or reordered ID invalidates the observation. An explicit `None` for a question means the program **ran** and gave no usable answer. That check failed.
 
-After a broken build or any missing output the driver checks the unchanged **complete** project each time. A no-op is already that control. A known crash can leave one answer missing if the control still gives at least one usable answer. Its answers must reproduce the whole baseline observed during the recheck. When the baseline gave no usable answers at all, a missing answer instead triggers a fresh build of the reference edit. It must reproduce the successful reference answers. If the control fails, the grade is invalid. `Trial::result` applies the edit to the unchanged project. Using an arm that lacks files would change two things at once. Disagreement between complete runs is invalid even if neither run passed. It cannot be retried to obtain a better score.
+`Trial::result` applies the edit to the **complete** project. After a broken build the driver rebuilds that unchanged project. Its answers must reproduce the baseline observed during the recheck. A missing answer also triggers this comparison, unless the baseline itself lacked any answer. In that case the driver builds the reference edit and must reproduce all its successful answers. A failed control invalidates the grade.
+
+If the worker leaves exactly the same tree as a control, including the no-op, the answers must match that control. Disagreement between complete runs is invalid even if neither run passed. It cannot be retried to obtain a better score.
 
 | Status | Reason | Evidence |
 | --- | --- | --- |
@@ -33,7 +35,7 @@ After a broken build or any missing output the driver checks the unchanged **com
 | `fail` | `task_timeout` | The trial timed out. |
 | `fail` | `abandoned` | The trial ended as `exited`, `protocol`, `refused` or `unusable`. This follows the recorded `failed` phase. Even a request without prior approval ends as `refused`. Check the grants before launch. |
 | `invalid` | `grader` | The driver was lost, changed identity, exceeded the answer limits, returned malformed checks or could not reproduce a healthy baseline. Check the driver and its tools. |
-| `invalid` | `uncertain` | The driver returned different complete observations with a healthy baseline. Inspect the edit for instability. |
+| `invalid` | `uncertain` | The driver returned different complete observations or contradicted a calibrated control for the same tree. Inspect the edit for instability. |
 | `invalid` | `uncertain` | The trial ended as `out_of_memory`, `unsettled`, `interrupted` or `cancelled` after launch. Review the [trial evidence](trials.md#how-a-trial-ends). |
 | `invalid` | `uncertain` | The capture touched a protected path or exposed a grader marker. Quarantine it for independent review under [C10](../plan/m0/02-laws.md) and the [scoring contract](../plan/protocol.md#scoring-contract). The driver never sees this edit. |
 | `unrun` | `cancelled` | A place still free at close has no grade, attempts or spend. A `not_started` receipt leaves its place free. |
@@ -77,7 +79,7 @@ For external assurance the grade's `verifier_digest` must also resolve to a `ver
 | Field of `verifier-1` | Meaning and units |
 | --- | --- |
 | `format`, `recipe`, `isolation` | `verifier-1`, either `parcel` or `rewards`, and `bubblewrap`. |
-| `script_digest` | SHA-256 over the controller script and service settings. |
+| `script_digest` | SHA-256 over the controller script, service settings and Rust verifier sources that prepare requests, check tools and interpret replies. |
 | `toolchain_digest` | SHA-256 over the ordered file hashes in the [tool list](../crates/bench-cli/src/verifier/tools.rs). |
 | `memory_bytes`, `tasks` | 268435456 bytes, no swap, at most 32 tasks. |
 | `timeout_seconds`, `cpu_percent` | 60 seconds of wall time and 100 percent of one CPU. |
@@ -88,12 +90,13 @@ The [version 2 journal](../crates/bench-cli/src/trial/grading/v2.sql) is a separ
 
 If the original toolchain disappears partway through a run, call `Grades::unavailable` for the remaining receipts. It needs one saved original from the run. It replays that verifier’s stored controls without executing code. An untested capture gets `invalid/grader` and `calls: null`. Worker faults still get their recorded adjudication. Close the originals and regrade the entire run with the replacement driver.
 
-After a crash, reopen and repeat. A new control stamp is fine. A saved grade reopens without testing the capture again. To retry an exploratory `invalid/grader` verdict, use `Checked::retry` with its digest and the same driver before closing that set. The new version points back to the original and the index keeps the previous digest. Conclusive results cannot be retried. Close the handles and copy the whole folder for backup. Restore both journals together. Deleting the grade database also removes the dispatch guard. Do not move or delete it separately.
+After a crash, reopen and repeat. A new control stamp is fine. A saved grade reopens without testing the capture again. To retry an exploratory `invalid/grader` verdict, call `Grades::check` with the same driver and a fresh stamp, then call `Checked::retry` with the lost grade’s digest before closing that set. Reopening checks every predecessor and refuses a retry after a conclusive grade. The new version points back to the original and the index keeps the previous digest. Conclusive results cannot be retried. Close the handles and copy the whole folder for backup. Restore both journals together. Deleting the grade database also removes the dispatch guard. Do not move or delete it separately.
 
 ## When something is refused
 
 | Refusal | Next step |
 | --- | --- |
+| `Refused(Config("retry recheck"))` | Recheck with a new stamp before retrying. Use `lookup` to retrieve a saved result. |
 | `Refused(Config("closed run"))` | Read the frozen cells or create a new run. Dispatch cannot resume here. |
 | `Busy` | Close the runner or the other grade journal first. |
 | `Storage` | Check free space, owner, permissions and the location of the folder and both databases. Restore a complete trusted backup if damaged. |

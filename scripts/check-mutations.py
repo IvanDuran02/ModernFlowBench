@@ -682,7 +682,7 @@ GRADING = [
      "journal_membership_and_lineage_are_checked_independently"),
     ("cli", "trial/grading/mod.rs", 'WHERE original IS NULL AND driver<>?', 'WHERE 0 AND driver<>?',
      "offline_regrades_preserve_every_original_byte"),
-    ("cli", "trial/grading/mod.rs", 'prior.record()["outcome"]["reason"] != "grader"', 'false',
+    ("cli", "trial/grading/mod.rs", 'if prior.record()["outcome"]["reason"] != "grader"', 'if false',
      "only_a_lost_exploratory_driver_can_retry"),
     ("cli", "trial/grading/cells.rs", "|| row.get::<_, Option<String>>(2)?.as_deref() != cell.selected()", "",
      "closing_is_atomic_and_cells_are_append_only"),
@@ -708,6 +708,12 @@ GRADING = [
      "a_silent_baseline_needs_a_live_reference"),
     ("core", "suite/grade.rs", "?.digest == entry.reference", "?.digest != entry.reference",
      "a_silent_baseline_needs_a_live_reference"),
+    ("cli", "trial/grading/mod.rs", '|| prior.record()["outcome"]["reason"] != "grader"', "",
+     "a_retry_cannot_replace_a_conclusive_failure_even_with_fresh_evidence"),
+    ("cli", "trial/grading/mod.rs", "if checks.contains(self.grader.recheck_digest())", "if false",
+     "only_a_lost_exploratory_driver_can_retry"),
+    ("cli", "trial/grading/cells.rs", "FROM result LEFT JOIN launch", "FROM result JOIN launch",
+     "a_missing_launch_cannot_turn_a_failure_into_an_unrun_cell"),
 ]
 CASES = GRADING if sys.argv[1:] == ["--grading"] else CASES + GRADING
 

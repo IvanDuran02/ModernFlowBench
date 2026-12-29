@@ -10,6 +10,7 @@ use crate::broker::storage::{self, DirectoryLock};
 use modernflowbench_core::suite::{Driver, End, Grade, Grader, Locked, Refusal, Run, Stamp, Trial};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
+    collections::BTreeSet,
     fs::OpenOptions,
     io::ErrorKind,
     os::unix::fs::OpenOptionsExt,
@@ -165,10 +166,41 @@ impl<'p> Grades<'p> {
     }
 
     fn read(&self, digest: &str) -> Result<(Trial, Grade)> {
+        let (trial, grade, _) = self.history(digest)?;
+        Ok((trial, grade))
+    }
+
+    // A valid grade alone cannot justify selecting it after a conclusive
+    // result. Check the entire indexed retry chain, newest first.
+    fn history(&self, digest: &str) -> Result<(Trial, Grade, BTreeSet<String>)> {
         let db = self.database()?;
+        let (trial, grade, mut position, mut previous) = self.version(&db, digest)?;
+        let mut checks = BTreeSet::from([grade.recheck_digest().to_owned()]);
+        while let Some(id) = previous {
+            let (earlier, prior, row, next) = self.version(&db, &id)?;
+            if row >= position
+                || earlier.attempt() != trial.attempt()
+                || grade.original().is_none()
+                || prior.original() != grade.original()
+                || prior.record()["verifier_digest"] != grade.record()["verifier_digest"]
+                || prior.record()["outcome"]["reason"] != "grader"
+                || !checks.insert(prior.recheck_digest().to_owned())
+            {
+                return Err(Refusal::Mismatch.into());
+            }
+            (position, previous) = (row, next);
+        }
+        Ok((trial, grade, checks))
+    }
+
+    fn version(
+        &self,
+        db: &Connection,
+        digest: &str,
+    ) -> Result<(Trial, Grade, i64, Option<String>)> {
         let row = db
             .query_row(
-                "SELECT attempt,capture,driver,original FROM grade WHERE digest=?",
+                "SELECT attempt,capture,driver,original,rowid,previous FROM grade WHERE digest=?",
                 [digest],
                 |row| {
                     Ok((
@@ -178,19 +210,31 @@ impl<'p> Grades<'p> {
                         },
                         row.get::<_, String>(2)?,
                         row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<String>>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let (receipt, driver, original) = row.ok_or(Refusal::Mismatch)?;
+        let (receipt, driver, original, position, previous) = row.ok_or(Refusal::Mismatch)?;
         let trial = self.trial(&receipt)?;
         let grade = Grade::reopen(self.plan, &self.run, &trial, digest, |id| {
-            journal::object(&db, id)
+            journal::object(db, id)
         })?;
         if grade.record()["verifier_digest"] != driver || grade.original() != original.as_deref() {
             return Err(Refusal::Mismatch.into());
         }
-        Ok((trial, grade))
+        if let Some(parent) = grade.original()
+            && !db
+                .prepare(
+                    "SELECT 1 FROM grade WHERE digest=? AND original IS NULL
+                AND attempt=? AND capture IS ? AND rowid<?",
+                )?
+                .exists(params![parent, trial.attempt(), trial.capture(), position])?
+        {
+            return Err(Refusal::Mismatch.into());
+        }
+        Ok((trial, grade, position, previous))
     }
 
     /// Recheck once for a batch of trials. Only this handle may append.
@@ -337,7 +381,7 @@ impl Checked<'_> {
     /// Explicitly retry a lost exploratory verifier. A conclusive answer,
     /// a trial fault or a sealed analysis can never be retried.
     pub fn retry(&mut self, digest: &str) -> Result<Grade> {
-        let (trial, prior) = self.store.read(digest)?;
+        let (trial, prior, checks) = self.store.history(digest)?;
         let parent = prior.original().ok_or(Refusal::Mismatch)?;
         let driver = self.grader.identity();
         let db = self.store.database()?;
@@ -359,10 +403,13 @@ impl Checked<'_> {
         {
             return self.store.reopen(&id);
         }
-        let grade = self.grader.regrade(&trial, &self.store.reopen(parent)?)?;
-        if grade.digest() != digest {
-            self.store.append(&trial, &grade, Some(digest))?;
+        // Repeating the same observation must still produce a distinct,
+        // durable retry. Require a new control stamp before testing the edit.
+        if checks.contains(self.grader.recheck_digest()) {
+            return Err(Refusal::Config("retry recheck").into());
         }
+        let grade = self.grader.regrade(&trial, &self.store.reopen(parent)?)?;
+        self.store.append(&trial, &grade, Some(digest))?;
         Ok(grade)
     }
 }

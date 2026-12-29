@@ -1652,7 +1652,53 @@ mod subscriptions {
         assert!(record(&[R, U], End::Unsettled, None).is_ok());
         assert!(record(&[R, U, A], End::Interrupted, None).is_err());
         assert!(record(&[U], End::Refused, None).is_err());
-        assert!(record(&[N; 13], End::Interrupted, None).is_err());
+        let mut paused = vec![N; 15];
+        paused.push(A);
+        assert!(record(&paused, End::Interrupted, None).is_ok());
+        // Three calls allow twelve sends and a reserve for unsent operations.
+        assert!(record(&[N; 4108], End::Interrupted, None).is_ok());
+        assert!(record(&[N; 4109], End::Interrupted, None).is_err());
+    }
+
+    #[test]
+    fn a_peer_pause_leaves_space_for_three_refusals_and_a_call() {
+        use CallOutcome::{Accepted, Refused, Unsent};
+        let mut request = crate::suite::fixture::subscription_request();
+        request
+            .config
+            .subscription
+            .as_mut()
+            .unwrap()
+            .calls_per_attempt = 1;
+        let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
+        let digest = draft.digest().to_owned();
+        let plan = draft.lock(&digest).unwrap();
+        let mut settings = setup();
+        settings.limits.inference = Some(Quota::calls(1));
+        let run = Run::restore(&plan, settings).unwrap();
+        let (mut r, mut p) = attempted();
+        p.provider_limit = None;
+        r.operations.clear();
+        p.calls.clear();
+        for (i, outcome) in [Unsent, Refused, Refused, Refused, Accepted]
+            .into_iter()
+            .enumerate()
+        {
+            let operation: Sha = format!("{i:064x}").try_into().unwrap();
+            r.operations.push(operation.clone());
+            p.calls.push(ProviderCall::unreported(
+                operation,
+                outcome,
+                Measure::known(u64::from(outcome == Accepted)),
+            ));
+        }
+        let trial = run.record_subscription(&plan, r, None, p.clone()).unwrap();
+        let again = run
+            .trial(&plan, trial.attempt(), None, |key| {
+                Some(trial.objects().get(key)?.to_vec())
+            })
+            .unwrap();
+        assert_eq!(again.provider(), Some(&p));
     }
 
     #[test]

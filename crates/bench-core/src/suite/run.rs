@@ -657,8 +657,7 @@ impl Run {
             (Some(route), TrialFormat::Subscription { provider, .. })
                 if provider.valid(route, &report) =>
             {
-                // Three refusals can precede every accepted call or the final refusal.
-                4 * route.calls_per_attempt
+                route.operation_limit()
             }
             (None, TrialFormat::Legacy | TrialFormat::Current(_)) => {
                 self.setup.limits.inference.map_or(0, |q| q.requests)

@@ -790,7 +790,7 @@
             "effort": { "$ref": "#/$defs/measuredId" }
           }
         },
-        "calls": { "type": "array", "maxItems": 40000, "items": { "$ref": "#/$defs/providerCall" } }
+        "calls": { "type": "array", "maxItems": 44096, "items": { "$ref": "#/$defs/providerCall" } }
       },
       "allOf": [
         {

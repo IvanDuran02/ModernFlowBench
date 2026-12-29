@@ -656,6 +656,7 @@ frozen = validator(ROOT / "plan/m0/schemas/local.schema.json")
 registry = Registry().with_resource("urn:mfb:local:1.0", Resource.from_contents(frozen.schema))
 subscription_record = Validator(validator(SUITE / "subscription-plan.schema.json").schema, registry=registry)
 private = validator(SUITE / "schema.json")
+assert private.schema["$defs"]["trial3"]["properties"]["calls"]["maxItems"] == 4 * 10000 + 4096, "trial row limit"
 snapshots = validator(ROOT / "crates/bench-cli/src/preflight/schema.json")
 fixture = json.loads((SUITE / "fixture.json").read_text(), object_pairs_hook=unique)
 defaults = json.loads((ROOT / "plan/m0/schemas/config.schema.json").read_text())["properties"]

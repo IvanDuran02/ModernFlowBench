@@ -4,6 +4,16 @@ use super::*;
 use crate::suite::{Id, Subscription};
 use std::collections::BTreeSet;
 
+impl Subscription {
+    /// Check this before journalling another operation. Three refusals can
+    /// precede each accepted call or the final refusal. Leave space for
+    /// operations that never reached the provider, even on a one-call plan.
+    #[must_use]
+    pub fn operation_limit(&self) -> u64 {
+        4 * self.calls_per_attempt.min(MAX_OPERATIONS as u64) + 4096
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Missing {

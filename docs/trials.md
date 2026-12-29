@@ -1,0 +1,166 @@
+# M2.6 mediated trials
+
+[Roadmap](roadmap/README.md) · [Coordinator](../crates/bench-cli/src/trial/mod.rs) · [Sandbox](../crates/bench-cli/src/trial/sandbox.rs) · [Records](../crates/bench-core/src/suite/run.rs) · [Protocol schema](../crates/bench-cli/src/trial/fixtures/executable-v2.schema.json) · [Journal](../crates/bench-cli/src/trial/v1.sql)
+
+A [locked plan](suite.md) says which task runs in which arm, and in which order. This library carries it out, one worker at a time. Each worker gets the prompt and the files of its arm in a sandbox of its own. The coordinator answers its requests, stops everything in the sandbox and then keeps what the worker changed.
+
+This is a library for trusted Rust callers. No command starts a worker yet. Workers are scripts, projects are synthetic and inference comes from the [synthetic broker](broker.md). No account is used.
+
+## One trial
+
+1. **Ask for a turn.** `Runner::turn` names the next place in the schedule and a random attempt. It allows nothing yet.
+2. **Approve inference.** `Turn::scope` describes what has to be approved in the broker. The run fixes one inference budget for every arm. With inference disabled, workers run without approval and the first request ends the trial. Otherwise every turn needs a fresh approval matching that budget.
+3. **Start.** `Runner::run` records the attempt, prepares the sandbox and copies the files of the arm into it. The worker does not run yet.
+4. **Launch.** The launch is recorded first. Then the worker gets its task. From here on, this place in the schedule is used up.
+5. **Talk.** The worker can ask for inference, one request after the other, until it gives an answer. Anything else ends the trial.
+6. **Stop.** The kernel kills every process of the sandbox at once, including those that left the session of the worker. This comes first, because the worker can change its files until then.
+7. **Capture.** Only a stopped sandbox gives access to its files. They are read completely or not at all, compared with the files that the arm started with, and recorded. At the end the approval is revoked.
+
+Every place is used once and in order. The code checks this, and so does the database. There are no retries.
+
+## What a worker has
+
+| | |
+| --- | --- |
+| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, read-only. No other folder takes files. |
+| Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, and no variable except `HOME`, `LANG`, `PATH` and what a shell adds. |
+| Rights | No capabilities, no new user namespaces, and no access to processes outside. |
+| Limits | Memory including all files, free space in each folder, processor time, processes and time. The same for all trials of a run and for every arm. The files of the largest arm are taken off the memory of all of them, so that no arm has less for its work because it starts with more. This stays so even if a worker deletes them. |
+
+The worker runs its own tools inside the sandbox. It cannot ask the coordinator to run, read or fetch anything. The sandbox does not use the `copies` folder of the suite store, which stays for sandboxes with a disk of their own.
+
+## How a trial ends
+
+| End | Meaning | Phase |
+| --- | --- | --- |
+| `collected` | An answer in time, and files that can be compared. | `collected` |
+| `unusable` | An answer, but a file is not a plain file with a [valid path](suite.md#when-something-is-refused), or there are too many files or bytes. A worker can add 50,000 files and folders, and the [size limits](suite.md#limits) of a project apply to the result. | `failed` |
+| `exited` | The worker ended without an answer, with a status that only it can have chosen. | `failed` |
+| `out_of_memory` | The worker ended without an answer or was too late, and the kernel killed something in the sandbox for lack of memory. The worker, the limit or other programs on this computer can be the reason. | `uncertain` |
+| `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow, or a worker that shut the connection down and went on. | `failed` |
+| `refused` | The worker asked for inference without an approval, for more than was approved, or more times than the run allows. Nothing is open at the provider. | `failed` |
+| `timeout` | No answer before the deadline of the plan. It starts with the launch and includes the time that inference takes. A worker that only closes its output ends here too, and so does one that gives up while a provider is busy for too long. | `failed` |
+| `unsettled` | A request may have used allowance, and no receipt came back, also if the time was over by then. [Reconcile it](broker.md) before the allowance is free again. | `uncertain` |
+| `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The worker gave no answer, and for a second or more nobody listened to it, because the computer slept, the coordinator was paused or another program blocked a journal. The time of a provider does not count as that. It ended by a signal, and nobody knows who sent it. Nobody could tell whether the kernel killed something for lack of memory. Its status was 126 or 127, which can mean that it never started, for example because its interpreter is not in `/usr`. A reply contained a grader marker, or a message from the worker that is not its answer, also one that was too long or not finished. The approval ended early, the broker failed before it sent a request, or the provider returned a text that the protocol cannot carry. The `detail` of the record says which it was, except after a lost coordinator. | `uncertain` |
+| `cancelled` | The coordinator saw a cancellation after launch or at its final check after stopping the worker. An unsettled dispatch still counts as `unsettled`. | `cancelled` |
+| `not_started` | The worker never got its task. The place stays free, and the next turn gets it. | `cancelled` |
+
+The phase is `failed` only if the evidence points to the worker. A worker can cause some of the uncertain ends itself, for example with a signal to itself. Many of them in one arm are therefore a finding of their own, and no reason to leave those trials out.
+
+**Incomplete messages.** Before recording a worker failure, the coordinator checks the unfinished message for literal grader markers. After stopping the sandbox it also checks up to another 524,288 bytes queued in the socket, including markers split across the two buffers. It cannot detect bytes beyond this bound or bytes the worker never wrote.
+
+**After a crash,** `Runner::open` first stops whatever is left of the last attempt. Then it records it as `interrupted` or `not_started` and continues with the next free place. If the service manager cannot say whether everything has stopped, opening fails and nothing is recorded. A sandbox also ends on its own about one minute after the deadline, even if nobody comes back. If the coordinator is lost while a sandbox still starts, its worker finds nobody at the other end and does not run.
+
+## What counts as the edit
+
+An edit is the difference between the files that the arm started with and those that are left. Empty folders and permissions other than the executable bit are no part of it.
+
+- **Managed paths** belong to a component that some arm lacks, such as `AGENTS.md` or a README that the bare arm does not have. Changes there are kept as evidence, but no arm is graded on them. Otherwise an arm could win or lose because of a file that others never had.
+- **Protected paths** are named by the author of the case. An edit that touches one is kept and must not be graded.
+- **Grader markers** in a changed file, a file name or the answer show that the worker has seen a file of the grader. That edit must not be graded either.
+
+`Trial::result` gives the complete project with the edit, or nothing if it must not be graded. Grading itself belongs to M2.7.
+
+## Private executable protocol v2
+
+[Example](../crates/bench-cli/src/trial/fixtures/session.jsonl) · [Negative cases](../crates/bench-cli/src/trial/fixtures/invalid.json)
+
+The worker is one executable file, started as `/adapter --mfb-v2` in `/work`. A script needs an interpreter in `/usr`. [Version 1](adapters.md#private-executable-protocol-v1) has one request and one reply. Version 2 is a conversation, and neither side accepts the other version.
+
+Every message is one JSON object in UTF-8 on a line of its own, at most 524,288 bytes including the line feed. Duplicate, missing or extra fields, `null` for an omitted field and other sessions are refused. Texts are not empty and contain no NUL. Standard error is discarded.
+
+| Message | Field | Values | Meaning |
+| --- | --- | --- | --- |
+| All | `version` | Integer 2 | Second private revision. |
+| | `session` | 32 lowercase hex digits | The attempt. It grants nothing. |
+| Task, to the worker | `model` | Text or `null` | The requested model of the plan. `null` means unknown. |
+| | `prompt` | Text | The task. |
+| Request, to the coordinator | `infer.id` | Integer, 1 for the first request and one more for each other | Position in the conversation. |
+| | `infer.input` | Text | What the provider would get. |
+| Reply, to the worker | `output.id` | Integer | The request that this answers. |
+| | `output.text` | Text | What the provider would return. |
+| Answer, to the coordinator | `answer` | Text | The last message. Nothing after it is interpreted. |
+
+Everything from the worker is untrusted, and so is every file that it leaves. All fields are private. None may appear in a report, telemetry or publication.
+
+## Approve inference
+
+A scope names one attempt, one plan, one route and what leaves the computer. The data is the same for all attempts of a plan, because the broker binds each plan to one. It covers every prompt and every file of the plan and the program that reads them. With another worker it has to be decided again.
+
+`Runner::run` refuses a lease for anything else, and a route that is billed per use, because a plan cannot limit money yet. The lease and the login must cover the plan timeout plus 60 seconds when checked before preparation. Every turn must match the saved request count, total units and per-request cap, even after reopening. A mismatch leaves the place free. The coordinator checks consent while reading and writing, before and after the provider callback and after stopping the worker. If approval ends early, the result cannot be graded.
+
+The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
+
+The script of the provider runs to its end before the coordinator notices that. Until then the worker can go on, for at most about one minute after the deadline, but nothing that it does then counts. Live providers need a way to be interrupted, which belongs to M2.6b.
+
+## When something is refused
+
+| Refusal | Next step |
+| --- | --- |
+| `Refused` | See the [reasons of the planner](suite.md#when-something-is-refused). `Limit("worker")` means an empty worker file or one above 16 MiB. `Leak("worker")` means that this file contains a grader marker. A run that was made with such a file can still be read, but it starts nothing. `Config("limits")` means a limit below 1, a size that is not a multiple of the memory page of this computer (usually 4,096 bytes), too little memory, or an invalid inference budget. After the files of the largest arm, 32 MiB and the size of the worker have to be left. `Mismatch` means another plan, or a journal or records that do not belong to this run. |
+| `Storage` | The path is relative or contains `..`. Use an absolute one. Or the folder or journal is missing, damaged, moved, linked or open to other users, or the disk is full. Put the folder back where it was, or restore a complete copy. |
+| `Exists` | There is something at this path. Open it if it is a run, or choose another path. |
+| `Version` | Another build started this run, with another journal or sandbox. Finish it with that build, or start a new run. |
+| `Busy` | Another process has this run open. |
+| `Space` | Free at least 128 MiB where the run is stored. |
+| `Sandbox` | This computer cannot start a sandbox, so this place is still free. A text with `needs` names what is [missing](#requirements). `needs a user session` means that the service manager of the user does not answer. Log in as that user, or run `loginctl enable-linger`. `did not start` can mean that user namespaces are forbidden, or that the memory limit is too low. If opening a run gives this, the last attempt has no result yet. It gets one as soon as opening works again. |
+| `Stuck` | Look at the named service with `systemctl --user status`. End it, then open the run again. |
+| `Unrevoked` | The broker could not end the approval, or has never issued it. Check that it is the right broker, and check its folder and disk. The approval still ends when it expires, when the user signs out of the broker, or when the broker is closed and opened again. The last two end every other approval as well. Until then its allowance is not free. The trial is recorded, unless this contains another error. |
+| `Stale` | Another attempt took this place, or the turn belongs to another run. Ask for a new turn. |
+| `Scope` | The approval belongs to another attempt, plan, worker or broker, has ended or is paused, or the route costs money. Or it was already used for a request, or one request may use more than was approved or than the provider can enforce. Match the inference settings of the run and approve this turn with enough time on both the lease and the login. |
+
+## Private formats
+
+**All fields are private,** and a changed field needs a new format name. The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The provenance and the identity of the agent are unknown, and tokens are unsupported.
+
+| Format | Field | Meaning and units |
+| --- | --- | --- |
+| `run-setup-2` | `plan_digest` | The confirmed plan. |
+| | `setup.stamp` | `namespace` is random and names the run. `created_ms` is its start in Unix milliseconds. |
+| | `setup.worker_digest` | The bytes of the worker. |
+| | `setup.sandbox_digest` | How the sandbox is set up, without the limits. It does not cover the programs in `/usr`. |
+| | `setup.limits` | `memory_bytes` for everything together. `project_bytes` and `home_bytes`, which a worker can add to the files of its arm. `scratch_bytes` for `/tmp`, and again for `/dev/shm`. `cpu_percent`, where 100 is one processor. `tasks`, a count of processes and threads. All sizes are multiples of the memory page. |
+| | `setup.limits.inference` | `null` disables inference. Otherwise `requests` allows 1 to 10,000 calls per trial. `units` is the total subscription allowance per trial. Each call needs at least `units_per_request` remaining, from 1 to `units`. |
+| `trial-1` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |
+| | `end`, `detail` | [How it ended](#how-a-trial-ends), and a text for people or `null`. The text can contain names that the worker chose. |
+| | `duration_ms` | From the launch until nothing of the worker ran any more, in milliseconds. `null` if nobody measured it. |
+| | `exit_code` | Status of the worker, 0 to 255. After a signal it is 128 and the number of the signal. 126 and 127 can come from the shell that starts the worker. `null` if the worker did not end on its own. |
+| | `oom_kills` | How many processes of the sandbox the kernel killed for lack of memory. `null` if nobody counted them. |
+| | `operations` | Requests, in order, at most 10,000. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |
+| | `answer_digest`, `edit_digest` | The bytes of the answer and the `edit-1` document. `null` if there is none. |
+| | `proof` | Why nothing runs any more. `emptied` if the control group was killed and is empty or gone, `absent` if the service manager does not know the service, `restarted` if the computer has started again since. |
+| | `protected`, `managed` | Changed paths of each kind. |
+| | `marked` | A path with a grader marker, `answer` for the answer, or `null`. |
+| `edit-1` | `files` | Per changed path the executable flag and content digest, or `null` if it was deleted. |
+
+A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
+
+## Requirements
+
+Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user session, and Bubblewrap 0.8. The service manager of the user needs the `cpu`, `memory` and `pids` controllers, which it has unless someone changed `Delegate=` or the options of the kernel. `Runner::create` checks most of this before it makes a folder, and `Runner::run` checks it again before it records an attempt. They do not check the version of Bubblewrap, or whether user namespaces are allowed. If one of these is wrong, the sandbox does not start.
+
+## Limits
+
+- **Trust.** The kernel, systemd, Bubblewrap and the user account of the coordinator are trusted. A bug in the kernel could let a worker out. For projects that you do not trust, a [virtual machine](vm-lab.md) is the stronger boundary, and it is not connected yet.
+- **Visible.** A worker can see which programs are installed in `/usr`, and what the kernel tells everyone about the computer. An update of the system between two trials changes the tools of the later one. Nothing notices that yet.
+- **Memory.** All files count towards the memory limit. A dependency cache or a large build can need more than fits.
+- **Disk.** One trial adds at most the changed files, up to 64 MiB, and its records. Nothing is deleted during a run.
+- **Time.** The deadline follows the clock of the computer, including sleep. A trial without an answer after a sleep is not held against the worker, but its place is used up. Pauses of less than a second count as its time, and so does a provider that is slow. A worker that shares the computer with other programs has less of it.
+- **Workers.** Only scripts have run here. No agent has, and nothing here says anything about a real workflow. Live checks belong to M2.6b.
+- **One at a time.** Parallel workers, retries and one budget for several runs belong to later milestones.
+
+## Reproduce
+
+The default tests replace the sandbox with threads. They lose the coordinator after every step, and check what the journal says each time a sandbox opens, starts or stops. They need no lab, network or account.
+
+```sh
+cargo test --locked -p modernflowbench-core --lib suite::run
+cargo test --locked -p modernflowbench --lib trial
+.venv/bin/python -I scripts/check-suite.py
+```
+
+The lab needs what is listed under [requirements](#requirements), and Python 3. Scripted workers look for grader files, paths and variables of the user, sockets, keys and other processes. They fill memory, folders and the process table, and leave writers in sessions of their own. The coordinator is killed with `SIGKILL` at four different times.
+
+```sh
+cargo test --locked -p modernflowbench --lib trial::lab -- --ignored
+```

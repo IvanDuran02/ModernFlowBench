@@ -85,7 +85,7 @@ fn has_few_handles(test: &str) -> bool {
     false
 }
 /// Without a test of this name, the child would succeed too.
-pub(super) fn ran_one_test(child: &mut Command) {
+pub(crate) fn ran_one_test(child: &mut Command) {
     let output = child.output().unwrap();
     let shown = String::from_utf8_lossy(&output.stdout);
     let passed = shown.contains("test result: ok. 1 passed;");
@@ -804,6 +804,87 @@ fn a_store_only_deletes_its_own_trials() {
     assert!(!empty(&mine));
     assert_eq!(first.tidy(), Ok(()));
     assert!(empty(&mine));
+}
+
+#[test]
+fn a_trial_that_cannot_be_deleted_does_not_stop_the_others() {
+    let scratch = Scratch::new();
+    let folder = scratch.0.join("suites");
+    let plan = plan();
+    let start = plan.start("bare").unwrap();
+    let store = Store::create(&folder).unwrap();
+    let copies = folder.join("copies");
+    let found = || {
+        let entries = fs::read_dir(&copies).unwrap();
+        entries.map(|entry| entry.unwrap().path()).collect()
+    };
+    let lock = |path: &Path| {
+        let inside = path.join("inside");
+        fs::create_dir(&inside).unwrap();
+        DirectoryLock::new(File::open(inside).unwrap()).unwrap()
+    };
+    // The first and the third that a deletion finds are in use, so both have
+    // others after them.
+    (0..5).for_each(|_| drop(leftover(&copies)));
+    let old: Vec<PathBuf> = found();
+    let used = [&old[0], &old[2]].map(|path| lock(path));
+    assert_eq!(store.tidy(), Err(Error::Leftovers(old[0].clone())));
+    assert_eq!(found(), [&old[0], &old[2]].map(Clone::clone));
+    drop(used);
+    assert_eq!(store.tidy(), Ok(()));
+
+    // One that this store made does not stop them either.
+    let trial = store.copy(start).unwrap();
+    let (path, used) = (place(&trial), lock(top(&trial)));
+    drop(trial);
+    leftover(&copies);
+    assert_eq!(store.tidy(), Err(Error::Leftovers(path.clone())));
+    assert_eq!(found(), [path]);
+    drop(used);
+    assert_eq!(store.tidy(), Ok(()));
+
+    // Nobody can look at the folders in here without this permission. A mount
+    // whose server is gone cannot be looked at either.
+    let old = leftover(&copies);
+    let name = CString::new(old.file_name().unwrap().as_bytes()).unwrap();
+    let delete = || discard(store.copies.get().unwrap(), &name, &limit(MAX_DELETION));
+    fs::set_permissions(&copies, Permissions::from_mode(0o600)).unwrap();
+    assert!(!delete());
+    fs::set_permissions(&copies, Permissions::from_mode(0o700)).unwrap();
+    assert!(delete() && !old.exists());
+}
+
+#[test]
+fn a_store_names_the_trial_that_took_all_the_time() {
+    let scratch = Scratch::new();
+    let copies = storage::lock(&scratch.0).unwrap();
+    let late = || io::Error::from(io::ErrorKind::TimedOut);
+    // Two trials of this store ended, and there is no time for either.
+    let new = || Rc::new(Trial::new(&copies).unwrap());
+    let mut trials = vec![new(), new()];
+    let first = Error::Leftovers(real(&trials[0].folder));
+    let found = clean(&copies, &mut trials, &limit(Duration::ZERO));
+    assert_eq!((found, trials.len()), (Err(first), 2));
+
+    // Now they can be deleted. The time is over in the middle of the next one,
+    // which a crash left.
+    let old = [(); 2].map(|()| leftover(&scratch.0));
+    let count = |path: &PathBuf| fs::read_dir(path).unwrap().count();
+    for path in &old {
+        for name in ["a", "b"] {
+            fs::write(path.join(name), "").unwrap();
+        }
+    }
+    let in_time = || {
+        let all = old.iter().all(|path| count(path) == 3);
+        all.then_some(()).ok_or_else(late)
+    };
+    let found = clean(&copies, &mut trials, &in_time);
+    let slow = old.iter().find(|path| count(path) == 2).unwrap();
+    assert_eq!(found, Err(Error::Leftovers(slow.clone())));
+    assert_eq!(trials.len(), 0);
+    clean(&copies, &mut trials, &limit(MAX_DELETION)).unwrap();
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
 }
 
 #[test]

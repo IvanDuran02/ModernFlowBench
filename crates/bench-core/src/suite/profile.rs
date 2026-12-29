@@ -2,6 +2,7 @@
 use super::{
     File, Refusal, Result,
     context::{AGENT_DIRS, Context, classify, private_key_header, sensitive_name},
+    markdown::only_text,
     records::Id,
     strict,
     tree::{Content, Tree, covers, valid_path, valid_rule},
@@ -141,9 +142,6 @@ impl Component {
     fn retained(&self, profile: Profile) -> bool {
         self.disposition(profile).0 == Disposition::Retained
     }
-    fn covers(&self, path: &str) -> bool {
-        self.paths.iter().any(|rule| covers(rule, path))
-    }
 }
 
 /// The kind of component that a file for the home directory belongs to. Only
@@ -216,9 +214,12 @@ impl Components {
                 }
                 // Settings, hooks and shell profiles could start programs.
                 let known = home_kind(path) == Some(component.kind);
-                let text = std::str::from_utf8(file.bytes()).is_ok_and(|t| !t.contains('\0'));
-                if !known || !text || file.exec() {
+                let text = std::str::from_utf8(file.bytes()).unwrap_or("\0");
+                if !known || text.contains('\0') || file.exec() {
                     return Err(refuse("home_file"));
+                }
+                if !only_text(text) {
+                    return Err(refuse("settings"));
                 }
                 if home.insert(path.clone(), (row, file)).is_some() {
                     return Err(refuse("claimed_twice"));
@@ -230,6 +231,17 @@ impl Components {
             .iter()
             .map(|(p, (_, f)): (&String, &(usize, File))| (p.clone(), f.clone()));
         Tree::new(files.collect())?;
+        for (path, row) in &owners {
+            let owner = &rows[*row];
+            let text = std::str::from_utf8(tree.files()[path].bytes()).unwrap_or("\0");
+            let loaded = owner.custom() && owner.state == State::Available;
+            if loaded && (text.contains('\0') || !only_text(text)) {
+                return Err(Refusal::Component(
+                    owner.component_id.to_string(),
+                    "settings",
+                ));
+            }
+        }
         // Someone has to decide about every file that an agent might load.
         for path in tree.files().keys() {
             let Some(context) = classify(path) else {
@@ -272,11 +284,11 @@ impl Components {
     pub(super) fn unknown(&self) -> Vec<String> {
         self.material(|state| state == State::Unknown)
     }
-    /// Whether some selected arm lacks this path or anything stored there.
-    pub(super) fn managed(&self, path: &str, profiles: &BTreeSet<Profile>) -> bool {
-        self.rows
-            .iter()
-            .any(|row| row.covers(path) && !profiles.iter().all(|p| row.retained(*p)))
+    /// Files and folders of the project that some selected arm lacks.
+    pub(super) fn managed(&self, profiles: &BTreeSet<Profile>) -> Vec<String> {
+        let missing = |row: &&Component| !profiles.iter().all(|p| row.retained(*p));
+        let rows = self.rows.iter().filter(missing);
+        rows.flat_map(|row| row.paths.clone()).collect()
     }
 
     pub(super) fn start(&self, tree: &Tree, profile: Profile) -> Result<Start> {

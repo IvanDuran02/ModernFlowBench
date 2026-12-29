@@ -1,0 +1,4 @@
+{"version":2,"session":"00000000000000000000000000000001","model":"example","prompt":"Return one line.\nStay offline."}
+{"version":2,"session":"00000000000000000000000000000001","infer":{"id":1,"input":"What is left?"}}
+{"version":2,"session":"00000000000000000000000000000001","output":{"id":1,"text":"Nothing."}}
+{"version":2,"session":"00000000000000000000000000000001","answer":"done"}

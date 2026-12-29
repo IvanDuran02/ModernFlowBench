@@ -9,6 +9,7 @@ mod records;
 pub mod render;
 mod store;
 pub mod suite;
+pub mod trial;
 
 use modernflowbench_core::{
     Outcome,

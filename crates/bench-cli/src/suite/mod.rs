@@ -2,7 +2,7 @@
 //! Library only: no command can run a suite or plan yet.
 use crate::broker::{
     self,
-    storage::{self, DirectoryLock, connect, is_at, schema},
+    storage::{self, DirectoryLock, connect, is_at},
 };
 use modernflowbench_core::suite::{
     Cases, Environment, Locked, MAX_BLOB, MAX_JSON, Objects, Refusal, Start, Suite, Tree,
@@ -87,6 +87,7 @@ impl From<broker::Error> for Error {
     fn from(error: broker::Error) -> Self {
         match error {
             broker::Error::Busy => Self::Busy,
+            broker::Error::Version => Self::Version,
             _ => Self::Storage,
         }
     }
@@ -200,28 +201,8 @@ impl Store {
         let copies = self.copies.get().ok_or(Error::Storage)?;
         let stayed = is_at(copies.folder(), &place);
         stayed.then_some(()).ok_or(Error::Storage)?;
-        let in_time = limit(MAX_DELETION);
         let mut trials = self.trials.borrow_mut();
-        // Someone may have moved one into another. That one can only be deleted
-        // after the one inside it, so repeat this until nothing changes.
-        loop {
-            let (before, mut stuck) = (trials.len(), None);
-            trials.retain(|trial| {
-                if Rc::strong_count(trial) > 1 {
-                    return true;
-                }
-                let failed = trial.delete(copies, &in_time).err();
-                let keep = failed.is_some();
-                stuck = failed.or(stuck.take());
-                keep
-            });
-            match stuck {
-                None => break,
-                Some(error) if trials.len() == before => return Err(error),
-                Some(_) => (),
-            }
-        }
-        recover(copies, &trials, &in_time)?;
+        clean(copies, &mut trials, &limit(MAX_DELETION))?;
         Ok(copies)
     }
     /// Another store may be at the old path by now, so nothing works until this
@@ -234,14 +215,7 @@ impl Store {
     /// show what was there before someone replaced or restored the file.
     fn database(&self) -> Result<Connection> {
         self.stayed()?;
-        let db = connect(&self.dir.join(NAME))?;
-        let reference = Connection::open_in_memory()?;
-        reference.execute_batch(V1)?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version != 1 || schema(&db)? != schema(&reference)? {
-            return Err(Error::Version);
-        }
-        Ok(db)
+        Ok(storage::database(&self.dir.join(NAME), V1)?)
     }
 
     pub fn save_suite(&mut self, suite: &Suite) -> Result<()> {
@@ -345,60 +319,86 @@ fn folder(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).create(path)
 }
 
+/// Delete everything that ended trials left. One that cannot be deleted does not
+/// stop the others. This fails and names the first of these, because it can be
+/// the one that took all the time.
+fn clean(
+    copies: &DirectoryLock,
+    trials: &mut Vec<Rc<Trial>>,
+    in_time: &impl Fn() -> io::Result<()>,
+) -> Result<()> {
+    // Someone may have moved one into another. That one can only be deleted
+    // after the one inside it, so repeat this until nothing changes.
+    loop {
+        let (before, mut stuck) = (trials.len(), None);
+        trials.retain(|trial| {
+            if Rc::strong_count(trial) > 1 {
+                return true;
+            }
+            let failed = trial.delete(copies, in_time).err();
+            let keep = failed.is_some();
+            stuck = stuck.take().or(failed);
+            keep
+        });
+        let failed = recover(copies, trials, in_time).err();
+        match stuck.or(failed) {
+            None => return Ok(()),
+            Some(error) if trials.len() == before || in_time().is_err() => return Err(error),
+            Some(_) => (),
+        }
+    }
+}
+
 /// Delete the trials that a crash left. Anything else stays as it is, such as a
-/// store that someone moved in here. This fails and names one of these. It skips
-/// the trials in `known`.
+/// store that someone moved in here. This fails and names the first of these.
+/// It skips the trials in `known`.
 fn recover(
     copies: &DirectoryLock,
     known: &[Rc<Trial>],
     in_time: &impl Fn() -> io::Result<()>,
 ) -> Result<()> {
-    let place = real(copies);
-    loop {
-        let (mut other, mut deleted) = (None, false);
-        for name in names(copies.folder(), in_time)? {
-            let name = name.map_err(|_| Error::Leftovers(place.clone()))?;
-            let path = copies.path().join(OsStr::from_bytes(name.to_bytes()));
-            if known.iter().any(|t| is_at(t.folder.folder(), &path)) {
-                continue;
-            }
-            if discard(copies, &name, in_time)? {
-                deleted = true;
-            } else {
-                other = Some(place.join(OsStr::from_bytes(name.to_bytes())));
-            }
+    let (place, mut stuck) = (real(copies), None);
+    for name in names(copies.folder(), in_time)? {
+        let Ok(name) = name else {
+            // Nobody can tell what else is in there.
+            stuck.get_or_insert(place);
+            break;
+        };
+        let path = copies.path().join(OsStr::from_bytes(name.to_bytes()));
+        if known.iter().any(|t| is_at(t.folder.folder(), &path)) {
+            continue;
         }
-        if !deleted {
-            return other.map_or(Ok(()), |other| Err(Error::Leftovers(other)));
+        if !discard(copies, &name, in_time) {
+            stuck.get_or_insert_with(|| place.join(OsStr::from_bytes(name.to_bytes())));
         }
     }
+    stuck.map_or(Ok(()), |stuck| Err(Error::Leftovers(stuck)))
 }
 
 /// Delete a folder if it belongs to a trial that ended, or if it is empty. A
 /// crash leaves an empty one before a trial has its mark, or after it has lost
-/// it again. Returns false for anything else, which stays as it is.
-fn discard(
-    copies: &DirectoryLock,
-    name: &CStr,
-    in_time: &impl Fn() -> io::Result<()>,
-) -> Result<bool> {
+/// it again. Returns false for anything else, which stays as it is, and for a
+/// trial that cannot be deleted.
+fn discard(copies: &DirectoryLock, name: &CStr, in_time: &impl Fn() -> io::Result<()>) -> bool {
     let path = copies.path().join(OsStr::from_bytes(name.to_bytes()));
-    let old = fs::symlink_metadata(path)?.permissions();
-    let Some(folder) = unlock(copies.folder(), name).ok().flatten() else {
-        return Ok(false);
+    let Ok(old) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(Some(folder)) = unlock(copies.folder(), name) else {
+        return false;
     };
     let mark = folder.path().join(OsStr::from_bytes(TRIAL.to_bytes()));
     if fs::symlink_metadata(mark).is_ok_and(|mark| mark.is_file()) {
         let name = name.to_owned();
-        Trial { name, folder }.delete(copies, in_time)?;
-        return Ok(true);
+        return Trial { name, folder }.delete(copies, in_time).is_ok();
     }
     // This keeps a folder with anything in it.
     let empty = unlinkat(copies.folder(), name, AtFlags::REMOVEDIR).is_ok();
     if !empty {
-        folder.folder().set_permissions(old)?;
+        // It is reported in any case.
+        let _ = folder.folder().set_permissions(old.permissions());
     }
-    Ok(empty)
+    empty
 }
 
 /// Where a folder is now, in a form that people can use.
@@ -538,7 +538,7 @@ fn marked(folder: &File) -> io::Result<bool> {
 }
 
 /// Tree paths cannot leave `root`, and `create_new` never follows a link.
-fn write(root: &Path, tree: &Tree) -> io::Result<()> {
+pub(crate) fn write(root: &Path, tree: &Tree) -> io::Result<()> {
     let mut folders = DirBuilder::new();
     folders.mode(0o700).recursive(true).create(root)?;
     for (path, file) in tree.files() {
@@ -635,4 +635,4 @@ impl Drop for TrialFiles<'_> {
 #[cfg(test)]
 mod lab;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

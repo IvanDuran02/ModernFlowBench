@@ -155,6 +155,15 @@ pub struct Lease {
     id: Id,
     terms: Terms,
 }
+impl Lease {
+    /// What was approved. It says nothing about whether the lease is active.
+    pub fn scope(&self) -> Scope {
+        self.terms.scope
+    }
+    pub(crate) fn terms(&self) -> Terms {
+        self.terms
+    }
+}
 
 /// Trusted synthetic provider outcomes. Only the trusted simulator can
 /// supply evidence. The worker channel has no receipt or auth operation.
@@ -378,20 +387,58 @@ impl Broker {
     /// For the controller that exclusively holds the lease. Login changes
     /// revoke all leases even when no further inference request is made.
     pub(crate) fn validate_lease(&self, lease: &Lease) -> Result<()> {
+        self.valid_lease(lease, 1).map(drop)
+    }
+    /// The same for a controller that has not used the lease yet. Each of its
+    /// requests may use up to `cap`.
+    pub(crate) fn validate_new_lease(&self, lease: &Lease, cap: i64, through: i64) -> Result<()> {
+        let s = self.valid_lease(lease, cap)?;
+        if lease.terms.deadline_boot_ms < through
+            || s.session.ok_or(Error::Denied)?.expires_boot_ms < through
+        {
+            return Err(Error::Expired);
+        }
+        s.store.unused(lease)
+    }
+    fn valid_lease(&self, lease: &Lease, cap: i64) -> Result<MutexGuard<'_, State>> {
         let s = self.state()?;
         if Some(lease.login) != s.login {
             return Err(Error::Revoked);
         }
-        s.check(lease.terms, 1)?;
-        s.store.validate_lease(lease, s.now())
+        s.check(lease.terms, cap)?;
+        s.store.validate_lease(lease, s.now())?;
+        Ok(s)
     }
 
+    /// Check continued consent between calls. A temporary throttle on new
+    /// requests does not revoke an existing approval.
+    pub(crate) fn validate_active(&self, lease: &Lease, cap: i64) -> Result<()> {
+        let s = self.state()?;
+        if Some(lease.login) != s.login {
+            return Err(Error::Revoked);
+        }
+        s.check(lease.terms, cap)?;
+        s.store.validate_active(lease, s.now())
+    }
+
+    /// Fails if this broker has never issued the lease.
     pub fn revoke(&self, lease: &Lease) -> Result<()> {
         self.state()?.store.revoke(Some(lease.id))
     }
     /// The only send path. Commit the full intent before the fake service
     /// observes a request. Never retry the send from a receipt or on resume.
     pub fn infer(&self, lease: &Lease, request: Request, response: Simulated) -> Result<Charge> {
+        self.infer_while(lease, request, response, &|| true)
+    }
+    /// The same for a controller with limits of its own. They are checked after
+    /// everything that can take time, right before the request is sent.
+    pub(crate) fn infer_while(
+        &self,
+        lease: &Lease,
+        request: Request,
+        response: Simulated,
+        allowed: &dyn Fn() -> bool,
+    ) -> Result<Charge> {
         let mut s = self.state()?;
         if Some(lease.login) != s.login {
             return Err(Error::Revoked);
@@ -407,7 +454,8 @@ impl Broker {
         if let Some(now) = s.after_commit.take() {
             s.time = Some(now);
         }
-        if let Err(error) = s.check(lease.terms, request.request_cap) {
+        let valid = s.check(lease.terms, request.request_cap);
+        if let Err(error) = valid.and_then(|()| allowed().then_some(()).ok_or(Error::Expired)) {
             s.store.record(Receipt {
                 operation: op,
                 route: request.scope.route,

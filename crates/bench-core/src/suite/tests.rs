@@ -928,6 +928,31 @@ fn component_documents_cannot_hide_or_smuggle_files() {
         let expected = Refusal::Component("global_rules".into(), "home_file");
         assert_eq!(found, Some(expected), "{content}");
     }
+    // Instructions, skills and memory are text. Settings in them do not count.
+    let hook = "---\nname: a\nhooks: {}\n---\n";
+    for (id, path) in [
+        ("release_skill", ".codex/skills/release/SKILL.md"),
+        ("global_rules", ".codex/AGENTS.md"),
+        ("project_memory", ".codex/memories/parcel.md"),
+    ] {
+        let found = refused(&|f| f.component(id)["files"][path] = text(hook));
+        assert_eq!(found, Some(Refusal::Component(id.into(), "settings")));
+    }
+    let skill = |f: &mut Fixture| {
+        f.0["project"][".agents/skills/rates/SKILL.md"] = json!(hook);
+    };
+    let settings = Refusal::Component("rates_skill".into(), "settings");
+    assert_eq!(refused(&skill), Some(settings.clone()));
+    let binary = refused(&|f| f.0["project"][".agents/skills/rates/SKILL.md"] = json!("a\0b"));
+    assert_eq!(binary, Some(settings));
+    // No arm gets a blocked one, and documentation starts nothing.
+    let blocked = refused(&|f| {
+        skill(f);
+        f.component("rates_skill")["state"] = json!("blocked_host");
+    });
+    assert_eq!(blocked, None);
+    let document = refused(&|f| f.0["project"]["docs/pricing.md"] = json!(hook));
+    assert_eq!(document, None);
     // Paths are checked even when no selected arm has a home folder.
     let mut two = request();
     two.portable = false;
@@ -955,6 +980,12 @@ fn component_documents_cannot_hide_or_smuggle_files() {
         f.component("project_memory")["files"][path] = text(marker.as_str().unwrap());
     });
     assert_eq!(found, Some(Refusal::Leak(path.into())));
+
+    // The worker gets the name of the model as well.
+    let mut named = request();
+    named.expected.model_id = Some(marker.as_str().unwrap().to_owned().try_into().unwrap());
+    let found = propose(&Fixture::load(), named).err();
+    assert_eq!(found, Some(Refusal::Leak("expected.model_id".into())));
 }
 
 #[test]

@@ -41,7 +41,9 @@ The fixed worker invocation is `/adapter` with one argument `--mfb-v1`, working 
 | `prompt` | Request, UTF-8 text | Synthetic task only |
 | `answer` | Reply, UTF-8 text | Untrusted candidate, never an instruction or receipt |
 
-The executable protocol is independent of frozen v1.0 reports. The schema checks decoded objects. Rust additionally enforces framing, integer representation, duplicate keys, direction and session binding. The comparison clock stops accepting evidence after 30 seconds or the broker deadline, whichever comes first. The API yields a launch description once. It has no arbitrary process runner. The test executes only a checked-in Python double with isolated settings and an empty environment apart from its fresh home. It checks that a planted memory marker never reaches the next process. M2.4 must enforce time, resource, output and process-tree limits during execution before any untrusted worker can run.
+The executable protocol is independent of frozen v1.0 reports. The schema checks decoded objects. Rust additionally enforces framing, integer representation, duplicate keys, direction and session binding. The comparison clock stops accepting evidence after 30 seconds or the broker deadline, whichever comes first. The API yields a launch description once. It has no arbitrary process runner. The test executes only a checked-in Python double with isolated settings and an empty environment apart from its fresh home. It checks that a planted memory marker never reaches the next process. The [sandbox for trials](trials.md) enforces time, resource, output and process limits for version 2. No adapter uses it yet.
+
+[Version 2](trials.md#private-executable-protocol-v2) is a conversation with a confined worker. It does not change version 1.
 
 ## Codex evidence and tests
 

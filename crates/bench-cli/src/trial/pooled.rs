@@ -190,15 +190,55 @@ impl Host for Pooled {
         let (owner, id) = (&slot.owner, slot.attempt);
         let pin = fresh(|| owner.stage_input(id, &id.0))?;
         fresh(|| owner.prepare(id, &slot.group))?;
-        let room = Systemd::launch(spec, Some((pin, &slot.group)))?;
-        fresh(|| owner.start(id))?;
+        let (room, worker, bytes) = Systemd::launch(spec, Some((pin, &slot.group)))?;
+        start(owner, id, spec, worker, bytes)?;
         Ok(room)
     }
+}
+
+fn start(owner: &Controller, id: Id, spec: &Spec<'_>, worker: File, bytes: u64) -> Result<()> {
+    // Bubblewrap has copied the worker with --ro-bind-data. The waiting
+    // shell still has the original memfd open on descriptor 4.
+    worker.set_len(0)?;
+    fresh(|| owner.record_files(id, bytes, spec.memory))?;
+    fresh(|| owner.start(id))?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pooled_start_frees_the_worker_copy_and_respects_the_group_limit() {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use std::os::unix::fs::MetadataExt;
+        let (dir, owner, id) = admission::tests::waiting_trial();
+        let plan = modernflowbench_core::suite::fixture::locked();
+        let spec = Spec {
+            name: "one",
+            worker: b"adapter",
+            start: plan.start(&plan.schedule()[0].arm_id).unwrap(),
+            limits: &super::super::tests::setup().limits,
+            memory: 60,
+            seconds: 10,
+        };
+        let mut worker = File::from(memfd_create("worker", MemfdFlags::CLOEXEC).unwrap());
+        worker.write_all(spec.worker).unwrap();
+        let shell = worker.try_clone().unwrap();
+        assert!(shell.metadata().unwrap().blocks() > 0);
+        start(&owner, id, &spec, worker, 45).unwrap();
+        assert_eq!(shell.metadata().unwrap().blocks(), 0);
+        let db = crate::broker::storage::connect(&dir.0.join("pool.sqlite3")).unwrap();
+        let credit: u64 = db
+            .query_row(
+                "SELECT bytes FROM initial_files JOIN ready USING(attempt) WHERE attempt=?",
+                [id.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(credit, 40);
+    }
 
     #[test]
     fn claims_cover_all_trial_limits() {

@@ -250,14 +250,28 @@ mod tests {
 
     #[test]
     fn the_provider_heartbeat_records_a_gap() {
+        use crate::{broker::CallMonitor, trial::Talk};
+        use std::{os::unix::net::UnixStream, sync::atomic::AtomicBool};
+
         // Simulate a process stop immediately before the first heartbeat.
         let mut start = Reading::now();
         let gap = ABSENT_MS * NS_PER_MS;
         start.boot -= gap;
         start.before -= gap;
         start.after -= gap;
-        let watch = Watch::new(start);
-        watch.during(|| {
+        let talk = Talk {
+            pool: None,
+            db: &rusqlite::Connection::open_in_memory().unwrap(),
+            plan: &modernflowbench_core::suite::fixture::locked(),
+            stream: &UnixStream::pair().unwrap().0,
+            session: "session",
+            received: Vec::new(),
+            deadline: i64::MAX,
+            cancel: &AtomicBool::new(false),
+            watch: Watch::new(start),
+        };
+        let watch = &talk.watch;
+        talk.during_reply(|| {
             // If the provider finishes first, the coordinator can observe
             // the gap itself and hide a heartbeat that lost the pause.
             let until = Instant::now() + Duration::from_secs(5);

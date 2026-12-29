@@ -297,7 +297,7 @@ impl Host for Systemd {
     }
 
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
-        Self::launch(spec, None)
+        Self::launch(spec, None).map(|(room, _, _)| room)
     }
 
     fn clear(&self, name: &str) -> Result<Proof> {
@@ -338,7 +338,10 @@ pub(super) fn pinned_start() -> String {
 }
 
 impl Systemd {
-    pub(super) fn launch(spec: &Spec<'_>, pin: Option<(File, &str)>) -> Result<Box<dyn Room>> {
+    pub(super) fn launch(
+        spec: &Spec<'_>,
+        pin: Option<(File, &str)>,
+    ) -> Result<(Box<dyn Room>, File, u64)> {
         let mut worker =
             File::from(memfd_create("worker", MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?);
         worker.write_all(spec.worker)?;
@@ -374,16 +377,39 @@ impl Systemd {
             .stderr(Stdio::from(OwnedFd::from(report)))
             .spawn();
         let client = Client(client.map_err(|_| Error::Sandbox("needs systemd"))?);
-        let (group, project) = enter(spec, &stream, &status, pin.map(|(_, group)| group))?;
-        Ok(Box::new(Unit {
+        let expected = pin.map(|(_, group)| group);
+        let (group, project, allocated) = enter(spec, &stream, &status, expected)?;
+        let room = Box::new(Unit {
             name: spec.name.to_owned(),
             stream,
             group,
             project: Some(project),
             client,
             status,
-        }))
+        });
+        Ok((room, worker, allocated))
     }
+}
+
+/// Measure the blocks consumed by a completed write while the worker waits.
+/// Both mounts are private, so no other writer can use their free space.
+fn written(before: u64, after: &rustix::fs::StatVfs) -> Result<u64> {
+    before
+        .checked_sub(after.f_bfree)
+        .and_then(|blocks| blocks.checked_mul(after.f_frsize))
+        .ok_or(Error::Space)
+}
+
+#[test]
+fn initial_pages_are_measured_in_whole_blocks() {
+    let mut stat = rustix::fs::fstatvfs(File::open("/").unwrap()).unwrap();
+    stat.f_frsize = 4096;
+    stat.f_blocks = 100;
+    stat.f_bfree = 70;
+    assert_eq!(written(71, &stat), Ok(4096));
+    assert_eq!(written(70, &stat), Ok(0));
+    assert_eq!(written(69, &stat), Err(Error::Space));
+    assert_eq!(written(u64::MAX, &stat), Err(Error::Space));
 }
 
 /// Wait until the sandbox is ready, then give it its files.
@@ -392,7 +418,7 @@ fn enter(
     stream: &UnixStream,
     status: &UnixStream,
     expected: Option<&str>,
-) -> Result<(Group, File)> {
+) -> Result<(Group, File, u64)> {
     let end = Instant::now() + PATIENCE;
     let report = line(status, end).ok_or(Error::Sandbox("did not start"))?;
     let report: serde_json::Value =
@@ -426,10 +452,18 @@ fn enter(
     {
         return Err(Error::Sandbox("is not the one that started"));
     }
+    let mut bytes = 0u64;
     for (folder, files) in [(&project, &spec.start.source), (&home, &spec.start.home)] {
+        let stat = || rustix::fs::fstatvfs(folder).map_err(std::io::Error::from);
+        let before = expected.map(|_| stat()).transpose()?;
         write(&path(folder), files).map_err(|_| Error::Sandbox("did not take the files"))?;
+        if let Some(before) = before {
+            bytes = bytes
+                .checked_add(written(before.f_bfree, &stat()?)?)
+                .ok_or(Error::Space)?;
+        }
     }
-    Ok((opened, project))
+    Ok((opened, project, bytes))
 }
 
 /// One short line, read byte by byte so that nothing after it gets lost.
@@ -447,26 +481,59 @@ fn line(mut stream: &UnixStream, end: Instant) -> Option<Vec<u8>> {
     None
 }
 
+// The shell may move the inherited lock to a different descriptor while
+// waiting for the sandbox. Handles can disappear during the scan.
+fn holds_pin(handles: &Path, dev: u64, ino: u64) -> bool {
+    fs::read_dir(handles).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| fs::metadata(entry.path()).is_ok_and(|m| (m.dev(), m.ino()) == (dev, ino)))
+    })
+}
+
+#[test]
+fn recovery_recognizes_a_pin_moved_by_the_shell() {
+    use std::os::unix::fs::symlink;
+    let dir = crate::broker::tests::Scratch::new();
+    let handles = dir.0.join("fd");
+    fs::create_dir(&handles).unwrap();
+    let lock = dir.0.join("pin");
+    let m = File::create(&lock).unwrap().metadata().unwrap();
+    symlink(dir.0.join("gone"), handles.join("3")).unwrap();
+    File::create(handles.join("5")).unwrap();
+    assert!(!holds_pin(&handles, m.dev(), m.ino()));
+    for fd in ["10", "41"] {
+        symlink(&lock, handles.join(fd)).unwrap();
+        assert!(holds_pin(&handles, m.dev(), m.ino()));
+        assert!(!holds_pin(&handles, m.dev() ^ 1, m.ino()));
+        fs::remove_file(handles.join(fd)).unwrap();
+    }
+}
+
 /// The manager may already have reused a unit name. Pin the group before
 /// checking for the private staging handle in its trusted waiting shell.
 pub(super) fn clear_pinned(path: &str, pin: &File) -> Result<Proof> {
+    clear_pinned_at(Path::new("/"), path, pin)
+}
+
+fn clear_pinned_at(root: &Path, path: &str, pin: &File) -> Result<Proof> {
     let m = pin.metadata()?;
     let (dev, ino) = (m.dev(), m.ino());
     let end = Instant::now() + Duration::from_secs(3);
-    let folder = Path::new("/sys/fs/cgroup").join(&path[1..]);
+    let folder = root.join("sys/fs/cgroup").join(&path[1..]);
     while Instant::now() < end {
         if !folder.try_exists()? {
             return Ok(Proof::Absent);
         }
-        if let Ok(group) = Group::open(path) {
+        if let Ok(group) = Group::open_in(&folder) {
             if group.empty(Instant::now(), None) {
                 return Ok(Proof::Absent);
             }
             if let Ok(pids) = fs::read_to_string(folder.join("cgroup.procs")) {
                 for pid in pids.lines().filter_map(|p| p.parse::<u32>().ok()) {
-                    let pin = fs::metadata(format!("/proc/{pid}/fd/5"));
-                    if pin.is_ok_and(|m| (m.dev(), m.ino()) == (dev, ino))
-                        && fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                    let process = root.join(format!("proc/{pid}"));
+                    if holds_pin(&process.join("fd"), dev, ino)
+                        && fs::read_to_string(process.join("cgroup"))
                             .is_ok_and(|s| s.trim_end() == format!("0::{path}"))
                         && group.end(end, None)
                     {
@@ -480,6 +547,38 @@ pub(super) fn clear_pinned(path: &str, pin: &File) -> Result<Proof> {
     Err(Error::Stuck(path.into()))
 }
 
+#[test]
+fn recovery_empties_a_group_with_the_pin_on_descriptor_ten() {
+    let dir = crate::broker::tests::Scratch::new();
+    let folder = dir.0.join("sys/fs/cgroup/jobs/one");
+    let process = dir.0.join("proc/42");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(process.join("fd")).unwrap();
+    fs::write(process.join("cgroup"), "0::/jobs/one\n").unwrap();
+    File::create(process.join("fd/5")).unwrap();
+    let pin = File::create(process.join("fd/10")).unwrap();
+    fs::write(folder.join("cgroup.procs"), "42\n").unwrap();
+    File::create(folder.join("memory.events")).unwrap();
+    let kill = folder.join("cgroup.kill");
+    File::create(&kill).unwrap();
+    let events = folder.join("cgroup.events");
+    fs::write(&events, "populated 1\n").unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let end = Instant::now() + Duration::from_secs(3);
+            while fs::read(&kill).unwrap() != b"1" {
+                assert!(Instant::now() < end, "group was never stopped");
+                sleep(TICK);
+            }
+            fs::write(&events, "populated 0\n").unwrap();
+        });
+        assert_eq!(
+            clear_pinned_at(&dir.0, "/jobs/one", &pin),
+            Ok(Proof::Emptied)
+        );
+    });
+}
+
 /// The control group of a service. No process can leave it.
 struct Group {
     kill: File,
@@ -490,6 +589,9 @@ struct Group {
 impl Group {
     fn open(path: &str) -> std::io::Result<Self> {
         let folder = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+        Self::open_in(&folder)
+    }
+    fn open_in(folder: &Path) -> std::io::Result<Self> {
         let mut writable = OpenOptions::new();
         Ok(Self {
             kill: writable.write(true).open(folder.join("cgroup.kill"))?,

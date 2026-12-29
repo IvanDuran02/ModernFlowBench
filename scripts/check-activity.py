@@ -110,10 +110,12 @@ def summary(doc):
             return "observed", observed["value"]
         return "reported", claimed
 
-    def unchanged(start, before, end, after):
+    def unchanged(start, before, end, after, *, during_check=False):
         a, left = state(start, before)
         b, right = state(end, after)
         assert a == b and None not in (left, right), "the examples require comparable states"
+        if not during_check:
+            return left == right
         values = {"reported": set(), "observed": set()}
         values[a].update([left, right])
         for ms, reading in observations.items():
@@ -130,8 +132,9 @@ def summary(doc):
         concurrent = any(other is not check and (other["start_ms"] == check["start_ms"] or
                          other["start_ms"] < check["end_ms"] and other["end_ms"] > check["start_ms"])
                          for other in commands)
-        return concurrent and not unchanged(check["start_ms"], check["start_state"],
-                                            check["end_ms"], check["end_state"])
+        sampled = any(check["start_ms"] < ms < check["end_ms"] for ms in observations)
+        return (concurrent or sampled) and not unchanged(
+            check["start_ms"], check["start_state"], check["end_ms"], check["end_state"], during_check=True)
 
     def latest(rows):
         end = max(c["end_ms"] for c in rows)

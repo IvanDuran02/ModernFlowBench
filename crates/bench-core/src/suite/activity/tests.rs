@@ -445,7 +445,7 @@ fn matching_endpoints_cannot_hide_a_reverted_edit() {
 
     let mut case = examples().remove(12);
     case["report"]["commands"][0]["end_ms"] = json!(10);
-    assert_eq!(measures(&case)["final_version"]["value"], "changed");
+    assert_eq!(measures(&case)["final_version"]["value"], "passed");
     let mut rerun = case["report"]["commands"][0].clone();
     rerun["start_ms"] = json!(50);
     rerun["end_ms"] = json!(60);
@@ -453,18 +453,21 @@ fn matching_endpoints_cannot_hide_a_reverted_edit() {
         .as_array_mut()
         .unwrap()
         .push(rerun);
-    assert_eq!(measures(&case)["repeats"]["value"]["count"], 0);
-    assert_eq!(measures(&case)["final_version"]["value"], "passed");
-    // A later observation does not describe the gap between these two checks.
-    case["report"]["commands"]
-        .as_array_mut()
-        .unwrap()
-        .drain(1..3);
-    case["observed"]["value"]["file_states"] = json!([
-        [10,{"value":1,"reason":null}], [50,{"value":1,"reason":null}],
-        [55,{"value":2,"reason":null}]
-    ]);
     assert_eq!(measures(&case)["repeats"]["value"]["count"], 1);
+    assert_eq!(measures(&case)["final_version"]["value"], "passed");
+
+    // Only samples strictly inside the check can show an intervening change.
+    let mut bounded = examples().remove(12);
+    bounded["report"]["commands"][0]["start_ms"] = json!(10);
+    bounded["report"]["commands"][0]["end_ms"] = json!(50);
+    bounded["report"]["commands"][1]["end_state"] = json!(1);
+    bounded["report"]["commands"][2]["start_state"] = json!(1);
+    bounded["observed"]["value"]["file_states"] = json!([
+        [5,{"value":2,"reason":null}], [10,{"value":1,"reason":null}],
+        [50,{"value":1,"reason":null}], [55,{"value":2,"reason":null}],
+        [60,{"value":1,"reason":null}]
+    ]);
+    assert_eq!(measures(&bounded)["final_version"]["value"], "passed");
 }
 
 #[test]

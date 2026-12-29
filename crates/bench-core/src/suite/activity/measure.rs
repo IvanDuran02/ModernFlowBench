@@ -85,6 +85,11 @@ fn first_check(commands: &[Command]) -> Evidence<u64> {
     first.map(|c| c.start_ms).ok_or(Reason::NeverChecked)
 }
 
+enum Comparison {
+    Endpoints,
+    DuringCheck,
+}
+
 struct FileStates<'a> {
     seen: &'a Observed,
     // Boundary samples in time order. The flag identifies coordinator readings.
@@ -113,7 +118,12 @@ impl<'a> FileStates<'a> {
 
     /// State numbers have separate namespaces. An observation supersedes
     /// a claim at the same boundary, even when that leaves no common source.
-    fn unchanged(&self, a: (u64, Option<u64>), b: (u64, Option<u64>)) -> Evidence<bool> {
+    fn unchanged(
+        &self,
+        a: (u64, Option<u64>),
+        b: (u64, Option<u64>),
+        comparison: Comparison,
+    ) -> Evidence<bool> {
         let state = |(at, reported): (u64, Option<u64>)| match self
             .seen
             .file_states
@@ -127,8 +137,8 @@ impl<'a> FileStates<'a> {
         if source != other {
             return Err(Reason::DifferentSources);
         }
-        if left != right {
-            return Ok(false);
+        if matches!(comparison, Comparison::Endpoints) || left != right {
+            return Ok(left == right);
         }
         // Equal endpoints can hide an edit that was reverted. Look for a
         // difference within either source, keeping their numbers separate.
@@ -166,11 +176,20 @@ impl<'a> FileStates<'a> {
             if cmd.group != Group::Checks {
                 continue;
             }
-            let coverage = if concurrent {
+            // A coordinator sample can show a temporary change even if
+            // the report lists no other command.
+            let states = &self.seen.file_states;
+            let next = states.partition_point(|s| s.0 <= cmd.start_ms);
+            let sampled = states.get(next).is_some_and(|s| s.0 < cmd.end_ms);
+            let coverage = if concurrent || sampled {
                 // The check itself could have produced the change, or an
                 // overlapping edit could have left the new version untested.
-                self.unchanged((cmd.start_ms, cmd.start_state), (cmd.end_ms, cmd.end_state))
-                    .and_then(|same| same.then_some(()).ok_or(Reason::ConcurrentChange))
+                self.unchanged(
+                    (cmd.start_ms, cmd.start_state),
+                    (cmd.end_ms, cmd.end_state),
+                    Comparison::DuringCheck,
+                )
+                .and_then(|same| same.then_some(()).ok_or(Reason::ConcurrentChange))
             } else {
                 Ok(())
             };
@@ -216,6 +235,7 @@ impl<'a> FileStates<'a> {
         if self.unchanged(
             (check.end_ms, check.end_state),
             (self.seen.duration_ms, last),
+            Comparison::Endpoints,
         )? {
             Ok(result)
         } else {
@@ -263,6 +283,7 @@ impl<'a> FileStates<'a> {
             if self.unchanged(
                 (prior.end_ms, prior.end_state),
                 (current.start_ms, current.start_state),
+                Comparison::Endpoints,
             )? {
                 run.coverage?;
                 repeats.push(current);

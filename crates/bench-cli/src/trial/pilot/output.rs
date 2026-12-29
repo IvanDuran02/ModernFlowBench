@@ -149,9 +149,40 @@ fn build_output_does_not_change_a_verified_grade() {
         if matches!(case, "source link" | "source size") {
             assert_eq!(report.end, End::Unusable);
             assert!(trial.capture().is_none());
+            assert!(report.omitted.is_none());
+            assert_eq!(report.omitted_reason(), Some("no_capture"));
             continue;
         }
         assert_eq!(report.end, End::Collected, "{case}: {report:?}");
+        assert_eq!(report.omitted_reason(), None);
+        let omitted = report.omitted.unwrap();
+        let counts = (omitted.files, omitted.bytes);
+        match case {
+            "clean" | "source count" => assert_eq!(counts, (0, 0)),
+            "binary" => assert!(counts.0 == 1 && counts.1 > 0),
+            "link" | "nested link" | "test link" | "tracked link" => assert_eq!(counts, (1, 11)),
+            "venv" | ".venv" => assert!(counts.0 > 1 && counts.1 > 3),
+            "nested cache" | "tracked cache" => assert_eq!(counts, (1, 9)),
+            "test cache" => assert!(counts.0 == 1 && counts.1 > 0),
+            "mypy" => assert_eq!(counts, (300, 300)),
+            "51000" => assert_eq!(counts, (51_000, 0)),
+            "linked original" | "linked edit" => {
+                let path = if case == "linked original" {
+                    "src/parcel.c"
+                } else {
+                    "src/rates.def"
+                };
+                assert_eq!(counts, (1, correct.files()[path].bytes().len() as u64));
+            }
+            "poison" => assert_eq!(counts, (1, 26)),
+            "7 MiB" => assert_eq!(counts, (1, 7 << 20)),
+            "9 MiB" => assert_eq!(counts, (1, 9 << 20)),
+            number => {
+                let n = number.parse::<u64>().unwrap();
+                assert_eq!(counts, (n, n));
+            }
+        }
+        eprintln!("{case}: {} files, {} bytes omitted", counts.0, counts.1);
         let patch = trial.edit().unwrap().patch();
         if case == "source count" {
             assert_eq!(patch.paths().count(), 301);

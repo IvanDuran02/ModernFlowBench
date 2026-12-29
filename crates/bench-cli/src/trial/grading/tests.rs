@@ -38,6 +38,7 @@ fn stored(plan: &Locked, n: u64) -> Scratch {
             exit_code: None,
             duration_ms: None,
             paused_ms: None,
+            omitted: (end == End::Collected).then(Default::default),
             oom_kills: None,
             operations: vec![],
             proof: Proof::Emptied,

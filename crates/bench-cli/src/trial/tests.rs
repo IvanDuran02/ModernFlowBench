@@ -295,6 +295,8 @@ fn capture_uses_the_plan_even_if_the_worker_rewrites_ignore_rules() {
             [".gitignore", "a/dist/tracked"]
         );
         assert!(trial.objects().iter().all(|(_, bytes)| bytes != b"poison"));
+        let omitted = trial.report().omitted.unwrap();
+        assert_eq!((omitted.files, omitted.bytes), (2, 10));
         let result = trial.result().unwrap().files();
         assert_eq!(result["a/dist/tracked"].bytes(), b"edited");
         assert!(!result.contains_key("b/dist/planted"));

@@ -18,6 +18,7 @@ fn report(cell: usize) -> Report {
         detail: None,
         duration_ms: Some(12),
         paused_ms: Some(0),
+        omitted: Some(Omitted::default()),
         operations: vec!["a".repeat(64).try_into().unwrap()],
         answer: Some("done".into()),
         exit_code: None,
@@ -50,7 +51,21 @@ fn original_plans_capture_all_files_and_reproduce_the_original_grade() {
     assert!(plan.generated_dirs().is_none());
     let run = Run::new(&plan, setup()).unwrap();
     let files = after(&plan, 0, &[("target/output", Some("kept"))]);
-    let trial = run.record(&plan, report(0), Some(&files)).unwrap();
+    let row = Report {
+        omitted: None,
+        ..report(0)
+    };
+    let trial = run.record(&plan, row, Some(&files)).unwrap();
+    let attempt = document(trial.objects(), trial.attempt());
+    let seen = document(trial.objects(), field(&attempt, "evidence_digest"));
+    assert!(seen.get("omitted").is_none());
+    assert_eq!(seen["omitted_reason"], "legacy_plan");
+    let reopened = run
+        .trial(&plan, trial.attempt(), trial.capture(), |id| {
+            Some(trial.objects().get(id)?.to_vec())
+        })
+        .unwrap();
+    assert_eq!(reopened.report().omitted_reason(), Some("legacy_plan"));
     assert!(
         trial
             .result()
@@ -59,23 +74,19 @@ fn original_plans_capture_all_files_and_reproduce_the_original_grade() {
             .contains_key("target/output")
     );
 
-    // These addresses are from the original lock_suite example at 695d02b.
+    // Addresses from lock_suite at 695d02b and fdf08b5. The latter had
+    // trial-2 with pause information but neither of the output fields.
     let fixture = Fixture::load();
     let first = fixture.trials(&plan, &run).unwrap().remove(0);
     let mut old = first.report().clone();
     old.paused_ms = None;
     let start = &plan.start("bare").unwrap().source;
     let left = first.edit().unwrap().patch().apply(start).unwrap();
-    let example = run
+    let original = run
         .derive(&plan, old, Some(&left), TrialFormat::Legacy)
         .unwrap();
-    let attempt = "c8219b72d8ac566be74b2390602e9722c2c10cb4bedfd2e877aac9c9b9b968ed";
-    let capture = "f8bfaa8f0e64929a3b073c6eb64b2c33c5f3ca79495a05fbe0c0541f3c18d553";
-    let id = "687b0e22db28c18d9f58dfc5e72f97f80890d3013ad6a22909b81a6b7da6f576";
-    let trial = run
-        .trial(&plan, attempt, Some(capture), |key| {
-            Some(example.objects().get(key)?.to_vec())
-        })
+    let early = run
+        .record_current(&plan, first.report().clone(), Some(&left), false)
         .unwrap();
     let stamp = Stamp {
         namespace: "c".repeat(32).try_into().unwrap(),
@@ -83,13 +94,130 @@ fn original_plans_capture_all_files_and_reproduce_the_original_grade() {
     };
     let mut driver = Parcel;
     let mut grader = Grader::check(&plan, &run, stamp, &mut driver).unwrap();
-    let grade = grader.grade(&trial).unwrap().unwrap();
-    assert_eq!(grade.digest(), id);
-    let again = Grade::reopen(&plan, &run, &trial, id, |key| {
-        Some(grade.objects().get(key)?.to_vec())
-    })
-    .unwrap();
-    assert_eq!(again.record()["outcome"]["status"], "pass");
+    for (example, attempt, capture, id) in [
+        (
+            original,
+            "c8219b72d8ac566be74b2390602e9722c2c10cb4bedfd2e877aac9c9b9b968ed",
+            "f8bfaa8f0e64929a3b073c6eb64b2c33c5f3ca79495a05fbe0c0541f3c18d553",
+            "687b0e22db28c18d9f58dfc5e72f97f80890d3013ad6a22909b81a6b7da6f576",
+        ),
+        (
+            early,
+            "473d72a99bee5f9bf3f948c2f8cc9e0170c1d24459b422460ca704ff0e1b4189",
+            "8f7d160365ef7c09f4a4e008713ef26d4aac1782f1d5c5a080a4376438361d01",
+            "8212a25aa7f4fcb563eccebe440834dc64772583930047f4e5876a4ae47d9282",
+        ),
+    ] {
+        let trial = run
+            .trial(&plan, attempt, Some(capture), |key| {
+                Some(example.objects().get(key)?.to_vec())
+            })
+            .unwrap();
+        assert_eq!(trial.report(), example.report());
+        assert_eq!(trial.report().omitted, None);
+        assert_eq!(trial.report().omitted_reason(), Some("legacy_plan"));
+        let grade = grader.grade(&trial).unwrap().unwrap();
+        assert_eq!(grade.digest(), id);
+        let again = Grade::reopen(&plan, &run, &trial, id, |key| {
+            Some(grade.objects().get(key)?.to_vec())
+        })
+        .unwrap();
+        assert_eq!(again.record()["outcome"]["status"], "pass");
+    }
+}
+
+#[test]
+fn a_missing_capture_explains_why_there_are_no_counts() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let row = Report {
+        end: End::Unusable,
+        omitted: None,
+        ..report(0)
+    };
+    let trial = run.record(&plan, row.clone(), None).unwrap();
+    let attempt = document(trial.objects(), trial.attempt());
+    let seen = document(trial.objects(), field(&attempt, "evidence_digest"));
+    assert_eq!(seen["omitted_reason"], "no_capture");
+    assert!(seen.get("omitted").is_none());
+    let reopen = |t: &Trial| {
+        run.trial(&plan, t.attempt(), None, |id| {
+            Some(t.objects().get(id)?.to_vec())
+        })
+    };
+    assert_eq!(
+        reopen(&trial).unwrap().report().omitted_reason(),
+        Some("no_capture")
+    );
+    // Missing both fields is only possible under a legacy plan.
+    let forged = run.record_current(&plan, row, None, false).unwrap();
+    assert_eq!(reopen(&forged).err(), Some(Refusal::Mismatch));
+}
+
+#[test]
+fn counts_belong_to_captures_with_a_policy() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let left = after(&plan, 0, &[]);
+    let wrong = Some(Refusal::Format("report"));
+    for omitted in [
+        None,
+        Some(Omitted { files: 0, bytes: 1 }),
+        Some(Omitted {
+            files: 1,
+            bytes: 1 << 53,
+        }),
+        Some(Omitted {
+            files: 100_001,
+            bytes: 0,
+        }),
+    ] {
+        let row = Report {
+            omitted,
+            ..report(0)
+        };
+        assert_eq!(run.record(&plan, row, Some(&left)).err(), wrong);
+    }
+    let row = Report {
+        end: End::Unusable,
+        ..report(0)
+    };
+    assert_eq!(run.record(&plan, row, None).err(), wrong);
+    let row = Report {
+        omitted: None,
+        paused_ms: None,
+        ..report(0)
+    };
+    assert_eq!(
+        run.derive(&plan, row, Some(&left), TrialFormat::Legacy)
+            .err(),
+        Some(Refusal::Format("trial"))
+    );
+    for omitted in [
+        Omitted::default(),
+        Omitted {
+            files: 10_001,
+            bytes: 9 << 20,
+        },
+    ] {
+        let row = Report {
+            omitted: Some(omitted),
+            ..report(0)
+        };
+        let trial = run.record(&plan, row, Some(&left)).unwrap();
+        let attempt = document(trial.objects(), trial.attempt());
+        let seen = document(trial.objects(), field(&attempt, "evidence_digest"));
+        assert_eq!(seen["omitted"], json!(omitted));
+        assert!(seen.get("omitted_reason").is_none());
+        let again = run
+            .trial(&plan, trial.attempt(), trial.capture(), |id| {
+                Some(trial.objects().get(id)?.to_vec())
+            })
+            .unwrap();
+        assert_eq!(again.report().omitted, Some(omitted));
+        assert_eq!(again.report().omitted_reason(), None);
+        assert!(again.edit().unwrap().patch().is_empty());
+    }
 }
 
 #[test]
@@ -398,12 +526,19 @@ fn an_end_has_to_fit_what_was_seen() {
         (End::NotStarted, "cancelled", &idle),
     ];
     let wrong = Some(Refusal::Format("report"));
-    let record = |end, report: &Report| run.record(&plan, with(&|r| r.end = end, report), None);
+    let record = |end, report: &Report| {
+        let row = Report {
+            end,
+            omitted: None,
+            ..report.clone()
+        };
+        run.record(&plan, row, None)
+    };
     for (end, phase, report) in ends {
         let trial = record(end, report).unwrap();
         assert_eq!(document(trial.objects(), trial.attempt())["phase"], phase);
         assert!(trial.capture().is_none() && trial.result().is_none());
-        let edited = with(&|r| r.end = end, report);
+        let edited = trial.report().clone();
         assert_eq!(run.record(&plan, edited, Some(&left)).err(), wrong);
     }
 
@@ -529,6 +664,7 @@ fn pauses_are_part_of_the_measured_duration() {
     }
     let mut lost = Report {
         end: End::Interrupted,
+        omitted: None,
         answer: None,
         duration_ms: None,
         paused_ms: None,
@@ -549,11 +685,12 @@ fn pauses_are_part_of_the_measured_duration() {
 
 #[test]
 fn original_trials_reopen_without_inventing_a_pause_measurement() {
-    let plan = locked();
+    let plan = crate::suite::plan::legacy_plan();
     let run = Run::new(&plan, setup()).unwrap();
     let left = after(&plan, 0, &[]);
     let old = Report {
         paused_ms: None,
+        omitted: None,
         ..report(0)
     };
     let trial = run
@@ -673,6 +810,20 @@ fn a_forged_conclusion_is_noticed() {
             Refusal::Format("trial"),
         ),
         (&|d| d["paused_ms"] = json!(13), Refusal::Format("report")),
+        (
+            &|d| d["omitted_reason"] = json!("legacy_plan"),
+            Refusal::Mismatch,
+        ),
+        (
+            &|d| {
+                d.as_object_mut().unwrap().remove("omitted");
+            },
+            Refusal::Format("report"),
+        ),
+        (
+            &|d| d["omitted"]["bytes"] = json!(1),
+            Refusal::Format("report"),
+        ),
         (&|d| d["paused_ms"] = json!(null), Refusal::Format("report")),
         (
             &|d| d["pause_reason"] = json!("not_applicable"),
@@ -693,6 +844,7 @@ fn a_forged_conclusion_is_noticed() {
     // Without a capture, only the attempt itself can show it.
     let late = Report {
         end: End::Timeout,
+        omitted: None,
         duration_ms: Some(1000 * plan.timeout_seconds()),
         answer: None,
         ..report(0)

@@ -18,7 +18,9 @@ M2 could not answer this. It recorded one duration per attempt and the order of 
 
 Activity never changes a grade. Strict success and the `paired-1` reducer stay as they are.
 
-**Fix [issue 17](https://github.com/IvanDuran02/ModernFlowBench/issues/17) first.** Today the files that a build or a test leaves behind can turn a correct change into a failure. The numbers would then say that testing does harm. Use the private `trial-2` value `paused_ms` for the Paused group. The watch will also need to supply intervals so that pauses take precedence over concurrent activity. An older trial has no pause measurement.
+New plans [reserve build folders](../suite.md#reserve-build-folders) so ordinary output in them cannot lower a grade ([#17](https://github.com/IvanDuran02/ModernFlowBench/issues/17)). The [trial record](../trials.md#what-counts-as-the-edit) gives the omitted file and byte counts. Neither count tells us how much time a worker spent checking the change.
+
+Use the private `trial-2` value `paused_ms` for the Paused group. The watch will also need to supply intervals so that pauses take precedence over concurrent activity. An older trial has no pause measurement.
 
 ## What to record
 

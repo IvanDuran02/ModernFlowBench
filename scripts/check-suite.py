@@ -311,12 +311,16 @@ def derive_run(fixture, plan, plan_objects, setup):
             pause_reason = "not_applicable" if row["end"] == "not_started" else "coordinator_lost"
         else:
             assert 0 <= row["paused_ms"] <= row["duration_ms"]
+        # The first worker left a four-byte object and an eleven-byte link.
+        lengths = [4, 11] if not trials else []
+        totals = dict(files=len(lengths), bytes=sum(lengths))
+        omitted = {"omitted": totals} if edit_digest else {"omitted_reason": "no_capture"}
         evidence = found.keep(dict(
             format="trial-2", setup_digest=root, attempt=row["attempt"], cell=record["schedule"].index(cell),
             end=row["end"], detail=row["detail"], duration_ms=row["duration_ms"], operations=row["operations"],
             paused_ms=row["paused_ms"], pause_reason=pause_reason,
             answer_digest=answer, edit_digest=edit_digest, exit_code=row["exit_code"], oom_kills=row["oom_kills"],
-            proof="emptied",
+            proof="emptied", **omitted,
             **{field: expected[field] for field in ("protected", "managed", "marked")}))
         names = dict(run_id=run, attempt_id=f"attempt_{row['attempt']}", lease_id=f"lease_{row['attempt']}")
         duration = dict(value=row["duration_ms"], reason=None)
@@ -517,7 +521,11 @@ assert bundle == run
 
 # Every private format has an example. These changes make each one invalid.
 samples["trial-1"] = dict(samples["trial-2"], format="trial-1")
-del samples["trial-1"]["paused_ms"], samples["trial-1"]["pause_reason"]
+del samples["trial-1"]["paused_ms"], samples["trial-1"]["pause_reason"], samples["trial-1"]["omitted"]
+early = dict(samples["trial-2"])
+del early["omitted"]
+private.validate(early)
+private.validate(dict(early, omitted_reason="legacy_plan"))
 private.validate(samples["trial-1"])
 samples["isolated-grade-evidence-1"] = dict(samples["grade-evidence-1"], format="isolated-grade-evidence-1")
 samples["verifier-1"] = dict(format="verifier-1", recipe="rewards", script_digest=sha("script"),
@@ -595,6 +603,8 @@ invalid = {
         lambda d: d["setup"].pop("worker_digest"), lambda d: d["setup"]["limits"].update(tasks=0),
         lambda d: d["setup"]["limits"].pop("memory_bytes"), lambda d: d["setup"]["stamp"].update(namespace="d")],
     "trial-1": [
+        lambda d: d.update(omitted_reason="legacy_plan"),
+        lambda d: d.update(omitted=dict(files=0, bytes=0)),
         lambda d: d.update(paused_ms=0), lambda d: d.update(pause_reason=None),
         lambda d: d.update(end="passed"), lambda d: d.update(end="timeout"), lambda d: d.update(edit_digest=None),
         lambda d: d.update(answer_digest=None), lambda d: d.update(proof="assumed"), lambda d: d.update(cell=-1),
@@ -615,11 +625,21 @@ invalid = {
             dict(end="cancelled", answer_digest="0" * 64), dict(end="interrupted", duration_ms=None),
             dict(end="not_started"), dict(end="not_started", duration_ms=None, oom_kills=None)])],
     "trial-2": [
+        lambda d: d.update(omitted_reason="legacy_plan"),
+        lambda d: (d.pop("omitted"), d.update(omitted_reason="no_capture")),
+        lambda d: (d.pop("omitted"), d.update(omitted_reason="unavailable")),
+        lambda d: (d.pop("omitted"), d.update(**empty, end="interrupted", omitted_reason="legacy_plan")),
+        lambda d: d.update(omitted=None), lambda d: d["omitted"].pop("bytes"),
+        lambda d: d["omitted"].update(files=0), lambda d: d["omitted"].update(bytes=-1),
+        lambda d: d["omitted"].update(files=-1), lambda d: d["omitted"].update(files=100001),
+        lambda d: d["omitted"].update(paths=[]),
+        lambda d: d.update(**empty, end="interrupted"),
         lambda d: d.pop("paused_ms"), lambda d: d.pop("pause_reason"), lambda d: d.update(paused_ms=-1),
         lambda d: d.update(paused_ms=None), lambda d: d.update(pause_reason="coordinator_lost"),
         lambda d: d.update(format="trial-1"), lambda d: d.update(format="trial-3"),
-        *(lambda d, change=change: d.update({**empty, "duration_ms": None, "exit_code": None, "oom_kills": None,
-                                            "operations": [], "paused_ms": None, **change})
+        *(lambda d, change=change: (d.pop("omitted"), d.update({
+            **empty, "duration_ms": None, "exit_code": None, "oom_kills": None,
+            "operations": [], "paused_ms": None, **change}))
           for change in [
             dict(end="interrupted", pause_reason="not_applicable"), dict(end="interrupted", pause_reason=None),
             dict(end="interrupted", paused_ms=0, pause_reason="coordinator_lost"),

@@ -1680,6 +1680,112 @@ mod subscriptions {
     }
 
     #[test]
+    fn one_place_keeps_both_attempts_and_excludes_the_reset_gap() {
+        let plan = subscription_plan();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let stamp = Stamp {
+            namespace: "c".repeat(32).try_into().unwrap(),
+            created_ms: 4,
+        };
+        let mut parcel = Parcel;
+        let mut grader = Grader::check(&plan, &run, stamp, &mut parcel).unwrap();
+        let mut grade = |r, p| {
+            let trial = run.record_subscription(&plan, r, None, p).unwrap();
+            grader.grade(&trial).unwrap().unwrap().cell().clone()
+        };
+        let (mut row, mut provider) = attempted();
+        row.duration_ms = Some(2000);
+        row.paused_ms = Some(100);
+        provider.allowance_wait_ms = Measure::known(1000);
+        provider.calls[0].outcome = CallOutcome::Accepted;
+        provider.calls[0].input_tokens = Measure::known(20);
+        provider.calls[0].output_tokens = Measure::unknown(Missing::Unsupported);
+        let first = grade(row.clone(), provider.clone());
+        let mut repeat = row.clone();
+        repeat.attempt = "1".repeat(32).try_into().unwrap();
+        repeat.duration_ms = Some(3000);
+        repeat.paused_ms = Some(250);
+        repeat.end = End::Refused;
+        let mut second = provider.clone();
+        second.retry_of = Some(row.attempt.clone());
+        second.gap_ms = Measure::known(60_000);
+        second.provider_limit = None;
+        second.calls[0].input_tokens = Measure::known(10);
+        second.calls[0].output_tokens = Measure::known(5);
+        second.calls[0].operation = "c".repeat(64).try_into().unwrap();
+        repeat.operations = vec![second.calls[0].operation.clone()];
+        let last = grade(repeat.clone(), second.clone());
+        let close = |launched| run.cells(&plan, launched);
+        let closed = close(vec![first.clone(), last.clone()]).unwrap();
+        assert_eq!(closed.len(), plan.schedule().len());
+        let cell = closed[0].record();
+        assert_eq!(
+            cell["attempt_ids"],
+            json!([
+                format!("attempt_{}", "0".repeat(32)),
+                format!("attempt_{}", "1".repeat(32))
+            ])
+        );
+        assert_eq!(cell["outcome"]["reason"], "abandoned");
+        assert_eq!(cell["grade_id"], last.record()["grade_id"]);
+        assert_eq!(closed[0].selected(), last.selected());
+        assert_eq!(closed[0].paused_ms(), Some(350));
+        assert_eq!(cell["usage"]["duration_ms"]["value"], 5000);
+        assert_eq!(cell["usage"]["input_tokens"]["value"], 30);
+        assert_eq!(cell["usage"]["output_tokens"]["reason"], "partial");
+        assert_eq!(cell["usage"]["cost_usd_micros"]["reason"], "unsupported");
+        assert_eq!(closed[1].record()["outcome"]["status"], "unrun");
+        assert_eq!(closed[1].record()["usage"]["basis"], "subscription");
+        assert_eq!(
+            close(vec![first.clone()]).unwrap()[0].record()["outcome"]["reason"],
+            "infra"
+        );
+        assert!(close(vec![last.clone()]).is_err());
+        assert!(close(vec![first.clone(), closed[0].clone()]).is_err());
+        let mut wrong = second.clone();
+        wrong.retry_of = Some("2".repeat(32).try_into().unwrap());
+        assert!(close(vec![first.clone(), grade(repeat.clone(), wrong)]).is_err());
+        let mut next = repeat.clone();
+        next.cell = 1;
+        assert!(close(vec![first.clone(), grade(next.clone(), second.clone())]).is_err());
+        let mut regular = second.clone();
+        regular.retry_of = None;
+        regular.gap_ms = Measure::unknown(Missing::NotApplicable);
+        let later = grade(next.clone(), regular.clone());
+        assert!(close(vec![first.clone(), later.clone()]).is_err());
+        assert!(close(vec![first.clone(), last.clone(), later]).is_err());
+        next.attempt = "2".repeat(32).try_into().unwrap();
+        assert!(close(vec![first.clone(), last.clone(), grade(next, regular)]).is_ok());
+
+        let mut allowance = provider.clone();
+        allowance.provider_limit = Some(ProviderLimit::Allowance);
+        let exhausted = grade(row.clone(), allowance);
+        assert!(close(vec![exhausted.clone(), last.clone()]).is_err());
+        let mut reset = second.clone();
+        reset.window_digest = "e".repeat(64).try_into().unwrap();
+        assert!(close(vec![exhausted, grade(repeat.clone(), reset)]).is_ok());
+
+        // A second limit closes the cell. A third launch cannot replace it.
+        repeat.end = End::Interrupted;
+        second.provider_limit = Some(ProviderLimit::Rate);
+        let again = grade(repeat.clone(), second.clone());
+        assert_eq!(
+            close(vec![first.clone(), again.clone()]).unwrap()[0].record()["outcome"]["reason"],
+            "infra"
+        );
+        second.retry_of = Some(repeat.attempt.clone());
+        repeat.attempt = "3".repeat(32).try_into().unwrap();
+        assert!(close(vec![first, again, grade(repeat, second)]).is_err());
+
+        provider.provider_limit = None;
+        row.duration_ms = Some(plan.timeout_seconds() * 1000);
+        for end in [End::Refused, End::Cancelled, End::Interrupted, End::Timeout] {
+            row.end = end;
+            assert!(close(vec![grade(row.clone(), provider.clone()), last.clone()]).is_err());
+        }
+    }
+
+    #[test]
     fn per_call_totals_keep_unknown_parts_and_the_original_attempt() {
         let plan = subscription_plan();
         let run = Run::new(&plan, setup_for_plan()).unwrap();

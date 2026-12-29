@@ -382,7 +382,7 @@ def derive_run(fixture, plan, plan_objects, setup):
     return dict(digest=root, setup=setup, trials=trials, objects=dict(objects), unrun=dict(digest=cell, objects=unused))
 
 
-def subscription_run(bundle, setup):
+def subscription_run(bundle, setup, fixture):
     """Two attempts on the first place. One reset in between, no edit."""
     plan = bundle["plan_digest"]
     record = json.loads(bundle["objects"][plan])
@@ -433,12 +433,31 @@ def subscription_run(bundle, setup):
                        price_version=None, compute_ms=unknown, peak_rss_bytes=unknown),
             context=dict.fromkeys(["supplied_tokens", "loaded_tokens", "skills_available", "skills_activated",
                                    "memory_reads", "tool_calls", "child_count"], unknown))
-        trials.append(dict(attempt=attempt, objects=found))
-    return dict(digest=root, setup=setup, trials=trials, objects=objects)
+        trials.append(dict(attempt=attempt, objects=found, capture=None, result=None))
+    result = dict(digest=root, setup=setup, trials=trials, objects=objects)
+    place = record["schedule"][0]
+    rows = [dict(attempt="1" * 32, place=place, end="interrupted", provider_limit="allowance"),
+            dict(attempt="2" * 32, place=place, end="exited", expected=dict(phase="failed"))]
+    derive_grades(dict(fixture, trials=rows), result, regrade=False)
+    # By hand: the 1 s wait is inside the first 2 s. Then 60 s away, then 3 s.
+    # The grade on the second attempt closes exactly one place in 5 s.
+    parents = [id for t in trials for id in (t["attempt"], t["grades"][0]["digest"])]
+    grade = trials[1]["grades"][0]
+    selected = json.loads(grade["objects"][grade["digest"]])
+    cells = Objects()
+    cell = cells.record(ms, parents, [], kind="cell", run_id=run, cell=place, grade_id=selected["grade_id"],
+                        attempt_ids=["attempt_" + row["attempt"] for row in rows],
+                        outcome=dict(status="fail", strict_pass=False, reason="abandoned",
+                                     regression="unknown", drift="unknown"),
+                        usage=dict(dict.fromkeys(tokens, partial), cost_usd_micros=unknown,
+                                   duration_ms=known(5000), basis="subscription", price_version=None,
+                                   compute_ms=unknown, peak_rss_bytes=unknown))
+    result["combined"] = dict(digest=cell, objects=cells)
+    return result
 
 
-def derive_grades(fixture, run):
-    """Repeat the controls in a new namespace. Grade each started trial twice."""
+def derive_grades(fixture, run, regrade=True):
+    """Repeat the controls in a new namespace. Grade each started trial."""
     checked = deepcopy(fixture)
     checked.update(namespace="c" * 32, created_ms=4)
     for case in checked["cases"]:
@@ -485,15 +504,17 @@ def derive_grades(fixture, run):
                 reason = "verified" if all(r in met or not r["mandatory"] for r in required) else "requirement"
                 if regression == "major":
                     reason = "regression"
+        elif row.get("provider_limit"):
+            reason = "infra"
         elif row["expected"]["phase"] == "failed":
             reason = "task_timeout" if row["end"] == "timeout" else "abandoned"
         else:
             reason = "uncertain"
-        status = {"verified": "pass", "uncertain": "invalid"}.get(reason, "fail")
+        status = {"verified": "pass", "uncertain": "invalid", "infra": "invalid"}.get(reason, "fail")
         outcome = dict(status=status, strict_pass={"pass": True, "fail": False}.get(status),
                        reason=reason, regression=regression, drift="unknown")
         parents = [parent, suite]
-        for original in (False, True):
+        for original in ([False, True] if regrade else [False]):
             stored = Objects(objects)
             if original and broken:
                 stored = Objects(controls)
@@ -627,7 +648,12 @@ for part, stored in zip([run, *run["trials"]], [bundle, *bundle["trials"]], stri
         assert stored["objects"].get(id) == text, f"Rust did not store {text}"
 assert bundle == run
 
-subscribed = subscription_run(bundles["subscription"], setup)
+subscribed = subscription_run(bundles["subscription"], setup, fixture)
+validate(subscribed["combined"]["objects"])
+for trial in subscribed["trials"]:
+    for grade in trial["grades"]:
+        validate(grade["objects"])
+        validate(grade["cell"]["objects"])
 for part, stored in zip([subscribed, *subscribed["trials"]],
                         [bundles["subscription_run"], *bundles["subscription_run"]["trials"]], strict=True):
     validate(part["objects"])

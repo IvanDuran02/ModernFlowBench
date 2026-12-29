@@ -11,6 +11,7 @@ use super::{
     strict::{self, SAFE},
     tree::{Tree, covers},
 };
+use crate::score::Reducer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -570,9 +571,9 @@ impl Suite {
         // Current is the question. Bare answers it only when current is absent.
         let treatment = lanes.iter().rfind(|arm| **arm != "ordinary");
         let (protocol, reducer) = if route.is_some() {
-            (SUBSCRIPTION, "paired-subscription-1")
+            (SUBSCRIPTION, Reducer::Subscription.id())
         } else {
-            ("1.0", "paired-1")
+            ("1.0", Reducer::Paired.id())
         };
         let plan = json!({"kind":"plan","schema_version":protocol,"plan_id":request.stamp.id("plan"),
             "suite_id":self.env.stamp.id("suite"),"protocol":protocol,"reducer":reducer,
@@ -699,6 +700,14 @@ impl Locked {
     #[must_use]
     pub fn subscription(&self) -> Option<&Subscription> {
         self.draft.index.request.config.subscription.as_ref()
+    }
+    #[must_use]
+    pub fn reducer(&self) -> Reducer {
+        if self.subscription().is_some() {
+            Reducer::Subscription
+        } else {
+            Reducer::Paired
+        }
     }
     #[must_use]
     pub fn expected(&self) -> &Identity {
@@ -993,6 +1002,7 @@ mod subscriptions {
         assert_eq!(record["schema_version"], SUBSCRIPTION);
         assert_eq!(record["protocol"], SUBSCRIPTION);
         assert_eq!(record["reducer"], "paired-subscription-1");
+        assert_eq!(locked.reducer().id(), record["reducer"]);
         assert_eq!(record.get("global_usd_micros"), Some(&Value::Null));
         assert_eq!(record["max_retries"], 1);
         let restored = Locked::reopen(&digest, |id| Some(objects.get(id)?.to_vec())).unwrap();

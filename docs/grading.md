@@ -49,6 +49,14 @@ Pass and fail have `strict_pass` true and false respectively. Invalid has no str
 
 Completion counts the weight of each fully met requirement once, including optional ones, divided by all requirement weight. Every check of that requirement has to pass. Round to the nearest millionth, ties to even. A regression can leave completion at 1,000,000 ppm and still lose. In the [parcel examples](../crates/bench-core/src/suite/fixture.json), the 29 kg limit misses the mandatory 30 kg check. The last edit accepts 30 kg but charges the wrong price for 20 kg. They lose with 0 and 1,000,000 ppm respectively.
 
+## One grade per scheduled place
+
+In a subscription run the coordinator can repeat a place once when the locked plan allows it and an observed provider limit ended the original attempt. Both launches need grades. Each keeps its own trial, window, usage and activity. If the allowance ran out, the repeat must belong to a new window of the same account. Closing before a repeat leaves the original `invalid/infra` result. A later place cannot take the repeat's turn.
+
+`paired-subscription-1` keeps both attempt IDs in order, uses the repeat's grade and adds both attempts' durations and token totals. A missing part keeps the total unknown. In the [independent example](../scripts/check-suite.py), the original attempt lasts 2 seconds including 1 second of waiting. After 60 seconds away, the repeat takes 3 seconds and fails. This is **one scheduled failure lasting 5 seconds**. The 60-second gap remains in `trial-3`. Counting the wait again would charge it twice.
+
+Both reducers use the same [paired arithmetic](../crates/bench-core/src/score.rs). All frozen `paired-1` vectors apply to both. A normal subscription analysis is descriptive. Its locked protocol does not make it exploratory. Offline regrades remain exploratory.
+
 ## Isolated verifier
 
 The `parcel` and `rewards` recipes passed on Arch Linux with GCC 16.2.1 and on [Ubuntu 26.04 with GCC 15.2.0](https://github.com/IvanDuran02/ModernFlowBench/actions/runs/52543437480), both on x86-64. No other system was tested.

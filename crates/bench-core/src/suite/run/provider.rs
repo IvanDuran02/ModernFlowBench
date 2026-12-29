@@ -238,15 +238,21 @@ impl ProviderReport {
     }
 
     fn sum(&self, field: impl Fn(&ProviderCall) -> Measure<u64>) -> Result<Value> {
+        Measure::sum(self.calls.iter().map(field))
+    }
+}
+
+impl Measure<u64> {
+    pub(in crate::suite) fn sum(values: impl IntoIterator<Item = Self>) -> Result<Value> {
         let mut known = false;
         let mut missing = None;
         let mut total = 0;
-        for call in &self.calls {
-            match field(call) {
+        for measure in values {
+            match measure {
                 Measure::Known { value, .. } => {
                     known = true;
                     if value > strict::SAFE - total {
-                        return Err(Refusal::Limit("tokens"));
+                        return Err(Refusal::Limit("total"));
                     }
                     total += value;
                 }

@@ -35,6 +35,13 @@ fn subscribed(plan: &Locked) -> Result<Value> {
     settings.limits.inference = Some(Quota::calls(3));
     let run = Run::new(plan, settings)?;
     let mut trials = Vec::new();
+    let stamp = Stamp {
+        namespace: "c".repeat(32).try_into()?,
+        created_ms: 4,
+    };
+    let mut parcel = Parcel;
+    let mut grader = Grader::check(plan, &run, stamp, &mut parcel)?;
+    let mut launched = Vec::new();
     for repeat in [false, true] {
         let mut calls = Vec::new();
         let outcomes = if repeat {
@@ -92,10 +99,20 @@ fn subscribed(plan: &Locked) -> Result<Value> {
             calls,
         };
         let trial = run.record_subscription(plan, report, None, provider)?;
-        trials.push(json!({"attempt":trial.attempt(),"objects":texts(trial.objects())}));
+        let grade = grader.grade(&trial)?.expect("a launched attempt");
+        launched.push(grade.cell().clone());
+        let grades = [
+            json!({"digest":grade.digest(),"objects":texts(grade.objects()),"cell":cell(grade.cell())}),
+        ];
+        trials.push(
+            json!({"attempt":trial.attempt(),"objects":texts(trial.objects()),
+            "capture":trial.capture(),"result":null,"grades":grades}),
+        );
     }
+    let cells = run.cells(plan, launched)?;
     Ok(
-        json!({"digest":run.digest(),"setup":run.setup(),"trials":trials,"objects":texts(run.objects())}),
+        json!({"digest":run.digest(),"setup":run.setup(),"trials":trials,"objects":texts(run.objects()),
+        "combined":cell(&cells[0])}),
     )
 }
 

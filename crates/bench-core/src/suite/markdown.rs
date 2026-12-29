@@ -53,14 +53,22 @@ fn runs_command(text: &str) -> bool {
 }
 
 fn describes(text: &str) -> bool {
+    // A language can follow, as in `---json`. Then it is no list of fields.
+    if !text.starts_with("---") && !text.starts_with("+++") {
+        return true;
+    }
     let mut lines = text.lines().map(str::trim_end);
     if lines.next() != Some("---") {
-        return true;
+        return false;
     }
     let mut known = false;
     for line in lines {
         if matches!(line, "---" | "...") {
             return true;
+        }
+        // Other parsers end a line here, and find a field in the rest of it.
+        if line.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+            return false;
         }
         let value = known && line.starts_with([' ', '\t', '-']);
         if value || line.is_empty() || line.starts_with('#') {
@@ -87,11 +95,18 @@ fn settings_are_told_apart_from_text() {
         "---\r\nname: rates\r\n---\r\nText\r\n",
         "\u{feff}---\ndescription: >\n  Several\n\n  lines\nglobs:\n- src/*.rs\n- tests/*.rs\n# Note\nmetadata:\n  hooks: inert here\n...\nText\n",
         "---\n---\nhooks: below the end\n",
+        "Text\u{2028}hooks: {}\n",
         "---\nallowed-tools: Bash(git status)\n---\n",
     ] {
         assert!(only_text(text), "{text}");
     }
     for text in [
+        "---\nname: a\rhooks: {}\n---\n",
+        "---\nname: a\u{85}hooks: {}\n---\n",
+        "---\nname: a\u{2028}hooks: {}\n---\n",
+        "---yaml\nhooks: {}\n---\n",
+        "---json\n{\"hooks\": {}}\n---\n",
+        "+++\nhooks = 1\n+++\n",
         "---\nname: a\nhooks:\n  PreToolUse: []\n---\n",
         "\n\n---\nhooks: {}\n---\n",
         "\u{feff}---\nhooks: {}\n---\n",

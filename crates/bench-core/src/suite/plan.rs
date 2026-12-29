@@ -355,6 +355,8 @@ struct Index {
     format: Format,
     #[serde(skip_serializing_if = "Option::is_none")]
     generated_dirs: Option<GeneratedDirs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity_rules_digest: Option<String>,
     suite_digest: String,
     components: Value,
     request: Request,
@@ -370,7 +372,14 @@ impl Suite {
         request: Request,
         driver: &mut dyn Driver,
     ) -> Result<Draft> {
-        self.propose_as(components, request, driver, Format::Current, true)
+        self.propose_as(
+            components,
+            request,
+            driver,
+            Format::Current,
+            true,
+            Some(&super::activity::rules_digest()),
+        )
     }
 
     fn propose_as(
@@ -380,6 +389,7 @@ impl Suite {
         driver: &mut dyn Driver,
         format: Format,
         detailed: bool,
+        pin: Option<&str>,
     ) -> Result<Draft> {
         let identity = &self.env.identity;
         let mut session = Session::new(driver, identity, vec![], Objects::default())?;
@@ -431,7 +441,11 @@ impl Suite {
         let Session {
             calls, mut objects, ..
         } = session;
+        let activity_rules_digest = pin
+            .map(|id| super::activity::Rules::pinned(id).map(|rules| objects.keep(&json!(rules))))
+            .transpose()?;
         let index = Index {
+            activity_rules_digest,
             format,
             generated_dirs: match format {
                 Format::Legacy => None,
@@ -457,6 +471,7 @@ impl Suite {
             preflight_digest.clone(),
             workflow.clone(),
         ];
+        inputs.extend(index.activity_rules_digest.iter().cloned());
         let mut records = Vec::new();
         let mut profiles = Vec::new();
         for arm in &arms {
@@ -495,6 +510,7 @@ impl Suite {
                 "stamp":request.stamp,"expected":request.expected,"primary":primary,
                 "tasks":tasks,"cells":schedule.len(),"policy":policy,"preflight":preflight,
                 "generated_dirs":index.generated_dirs,
+                "activity_rules_digest":index.activity_rules_digest,
                 "profiles":profiles,"rejected":self.rejected()}),
             starts: arms.into_iter().map(|arm| (arm.id, arm.start)).collect(),
             suite: self.clone(),
@@ -589,6 +605,11 @@ impl Locked {
     pub fn generated_dirs(&self) -> Option<&GeneratedDirs> {
         self.draft.index.generated_dirs.as_ref()
     }
+    /// Absent on plans locked before recording became available.
+    #[must_use]
+    pub fn activity_rules_digest(&self) -> Option<&str> {
+        self.draft.index.activity_rules_digest.as_deref()
+    }
     pub(super) fn stamp(&self) -> &Stamp {
         &self.draft.index.request.stamp
     }
@@ -627,6 +648,14 @@ impl Locked {
         let index: Index = strict::typed(&index, "plan")?;
         if matches!(index.format, Format::Current) != index.generated_dirs.is_some() {
             return Err(Refusal::Format("plan"));
+        }
+        if index.activity_rules_digest.is_some()
+            && !index
+                .generated_dirs
+                .as_ref()
+                .is_some_and(GeneratedDirs::detailed)
+        {
+            return Err(Refusal::Mismatch);
         }
         let suite = Suite::reopen(&index.suite_digest, &mut object)?;
         let mut replay = Replay::load(&suite.env.identity, &index.calls, &mut object)?;
@@ -680,6 +709,7 @@ impl Index {
             driver,
             self.format,
             detailed,
+            self.activity_rules_digest.as_deref(),
         )
     }
 }
@@ -711,8 +741,101 @@ fn old_example(format: Format, digest: &str) -> Locked {
     let suite = fixture.suite(&mut Parcel).unwrap();
     let components = fixture.0["components"].to_string();
     let draft = suite
-        .propose_as(components.as_bytes(), request, &mut Parcel, format, false)
+        .propose_as(
+            components.as_bytes(),
+            request,
+            &mut Parcel,
+            format,
+            false,
+            None,
+        )
         .unwrap();
     let objects = draft.lock(digest).unwrap().objects();
     Locked::reopen(digest, |id| Some(objects.get(id)?.to_vec())).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn a_new_rule_set_does_not_reinterpret_an_old_plan_or_attempt() {
+    use super::{
+        activity::{self, Activity, Group, Reading},
+        fixture::{Fixture, Parcel, request},
+        hash,
+    };
+    let fixture = Fixture::load();
+    let suite = fixture.suite(&mut Parcel).unwrap();
+    let components = fixture.0["components"].to_string();
+    let propose = |format, detailed, pin| {
+        let mut settings = request();
+        settings.config.repetitions = 3;
+        suite
+            .propose_as(
+                components.as_bytes(),
+                settings,
+                &mut Parcel,
+                format,
+                detailed,
+                pin,
+            )
+            .unwrap()
+    };
+    let old = propose(Format::Current, true, None);
+    assert_eq!(
+        old.digest(),
+        "b81357d0fcb0e2c95e47e7a11987a15e4275233623b3b0d7c06c185715b25185"
+    );
+    let old = old
+        .confirm("b81357d0fcb0e2c95e47e7a11987a15e4275233623b3b0d7c06c185715b25185")
+        .unwrap();
+    let objects = old.objects();
+    let old = Locked::reopen(old.draft().digest(), |id| Some(objects.get(id)?.to_vec())).unwrap();
+    assert_eq!(old.activity_rules_digest(), None);
+    assert!(old.draft().review()["activity_rules_digest"].is_null());
+    let first = activity::rules_digest();
+    let second = digest(&json!(*activity::NEXT));
+    let mut cases: Value = serde_json::from_str(include_str!("activity/examples.json")).unwrap();
+    let case = &mut cases[23];
+    case["report"]["commands"][0]["steps"] = json!(["pytest"]);
+    let attempt = "a".repeat(64);
+    for (pin, other, group) in [
+        (&second, &first, Group::Unknown),
+        (&first, &second, Group::Checks),
+    ] {
+        let draft = propose(Format::Current, true, Some(pin));
+        let id = draft.digest().to_owned();
+        assert_eq!(draft.review()["activity_rules_digest"], *pin);
+        let blobs = draft.lock(&id).unwrap().objects();
+        assert_eq!(hash(blobs.get(pin).unwrap()), *pin);
+        let plan = Locked::reopen(&id, |key| Some(blobs.get(key)?.to_vec())).unwrap();
+        assert_eq!(plan.activity_rules_digest(), Some(pin.as_str()));
+        assert!(
+            Locked::reopen(&id, |key| if key == pin {
+                None
+            } else {
+                Some(blobs.get(key)?.to_vec())
+            })
+            .is_err()
+        );
+        let observed: Reading<_> = serde_json::from_value(case["observed"].clone()).unwrap();
+        let activity = Activity::record_pinned(
+            attempt.clone().try_into().unwrap(),
+            observed,
+            Some(case["report"].to_string().as_bytes()),
+            plan.activity_rules_digest().unwrap(),
+        )
+        .unwrap();
+        let bytes = activity.bytes();
+        let read = |rules| Activity::reopen(&bytes, &hash(&bytes), &attempt, rules);
+        assert_eq!(read(pin).unwrap().commands().unwrap()[0].group, group);
+        assert!(read(other).is_err());
+    }
+    for format in [Format::Current, Format::Legacy] {
+        let draft = propose(format, false, Some(&first));
+        let id = draft.digest().to_owned();
+        let blobs = draft.lock(&id).unwrap().objects();
+        assert!(matches!(
+            Locked::reopen(&id, |key| Some(blobs.get(key)?.to_vec())),
+            Err(Refusal::Mismatch)
+        ));
+    }
 }

@@ -6,7 +6,10 @@ mod measure;
 mod tests;
 
 use super::{Refusal, Result, Sha, hash, strict};
+#[cfg(test)]
+pub(super) use commands::NEXT;
 use commands::Report;
+pub(super) use commands::Rules;
 pub use commands::{Command, Group, MAX_REPORT_BYTES, Status, rules_digest};
 pub use measure::{Checks, FinalVersion, Repeats, Split, Summary};
 use serde::{Deserialize, Serialize};
@@ -145,6 +148,16 @@ impl Activity {
         observed: Reading<Observed>,
         report: Option<&[u8]>,
     ) -> Result<Self> {
+        Self::record_pinned(attempt_digest, observed, report, &rules_digest())
+    }
+
+    pub fn record_pinned(
+        attempt_digest: Sha,
+        observed: Reading<Observed>,
+        report: Option<&[u8]>,
+        pin: &str,
+    ) -> Result<Self> {
+        let rules = Rules::pinned(pin)?;
         if !observed.valid(
             Observed::valid,
             &[Reason::CoordinatorLost, Reason::NotApplicable],
@@ -154,7 +167,7 @@ impl Activity {
         let reported = match (observed.get(), report) {
             (Err(reason), _) => Reading::missing(reason),
             (Ok(_), None) => Reading::missing(Reason::NotReported),
-            (Ok(seen), Some(bytes)) => match Report::read(bytes, seen) {
+            (Ok(seen), Some(bytes)) => match Report::read(bytes, seen, rules) {
                 Ok(report) => Reading::known(report),
                 Err(reason) => Reading::missing(reason),
             },
@@ -162,7 +175,7 @@ impl Activity {
         Ok(Self(Document {
             format: FORMAT.into(),
             attempt_digest,
-            activity_rules_digest: rules_digest(),
+            activity_rules_digest: pin.into(),
             observed,
             reported,
         }))
@@ -185,17 +198,17 @@ impl Activity {
         if doc.format != FORMAT
             || &*doc.attempt_digest != attempt
             || doc.activity_rules_digest != rules
-            || rules != rules_digest()
         {
             return Err(Refusal::Mismatch);
         }
+        let reader = Rules::pinned(rules)?;
         if !doc.observed.valid(
             Observed::valid,
             &[Reason::CoordinatorLost, Reason::NotApplicable],
         ) || !match doc.observed.get() {
             Err(reason) => doc.reported == Reading::missing(reason),
             Ok(seen) => doc.reported.valid(
-                |r| r.valid(seen),
+                |r| r.valid(seen, reader),
                 &[
                     Reason::NotReported,
                     Reason::InvalidReport,

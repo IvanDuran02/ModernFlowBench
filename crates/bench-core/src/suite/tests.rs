@@ -1674,6 +1674,25 @@ fn forge(kind: &str, change: impl Fn(&mut Value, &mut Value, &mut Value)) -> Opt
 }
 
 #[test]
+fn every_new_plan_locks_its_reviewed_activity_rules() {
+    let draft = propose(&Fixture::load(), request()).unwrap();
+    let pin = super::activity::rules_digest();
+    assert_eq!(draft.review()["activity_rules_digest"], pin);
+    let manifest = documents(&draft.objects, "manifest")
+        .into_iter()
+        .find(|doc| doc["artifact_digest"] == draft.digest())
+        .unwrap();
+    assert!(manifest["blobs"].as_array().unwrap().contains(&json!(pin)));
+    let plan = lock(draft);
+    assert_eq!(plan.activity_rules_digest(), Some(pin.as_str()));
+    assert_eq!(
+        forge("plan", |index, _, _| index["activity_rules_digest"] =
+            json!("0".repeat(64))),
+        Some(Refusal::Mismatch)
+    );
+}
+
+#[test]
 fn a_consistent_forgery_does_not_survive_the_rebuild() {
     let list =
         |value: &mut Value, change: fn(&mut Vec<Value>)| change(value.as_array_mut().unwrap());

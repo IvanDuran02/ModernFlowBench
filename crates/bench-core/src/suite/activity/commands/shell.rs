@@ -1,6 +1,6 @@
 //! The literal-shell-1 reader. No expansion, filesystem access or execution.
 //! Reject the whole line on syntax we cannot account for, including a bad suffix.
-use super::{MAX_STEPS, RULES, Status, recognize};
+use super::{MAX_STEPS, Rules, Status, recognize};
 use serde::{Deserialize, Serialize};
 
 const MAX_LINE: usize = 8192;
@@ -31,21 +31,21 @@ struct Parsed {
 }
 
 impl Parsed {
-    fn checks(&self) -> bool {
-        self.labels.iter().any(|p| RULES.checks.contains(p))
+    fn checks(&self, rules: &Rules) -> bool {
+        self.labels.iter().any(|p| rules.checks.contains(p))
     }
 }
 
-pub(super) fn read(steps: &[Step], status: Status) -> (Vec<Option<String>>, Status) {
+pub(super) fn read(rules: &Rules, steps: &[Step], status: Status) -> (Vec<Option<String>>, Status) {
     let mut labels = Vec::new();
     let mut masked = false;
     for (i, step) in steps.iter().enumerate() {
         let parsed = match step {
-            Step::Argv(argv) => program(argv, true, status),
-            Step::Line(line) => parse(line, Shell::Unspecified, status),
+            Step::Argv(argv) => program(rules, argv, true, status),
+            Step::Line(line) => parse(rules, line, Shell::Unspecified, status),
         };
         if let Some(parsed) = parsed {
-            masked |= parsed.masked || (parsed.checks() && i + 1 < steps.len());
+            masked |= parsed.masked || (parsed.checks(rules) && i + 1 < steps.len());
             labels.extend(parsed.labels.into_iter().map(Some));
         } else {
             labels.push(None);
@@ -62,7 +62,12 @@ pub(super) fn read(steps: &[Step], status: Status) -> (Vec<Option<String>>, Stat
     (labels, status)
 }
 
-fn program(mut argv: &[String], allow_shell: bool, status: Status) -> Option<Parsed> {
+fn program(
+    rules: &Rules,
+    mut argv: &[String],
+    allow_shell: bool,
+    status: Status,
+) -> Option<Parsed> {
     let timeout = argv.first()? == "timeout";
     if timeout {
         let duration = argv.get(1)?;
@@ -85,7 +90,7 @@ fn program(mut argv: &[String], allow_shell: bool, status: Status) -> Option<Par
             } else {
                 Shell::Sh
             };
-            parse(&argv[2], shell, status)?
+            parse(rules, &argv[2], shell, status)?
         }
         // find can run a command for each match. It need not run it at all.
         "find"
@@ -96,12 +101,12 @@ fn program(mut argv: &[String], allow_shell: bool, status: Status) -> Option<Par
             return None;
         }
         _ => Parsed {
-            labels: vec![recognize(argv)?],
+            labels: vec![recognize(rules, argv)?],
             masked: false,
         },
     };
     // A failing wrapper may have timed out without a status from the check.
-    parsed.masked |= timeout && status == Status::Failed && parsed.checks();
+    parsed.masked |= timeout && status == Status::Failed && parsed.checks(rules);
     Some(parsed)
 }
 
@@ -111,7 +116,7 @@ enum Shell {
     Bash,
 }
 
-fn parse(mut line: &str, shell: Shell, status: Status) -> Option<Parsed> {
+fn parse(rules: &Rules, mut line: &str, shell: Shell, status: Status) -> Option<Parsed> {
     if line.len() > MAX_LINE {
         return None;
     }
@@ -133,20 +138,20 @@ fn parse(mut line: &str, shell: Shell, status: Status) -> Option<Parsed> {
         if after.is_none() && !line.is_empty() {
             return None;
         }
-        let item = program(&words, matches!(shell, Shell::Unspecified), status)?;
+        let item = program(rules, &words, matches!(shell, Shell::Unspecified), status)?;
         let name = words[0].as_str();
         let cd =
             name == "cd" && words.len() == 2 && !file_redirect && matches!(after, Some("&&" | ";"));
         // A filter sees the pipeline's output. Its exit status says nothing
         // about the check. An output redirect on echo may instead be an edit.
-        let filter = before == "|" && pipeline && RULES.filters.contains(&words[0]);
+        let filter = before == "|" && pipeline && rules.filters.contains(&words[0]);
         // Further messages are harmless too, but a pipe after echo carries
         // the message, not the check output. Keep its consumers visible.
         trailer = (pipeline || trailer)
             && !file_redirect
             && matches!(before, "||" | ";" | "&&")
             && matches!(name, "true" | "echo");
-        pipeline = filter || item.checks();
+        pipeline = filter || item.checks(rules);
         // A conditional gates the whole pipeline. A failed redirect can
         // also mean the shell never started the check.
         if before != "|" {
@@ -156,7 +161,7 @@ fn parse(mut line: &str, shell: Shell, status: Status) -> Option<Parsed> {
             );
         }
         let hidden = after.is_some() || skipped || (file_redirect && status == Status::Failed);
-        result.masked |= item.masked || (item.checks() && hidden);
+        result.masked |= item.masked || (item.checks(rules) && hidden);
         if !cd && !filter && !trailer {
             result.labels.extend(item.labels);
         }

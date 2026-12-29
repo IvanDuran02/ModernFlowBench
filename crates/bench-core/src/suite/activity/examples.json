@@ -450,5 +450,23 @@
       "checks":{"value":{"passed":3,"failed":0,"unfinished":0,"unknown_outcome":0,"unrecognized_ms":0,
         "share":{"value":[90,100],"reason":null},"first_check_ms":{"value":10,"reason":null},
         "repeats":{"value":null,"reason":"concurrent_change"},"final_version":{"value":"passed","reason":null}},"reason":null}}
+  },
+  {
+    "name":"a decrease in the fourth coordinator reading during a check",
+    "observed":{"value":{
+      "duration_ms":100,"pauses":[],"provider_limit":[],"model":[],"between_calls":[],
+      "cutoff_ms":null,"file_states":[[20,{"value":8,"reason":null}],[40,{"value":8,"reason":null}],
+        [60,{"value":8,"reason":null}],[70,{"value":7,"reason":null}]],
+      "cpu_ms":{"value":50,"reason":null},"peak_memory_bytes":{"value":300,"reason":null}
+    },"reason":null},
+    "report":{"commands":[
+      {"start_ms":10,"end_ms":80,"steps":["pytest"],"cwd":"/src","status":"passed","start_state":1,"end_state":1}
+    ],"final_state":1},
+    "activity_digest": "b64ea94b9062250d2b2f4f0b37ac3458adbab159a2b230326adfe25da72d72a4",
+    "expected":{"between_calls_ms":{"value":0,"reason":null},
+      "split":{"value":{"paused_ms":0,"checks_ms":70,"mixed_ms":0,"other_tools_ms":0,"provider_limit_ms":0,"model_ms":0,"idle_ms":30,"unknown_ms":0},"reason":null},
+      "checks":{"value":{"passed":1,"failed":0,"unfinished":0,"unknown_outcome":0,"unrecognized_ms":0,
+        "share":{"value":[70,100],"reason":null},"first_check_ms":{"value":10,"reason":null},
+        "repeats":{"value":{"count":0,"ms":0},"reason":null},"final_version":{"value":null,"reason":"concurrent_change"}},"reason":null}}
   }
 ]

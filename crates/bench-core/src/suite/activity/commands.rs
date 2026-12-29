@@ -12,7 +12,7 @@ const MAX_COMMANDS: usize = 4096;
 const MAX_STEPS: usize = 16;
 
 #[derive(Deserialize, Serialize)]
-struct Rules {
+pub(in crate::suite) struct Rules {
     format: String,
     reader: String,
     filters: Vec<String>,
@@ -20,13 +20,37 @@ struct Rules {
     other_tools: Vec<String>,
 }
 
-static RULES: LazyLock<Rules> = LazyLock::new(|| {
+static ORIGINAL: LazyLock<Rules> = LazyLock::new(|| {
     serde_json::from_str(include_str!("rules.json")).expect("bundled command rules")
 });
 
 pub fn rules_digest() -> String {
-    digest(&json!(*RULES))
+    static ID: LazyLock<String> = LazyLock::new(|| digest(&json!(*ORIGINAL)));
+    ID.clone()
 }
+
+// Only a compiled-in rules document can select a reader. Keep this original
+// word list and literal-shell-1 available when adding a new default.
+impl Rules {
+    pub(in crate::suite) fn pinned(id: &str) -> super::Result<&'static Self> {
+        if id == rules_digest() {
+            return Ok(&ORIGINAL);
+        }
+        #[cfg(test)]
+        if id == digest(&json!(*NEXT)) {
+            return Ok(&NEXT);
+        }
+        Err(Refusal::Mismatch)
+    }
+}
+
+#[cfg(test)]
+pub(in crate::suite) static NEXT: LazyLock<Rules> = LazyLock::new(|| {
+    let mut next: Rules = serde_json::from_value(json!(*ORIGINAL)).unwrap();
+    next.format = "test-rules-2".into();
+    next.checks.retain(|label| label != "pytest");
+    next
+});
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,11 +61,11 @@ pub enum Group {
     Unknown,
 }
 
-fn recognize(argv: &[String]) -> Option<String> {
-    RULES
+fn recognize(rules: &Rules, argv: &[String]) -> Option<String> {
+    rules
         .checks
         .iter()
-        .chain(&RULES.other_tools)
+        .chain(&rules.other_tools)
         .find(|program| {
             program
                 .split(' ')
@@ -51,13 +75,13 @@ fn recognize(argv: &[String]) -> Option<String> {
         .cloned()
 }
 
-fn classify(programs: &[Option<String>]) -> Option<Group> {
+fn classify(rules: &Rules, programs: &[Option<String>]) -> Option<Group> {
     let mut checks = 0;
     let mut tools = 0;
     for program in programs.iter().flatten() {
-        if RULES.checks.contains(program) {
+        if rules.checks.contains(program) {
             checks += 1;
-        } else if RULES.other_tools.contains(program) {
+        } else if rules.other_tools.contains(program) {
             tools += 1;
         } else {
             return None;
@@ -116,7 +140,7 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) fn read(bytes: &[u8], seen: &Observed) -> Result<Self, Reason> {
+    pub(super) fn read(bytes: &[u8], seen: &Observed, rules: &Rules) -> Result<Self, Reason> {
         if bytes.len() > MAX_REPORT_BYTES {
             return Err(Reason::Limit);
         }
@@ -152,13 +176,13 @@ impl Report {
                 (None, _) => return Err(Reason::MissingEnd),
                 _ => return Err(Reason::InvalidReport),
             };
-            let (programs, status) = shell::read(&row.steps, status);
+            let (programs, status) = shell::read(rules, &row.steps, status);
             let next = invocations.len() + 1;
             let invocation = *invocations.entry((row.steps, row.cwd)).or_insert(next);
             commands.push(Command {
                 start_ms: row.start_ms,
                 end_ms,
-                group: classify(&programs).ok_or(Reason::InvalidReport)?,
+                group: classify(rules, &programs).ok_or(Reason::InvalidReport)?,
                 programs,
                 invocation,
                 status,
@@ -171,12 +195,12 @@ impl Report {
             final_state: raw.final_state,
         };
         report
-            .valid(seen)
+            .valid(seen, rules)
             .then_some(report)
             .ok_or(Reason::InvalidReport)
     }
 
-    pub(super) fn valid(&self, seen: &Observed) -> bool {
+    pub(super) fn valid(&self, seen: &Observed, rules: &Rules) -> bool {
         // Distinct invocations can overlap. A single start-ordered stream
         // determines the numbering and makes repeat comparisons reproducible.
         let mut invocations = Vec::new();
@@ -193,7 +217,7 @@ impl Report {
                 cmd.start_ms <= cmd.end_ms
                     && cmd.end_ms <= limit
                     && (1..=MAX_STEPS).contains(&cmd.programs.len())
-                    && classify(&cmd.programs) == Some(cmd.group)
+                    && classify(rules, &cmd.programs) == Some(cmd.group)
                     && (cmd.status != Status::Unknown
                         || matches!(cmd.group, Group::Checks | Group::Mixed))
                     && cmd

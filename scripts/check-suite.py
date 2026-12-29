@@ -234,8 +234,9 @@ def derive(fixture, request):
                             ".next", ".nox", ".nuxt", ".parcel-cache", ".pytest_cache", ".ruff_cache",
                             ".svelte-kit", ".tox", ".turbo", ".venv",
                             "__pycache__", "build", "dist", "node_modules", "target", "venv"], source_dirs=[])
+    rules = objects.keep(json.loads((SUITE / "activity/rules.json").read_text(), object_pairs_hook=unique))
     index = objects.keep(dict(format="locked-plan-2", suite_digest=suite, components=fixture["components"],
-                              request=request, calls=calls, generated_dirs=generated))
+                              request=request, calls=calls, generated_dirs=generated, activity_rules_digest=rules))
     policy = dict(
         format="plan-policy-1", approvals=[], config=config, portable=portable, order="order-1", seed=request["seed"],
         timeout="equal_deadline", holdout=None, max_retries=0, resource="synthetic", matched_blockers=unknown,
@@ -258,7 +259,7 @@ def derive(fixture, request):
              for task in kept]
     schedule = list(order(request["seed"], kept, arms, config["repetitions"]))
     plan = objects.record(
-        request["stamp"]["created_ms"], [suite], [policy_digest, index, preflight_digest, workflow, *digests],
+        request["stamp"]["created_ms"], [suite], [policy_digest, index, preflight_digest, workflow, rules, *digests],
         kind="plan", plan_id=f"plan_{request['stamp']['namespace']}", suite_id=name("suite"), protocol="1.0",
         reducer="paired-1", design="tasks", purpose="pilot", primary=primary, arms=[dict(
             arm_id=arm, profile="ablation" if arm == "portable_current" else p,
@@ -274,7 +275,7 @@ def derive(fixture, request):
     return objects, plan, dict(
         plan_digest=plan, suite_digest=suite, stamp=request["stamp"], expected=identity, primary=primary, tasks=tasks,
         cells=len(schedule), policy=policy, preflight=preflight, profiles=profiles, rejected=rejected,
-        generated_dirs=generated)
+        generated_dirs=generated, activity_rules_digest=rules)
 
 
 def derive_run(fixture, plan, plan_objects, setup):
@@ -485,7 +486,9 @@ def validate(objects):
     for id, value in documents.items():
         if "kind" in value:
             frozen.validate(value)
-        if "format" in value:
+        if value.get("format") == "activity-rules-1":
+            validator(SUITE / "activity/schema.json").validate(value)
+        elif "format" in value:
             private.validate(value)
             samples.setdefault(value["format"], value)
         if value.get("kind") == "manifest":
@@ -532,6 +535,8 @@ del early["omitted"]
 private.validate(early)
 private.validate(dict(early, omitted=dict(files=2, bytes=15)))
 previous = deepcopy(samples["locked-plan-2"])
+del previous["activity_rules_digest"]
+private.validate(previous)
 previous["generated_dirs"]["names"] = [".cache", ".dart_tool", ".mypy_cache", ".pytest_cache", ".venv",
                                        "__pycache__", "build", "dist", "node_modules", "target", "venv"]
 private.validate(previous)
@@ -545,7 +550,7 @@ private.validate(samples["isolated-grade-evidence-1"])
 private.validate(samples["verifier-1"])
 samples["profile-components-1"] = fixture["components"]
 samples["locked-plan-1"] = dict(samples["locked-plan-2"], format="locked-plan-1")
-del samples["locked-plan-1"]["generated_dirs"]
+del samples["locked-plan-1"]["generated_dirs"], samples["locked-plan-1"]["activity_rules_digest"]
 private.validate(samples["locked-plan-1"])
 assert samples.keys() == {row["properties"]["format"]["const"]
                           for row in private.schema["$defs"].values()
@@ -599,6 +604,7 @@ invalid = {
         lambda d: d["request"].pop("portable"), lambda d: d.update(suite_digest="0"),
         lambda d: d.update(generated_dirs={})],
     "locked-plan-2": [
+        lambda d: d.update(activity_rules_digest=None), lambda d: d.update(activity_rules_digest="bad"),
         lambda d: d.pop("generated_dirs"), lambda d: d.update(format="locked-plan-1"),
         lambda d: d["generated_dirs"].update(names=["src"]),
         lambda d: d["generated_dirs"].update(source_dirs=["../tests"]),

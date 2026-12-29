@@ -1,3 +1,4 @@
+mod http;
 mod packages;
 use super::*;
 use crate::broker::tests::Scratch;
@@ -280,7 +281,15 @@ fn approval_binds_manifest_and_driver_contents() {
     assert_ne!(record.digest(), make(b"changed").review().digest());
     let driver = serde_json::json!([
         include_str!("limits.py"),
-        include_str!("build.py"),
+        concat!(
+            "QUERY = r'''\n",
+            include_str!("python/query.py"),
+            "\n'''\n",
+            include_str!("python/service.py"),
+            "\n",
+            include_str!("build.py")
+        ),
+        include_str!("python.rs"),
         include_str!("rust/vendor.py"),
         include_str!("linux.rs"),
         include_str!("mod.rs"),
@@ -587,36 +596,20 @@ fn launch_only_uses_the_confined_helper() {
         assert_eq!(launch.get_program(), "/usr/bin/timeout");
         assert_eq!(launch.get_current_dir(), Some(Path::new("/")));
         assert!(launch.get_envs().next().is_none());
-        assert!(args.starts_with(&["--kill-after=2", "35", "/usr/bin/systemd-run"]));
-        assert!(!args.contains(&"--share-net"));
-        for value in [
-            "--user",
-            "--pipe",
-            "--wait",
-            "--working-directory=/",
-            "--expand-environment=no",
-            "MemoryMax=536870912",
-            "MemorySwapMax=0",
-            "CPUQuota=100%",
-            "TasksMax=48",
-            "RuntimeMaxSec=30",
-            "KillMode=control-group",
-            "OOMPolicy=kill",
-            "LimitCORE=0",
-            "TimeoutStopSec=1",
-            "KeyringMode=private",
-            "SystemCallFilter=~@keyring",
-            "SystemCallErrorNumber=EPERM",
-            "SystemCallArchitectures=native",
-        ] {
-            assert!(args.contains(&value), "{value}");
-        }
         let limits = serde_json::json!(LIMITS).to_string();
-        let env = args.iter().position(|arg| *arg == "/usr/bin/env").unwrap();
-        // Every argument from the limits helper to the build is accounted for.
-        // Even an extra mount among otherwise correct mounts must fail.
+        // Account for every argument, including mounts added by systemd.
         #[rustfmt::skip]
         let mut expected = vec![
+            "--kill-after=2", "35", "/usr/bin/systemd-run",
+            "--unit=mfb-prepare-00000000000000000000000000000001",
+            "--user", "--pipe", "--wait", "--collect", "--quiet",
+            "--expand-environment=no", "--working-directory=/",
+            "-p", "MemoryMax=536870912", "-p", "TasksMax=48",
+            "-p", "RuntimeMaxSec=30", "-p", "CPUQuota=100%",
+            "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "-p", "LimitCORE=0",
+            "-p", "TimeoutStopSec=1", "-p", "KillMode=control-group",
+            "-p", "KeyringMode=private", "-p", "SystemCallFilter=~@keyring",
+            "-p", "SystemCallErrorNumber=EPERM", "-p", "SystemCallArchitectures=native",
             "/usr/bin/env", "-i", "/usr/bin/python3", "-I", "-S", "-c",
             include_str!("limits.py"), &limits,
             "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user",
@@ -641,7 +634,14 @@ fn launch_only_uses_the_confined_helper() {
                 include_str!("build.py")
             )
         } else {
-            include_str!("build.py")
+            concat!(
+                "QUERY = r'''\n",
+                include_str!("python/query.py"),
+                "\n'''\n",
+                include_str!("python/service.py"),
+                "\n",
+                include_str!("build.py")
+            )
         };
         #[rustfmt::skip]
         expected.extend([
@@ -649,6 +649,6 @@ fn launch_only_uses_the_confined_helper() {
             "--remount-ro", "/", "--chdir", "/work",
             "/usr/bin/python3", "-I", "-S", "-c", helper,
         ]);
-        assert_eq!(&args[env..], expected);
+        assert_eq!(args, expected);
     }
 }

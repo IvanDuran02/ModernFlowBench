@@ -1,0 +1,37 @@
+{
+  "document": {
+    "format": "http-sqlite-1",
+    "service": {
+      "start": [
+        "/usr/bin/python3",
+        "-I",
+        "-S",
+        "-B",
+        "/tmp/out/app.pyc"
+      ],
+      "port_env": "PORT",
+      "database_env": "DATABASE_PATH",
+      "migration": "db/migrate.sql",
+      "seed": "db/seed.sql",
+      "ready_path": "/health",
+      "ready_status": 200
+    },
+    "startup": [
+      [
+        "migration",
+        3000
+      ],
+      [
+        "seed",
+        3000
+      ],
+      [
+        "ready",
+        4000
+      ]
+    ],
+    "migration_digest": "fcd2112ee123b9770371052c6f56c0044031597ec00d6765015211d671d72b97",
+    "seed_digest": "7053af8f05f3fd81b945ef0e9bfb9651d88b37952c48851f27b85ffd401d4ac9"
+  },
+  "digest": "e8c41e38e48f528fde207e866297195f4b2dd19209866896f58f2e9943dd43d2"
+}

@@ -3,6 +3,7 @@
 mod cache;
 mod linux;
 mod packages;
+pub mod python;
 pub mod rust;
 mod tools;
 
@@ -36,6 +37,7 @@ pub enum Error {
     CacheOwner,
     Sandbox,
     Build,
+    Service(&'static str),
     Signal(u8),
     Artifact(String),
     Unstable,
@@ -75,6 +77,7 @@ pub struct Proposal {
     record: Record,
     tools: Tools,
     start: Start,
+    service: Option<serde_json::Value>,
 }
 
 impl Proposal {
@@ -87,8 +90,36 @@ impl Proposal {
         recipe: Recipe,
         installation: Installation,
     ) -> Result<Self> {
-        if recipe.packages_digest.is_some() || recipe.services_digest.is_some() {
-            return Err(Error::Unsupported("standalone builds only"));
+        let service = recipe
+            .services_digest
+            .as_ref()
+            .map(|_| python::Service::default());
+        Self::configured(manifest, tree, locks, recipe, installation, service)
+    }
+
+    /// Supply an edited service alongside its matching recipe.
+    pub fn configured(
+        manifest: &[u8],
+        tree: Tree,
+        locks: &[String],
+        recipe: Recipe,
+        installation: Installation,
+        service: Option<python::Service>,
+    ) -> Result<Self> {
+        if recipe.packages_digest.is_some() {
+            return Err(Error::Unsupported("attach packages through the cache"));
+        }
+        if recipe.services_digest.is_some() && !python::installed(&installation) {
+            return Err(Error::Unsupported("Python with SQLite"));
+        }
+        let service = service.map(|s| s.document(&tree)).transpose()?;
+        if service
+            .as_ref()
+            .map(modernflowbench_core::inventory::digest)
+            .as_deref()
+            != recipe.services_digest.as_deref()
+        {
+            return Err(Error::Invalid(Refusal::Mismatch));
         }
         if !recipe.root.is_empty() {
             let prefix = format!("{}/", recipe.root);
@@ -112,6 +143,7 @@ impl Proposal {
         Ok(Self {
             record,
             tools,
+            service,
             start: Start {
                 source: tree,
                 home: Tree::default(),
@@ -124,10 +156,23 @@ impl Proposal {
         &self.record
     }
 
+    #[must_use]
+    pub fn service(&self) -> Option<&serde_json::Value> {
+        self.service.as_ref()
+    }
+
     /// The caller reserves a dedicated runner and supplies live capacity.
     /// Check the whole claim before making the first copy.
     pub fn build(self, confirmed: &str, store: &Store, capacity: Capacity) -> Result<Prepared> {
-        self.build_with(confirmed, store, capacity, linux::build)
+        let service = self.service.clone();
+        self.build_with(
+            confirmed,
+            store,
+            capacity,
+            |tools, source, packages, recipe| {
+                linux::build(tools, source, packages, recipe, service.as_ref())
+            },
+        )
     }
 
     fn build_with(
@@ -172,6 +217,7 @@ impl Proposal {
             record: self.record,
             artifact,
             packages: self.start.home,
+            service: self.service,
         })
     }
 }
@@ -181,12 +227,17 @@ pub struct Prepared {
     record: Record,
     artifact: Sha,
     packages: Tree,
+    service: Option<serde_json::Value>,
 }
 
 impl Prepared {
     #[must_use]
     pub fn record(&self) -> &Record {
         &self.record
+    }
+    #[must_use]
+    pub fn service(&self) -> Option<&serde_json::Value> {
+        self.service.as_ref()
     }
     #[must_use]
     pub fn packages(&self) -> &Tree {

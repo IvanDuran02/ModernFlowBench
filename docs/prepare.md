@@ -2,18 +2,28 @@
 
 [Controller](../crates/bench-cli/src/prepare/mod.rs) · [Record](../crates/bench-core/src/suite/prepared/mod.rs) · [Schema](../crates/bench-core/src/suite/prepared/schema.json) · [Example](../crates/bench-core/src/suite/prepared/example.json) · [Independent check](../scripts/check-prepared.py)
 
-The preparation library builds a synthetic Rust library twice in separate sandboxes. A trusted Rust caller supplies the files and can approve a [local package source](#local-registry-archives). The `prepare` command, importing a [discovery inventory](preflight.md), running services and connecting the record to a [locked suite](suite.md) are still open. No model or harness participates.
+The preparation library builds a synthetic Rust library or a [Python API with SQLite](#python-api-with-sqlite) twice in separate sandboxes. A trusted Rust caller supplies the files and can approve a [local package source](#local-registry-archives). The `prepare` command, importing a [discovery inventory](preflight.md) and connecting the record to a [locked suite](suite.md) are still open. No model or harness participates.
 
-## Review a build
+## Review a Rust build
 
 1. Reserve one dedicated Linux runner with the [sandbox prerequisites](trials.md#requirements), system Python, GCC as the system C compiler and an installed x86-64 Rust toolchain. Locate its trusted absolute sysroot outside the project. The host queries the compiler in `/` with an empty environment to locate support files. Tool discovery never invokes rustup or searches user package caches.
 2. For a crate named `units`, `rust::library(root, "units")` takes the sysroot and returns an editable recipe and the installation. Edit the working directory, argument list and expected output together. On a system where `cc` resolves to `/usr/bin/gcc`, the default runs `/tools/bin/cargo build --frozen --lib --config profile.dev.incremental=false --config 'target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc"' --jobs 1 --target-dir /tmp/out`. Supply the manifest bytes, [tree](suite.md#private-formats), lockfile paths, recipe and installation to `Proposal::new`. Only use synthetic inputs that you control. The caller is responsible for matching the tree to the manifest at this stage.
 3. For registry dependencies, attach the verified archives below. Show the entire `Proposal::review()` privately. Confirm its digest only after checking the inputs, tools, unpinned files, arguments and limits. Give `Proposal::build` that confirmation, a private [suite store](suite.md#reopen-and-recheck) outside the project, and the available [capacity](supervisor.md#from-approval-to-release). A changed recipe needs a fresh confirmation. A decoded record carries no permission.
-4. Each build receives a fresh read-only copy in `/work`, read-only tools, no network and an empty `/tmp` for home and scratch. The host passes the argument list over standard input to a fixed helper inside Bubblewrap. The helper starts the program directly with no input and discards its output. Only a bounded file digest or a failure signal comes back. The two SHA-256 digests must match. A reproducible artifact alone gives no evidence of correctness. The project controls its contents.
+4. Each build receives a fresh read-only copy in `/work`, read-only tools, a private network namespace with only loopback and an empty `/tmp` for home and scratch. The host passes the argument list over standard input to a fixed helper inside Bubblewrap. The helper starts the program directly with no input and discards its output. Only a bounded file digest or a failure signal comes back. The two SHA-256 digests must match. A reproducible artifact alone gives no evidence of correctness. The project controls its contents.
 
 The service checks CPU, memory, swap and task limits before starting Bubblewrap. Outside the sandbox it checks the control group's `pids.events` for denied tasks after the build. The helper can report full scratch space only if it survives to inspect the filesystem and finds no free blocks or inodes at exit. It can miss a transient shortage if the program frees space before exiting. A nonzero exit alone cannot establish that a task should be excluded.
 
 The user service manager stops the whole group after 30 seconds and the client gives up after 35 seconds. The caller holds the slot through teardown and must account separately for staging the source and package copies in the store. This path does not reserve a shared pool or enforce a separate inode quota.
+
+## Python API with SQLite
+
+Use the same dedicated runner and approval process with system Python 3.11+ and SQLite. No packages or Rust toolchain are needed by the application. The [example](../crates/bench-cli/tests/http) has separate API, database and shared library directories.
+
+1. Call [`python::api(&tree)`](../crates/bench-cli/src/prepare/python.rs) for an editable recipe and installation. The default compiles `api/app.py` to checked-hash bytecode at `/tmp/out/app.pyc`. It starts `/usr/bin/python3 -I -S -B /tmp/out/app.pyc` from `/work/api`. For different settings, edit `python::Service::default()`, call its `api(&tree)` method, then supply those settings as `Some(service)` to `Proposal::configured`. For the defaults use `Proposal::new`.
+2. Review both `Proposal::review()` and `Proposal::service()` before confirming the record digest. Keep the service document returned by `Prepared::service()` with the record. A change to either SQL file or any setting changes the approval.
+3. In each fresh sandbox the [controller](../crates/bench-cli/src/prepare/python/service.py) creates `/tmp/service.sqlite3` and commits migration and seed scripts in order. Supply plain SQL without transaction wrappers. The program gets the path through `DATABASE_PATH` and port 8080 through `PORT`. Bind to `127.0.0.1` and run in the foreground. The controller retries `GET /health` until it sees 200 or reaches the startup deadline. It stops the process, checks for surviving children and asks a [separate sandboxed reader](../crates/bench-cli/src/prepare/python/query.py) to count the schema objects. No project database reaches the host.
+
+Preparation checks readiness. The verifier can send up to eight ordered HTTP requests in one start before shutdown. Each has a 1.5 second deadline, a method of 1–16 ASCII letters, a path of up to 1,024 visible ASCII characters starting with `/` and up to 4,096 body bytes each way. Every HTTP status is an answer. Standard output and error from the program are discarded. After shutdown the caller can supply one read-only SELECT of up to 4,096 UTF-8 bytes. The reader has two seconds and returns at most 16 rows of 16 columns and 4,096 characters of ASCII JSON. Use numbers, text or null. Missing evidence, a failed reader or a surviving child stops the check. Keep hidden queries and expected answers out of the startup document and the program's arguments.
 
 ## Local registry archives
 
@@ -34,6 +44,8 @@ The [Rust description](../crates/bench-cli/src/prepare/rust.rs) selects Cargo an
 
 The controller looks for `liblto_plugin.so` in the program directories listed by the selected GCC's `-print-search-dirs`. A copy only in the library search path cannot supply the linker plugin. The plugin only needs to be readable. An ordinary test checks all six support files when `/usr/bin/gcc` is installed.
 
+For Python the isolated system interpreter reports the locations of its SQLite extension, selected standard library modules and loaded SQLite and Python libraries. Tool discovery runs in `/` with an empty environment and reads no project files.
+
 The [launcher](../crates/bench-cli/src/prepare/linux.rs) also uses pinned system tools, the loader and selected runtime libraries. See `tools` for the exact list. All other files under `/usr` remain visible and unpinned, including additional programs, Python modules and shared libraries. The kernel and service manager are trusted.
 
 Preparation streams at most 2 GiB of tools through SHA-256. `Installation::verify` checks the full list again from a supplied installation. A different host directory works if the same sandbox paths have the same contents and executable status. Within a session `Tools::check` checks device, inode, length and change time before and after each build. A missing or changed file stops preparation. The trusted installation must remain stable during use. The current trial runner has yet to call these checks.
@@ -48,6 +60,8 @@ A second case on Arch Linux compiled a synthetic dependency from a local registr
 
 The build script also checked Cargo's choice of GCC and saw only loopback interfaces. Separate synthetic programs linked the output directory to `/usr/bin`, used up the task allowance and filled the scratch disk. The controller refused the linked output and identified each exhausted resource.
 
+On Arch Linux the API lab built the same bytecode twice. A separate start returned 201 then 409 for the same POST and 200 with a balance of 17 for the GET. The reader saw two committed rows totaling 17 and refused writes. The lab also exercised broken migration, seed, readiness, application and shared module cases.
+
 ## Private prepared-environment-1
 
 All fields and file names are private. Keep them out of reports. Use the [suite encoding](suite.md#private-formats) and its path rules. `Record::read` requires canonical bytes and a trusted SHA-256. It rejects duplicates, extra or missing fields, other versions and documents over 1 MiB. This is a new sidecar. Earlier suites and plans have none and keep their original digests. No migration runs.
@@ -60,11 +74,27 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 | `recipe.root` | Project-relative working directory. Empty means the project root. |
 | `recipe.argv` | 1 to 128 UTF-8 strings of at most 4,096 bytes each, without NUL. The first names a pinned executable. |
 | `recipe.artifact` | Path below `/tmp/out`. The build must produce a regular file of 1 byte to 16 MiB. The helper refuses links from `out` through the final component. |
-| `recipe.packages_digest`, `recipe.services_digest` | The package pin is null or the [tree digest](suite.md#private-formats) of the verified archive filenames and bytes as ordinary files. The service pin must still be null. |
+| `recipe.packages_digest`, `recipe.services_digest` | The package pin is null or the [tree digest](suite.md#private-formats) of the verified archive filenames and bytes as ordinary files. The service pin is null or the SHA-256 of the [service document](#private-http-sqlite-1). The controller supports one of these inputs at a time. |
 | `tools` | Up to 4,096 absolute paths under `/usr` or `/tools`. Each names `sha256` of the exact contents, positive file size `bytes` and Boolean `executable`. |
 | `unpinned` | `["/usr"]`. The paths in `tools` are exceptions. |
 | `driver_digest` | SHA-256 of the launch and preparation code, helpers and limits. |
 | `limits` | `memory_bytes` 536870912 including scratch, no swap, `scratch_bytes` 268435456, `tasks` 48 processes and threads, `cpu_percent` 100 for one core and `timeout_seconds` 30 per build. |
+
+## Private http-sqlite-1
+
+[Schema](../crates/bench-cli/src/prepare/python/schema.json) · [Example](../crates/bench-cli/src/prepare/python/example.json)
+
+All fields and files are private. Use the same canonical encoding as the prepared record. `Service::read` takes a parsed document, the frozen source tree and its expected service digest. It rederives the entire document and checks that digest. Reject duplicate keys when importing bytes. Earlier records with a null service pin need no document and retain their original meaning.
+
+| Field | Meaning |
+| --- | --- |
+| `format` | Exactly `http-sqlite-1`. |
+| `service.start` | 1–128 arguments, each at most 4,096 UTF-8 bytes without NUL. First is `/usr/bin/python3`. No shell. |
+| `service.port_env`, `service.database_env` | Distinct variable names, up to 64 ASCII letters, digits or underscores, starting with a letter or underscore. Exclude `PATH`, `HOME`, `LANG` and the prefix `LD_`. |
+| `service.migration`, `service.seed` | Paths in the source tree to regular SQL files with nonblank UTF-8 text, no NUL and at most 65,536 bytes each. |
+| `migration_digest`, `seed_digest` | SHA-256 of the corresponding file bytes. |
+| `service.ready_path`, `service.ready_status` | A GET path as above and the required integer HTTP status, 200–599. |
+| `startup` | Ordered stage and deadline pairs from the environment graph. Migration and seed each have 3,000 milliseconds and readiness has 4,000. The outer service deadline still applies. |
 
 ## When a build stops
 
@@ -80,6 +110,7 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 | `Capacity` | Supply the shortfall in the named pool or wait for capacity. |
 | `CacheOwner` | The nonempty folder lacks the expected ownership marker. This can happen after an interrupted first open or with another trust scope. Leave the files alone and choose a fresh private folder. If the folder is still empty after a failed open, fix its permissions and those of its parents and retry in place. |
 | `Storage` | Check ownership, scope and exclusive access to the private cache or store, space and [leftovers](suite.md#clean-up-leftovers). |
+| `Service` | Check the named SQL stage, application exit, readiness path and status or size and completeness of the response. |
 | `Sandbox` | Check systemd, Bubblewrap and the limits. Creating many small files can exhaust memory before the helper can report a shortage of inodes. |
 | `Artifact` | Check the named output, its path under `/tmp/out` and its size. |
 | `Build` | The program returned a nonzero status. Check resource use, lockfile, inputs and arguments. |
@@ -88,11 +119,12 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 
 ## Reproduce
 
-Ordinary checks require no sandbox. The last command runs the opt-in synthetic lab on a trusted, disposable machine.
+Ordinary checks require no sandbox. The last two commands run the opt-in synthetic labs on a trusted, disposable machine.
 
 ```sh
 cargo test --locked -p modernflowbench-core --lib suite::prepared
 cargo test --locked -p modernflowbench --lib prepare::
 .venv/bin/python -I scripts/check-prepared.py
 cargo test --release --locked -p modernflowbench --lib prepare::tests::rust_library -- --exact --ignored --nocapture
+cargo test --release --locked -p modernflowbench --lib prepare::tests::http::python_api -- --exact --ignored --nocapture
 ```

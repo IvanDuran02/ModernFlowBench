@@ -53,9 +53,15 @@ def outcome(status, scratch, name):
     return artifact(scratch, name) or "missing"
 
 
-if __name__ == "__main__":
-    recipe = json.load(sys.stdin)
+def build(recipe):
     result = subprocess.run(recipe["argv"], cwd=Path("/work") / recipe["root"],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
-    sys.stdout.write(outcome(result.returncode, Path("/tmp"), recipe["artifact"]))
+    answer = outcome(result.returncode, Path("/tmp"), recipe["artifact"])
+    if len(answer) == 64 and recipe["services_digest"] is not None:
+        answer = check_api(recipe["root"], recipe["service"]) or answer
+    return answer
+
+
+if __name__ == "__main__":
+    sys.stdout.write(build(json.load(sys.stdin)))

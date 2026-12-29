@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "service", "startup", "migration_digest", "seed_digest"],
+  "properties": {
+    "format": {"const": "http-sqlite-1"},
+    "migration_digest": {"$ref": "#/$defs/digest"},
+    "seed_digest": {"$ref": "#/$defs/digest"},
+    "startup": {"const": [["migration", 3000], ["seed", 3000], ["ready", 4000]]},
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start", "port_env", "database_env", "migration", "seed", "ready_path", "ready_status"],
+      "properties": {
+        "start": {
+          "type": "array", "minItems": 1, "maxItems": 128,
+          "prefixItems": [{"const": "/usr/bin/python3"}],
+          "items": {"type": "string", "maxLength": 4096, "pattern": "^[^\\u0000]*$"}
+        },
+        "port_env": {"$ref": "#/$defs/variable"},
+        "database_env": {"$ref": "#/$defs/variable"},
+        "migration": {"$ref": "#/$defs/path"},
+        "seed": {"$ref": "#/$defs/path"},
+        "ready_path": {"type": "string", "pattern": "^/[!-~]*$", "maxLength": 1024},
+        "ready_status": {"type": "integer", "minimum": 200, "maximum": 599}
+      }
+    }
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64},
+    "variable": {"type": "string", "pattern": "^(?!LD_|PATH$|HOME$|LANG$)[A-Za-z_][A-Za-z_0-9]{0,63}$"},
+    "path": {"type": "string", "maxLength": 2048, "pattern": "^(?!/)(?!.*(?:^|/)(?:\\.|\\.\\.)(?:/|$))[^\\u0000-\\u001f]+$"}
+  }
+}

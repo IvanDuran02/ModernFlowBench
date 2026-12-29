@@ -516,12 +516,53 @@
       },
       "allOf": [
         {
+          "if": { "properties": { "end": { "const": "unusable" } } },
+          "then": { "properties": { "answer_digest": { "type": "string" } } }
+        },
+        {
           "if": { "properties": { "end": { "const": "exited" } } },
-          "then": { "properties": { "exit_code": { "type": "integer", "not": { "enum": [137, 143] } } } }
+          "then": {
+            "properties": {
+              "exit_code": {
+                "type": "integer",
+                "not": { "anyOf": [{ "enum": [126, 127] }, { "minimum": 129, "maximum": 192 }] }
+              },
+              "oom_kills": { "const": 0 }
+            }
+          }
         },
         {
           "if": { "properties": { "end": { "const": "out_of_memory" } } },
           "then": { "properties": { "oom_kills": { "type": "integer", "minimum": 1 } } }
+        },
+        {
+          "if": { "properties": { "end": { "const": "timeout" } } },
+          "then": { "properties": { "oom_kills": { "const": 0 } } }
+        },
+        {
+          "if": { "properties": { "end": { "const": "unsettled" } } },
+          "then": { "properties": { "operations": { "minItems": 1 } } }
+        },
+        {
+          "if": { "properties": { "end": { "const": "not_started" } } },
+          "then": { "properties": { "duration_ms": { "type": "null" }, "operations": { "maxItems": 0 } } }
+        },
+        {
+          "if": { "properties": { "end": { "enum": ["collected", "unusable", "interrupted"] } } },
+          "else": { "properties": { "answer_digest": { "type": "null" } } }
+        },
+        {
+          "if": { "properties": { "end": { "enum": ["interrupted", "not_started"] } } },
+          "else": { "properties": { "duration_ms": { "type": "integer" } } }
+        },
+        {
+          "if": { "properties": { "duration_ms": { "type": "null" } } },
+          "then": {
+            "properties": {
+              "answer_digest": { "type": "null" }, "exit_code": { "type": "null" }, "oom_kills": { "type": "null" }
+            }
+          },
+          "else": { "properties": { "proof": { "const": "emptied" } } }
         }
       ]
     },

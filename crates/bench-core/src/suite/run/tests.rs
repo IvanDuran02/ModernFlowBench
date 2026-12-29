@@ -168,13 +168,6 @@ fn a_report_has_to_be_consistent() {
         let limits = Refusal::Config("limits");
         assert_eq!(Run::new(&plan, setup).err(), Some(limits));
     }
-    for (ms, expected) in [((1 << 53) - 1, None), (1 << 53, wrong.clone())] {
-        let endless = Report {
-            duration_ms: Some(ms),
-            ..report(0)
-        };
-        assert_eq!(refused(endless, Some(&left)), expected);
-    }
     let id = "a".repeat(64);
     for (requests, code, expected) in [
         (MAX_OPERATIONS, 255, None),
@@ -188,46 +181,143 @@ fn a_report_has_to_be_consistent() {
         };
         assert_eq!(refused(extreme, Some(&left)), expected);
     }
-    // Without this evidence, somebody else could have ended the worker.
-    for (end, code) in [
-        (End::Exited, None),
-        (End::Exited, Some(137)),
-        (End::Exited, Some(143)),
-        (End::OutOfMemory, Some(1)),
-    ] {
-        let guess = Report {
-            end,
-            exit_code: code,
-            ..report(0)
-        };
-        assert_eq!(refused(guess, None), wrong);
-    }
     let missing = refused(report(plan.schedule().len()), Some(&left));
     assert_eq!(missing, Some(Refusal::Format("cell")));
+}
 
-    for (end, phase) in [
-        (End::Unusable, "failed"),
-        (End::Exited, "failed"),
-        (End::OutOfMemory, "uncertain"),
-        (End::Protocol, "failed"),
-        (End::Refused, "failed"),
-        (End::Timeout, "failed"),
-        (End::Unsettled, "uncertain"),
-        (End::Interrupted, "uncertain"),
-        (End::Cancelled, "cancelled"),
-        (End::NotStarted, "cancelled"),
-    ] {
-        let other = Report {
-            end,
-            exit_code: Some(1),
-            oom_kills: Some(1),
-            ..report(0)
-        };
-        assert_eq!(refused(other.clone(), Some(&left)), wrong);
-        let trial = run.record(&plan, other, None).unwrap();
+/// Every end needs its own evidence, and nothing may contradict it.
+#[test]
+fn an_end_has_to_fit_what_was_seen() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let left = after(&plan, 0, &[]);
+    let limit = 1000 * plan.timeout_seconds();
+    let silent = Report {
+        answer: None,
+        ..report(0)
+    };
+    // A successor only has the journal.
+    let lost = Report {
+        duration_ms: None,
+        oom_kills: None,
+        proof: Proof::Absent,
+        ..silent.clone()
+    };
+    let with = |change: &dyn Fn(&mut Report), report: &Report| {
+        let mut report = report.clone();
+        change(&mut report);
+        report
+    };
+    let own = with(&|r| r.exit_code = Some(1), &silent);
+    let killed = with(&|r| r.oom_kills = Some(1), &silent);
+    let late = with(&|r| r.duration_ms = Some(limit), &silent);
+    let idle = with(&|r| r.operations.clear(), &lost);
+    let ends = [
+        (End::Unusable, "failed", &report(0)),
+        (End::Exited, "failed", &own),
+        (End::OutOfMemory, "uncertain", &killed),
+        (End::Protocol, "failed", &silent),
+        (End::Refused, "failed", &silent),
+        (End::Timeout, "failed", &late),
+        (End::Unsettled, "uncertain", &silent),
+        (End::Interrupted, "uncertain", &lost),
+        (End::Interrupted, "uncertain", &report(0)),
+        (End::Cancelled, "cancelled", &silent),
+        (End::NotStarted, "cancelled", &idle),
+    ];
+    let wrong = Some(Refusal::Format("report"));
+    let record = |end, report: &Report| run.record(&plan, with(&|r| r.end = end, report), None);
+    for (end, phase, report) in ends {
+        let trial = record(end, report).unwrap();
         assert_eq!(document(trial.objects(), trial.attempt())["phase"], phase);
         assert!(trial.capture().is_none() && trial.result().is_none());
+        let edited = with(&|r| r.end = end, report);
+        assert_eq!(run.record(&plan, edited, Some(&left)).err(), wrong);
     }
+
+    type Change<'a> = &'a dyn Fn(&mut Report);
+    let answer: Change = &|r| r.answer = Some("done".into());
+    let unseen: Change = &|r| r.duration_ms = None;
+    let changes: [(End, &Report, &[Change]); 11] = [
+        (
+            End::Unusable,
+            &report(0),
+            &[
+                &|r| r.answer = None,
+                &|r| r.duration_ms = Some(limit),
+                unseen,
+            ],
+        ),
+        (
+            End::Exited,
+            &own,
+            &[
+                &|r| r.exit_code = None,
+                &|r| r.exit_code = Some(126),
+                &|r| r.exit_code = Some(127),
+                &|r| r.exit_code = Some(129),
+                &|r| r.exit_code = Some(192),
+                &|r| r.oom_kills = Some(1),
+                &|r| r.oom_kills = None,
+                answer,
+                unseen,
+            ],
+        ),
+        (
+            End::OutOfMemory,
+            &killed,
+            &[&|r| r.oom_kills = Some(0), &|r| r.oom_kills = None, answer],
+        ),
+        (End::Protocol, &silent, &[answer, unseen]),
+        (End::Refused, &silent, &[answer, unseen]),
+        (
+            End::Timeout,
+            &late,
+            &[
+                &|r| r.duration_ms = Some(limit - 1),
+                &|r| r.duration_ms = Some(1 << 53),
+                &|r| r.oom_kills = Some(1),
+                &|r| r.oom_kills = None,
+                answer,
+                unseen,
+            ],
+        ),
+        (
+            End::Unsettled,
+            &silent,
+            &[&|r| r.operations.clear(), answer, unseen],
+        ),
+        (
+            End::Interrupted,
+            &lost,
+            &[
+                answer,
+                &|r| r.exit_code = Some(0),
+                &|r| r.oom_kills = Some(0),
+                // Whoever talked to the worker has stopped it as well.
+                &|r| r.duration_ms = Some(1),
+            ],
+        ),
+        (
+            End::Cancelled,
+            &silent,
+            &[answer, unseen, &|r| r.proof = Proof::Restarted],
+        ),
+        (
+            End::NotStarted,
+            &idle,
+            &[answer, &|r| r.operations = report(0).operations],
+        ),
+        (End::NotStarted, &silent, &[&|_| ()]),
+    ];
+    for (n, (end, report, changes)) in changes.into_iter().enumerate() {
+        for (m, change) in changes.iter().enumerate() {
+            let refused = record(end, &with(*change, report)).err();
+            assert_eq!(refused, wrong, "{n} {m}");
+        }
+    }
+    let slow = with(&|r| r.duration_ms = Some(limit), &report(0));
+    assert_eq!(run.record(&plan, slow, Some(&left)).err(), wrong);
 }
 
 #[test]
@@ -330,6 +420,8 @@ fn a_forged_conclusion_is_noticed() {
     // Without a capture, only the attempt itself can show it.
     let late = Report {
         end: End::Timeout,
+        duration_ms: Some(1000 * plan.timeout_seconds()),
+        answer: None,
         ..report(0)
     };
     let trial = run.record(&plan, late, None).unwrap();

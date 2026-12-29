@@ -35,15 +35,17 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | --- | --- | --- |
 | `collected` | An answer in time, and files that can be compared. | `collected` |
 | `unusable` | An answer, but a file is not a plain file with a [valid path](suite.md#when-something-is-refused), or there are too many files or bytes. A worker can add 50,000 files and folders, and the [size limits](suite.md#limits) of a project apply to the result. | `failed` |
-| `exited` | The worker ended on its own without an answer. | `failed` |
-| `out_of_memory` | No answer, and the kernel killed something in the sandbox for lack of memory. The worker, the limit or other programs on this computer can be the reason. | `uncertain` |
+| `exited` | The worker ended without an answer, with a status that only it can have chosen. | `failed` |
+| `out_of_memory` | The worker ended without an answer or was too late, and the kernel killed something in the sandbox for lack of memory. The worker, the limit or other programs on this computer can be the reason. | `uncertain` |
 | `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow, or a worker that shut the connection down and went on. | `failed` |
 | `refused` | The worker asked for inference without an approval, for more than was approved, or more than 10,000 times. Nothing is open at the provider. | `failed` |
 | `timeout` | No answer before the deadline of the plan. It starts with the launch and includes the time that inference takes. A worker that only closes its output ends here too. | `failed` |
 | `unsettled` | A request may have used allowance, and no receipt came back, also if the time was over by then. [Reconcile it](broker.md) before the allowance is free again. | `uncertain` |
-| `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The worker was killed by `SIGKILL` or `SIGTERM`, and nobody knows who sent it. A request or reply contained a grader marker. The approval ended early, the broker failed before it sent a request, or the provider returned a text that the protocol cannot carry. | `uncertain` |
+| `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The worker gave no answer, and for a second or more nobody listened to it, because the computer slept, the coordinator was paused or another program blocked a journal. It ended by a signal, and nobody knows who sent it. Nobody could tell whether the kernel killed something for lack of memory. Its status was 126 or 127, which can mean that it never started, for example because its interpreter is not in `/usr`. A request or reply contained a grader marker. The approval ended early, the broker failed before it sent a request, or the provider returned a text that the protocol cannot carry. The `detail` of the record says which it was, except after a lost coordinator. | `uncertain` |
 | `cancelled` | Somebody cancelled it after the launch. | `cancelled` |
 | `not_started` | The worker never got its task. The place stays free, and the next turn gets it. | `cancelled` |
+
+The phase is `failed` only if the evidence points to the worker. A worker can cause some of the uncertain ends itself, for example with a signal to itself. Many of them in one arm are therefore a finding of their own, and no reason to leave those trials out.
 
 **After a crash,** `Runner::open` first stops whatever is left of the last attempt. Then it records it as `interrupted` or `not_started` and continues with the next free place. If the service manager cannot say whether everything has stopped, opening fails and nothing is recorded. A sandbox also ends on its own about one minute after the deadline, even if nobody comes back. If the coordinator is lost while a sandbox still starts, its worker finds nobody at the other end and does not run.
 
@@ -115,7 +117,7 @@ A scope names one attempt, one plan, one route and what leaves the computer. The
 | `trial-1` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |
 | | `end`, `detail` | [How it ended](#how-a-trial-ends), and a text for people or `null`. The text can contain names that the worker chose. |
 | | `duration_ms` | From the launch until nothing of the worker ran any more, in milliseconds. `null` if nobody measured it. |
-| | `exit_code` | Status of the worker, 0 to 255. After a signal it is 128 and the number of the signal. `null` if the worker did not end on its own. |
+| | `exit_code` | Status of the worker, 0 to 255. After a signal it is 128 and the number of the signal. 126 and 127 can come from the shell that starts the worker. `null` if the worker did not end on its own. |
 | | `oom_kills` | How many processes of the sandbox the kernel killed for lack of memory. `null` if nobody counted them. |
 | | `operations` | Requests, in order, at most 10,000. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |
 | | `answer_digest`, `edit_digest` | The bytes of the answer and the `edit-1` document. `null` if there is none. |
@@ -136,7 +138,7 @@ Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user s
 - **Visible.** A worker can see which programs are installed in `/usr`, and what the kernel tells everyone about the computer. An update of the system between two trials changes the tools of the later one. Nothing notices that yet.
 - **Memory.** All files count towards the memory limit. A dependency cache or a large build can need more than fits.
 - **Disk.** One trial adds at most the changed files, up to 64 MiB, and its records. Nothing is deleted during a run.
-- **Time.** The deadline follows the clock of the computer, including sleep. A worker that shares the computer with other programs has less of it.
+- **Time.** The deadline follows the clock of the computer, including sleep. A trial without an answer after a sleep is not held against the worker, but its place is used up. Pauses of less than a second count as its time, and so does a provider that is slow. A worker that shares the computer with other programs has less of it.
 - **Workers.** Only scripts have run here. No agent has, and nothing here says anything about a real workflow. Live checks belong to M2.6b.
 - **One at a time.** Parallel workers, retries and one budget for several runs belong to later milestones.
 

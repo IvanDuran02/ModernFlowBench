@@ -680,10 +680,15 @@ fn a_worker_is_not_blamed_for_what_others_did() {
     let silent: fn(&mut Inside) = |_| ();
     let table = [
         (silent, false, (Some(1), Some(0)), End::Exited),
-        (silent, false, (Some(139), None), End::Exited),
-        // Anyone can send these signals.
-        (silent, false, (Some(137), None), End::Interrupted),
+        (silent, false, (Some(255), Some(0)), End::Exited),
+        // Nobody could count what the kernel killed.
+        (silent, false, (Some(1), None), End::Interrupted),
+        // Anyone can send a signal.
+        (silent, false, (Some(129), None), End::Interrupted),
         (silent, false, (Some(143), Some(0)), End::Interrupted),
+        // The shell could not start it, or it ended like that itself.
+        (silent, false, (Some(126), Some(0)), End::Interrupted),
+        (silent, false, (Some(127), Some(0)), End::Interrupted),
         (silent, false, (Some(137), Some(1)), End::OutOfMemory),
         (silent, false, (None, Some(2)), End::OutOfMemory),
         (silent, false, (None, Some(0)), End::Interrupted),
@@ -712,8 +717,37 @@ fn a_worker_is_not_blamed_for_what_others_did() {
             (end, exit.0, exit.1),
             "{n}"
         );
+        let unclear = report.detail.as_deref() == Some("may not have started");
+        assert_eq!(unclear, matches!(exit.0, Some(126 | 127)), "{n}");
         let receipt = &runner.receipts().unwrap()[0];
         assert_eq!(runner.trial(receipt).unwrap().report(), report);
+    }
+}
+
+/// It may have waited for something that the kernel killed. The time of a
+/// provider belongs to its workflow.
+#[test]
+fn a_late_worker_is_not_always_to_blame() {
+    let plan = hasty();
+    for (kills, end) in [
+        (Some(0), End::Timeout),
+        (Some(1), End::OutOfMemory),
+        (None, End::Interrupted),
+    ] {
+        let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
+        *fake.0.exit.lock().unwrap() = (None, kills);
+        let mut runner = fake.create(&plan).unwrap();
+        let account = Account::new(1, 1);
+        let turn = runner.turn().unwrap().unwrap();
+        let mut slow = |_: &str| {
+            sleep(Duration::from_millis(1200));
+            (demand(), "text".to_owned())
+        };
+        let inference = account.inference(&turn, &mut slow).unwrap();
+        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        assert_eq!(trial.report().end, end);
+        let detail = trial.report().detail.as_deref().unwrap();
+        assert_eq!(detail == "no answer in time", kills.is_some());
     }
 }
 
@@ -809,48 +843,84 @@ fn a_worker_cannot_outlast_its_time_or_a_cancellation() {
     assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
 }
 
-/// Somebody else can use a journal for longer than a trial may take.
+/// Somebody else can use a journal for longer than a trial may take. The worker
+/// cannot do anything about that.
 #[test]
 fn nothing_is_sent_while_a_journal_is_busy() {
     let plan = hasty();
-    let check = &|broker: bool| {
+    let check = &|broker: bool, broken: bool| {
         let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
         let mut runner = fake.create(&plan).unwrap();
         let account = Account::new(1, 1);
         let turn = runner.turn().unwrap().unwrap();
-        let journal = if broker {
-            account.scratch.0.join("runner.sqlite3")
-        } else {
-            fake.dir().join("run.sqlite3")
-        };
-        let mut script = |_: &str| {
-            let other = Connection::open(&journal).unwrap();
-            other.execute_batch("BEGIN IMMEDIATE").unwrap();
-            spawn(move || {
-                sleep(Duration::from_millis(1200));
-                drop(other);
-            });
-            (demand(), "text".to_owned())
-        };
+        let journals = [fake.dir().join("run.sqlite3"), account.journal()];
+        let mut script = busy(&journals[usize::from(broker)], broken);
         let inference = account.inference(&turn, &mut script).unwrap();
         let trial = runner.run(turn, Some(inference), &never()).unwrap();
-        assert_eq!(trial.report().end, End::Timeout);
-        assert_eq!(trial.report().operations.len(), 1);
+        let report = trial.report();
+        assert_eq!(report.end, End::Interrupted);
+        let detail = if broken { "Storage" } else { "nobody listened" };
+        assert!(report.detail.as_ref().unwrap().starts_with(detail));
+        assert_eq!(report.operations.len(), 1);
         assert_eq!(account.broker.calls(), Ok(0));
-        // Nobody has to reconcile it.
-        account
-            .lease(Scope {
+        if !broken {
+            // Nobody has to reconcile it.
+            let scope = Scope {
                 attempt: id(1),
                 ..trial_scope(&runner)
-            })
-            .unwrap();
+            };
+            account.lease(scope).unwrap();
+        }
     };
     std::thread::scope(|scope| {
-        for broker in [true, false] {
-            scope.spawn(move || check(broker));
+        for (broker, broken) in [(true, false), (true, true), (false, false)] {
+            scope.spawn(move || check(broker, broken));
         }
     });
 }
+
+/// It may have given up because nobody listened. An answer still counts.
+#[test]
+fn a_pause_is_not_held_against_a_worker() {
+    let plan = locked();
+    for (answers, end) in [(false, End::Interrupted), (true, End::Collected)] {
+        let fake = Fake::new(move |inside, _| {
+            assert!(inside.ask(1).is_some());
+            if answers {
+                inside.answer();
+            }
+        });
+        *fake.0.exit.lock().unwrap() = (Some(1), Some(0));
+        let mut runner = fake.create(&plan).unwrap();
+        let account = Account::new(1, 1);
+        let turn = runner.turn().unwrap().unwrap();
+        let mut script = busy(&account.journal(), false);
+        let inference = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        assert_eq!(trial.report().end, end);
+    }
+}
+
+/// Somebody else uses this journal for more than a second, and may leave one
+/// that refuses every request.
+fn busy(journal: &Path, broken: bool) -> impl FnMut(&str) -> (Simulated, String) + use<> {
+    let journal = journal.to_owned();
+    move |_| {
+        let other = Connection::open(&journal).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        if broken {
+            let refuse = "CREATE TRIGGER broken BEFORE INSERT ON dispatch
+                BEGIN SELECT RAISE(ABORT,'broken'); END";
+            other.execute_batch(refuse).unwrap();
+        }
+        spawn(move || {
+            sleep(Duration::from_millis(1200));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        (demand(), "text".to_owned())
+    }
+}
+
 fn trial_scope(runner: &Runner<'_>) -> Scope {
     let turn = runner.turn().unwrap().unwrap();
     turn.scope(id(1), route(Billing::Subscription))
@@ -1174,6 +1244,9 @@ fn route(billing: Billing) -> Route {
 impl Account {
     pub(super) fn new(limit: i64, each: i64) -> Self {
         Self::with(limit, each, Billing::Subscription)
+    }
+    fn journal(&self) -> PathBuf {
+        self.scratch.0.join("runner.sqlite3")
     }
     fn with(limit: i64, each: i64, billing: Billing) -> Self {
         let scratch = Scratch::new();

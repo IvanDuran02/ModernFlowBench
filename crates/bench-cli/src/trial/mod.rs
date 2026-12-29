@@ -16,7 +16,7 @@ use crate::broker::{
 use files::Problem;
 use modernflowbench_core::suite::{
     Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, MAX_OPERATIONS, Namespace, Proof, Refusal,
-    Report, Run, Setup, Sha, Stamp, Tree, Trial, UNCLEAR_EXITS,
+    Report, Run, Setup, Sha, Stamp, Tree, Trial, own_exit,
 };
 use rusqlite::Connection;
 use sandbox::{Host, Spec, Systemd};
@@ -28,6 +28,7 @@ use std::{
     os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
 };
 
 pub use journal::Receipt;
@@ -37,6 +38,8 @@ const GRACE_SECONDS: u64 = 60;
 /// Memory that a worker needs at least, besides its own file and those of its
 /// arm. The lab checks that this is enough for a script.
 const LEAST_MEMORY: u64 = 32 << 20;
+/// A worker that nobody listened to for this long may have needed that time.
+const ABSENT_MS: i64 = 1000;
 /// Requests in one trial. Tests cannot wait for that many.
 const MOST_REQUESTS: usize = if cfg!(test) { 20 } else { MAX_OPERATIONS };
 
@@ -407,8 +410,11 @@ impl<'p> Runner<'p> {
             received: Vec::new(),
             deadline,
             cancel,
+            looked: began.into(),
+            absent: false.into(),
         };
         let ended = talk.run(&task, inference);
+        let absent = talk.absent.get();
         self.point("answered")?;
         // A worker can close the conversation and go on.
         let left_early = matches!(ended, Err((End::Exited, _))) && !room.ended();
@@ -442,18 +448,22 @@ impl<'p> Runner<'p> {
                 let problem = problem.map(|text| text.escape_debug().to_string());
                 (report.end, report.detail) = (end, problem);
             }
-            // The worker is not to blame if something else ended it.
-            Err((End::Exited, detail)) => {
+            // The worker is not to blame if something else can be the reason.
+            Err((end @ (End::Exited | End::Timeout), detail)) => {
                 let killed = report.oom_kills.is_some_and(|kills| kills > 0);
-                (report.end, report.detail) = match report.exit_code {
-                    _ if killed => (End::OutOfMemory, Some(detail)),
-                    _ if left_early => (End::Protocol, Some("closed the conversation".into())),
-                    Some(code) if UNCLEAR_EXITS.contains(&code) => {
-                        (End::Interrupted, Some("killed by an unknown sender".into()))
-                    }
-                    Some(_) => (End::Exited, Some(detail)),
-                    None => (End::Interrupted, Some("ended from outside".into())),
+                let other = |text: &str| (End::Interrupted, text.to_owned());
+                let (end, detail) = match (end, report.exit_code) {
+                    _ if killed => (End::OutOfMemory, detail),
+                    _ if left_early => (End::Protocol, "closed the conversation".into()),
+                    _ if absent => other("nobody listened for a while"),
+                    _ if report.oom_kills.is_none() => other("may have lacked memory"),
+                    (End::Timeout, _) => (end, detail),
+                    (_, None) => other("ended from outside"),
+                    (_, Some(126 | 127)) => other("may not have started"),
+                    (_, Some(code)) if !own_exit(code) => other("ended by a signal"),
+                    _ => (end, detail),
                 };
+                (report.end, report.detail) = (end, Some(detail));
             }
             Err((end, detail)) => (report.end, report.detail) = (end, Some(detail)),
         }
@@ -572,6 +582,10 @@ struct Talk<'a> {
     received: Vec<u8>,
     deadline: i64,
     cancel: &'a AtomicBool,
+    /// When this last looked after the worker.
+    looked: std::cell::Cell<i64>,
+    /// Whether it once did not for so long that the worker may have lost time.
+    absent: std::cell::Cell<bool>,
 }
 
 type Ended<T> = std::result::Result<T, (End, String)>;
@@ -623,7 +637,11 @@ impl Talk<'_> {
         if self.plan.leaks(input.as_bytes()) {
             return Err(marked("request"));
         }
+        // Only the provider may take its time, unless the computer sleeps.
+        let asked = Instant::now();
         let (simulated, text) = (to.script)(input);
+        let took = i64::try_from(asked.elapsed().as_millis()).unwrap_or(i64::MAX);
+        self.looked.set(self.looked.get().saturating_add(took));
         // That can take time. Nothing is sent once the trial has to end.
         self.valid()?;
         // If this coordinator is lost, its successor still knows the request.
@@ -647,20 +665,26 @@ impl Talk<'_> {
         if sent && !settled {
             return Err((End::Unsettled, detail));
         }
-        self.valid()?;
-        // Nothing but the number of its requests is up to the worker.
         match error {
-            broker::Error::Exhausted => Err((End::Refused, detail)),
-            _ => Err((End::Interrupted, detail)),
+            // Nothing but the number of its requests is up to the worker.
+            broker::Error::Exhausted => return Err((End::Refused, detail)),
+            // It was too late, for the trial or only for the approval.
+            broker::Error::Expired => self.valid()?,
+            _ => (),
         }
+        Err((End::Interrupted, detail))
     }
 
     /// Fails as soon as this attempt has to end.
     fn valid(&self) -> Ended<()> {
+        let now = boot_ms();
+        if now - self.looked.replace(now) >= ABSENT_MS {
+            self.absent.set(true);
+        }
         if self.cancel.load(Ordering::Relaxed) {
             return Err((End::Cancelled, "cancelled".into()));
         }
-        if boot_ms() >= self.deadline {
+        if now >= self.deadline {
             return Err((End::Timeout, "no answer in time".into()));
         }
         Ok(())

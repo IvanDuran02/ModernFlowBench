@@ -62,7 +62,7 @@ pub use freeze::{Cases, Environment, MAX_BLOB, Rejection, Suite, Validated};
 pub use plan::{Cell, Config, Draft, Exclusion, Identity, Locked, Request};
 pub use profile::{Profile, Start};
 pub use records::{Id, Namespace, Objects, Sha, Stamp};
-pub use run::{Edit, End, Limits, MAX_OPERATIONS, Proof, Report, Run, Setup, Trial, UNCLEAR_EXITS};
+pub use run::{Edit, End, Limits, MAX_OPERATIONS, Proof, Report, Run, Setup, Trial, own_exit};
 pub use strict::MAX_JSON;
 pub use tree::{File, MAX_BYTES, MAX_FILE, MAX_FILES, Patch, Tree};
 

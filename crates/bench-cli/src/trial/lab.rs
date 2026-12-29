@@ -360,14 +360,14 @@ send(answer="done")
         Option<u64>,
     );
     let close = "socket.socket(fileno=1).shutdown(socket.SHUT_RDWR)";
-    let signal = "os.kill(os.getpid(), signal.SIGTERM)";
+    let signal = "os.kill(os.getpid(), signal.SIGHUP)";
     let table: [Row; 12] = [
         (&long, "send(answer='done')", &nothing, End::Collected, None),
         (&long, full, &nothing, End::Unusable, None),
         (&long, "sys.exit(3)", &nothing, End::Exited, Some(3)),
         (&long, eater, &nothing, End::OutOfMemory, Some(137)),
         (&long, "", &stop, End::Interrupted, None),
-        (&long, signal, &nothing, End::Interrupted, Some(143)),
+        (&long, signal, &nothing, End::Interrupted, Some(129)),
         (&long, "send(run='id')", &nothing, End::Protocol, None),
         (&long, close, &nothing, End::Protocol, None),
         // The sandbox itself still holds the other end.
@@ -405,6 +405,32 @@ send(answer="done")
     });
 }
 
+/// Its parent waits for a child that the kernel has killed.
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_lost_child_can_be_the_reason_for_a_late_worker() {
+    let body = "if os.fork() == 0:\n    b'x' * (1 << 30)\ntime.sleep(60)";
+    let trial = trial_of(&hasty(), body, &NEVER, &|_| ());
+    let report = trial.report();
+    assert_eq!((report.end, report.exit_code), (End::OutOfMemory, None));
+    assert!(report.duration_ms >= Some(1000));
+}
+
+/// Nobody can be blamed for what never ran.
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_worker_without_its_interpreter_has_not_failed() {
+    let (scratch, plan) = (Scratch::new(), locked());
+    let worker = b"#!/usr/bin/not-installed\n";
+    let (dir, limits) = (scratch.0.join("run"), setup().limits);
+    let mut runner = Runner::create(&dir, &plan, setup().stamp, worker, limits).unwrap();
+    let turn = runner.turn().unwrap().unwrap();
+    let trial = runner.run(turn, None, &never()).unwrap();
+    let report = trial.report();
+    assert_eq!(report.end, End::Interrupted);
+    assert_eq!(report.detail.as_deref(), Some("may not have started"));
+}
+
 /// Give a worker its task, wait for its answer, and return its folder.
 fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
     let (db, cancel) = (rusqlite::Connection::open_in_memory().unwrap(), never());
@@ -418,6 +444,8 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         received: Vec::new(),
         deadline: boot_ms() + 30_000,
         cancel: &cancel,
+        looked: boot_ms().into(),
+        absent: false.into(),
     };
     let task = wire::task(session, None, "prompt").unwrap();
     assert_eq!(talk.run(&task, None), Ok("done".into()));
@@ -571,6 +599,53 @@ fn a_killed_coordinator_leaves_nothing_behind() {
         assert_eq!(Systemd.clear(&service), Ok(Proof::Absent));
     }
     assert!(launches >= 2);
+}
+
+/// The answer of the worker is there in time, but nobody can tell.
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_paused_coordinator_does_not_blame_the_worker() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let plan = hasty();
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let mut runner = Runner::open(dir.as_ref(), &plan).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        runner.run(turn, None, &never()).unwrap();
+        return;
+    }
+    let (scratch, limits) = (Scratch::new(), setup().limits);
+    let dir = scratch.0.join("run");
+    let worker = worker("time.sleep(0.4)\nsend(answer='done')\ntime.sleep(60)");
+    drop(Runner::create(&dir, &plan, setup().stamp, &worker, limits).unwrap());
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    let name = "trial::lab::a_paused_coordinator_does_not_blame_the_worker";
+    child.args(["--exact", name, "--ignored"]).env(CHILD, &dir);
+    let mut child = child.spawn().unwrap();
+    let launched = || {
+        let db = journal::open(&dir).unwrap();
+        let mut launch = db.prepare("SELECT 1 FROM launch").unwrap();
+        launch.exists([]).unwrap()
+    };
+    let end = Instant::now() + Duration::from_secs(20);
+    while !launched() {
+        assert!(Instant::now() < end && child.try_wait().unwrap().is_none());
+        sleep(Duration::from_millis(1));
+    }
+    // The worker already has its task.
+    sleep(Duration::from_millis(100));
+    let process = Pid::from_child(&child);
+    kill_process(process, Signal::STOP).unwrap();
+    sleep(Duration::from_millis(1500));
+    kill_process(process, Signal::CONT).unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let runner = Runner::open(&dir, &plan).unwrap();
+    let trial = runner.trial(&runner.receipts().unwrap()[0]).unwrap();
+    let ended = (trial.report().end, trial.report().detail.as_deref());
+    assert_eq!(
+        ended,
+        (End::Interrupted, Some("nobody listened for a while"))
+    );
 }
 
 /// Nobody has to come back for a sandbox to end.

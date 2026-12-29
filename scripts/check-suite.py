@@ -464,9 +464,17 @@ invalid = {
         lambda d: d.update(managed=["../a"]), lambda d: d.update(attempt="1"), lambda d: d.pop("marked"),
         lambda d: d.update(exit_code=-1), lambda d: d.update(exit_code=256), lambda d: d.update(oom_kills="1"),
         lambda d: d.update(operations=["1" * 64] * 10001),
-        lambda d: d.update(empty, end="exited", exit_code=None),
-        lambda d: d.update(empty, end="exited", exit_code=137),
-        lambda d: d.update(empty, end="out_of_memory", oom_kills=0)],
+        # Contradictions between how a trial ended and what was seen.
+        *(lambda d, change=change: d.update({**empty, "exit_code": None, "oom_kills": 0, **change})
+          for change in [
+            dict(end="exited"), dict(end="exited", exit_code=127), dict(end="exited", exit_code=129),
+            dict(end="exited", exit_code=192), dict(end="exited", exit_code=1, oom_kills=1),
+            dict(end="exited", exit_code=1, oom_kills=None), dict(end="out_of_memory"),
+            dict(end="timeout", oom_kills=1), dict(end="timeout", oom_kills=None),
+            dict(end="unsettled", operations=[]), dict(end="unusable"),
+            dict(end="protocol", duration_ms=None, oom_kills=None), dict(end="refused", proof="absent"),
+            dict(end="cancelled", answer_digest="0" * 64), dict(end="interrupted", duration_ms=None),
+            dict(end="not_started"), dict(end="not_started", duration_ms=None, oom_kills=None)])],
     "edit-1": [
         lambda d: d["files"].update(a="2 " + "0" * 64), lambda d: d["files"].update(a="text"),
         lambda d: d["files"].update({"/a": None})],

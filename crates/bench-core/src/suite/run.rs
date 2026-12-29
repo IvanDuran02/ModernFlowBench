@@ -17,9 +17,13 @@ use std::collections::BTreeMap;
 /// Requests for inference in one trial, so that its record always fits.
 pub const MAX_OPERATIONS: usize = 10_000;
 
-/// Status of a process after `SIGKILL` and `SIGTERM`. Anyone can send these, so
-/// they do not show that a worker ended on its own.
-pub const UNCLEAR_EXITS: [u64; 2] = [137, 143];
+/// Whether this status shows that a worker ran and ended on its own. The shell
+/// that starts it uses 126 and 127 if it cannot, and 128 and the number of a
+/// signal can come from anyone who sent that signal.
+#[must_use]
+pub fn own_exit(code: u64) -> bool {
+    matches!(code, 0..=125 | 128 | 193..=255)
+}
 
 /// What one trial may use. The same for every trial of a run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +246,42 @@ pub struct Run {
     objects: Objects,
 }
 
+/// Whether something like this can have happened to a worker with `limit`
+/// milliseconds. Nobody may blame it without evidence that it was at fault.
+fn consistent(report: &Report, edited: bool, limit: u64) -> bool {
+    let answered = report.answer.is_some();
+    let asked = !report.operations.is_empty();
+    let killed = report.oom_kills.is_some_and(|kills| kills > 0);
+    // Not if nobody counted.
+    let spared = report.oom_kills == Some(0);
+    let own = report.exit_code.is_some_and(own_exit);
+    // The coordinator that talked to the worker has also stopped it. Another
+    // one only knows what the journal says.
+    let talked = report.duration_ms.is_some();
+    let known = match talked {
+        true => report.proof == Proof::Emptied,
+        false => !answered && report.exit_code.is_none() && report.oom_kills.is_none(),
+    };
+    let in_time = report.duration_ms.is_some_and(|ms| ms < limit);
+    let possible = match report.end {
+        End::Collected | End::Unusable => answered && in_time,
+        End::Exited => own && spared && !answered,
+        End::OutOfMemory => killed && !answered,
+        End::Timeout => talked && !in_time && spared && !answered,
+        End::Unsettled => talked && asked && !answered,
+        End::Protocol | End::Refused | End::Cancelled => talked && !answered,
+        End::Interrupted => true,
+        End::NotStarted => !talked && !asked,
+    };
+    let numbers = [report.duration_ms, report.oom_kills];
+    known
+        && possible
+        && edited == (report.end == End::Collected)
+        && numbers.iter().flatten().all(|n| *n <= strict::SAFE)
+        && report.exit_code.is_none_or(|code| code <= 255)
+        && report.operations.len() <= MAX_OPERATIONS
+}
+
 impl Run {
     pub fn new(plan: &Locked, setup: Setup) -> Result<Self> {
         setup.stamp.check()?;
@@ -308,21 +348,7 @@ impl Run {
         }
         let cell = plan.schedule().get(report.cell);
         let cell = cell.ok_or(Refusal::Format("cell"))?;
-        let collected = report.end == End::Collected;
-        // Nobody may blame a worker without evidence that it was at fault.
-        let founded = match report.end {
-            End::Exited => report
-                .exit_code
-                .is_some_and(|code| !UNCLEAR_EXITS.contains(&code)),
-            End::OutOfMemory => report.oom_kills.is_some_and(|kills| kills > 0),
-            _ => true,
-        };
-        let numbers = [report.duration_ms, report.exit_code, report.oom_kills];
-        let safe = numbers.iter().flatten().all(|n| *n <= strict::SAFE)
-            && report.exit_code.is_none_or(|code| code <= 255)
-            && report.operations.len() <= MAX_OPERATIONS;
-        let complete = collected == left.is_some() && (!collected || report.answer.is_some());
-        if !(founded && safe && complete) {
+        if !consistent(&report, left.is_some(), 1000 * plan.timeout_seconds()) {
             return Err(Refusal::Format("report"));
         }
         let edit = left.map(|left| plan.judge(report.cell, left)).transpose()?;

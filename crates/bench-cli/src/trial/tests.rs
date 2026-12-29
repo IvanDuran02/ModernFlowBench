@@ -1693,15 +1693,30 @@ fn revocation_ends_the_conversation() {
         if action == "wait" {
             let paused = report.paused_ms.unwrap();
             assert!(delay_ms == 0 || paused >= 1000, "{context}");
-            // A slow shutdown cannot buy the poll any extra time.
+            // Only a measured stall can excuse a slow poll on the first try.
             let limit = Duration::from_millis(1000 + paused.saturating_sub(delay_ms));
             assert!(waited.is_some_and(|time| time < limit), "{context}");
         }
-        trial
+        (trial, waited)
     };
-    run("wait", 1100);
-    for action in ["answer", "ask", "wait", "stopping"] {
-        check_end(End::Interrupted, action, || run(action, 0));
+    // Require a prompt EOF even if every shutdown stalls. A pause after
+    // the worker saw EOF cannot cast doubt on the conversation poll.
+    for delay_ms in [0, 1100] {
+        for sample in 1..=2 {
+            let (trial, waited) = run("wait", delay_ms);
+            if waited.unwrap() < Duration::from_secs(1) {
+                break;
+            }
+            assert_eq!(
+                sample,
+                1,
+                "wait {waited:?}, stop delay {delay_ms} ms, {:?}",
+                trial.report()
+            );
+        }
+    }
+    for action in ["answer", "ask", "stopping"] {
+        check_end(End::Interrupted, action, || run(action, 0).0);
     }
 }
 

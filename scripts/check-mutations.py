@@ -1028,6 +1028,8 @@ CASES = [
      "Some(Box::new(|| ()))", "revocation_ends_the_conversation"),
     ("cli", "trial/tests.rs", "waited.is_some_and(|time| time < limit)",
      "Duration::from_millis(report.duration_ms.unwrap()) < limit", "revocation_ends_the_conversation"),
+    ("cli", "trial/tests.rs", "if waited.unwrap() < Duration::from_secs(1)",
+     "if trial.report().duration_ms.unwrap() < 1000", "revocation_ends_the_conversation"),
     ("cli", "trial/mod.rs", "journal::launch(&db, &turn.attempt)?;", "", "every_place_is_used_once_and_in_order"),
     ("cli", "trial/mod.rs", "report.proof = self.host.clear(&name)?;", "",
      "a_sandbox_that_does_not_start_leaves_the_place_free"),

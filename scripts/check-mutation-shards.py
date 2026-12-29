@@ -58,14 +58,20 @@ assert workflow.get("concurrency") == {
 }, "only supersede earlier runs of the same pull request"
 jobs = workflow["jobs"]
 shards = jobs["shards"]["strategy"]["matrix"]["shard"]
+assert shards == list(runner["SHARDS"]) == list(range(1, 13)), "start one job for each of the twelve shares"
+assert jobs["shards"]["timeout-minutes"] == 20, "keep the time limit per share"
+check = jobs["shards"]["steps"][-1]
+assert check["id"] == "check" and check["run"] == (
+    ".venv/bin/python -I scripts/check-mutations.py --shard ${{ matrix.shard }}"
+), "run the assigned share and publish its results"
 gate = jobs["regressions"]
+assert gate["name"] == "Detection of known mistakes", "preserve the required check name"
 assert gate["needs"] == "shards" and gate["if"] == "${{ always() }}", "the final check must always run"
 step = gate["steps"][-1]
 assert step["run"] == "python3 -I scripts/check-mutations.py --verify-shards", "run the final check"
 assert step["env"]["MUTATION_JOBS"] == "${{ toJSON(needs.shards) }}", "pass the actual job results"
 assert "if" not in step, "the final command must run"
 assert not step.get("continue-on-error") and not gate.get("continue-on-error"), "failures must fail CI"
-assert shards == list(runner["SHARDS"]), "the matrix must start exactly one job per share"
 assert cases[-len(runner["GRADING"]):] == runner["GRADING"], "include grading in the full list"
 
 all_indices = list(range(len(cases)))
@@ -77,7 +83,8 @@ assert max(map(len, parts)) - min(map(len, parts)) <= 1, "balance the shares"
 outputs = {}
 for n, part in zip(shards, parts):
     for workers in range(1, 5):
-        results = [part[i::workers] for i in range(workers)]
+        # Each worker may replay its entries in a different order.
+        results = [list(reversed(part[i::workers])) for i in range(workers)]
         outputs[f"shard_{n}"] = completed(part, reversed(results))
         rejected(completed, part, results[:-1])
         rejected(completed, part, results + [results[0]])
@@ -85,6 +92,9 @@ assert jobs["shards"]["outputs"] == {
     key: "${{ steps.check.outputs." + key + " }}" for key in outputs
 }, "each job must publish its own completion output"
 verify({"result": "success", "outputs": outputs})
+swapped = outputs.copy()
+swapped["shard_1"], swapped["shard_12"] = outputs["shard_12"], outputs["shard_1"]
+rejected(verify, {"result": "success", "outputs": swapped})
 for result in ["cancelled", "skipped", "failure"]:
     rejected(verify, {"result": result, "outputs": outputs})
 for key, value in outputs.items():

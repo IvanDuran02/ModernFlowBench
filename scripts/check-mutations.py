@@ -923,6 +923,12 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "if: ${{ always() }}", "if: ${{ success() }}",
      "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "--verify-shards", "--help", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "toJSON(needs.shards)", "toJSON(needs)", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py",
+     "continue-on-error: true\n        run: python3 -I scripts/check-mutations.py", "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'verify_shards(json.loads(' 'os.environ["MUTATION_JOBS"]))',
+     "pass", "check-mutation-shards.py"),
 ]
 
 

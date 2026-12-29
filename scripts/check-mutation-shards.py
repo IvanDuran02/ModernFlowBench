@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Check the CI split without rebuilding any of the mutated projects."""
 
+import json
 import runpy
+import subprocess
+import sys
 from pathlib import Path
 
 import yaml
@@ -29,6 +32,11 @@ jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
 shards = jobs["shards"]["strategy"]["matrix"]["shard"]
 gate = jobs["regressions"]
 assert gate["needs"] == "shards" and gate["if"] == "${{ always() }}", "the final check must always run"
+step = gate["steps"][-1]
+assert step["run"] == "python3 -I scripts/check-mutations.py --verify-shards", "run the final check"
+assert step["env"]["MUTATION_JOBS"] == "${{ toJSON(needs.shards) }}", "pass the actual job results"
+assert "if" not in step, "the final command must run"
+assert not step.get("continue-on-error") and not gate.get("continue-on-error"), "failures must fail CI"
 assert shards == list(runner["SHARDS"]), "the matrix must start exactly one job per share"
 assert cases[-len(runner["GRADING"]):] == runner["GRADING"], "include grading in the full list"
 
@@ -56,5 +64,14 @@ for key, value in outputs.items():
     entries = value.split(",")
     for wrong in ["", ",".join(entries[:-1]), ",".join(entries[:-1] + entries[:1])]:
         rejected(verify, {"result": "success", "outputs": {**outputs, key: wrong}})
+
+# Exercise the real entry point too. A missing share must fail even with a successful matrix.
+incomplete = outputs.copy()
+incomplete.popitem()
+for reports, success in [(outputs, True), (incomplete, False)]:
+    jobs_json = json.dumps({"result": "success", "outputs": reports})
+    result = subprocess.run([sys.executable, "-I", "scripts/check-mutations.py", "--verify-shards"],
+                            cwd=ROOT, env={"MUTATION_JOBS": jobs_json}, capture_output=True, timeout=10)
+    assert (result.returncode == 0) == success, "the command must enforce complete coverage"
 
 print(f"All {len(cases)} mutations covered exactly once in shares of {list(map(len, parts))}.")

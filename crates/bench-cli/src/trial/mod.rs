@@ -431,7 +431,10 @@ impl<'p> Runner<'p> {
         journal::lease(&db, &turn.attempt, turn.cell, &boot()?)?;
         self.point("leased")?;
         let name = service(&turn.attempt);
-        let service_end = boot_ms() + 1000 * (seconds + GRACE_SECONDS) as i64;
+        let opening = boot_ms();
+        #[cfg(test)]
+        let opening = opening - tests::OPENING_MS.take();
+        let service_end = opening + 1000 * (seconds + GRACE_SECONDS) as i64;
         let opened = self.host.open(&Spec {
             name: &name,
             worker: &self.worker,
@@ -440,6 +443,7 @@ impl<'p> Runner<'p> {
             memory,
             seconds: seconds + GRACE_SECONDS,
         });
+        let open_ms = boot_ms() - opening;
         // Until the launch is written down, the worker has not got its task and
         // this place in the schedule stays free.
         let room = match opened {
@@ -457,25 +461,17 @@ impl<'p> Runner<'p> {
             }
         };
         self.point("opened")?;
-        // The sandbox can take time to open. Leave the place free if consent
-        // ended before the worker received its task.
-        if let Some(pool) = pool
-            && let Err((_, detail)) = pool.check(pooled::Phase::Handoff)
-        {
+        // Opening can consume the time needed to run and stop the worker.
+        if let Err((_, detail)) = pooled::before_launch(
+            pool,
+            inference.as_deref(),
+            cancel,
+            seconds,
+            service_end,
+            open_ms,
+        ) {
             report.proof = room.stop(None)?.proof;
             report.detail = Some(detail);
-            return self.finish(report, None, None);
-        }
-        if let Some(approval) = &inference
-            && let Err((_, detail)) = approval.valid()
-        {
-            report.proof = room.stop(None)?.proof;
-            report.detail = Some(detail);
-            return self.finish(report, None, None);
-        }
-        if pool.is_some() && cancel.load(Ordering::Relaxed) {
-            report.proof = room.stop(None)?.proof;
-            report.detail = Some("cancelled".into());
             return self.finish(report, None, None);
         }
         journal::launch(&db, &turn.attempt)?;
@@ -678,6 +674,11 @@ impl<'p> Runner<'p> {
     /// Tests lose the coordinator here.
     #[cfg(test)]
     fn point(&self, name: &str) -> Result<()> {
+        if name == "launched"
+            && let Some(action) = tests::LAUNCHED.take()
+        {
+            action();
+        }
         if self.host.pool().is_some()
             && std::env::var("MFB_POOL_KILL").is_ok_and(|step| step == name)
         {

@@ -1229,7 +1229,8 @@ fn pooled_trials_preserve_synthetic_approvals_and_cancellation() {
     )
     .unwrap();
     let observer = crate::admission::Controller::open(&pool.0).unwrap();
-    for cancel in [true, false] {
+    for (cancel, open_ms) in [(true, 0), (false, 21_000), (false, 0)] {
+        tests::OPENING_MS.set(open_ms);
         let turn = runner.turn().unwrap().unwrap();
         let mut reply = |_: &str| (demand(), "reply".to_owned());
         let approval = account.inference(&turn, &mut reply).unwrap();
@@ -1237,7 +1238,7 @@ fn pooled_trials_preserve_synthetic_approvals_and_cancellation() {
             .run(turn, Some(approval), &AtomicBool::new(cancel))
             .unwrap();
         assert_eq!(trial.report().cell, 0);
-        if cancel {
+        if cancel || open_ms != 0 {
             assert_eq!(trial.report().end, End::NotStarted);
             assert!(trial.report().operations.is_empty());
         } else {

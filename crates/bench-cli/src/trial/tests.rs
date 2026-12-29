@@ -22,6 +22,11 @@ use std::{
 
 const WORKER: &[u8] = b"worker";
 
+thread_local! {
+    pub(super) static OPENING_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    pub(super) static LAUNCHED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 /// Most test workers run without access to inference.
 pub(super) fn setup() -> Setup {
     let mut setup = fixture::setup();
@@ -1542,6 +1547,101 @@ fn an_approval_that_does_not_end_is_reported() {
     assert_eq!(failed, Some(Error::Unrevoked(scope)));
     assert_eq!(runner.receipts().unwrap().len(), 2);
     drop(account);
+}
+
+#[test]
+fn a_slow_open_leaves_the_place_free_when_time_is_short() {
+    use modernflowbench_core::suite::activity::Reason;
+    let plan = locked();
+    let fake = Fake::new(|inside, _| inside.answer());
+    let mut runner = fake.create(&plan).unwrap();
+    OPENING_MS.set(18_000);
+    assert_eq!(run_next(&mut runner).unwrap().report().end, End::Collected);
+    OPENING_MS.set(21_000);
+    let trial = run_next(&mut runner).unwrap();
+    let report = trial.report();
+    assert_eq!(report.end, End::NotStarted, "{report:?}");
+    assert_eq!(runner.turn().unwrap().unwrap().cell, report.cell);
+    assert_eq!(report.pause_reason(), Some("not_applicable"));
+    let receipt = runner.receipts().unwrap().pop().unwrap();
+    let activity = runner.activity(&receipt).unwrap().unwrap();
+    assert_eq!(activity.observed().get(), Err(Reason::NotApplicable));
+    assert_eq!(activity.commands().unwrap_err(), Reason::NotApplicable);
+    let elapsed = report
+        .detail
+        .as_deref()
+        .unwrap()
+        .strip_prefix("opening the sandbox took too long (")
+        .unwrap()
+        .strip_suffix(" seconds)")
+        .unwrap();
+    assert!(elapsed.parse::<f64>().unwrap() >= 21.0);
+    assert_eq!(run_next(&mut runner).unwrap().report().cell, report.cell);
+}
+
+#[test]
+fn a_shortened_login_must_still_cover_the_trial() {
+    let plan = locked();
+    let account = Arc::new(Account::new(1, 1));
+    let fake = Fake::new(|_, _| panic!("worker started"));
+    let mut runner = fake.create_for(&plan, &account).unwrap();
+    let login = account.clone();
+    LAUNCHED.set(Some(Box::new(move || {
+        login
+            .broker
+            .refresh(Session {
+                route: route(Billing::Subscription),
+                window: id(10),
+                expires_boot_ms: boot_ms() + 30_000,
+                guaranteed_through_ms: boot_ms() + 3_600_000,
+                proof: Some(Enforcement::IncludedOnly {
+                    max_enforceable_request_units: 2,
+                }),
+            })
+            .unwrap();
+    })));
+    let trial = run_asking(&mut runner, &account).unwrap();
+    let r = trial.report();
+    assert_eq!(r.end, End::Interrupted);
+    assert_eq!(r.detail.as_deref(), Some("deadline before handoff"));
+    assert_eq!(r.duration_ms, Some(0));
+    assert_eq!(account.broker.calls(), Ok(0));
+}
+
+#[test]
+fn a_peer_throttle_after_launch_does_not_end_the_trial() {
+    use crate::broker::tests::set_time;
+    let plan = locked();
+    let account = Arc::new(Account::new(2, 1));
+    let now = boot_ms();
+    set_time(&account.broker, now);
+    let worker = account.clone();
+    let fake = Fake::new(move |inside, _| {
+        set_time(&worker.broker, now + 800);
+        inside.ask(1).unwrap();
+        inside.answer();
+    });
+    let mut runner = fake.create_for(&plan, &account).unwrap();
+    let other = runner.turn().unwrap().unwrap();
+    let scope = other.scope(id(1), route(Billing::Subscription));
+    let peer = account.lease(scope).unwrap();
+    let sender = account.clone();
+    LAUNCHED.set(Some(Box::new(move || {
+        let request = Request {
+            scope,
+            request: id(2),
+            request_cap: 1,
+        };
+        let retry_at_boot_ms = now + 300;
+        let throttle = Simulated::Throttled { retry_at_boot_ms };
+        assert_eq!(
+            sender.broker.infer(&peer, request, throttle),
+            Err(broker::Error::Throttled(retry_at_boot_ms))
+        );
+    })));
+    let trial = run_asking(&mut runner, &account).unwrap();
+    assert_eq!(trial.report().end, End::Collected, "{:?}", trial.report());
+    assert_eq!(account.broker.calls(), Ok(2));
 }
 
 /// An approval that has ended is noticed before a place is used up.

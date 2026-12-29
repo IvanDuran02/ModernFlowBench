@@ -233,6 +233,15 @@ impl Drop for Scope {
     }
 }
 
+// A group can disappear between reading its population and its counters.
+// Only a new measurement can tell whether the pool is ready.
+pub(crate) fn retry_reading(error: Error) -> bool {
+    matches!(
+        error,
+        Error::Busy | Error::Unmeasured("populated" | "memory.stat" | "pids.current")
+    )
+}
+
 // A peer may be between writing its private mounts and recording the bytes.
 // Give it the same brief retry window as publication and teardown. Every
 // retry measures again, before any handoff. Emergencies stop immediately.
@@ -241,17 +250,19 @@ pub(crate) fn fresh<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
     // retry window when the first failure arrives so we always sample again.
     let mut until = None;
     loop {
-        let result = operation();
+        let error = match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let copying = matches!(
+            error,
+            Error::Short(Pool::RamBytes, _) | Error::Paused(Pool::RamBytes, _)
+        );
         let now = boot_ms();
-        match result {
-            Err(
-                Error::Busy
-                | Error::Unmeasured("populated" | "memory.stat" | "pids.current")
-                | Error::Short(Pool::RamBytes, _)
-                | Error::Paused(Pool::RamBytes, _),
-            ) if now < *until.get_or_insert(now + 1000) => sleep(TICK),
-            other => return other,
+        if !(retry_reading(error) || copying) || now >= *until.get_or_insert(now + 1000) {
+            return Err(error);
         }
+        sleep(TICK);
     }
 }
 

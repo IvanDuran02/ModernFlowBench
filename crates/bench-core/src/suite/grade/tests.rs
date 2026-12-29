@@ -229,6 +229,13 @@ impl Driver for Probe<'_> {
         };
         match self.fault.get() {
             "lost" => return Observation::Lost,
+            "crash" => {
+                for (id, answer) in &mut answers {
+                    if id == "heavy_limit" && answer.as_deref() == Some("refused\n") {
+                        *answer = None;
+                    }
+                }
+            }
             "no_output" => answers.iter_mut().for_each(|row| row.1 = None),
             "silent_edit" if n % 2 == 1 => answers[0].1 = None,
             "dead_controls" if queries.first().is_some_and(|q| q.check_id == "over") => {
@@ -296,7 +303,9 @@ fn malformed_or_unstable_observations_never_decide() {
             if bad == "print" { "fail" } else { "invalid" },
             "{bad}"
         );
-        if bad != "print" {
+        if bad == "unstable" {
+            assert_eq!(outcome["reason"], "uncertain");
+        } else if bad != "print" {
             assert_eq!(outcome["reason"], "grader");
         }
         reopened(&plan, &run, &trial, &grade);
@@ -589,4 +598,30 @@ fn replay_rejects_an_unrelated_suite_with_the_same_control_index() {
         suite.replay_recheck(&id, &mut |key| Some(objects.get(key)?.to_vec())),
         Err(Refusal::Mismatch)
     ));
+}
+
+#[test]
+fn a_known_crash_still_loses_if_the_edit_does_not_fix_it() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let count = Cell::new(0);
+    let mut driver = Probe {
+        fault: &Cell::new("crash"),
+        count: &count,
+    };
+    let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+    for (edit, calls, reason) in [
+        ("noop", 2, "requirement"),
+        ("partial", 4, "requirement"),
+        ("reference", 2, "verified"),
+    ] {
+        let trial = run
+            .record(&plan, report(&plan), Some(&left(&plan, edit)))
+            .unwrap();
+        count.set(0);
+        let grade = grader.grade(&trial).unwrap().unwrap();
+        assert_eq!(grade.record()["outcome"]["reason"], reason, "{edit}");
+        assert_eq!(count.get(), calls, "{edit}");
+        reopened(&plan, &run, &trial, &grade);
+    }
 }

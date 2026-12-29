@@ -327,10 +327,15 @@ fn observe(
         let seen = session.observe(&suite.env.tree, tree, &queries, suite.seed)?;
         let missing = matches!(&seen.what, Observation::Answers(rows) if rows.iter().any(|(_, answer)| answer.is_none()));
         if missing {
-            let base = session.call(&suite.env.tree, &queries, suite.seed)?;
-            healthy &= tree != &suite.env.tree
-                && base.digest == entry.noop
-                && matches!(base.what, Observation::Answers(rows) if rows.iter().all(|(_, answer)| answer.is_some()));
+            // A case may ask for a crash to be fixed. The corresponding
+            // missing baseline answer is expected. Require a live witness.
+            let base = if tree == &suite.env.tree {
+                &seen
+            } else {
+                &session.call(&suite.env.tree, &queries, suite.seed)?
+            };
+            healthy &= base.digest == entry.noop
+                && matches!(&base.what, Observation::Answers(rows) if rows.iter().any(|(_, answer)| answer.is_some()));
         }
         if seen.what == Observation::Broken {
             healthy &= session
@@ -342,11 +347,16 @@ fn observe(
     };
     let (first, second) = (run()?, run()?);
     let calls = session.calls;
-    let decision = if first != second || !healthy {
-        Decision::adjudicate("grader")
-    } else {
-        score(case, &first.what)?
-    };
+    let decision =
+        if !healthy || first.what == Observation::Lost || second.what == Observation::Lost {
+            Decision::adjudicate("grader")
+        } else if first != second {
+            // Two complete but different results are not evidence that the
+            // verifier failed. Retrying could select a lucky pass.
+            Decision::adjudicate("uncertain")
+        } else {
+            score(case, &first.what)?
+        };
     Ok((decision, calls, session.objects))
 }
 

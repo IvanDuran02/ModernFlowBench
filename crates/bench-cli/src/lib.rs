@@ -11,6 +11,7 @@ pub mod render;
 #[cfg(test)]
 #[path = "verifier/fixture.rs"]
 mod rewards;
+pub mod stages;
 mod store;
 pub mod suite;
 pub mod trial;

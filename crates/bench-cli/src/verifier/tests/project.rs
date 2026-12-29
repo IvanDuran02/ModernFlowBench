@@ -119,6 +119,21 @@ fn tests() -> RustTests {
 }
 
 fn with_driver(tree: &Tree, probe: Probe, run: impl FnOnce(&mut Project<'_>)) {
+    let build = if matches!(probe, Probe::Executable) {
+        5
+    } else {
+        8
+    };
+    with_deadlines(tree, probe, build, 2, run)
+}
+
+fn with_deadlines(
+    tree: &Tree,
+    probe: Probe,
+    build: u64,
+    question: u64,
+    run: impl FnOnce(&mut Project<'_>),
+) {
     let dir = Scratch::new();
     let store = Store::create(&dir.0.join("grading")).unwrap();
     let cargo = std::env::var_os("CARGO").unwrap();
@@ -140,13 +155,13 @@ fn with_driver(tree: &Tree, probe: Probe, run: impl FnOnce(&mut Project<'_>)) {
     let confirmed = proposal.review().digest();
     let prepared = proposal.build(&confirmed, &store, capacity()).unwrap();
     let mut limits = LIMITS;
-    limits.timeout_seconds = if executable { 5 } else { 8 };
+    limits.timeout_seconds = build;
     let pin = review(
         prepared.record(),
         probe,
         (!executable).then(tests),
         limits,
-        2,
+        question,
     )
     .unwrap();
     let confirmed = pin.digest();
@@ -162,6 +177,62 @@ fn with_driver(tree: &Tree, probe: Probe, run: impl FnOnce(&mut Project<'_>)) {
     .unwrap();
     run(&mut driver);
     store.tidy().unwrap();
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn busy_questions_do_not_exhaust_the_observer_deadline() {
+    let base = units().tree().unwrap();
+    let mut files = base.files().clone();
+    files.insert(
+        "build.rs".into(),
+        File::new(
+            false,
+            b"fn main() { std::thread::sleep(std::time::Duration::from_millis(1800)); }",
+        ),
+    );
+    let body = r#"
+        if n < 10 { return 7 * n }
+        for _ in 0..30 {
+            std::thread::spawn(|| loop { std::hint::spin_loop() });
+        }
+        loop { std::thread::park() }
+    "#;
+    files.insert(LIB.into(), File::new(false, library(body).as_bytes()));
+    let edited = Tree::new(files).unwrap();
+    with_deadlines(&base, Probe::RustFunction("cost".into()), 3, 1, |driver| {
+        let names: Vec<_> = (0..60).map(|i| format!("busy{i}")).collect();
+        let mut queries: Vec<_> = names
+            .iter()
+            .map(|name| Query {
+                check_id: name,
+                input: "10",
+            })
+            .collect();
+        queries.push(Query {
+            check_id: "small",
+            input: "3",
+        });
+        queries.push(Query {
+            check_id: PROJECT_TESTS,
+            input: "",
+        });
+        let Observation::Answers(rows) = driver.observe(&edited, &queries, 0) else {
+            panic!("lost an observation under CPU pressure")
+        };
+        assert_eq!(rows.len(), queries.len());
+        for (i, (id, answer)) in rows.iter().enumerate() {
+            assert_eq!(id, queries[i].check_id);
+            assert_eq!(
+                answer.as_deref(),
+                match i {
+                    60 => Some("21"),
+                    61 => Some("ok"),
+                    _ => None,
+                }
+            );
+        }
+    });
 }
 
 fn stamp() -> Stamp {

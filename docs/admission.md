@@ -142,7 +142,7 @@ cargo test --locked --release -p modernflowbench --lib admission::worker::tests:
 
 ## Evidence and limits
 
-Two problems are known. On systems where `/bin/sh` is Dash, such as Ubuntu, recovery cannot stop a pooled worker that outlived its coordinator ([#36](https://github.com/IvanDuran02/ModernFlowBench/issues/36)). On any system, the probe job of the resource lab can be lost after one of its processes runs out of memory ([#37](https://github.com/IvanDuran02/ModernFlowBench/issues/37)).
+Recovery now checks all open handles for the staging lock, including when Dash moves it. The resource probe sets `OOMPolicy=continue` so that it can report a child’s memory failure. On Arch Linux the recovery lab passed and the quota lab passed three consecutive runs. The first [hosted Linux labs run](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/labs.yml) on `main` after these changes merge will provide the remaining Ubuntu evidence for [#22](https://github.com/IvanDuran02/ModernFlowBench/issues/22), [#36](https://github.com/IvanDuran02/ModernFlowBench/issues/36) and [#37](https://github.com/IvanDuran02/ModernFlowBench/issues/37).
 
 On one shared Linux host, three fresh release runs each drained four simultaneous streams of 512 MiB without line breaks. The mutation suite was running at the time. Elapsed time includes launch and cleanup. Controller peak RSS comes from `/proc/self/status` (`VmHWM`). Each worker group’s `memory.peak` includes its helpers. These measurements describe this lab only.
 

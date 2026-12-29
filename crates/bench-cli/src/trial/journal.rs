@@ -71,7 +71,7 @@ pub(super) fn object(db: &Connection, id: &str) -> Option<Vec<u8>> {
     row.optional().ok().flatten()
 }
 
-fn keep(tx: &Transaction<'_>, objects: &Objects) -> Result<()> {
+pub(super) fn keep(tx: &Transaction<'_>, objects: &Objects) -> Result<()> {
     let mut insert = tx.prepare("INSERT INTO object VALUES(?,?) ON CONFLICT DO NOTHING")?;
     let mut same = tx.prepare("SELECT 1 FROM object WHERE id=? AND bytes=?")?;
     for (id, bytes) in objects.iter() {

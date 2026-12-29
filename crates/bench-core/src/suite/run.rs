@@ -264,7 +264,7 @@ pub struct Run {
     plan_digest: String,
     /// Digest of the `run-setup-2` document.
     digest: String,
-    record: String,
+    pub(super) record: String,
     objects: Objects,
 }
 
@@ -307,6 +307,11 @@ fn consistent(report: &Report, edited: bool, limit: u64, requests: u64) -> bool 
 
 impl Run {
     pub fn new(plan: &Locked, setup: Setup) -> Result<Self> {
+        plan.check_controls()?;
+        Self::restore(plan, setup)
+    }
+
+    pub(super) fn restore(plan: &Locked, setup: Setup) -> Result<Self> {
         setup.stamp.check()?;
         let limits = &setup.limits;
         let sizes = [limits.memory_bytes, limits.project_bytes, limits.home_bytes];
@@ -344,7 +349,7 @@ impl Run {
     ) -> Result<Self> {
         let document = fetch(digest, &mut object)?;
         let document: SetupDocument = strict::typed(&document, "setup")?;
-        let run = Self::new(plan, document.setup)?;
+        let run = Self::restore(plan, document.setup)?;
         if run.digest != digest {
             return Err(Refusal::Mismatch);
         }
@@ -364,12 +369,17 @@ impl Run {
         &self.objects
     }
 
-    /// Derive the records of one trial. `left` has the files of the project
-    /// after everything had stopped, and belongs to [`End::Collected`] only.
-    pub fn record(&self, plan: &Locked, report: Report, left: Option<&Tree>) -> Result<Trial> {
+    pub(super) fn check_plan(&self, plan: &Locked) -> Result<()> {
         if plan.draft().digest() != self.plan_digest {
             return Err(Refusal::Mismatch);
         }
+        Ok(())
+    }
+
+    /// Derive the records of one trial. `left` has the files of the project
+    /// after everything had stopped, and belongs to [`End::Collected`] only.
+    pub fn record(&self, plan: &Locked, report: Report, left: Option<&Tree>) -> Result<Trial> {
+        self.check_plan(plan)?;
         let cell = plan.schedule().get(report.cell);
         let cell = cell.ok_or(Refusal::Format("cell"))?;
         let requests = self.setup.limits.inference.map_or(0, |q| q.requests);

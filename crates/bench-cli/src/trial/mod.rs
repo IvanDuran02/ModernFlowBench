@@ -5,6 +5,7 @@
 //! disposable sandbox, answers its requests, stops everything in the sandbox,
 //! and only then reads what the worker left.
 mod files;
+pub mod grading;
 mod journal;
 mod sandbox;
 mod wire;
@@ -246,6 +247,7 @@ impl<'p> Runner<'p> {
         let db = journal::open(dir)?;
         let object = |id: &str| journal::object(&db, id);
         let run = Run::reopen(plan, &journal::setup(&db)?, object)?;
+        grading::require_open(dir, &run)?;
         // Later trials would not be comparable with the earlier ones.
         if host.digest() != *run.setup().sandbox_digest {
             return Err(Error::Version);
@@ -343,6 +345,7 @@ impl<'p> Runner<'p> {
         cancel: &AtomicBool,
     ) -> Result<Trial> {
         self.recover()?;
+        self.plan.check_controls()?;
         clean(self.plan, &self.worker)?;
         let db = self.database()?;
         // A turn of another run can have the same number.

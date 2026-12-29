@@ -1,4 +1,4 @@
-"""Opt-in driver for the parcel project, inside a transient systemd user service.
+"""Opt-in verifier for the synthetic C projects, inside a transient systemd user service.
 
 Project code runs in sandboxes that this process controls from the outside. One
 sandbox compiles. Every question gets a new one, so nothing carries over."""
@@ -28,7 +28,7 @@ for name in ["RLIMIT_AS", "RLIMIT_DATA", "RLIMIT_FSIZE", "RLIMIT_CPU"]:
 job = json.load(sys.stdin)
 
 
-def sandbox(command, files, stdin, seconds, limit, scratch):
+def sandbox(command, files, stdin, seconds, limit, scratch, database=None):
     """Return the exit status and at most `limit` + 1 bytes of output. The
     command can write `scratch` bytes of files.
 
@@ -42,6 +42,8 @@ def sandbox(command, files, stdin, seconds, limit, scratch):
         "--symlink", "usr/lib", "/lib64", "--dev-bind", "/dev/null", "/dev/null",
         "--size", str(scratch), "--tmpfs", "/work",
     ]
+    if command[0] == "/parcel":
+        args[:0] = ["/usr/bin/prlimit", "--as=100663296", "--"]
     handles = []
 
     def handle(data):
@@ -68,7 +70,7 @@ def sandbox(command, files, stdin, seconds, limit, scratch):
         with open(reader) as report:
             args += ["--json-status-fd", str(writer), "--remount-ro", "/", "--chdir", "/work", *command]
             child = subprocess.Popen(args, stdin=handle(stdin), stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, pass_fds=inherited)
+                                     stderr=database or subprocess.DEVNULL, pass_fds=inherited)
             os.close(writer)
             pid = json.loads(report.readline())["child-pid"]
             try:
@@ -92,8 +94,9 @@ def sandbox(command, files, stdin, seconds, limit, scratch):
 
 source = {f"/src/{path}": ("0555" if file["exec"] else "0444", bytes.fromhex(file["data"]))
           for path, file in job["files"].items()}
+entry = "/src/src/parcel.c" if mode == "parcel" else "/src/src/rewards.c"
 compiler = ["/usr/bin/gcc", "-std=c23", "-Wall", "-Wextra", "-Werror", "-O1",
-            f"-frandom-seed={job['seed']}", "-o", "parcel", "/src/src/parcel.c"]
+            f"-frandom-seed={job['seed']}", "-o", "parcel", entry]
 status, binary = sandbox(["/usr/bin/sh", "-c", '"$@" || exit; cat parcel || exit 3', "sh", *compiler],
                          source, b"", 20, BINARY, 2 * MEMORY)
 # GCC reports errors with 1. Anything else says nothing about the project,
@@ -102,12 +105,19 @@ status, binary = sandbox(["/usr/bin/sh", "-c", '"$@" || exit; cat parcel || exit
 events = dict(line.split() for line in (group / "memory.events").read_text().splitlines())
 assert events["oom_kill"] == "0"
 assert status == 1 or (status == 0 and binary.startswith(b"\x7fELF") and len(binary) <= BINARY)
-answers = []
-for question in job["inputs"] if status == 0 else []:
-    code, output = sandbox(["/parcel"], {"/parcel": ("0555", binary)}, question.encode(), 2, ANSWER, 16 << 20)
+
+
+def execute(question, database=None):
+    code, output = sandbox(["/parcel"], {"/parcel": ("0555", binary)}, question.encode(), 2, ANSWER, 16 << 20, database)
     try:
         usable = code == 0 and len(output) <= ANSWER
-        answers.append(output.decode() if usable else None)
+        return output.decode() if usable else None
     except UnicodeDecodeError:
-        answers.append(None)
+        return None
+
+
+answers = []
+if status == 0:
+    for question in job["inputs"]:
+        answers.append(execute(question) if mode == "parcel" else rewards(question, execute))
 json.dump({"built": status == 0, "answers": answers}, sys.stdout)

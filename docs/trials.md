@@ -59,7 +59,9 @@ The phase is `failed` only if the evidence points to the worker. A worker can ca
 
 ## Time and pauses
 
-With a new plan, the coordinator records [private activity](roadmap/activity.md#private-activity-1) separately. The worker may write a report in scratch. It can influence the descriptive totals alone. A missing report, failed counter or failed sample cannot affect the edit, grade, deadline or schedule.
+With a new plan, the coordinator records [private activity](roadmap/activity.md#private-activity-1) separately. The worker may write a report in scratch. The grader never reads activity. A missing report, failed counter or failed sample leaves a gap in the evidence. That gap has no effect on the edit, grade, deadline or schedule.
+
+[Live sampling](roadmap/activity.md#sampling-files) can still affect a running worker. Opening a file can send `SIGIO` to a worker holding a Linux write lease. By default the signal ends the process. If it kills the worker before it answers, the trial can end as `interrupted` with no answer.
 
 The [duration](../plan/m0/01-data.md#outcomes-and-units) and the deadline still include gaps. Read `Trial::report().paused_ms` alongside `duration_ms`. For example, a trial lasting 1,500 ms with 1,200 ms paused still took 1,500 ms. Its answer counts if it arrived and the sandbox stopped in time. Pauses change no grade.
 

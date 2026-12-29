@@ -33,6 +33,8 @@ pub(in crate::trial) struct Cost {
 
 #[cfg(test)]
 thread_local! {
+    // Keep a reply open through the margin, then end it just before the walk.
+    static END_AFTER_MARGIN: std::cell::Cell<Option<mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
     pub(in crate::trial) static COSTS: std::cell::Cell<Vec<Cost>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
@@ -56,6 +58,8 @@ impl Sampler {
         let root = root?;
         let policy = policy.cloned();
         let (requests, pending) = mpsc::sync_channel::<Request>(1);
+        #[cfg(test)]
+        let mut end_after_margin = END_AFTER_MARGIN.take();
         let thread = Builder::new()
             .spawn(move || {
                 let mut states = States::default();
@@ -66,6 +70,8 @@ impl Sampler {
                     {
                         continue;
                     }
+                    #[cfg(test)]
+                    drop(end_after_margin.take());
                     let cancelled = || !matches!(ended.try_recv(), Err(mpsc::TryRecvError::Empty));
                     #[cfg(test)]
                     let start = (std::time::Instant::now(), cpu());
@@ -126,6 +132,38 @@ impl Sampler {
         }
         states
     }
+}
+
+#[test]
+fn a_full_channel_never_holds_up_a_reply() {
+    let (requests, pending) = mpsc::sync_channel(1);
+    let (done, wait) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        // Do not read a request. Drop the receiver after a timeout so even
+        // a regression to a blocking send can finish the test.
+        let result = wait.recv_timeout(Duration::from_secs(5));
+        drop(pending);
+        result.unwrap();
+        Samples::default()
+    });
+    let sampler = Sampler { requests, thread };
+    let _first = sampler.request(0).unwrap();
+    assert!(sampler.request(1).is_none());
+    done.send(()).unwrap();
+    sampler.thread.join().unwrap();
+}
+
+#[test]
+fn a_reply_ending_after_the_margin_cancels_the_walk() {
+    let scratch = crate::broker::tests::Scratch::new();
+    let root = File::open(&scratch.0).unwrap();
+    let (stop, ended) = mpsc::channel();
+    END_AFTER_MARGIN.set(Some(stop));
+    let sampler = Sampler::start(Some(root), None).unwrap();
+    sampler.requests.send(Request { index: 0, ended }).unwrap();
+    drop(sampler.requests);
+    let samples = sampler.thread.join().unwrap();
+    assert_eq!(samples.rows[&0].1, Err(Reason::Unavailable));
 }
 
 #[test]

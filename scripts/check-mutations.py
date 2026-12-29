@@ -20,6 +20,36 @@ SHARDS = range(1, 7)
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
 CASES = [
+    ("cli", "trial/recording/sampler.rs", "self.requests.try_send(", "self.requests.send(",
+     "a_full_channel_never_holds_up_a_reply"),
+    ("cli", "trial/recording/sampler.rs", "!matches!(ended.try_recv(), Err(mpsc::TryRecvError::Empty))", "false",
+     "a_reply_ending_after_the_margin_cancels_the_walk"),
+    ("cli", "trial/recording.rs", "activity.or_else(|_| missing(Reason::Unavailable))?", "activity?",
+     "inconsistent_observations_become_unavailable"),
+    ("cli", "trial/recording.rs", "(None, Err(reason)) => reason == absent(report)", "(None, Err(_)) => true",
+     "a_missing_duration_must_distinguish_a_lost_coordinator_from_no_launch"),
+    ("cli", "trial/files/sampling.rs", "const TIME: Duration = Duration::from_millis(500)", "const TIME: Duration = Duration::from_secs(5)",
+     "a_live_walk_uses_the_full_limits_and_rejects_a_late_result"),
+    ("cli", "trial/files/sampling.rs", "(MAX_FILES, MAX_BYTES)", "(usize::MAX, MAX_BYTES)",
+     "a_live_walk_uses_the_full_limits_and_rejects_a_late_result"),
+    ("cli", "trial/files/sampling.rs", "(MAX_FILES, MAX_BYTES)", "(MAX_FILES, usize::MAX)",
+     "a_live_walk_uses_the_full_limits_and_rejects_a_late_result"),
+    ("cli", "trial/files/sampling.rs", "if Instant::now() >= scan.until", "if false",
+     "a_live_walk_uses_the_full_limits_and_rejects_a_late_result"),
+    ("cli", "trial/files/sampling.rs", "if cancel()", "if false",
+     "a_walk_cancelled_during_hashing_has_no_state"),
+    ("cli", "trial/files.rs", "let stamp = if live {", "let stamp = if false {",
+     "changing_a_file_or_its_directory_during_a_read_discards_the_sample"),
+    ("cli", "trial/files/sampling.rs",
+     "modified: (meta.mtime(), meta.mtime_nsec()),\n            changed: (meta.ctime(), meta.ctime_nsec()),",
+     "modified: (0, 0), changed: (0, 0),",
+     "changing_a_file_or_its_directory_during_a_read_discards_the_sample"),
+    ("cli", "trial/files/sampling.rs", "self.files.insert(name, (stamp.mode, content));",
+     "thread_local! { static LAST: std::cell::Cell<Option<(Stamp, DigestBytes)>> = const { std::cell::Cell::new(None) }; }\n"
+     "let old = LAST.replace(Some((Stamp::new(meta), content)));\n"
+     "let digest = old.filter(|(key, _)| *key == stamp).map_or(content, |(_, saved)| saved);\n"
+     "self.files.insert(name, (stamp.mode, digest));",
+     "identical_stamps_do_not_allow_reusing_a_digest"),
     ("cli", "trial/recording.rs", 'report.end == End::NotStarted', 'false',
      "a_slow_open_leaves_the_place_free_when_time_is_short"),
     ("cli", "trial/mod.rs", "let mut recorder = Recorder::new(began);", "let mut recorder = Recorder::new(service_end - 1000 * (seconds + GRACE_SECONDS) as i64);",

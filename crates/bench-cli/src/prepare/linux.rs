@@ -46,8 +46,10 @@ pub(super) fn configure(
     source: &Path,
     packages: Option<&Path>,
     nonce: u128,
+    limits: &Limits,
 ) {
-    run.args(["--kill-after=2", "35", "/usr/bin/systemd-run"])
+    let timeout = (limits.timeout_seconds + 5).to_string();
+    run.args(["--kill-after=2", &timeout, "/usr/bin/systemd-run"])
         .arg(format!("--unit=mfb-prepare-{nonce:032x}"))
         .args([
             "--user",
@@ -59,10 +61,10 @@ pub(super) fn configure(
             "--working-directory=/",
         ]);
     for property in [
-        format!("MemoryMax={}", LIMITS.memory_bytes),
-        format!("TasksMax={}", LIMITS.tasks),
-        format!("RuntimeMaxSec={}", LIMITS.timeout_seconds),
-        format!("CPUQuota={}%", LIMITS.cpu_percent),
+        format!("MemoryMax={}", limits.memory_bytes),
+        format!("TasksMax={}", limits.tasks),
+        format!("RuntimeMaxSec={}", limits.timeout_seconds),
+        format!("CPUQuota={}%", limits.cpu_percent),
         "MemorySwapMax=0".into(),
         "OOMPolicy=kill".into(),
         "LimitCORE=0".into(),
@@ -84,7 +86,7 @@ pub(super) fn configure(
         "-c",
         CHECK,
     ])
-    .arg(json!(LIMITS).to_string())
+    .arg(json!(limits).to_string())
     .args([
         "--die-with-parent",
         "--new-session",
@@ -123,7 +125,7 @@ pub(super) fn configure(
         "/dev/null",
         "--size",
     ])
-    .arg(LIMITS.scratch_bytes.to_string())
+    .arg(limits.scratch_bytes.to_string())
     .args(["--tmpfs", "/tmp"])
     .arg("--ro-bind")
     .arg(source)
@@ -158,6 +160,7 @@ pub(super) fn build(
     packages: &Path,
     recipe: &Recipe,
     service: Option<&serde_json::Value>,
+    limits: &Limits,
 ) -> Result<Sha> {
     let mut random = [0; 16];
     let failed = |_| Error::Sandbox;
@@ -172,6 +175,7 @@ pub(super) fn build(
         source,
         recipe.packages_digest.as_ref().map(|_| packages),
         u128::from_be_bytes(random),
+        limits,
     );
     let mut child = run
         .env("XDG_RUNTIME_DIR", runtime)

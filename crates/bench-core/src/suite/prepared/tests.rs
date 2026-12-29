@@ -59,7 +59,18 @@ fn prepared_inputs_must_be_canonical_and_bounded() {
         ("/format", json!("prepared-environment-2")),
         ("/platform", json!("other")),
         ("/unpinned", json!([])),
-        ("/limits/tasks", json!(49)),
+        ("/limits/tasks", json!(129)),
+        ("/limits/tasks", json!(7)),
+        ("/limits/memory_bytes", json!(67104768)),
+        ("/limits/memory_bytes", json!(68719480832_u64)),
+        ("/limits/memory_bytes", json!(536870913)),
+        ("/limits/scratch_bytes", json!(1044480)),
+        ("/limits/scratch_bytes", json!(536875008)),
+        ("/limits/scratch_bytes", json!(1048577)),
+        ("/limits/cpu_percent", json!(99)),
+        ("/limits/cpu_percent", json!(6401)),
+        ("/limits/timeout_seconds", json!(0)),
+        ("/limits/timeout_seconds", json!(3601)),
         ("/recipe/root", json!("../")),
         ("/recipe/artifact", json!("/etc/issue")),
         ("/recipe/argv", json!([])),
@@ -73,6 +84,9 @@ fn prepared_inputs_must_be_canonical_and_bounded() {
         ("/lockfiles", json!({"../lock":hash(b"lock")})),
     ] {
         let mut bad = original.clone();
+        if path == "/limits/memory_bytes" {
+            bad["limits"]["scratch_bytes"] = json!(1 << 20);
+        }
         *bad.pointer_mut(path).unwrap() = value;
         refuse(bad.to_string().as_bytes());
     }
@@ -102,6 +116,24 @@ fn prepared_inputs_must_be_canonical_and_bounded() {
 fn prepared_limits_apply_before_writing_a_record() {
     let record: Record = strict::typed(&example()["record"], "fixture").unwrap();
     let limit = Err(Refusal::Limit("prepared environment"));
+    for (memory_bytes, scratch_bytes, tasks, cpu_percent, timeout_seconds) in [
+        (64 << 20, 1 << 20, 8, 100, 1),
+        (64 << 30, 64 << 30, 128, 6400, 3600),
+    ] {
+        let mut changed = record.clone();
+        changed.limits = Limits {
+            memory_bytes,
+            scratch_bytes,
+            tasks,
+            cpu_percent,
+            timeout_seconds,
+        };
+        assert_ne!(record.digest(), changed.digest());
+        assert_eq!(
+            Record::read(&changed.bytes(), &changed.digest()),
+            Ok(changed)
+        );
+    }
     let mut many = record.clone();
     for i in 0..4096 {
         many.tools.insert(

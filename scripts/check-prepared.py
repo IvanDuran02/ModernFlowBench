@@ -58,6 +58,10 @@ for name, value in [("argv", []), ("root", ".."), ("artifact", "/tmp/file"), ("s
     bad["recipe"][name] = value
     assert not validator.is_valid(bad), f"invalid recipe {name}"
 
+for key, value in [("tasks", 7), ("cpu_percent", 6401), ("timeout_seconds", 3601),
+                   ("memory_bytes", 1 << 25), ("scratch_bytes", 1048577)]:
+    assert not validator.is_valid({**expected, "limits": {**expected["limits"], key: value}}), f"invalid {key}"
+
 # Check the trusted helpers with plain files. No sandbox or project process.
 helpers = root.parents[3] / "bench-cli/src/prepare"
 launch = runpy.run_path(str(helpers / "limits.py"))["launch"]
@@ -277,13 +281,22 @@ with patch.object(Path, "touch") as touch, patch.dict(scope, QUERY="reader"), \
                 assert len(attempts) <= 2, "readiness continued after the total deadline"
                 advance(attempts[-1])
                 if len(attempts) == 2:
-                    advance(0.001)  # The final alarm arrives just after the deadline.
+                    advance(overrun)
                 raise controller["Expired"]
 
             hooks.request.side_effect = silent
             sleep.side_effect = advance
-            refused(failure, "readiness", run_api, "api", document, [])
-            assert attempts == [2, 1.975] and clock.return_value == 4.001, "clip retries to the readiness deadline"
+            for seconds, overrun in [(2, 0.001), (2, 0), (1, 0)]:
+                current = deepcopy(document)
+                if seconds == 1:
+                    current["service"]["readiness"] = dict(attempt_ms=1000, total_ms=2000)
+                    current["startup"][2][1] = 2000
+                    validator.validate(current)
+                attempts.clear()
+                clock.return_value = 0
+                refused(failure, "readiness", run_api, "api", current, [])
+                assert attempts == [seconds, 2 * seconds - (seconds + 0.025)], "clip retries to the readiness deadline"
+                assert clock.return_value == seconds * 2 + overrun, "stop at the exact deadline"
             sleep.side_effect = None
         app.poll.return_value = 1
         refused(failure, "exited", run_api, "api", document, [])

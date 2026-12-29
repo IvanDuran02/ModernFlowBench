@@ -316,6 +316,7 @@ fn cache_rechecks_each_blob_and_separates_build_inputs() {
     let mut q = original();
     assert!(cache.restore(&mut q).unwrap());
     assert_eq!(q.review(), p.review());
+    assert!(q.with_limits(LIMITS).is_err());
     drop(cache);
     let poison = rusqlite::Connection::open(path.join("packages.sqlite3")).unwrap();
     poison

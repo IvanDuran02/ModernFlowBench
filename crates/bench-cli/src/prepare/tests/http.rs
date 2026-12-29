@@ -37,6 +37,22 @@ fn service_pins_inputs_startup_and_settings() {
     assert_eq!(example["digest"], json!(pin));
     assert_eq!(Service::read(&doc, &tree, &pin), Ok(settings.clone()));
     let mut edited = settings.clone();
+    for (attempt_ms, total_ms) in [(1, 1), (9000, 9000), (0, 1), (2000, 1000), (1, 9001)] {
+        edited.readiness = python::Readiness {
+            attempt_ms,
+            total_ms,
+        };
+        if attempt_ms == total_ms {
+            let next = edited.document(&tree).unwrap();
+            assert_eq!(next["startup"][2][1], total_ms);
+            let sha = edited.digest(&tree).unwrap();
+            assert_ne!(sha, pin);
+            assert_eq!(Service::read(&next, &tree, &sha), Ok(edited.clone()));
+        } else {
+            assert!(edited.document(&tree).is_err());
+        }
+    }
+    edited = settings.clone();
     edited.port_env = "MY_PORT".into();
     assert_ne!(edited.digest(&tree).unwrap(), pin);
     assert!(Service::read(&edited.document(&tree).unwrap(), &tree, &pin).is_err());
@@ -425,6 +441,7 @@ fn transcript(store: &Store) {
         &copy.source().canonicalize().unwrap(),
         None,
         std::process::id().into(),
+        &LIMITS,
     );
     let (mut command, script) = lab_command(&launch, &document);
     let mut child = command

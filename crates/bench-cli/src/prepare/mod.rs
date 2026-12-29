@@ -12,7 +12,7 @@ use crate::{
     supervisor::{self, Capacity},
 };
 pub use cache::{Budget, Cache, Usage};
-pub use modernflowbench_core::suite::prepared::Recipe;
+pub use modernflowbench_core::suite::prepared::{Limits, Recipe};
 use modernflowbench_core::suite::{
     Refusal, Sha, Start, Tree,
     prepared::{LIMITS, Record},
@@ -151,6 +151,15 @@ impl Proposal {
         })
     }
 
+    /// Set the limits before looking up a package set, whose key includes them.
+    pub fn with_limits(mut self, limits: Limits) -> Result<Self> {
+        if !limits.valid() || !self.start.home.files().is_empty() {
+            return Err(Error::Invalid(Refusal::Config("build limits")));
+        }
+        self.record.limits = limits;
+        Ok(self)
+    }
+
     #[must_use]
     pub fn review(&self) -> &Record {
         &self.record
@@ -165,12 +174,13 @@ impl Proposal {
     /// Check the whole claim before making the first copy.
     pub fn build(self, confirmed: &str, store: &Store, capacity: Capacity) -> Result<Prepared> {
         let service = self.service.clone();
+        let limits = self.record.limits.clone();
         self.build_with(
             confirmed,
             store,
             capacity,
             |tools, source, packages, recipe| {
-                linux::build(tools, source, packages, recipe, service.as_ref())
+                linux::build(tools, source, packages, recipe, service.as_ref(), &limits)
             },
         )
     }
@@ -185,11 +195,12 @@ impl Proposal {
         if confirmed != self.record.digest() {
             return Err(Error::Approval);
         }
+        let limits = &self.record.limits;
         let claim = supervisor::Limits {
-            cpu_millis: 10 * LIMITS.cpu_percent,
-            ram_bytes: LIMITS.memory_bytes,
-            processes: LIMITS.tasks,
-            scratch_bytes: LIMITS.scratch_bytes,
+            cpu_millis: 10 * limits.cpu_percent,
+            ram_bytes: limits.memory_bytes,
+            processes: limits.tasks,
+            scratch_bytes: limits.scratch_bytes,
             files: (self.start.source.files().len() + self.start.home.files().len()) as u64 + 1,
         };
         capacity.admit(claim).map_err(Error::Capacity)?;

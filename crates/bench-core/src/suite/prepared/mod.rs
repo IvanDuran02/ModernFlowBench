@@ -39,6 +39,19 @@ pub struct Limits {
     pub timeout_seconds: u64,
 }
 
+impl Limits {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        (64 << 20..=64 << 30).contains(&self.memory_bytes)
+            && self.memory_bytes.is_multiple_of(4096)
+            && (1 << 20..=self.memory_bytes).contains(&self.scratch_bytes)
+            && self.scratch_bytes.is_multiple_of(4096)
+            && (8..=128).contains(&self.tasks)
+            && (100..=6400).contains(&self.cpu_percent)
+            && (1..=3600).contains(&self.timeout_seconds)
+    }
+}
+
 pub const LIMITS: Limits = Limits {
     memory_bytes: 512 << 20,
     scratch_bytes: 256 << 20,
@@ -101,7 +114,7 @@ impl Record {
         if self.format != FORMAT
             || self.platform != "linux-x86_64"
             || self.unpinned != ["/usr"]
-            || self.limits != LIMITS
+            || !self.limits.valid()
         {
             return Err(Refusal::Format("prepared environment"));
         }

@@ -340,6 +340,19 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
     );
     let original = propose(recipe.clone()).unwrap();
     let confirmed = original.review().digest();
+    let resized = |tasks| {
+        propose(recipe.clone())
+            .unwrap()
+            .with_limits(Limits { tasks, ..LIMITS })
+    };
+    assert!(resized(129).is_err());
+    let larger = resized(49).unwrap();
+    let pin = larger.review().digest();
+    assert_ne!(pin, confirmed);
+    assert!(matches!(
+        larger.build_with(&pin, &store, capacity(), |_, _, _, _| panic!("too large")),
+        Err(Error::Capacity(_))
+    ));
     let mut nested = recipe.clone();
     nested.root = "src".into();
     assert!(propose(nested.clone()).is_ok());
@@ -591,21 +604,28 @@ fn launch_only_uses_the_confined_helper() {
     for packages in [None, Some(Path::new("/archives"))] {
         let mut launch = std::process::Command::new(linux::TIMEOUT);
         launch.env("MFB_TEST_UNRELATED", "remove");
-        linux::configure(&mut launch, &tools, source, packages, 1);
+        let custom = Limits {
+            tasks: 12,
+            memory_bytes: 256 << 20,
+            scratch_bytes: 1 << 20,
+            cpu_percent: 200,
+            timeout_seconds: 10,
+        };
+        linux::configure(&mut launch, &tools, source, packages, 1, &custom);
         let args: Vec<_> = launch.get_args().map(|arg| arg.to_str().unwrap()).collect();
         assert_eq!(launch.get_program(), "/usr/bin/timeout");
         assert_eq!(launch.get_current_dir(), Some(Path::new("/")));
         assert!(launch.get_envs().next().is_none());
-        let limits = serde_json::json!(LIMITS).to_string();
+        let limits = serde_json::json!(custom).to_string();
         // Account for every argument, including mounts added by systemd.
         #[rustfmt::skip]
         let mut expected = vec![
-            "--kill-after=2", "35", "/usr/bin/systemd-run",
+            "--kill-after=2", "15", "/usr/bin/systemd-run",
             "--unit=mfb-prepare-00000000000000000000000000000001",
             "--user", "--pipe", "--wait", "--collect", "--quiet",
             "--expand-environment=no", "--working-directory=/",
-            "-p", "MemoryMax=536870912", "-p", "TasksMax=48",
-            "-p", "RuntimeMaxSec=30", "-p", "CPUQuota=100%",
+            "-p", "MemoryMax=268435456", "-p", "TasksMax=12",
+            "-p", "RuntimeMaxSec=10", "-p", "CPUQuota=200%",
             "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "-p", "LimitCORE=0",
             "-p", "TimeoutStopSec=1", "-p", "KillMode=control-group",
             "-p", "KeyringMode=private", "-p", "SystemCallFilter=~@keyring",
@@ -623,7 +643,7 @@ fn launch_only_uses_the_confined_helper() {
             "--symlink", "usr/lib64", "/lib64",
             "--proc", "/proc", "--ro-bind", "/dev/null", "/proc/keys",
             "--dev-bind", "/dev/null", "/dev/null",
-            "--size", "268435456", "--tmpfs", "/tmp",
+            "--size", "1048576", "--tmpfs", "/tmp",
             "--ro-bind", "/fixture", "/work",
         ];
         let helper = if packages.is_some() {

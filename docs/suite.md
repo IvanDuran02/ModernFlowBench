@@ -256,6 +256,7 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 | | `request.expected` | The requested model, release, harness, version and effort. `null` means unknown. |
 | | `request.stamp`, `config`, `seed`, `portable` | Name and time of the plan, and the settings repeated in its policy. |
 | `locked-plan-2` only | `generated_dirs.names`, `generated_dirs.source_dirs` | Sorted lists of reserved directory names and exact exceptions, without trailing slashes. Each nested directory is checked separately. |
+| New `locked-plan-2` | `activity_rules_digest` | SHA-256 of the private [activity rules](roadmap/activity.md#how-the-reader-recognizes-a-check). The same digest appears in the plan review and the manifest's blobs for all arms. Older indexes omit the field and keep their original digests. |
 
 New proposals use `locked-plan-2`. Its first list reserved only `.cache`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.venv`, `__pycache__` and the five names in the first row [above](#reserve-build-folders). The reader rebuilds that list or the expanded one and checks the entire digest. A `locked-plan-1` index keeps the original whole-tree capture rules. It has no reserved folders. Reopen old plans, trials and grades under their original digests. Making a new proposal for the same project requires a fresh confirmation.
 

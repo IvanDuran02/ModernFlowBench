@@ -386,11 +386,20 @@ mod tests {
 
     #[test]
     fn a_recorded_launch_waits_for_an_uncontested_handoff() {
-        use super::super::tests::{Fake, check_end_with_detail, hasty};
+        use super::super::tests::{Fake, check_end_with_detail, hasty, saved};
         let plan = hasty();
         for end in [End::Collected, End::Timeout] {
             check_end_with_detail(end, None, "after a long handoff", || {
                 let fake = Fake::new(move |inside, _| {
+                    // Only the first line releases this worker. Use the
+                    // harness's absolute clock for its first command.
+                    let start = boot_ms();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    let report = serde_json::json!({"format":"activity-report-1","commands":[{
+                        "start_ms":start,"end_ms":boot_ms(),"steps":["pytest"],"cwd":"/work",
+                        "status":"passed","start_state":1,"end_state":1
+                    }],"final_state":1});
+                    fs::write(saved(inside), report.to_string()).unwrap();
                     if end == End::Collected {
                         inside.answer();
                     } else {
@@ -408,8 +417,23 @@ mod tests {
                 let trial = runner.run(turn, None, &AtomicBool::new(false)).unwrap();
                 assert_eq!(REPORTS.get(), 0);
                 let duration = trial.report().duration_ms.unwrap();
+                let receipt = runner.receipts().unwrap().remove(0);
+                let activity = runner.activity(&receipt).unwrap().unwrap();
+                let seen = activity.observed().get().unwrap();
+                assert_eq!(seen.duration_ms, duration);
+                assert!(seen.model.is_empty() && seen.between_calls.is_empty());
+                assert!(seen.provider_limit.is_empty() && seen.file_states.is_empty());
                 if trial.report().paused_ms == Some(0) {
                     assert_eq!(duration >= 1000, end == End::Timeout);
+                    assert!(seen.pauses.is_empty());
+                    let check = &activity.commands().unwrap()[0];
+                    assert!(check.start_ms < 1000);
+                    let summary = activity.summary();
+                    let first = &summary.checks.get().unwrap().first_check_ms;
+                    assert_eq!(first.get(), Ok(&check.start_ms));
+                    let split = summary.split.get().unwrap();
+                    assert_eq!(split.checks_ms, check.end_ms - check.start_ms);
+                    assert_eq!(split.checks_ms + split.idle_ms, duration);
                 }
                 trial
             });
@@ -454,6 +478,16 @@ mod tests {
         assert_eq!(r.detail.as_deref(), Some("deadline before handoff"));
         assert_eq!((r.duration_ms, r.paused_ms), (Some(0), Some(0)));
         assert_eq!(r.pause_reason(), None);
+        let receipt = runner.receipts().unwrap().remove(0);
+        let activity = runner.activity(&receipt).unwrap().unwrap();
+        let seen = activity.observed().get().unwrap();
+        assert_eq!(seen.duration_ms, 0);
+        assert_eq!(seen.cutoff_ms, None);
+        assert!(seen.pauses.is_empty() && seen.file_states.is_empty());
+        assert_eq!(
+            activity.commands().unwrap_err(),
+            modernflowbench_core::suite::activity::Reason::NotReported
+        );
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
         assert_eq!(
             runner
@@ -476,7 +510,8 @@ mod tests {
             received: Vec::new(),
             deadline: 10,
             cancel: &AtomicBool::new(false),
-            watch: Watch::scripted(&[10]),
+            watch: Watch::scripted(&[(10, 10)]),
+            recorder: None,
         };
         assert_eq!(talk.run(b"task\n", None).unwrap_err().0, End::Interrupted);
         assert_eq!(

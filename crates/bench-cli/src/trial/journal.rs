@@ -1,7 +1,8 @@
 //! What a coordinator has to know after a crash, in the order in which it
 //! happened.
-use super::{Error, Result};
+use super::{Error, Result, recording};
 use crate::broker::storage::{self, DirectoryLock, connect};
+use modernflowbench_core::suite::activity::Activity;
 use modernflowbench_core::suite::{Objects, Refusal, Sha, Trial};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::{
@@ -12,6 +13,7 @@ use std::{
 
 const NAME: &str = "run.sqlite3";
 const V1: &str = include_str!("v1.sql");
+const V2: &str = concat!(include_str!("v1.sql"), include_str!("v2.sql"));
 
 /// Digests of the records of one attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,7 +40,7 @@ pub(super) fn install(dir: &Path, setup: &str, objects: &Objects) -> Result<Dire
     let file = new.write(true).create_new(true).mode(0o600).open(&path)?;
     let mut db = connect(&path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(V1)?;
+    tx.execute_batch(V2)?;
     keep(&tx, objects)?;
     tx.execute("INSERT INTO run VALUES(1,?)", [setup])?;
     tx.commit()?;
@@ -58,7 +60,11 @@ pub(super) fn discard(dir: &Path) {
 }
 
 pub(super) fn open(dir: &Path) -> Result<Connection> {
-    Ok(storage::database(&dir.join(NAME), V1)?)
+    let path = dir.join(NAME);
+    match storage::database(&path, V2) {
+        Err(crate::broker::Error::Version) => Ok(storage::database(&path, V1)?),
+        result => Ok(result?),
+    }
 }
 
 pub(super) fn setup(db: &Connection) -> Result<String> {
@@ -138,11 +144,24 @@ pub(super) fn unfinished(db: &Connection) -> Result<Option<Lease>> {
 }
 
 /// Record how an attempt ended, together with everything behind it.
-pub(super) fn finish(db: &mut Connection, trial: &Trial) -> Result<()> {
+pub(super) fn finish(
+    db: &mut Connection,
+    trial: &Trial,
+    activity: Option<&Activity>,
+) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     keep(&tx, trial.objects())?;
     let row = params![&*trial.report().attempt, trial.attempt(), trial.capture()];
     tx.execute("INSERT INTO result VALUES(?,?,?)", row)?;
+    if let Some(activity) = activity {
+        let objects = Objects::default().with_blob(&activity.bytes());
+        let (digest, _) = objects.iter().next().ok_or(Error::Storage)?;
+        keep(&tx, &objects)?;
+        tx.execute(
+            "INSERT INTO activity VALUES(?,?)",
+            params![trial.attempt(), digest],
+        )?;
+    }
     Ok(tx.commit()?)
 }
 
@@ -156,4 +175,23 @@ pub(super) fn receipts(db: &Connection) -> Result<Vec<Receipt>> {
         })
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Only the private activity view reads this association. In particular,
+/// neither replay of the trial nor grading follows it.
+pub(super) fn activity(
+    db: &Connection,
+    trial: &Trial,
+    pin: Option<&str>,
+) -> Result<Option<Activity>> {
+    let Some(pin) = pin else { return Ok(None) };
+    let digest: String = db.query_row(
+        "SELECT digest FROM activity WHERE record=?",
+        [trial.attempt()],
+        |row| row.get(0),
+    )?;
+    let bytes = object(db, &digest).ok_or(Error::Storage)?;
+    let activity = Activity::reopen(&bytes, &digest, trial.attempt(), pin)?;
+    recording::verify(&activity, trial.report())?;
+    Ok(Some(activity))
 }

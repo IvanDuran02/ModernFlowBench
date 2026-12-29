@@ -59,6 +59,8 @@ The phase is `failed` only if the evidence points to the worker. A worker can ca
 
 ## Time and pauses
 
+With a new plan, the coordinator records [private activity](roadmap/activity.md#private-activity-1) separately. The worker may write a report in scratch. It can influence the descriptive totals alone. A missing report, failed counter or failed sample cannot affect the edit, grade, deadline or schedule.
+
 The [duration](../plan/m0/01-data.md#outcomes-and-units) and the deadline still include gaps. Read `Trial::report().paused_ms` alongside `duration_ms`. For example, a trial lasting 1,500 ms with 1,200 ms paused still took 1,500 ms. Its answer counts if it arrived and the sandbox stopped in time. Pauses change no grade.
 
 The [watch](../crates/bench-cli/src/trial/watch.rs) compares two Linux clocks from the start of the first write until the worker stops. The boot clock includes system sleep. The monotonic clock excludes it. The difference in their advances measures sleep, even below one second. A gap of at least one second of awake time between observations also counts in full. Sleep inside that gap counts once. The coordinator keeps checking during provider work and while waiting for the sandbox to empty.
@@ -186,6 +188,8 @@ Both `trial-1` and the first `trial-2` records predate the output policy. They h
 
 Earlier trials could list the same change under both `managed` and `protected`. Replay checks both lists against the original edit and keeps the original decision to withhold grading.
 
+Version 2 of the run journal adds one append-only table. Its `activity.record` names the frozen attempt digest and `activity.digest` names the private activity object. These rows are committed with the result. Version 1 journals reopen without migration. The receipt and trial fields do not change.
+
 A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
 
 ## Requirements
@@ -215,8 +219,10 @@ cargo test --locked -p modernflowbench --lib trial
 
 The lab needs what is listed under [requirements](#requirements), and Python 3. Scripted workers look for grader files, paths and variables of the user, sockets, keys and other processes. They fill memory, folders and the process table, and leave writers in sessions of their own. The coordinator is killed with `SIGKILL` at four different times. A separate test stops it with `SIGSTOP` for 1.5 seconds and resumes it with `SIGCONT`. Both an in-time answer and a missed deadline must retain the pause after reopening.
 
+Run one test at a time in release mode. The [recording cost lab](roadmap/activity.md#recording-cost) measures elapsed time with large projects.
+
 ```sh
-cargo test --locked -p modernflowbench --lib trial::lab -- --ignored
+cargo test --release --locked -p modernflowbench --lib trial::lab -- --ignored --test-threads=1
 ```
 
 ### Build output lab

@@ -71,13 +71,14 @@ pub(super) trait Host {
 
 /// One sandbox. Dropping it ends everything in it.
 pub(super) trait Room {
+    /// A separate descriptor for read-only observations during model replies.
+    fn sample_root(&self) -> Option<File>;
     /// Leads to standard input and output of the worker.
     fn stream(&self) -> &UnixStream;
     /// Whether nothing in it runs any more. After the stream has ended this
     /// waits a while, because processes close their handles before they end.
     fn ended(&self, watch: &Watch) -> bool;
-    /// End everything in it. Only this gives access to the files, so nobody can
-    /// read them while something could still write.
+    /// Only the stopped project can supply the edit.
     fn stop(self: Box<Self>, watch: Option<&Watch>) -> Result<Stopped>;
 }
 
@@ -91,6 +92,7 @@ pub(super) struct Stopped {
     pub oom_kills: Option<u64>,
     /// The folder of the project. Its files are gone once this is closed.
     pub project: File,
+    pub scratch: Option<File>,
     /// Bytes already queued when the conversation ended.
     pub unread: Vec<u8>,
 }
@@ -378,12 +380,13 @@ impl Systemd {
             .spawn();
         let client = Client(client.map_err(|_| Error::Sandbox("needs systemd"))?);
         let expected = pin.map(|(_, group)| group);
-        let (group, project, allocated) = enter(spec, &stream, &status, expected)?;
+        let (group, project, scratch, allocated) = enter(spec, &stream, &status, expected)?;
         let room = Box::new(Unit {
             name: spec.name.to_owned(),
             stream,
             group,
             project: Some(project),
+            scratch,
             client,
             status,
         });
@@ -418,7 +421,7 @@ fn enter(
     stream: &UnixStream,
     status: &UnixStream,
     expected: Option<&str>,
-) -> Result<(Group, File, u64)> {
+) -> Result<(Group, File, Option<File>, u64)> {
     let end = Instant::now() + PATIENCE;
     let report = line(status, end).ok_or(Error::Sandbox("did not start"))?;
     let report: serde_json::Value =
@@ -443,6 +446,9 @@ fn enter(
     }
     let folder = |name| File::open(format!("{process}/root/{name}"));
     let (project, home) = (folder("work")?, folder("home")?);
+    let scratch = super::recording::enabled()
+        .then(|| folder("tmp").ok())
+        .flatten();
     let opened = Group::open(group)?;
     // The process was still the one from the report when all of these were
     // opened, because nothing else can be in the same namespace and group.
@@ -463,7 +469,7 @@ fn enter(
                 .ok_or(Error::Space)?;
         }
     }
-    Ok((opened, project, bytes))
+    Ok((opened, project, scratch, bytes))
 }
 
 /// One short line, read byte by byte so that nothing after it gets lost.
@@ -647,6 +653,7 @@ impl Drop for Client {
 }
 
 struct Unit {
+    scratch: Option<File>,
     name: String,
     stream: UnixStream,
     group: Group,
@@ -672,6 +679,9 @@ impl Unit {
 }
 
 impl Room for Unit {
+    fn sample_root(&self) -> Option<File> {
+        self.project.as_ref()?.try_clone().ok()
+    }
     fn stream(&self) -> &UnixStream {
         &self.stream
     }
@@ -708,6 +718,7 @@ impl Room for Unit {
             exit_code,
             oom_kills: reported.or(seen),
             unread: unread(&self.stream),
+            scratch: self.scratch.take(),
             project,
         })
     }
@@ -738,6 +749,7 @@ fn test_unit(folder: &Path, state: &str) -> Box<Unit> {
         status,
         group,
         project: Some(File::open(folder).unwrap()),
+        scratch: None,
         client: Client(Command::new("/usr/bin/true").env_clear().spawn().unwrap()),
     })
 }
@@ -747,7 +759,7 @@ fn a_pause_after_the_last_poll_counts_until_the_stop() {
     let scratch = crate::broker::tests::Scratch::new();
     let unit = test_unit(&scratch.0, "populated 0\n");
     // One poll sees the empty group. The coordinator then stalls for 1.1 s.
-    let watch = Watch::scripted(&[5, 1_105]);
+    let watch = Watch::scripted(&[(5, 5), (1_105, 1_105)]);
     let stopped = unit.stop(Some(&watch)).unwrap();
     assert_eq!(stopped.at, 1_105);
     assert_eq!(watch.paused_ms(stopped.at as u64), 1_100);

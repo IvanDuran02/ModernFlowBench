@@ -59,6 +59,8 @@ Keep privileged labs outside ordinary CI. On a failed check stop the lab, retain
 
 Use a trusted checkout on a dedicated non-root [trial host](trials.md#requirements) with the [compiler prerequisites](grading.md#isolated-verifier), local disk under `/var/tmp` and a reviewed Rust sysroot. Keep heavy checks serial. On the measured host each command ran in a user scope capped at 8 GiB with swap disabled, six Cargo jobs and cached dependencies. Transient systemd services have their own limits. Use an absolute target directory and a trusted temporary directory. Provision the Rust components, cached Cargo dependencies and a local `.venv` with `requirements-dev.txt` before disconnecting.
 
+The debug pilot skips the later [recording cost lab](roadmap/activity.md#recording-cost), which needs a release build.
+
 ```sh
 export CARGO_BUILD_JOBS=6 CARGO_NET_OFFLINE=true PIP_NO_INDEX=1
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
@@ -66,7 +68,7 @@ limited() { systemd-run --user --scope --quiet -p MemoryMax=8G -p MemorySwapMax=
 limited ./setup
 limited python3 -I scripts/lab/pilot-library.py
 limited cargo test --locked -p modernflowbench --lib trial::pilot -- --ignored --nocapture --test-threads=1
-limited cargo test --locked -p modernflowbench --lib -- --ignored --test-threads=1 suite::lab verifier::tests trial::grading trial::lab supervisor::tests::isolated_cold_warm_build
+limited cargo test --locked -p modernflowbench --lib -- --ignored --test-threads=1 --skip trial::lab::activity_cost_at_the_suite_limits suite::lab verifier::tests trial::grading trial::lab supervisor::tests::isolated_cold_warm_build
 limited cargo test --locked -p modernflowbench --lib admission:: -- --include-ignored --test-threads=1 --nocapture
 limited .venv/bin/python -I scripts/check-preflight.py --large "$CARGO_TARGET_DIR/release/bench"
 ```

@@ -183,6 +183,7 @@ impl Host for Fake {
         let session = session.strip_suffix(".service").unwrap().to_owned();
         let root = self.0.scratch.0.join(&session);
         let [project, home] = ["work", "home"].map(|name| root.join(name));
+        fs::create_dir_all(root.join("tmp"))?;
         for (folder, files) in [(&project, &spec.start.source), (&home, &spec.start.home)] {
             fs::create_dir_all(folder)?;
             crate::suite::write(folder, files).unwrap();
@@ -222,6 +223,9 @@ impl Host for Fake {
 }
 
 impl Room for FakeRoom {
+    fn sample_root(&self) -> Option<File> {
+        File::open(&self.project).ok()
+    }
     fn stream(&self) -> &UnixStream {
         &self.stream
     }
@@ -243,6 +247,7 @@ impl Room for FakeRoom {
             exit_code,
             oom_kills,
             project: File::open(&self.project)?,
+            scratch: File::open(self.project.with_file_name("tmp")).ok(),
             unread: sandbox::unread(&self.stream),
         })
     }
@@ -470,6 +475,9 @@ fn a_lost_coordinator_repeats_nothing() {
                 "not_applicable"
             };
             assert_eq!(report.pause_reason(), Some(reason));
+            let lost = runner.activity(&receipts[1]).unwrap().unwrap();
+            assert_eq!(json!(lost.observed())["reason"], reason);
+            assert_eq!(json!(lost.summary())["split"]["reason"], reason);
             assert_eq!((&report.attempt, report.proof), (&attempt, Proof::Absent));
             assert!(trial.edit().is_none() && report.answer.is_none());
             // What it asked for is known, and the broker knows the rest.
@@ -1332,6 +1340,7 @@ fn a_pause_during_the_final_read_is_seen() {
         received: Vec::new(),
         deadline: boot_ms() + 10_000,
         cancel: &never(),
+        recorder: None,
         watch: Watch::new(Reading::now()),
     };
     assert_eq!(talk.run(b"x", None).unwrap_err().0, End::Exited);
@@ -1565,6 +1574,7 @@ fn an_approval_that_does_not_end_is_reported() {
 
 #[test]
 fn a_slow_open_leaves_the_place_free_when_time_is_short() {
+    use modernflowbench_core::suite::activity::Reason;
     let plan = locked();
     let fake = Fake::new(|inside, _| inside.answer());
     let mut runner = fake.create(&plan).unwrap();
@@ -1576,6 +1586,10 @@ fn a_slow_open_leaves_the_place_free_when_time_is_short() {
     assert_eq!(report.end, End::NotStarted, "{report:?}");
     assert_eq!(runner.turn().unwrap().unwrap().cell, report.cell);
     assert_eq!(report.pause_reason(), Some("not_applicable"));
+    let receipt = runner.receipts().unwrap().pop().unwrap();
+    let activity = runner.activity(&receipt).unwrap().unwrap();
+    assert_eq!(activity.observed().get(), Err(Reason::NotApplicable));
+    assert_eq!(activity.commands().unwrap_err(), Reason::NotApplicable);
     let elapsed = report
         .detail
         .as_deref()
@@ -2660,6 +2674,498 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
                 if correct && !invalid { "pass" } else { "fail" }
             );
             assert_eq!(outcomes[0]["reason"] == "abandoned", invalid);
+        }
+    }
+}
+
+pub(super) fn saved(inside: &Inside) -> PathBuf {
+    inside.project.with_file_name("tmp").join(recording::NAME)
+}
+
+mod activity {
+    use super::*;
+    use modernflowbench_core::suite::activity::{Activity, MAX_REPORT_BYTES, Reason};
+
+    fn first(runner: &Runner<'_>) -> Activity {
+        runner
+            .activity(&runner.receipts().unwrap()[0])
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn background_lifetimes_remain_unknown_in_every_arm_even_at_a_cancelled_reply() {
+        let plan = locked();
+        for cancel_reply in [false, true] {
+            let account = Account::new(3, 1);
+            let fake = Fake::new(move |inside, _| {
+                let start = boot_ms();
+                sleep(Duration::from_millis(15));
+                let end = boot_ms();
+                let report = json!({"format":"activity-report-1","commands":[
+                    {"start_ms":start,"end_ms":end,"status":"passed","start_state":1,"end_state":1,"steps":["pytest"],"cwd":"/"},
+                    {"start_ms":end,"end_ms":null,"status":"running","start_state":1,"end_state":null,"steps":["serve"],"cwd":"/"}
+                ],"final_state":null});
+                fs::write(saved(inside), report.to_string()).unwrap();
+                sleep(Duration::from_millis(30));
+                if cancel_reply {
+                    assert!(inside.ask(1).is_none());
+                } else {
+                    inside.answer();
+                }
+            });
+            let mut runner = fake.create_for(&plan, &account).unwrap();
+            let mut arms = BTreeSet::new();
+            for i in 0..3 {
+                let turn = runner.turn().unwrap().unwrap();
+                arms.insert(turn.place().arm_id.clone());
+                let cancel = Arc::new(never());
+                if cancel_reply {
+                    let flag = cancel.clone();
+                    broker::tests::concurrent::before_reply(&account.broker, move || {
+                        flag.store(true, Ordering::Relaxed)
+                    });
+                }
+                let mut script = |_: &str| (demand(), "text".into());
+                let inference = account.inference(&turn, &mut script).unwrap();
+                let trial = runner.run(turn, Some(inference), &cancel).unwrap();
+                assert_eq!(
+                    trial.report().end,
+                    if cancel_reply {
+                        End::Cancelled
+                    } else {
+                        End::Collected
+                    }
+                );
+                let activity = runner
+                    .activity(&runner.receipts().unwrap()[i])
+                    .unwrap()
+                    .unwrap();
+                let seen = activity.observed().get().unwrap();
+                assert_eq!(seen.model.len(), usize::from(cancel_reply));
+                assert_eq!(seen.cutoff_ms, None);
+                assert_eq!(activity.commands().unwrap().len(), 1);
+                let finished = &activity.commands().unwrap()[0];
+                assert_eq!(activity.missing_end_from_ms(), Some(finished.end_ms));
+                let summary = activity.summary();
+                let split = summary.split.get().unwrap();
+                assert!(split.unknown_ms > 0);
+                assert_eq!(
+                    split.unknown_ms
+                        + split.model_ms
+                        + split.idle_ms
+                        + split.checks_ms
+                        + split.paused_ms,
+                    seen.duration_ms
+                );
+                assert_eq!(summary.checks.get().unwrap().passed, 1);
+                assert_eq!(
+                    summary.checks.get().unwrap().share.get(),
+                    Err(Reason::MissingEnd)
+                );
+            }
+            assert_eq!(arms.len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_lone_check_writing_a_file_between_model_calls_keeps_its_result() {
+        let plan = locked();
+        let account = Account::new(2, 2);
+        broker::tests::concurrent::before_reply(&account.broker, || {
+            sleep(Duration::from_millis(200))
+        });
+        let fake = Fake::new(|inside, _| {
+            inside.ask(1).unwrap();
+            let start = boot_ms();
+            fs::write(inside.project.join("log"), "test output").unwrap();
+            sleep(Duration::from_millis(20));
+            let end = boot_ms();
+            inside.ask(2).unwrap();
+            let report = json!({"format":"activity-report-1","commands":[
+                {"start_ms":start,"end_ms":end,"status":"passed","start_state":1,"end_state":2,"cwd":"/hidden","steps":["pytest secret"]}
+            ],"final_state":2});
+            fs::write(saved(inside), report.to_string()).unwrap();
+            inside.answer();
+        });
+        let mut runner = fake.create_for(&plan, &account).unwrap();
+        let trial = run_asking(&mut runner, &account).unwrap();
+        assert_eq!(trial.report().end, End::Collected);
+        let activity = first(&runner);
+        let seen = activity.observed().get().unwrap();
+        assert_eq!(seen.model.len(), 2);
+        assert!(seen.model[0][1] - seen.model[0][0] >= 200);
+        let (ms, state) = &seen.file_states[0];
+        assert_eq!(state.get(), Ok(&1));
+        assert!(*ms >= seen.model[0][0] + 50 && *ms + 50 <= seen.model[0][1]);
+        assert_eq!(seen.between_calls.len(), 1);
+        let [from, to] = seen.between_calls[0];
+        let check = &activity.commands().unwrap()[0];
+        assert!(
+            seen.model[0][1] <= from
+                && from <= check.start_ms
+                && check.end_ms <= to
+                && to <= seen.model[1][0]
+        );
+        assert!(seen.provider_limit.is_empty());
+        assert_eq!(seen.cutoff_ms, None);
+        assert_eq!(Some(seen.duration_ms), trial.report().duration_ms);
+        let summary = json!(activity.summary());
+        assert_eq!(
+            summary["checks"]["value"]["final_version"]["value"],
+            "passed"
+        );
+        assert_eq!(
+            summary["split"]["value"]["checks_ms"],
+            check.end_ms - check.start_ms
+        );
+        let bytes = String::from_utf8(activity.bytes()).unwrap();
+        assert!(!bytes.contains("secret") && !bytes.contains("hidden"));
+        drop(runner);
+        assert_eq!(first(&fake.open(&plan).unwrap()).bytes(), activity.bytes());
+    }
+
+    #[test]
+    fn the_trial_and_activity_commit_together_or_neither_does() {
+        let plan = locked();
+        let source = Fake::new(|inside, _| inside.answer());
+        let mut runner = source.create(&plan).unwrap();
+        let trial = run_next(&mut runner).unwrap();
+        let activity = first(&runner);
+        let destination = Fake::new(|_, _| unreachable!());
+        let other = destination.create(&plan).unwrap();
+        let mut db = other.database().unwrap();
+        let attempt = &trial.report().attempt;
+        journal::lease(&db, attempt, 0, "boot").unwrap();
+        journal::launch(&db, attempt).unwrap();
+        db.execute_batch(
+            "CREATE TEMP TRIGGER stop_activity BEFORE INSERT ON main.activity
+            BEGIN SELECT RAISE(ABORT,'interrupted insert'); END;",
+        )
+        .unwrap();
+        assert!(journal::finish(&mut db, &trial, Some(&activity)).is_err());
+        assert!(journal::receipts(&db).unwrap().is_empty());
+        assert!(journal::unfinished(&db).unwrap().unwrap().launched);
+        db.execute_batch("DROP TRIGGER stop_activity").unwrap();
+        journal::finish(&mut db, &trial, Some(&activity)).unwrap();
+        assert_eq!(first(&other).bytes(), activity.bytes());
+    }
+
+    #[test]
+    fn reading_activity_checks_the_duration_and_accepts_missing_observations() {
+        use modernflowbench_core::suite::activity::Reading;
+        let plan = locked();
+        let source = Fake::new(|inside, _| inside.answer());
+        let mut runner = source.create(&plan).unwrap();
+        let trial = run_next(&mut runner).unwrap();
+        let mut wrong = first(&runner).observed().get().unwrap().clone();
+        wrong.duration_ms += 1;
+        let pin = plan.activity_rules_digest().unwrap();
+        for observed in [
+            Reading::known(wrong),
+            Reading::missing(Reason::Limit),
+            Reading::missing(Reason::Unavailable),
+        ] {
+            let activity = Activity::record_pinned(
+                trial.attempt().to_owned().try_into().unwrap(),
+                observed.clone(),
+                None,
+                pin,
+            )
+            .unwrap();
+            let destination = Fake::new(|_, _| unreachable!());
+            let other = destination.create(&plan).unwrap();
+            let mut db = other.database().unwrap();
+            let attempt = &trial.report().attempt;
+            journal::lease(&db, attempt, 0, "boot").unwrap();
+            journal::launch(&db, attempt).unwrap();
+            journal::finish(&mut db, &trial, Some(&activity)).unwrap();
+            let row = other.receipts().unwrap().remove(0);
+            let read = other.activity(&row);
+            if observed.get().is_ok() {
+                assert!(matches!(read, Err(Error::Refused(Refusal::Mismatch))));
+            } else {
+                assert_eq!(read.unwrap().unwrap().observed(), &observed);
+            }
+        }
+    }
+
+    #[test]
+    fn the_live_sampler_uses_the_plans_generated_folders() {
+        let plan = locked();
+        let account = Account::new(2, 2);
+        let fake = Fake::new(|inside, _| {
+            let output = inside.project.join("target");
+            fs::create_dir(&output).unwrap();
+            for (id, bytes) in [(1, "before"), (2, "after")] {
+                fs::write(output.join("out"), bytes).unwrap();
+                inside.ask(id).unwrap();
+            }
+            inside.answer();
+        });
+        let mut runner = fake.create_for(&plan, &account).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let mut script = |_: &str| {
+            broker::tests::concurrent::before_reply(&account.broker, || {
+                sleep(Duration::from_millis(250))
+            });
+            (demand(), "text".into())
+        };
+        let inference = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        assert_eq!(trial.report().end, End::Collected);
+        let activity = first(&runner);
+        let states = &activity.observed().get().unwrap().file_states;
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].1.get(), Ok(&1));
+        assert_eq!(states[1].1.get(), Ok(&1));
+    }
+
+    #[test]
+    fn a_running_check_overlaps_a_read_until_timeout_or_cancellation() {
+        let plan = hasty();
+        for expected in [End::Timeout, End::Cancelled] {
+            let cancel = Arc::new(never());
+            let trigger = cancel.clone();
+            let fake = Fake::new(move |inside, _| {
+                sleep(Duration::from_millis(50));
+                let now = boot_ms();
+                let report = json!({"format":"activity-report-1","commands":[
+                    {"start_ms":now-30,"end_ms":now,"status":"passed","start_state":1,"end_state":1,"steps":["ls"],"cwd":"/work"},
+                    {"start_ms":now-20,"end_ms":null,"status":"running","start_state":1,"end_state":null,"steps":["pytest"],"cwd":"/work"}
+                ],"final_state":null});
+                fs::write(saved(inside), report.to_string()).unwrap();
+                if expected == End::Cancelled {
+                    trigger.store(true, Ordering::Relaxed);
+                }
+                assert_eq!(inside.line(), None);
+            });
+            let mut runner = fake.create(&plan).unwrap();
+            let turn = runner.turn().unwrap().unwrap();
+            let trial = runner.run(turn, None, &cancel).unwrap();
+            assert_eq!(trial.report().end, expected);
+            let duration = trial.report().duration_ms.unwrap();
+            let activity = first(&runner);
+            assert_eq!(activity.observed().get().unwrap().cutoff_ms, Some(duration));
+            let commands = activity.commands().unwrap();
+            assert_eq!(commands[1].end_ms, duration);
+            let summary = activity.summary();
+            assert_eq!(summary.checks.get().unwrap().unfinished, 1);
+            let split = summary.split.get().unwrap();
+            assert_eq!(split.other_tools_ms, 10);
+            assert_eq!(split.checks_ms, duration - commands[1].start_ms);
+            assert_eq!(split.idle_ms, commands[0].start_ms);
+            assert_eq!(
+                split.idle_ms + split.other_tools_ms + split.checks_ms,
+                duration
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_empty_command_list_accounts_for_the_whole_trial() {
+        let plan = locked();
+        let fake = Fake::new(|inside, _| {
+            let report = json!({"format":"activity-report-1","commands":[],"final_state":1});
+            fs::write(saved(inside), report.to_string()).unwrap();
+            inside.answer();
+        });
+        let mut runner = fake.create(&plan).unwrap();
+        let trial = run_next(&mut runner).unwrap();
+        let summary = first(&runner).summary();
+        let split = summary.split.get().unwrap();
+        assert_eq!(
+            Some(split.idle_ms + split.paused_ms),
+            trial.report().duration_ms
+        );
+        assert_eq!(split.unknown_ms, 0);
+    }
+
+    #[test]
+    fn an_unpinned_plan_recovers_a_version_one_journal_without_activity() {
+        let plan = fixture::unpinned();
+        let fake = Fake::new(|inside, _| inside.answer());
+        let mut runner = fake.create(&plan).unwrap();
+        let db = runner.database().unwrap();
+        db.execute_batch("DROP TABLE activity; PRAGMA user_version=1;")
+            .unwrap();
+        run_next(&mut runner).unwrap();
+        runner.crash = Some("launched");
+        assert_eq!(
+            run_next(&mut runner).err(),
+            Some(Error::Stuck("launched".into()))
+        );
+        drop(runner);
+        let runner = fake.open(&plan).unwrap();
+        let receipts = runner.receipts().unwrap();
+        assert_eq!(receipts.len(), 2);
+        for (row, end) in receipts.iter().zip([End::Collected, End::Interrupted]) {
+            assert_eq!(runner.trial(row).unwrap().report().end, end);
+            assert!(runner.activity(row).unwrap().is_none());
+        }
+        drop(runner);
+        let grades = grading::Grades::open(&fake.dir(), &plan).unwrap();
+        assert!(grades.activity(&receipts[0]).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_damaged_activity_cannot_change_the_grade() {
+        let plan = locked();
+        let fake = Fake::new(|inside, _| inside.answer());
+        let mut runner = fake.create(&plan).unwrap();
+        run_next(&mut runner).unwrap();
+        let row = runner.receipts().unwrap().remove(0);
+        let db = runner.database().unwrap();
+        let restore: String = db
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='object_update'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute_batch("DROP TRIGGER object_update; UPDATE object SET bytes=x'00' WHERE id=(SELECT digest FROM activity);").unwrap();
+        db.execute_batch(&restore).unwrap();
+        assert!(runner.activity(&row).is_err());
+        runner.trial(&row).unwrap();
+        drop(runner);
+        let grades = grading::Grades::open(&fake.dir(), &plan).unwrap();
+        assert!(grades.activity(&row).is_err());
+        assert!(
+            grades
+                .check(setup().stamp, &mut Parcel)
+                .unwrap()
+                .grade(&row)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_committed_activity_survives_recovery_and_is_append_only() {
+        let plan = locked();
+        let fake = Fake::new(|inside, _| inside.answer());
+        let mut runner = fake.create(&plan).unwrap();
+        runner.crash = Some("committed");
+        assert_eq!(
+            run_next(&mut runner).err(),
+            Some(Error::Stuck("committed".into()))
+        );
+        let expected = first(&runner).bytes();
+        drop(runner);
+        let runner = fake.open(&plan).unwrap();
+        let db = runner.database().unwrap();
+        for sql in ["DELETE FROM activity", "UPDATE activity SET digest=digest"] {
+            assert!(db.execute(sql, []).is_err());
+        }
+        let read = first(&runner);
+        assert_eq!(read.bytes(), expected);
+        assert_eq!(read.commands(), Err(Reason::NotReported));
+        assert_eq!(
+            read.summary().split.get().unwrap().unknown_ms,
+            read.observed().get().unwrap().duration_ms
+        );
+        assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+    }
+
+    #[test]
+    fn recording_failures_cannot_decide_the_trial_or_its_grade() {
+        let plan = locked();
+        let run = |mode: usize| {
+            let fake = Fake::new(move |inside, _| {
+                fs::write(inside.project.join("file"), "an edit").unwrap();
+                // An unsupported live entry. Remove it after the sample and
+                // before capture. The worker gets the same project each time.
+                // Keep the socket name short even under a long TMPDIR.
+                let root = File::open(&inside.project).unwrap();
+                let socket = files::path(&root).join("temporary");
+                let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+                inside.ask(1).unwrap();
+                drop(listener);
+                fs::remove_file(socket).unwrap();
+                let path = saved(inside);
+                match mode {
+                    0 | 1 => (),
+                    2 => fs::write(path, br#"{"observed":{"duration_ms":9}}"#).unwrap(),
+                    3 => fs::File::create(path)
+                        .unwrap()
+                        .set_len(MAX_REPORT_BYTES as u64 + 2)
+                        .unwrap(),
+                    4 => std::os::unix::fs::symlink(inside.project.join("file"), path).unwrap(),
+                    5 => fs::create_dir(path).unwrap(),
+                    6 => {
+                        let at = boot_ms();
+                        fs::write(path,json!({"format":"activity-report-1","commands":[
+                            {"start_ms":at,"end_ms":at,"steps":["pytest"],"cwd":"/","status":"passed","start_state":1,"end_state":1}
+                        ],"final_state":1}).to_string()).unwrap();
+                    }
+                    7 => {
+                        fs::write(&path, b"private").unwrap();
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                inside.answer();
+            });
+            let account = Account::new(1, 1);
+            broker::tests::concurrent::before_reply(&account.broker, || {
+                sleep(Duration::from_millis(180))
+            });
+            let mut runner = fake.create_for(&plan, &account).unwrap();
+            let mut turn = runner.turn().unwrap().unwrap();
+            turn.attempt = "b".repeat(32).try_into().unwrap();
+            let mut script = |_: &str| (demand(), "text".to_owned());
+            let inference = account.inference(&turn, &mut script).unwrap();
+            let trial =
+                recording::recording(mode != 0, || runner.run(turn, Some(inference), &never()))
+                    .unwrap();
+            assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+            let receipt = runner.receipts().unwrap().remove(0);
+            assert_eq!(trial.report(), runner.trial(&receipt).unwrap().report());
+            if mode != 0 {
+                let activity = first(&runner);
+                let seen = activity.observed().get().unwrap();
+                assert_eq!(seen.cpu_ms.get(), Err(Reason::Unavailable));
+                assert_eq!(seen.peak_memory_bytes.get(), Err(Reason::Unavailable));
+                assert_eq!(Some(seen.duration_ms), trial.report().duration_ms);
+                assert_eq!(seen.model.len(), 1);
+                assert!(seen.provider_limit.is_empty());
+                assert_eq!(seen.file_states.len(), 1);
+                assert_eq!(seen.file_states[0].1.get(), Err(Reason::Unavailable));
+                match mode {
+                    1 => assert_eq!(activity.commands(), Err(Reason::NotReported)),
+                    3 => assert_eq!(activity.commands(), Err(Reason::Limit)),
+                    6 => assert_eq!(activity.commands().unwrap().len(), 1),
+                    7 => assert_eq!(activity.commands(), Err(Reason::Unavailable)),
+                    _ => assert_eq!(activity.commands(), Err(Reason::InvalidReport)),
+                }
+            }
+            drop(runner);
+            let grades = grading::Grades::open(&fake.dir(), &plan).unwrap();
+            if mode != 0 {
+                assert!(grades.activity(&receipt).unwrap().is_some());
+            }
+            let grade = grades
+                .check(setup().stamp, &mut Parcel)
+                .unwrap()
+                .grade(&receipt)
+                .unwrap()
+                .unwrap();
+            // Identical attempt identity and file bytes. Elapsed time and
+            // pauses are real clock readings from different launches.
+            let mut report = trial.report().clone();
+            report.duration_ms = None;
+            report.paused_ms = None;
+            (
+                report,
+                trial.result().cloned(),
+                grade.record()["outcome"].clone(),
+            )
+        };
+        let baseline = run(0);
+        assert_eq!(baseline.0.end, End::Collected);
+        assert!(baseline.1.is_some());
+        for mode in 1..=7 {
+            assert_eq!(run(mode), baseline, "case {mode}");
         }
     }
 }

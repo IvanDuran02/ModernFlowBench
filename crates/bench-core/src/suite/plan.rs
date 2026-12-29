@@ -9,7 +9,7 @@ use super::{
     profile::{Components, Profile, Start},
     records::{Id, Objects, Stamp, fetch, field},
     strict::{self, SAFE},
-    tree::Tree,
+    tree::{Tree, covers},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -284,10 +284,11 @@ impl Suite {
             return Err(Refusal::Limit("cells"));
         }
 
+        let managed = components.managed(&profiles);
+        let lacking = |path: &str| managed.iter().any(|rule| covers(rule, path));
         let mut excluded = Vec::new();
         for entry in &self.entries {
-            let managed = |path: &str| components.managed(path, &profiles);
-            let found = if entry.case.edited().any(managed) {
+            let found = if entry.case.edited().any(lacking) {
                 Some((None, "managed_path"))
             } else {
                 let found = unfit(entry, &self.env.tree, &arms, &mut session, self.seed)?;
@@ -379,6 +380,7 @@ impl Suite {
                 "profiles":profiles,"rejected":self.rejected()}),
             starts: arms.into_iter().map(|arm| (arm.id, arm.start)).collect(),
             suite: self.clone(),
+            managed,
             index,
             excluded,
             schedule,
@@ -391,6 +393,8 @@ impl Suite {
 /// A complete proposal. It cannot be scheduled before it is confirmed.
 pub struct Draft {
     pub(super) suite: Suite,
+    /// Files and folders of the project that some arm lacks.
+    pub(super) managed: Vec<String>,
     index: Index,
     starts: BTreeMap<&'static str, Start>,
     excluded: Vec<Exclusion>,
@@ -448,6 +452,9 @@ impl Locked {
     #[must_use]
     pub fn start(&self, arm: &str) -> Option<&Start> {
         self.draft.starts.get(arm)
+    }
+    pub(super) fn stamp(&self) -> &Stamp {
+        &self.draft.index.request.stamp
     }
     #[must_use]
     pub fn prompt(&self, task: &str) -> Option<&str> {

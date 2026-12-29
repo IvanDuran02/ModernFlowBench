@@ -142,9 +142,6 @@ impl Component {
     fn retained(&self, profile: Profile) -> bool {
         self.disposition(profile).0 == Disposition::Retained
     }
-    fn covers(&self, path: &str) -> bool {
-        self.paths.iter().any(|rule| covers(rule, path))
-    }
 }
 
 /// The kind of component that a file for the home directory belongs to. Only
@@ -287,11 +284,11 @@ impl Components {
     pub(super) fn unknown(&self) -> Vec<String> {
         self.material(|state| state == State::Unknown)
     }
-    /// Whether some selected arm lacks this path or anything stored there.
-    pub(super) fn managed(&self, path: &str, profiles: &BTreeSet<Profile>) -> bool {
-        self.rows
-            .iter()
-            .any(|row| row.covers(path) && !profiles.iter().all(|p| row.retained(*p)))
+    /// Files and folders of the project that some selected arm lacks.
+    pub(super) fn managed(&self, profiles: &BTreeSet<Profile>) -> Vec<String> {
+        let missing = |row: &&Component| !profiles.iter().all(|p| row.retained(*p));
+        let rows = self.rows.iter().filter(missing);
+        rows.flat_map(|row| row.paths.clone()).collect()
     }
 
     pub(super) fn start(&self, tree: &Tree, profile: Profile) -> Result<Start> {

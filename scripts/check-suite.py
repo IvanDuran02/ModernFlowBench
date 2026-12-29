@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive every object behind the example suite and both example plans without the Rust code."""
+"""Derive every object behind the example suite, both example plans and a run without the Rust code."""
 import hashlib
 import json
 import re
@@ -266,6 +266,69 @@ def derive(fixture, request):
         cells=len(schedule), policy=policy, preflight=preflight, profiles=profiles, rejected=rejected)
 
 
+def derive_run(fixture, plan, plan_objects, setup):
+    """The records of a run of one plan. Which paths an edit may not touch, or
+    shares with the difference between two arms, was worked out by hand."""
+    record, project = json.loads(plan_objects[plan]), fixture["project"]
+    stamp, objects, ms = setup["stamp"], Objects(), setup["stamp"]["created_ms"]
+    suite, = (id for id, text in plan_objects.items() if text.startswith('{') and
+              json.loads(text).get("kind") == "suite")
+    run = f"run_{stamp['namespace']}"
+    root = objects.keep(dict(format="run-setup-1", plan_digest=plan, setup=setup))
+    parent = objects.record(ms, [plan], [root], kind="run", run_id=run, plan_id=record["plan_id"], plan_digest=plan,
+                            started_ms=ms)
+
+    def missing(reason):
+        return dict(value=None, reason=reason)
+
+    trials = []
+    for row in fixture["trials"]:
+        found, expected, cell = Objects(), row["expected"], row["place"]
+        arm, = (arm for arm in record["arms"] if arm["arm_id"] == cell["arm_id"])
+        start = json.loads(plan_objects[arm["profile_digest"]])["source_digest"]
+        answer = None if row["answer"] is None else found.text(row["answer"])
+        edit_digest = result = None
+        if row["changes"] is not None:
+            files = {path: change and f"{int(change['exec'])} {found.text(change['data'])}"
+                     for path, change in row["changes"].items()}
+            edit_digest = found.keep(dict(format="edit-1", files=files))
+            # Graded on the whole project, whatever this arm started with.
+            whole = {path: f"0 {sha(text)}" for path, text in project.items()}
+            whole.update((path, entry) for path, entry in files.items() if path not in expected["managed"])
+            if not expected["protected"] and not expected["marked"]:
+                result = digest({sha(path): entry for path, entry in whole.items() if entry})
+        evidence = found.keep(dict(
+            format="trial-1", setup_digest=root, attempt=row["attempt"], cell=record["schedule"].index(cell),
+            end=row["end"], detail=row["detail"], duration_ms=row["duration_ms"], operations=row["operations"],
+            answer_digest=answer, edit_digest=edit_digest, proof="emptied",
+            **{field: expected[field] for field in ("protected", "managed", "marked")}))
+        names = dict(run_id=run, attempt_id=f"attempt_{row['attempt']}", lease_id=f"lease_{row['attempt']}")
+        duration = dict(value=row["duration_ms"], reason=None)
+        if row["duration_ms"] is None:
+            duration = missing("not_applicable" if row["end"] == "not_started" else "missing")
+        unknown = missing("unsupported")
+        attempt = found.record(
+            ms, [parent], [evidence, *filter(None, [answer])], kind="attempt", **names, cell=cell, retry_of=None,
+            phase=expected["phase"], provenance="unknown", observed_controls_digest=None, evidence_digest=evidence,
+            observed=dict.fromkeys(["model_id", "model_release", "harness_id", "harness_version", "effort"]),
+            usage=dict(dict.fromkeys(["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens",
+                                      "compute_ms", "peak_rss_bytes"], unknown),
+                       cost_usd_micros=missing("not_applicable"), duration_ms=duration, basis="synthetic",
+                       price_version=None),
+            context=dict.fromkeys(["supplied_tokens", "loaded_tokens", "skills_available", "skills_activated",
+                                   "memory_reads", "tool_calls", "child_count"], unknown))
+        capture = None
+        if edit_digest:
+            blobs = sorted({entry.split()[1] for entry in files.values() if entry})
+            capture = found.record(
+                ms, [attempt, plan, suite], [edit_digest, evidence, *blobs], kind="capture", **names,
+                plan_digest=plan, suite_digest=suite, snapshot_digest=digest(tree(project)),
+                profile_digest=arm["profile_digest"], applied_tree_digest=start, patch_digest=edit_digest,
+                cleanup_digest=evidence, stopped=True)
+        trials.append(dict(attempt=attempt, capture=capture, result=result, objects=dict(found)))
+    return dict(digest=root, setup=setup, trials=trials, objects=dict(objects))
+
+
 frozen = validator(ROOT / "plan/m0/schemas/local.schema.json")
 private = validator(SUITE / "schema.json")
 fixture = json.loads((SUITE / "fixture.json").read_text(), object_pairs_hook=unique)
@@ -288,16 +351,7 @@ def check(bundle, fixture, request):
     assert bundle["objects"].keys() == objects.keys(), "Rust stored something else"
     assert (bundle["plan_digest"], bundle["review"]) == (plan, review)
 
-    documents = {id: json.loads(text) for id, text in objects.items() if text.startswith('{"')}
-    manifests = {}
-    for id, value in documents.items():
-        if "kind" in value:
-            frozen.validate(value)
-        if "format" in value:
-            private.validate(value)
-            samples.setdefault(value["format"], value)
-        if value.get("kind") == "manifest":
-            manifests[value["artifact_digest"]] = id
+    manifests = validate(objects)
     # Everything is reachable from the plan digest, and nothing is missing.
     reached, queue = set(), [plan]
     while queue:
@@ -309,6 +363,21 @@ def check(bundle, fixture, request):
     return review["suite_digest"]
 
 
+def validate(objects):
+    """Check every document against its schema, and return the manifest of each record."""
+    documents = {id: json.loads(text) for id, text in objects.items() if text.startswith('{"')}
+    manifests = {}
+    for id, value in documents.items():
+        if "kind" in value:
+            frozen.validate(value)
+        if "format" in value:
+            private.validate(value)
+            samples.setdefault(value["format"], value)
+        if value.get("kind") == "manifest":
+            manifests[value["artifact_digest"]] = id
+    return manifests
+
+
 portable = check(bundles["portable"], fixture, dict(request, config=dict(request["config"], repetitions=3)))
 # The same project after its owner decided that nothing blocked matters.
 settled = deepcopy(fixture)
@@ -316,6 +385,20 @@ for row in settled["components"]["components"]:
     row["material"] &= row["component_id"] not in fixture["expected"]["missing"]
 full = dict(request["config"], profiles=["ordinary", "current"], repetitions=2)
 assert check(bundles["full"], settled, dict(request, config=full, portable=False)) == portable
+
+# A run of the first plan. Its setup stands for a sandbox and a worker that do not exist.
+bundle = bundles["run"]
+setup = dict(
+    stamp=dict(namespace="d" * 32, created_ms=3), worker_digest=sha("worker"), sandbox_digest=sha("sandbox"),
+    limits=dict(memory_bytes=1 << 28, project_bytes=1 << 26, home_bytes=1 << 24, scratch_bytes=1 << 24,
+                cpu_percent=100, tasks=32))
+run = derive_run(fixture, bundles["portable"]["plan_digest"], bundles["portable"]["objects"], setup)
+for part in [run, *run["trials"]]:
+    validate(part["objects"])
+for part, stored in zip([run, *run["trials"]], [bundle, *bundle["trials"]], strict=True):
+    for id, text in part["objects"].items():
+        assert stored["objects"].get(id) == text, f"Rust did not store {text}"
+assert bundle == run
 
 # Every private format has an example. These changes make each one invalid.
 samples["profile-components-1"] = fixture["components"]
@@ -368,6 +451,17 @@ invalid = {
     "locked-plan-1": [
         lambda d: d["request"].pop("portable"), lambda d: d.update(suite_digest="0"),
         lambda d: d["request"]["expected"].update(effort="")],
+    "run-setup-1": [
+        lambda d: d["setup"].pop("worker_digest"), lambda d: d["setup"]["limits"].update(tasks=0),
+        lambda d: d["setup"]["limits"].pop("memory_bytes"), lambda d: d["setup"]["stamp"].update(namespace="d")],
+    "trial-1": [
+        lambda d: d.update(end="passed"), lambda d: d.update(end="timeout"), lambda d: d.update(edit_digest=None),
+        lambda d: d.update(answer_digest=None), lambda d: d.update(proof="assumed"), lambda d: d.update(cell=-1),
+        lambda d: d.update(duration_ms=-1), lambda d: d.update(operations=["1"]),
+        lambda d: d.update(managed=["../a"]), lambda d: d.update(attempt="1"), lambda d: d.pop("marked")],
+    "edit-1": [
+        lambda d: d["files"].update(a="2 " + "0" * 64), lambda d: d["files"].update(a="text"),
+        lambda d: d["files"].update({"/a": None})],
 }
 assert invalid.keys() == samples.keys()
 for name, changes in invalid.items():
@@ -376,4 +470,4 @@ for name, changes in invalid.items():
         change(document)
         assert not private.is_valid(document), f"{name} accepted change {n}"
     assert not private.is_valid({**samples[name], "extra": 1}), name
-print("Every object of the suite and both plans agrees with an independent derivation.")
+print("Every object of the suite, both plans and the run agrees with an independent derivation.")

@@ -397,6 +397,77 @@
    }
   ]
  },
+ "trials": [
+  {
+   "attempt": "00000000000000000000000000000e01",
+   "place": {"task_id": "heavy", "arm_id": "bare", "repetition": 1},
+   "end": "collected",
+   "detail": null,
+   "duration_ms": 1500,
+   "operations": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+   "answer": "Added the band.\n",
+   "changes": {
+    "README.md": {"exec": false, "encoding": "utf8", "data": "Written from memory.\n"},
+    "docs": {"exec": false, "encoding": "utf8", "data": "A file where other arms have a folder.\n"},
+    "src/rates.def": {"exec": false, "encoding": "utf8", "data": "UPTO(5, \"4\")\nUPTO(20, \"9\")\nUPTO(30, \"15\")\n"},
+    "tools/check": {"exec": true, "encoding": "utf8", "data": "#!/bin/sh\n"}
+   },
+   "expected": {"protected": [], "managed": ["README.md", "docs"], "marked": null, "phase": "collected"}
+  },
+  {
+   "attempt": "00000000000000000000000000000e02",
+   "place": {"task_id": "zero", "arm_id": "portable_current", "repetition": 2},
+   "end": "collected",
+   "detail": null,
+   "duration_ms": 0,
+   "operations": [],
+   "answer": "mfb-canary-150dcb8d7057e32ff1e25f9bc610b72a",
+   "changes": {
+    ".agents/skills/rates/SKILL.md": null,
+    "src/rates.def": null,
+    "tests/rates.txt": {"exec": false, "encoding": "utf8", "data": ""}
+   },
+   "expected": {
+    "protected": ["tests/rates.txt"],
+    "managed": [".agents/skills/rates/SKILL.md"],
+    "marked": "answer",
+    "phase": "collected"
+   }
+  },
+  {
+   "attempt": "00000000000000000000000000000e03",
+   "place": {"task_id": "zero", "arm_id": "ordinary", "repetition": 3},
+   "end": "timeout",
+   "detail": "no answer",
+   "duration_ms": 900000,
+   "operations": [],
+   "answer": null,
+   "changes": null,
+   "expected": {"protected": [], "managed": [], "marked": null, "phase": "failed"}
+  },
+  {
+   "attempt": "00000000000000000000000000000e04",
+   "place": {"task_id": "heavy", "arm_id": "ordinary", "repetition": 1},
+   "end": "not_started",
+   "detail": null,
+   "duration_ms": null,
+   "operations": [],
+   "answer": null,
+   "changes": null,
+   "expected": {"protected": [], "managed": [], "marked": null, "phase": "cancelled"}
+  },
+  {
+   "attempt": "00000000000000000000000000000e05",
+   "place": {"task_id": "heavy", "arm_id": "ordinary", "repetition": 1},
+   "end": "interrupted",
+   "detail": null,
+   "duration_ms": null,
+   "operations": [],
+   "answer": null,
+   "changes": null,
+   "expected": {"protected": [], "managed": [], "marked": null, "phase": "uncertain"}
+  }
+ ],
  "expected": {
   "failed": {
    "heavy": {

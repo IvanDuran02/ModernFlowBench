@@ -243,7 +243,7 @@ with patch.object(Path, "touch") as touch, patch.dict(scope, QUERY="reader"), \
         assert touch.call_args == call(exist_ok=False), "fresh database"
         assert sleep.call_count == 1, "readiness retry"
         assert timer.call_args_list == [call(controller["signal"].ITIMER_REAL, value)
-                                        for seconds in [3, 3, 4, 1.5, 1.5, 1.5] for value in (seconds, 0)], "stage and request timers"
+                                        for seconds in [3, 3, 2, 2, 1.5, 1.5, 1.5] for value in (seconds, 0)], "stage and request timers"
         assert start.call_count == 1 and start.call_args.args == (service["start"],), "one start"
         launch = start.call_args.kwargs
         assert launch.get("cwd") == Path("/work/api"), "application directory"
@@ -265,8 +265,23 @@ with patch.object(Path, "touch") as touch, patch.dict(scope, QUERY="reader"), \
         app.poll.side_effect = [None, 1]
         refused(failure, "exited", run_api, "api", document, [post])
         app.poll.side_effect = None
-        hooks.request.side_effect = controller["Expired"]
-        refused(failure, "readiness", run_api, "api", document, [])
+        with patch("time.monotonic", return_value=0) as clock:
+            attempts = []
+
+            def advance(seconds):
+                clock.return_value += seconds
+
+            def silent(*_):
+                attempts.append(timer.call_args.args[1])
+                assert len(attempts) <= 2, "readiness continued after the total deadline"
+                advance(attempts[-1])
+                raise controller["Expired"]
+
+            hooks.request.side_effect = silent
+            sleep.side_effect = advance
+            refused(failure, "readiness", run_api, "api", document, [])
+            assert attempts == [2, 1.975] and clock.return_value == 4, "clip retries to the readiness deadline"
+            sleep.side_effect = None
         app.poll.return_value = 1
         refused(failure, "exited", run_api, "api", document, [])
         with patch.dict(scope, serve=MagicMock()):
@@ -381,6 +396,9 @@ with patch.dict(scope, QUERY="reader", children=MagicMock(return_value=False)), 
     for reason in ["database", "query", "query-size", "query-columns", "query-rows", "query-value"]:
         child.return_value.stdout = json.dumps(reason)
         refused(failure, reason, controller["committed"], "query")
+    child.return_value.stdout = b'"query-quotes"'
+    refused(ValueError, "strict double quotes unavailable, use [name] for identifiers",
+            controller["committed"], 'SELECT "name"')
     child.return_value.stdout = "{}"
     refused(RuntimeError, "missing query evidence", controller["committed"], "query")
     child.return_value.stdout = "[]"
@@ -431,6 +449,22 @@ with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query"
     for action in [sql.SQLITE_ATTACH, sql.SQLITE_DELETE, sql.SQLITE_PRAGMA, sql.SQLITE_RECURSIVE]:
         assert authorize(action) == sql.SQLITE_DENY, "unsafe query"
     assert cursor.fetchmany.call_args == call(17), "bounded row count"
+    quoted = 'SELECT "order" FROM awards'
+    with patch.object(sql, "SQLITE_DBCONFIG_DQS_DML", 1013, create=True):
+        strict = MagicMock()
+        strict.execute.return_value = cursor
+        assert reader["rows"](strict, quoted) == "[[10]]", "valid quoted identifiers"
+        assert strict.setconfig.call_args_list == [call(1013, False)], "disable double-quoted strings"
+        legacy = MagicMock(spec=["execute", "setlimit", "set_authorizer"])
+        legacy.execute.return_value = cursor
+        try:
+            assert reader["rows"](legacy, quoted) == '"query-quotes"', "no setconfig"
+        except AttributeError as error:
+            raise AssertionError("required setconfig on an older interpreter") from error
+        assert call(quoted) not in legacy.execute.call_args_list, "refuse before executing ambiguous SQL"
+        assert reader["rows"](legacy, "SELECT [order] FROM awards") == "[[10]]", "legacy identifiers"
+    with patch.object(sql, "SQLITE_DBCONFIG_DQS_DML", None, create=True):
+        assert reader["rows"](db, quoted) == '"query-quotes"', "no strict quote option"
     cursor.description = ["field"] * 17
     assert reader["rows"](db, "query") == '"query-columns"', "column limit"
     cursor.description = ["field"]
@@ -451,6 +485,8 @@ with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query"
 
     copy.side_effect = OSError(errno.ENOSPC, "full")
     assert checked_query() == "scratch", "no space to copy the database"
+    copy.side_effect = PermissionError(errno.EACCES, "project changed scratch permissions")
+    assert checked_query() == "database", "inaccessible scratch database"
     copy.side_effect = OSError(errno.EIO, "broken")
     refused(OSError, str(copy.side_effect), reader["query"], "query")
     copy.side_effect = None
@@ -467,11 +503,14 @@ with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query"
     refused(sql.Error, "missing column", reader["query"], "query")
     db.execute.side_effect = [None, None, error]
     assert checked_query() == "query", "missing column or table after recovery"
+    error.sqlite_errorcode = 257  # SQLITE_ERROR_MISSING_COLLSEQ
+    db.execute.side_effect = [None, None, error]
+    assert checked_query() == "query", "extended query error"
     error.sqlite_errorcode = sql.SQLITE_IOERR
     db.execute.side_effect = [None, None, error]
     refused(sql.Error, "missing column", reader["query"], "query")
     for code, expected in [(11, "database"), (26, "database"), (14, "database"), (18, "query-size"),
-                           (13, "sqlite-full")]:
+                           (13, "sqlite-full"), (267, "database")]:  # SQLITE_CORRUPT_VTAB
         error = sql.DatabaseError()
         error.sqlite_errorcode = code
         db.execute.side_effect = error

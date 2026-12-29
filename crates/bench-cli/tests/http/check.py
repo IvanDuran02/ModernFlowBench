@@ -37,6 +37,20 @@ def fails(sql, reason):
 
 
 fails("SELECT status FROM awards", "query")
+fails("SELECT count(*) FROM awards WHERE [order] > 0", "query")
+assert committed("SELECT sum([amount]) FROM awards") == [[17]]
+for sql in ('SELECT count(*) FROM awards WHERE "status" IS NOT NULL',
+            'SELECT count(*) FROM awards WHERE "order" > 0'):
+    if hasattr(sqlite3.Connection, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_DQS_DML"):
+        fails(sql, "query")
+        assert committed('SELECT sum("amount") FROM awards') == [[17]]
+    else:
+        try:
+            committed(sql)
+        except ValueError as error:
+            assert "[name]" in str(error)
+        else:
+            raise AssertionError("accepted ambiguous quotes")
 fails("SELECT count(*) FROM orders", "query")
 fails("SELECT CAST(x'ff' AS TEXT)", "query-value")
 fails("SELECT length(printf('%100000s', 'x'))", "query-size")

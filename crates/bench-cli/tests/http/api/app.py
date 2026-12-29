@@ -24,7 +24,7 @@ class API(BaseHTTPRequestHandler):
         if self.path == "/health":
             self.reply(200 if balance == 10 else 503)
         elif self.path == "/slow":
-            time.sleep(1.15)
+            time.sleep(1.2)
             self.reply(200, b"done")
         elif self.path == "/balance":
             self.reply(200, str(balance).encode())

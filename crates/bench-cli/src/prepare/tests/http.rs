@@ -284,6 +284,14 @@ fn python_api() {
         Some(&Service::default().document(&project()).unwrap())
     );
     println!("Both fresh API builds produced {}", &**prepared.artifact());
+
+    // A silent first request must leave time for a second attempt.
+    let mut files = project().files().clone();
+    files.insert(
+        "api/app.py".into(),
+        File::new(false, include_bytes!("../../../tests/http/retry.py")),
+    );
+    build(Tree::new(files).unwrap()).unwrap();
     for (path, body, stage) in [
         ("db/migrate.sql", "invalid", "migration"),
         (
@@ -335,6 +343,11 @@ fn python_api() {
             "exited",
         ),
         ("shared/rates.py", "raise SystemExit(1)", "exited"),
+        (
+            "shared/rates.py",
+            "import os\nos.chmod('/tmp', 0o500)\nPOINTS = 7",
+            "database",
+        ),
     ] {
         let mut files = project().files().clone();
         files.insert(path.into(), File::new(false, body.as_bytes()));

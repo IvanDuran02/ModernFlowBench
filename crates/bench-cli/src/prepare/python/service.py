@@ -31,7 +31,7 @@ class Expired(Exception):
 
 
 @contextmanager
-def deadline(ms, reason):
+def deadline(ms, reason=None):
     def expire(*_):
         raise Expired
 
@@ -40,6 +40,8 @@ def deadline(ms, reason):
     try:
         yield time.monotonic() + ms / 1000
     except Expired:
+        if reason is None:
+            raise TimeoutError from None
         raise ProjectFailure(reason) from None
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -129,15 +131,21 @@ def request(method, path, headers, body):
             return reply.status, data
 
 
-def ready(app, service):
+def ready(app, service, timeout):
+    end = time.monotonic() + timeout / 1000
     while app.poll() is None:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise ProjectFailure("readiness")
         try:
-            status, _ = request("GET", service["ready_path"], {}, None)
+            # Bound the entire attempt, even if the peer sends a byte at a time.
+            with deadline(min(2000, remaining * 1000)):
+                status, _ = request("GET", service["ready_path"], {}, None)
             if status == service["ready_status"]:
                 return
         except (ConnectionError, TimeoutError, HTTPException):
             pass
-        time.sleep(0.025)
+        time.sleep(min(0.025, max(0, end - time.monotonic())))
     raise ProjectFailure("exited")
 
 
@@ -147,8 +155,7 @@ def serve(root, service, timeout, requests):
                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as app:
         try:
-            with deadline(timeout, "readiness"):
-                ready(app, service)
+            ready(app, service, timeout)
             answers = []
             for method, path, headers, body in requests:
                 with deadline(1500, "late"):
@@ -202,6 +209,8 @@ def committed(sql):
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             timeout=2, check=True)
     answer = json.loads(result.stdout)
+    if answer == "query-quotes":
+        raise ValueError("strict double quotes unavailable, use [name] for identifiers")
     if answer in ("scratch", "sqlite-full"):
         raise CapacityError(answer)
     if answer in ("database", "query", "query-size", "query-columns", "query-rows", "query-value"):

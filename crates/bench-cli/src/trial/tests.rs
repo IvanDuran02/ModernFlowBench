@@ -1121,6 +1121,34 @@ fn no_grader_marker_reaches_a_worker() {
     assert_eq!(refused.err(), leak);
     assert!(!fake.dir().exists());
 
+    // A run that has one already can be opened, but starts nothing.
+    let worker = worker.as_bytes();
+    let digest = Sha::try_from(format!("{:x}", Sha256::digest(worker))).unwrap();
+    let sandbox_digest = fake.digest().try_into().unwrap();
+    let old = Setup {
+        worker_digest: digest,
+        sandbox_digest,
+        ..setup()
+    };
+    let old = Run::new(&plan, old).unwrap();
+    let objects = old.objects().clone().with_blob(worker);
+    DirBuilder::new().mode(0o700).create(fake.dir()).unwrap();
+    drop(journal::install(&fake.dir(), old.digest(), &objects).unwrap());
+    let mut runner = fake.open(&plan).unwrap();
+    assert_eq!(run_next(&mut runner).err(), leak);
+    assert_eq!(runner.receipts(), Ok(vec![]));
+
+    // Whatever is wrong with a request, this comes first.
+    let request = |id: u64, input: &str| json!({"id":id,"input":input});
+    for request in [request(1, &marker), request(2, &marker), json!([marker])] {
+        let fake = Fake::new(move |inside, _| {
+            inside.send("infer", &request);
+            assert_eq!(inside.line(), None);
+        });
+        let trial = run_next(&mut fake.create(&plan).unwrap()).unwrap();
+        assert_eq!(trial.report().end, End::Interrupted);
+    }
+
     // The request of a worker that has seen one is not sent either.
     for (what, calls) in [("reply", 1), ("request", 0)] {
         let input = if what == "request" { &*marker } else { "?" };

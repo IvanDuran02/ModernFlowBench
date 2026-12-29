@@ -190,9 +190,7 @@ impl<'p> Runner<'p> {
         if worker.is_empty() || worker.len() > MAX_FILE {
             return Err(Refusal::Limit("worker").into());
         }
-        if plan.leaks(worker) {
-            return Err(Refusal::Leak("worker".into()).into());
-        }
+        clean(plan, worker)?;
         host.ready()?;
         let sha = |hex: String| Sha::try_from(hex).map_err(Refusal::from);
         let setup = Setup {
@@ -325,6 +323,7 @@ impl<'p> Runner<'p> {
         cancel: &AtomicBool,
     ) -> Result<Trial> {
         self.recover()?;
+        clean(self.plan, &self.worker)?;
         let db = self.database()?;
         // A turn of another run can have the same number.
         let next = self.at(journal::launched(&db)?, turn.attempt.clone());
@@ -554,6 +553,14 @@ fn memory(plan: &Locked, limits: &Limits, worker: &[u8]) -> Result<u64> {
     Ok(left.ok_or(Refusal::Config("limits"))?)
 }
 
+/// A worker with a grader marker could show it to the agent that it runs.
+fn clean(plan: &Locked, worker: &[u8]) -> Result<()> {
+    if plan.leaks(worker) {
+        return Err(Refusal::Leak("worker".into()).into());
+    }
+    Ok(())
+}
+
 /// Name of the service for one attempt. After a crash it leads to whatever
 /// still runs.
 fn service(attempt: &str) -> String {
@@ -590,6 +597,11 @@ struct Talk<'a> {
 
 type Ended<T> = std::result::Result<T, (End, String)>;
 
+fn marked(what: &str) -> (End, String) {
+    let detail = format!("the {what} has a grader marker");
+    (End::Interrupted, detail)
+}
+
 impl Talk<'_> {
     /// Returns the answer of the worker, or why there is none.
     fn run(&mut self, task: &[u8], mut inference: Option<&mut Inference<'_>>) -> Ended<String> {
@@ -599,6 +611,16 @@ impl Talk<'_> {
         for number in 1.. {
             let line = self.receive()?;
             let message = wire::message(self.session, &line);
+            // Whoever knows a marker has seen something that it must not see.
+            // That matters more than anything else about a request.
+            let request = match &message {
+                Some(wire::Message::Answer(_)) => &[],
+                Some(wire::Message::Infer { input, .. }) => input.as_bytes(),
+                None => &line,
+            };
+            if self.plan.leaks(request) {
+                return Err(marked("request"));
+            }
             let wrong = || (End::Protocol, format!("message {number}"));
             let (id, input) = match message.ok_or_else(wrong)? {
                 wire::Message::Answer(answer) => return Ok(answer),
@@ -632,11 +654,6 @@ impl Talk<'_> {
             request: Id::bind((number, input)),
             request_cap: to.request_cap,
         };
-        // Whoever knows a marker has seen something that it must not see.
-        let marked = |what| (End::Interrupted, format!("the {what} has a grader marker"));
-        if self.plan.leaks(input.as_bytes()) {
-            return Err(marked("request"));
-        }
         // Only the provider may take its time, unless the computer sleeps.
         let asked = Instant::now();
         let (simulated, text) = (to.script)(input);

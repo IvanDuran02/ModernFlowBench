@@ -130,7 +130,9 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
     rest.is_empty().then(|| bytes.collect())?
 }
 
-pub(super) fn valid_path(path: &str) -> bool {
+/// Whether a project-relative path can be represented in a source tree.
+#[must_use]
+pub fn valid_path(path: &str) -> bool {
     path.len() <= 2048
         && path.matches('/').count() <= 64
         && !path.chars().any(char::is_control)

@@ -1,6 +1,6 @@
 //! Build an approved synthetic project twice with the same installed tools.
 //! Neither discovery data nor a decoded record authorizes execution.
-mod linux;
+pub(crate) mod linux;
 pub mod rust;
 mod tools;
 

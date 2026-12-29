@@ -745,3 +745,5 @@ assert parse_response("HTTP/1.0 200 OK\r\n\r\n11\n") == (200, 11)
 for malformed in [None, reply.replace("1.0", "1x0"), reply.replace("\r", ""), reply + "PASS", reply[:-1],
                   reply.replace("0\n", "0000\n"), reply.replace("0\n", "[[503,0,10,0]]\n")]:
     assert parse_response(malformed) is None, "malformed HTTP response accepted"
+
+runpy.run_path(str(ROOT / "scripts/check-verifier.py"))

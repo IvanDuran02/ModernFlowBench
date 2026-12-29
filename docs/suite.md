@@ -192,6 +192,7 @@ The paths of a trial work in this process only, and only while the trial exists.
 | `version`, `environment`, `cutoff` | The record or its files have another version, belong to another environment or claim project history. |
 | `prompt`, `canary`, `duplicate` | The prompt is empty, too long or not text. The marker is malformed, escaped or differs between files. An identifier or marker is used twice. |
 | `requirements`, `checks` | A requirement repeats an identifier or has no weight or checks, or none is mandatory. A check is undefined, unused, used twice or too long. |
+| `project_tests` | Use the reserved check only as a [project regression](grading.md#add-the-projects-tests) when the verifier names a test target. |
 | `protected`, `protected_path` | A protected rule is not a valid path or is below a file of the project. A scripted edit touches a protected path or leaves no room for it. |
 | `protected_link` | Add the destination of the protected link to the protected paths. |
 | `regression_control`, `redundant_edit` | Regression checks and a harmful edit need each other, and one is missing. An edit is empty, repeats another or contains an entry without effect. |
@@ -239,7 +240,8 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 | | `files` | Executable flag and content digest per project path. |
 | | `candidates`, `driver_digest`, `seed` | Every imported record, including rejected ones, and how it was run. |
 | | `calls[]` | Every driver call in order. `request_digest` covers the tree digest, the questions and the seed. `seen_digest` names the observation. |
-| `frozen-suite-2` | `files` | Same fields as revision 1. At least one path holds `{"link":"<sha256>"}` instead of `exec` and `digest`. The separate object is the exact UTF-8 target text. |
+| `frozen-suite-2` | `files` | Same fields as revision 1. A linked path holds `{"link":"<sha256>"}` instead of `exec` and `digest`. The separate object is the exact UTF-8 target text. |
+| | `verifier` | Optional private [verifier-2](grading.md#private-evidence) with digest `driver_digest`. Revision 2 requires a link, a verifier pin or both. |
 | `workflow-1` | `workflow` | How agents work together. Always `solo`, which is one agent. |
 | `profile-1` | `arm_id`, `source_digest`, `home_digest` | The files that one arm starts with. |
 | | `components` | `disposition`, `reason`, `material` and `kind` per component. |
@@ -259,7 +261,7 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 
 New proposals use `locked-plan-2`. Its first list reserved only `.cache`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.venv`, `__pycache__` and the five names in the first row [above](#reserve-build-folders). The reader rebuilds that list or the expanded one and checks the entire digest. A `locked-plan-1` index keeps the original whole-tree capture rules. It has no reserved folders. Reopen old plans, trials and grades under their original digests. Making a new proposal for the same project requires a fresh confirmation.
 
-An older reader can still open plain suites. It refuses a linked suite. Use a reader that understands both revisions to reopen linked plans. There is no conversion of older records. Unknown revisions, a link in revision 1 and a revision 2 suite without a link are refused.
+A revision 1 reader can open plain suites without a verifier pin. Use a reader that understands both revisions for linked plans and the prepared project verifier. There is no conversion of older records. Unknown revisions, a link in revision 1 and a revision 2 suite without a link or verifier pin are refused.
 
 ## Limits
 
@@ -270,7 +272,7 @@ An older reader can still open plain suites. It refuses a linked suite. Use a re
 - **Contents.** Names and places decide what counts as text for an agent. The rule about settings in Markdown knows the syntax that common agents document today. An agent with another syntax could still start a program that a file names.
 - **Leaks.** The marker finds exact copies of grader files. It misses encoded, partial or paraphrased copies.
 - **Trust.** A digest identifies a plan. It does not show who made it. Someone who can replace both the stored objects and the confirmed digest can invent evidence. Only `recheck` runs the project again.
-- **Drivers.** The in-process driver imitates one small C program. The built-in [Parcel and Rewards verifiers](grading.md#isolated-verifier) require regular files. A linked project needs a driver that supports links.
+- **Drivers.** The in-process driver imitates one small C program. The built-in [Parcel and Rewards verifiers](grading.md#isolated-verifier) require regular files. The [prepared project verifier](grading.md#prepared-project-verifier) supports links and the full suite size.
 - **Agents.** [Trials](trials.md) apply the managed and protected paths to what a worker changed. Files of a trial that belong to another user, for example after a rootless container, are not supported. No suite here says anything about a real workflow.
 
 ### How the project limits were chosen

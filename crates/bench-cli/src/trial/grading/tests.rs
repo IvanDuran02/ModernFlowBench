@@ -1,0 +1,275 @@
+use super::*;
+use crate::broker::tests::Scratch;
+use modernflowbench_core::suite::{
+    File, Observation, Proof, Query, Report, Tree,
+    fixture::{Fixture, Parcel, locked, setup},
+};
+use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+fn stamp(n: u64) -> Stamp {
+    Stamp {
+        namespace: format!("{n:032x}").try_into().unwrap(),
+        created_ms: n,
+    }
+}
+
+// Real run journal and an operation receipt, but no worker file, sandbox
+// implementation, account or broker. Even opening Runner would fail.
+fn stored(plan: &Locked, n: u64) -> Scratch {
+    let dir = Scratch::new();
+    let mut setup = setup();
+    setup.stamp = stamp(n);
+    let run = Run::new(plan, setup).unwrap();
+    let _lock = journal::install(&dir.0, run.digest(), run.objects()).unwrap();
+    let mut db = journal::open(&dir.0).unwrap();
+    for (i, end) in [
+        (0_usize, End::NotStarted),
+        (1, End::Collected),
+        (2, End::Exited),
+    ] {
+        let cell = i.saturating_sub(1);
+        let place = &plan.schedule()[cell];
+        let mut report = Report {
+            cell,
+            attempt: format!("{i:032x}").try_into().unwrap(),
+            end,
+            detail: None,
+            answer: None,
+            exit_code: None,
+            duration_ms: None,
+            oom_kills: None,
+            operations: vec![],
+            proof: Proof::Emptied,
+        };
+        journal::lease(&db, &report.attempt, cell, "test").unwrap();
+        if end != End::NotStarted {
+            journal::launch(&db, &report.attempt).unwrap();
+            report.duration_ms = Some(12);
+            report.exit_code = Some(1);
+            report.oom_kills = Some(0);
+        }
+        let left = (end == End::Collected).then(|| {
+            report.answer = Some("no".into());
+            report.operations.push("a".repeat(64).try_into().unwrap());
+            journal::operation(&db, &report.attempt, &report.operations[0]).unwrap();
+            let mut files = plan.start(&place.arm_id).unwrap().source.files().clone();
+            let mut fixture = Fixture::load();
+            let text =
+                fixture.case(&place.task_id, "solutions")["reference"]["src/rates.def"]["data"]
+                    .as_str()
+                    .unwrap();
+            files.insert("src/rates.def".into(), File::new(false, text.as_bytes()));
+            files.insert("extra".into(), File::new(false, b""));
+            Tree::new(files).unwrap()
+        });
+        let trial = run.record(plan, report, left.as_ref()).unwrap();
+        journal::finish(&mut db, &trial).unwrap();
+    }
+    dir
+}
+
+// This driver agrees on every control but observes different behavior
+// on the captured project.
+struct Later;
+impl Driver for Later {
+    fn identity(&self) -> String {
+        "f".repeat(64)
+    }
+    fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+        if tree.files().contains_key("extra") {
+            return Observation::Answers(
+                queries
+                    .iter()
+                    .map(|q| (q.check_id.into(), Some("wrong".into())))
+                    .collect(),
+            );
+        }
+        Parcel.observe(tree, queries, seed)
+    }
+}
+
+fn original(grades: &Grades<'_>) -> Grade {
+    let receipt = &grades.receipts().unwrap()[1];
+    grades
+        .check(stamp(4), &mut Parcel)
+        .unwrap()
+        .grade(receipt)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn offline_regrades_preserve_every_original_byte() {
+    let plan = locked();
+    let dir = stored(&plan, 3);
+    let run = dir.0.join("run.sqlite3");
+    let before = fs::read(&run).unwrap();
+    let grades = Grades::open(&dir.0, &plan).unwrap();
+    let receipts = grades.receipts().unwrap();
+    assert!(
+        grades
+            .check(stamp(4), &mut Parcel)
+            .unwrap()
+            .grade(&receipts[0])
+            .unwrap()
+            .is_none()
+    );
+    assert!(grades.digests().unwrap().is_empty());
+    let first = original(&grades);
+    assert_eq!(first.record()["outcome"]["status"], "pass");
+    let bytes = fs::read(dir.0.join(NAME)).unwrap();
+    assert_eq!(original(&grades).digest(), first.digest());
+    assert_eq!(fs::read(dir.0.join(NAME)).unwrap(), bytes);
+    let same = grades
+        .check(stamp(5), &mut Parcel)
+        .unwrap()
+        .regrade(first.digest())
+        .unwrap();
+    assert_eq!(same.record()["outcome"], first.record()["outcome"]);
+    assert_eq!(same.original(), Some(first.digest()));
+    let mut later = Later;
+    let mut checked = grades.check(stamp(6), &mut later).unwrap();
+    let second = checked.regrade(first.digest()).unwrap();
+    assert_eq!(second.original(), Some(first.digest()));
+    assert_eq!(second.record()["outcome"]["status"], "fail");
+    assert_eq!(second.record()["verifier_digest"], Later.identity());
+    assert_eq!(
+        checked.regrade(first.digest()).unwrap().digest(),
+        second.digest()
+    );
+    assert!(checked.regrade(second.digest()).is_err());
+    assert!(checked.grade(&receipts[1]).is_err());
+    let failed = checked.grade(&receipts[2]).unwrap().unwrap();
+    assert!(failed.record()["capture_digest"].is_null());
+    drop(grades);
+    let grades = Grades::open(&dir.0, &plan).unwrap();
+    let versions = [first, same, second, failed];
+    assert_eq!(
+        grades.digests().unwrap(),
+        versions.each_ref().map(Grade::digest)
+    );
+    for grade in versions {
+        let read = grades.reopen(grade.digest()).unwrap();
+        assert!(read.objects() == grade.objects());
+    }
+    assert_eq!(before, fs::read(run).unwrap());
+}
+
+#[test]
+fn a_grade_journal_belongs_to_one_run() {
+    let plan = locked();
+    let (one, two) = (stored(&plan, 3), stored(&plan, 4));
+    let a = Grades::open(&one.0, &plan).unwrap();
+    let b = Grades::open(&two.0, &plan).unwrap();
+    let ga = original(&a);
+    let gb = original(&b);
+    assert!(b.reopen(ga.digest()).is_err());
+    let mut receipt = b.receipts().unwrap()[1].clone();
+    receipt.capture = a.receipts().unwrap()[1].capture.clone();
+    assert!(
+        b.check(stamp(4), &mut Parcel)
+            .unwrap()
+            .grade(&receipt)
+            .is_err()
+    );
+    assert!(
+        b.check(stamp(4), &mut Parcel)
+            .unwrap()
+            .regrade(ga.digest())
+            .is_err()
+    );
+    assert_eq!(b.digests().unwrap(), [gb.digest()]);
+    fs::rename(one.0.join(NAME), two.0.join(NAME)).unwrap();
+    assert!(matches!(
+        b.reopen(ga.digest()),
+        Err(Error::Refused(Refusal::Mismatch))
+    ));
+    assert!(b.digests().is_err());
+    assert!(a.digests().is_err());
+}
+
+#[test]
+fn grade_storage_is_private_versioned_and_append_only() {
+    let plan = locked();
+    let dir = stored(&plan, 3);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let grade = original(&store);
+    assert!(matches!(Grades::open(&dir.0, &plan), Err(Error::Busy)));
+    let db = store.database().unwrap();
+    for table in ["grade", "object", "run"] {
+        for sql in [
+            format!("DELETE FROM {table}"),
+            format!("UPDATE {table} SET rowid=rowid"),
+            format!("INSERT OR REPLACE INTO {table} SELECT * FROM {table}"),
+        ] {
+            assert!(db.execute(&sql, []).is_err(), "{sql}");
+        }
+    }
+    let file = dir.0.join(NAME);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(store.digests(), Err(Error::Storage)));
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    db.execute_batch("PRAGMA user_version=2").unwrap();
+    assert!(matches!(store.digests(), Err(Error::Version)));
+    db.execute_batch("PRAGMA user_version=1").unwrap();
+    assert_eq!(
+        store.reopen(grade.digest()).unwrap().record(),
+        grade.record()
+    );
+}
+
+#[test]
+fn a_process_lost_at_each_grade_step_leaves_all_or_nothing() {
+    let plan = locked();
+    if let Some(path) = std::env::var_os("MFB_GRADE_RUN") {
+        let store = Grades::open(Path::new(&path), &plan).unwrap();
+        original(&store);
+        panic!("missed crash point");
+    }
+    for step in [
+        "created",
+        "schema",
+        "bound",
+        "installed",
+        "begin",
+        "objects",
+        "indexed",
+        "committed",
+    ] {
+        let dir = stored(&plan, 3);
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "trial::grading::tests::a_process_lost_at_each_grade_step_leaves_all_or_nothing",
+            ])
+            .env("MFB_GRADE_RUN", &dir.0)
+            .env("MFB_GRADE_CRASH", step)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(77), "{step}");
+        for replay in 0..2 {
+            let store = Grades::open(&dir.0, &plan).unwrap();
+            let digests = store.digests().unwrap();
+            if replay == 0 && step != "committed" {
+                assert!(digests.is_empty(), "{step}");
+                assert!(
+                    !store
+                        .database()
+                        .unwrap()
+                        .prepare("SELECT 1 FROM object")
+                        .unwrap()
+                        .exists([])
+                        .unwrap()
+                );
+            } else {
+                assert_eq!(digests.len(), 1);
+                assert_eq!(
+                    store.reopen(&digests[0]).unwrap().record()["outcome"]["status"],
+                    "pass"
+                );
+            }
+            let grade = original(&store);
+            assert_eq!(store.digests().unwrap(), [grade.digest()]);
+        }
+    }
+}

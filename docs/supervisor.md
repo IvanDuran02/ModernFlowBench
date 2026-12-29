@@ -33,7 +33,7 @@ At 80% scratch usage the controller reports diagnostic suppression and at 90% a 
 
 Run `cargo test --locked -p modernflowbench --lib supervisor::` for the ordinary suite. It includes abrupt process exit at eleven transitions, two consecutive restarts, expiry before reservation, after dispatch and during teardown, stale grants, quota bursts, swapped receipts, cache poisoning and ownership substitution. The tests use temporary private storage. The mutation suite checks that removing key safeguards breaks the designated tests.
 
-The [optional lab](../crates/bench-cli/src/supervisor/lab.py) requires a trusted Arch Linux host with a user systemd session, delegated cgroup v2 controllers, unprivileged user namespaces, Bubblewrap, system Python and GCC in `/usr`. Run from a trusted checkout.
+The [optional lab](../crates/bench-cli/src/supervisor/lab.py) requires a trusted Linux host with a user systemd session, delegated cgroup v2 controllers, unprivileged user namespaces, Bubblewrap, system Python and GCC in `/usr`. Run from a trusted checkout.
 
 ```sh
 cargo test --locked -p modernflowbench --lib supervisor::tests::isolated_cold_warm_build -- --ignored --exact

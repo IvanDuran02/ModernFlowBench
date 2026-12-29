@@ -1,0 +1,35 @@
+name: Linux labs
+
+on:
+  schedule:
+    - cron: '27 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  labs:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Check the hosted runner before checkout
+        run: |
+          uname -sr
+          /usr/bin/gcc -dumpfullversion
+          test "$(/usr/bin/gcc -dumpversion)" -ge 15
+          /usr/bin/python3 -I -c 'import sqlite3, venv; print(sqlite3.sqlite_version)'
+          systemctl --user show -p Version,ControlGroup
+          cat "/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value)/cgroup.controllers"
+          sysctl kernel.apparmor_restrict_unprivileged_userns
+          /usr/bin/bwrap --version
+          /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --ro-bind /usr /usr \
+            --symlink usr/lib /lib --symlink usr/lib64 /lib64 /usr/bin/true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the synthetic Linux labs
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: bash scripts/lab/linux.sh

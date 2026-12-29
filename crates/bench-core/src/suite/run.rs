@@ -170,6 +170,9 @@ pub struct Report {
     pub detail: Option<String>,
     /// From the task to the end. `None` if nobody measured it.
     pub duration_ms: Option<u64>,
+    /// Part of `duration_ms` spent asleep or unobserved. Zero means no pause.
+    /// For `None`, see [`Report::pause_reason`].
+    pub paused_ms: Option<u64>,
     /// Inference requests that were written down before the broker could get
     /// them, in order. Its journal knows which of them were sent.
     pub operations: Vec<Sha>,
@@ -181,6 +184,19 @@ pub struct Report {
     pub proof: Proof,
 }
 
+impl Report {
+    /// Why there is no pause measurement, including when reading `trial-1`.
+    #[must_use]
+    pub fn pause_reason(&self) -> Option<&'static str> {
+        match (self.paused_ms, self.duration_ms, self.end) {
+            (Some(_), _, _) => None,
+            (None, Some(_), _) => Some("not_recorded"),
+            (None, None, End::NotStarted) => Some("not_applicable"),
+            (None, None, _) => Some("coordinator_lost"),
+        }
+    }
+}
+
 /// `run-setup-2`. The run record and all of its trials refer to it.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -190,11 +206,25 @@ struct SetupDocument {
     setup: Setup,
 }
 
-/// `trial-1`. The report and what follows from it.
+/// Only replay can write the original evidence without pause measurements.
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(tag = "format")]
+enum TrialFormat {
+    #[serde(rename = "trial-1")]
+    Legacy,
+    #[serde(rename = "trial-2")]
+    Current {
+        paused_ms: Option<u64>,
+        pause_reason: Option<String>,
+    },
+}
+
+/// The report and what follows from it. `strict::typed` enforces the exact
+/// fields of each revision, including required nulls.
+#[derive(Serialize, Deserialize)]
 struct TrialDocument {
-    format: String,
+    #[serde(flatten)]
+    format: TrialFormat,
     setup_digest: String,
     attempt: Namespace,
     cell: usize,
@@ -415,6 +445,25 @@ impl Run {
     /// Derive the records of one trial. `left` has the files of the project
     /// after everything had stopped, and belongs to [`End::Collected`] only.
     pub fn record(&self, plan: &Locked, report: Report, left: Option<&Tree>) -> Result<Trial> {
+        match (report.duration_ms, report.paused_ms) {
+            (Some(total), Some(paused)) if paused <= total => (),
+            (None, None) => (),
+            _ => return Err(Refusal::Format("report")),
+        }
+        let format = TrialFormat::Current {
+            paused_ms: report.paused_ms,
+            pause_reason: report.pause_reason().map(str::to_owned),
+        };
+        self.derive(plan, report, left, format)
+    }
+
+    fn derive(
+        &self,
+        plan: &Locked,
+        report: Report,
+        left: Option<&Tree>,
+        format: TrialFormat,
+    ) -> Result<Trial> {
         self.check_plan(plan)?;
         let cell = plan.schedule().get(report.cell);
         let cell = cell.ok_or(Refusal::Format("cell"))?;
@@ -441,7 +490,7 @@ impl Run {
 
         let sha = |digest: &Option<String>| digest.clone().map(Sha::try_from).transpose();
         let evidence = objects.keep(&json!(TrialDocument {
-            format: "trial-1".into(),
+            format,
             setup_digest: self.digest.clone(),
             attempt: report.attempt.clone(),
             cell: report.cell,
@@ -554,13 +603,20 @@ impl Run {
             end: seen.end,
             detail: seen.detail,
             duration_ms: seen.duration_ms,
+            paused_ms: match seen.format {
+                TrialFormat::Legacy => None,
+                TrialFormat::Current { paused_ms, .. } => paused_ms,
+            },
             operations: seen.operations,
             answer: answer.map_err(|_| Refusal::Format("answer"))?,
             exit_code: seen.exit_code,
             oom_kills: seen.oom_kills,
             proof: seen.proof,
         };
-        let trial = self.record(plan, report, left.as_ref())?;
+        let trial = match seen.format {
+            TrialFormat::Legacy => self.derive(plan, report, left.as_ref(), TrialFormat::Legacy)?,
+            TrialFormat::Current { .. } => self.record(plan, report, left.as_ref())?,
+        };
         if trial.attempt != attempt || trial.capture.as_deref() != capture {
             return Err(Refusal::Mismatch);
         }

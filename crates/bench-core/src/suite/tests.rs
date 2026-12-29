@@ -1301,6 +1301,33 @@ fn settings_outside_the_contract_are_refused() {
 }
 
 #[test]
+fn new_locks_require_settings_the_runner_can_honor() {
+    let fixture = alone("heavy");
+    let draft = |timeout, workers| {
+        let mut request = request();
+        request.config.timeout_seconds = timeout;
+        request.config.max_workers = workers;
+        propose(&fixture, request).unwrap()
+    };
+    assert_eq!(lock(draft(86_340, 1)).timeout_seconds(), 86_340);
+    for (timeout, workers, field) in [
+        (86_341, 1, "timeout_seconds"),
+        (86_400, 1, "timeout_seconds"),
+        (86_340, 2, "max_workers"),
+        (900, 64, "max_workers"),
+    ] {
+        let draft = draft(timeout, workers);
+        let digest = draft.digest().to_owned();
+        // These exact documents could already be locked by the previous build.
+        let objects = draft.suite.objects().clone().with(&draft.objects);
+        assert_eq!(draft.lock(&digest).err(), Some(Refusal::Config(field)));
+        let old = Locked::reopen(&digest, |id| objects.get(id).map(<[u8]>::to_vec)).unwrap();
+        assert_eq!(old.timeout_seconds(), timeout);
+        assert!(old.objects() == objects);
+    }
+}
+
+#[test]
 fn a_matrix_larger_than_the_contract_is_refused_before_any_preflight() {
     let fixture = repeated(167);
     let components = fixture.0["components"].to_string();

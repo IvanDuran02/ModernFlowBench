@@ -19,6 +19,7 @@
     { "$ref": "#/$defs/plan2" },
     { "$ref": "#/$defs/setup" },
     { "$ref": "#/$defs/trial" },
+    { "$ref": "#/$defs/trial2" },
     { "$ref": "#/$defs/capture" },
     { "$ref": "#/$defs/grade" },
     { "$ref": "#/$defs/isolatedGrade" },
@@ -571,14 +572,37 @@
     "digest": { "anyOf": [{ "$ref": "#/$defs/sha" }, { "type": "null" }] },
     "paths": { "type": "array", "items": { "$ref": "#/$defs/path" }, "maxItems": 20000, "uniqueItems": true },
     "trial": {
+      "$ref": "#/$defs/trialFields",
+      "properties": { "format": { "const": "trial-1" } },
+      "unevaluatedProperties": false
+    },
+    "trial2": {
+      "$ref": "#/$defs/trialFields",
+      "unevaluatedProperties": false,
+      "required": ["paused_ms", "pause_reason"],
+      "properties": {
+        "format": { "const": "trial-2" },
+        "paused_ms": { "description": "Milliseconds within duration_ms, at most duration_ms." },
+        "pause_reason": {}
+      },
+      "if": { "properties": { "duration_ms": { "type": "integer" } } },
+      "then": {
+        "properties": { "paused_ms": { "$ref": "#/$defs/count" }, "pause_reason": { "type": "null" } }
+      },
+      "else": {
+        "properties": { "paused_ms": { "type": "null" } },
+        "if": { "properties": { "end": { "const": "not_started" } } },
+        "then": { "properties": { "pause_reason": { "const": "not_applicable" } } },
+        "else": { "properties": { "pause_reason": { "const": "coordinator_lost" } } }
+      }
+    },
+    "trialFields": {
       "type": "object",
-      "additionalProperties": false,
       "required": [
         "format", "setup_digest", "attempt", "cell", "end", "detail", "duration_ms", "operations", "answer_digest",
         "edit_digest", "exit_code", "oom_kills", "proof", "protected", "managed", "marked"
       ],
       "properties": {
-        "format": { "const": "trial-1" },
         "setup_digest": { "$ref": "#/$defs/sha" },
         "attempt": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
         "cell": { "type": "integer", "minimum": 0, "maximum": 49999 },

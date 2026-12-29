@@ -16,6 +16,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CELLS: u64 = 50_000;
+/// Longest lease the shared pool can grant, including sandbox shutdown.
+pub const MAX_LEASE_SECONDS: u64 = 86_400;
+/// How much longer than its worker a sandbox may live without a coordinator.
+pub const TRIAL_GRACE_SECONDS: u64 = 60;
 
 /// Effective settings. The defaults come from the frozen v1.0 configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,6 +519,19 @@ impl Draft {
     }
     /// `confirmed` is the digest that a person approved.
     pub fn lock(self, confirmed: &str) -> Result<Locked> {
+        let config = &self.index.request.config;
+        if config.timeout_seconds > MAX_LEASE_SECONDS - TRIAL_GRACE_SECONDS {
+            return Err(Refusal::Config("timeout_seconds"));
+        }
+        if config.max_workers != 1 {
+            return Err(Refusal::Config("max_workers"));
+        }
+        self.confirm(confirmed)
+    }
+
+    // Replay still verifies the original contract and digest, even for
+    // settings that the current runner cannot promise for a new plan.
+    fn confirm(self, confirmed: &str) -> Result<Locked> {
         if confirmed == self.digest {
             Ok(Locked { draft: self })
         } else {
@@ -589,7 +606,9 @@ impl Locked {
         let suite = Suite::reopen(&index.suite_digest, &mut object)?;
         let mut replay = Replay::load(&suite.env.identity, &index.calls, &mut object)?;
         let stamp = index.request.stamp.clone();
-        let plan = index.propose(&suite, stamp, &mut replay)?.lock(confirmed)?;
+        let plan = index
+            .propose(&suite, stamp, &mut replay)?
+            .confirm(confirmed)?;
         plan.draft.objects.stored(&mut object)?;
         Ok(plan)
     }

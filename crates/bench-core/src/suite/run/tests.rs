@@ -17,6 +17,7 @@ fn report(cell: usize) -> Report {
         end: End::Collected,
         detail: None,
         duration_ms: Some(12),
+        paused_ms: Some(0),
         operations: vec!["a".repeat(64).try_into().unwrap()],
         answer: Some("done".into()),
         exit_code: None,
@@ -60,7 +61,14 @@ fn original_plans_capture_all_files_and_reproduce_the_original_grade() {
 
     // These addresses are from the original lock_suite example at 695d02b.
     let fixture = Fixture::load();
-    let example = fixture.trials(&plan, &run).unwrap().remove(0);
+    let first = fixture.trials(&plan, &run).unwrap().remove(0);
+    let mut old = first.report().clone();
+    old.paused_ms = None;
+    let start = &plan.start("bare").unwrap().source;
+    let left = first.edit().unwrap().patch().apply(start).unwrap();
+    let example = run
+        .derive(&plan, old, Some(&left), TrialFormat::Legacy)
+        .unwrap();
     let attempt = "c8219b72d8ac566be74b2390602e9722c2c10cb4bedfd2e877aac9c9b9b968ed";
     let capture = "f8bfaa8f0e64929a3b073c6eb64b2c33c5f3ca79495a05fbe0c0541f3c18d553";
     let id = "687b0e22db28c18d9f58dfc5e72f97f80890d3013ad6a22909b81a6b7da6f576";
@@ -362,6 +370,7 @@ fn an_end_has_to_fit_what_was_seen() {
     // A successor only has the journal.
     let lost = Report {
         duration_ms: None,
+        paused_ms: None,
         oom_kills: None,
         proof: Proof::Absent,
         ..silent.clone()
@@ -489,6 +498,83 @@ fn an_end_has_to_fit_what_was_seen() {
 }
 
 #[test]
+fn pauses_are_part_of_the_measured_duration() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let left = after(&plan, 0, &[]);
+    for paused_ms in [None, Some(0), Some(7), Some(12), Some(13)] {
+        let row = Report {
+            paused_ms,
+            ..report(0)
+        };
+        let trial = run.record(&plan, row, Some(&left));
+        if matches!(paused_ms, None | Some(13)) {
+            assert_eq!(trial.err(), Some(Refusal::Format("report")));
+            continue;
+        }
+        let trial = trial.unwrap();
+        let attempt = document(trial.objects(), trial.attempt());
+        let seen = document(trial.objects(), field(&attempt, "evidence_digest"));
+        assert_eq!(attempt["usage"]["duration_ms"]["value"], 12);
+        assert_eq!(seen["format"], "trial-2");
+        assert_eq!(seen["duration_ms"], 12);
+        assert_eq!(seen["paused_ms"], json!(paused_ms));
+        assert_eq!(seen.get("pause_reason"), Some(&Value::Null));
+        let again = run
+            .trial(&plan, trial.attempt(), trial.capture(), |id| {
+                Some(trial.objects().get(id)?.to_vec())
+            })
+            .unwrap();
+        assert_eq!(again.report(), trial.report());
+    }
+    let mut lost = Report {
+        end: End::Interrupted,
+        answer: None,
+        duration_ms: None,
+        paused_ms: None,
+        oom_kills: None,
+        ..report(0)
+    };
+    let trial = run.record(&plan, lost.clone(), None).unwrap();
+    let attempt = document(trial.objects(), trial.attempt());
+    let seen = document(trial.objects(), field(&attempt, "evidence_digest"));
+    assert_eq!(seen.get("paused_ms"), Some(&Value::Null));
+    assert_eq!(seen["pause_reason"], "coordinator_lost");
+    lost.paused_ms = Some(0);
+    assert_eq!(
+        run.record(&plan, lost, None).err(),
+        Some(Refusal::Format("report"))
+    );
+}
+
+#[test]
+fn original_trials_reopen_without_inventing_a_pause_measurement() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let left = after(&plan, 0, &[]);
+    let old = Report {
+        paused_ms: None,
+        ..report(0)
+    };
+    let trial = run
+        .derive(&plan, old.clone(), Some(&left), TrialFormat::Legacy)
+        .unwrap();
+    let attempt = document(trial.objects(), trial.attempt());
+    let seen = document(trial.objects(), field(&attempt, "evidence_digest"));
+    assert_eq!(seen["format"], "trial-1");
+    assert!(seen.get("paused_ms").is_none() && seen.get("pause_reason").is_none());
+    let again = run
+        .trial(&plan, trial.attempt(), trial.capture(), |id| {
+            Some(trial.objects().get(id)?.to_vec())
+        })
+        .unwrap();
+    assert!(again.objects() == trial.objects());
+    assert_eq!(again.report(), &old);
+    assert_eq!(again.report().pause_reason(), Some("not_recorded"));
+    assert_eq!(again.result(), trial.result());
+}
+
+#[test]
 fn a_trial_reopens_from_its_digests_alone() {
     let plan = locked();
     let run = Run::new(&plan, setup()).unwrap();
@@ -569,7 +655,7 @@ fn a_forged_conclusion_is_noticed() {
     };
     assert_eq!(forge(&|_| ()), None);
     type Change<'a> = &'a dyn Fn(&mut Value);
-    let changes: [(Change, Refusal); 7] = [
+    let changes: &[(Change, Refusal)] = &[
         (&|d| d["protected"] = json!([]), Refusal::Mismatch),
         (&|d| d["managed"] = json!(["a"]), Refusal::Mismatch),
         (&|d| d["marked"] = json!("answer"), Refusal::Mismatch),
@@ -578,11 +664,30 @@ fn a_forged_conclusion_is_noticed() {
             &|d| d["edit_digest"] = json!(null),
             Refusal::Format("report"),
         ),
-        (&|d| d["format"] = json!("trial-2"), Refusal::Mismatch),
+        (
+            &|d| d["format"] = json!("trial-3"),
+            Refusal::Format("trial"),
+        ),
+        (
+            &|d| d["format"] = json!("trial-1"),
+            Refusal::Format("trial"),
+        ),
+        (&|d| d["paused_ms"] = json!(13), Refusal::Format("report")),
+        (&|d| d["paused_ms"] = json!(null), Refusal::Format("report")),
+        (
+            &|d| d["pause_reason"] = json!("not_applicable"),
+            Refusal::Mismatch,
+        ),
+        (
+            &|d| {
+                d.as_object_mut().unwrap().remove("pause_reason");
+            },
+            Refusal::Format("trial"),
+        ),
         (&|d| d["extra"] = json!(1), Refusal::Format("trial")),
     ];
-    for (n, (change, refusal)) in changes.into_iter().enumerate() {
-        assert_eq!(forge(change), Some(refusal), "{n}");
+    for (n, (change, refusal)) in changes.iter().enumerate() {
+        assert_eq!(forge(*change), Some(refusal.clone()), "{n}");
     }
 
     // Without a capture, only the attempt itself can show it.

@@ -306,9 +306,15 @@ def derive_run(fixture, plan, plan_objects, setup):
             whole.update((path, entry) for path, entry in files.items() if path not in expected["managed"])
             if not expected["protected"] and not expected["marked"]:
                 result = digest({sha(path): entry for path, entry in whole.items() if entry})
+        pause_reason = None
+        if row["duration_ms"] is None:
+            pause_reason = "not_applicable" if row["end"] == "not_started" else "coordinator_lost"
+        else:
+            assert 0 <= row["paused_ms"] <= row["duration_ms"]
         evidence = found.keep(dict(
-            format="trial-1", setup_digest=root, attempt=row["attempt"], cell=record["schedule"].index(cell),
+            format="trial-2", setup_digest=root, attempt=row["attempt"], cell=record["schedule"].index(cell),
             end=row["end"], detail=row["detail"], duration_ms=row["duration_ms"], operations=row["operations"],
+            paused_ms=row["paused_ms"], pause_reason=pause_reason,
             answer_digest=answer, edit_digest=edit_digest, exit_code=row["exit_code"], oom_kills=row["oom_kills"],
             proof="emptied",
             **{field: expected[field] for field in ("protected", "managed", "marked")}))
@@ -510,6 +516,9 @@ for part, stored in zip([run, *run["trials"]], [bundle, *bundle["trials"]], stri
 assert bundle == run
 
 # Every private format has an example. These changes make each one invalid.
+samples["trial-1"] = dict(samples["trial-2"], format="trial-1")
+del samples["trial-1"]["paused_ms"], samples["trial-1"]["pause_reason"]
+private.validate(samples["trial-1"])
 samples["isolated-grade-evidence-1"] = dict(samples["grade-evidence-1"], format="isolated-grade-evidence-1")
 samples["verifier-1"] = dict(format="verifier-1", recipe="rewards", script_digest=sha("script"),
                              toolchain_digest=sha("tools"), isolation="bubblewrap", memory_bytes=256 << 20,
@@ -586,6 +595,7 @@ invalid = {
         lambda d: d["setup"].pop("worker_digest"), lambda d: d["setup"]["limits"].update(tasks=0),
         lambda d: d["setup"]["limits"].pop("memory_bytes"), lambda d: d["setup"]["stamp"].update(namespace="d")],
     "trial-1": [
+        lambda d: d.update(paused_ms=0), lambda d: d.update(pause_reason=None),
         lambda d: d.update(end="passed"), lambda d: d.update(end="timeout"), lambda d: d.update(edit_digest=None),
         lambda d: d.update(answer_digest=None), lambda d: d.update(proof="assumed"), lambda d: d.update(cell=-1),
         lambda d: d.update(duration_ms=-1), lambda d: d.update(operations=["1"]),
@@ -604,6 +614,16 @@ invalid = {
             dict(end="protocol", duration_ms=None, oom_kills=None), dict(end="refused", proof="absent"),
             dict(end="cancelled", answer_digest="0" * 64), dict(end="interrupted", duration_ms=None),
             dict(end="not_started"), dict(end="not_started", duration_ms=None, oom_kills=None)])],
+    "trial-2": [
+        lambda d: d.pop("paused_ms"), lambda d: d.pop("pause_reason"), lambda d: d.update(paused_ms=-1),
+        lambda d: d.update(paused_ms=None), lambda d: d.update(pause_reason="coordinator_lost"),
+        lambda d: d.update(format="trial-1"), lambda d: d.update(format="trial-3"),
+        *(lambda d, change=change: d.update({**empty, "duration_ms": None, "exit_code": None, "oom_kills": None,
+                                            "operations": [], "paused_ms": None, **change})
+          for change in [
+            dict(end="interrupted", pause_reason="not_applicable"), dict(end="interrupted", pause_reason=None),
+            dict(end="interrupted", paused_ms=0, pause_reason="coordinator_lost"),
+            dict(end="not_started", pause_reason="coordinator_lost")])],
     "verifier-1": [
         lambda d: d.update(recipe="shell"), lambda d: d.update(isolation="none"),
         lambda d: d.update(tasks=0), lambda d: d.pop("script_digest"), lambda d: d.update(toolchain_digest="")],

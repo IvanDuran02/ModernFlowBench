@@ -124,6 +124,10 @@ The arms of one task therefore run next to each other. For any two arms in one r
 
 `ordinary` is always the baseline. It is compared with `current` or `portable_current` if selected, otherwise with `bare`. All plans are pilots without retries. Nothing can enforce a spending limit yet, so only 0 is accepted.
 
+When locking a new plan, set `timeout_seconds` to 1 through 86,340 and `max_workers` to 1. A [shared pool](admission.md) grants at most 24 hours, including 60 seconds for shutdown. The same limit applies without a pool. Each plan runs one worker at a time. A pool can run several independent plans together. A refusal names the setting to change.
+
+Older plans with up to 86,400 seconds or 64 workers still reopen with their original settings and digest. To use those settings in a new plan, first reduce them to the limits above.
+
 ## Reopen and recheck
 
 A suite or plan needs only its confirmed digest to reopen. The library reads the stored inputs and driver observations, repeats every decision without running anything and requires the same digest. Changing a stored conclusion never works, even if all digests that refer to it are updated. Every record has to be there unchanged, including those that could be derived again.
@@ -257,4 +261,4 @@ The lab needs user systemd with cgroup limits, Bubblewrap, user namespaces and G
 cargo test --locked -p modernflowbench --lib suite::lab -- --ignored
 ```
 
-All four lab tests passed on Arch Linux with GCC 16.2.1, Bubblewrap 0.13.1 and systemd 263.
+All lab tests passed on Arch Linux with GCC 16.2.1, Bubblewrap 0.13.1 and systemd 263. On Ubuntu 26.04 all but the one that mounts folders [run daily](../CONTRIBUTING.md#linux-labs).

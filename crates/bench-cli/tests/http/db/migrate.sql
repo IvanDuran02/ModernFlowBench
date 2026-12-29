@@ -1,0 +1,1 @@
+CREATE TABLE awards (token TEXT PRIMARY KEY, amount INTEGER NOT NULL);

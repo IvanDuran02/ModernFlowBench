@@ -48,6 +48,7 @@ mod freeze;
 mod grade;
 mod markdown;
 mod plan;
+pub mod prepared;
 mod profile;
 mod records;
 mod run;

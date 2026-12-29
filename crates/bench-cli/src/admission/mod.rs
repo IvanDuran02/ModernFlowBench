@@ -418,7 +418,8 @@ impl Controller {
         let tx = self.begin(&mut db)?;
         let (old, _, _) = self.owned(&tx, attempt)?;
         let now = self.clock.now();
-        if old <= now || deadline <= old || deadline > now.saturating_add(DAY) {
+        self.valid(attempt, old, now)?;
+        if deadline <= old || deadline > now.saturating_add(DAY) {
             return Err(Error::Expired);
         }
         tx.execute("INSERT INTO term VALUES(?,?)", (attempt.0, deadline))?;
@@ -577,7 +578,8 @@ impl Controller {
             return Err(Error::Duplicate);
         }
         let now = self.clock.now();
-        if claim.deadline_boot_ms <= now || claim.deadline_boot_ms > now.saturating_add(DAY) {
+        self.valid(claim.attempt, claim.deadline_boot_ms, now)?;
+        if claim.deadline_boot_ms > now.saturating_add(DAY) {
             return Err(Error::Expired);
         }
         let (levels, refusal) = reading.assess(&tx, now, Some(l), false)?;
@@ -668,9 +670,7 @@ impl Controller {
         prepare: Option<&str>,
     ) -> Result<Levels> {
         let now = self.clock.now();
-        if deadline <= now {
-            return Err(Error::Expired);
-        }
+        self.valid(attempt, deadline, now)?;
         let (levels, refusal) = reading.assess(&tx, now, Some(l), true)?;
         if let Some(error) = refusal {
             self.checked_commit(tx, "pressure", None, Some(&reading))?;
@@ -687,6 +687,16 @@ impl Controller {
         Ok(levels)
     }
 
+    fn valid(&self, id: Id, deadline: i64, now: i64) -> Result<()> {
+        if self.interrupted.borrow().contains(&id.0) {
+            return Err(Error::Interrupted);
+        }
+        if now >= deadline {
+            return Err(Error::Expired);
+        }
+        Ok(())
+    }
+
     // A pause can span SQLite's final lock acquisition or the sync itself.
     // Only this controller can ever act on a committed term or authorization.
     fn checked_commit(
@@ -699,12 +709,7 @@ impl Controller {
         let check = || {
             let now = self.clock.now();
             if let Some((id, deadline)) = lease {
-                if self.interrupted.borrow().contains(&id.0) {
-                    return Err(Error::Interrupted);
-                }
-                if now >= deadline {
-                    return Err(Error::Expired);
-                }
+                self.valid(id, deadline, now)?;
             }
             if reading.is_some_and(|r| r.stale(now)) {
                 return Err(Error::Busy);

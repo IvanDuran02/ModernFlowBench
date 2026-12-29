@@ -493,6 +493,16 @@ fn a_delayed_commit_cannot_authorize_work() {
         assert_eq!(a.renew(next.attempt, 400), Err(expected));
         a.release(next.attempt).unwrap();
         next.attempt = Id::of(&[3]);
+        next.deadline_boot_ms = 250;
+        a.reserve(&next).unwrap();
+        waiting(&a, next.attempt);
+        DELAY.set(Some((after, 250)));
+        assert_eq!(a.start(next.attempt), Err(expected));
+        group(&dir.0, "one/cgroup.events", "populated 0");
+        a.release(next.attempt).unwrap();
+        let dir = setup();
+        let a = open(&dir.0);
+        next.scratch = Some(dir.0.clone());
         next.deadline_boot_ms = 10000;
         a.reserve(&next).unwrap();
         waiting(&a, next.attempt);

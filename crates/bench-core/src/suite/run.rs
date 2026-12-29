@@ -285,7 +285,11 @@ fn consistent(report: &Report, edited: bool, limit: u64) -> bool {
 
 impl Run {
     pub fn new(plan: &Locked, setup: Setup) -> Result<Self> {
-        plan.draft().suite.check_controls(&plan.draft().suite)?;
+        plan.check_controls()?;
+        Self::restore(plan, setup)
+    }
+
+    pub(super) fn restore(plan: &Locked, setup: Setup) -> Result<Self> {
         setup.stamp.check()?;
         let limits = &setup.limits;
         let sizes = [limits.memory_bytes, limits.project_bytes, limits.home_bytes];
@@ -322,7 +326,7 @@ impl Run {
     ) -> Result<Self> {
         let document = fetch(digest, &mut object)?;
         let document: SetupDocument = strict::typed(&document, "setup")?;
-        let run = Self::new(plan, document.setup)?;
+        let run = Self::restore(plan, document.setup)?;
         if run.digest != digest {
             return Err(Refusal::Mismatch);
         }

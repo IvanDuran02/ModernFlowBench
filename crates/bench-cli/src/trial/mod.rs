@@ -329,6 +329,7 @@ impl<'p> Runner<'p> {
         cancel: &AtomicBool,
     ) -> Result<Trial> {
         self.recover()?;
+        self.plan.check_controls()?;
         clean(self.plan, &self.worker)?;
         let db = self.database()?;
         // A turn of another run can have the same number.

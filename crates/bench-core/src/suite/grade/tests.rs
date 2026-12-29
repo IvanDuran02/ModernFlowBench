@@ -514,6 +514,12 @@ fn unusable_controls_block_dispatch() {
         Run::new(&plan, setup()),
         Err(Refusal::Unverified(_, "controls"))
     ));
+    let old = Run::restore(&plan, setup()).unwrap();
+    Run::reopen(&plan, old.digest(), |id| {
+        Some(old.objects().get(id)?.to_vec())
+    })
+    .unwrap();
+    assert!(plan.check_controls().is_err());
 }
 
 #[test]

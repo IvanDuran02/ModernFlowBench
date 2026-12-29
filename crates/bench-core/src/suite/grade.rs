@@ -44,6 +44,15 @@ struct Evidence {
     calls: Option<Vec<Call>>,
 }
 
+impl Locked {
+    /// Require a decidable suite before a new dispatch. Older runs can
+    /// still reopen to record the end of an outstanding lease.
+    pub fn check_controls(&self) -> Result<()> {
+        let suite = &self.draft().suite;
+        suite.check_controls(suite)
+    }
+}
+
 /// A driver that agreed with the frozen suite on every control.
 pub struct Grader<'a> {
     plan: &'a Locked,

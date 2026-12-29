@@ -238,7 +238,13 @@ impl ProviderReport {
     }
 
     fn sum(&self, field: impl Fn(&ProviderCall) -> Measure<u64>) -> Result<Value> {
-        Measure::sum(self.calls.iter().map(field))
+        // Refused and unsent operations provably did no work. A lost
+        // response, on the other hand, can leave part of the total unknown.
+        let work = self
+            .calls
+            .iter()
+            .filter(|call| matches!(call.outcome, CallOutcome::Accepted | CallOutcome::Uncertain));
+        Measure::sum(work.map(field))
     }
 }
 
@@ -258,16 +264,16 @@ impl Measure<u64> {
                 }
                 Measure::Unknown { reason, .. } => {
                     missing = Some(match missing {
-                        Some(previous) if previous != reason => Missing::Partial,
+                        Some(previous) if previous != reason => Missing::Missing,
                         _ => reason,
                     });
                 }
             }
         }
         let result = match (known, missing) {
-            (true, None) => Measure::known(total),
+            (_, None) => Measure::known(total),
             (true, Some(_)) => Measure::unknown(Missing::Partial),
-            (false, reason) => Measure::unknown(reason.unwrap_or(Missing::NotApplicable)),
+            (false, Some(reason)) => Measure::unknown(reason),
         };
         Ok(json!(result))
     }

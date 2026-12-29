@@ -196,7 +196,9 @@ A measurement has a `value` and a `reason`. Exactly one is null. A missing value
 | `observed` | Separate measurements of `harness_build_digest`, `settings_digest`, `model_id`, `model_release` and `effort`. Never substitute the requested values. A reported model name alone leaves provenance unknown. |
 | `calls` | One row per journalled operation in order, at most four times the call limit. `operation` is its unique digest. The broker supplies the `outcome` of `accepted`, `refused`, `unsent` or `uncertain`. Nothing follows an uncertain send. |
 | `calls[].model` | Model name reported for that call, measured separately from the identity of the agent. |
-| `calls[].input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`, `quota_units` | Per-call measurements. Cached input is part of input, reasoning is part of output. Each attempt token total remains unknown if any part is unknown. The cost in dollars is unsupported. |
+| `calls[].input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`, `quota_units` | Per-call measurements. Cached input is part of input, reasoning is part of output. The cost in dollars is unsupported. |
+
+Sum each token field over accepted and uncertain calls. Refused and unsent calls contribute zero. An attempt with no calls used zero tokens. If just some values are known, the total is unknown with reason `partial`. If none are known, use the shared reason, or `missing` when the reasons differ. Keep the individual reasons on the calls.
 
 For example, a confirmed exhausted allowance ends an attempt with `end=interrupted` and `provider_limit=allowance`. It receives `invalid/infra` and can qualify for the one planned repeat. A worker that waits 1,000 ms for the provider, resumes and then misses the deadline has `end=timeout`, `allowance_wait_ms.value=1000` and a null `provider_limit`. It also receives `invalid/infra`, without a repeat. A timeout with no provider wait remains a loss.
 

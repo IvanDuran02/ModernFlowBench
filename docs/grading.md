@@ -55,7 +55,9 @@ The core checks [subscription trial records](trials.md#subscription-trials) in o
 
 A subscription run allows one repeat of a place when the plan permits it and a provider limit observed by the coordinator ended the original attempt. Both launches need grades. Each keeps its own trial, window, usage and activity. If the allowance ran out, the repeat must belong to a new window of the same account. Closing before a repeat leaves the original `invalid/infra` result. A later place cannot take the repeat's turn.
 
-`paired-subscription-1` keeps both attempt IDs in order, uses the repeat's grade and adds both attempts' durations and token totals. A missing part keeps the total unknown. In the [independent example](../scripts/check-suite.py), the original attempt lasts 2 seconds including 1 second of waiting. After 60 seconds away, the repeat takes 3 seconds and fails. This is **one scheduled failure lasting 5 seconds**. The 60-second gap remains in `trial-3`. Counting the wait again would charge it twice.
+`paired-subscription-1` keeps both attempt IDs in order, uses the repeat's grade and adds both attempts' durations and token totals. A missing part keeps the total unknown. An attempt with only refused or unsent calls, or no calls at all, contributes zero tokens.
+
+In the [independent example](../scripts/check-suite.py), the original attempt lasts 2 seconds including 1 second of waiting. After 60 seconds away, the repeat takes 3 seconds and fails. This is **one scheduled failure lasting 5 seconds**. The 60-second gap remains in `trial-3`. Three accepted calls each used 8 input and 4 output tokens. The two refusals leave the totals at 24 input and 12 output tokens. Cached input and reasoning remain unsupported.
 
 Both reducers use the same [paired arithmetic](../crates/bench-core/src/score.rs). All frozen `paired-1` vectors apply to both. A normal subscription analysis is descriptive. Its locked protocol does not make it exploratory. Offline regrades remain exploratory.
 

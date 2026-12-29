@@ -399,7 +399,7 @@ def subscription_run(bundle, setup, fixture):
     def known(value):
         return dict(value=value, reason=None)
 
-    na, unknown, partial = (dict(value=None, reason=r) for r in ("not_applicable", "unsupported", "partial"))
+    na, unknown = (dict(value=None, reason=r) for r in ("not_applicable", "unsupported"))
     tokens = ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens"]
     accepted = dict(outcome="accepted", model=known("model"), quota_units=known(1), input_tokens=known(8),
                     output_tokens=known(4), reasoning_tokens=unknown, cached_input_tokens=unknown)
@@ -420,10 +420,9 @@ def subscription_run(bundle, setup, fixture):
             omitted_reason="no_capture", window_digest=("8" if repeat else "7") * 64, retry_of=retry,
             gap_ms=known(60000) if repeat else na, allowance_wait_ms=known(0 if repeat else 1000),
             provider_limit=None if repeat else "allowance", observed=observed, calls=rows))
-        usage = dict.fromkeys(tokens, partial)
-        if repeat:
-            usage.update(input_tokens=known(16), output_tokens=known(8), reasoning_tokens=unknown,
-                         cached_input_tokens=unknown)
+        # Only the accepted calls used tokens. No call reported the subsets.
+        usage = dict(input_tokens=known(16 if repeat else 8), output_tokens=known(8 if repeat else 4),
+                     reasoning_tokens=unknown, cached_input_tokens=unknown)
         attempt = found.record(
             ms, [parent], [evidence], kind="attempt", run_id=run, attempt_id="attempt_" + name, lease_id="lease_" + name,
             cell=record["schedule"][0], retry_of="attempt_" + retry if repeat else None,
@@ -450,7 +449,8 @@ def subscription_run(bundle, setup, fixture):
                         attempt_ids=["attempt_" + row["attempt"] for row in rows],
                         outcome=dict(status="fail", strict_pass=False, reason="abandoned",
                                      regression="unknown", drift="unknown"),
-                        usage=dict(dict.fromkeys(tokens, partial), cost_usd_micros=unknown,
+                        usage=dict(input_tokens=known(24), output_tokens=known(12), reasoning_tokens=unknown,
+                                   cached_input_tokens=unknown, cost_usd_micros=unknown,
                                    duration_ms=known(5000), basis="subscription", price_version=None,
                                    compute_ms=unknown, peak_rss_bytes=unknown))
     result["combined"] = dict(digest=cell, objects=cells)

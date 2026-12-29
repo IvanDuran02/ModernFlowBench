@@ -490,6 +490,12 @@ for part, stored in zip([run, *run["trials"]], [bundle, *bundle["trials"]], stri
 assert bundle == run
 
 # Every private format has an example. These changes make each one invalid.
+samples["isolated-grade-evidence-1"] = dict(samples["grade-evidence-1"], format="isolated-grade-evidence-1")
+samples["verifier-1"] = dict(format="verifier-1", recipe="rewards", script_digest=sha("script"),
+                             toolchain_digest=sha("tools"), isolation="bubblewrap", memory_bytes=256 << 20,
+                             tasks=32, cpu_percent=100, timeout_seconds=60)
+private.validate(samples["isolated-grade-evidence-1"])
+private.validate(samples["verifier-1"])
 samples["profile-components-1"] = fixture["components"]
 assert samples.keys() == {row["properties"]["format"]["const"]
                           for row in private.schema["$defs"].values()
@@ -564,6 +570,12 @@ invalid = {
             dict(end="protocol", duration_ms=None, oom_kills=None), dict(end="refused", proof="absent"),
             dict(end="cancelled", answer_digest="0" * 64), dict(end="interrupted", duration_ms=None),
             dict(end="not_started"), dict(end="not_started", duration_ms=None, oom_kills=None)])],
+    "verifier-1": [
+        lambda d: d.update(recipe="shell"), lambda d: d.update(isolation="none"),
+        lambda d: d.update(tasks=0), lambda d: d.pop("script_digest"), lambda d: d.update(toolchain_digest="")],
+    "isolated-grade-evidence-1": [
+        lambda d: d.update(format="isolated-grade-evidence-2"), lambda d: d.pop("attempt_digest"),
+        lambda d: d["calls"].pop()],
     "grade-evidence-1": [
         lambda d: d.update(format="grade-evidence-2"), lambda d: d.pop("original_digest"),
         lambda d: d.update(original_digest="1"), lambda d: d.update(attempt_digest=None),

@@ -19,6 +19,8 @@
 //!     Grader::check(plan, run, stamp, driver)?.grade(trial)
 //! }
 //! ```
+mod verifier;
+
 use super::{
     CellRecord, Driver, End, Locked, Objects, Observation, Refusal, Result, Run, Sha, Stamp, Suite,
     Trial,
@@ -47,6 +49,7 @@ pub struct Grader<'a> {
     plan: &'a Locked,
     run: &'a Run,
     checked: Suite,
+    verifier: Option<Value>,
     driver: &'a mut dyn Driver,
 }
 
@@ -65,12 +68,22 @@ impl<'a> Grader<'a> {
         let suite = &plan.draft().suite;
         let checked = suite.recheck(stamp, driver)?;
         suite.check_controls(&checked)?;
+        let verifier = driver.verifier();
+        if let Some(pin) = &verifier {
+            verifier::verify(pin, &checked.env.identity)?;
+        }
         Ok(Self {
+            verifier,
             plan,
             run,
             checked,
             driver,
         })
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        &self.checked.env.identity
     }
 
     /// A place that never started has no grade.
@@ -84,6 +97,7 @@ impl<'a> Grader<'a> {
             self.run,
             trial,
             &self.checked,
+            self.verifier.as_ref(),
             Some(self.driver),
             None,
         )
@@ -101,6 +115,7 @@ impl<'a> Grader<'a> {
             self.run,
             trial,
             &self.checked,
+            self.verifier.as_ref(),
             Some(self.driver),
             Some(original.digest()),
         )
@@ -176,9 +191,11 @@ impl Grade {
             .as_str()
             .unwrap_or_else(|| field(&record["checks"][0], "evidence_digest"));
         let evidence: Evidence = strict::typed(&fetch(id, object)?, "grade evidence")?;
-        if evidence.format != "grade-evidence-1" {
-            return Err(Refusal::Format("grade evidence"));
-        }
+        let pin = match evidence.format.as_str() {
+            "grade-evidence-1" => None,
+            "isolated-grade-evidence-1" => Some(fetch(field(&record, "verifier_digest"), object)?),
+            _ => return Err(Refusal::Format("grade evidence")),
+        };
         if let Some(parent) = &evidence.original_digest {
             if !allow_parent {
                 return Err(Refusal::Mismatch);
@@ -202,6 +219,7 @@ impl Grade {
             run,
             trial,
             &checked,
+            pin.as_ref(),
             driver,
             evidence.original_digest.as_deref(),
         )?;
@@ -328,6 +346,7 @@ fn derive(
     run: &Run,
     trial: &Trial,
     checked: &Suite,
+    pin: Option<&Value>,
     driver: Option<&mut dyn Driver>,
     original: Option<&str>,
 ) -> Result<Grade> {
@@ -368,14 +387,23 @@ fn derive(
             }
         }
     };
-    let evidence = objects.keep(
-        &json!({"format":"grade-evidence-1","attempt_digest":trial.attempt(),
-        "recheck_digest":checked.digest(),"original_digest":original,"calls":calls}),
-    );
+    let mut blobs = Vec::new();
+    let format = if let Some(pin) = pin {
+        verifier::verify(pin, &checked.env.identity)?;
+        blobs.push(objects.keep(pin));
+        "isolated-grade-evidence-1"
+    } else {
+        "grade-evidence-1"
+    };
+    let evidence = objects.keep(&json!({"format":format,"attempt_digest":trial.attempt(),
+        "recheck_digest":checked.digest(),"original_digest":original,"calls":calls}));
     let outcome = decision.outcome();
     let mut checks = decision.checks;
     for check in &mut checks {
         check["evidence_digest"] = json!(evidence);
+        if pin.is_some() {
+            check["assurance"] = json!("external");
+        }
     }
     let record = json!({"schema_version":"1.0","kind":"grade","grade_id":format!("grade_{}", &evidence[..32]),
         "run_id":run.setup().stamp.id("run"),"attempt_id":format!("attempt_{}", &*report.attempt),
@@ -384,7 +412,9 @@ fn derive(
         "outcome":outcome,"completion_ppm":decision.completion});
     let mut parents = vec![trial.capture().unwrap_or(trial.attempt()), checked.digest()];
     parents.extend(original);
-    let digest = objects.record(&checked.env.stamp, record.clone(), &parents, &[&evidence]);
+    blobs.insert(0, evidence);
+    let blobs: Vec<_> = blobs.iter().map(String::as_str).collect();
+    let digest = objects.record(&checked.env.stamp, record.clone(), &parents, &blobs);
     objects.readable()?;
     Ok(Grade {
         cell: CellRecord::graded(&checked.env.stamp, trial, &record, &digest)?,

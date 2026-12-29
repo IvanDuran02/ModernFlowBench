@@ -43,6 +43,11 @@ pub trait Driver {
     /// SHA-256 that names the driver build, toolchain and limits. It is asked
     /// again after every call, and a different answer refuses the evidence.
     fn identity(&self) -> String;
+    /// Only an installed, trusted external verifier supplies a verifier-1
+    /// document. Its digest must be the identity used for all control calls.
+    fn verifier(&self) -> Option<serde_json::Value> {
+        None
+    }
     fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation;
 }
 

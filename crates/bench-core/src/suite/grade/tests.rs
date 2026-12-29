@@ -510,3 +510,57 @@ fn unusable_controls_block_dispatch() {
         Err(Refusal::Unverified(_, "controls"))
     ));
 }
+
+#[test]
+fn a_verifier_needs_the_pinned_recipe_limits_and_identity() {
+    let pin = json!({"format":"verifier-1","recipe":"rewards","script_digest":"a".repeat(64),
+        "toolchain_digest":"b".repeat(64),"isolation":"bubblewrap","memory_bytes":256<<20,
+        "tasks":32,"timeout_seconds":60,"cpu_percent":100});
+    let identity = crate::inventory::digest(&pin);
+    verifier::verify(&pin, &identity).unwrap();
+    assert!(verifier::verify(&pin, &Parcel.identity()).is_err());
+    for (key, value) in [
+        ("recipe", json!("shell")),
+        ("tasks", json!(64)),
+        ("isolation", json!("none")),
+        ("extra", json!(true)),
+    ] {
+        let mut other = pin.clone();
+        other[key] = value;
+        assert!(verifier::verify(&other, &crate::inventory::digest(&other)).is_err());
+    }
+}
+
+#[test]
+fn a_rehashed_assurance_claim_is_not_a_verifier() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let trial = run
+        .record(&plan, report(&plan), Some(&left(&plan, "reference")))
+        .unwrap();
+    let grade = Grader::check(&plan, &run, stamp(), &mut Parcel)
+        .unwrap()
+        .grade(&trial)
+        .unwrap()
+        .unwrap();
+    let mut objects = grade.objects().clone();
+    let mut record = grade.record().clone();
+    for check in record["checks"].as_array_mut().unwrap() {
+        check["assurance"] = json!("external");
+    }
+    let evidence = field(&record["checks"][0], "evidence_digest");
+    let document = fetch(evidence, &mut |id| Some(objects.get(id)?.to_vec())).unwrap();
+    let recheck = field(&document, "recheck_digest");
+    let forged = objects.record(
+        &stamp(),
+        record.clone(),
+        &[trial.capture().unwrap(), recheck],
+        &[evidence],
+    );
+    assert!(
+        Grade::reopen(&plan, &run, &trial, &forged, |id| Some(
+            objects.get(id)?.to_vec()
+        ))
+        .is_err()
+    );
+}

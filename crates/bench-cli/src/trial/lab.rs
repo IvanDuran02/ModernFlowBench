@@ -287,7 +287,7 @@ fn nobody_writes_after_the_end() {
         if drop_it {
             drop(room);
         } else {
-            let stopped = room.stop().unwrap();
+            let stopped = room.stop(None).unwrap();
             assert_eq!(stopped.proof, Proof::Emptied);
             let [one, two] = [(); 2].map(|()| {
                 sleep(Duration::from_millis(100));
@@ -339,7 +339,7 @@ time.sleep(60)
         });
         let room = room.unwrap();
         start_talking(&*room, &name);
-        let left = files::read(&room.stop().unwrap().project, &start.source).unwrap();
+        let left = files::read(&room.stop(None).unwrap().project, &start.source).unwrap();
         let text = std::str::from_utf8(left.files()["reached"].bytes()).unwrap();
         text.parse::<usize>().unwrap()
     };
@@ -415,6 +415,7 @@ send(answer="done")
                     (end, exit_code),
                     "{report:?}"
                 );
+                assert_eq!(report.paused_ms, Some(0), "{report:?}");
                 let killed = report.oom_kills.is_some_and(|kills| kills > 0);
                 assert_eq!(killed, end == End::OutOfMemory, "{report:?}");
                 let outside = report.detail.as_deref() == Some("ended from outside");
@@ -464,7 +465,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         received: Vec::new(),
         deadline: boot_ms() + 30_000,
         cancel: &cancel,
-        watch: Watch::new(boot_ms()),
+        watch: Watch::new(Reading::now()),
     };
     let task = wire::task(session, None, "prompt").unwrap();
     assert_eq!(talk.run(&task, None), Ok("done".into()));
@@ -608,6 +609,9 @@ fn a_killed_coordinator_leaves_nothing_behind() {
         launches += launched;
         let end = [End::NotStarted, End::Interrupted][launched];
         assert_eq!(trial.report().end, end);
+        assert_eq!(trial.report().paused_ms, None);
+        let reason = ["not_applicable", "coordinator_lost"][launched];
+        assert_eq!(trial.report().pause_reason(), Some(reason));
         assert_eq!(runner.turn().unwrap().unwrap().cell, launches);
         assert!(table == "lease" || trial.report().proof == Proof::Emptied);
         // A sandbox that was still starting ends on its own.
@@ -620,51 +624,66 @@ fn a_killed_coordinator_leaves_nothing_behind() {
     assert!(launches >= 2);
 }
 
-/// The answer of the worker is there in time, but nobody can tell.
+/// The same suspension can leave enough time to collect the answer or
+/// carry it past the deadline. Both measurements must survive reopening.
 #[test]
 #[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
 fn a_paused_coordinator_does_not_blame_the_worker() {
     use rustix::process::{Pid, Signal, kill_process};
-    let plan = hasty();
     if let Some(dir) = std::env::var_os(CHILD) {
-        let mut runner = Runner::open(dir.as_ref(), &plan).unwrap();
+        let dir = Path::new(&dir);
+        let plan = if dir.ends_with("short") {
+            hasty()
+        } else {
+            locked()
+        };
+        let mut runner = Runner::open(dir, &plan).unwrap();
         let turn = runner.turn().unwrap().unwrap();
         runner.run(turn, None, &never()).unwrap();
         return;
     }
-    let (scratch, limits) = (Scratch::new(), setup().limits);
-    let dir = scratch.0.join("run");
-    let worker = worker("time.sleep(0.4)\nsend(answer='done')\ntime.sleep(60)");
-    drop(Runner::create(&dir, &plan, setup().stamp, &worker, limits).unwrap());
-    let mut child = Command::new(std::env::current_exe().unwrap());
-    let name = "trial::lab::a_paused_coordinator_does_not_blame_the_worker";
-    child.args(["--exact", name, "--ignored"]).env(CHILD, &dir);
-    let mut child = child.spawn().unwrap();
-    let launched = || {
-        let db = journal::open(&dir).unwrap();
-        let mut launch = db.prepare("SELECT 1 FROM launch").unwrap();
-        launch.exists([]).unwrap()
-    };
-    let end = Instant::now() + Duration::from_secs(20);
-    while !launched() {
-        assert!(Instant::now() < end && child.try_wait().unwrap().is_none());
-        sleep(Duration::from_millis(1));
-    }
-    // The worker already has its task.
-    sleep(Duration::from_millis(100));
-    let process = Pid::from_child(&child);
-    kill_process(process, Signal::STOP).unwrap();
-    sleep(Duration::from_millis(1500));
-    kill_process(process, Signal::CONT).unwrap();
-    assert!(child.wait().unwrap().success());
+    for (folder, plan) in [("short", hasty()), ("long", locked())] {
+        let (scratch, limits) = (Scratch::new(), setup().limits);
+        let dir = scratch.0.join(folder);
+        let worker = worker("time.sleep(0.4)\nsend(answer='done')\ntime.sleep(60)");
+        drop(Runner::create(&dir, &plan, setup().stamp, &worker, limits).unwrap());
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        let name = "trial::lab::a_paused_coordinator_does_not_blame_the_worker";
+        child.args(["--exact", name, "--ignored"]).env(CHILD, &dir);
+        let mut child = child.spawn().unwrap();
+        let launched = || {
+            let db = journal::open(&dir).unwrap();
+            let mut launch = db.prepare("SELECT 1 FROM launch").unwrap();
+            launch.exists([]).unwrap()
+        };
+        let end = Instant::now() + Duration::from_secs(20);
+        while !launched() {
+            assert!(Instant::now() < end && child.try_wait().unwrap().is_none());
+            sleep(Duration::from_millis(1));
+        }
+        // The worker already has its task.
+        sleep(Duration::from_millis(100));
+        let process = Pid::from_child(&child);
+        kill_process(process, Signal::STOP).unwrap();
+        sleep(Duration::from_millis(1500));
+        kill_process(process, Signal::CONT).unwrap();
+        assert!(child.wait().unwrap().success());
 
-    let runner = Runner::open(&dir, &plan).unwrap();
-    let trial = runner.trial(&runner.receipts().unwrap()[0]).unwrap();
-    let ended = (trial.report().end, trial.report().detail.as_deref());
-    assert_eq!(
-        ended,
-        (End::Interrupted, Some("nobody listened for a while"))
-    );
+        let runner = Runner::open(&dir, &plan).unwrap();
+        let trial = runner.trial(&runner.receipts().unwrap()[0]).unwrap();
+        let report = trial.report();
+        let paused = report.paused_ms.unwrap();
+        assert!(
+            (1_450..=report.duration_ms.unwrap()).contains(&paused),
+            "{report:?}"
+        );
+        let expected = if folder == "short" {
+            (End::Interrupted, Some("nobody listened for a while"))
+        } else {
+            (End::Collected, None)
+        };
+        assert_eq!((report.end, report.detail.as_deref()), expected);
+    }
 }
 
 /// Nobody has to come back for a sandbox to end.
@@ -701,7 +720,7 @@ fn a_sandbox_without_a_coordinator_ends_in_time() {
         sleep(Duration::from_millis(50));
     }
     // The files are still there for whoever holds them.
-    let stopped = room.stop().unwrap();
+    let stopped = room.stop(None).unwrap();
     assert!(
         files::read(&stopped.project, &Tree::default())
             .unwrap()
@@ -906,7 +925,7 @@ sys.stdin.readline()
         assert_eq!(bytes, line.trim().parse::<u64>().unwrap());
         assert!(bytes > 96 << 20 && bytes + cap <= limits.memory_bytes);
         eprintln!("initial files {bytes} bytes, group limit {cap} bytes");
-        room.stop().unwrap();
+        room.stop(None).unwrap();
         runner.host.pool().unwrap().release().unwrap();
     }
 }
@@ -944,8 +963,8 @@ fn a_conflicting_service_is_never_stopped() {
         refused,
         Err(Error::Admission(crate::admission::Error::Group))
     ));
-    assert!(!sentinel.ended());
-    assert_eq!(sentinel.stop().unwrap().proof, Proof::Emptied);
+    assert!(!sentinel.ended(&Watch::new(Reading::now())));
+    assert_eq!(sentinel.stop(None).unwrap().proof, Proof::Emptied);
     assert_eq!(runner.turn().unwrap().unwrap().cell, 0);
 }
 

@@ -63,7 +63,10 @@ pub use cell::CellRecord;
 pub use driver::{Driver, Observation, Query};
 pub use freeze::{Cases, Environment, MAX_BLOB, Rejection, Suite, Validated};
 pub use grade::{Grade, Grader};
-pub use plan::{Cell, Config, Draft, Exclusion, Identity, Locked, Request};
+pub use plan::{
+    Cell, Config, Draft, Exclusion, Identity, Locked, MAX_LEASE_SECONDS, Request,
+    TRIAL_GRACE_SECONDS,
+};
 pub use profile::{Profile, Start};
 pub use records::{Id, Namespace, Objects, Sha, Stamp};
 pub use run::{

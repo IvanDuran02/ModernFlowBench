@@ -29,7 +29,7 @@ use std::{
 };
 
 const DATABASE: &str = "pool.sqlite3";
-const DAY: i64 = 86_400_000;
+const DAY: i64 = modernflowbench_core::suite::MAX_LEASE_SECONDS as i64 * 1000;
 type Result<T> = std::result::Result<T, Error>;
 pub type Levels = [(Pool, Pressure); 5];
 

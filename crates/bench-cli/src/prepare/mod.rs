@@ -1,6 +1,8 @@
 //! Build an approved synthetic project twice with the same installed tools.
 //! Neither discovery data nor a decoded record authorizes execution.
+mod cache;
 mod linux;
+mod packages;
 pub mod rust;
 mod tools;
 
@@ -8,11 +10,13 @@ use crate::{
     suite::Store,
     supervisor::{self, Capacity},
 };
+pub use cache::{Budget, Cache, Usage};
 pub use modernflowbench_core::suite::prepared::Recipe;
 use modernflowbench_core::suite::{
     Refusal, Sha, Start, Tree,
     prepared::{LIMITS, Record},
 };
+pub use packages::{Fetch, Package};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 pub use tools::{Installation, Tools};
@@ -23,6 +27,8 @@ pub enum Error {
     Unsupported(&'static str),
     Limit(&'static str),
     Tool(String),
+    PackageSource,
+    Package(String),
     Root(String),
     Approval,
     Capacity(supervisor::Error),
@@ -128,7 +134,7 @@ impl Proposal {
         confirmed: &str,
         store: &Store,
         capacity: Capacity,
-        mut run: impl FnMut(&Tools, &Path, &Recipe) -> Result<Sha>,
+        mut run: impl FnMut(&Tools, &Path, &Path, &Recipe) -> Result<Sha>,
     ) -> Result<Prepared> {
         if confirmed != self.record.digest() {
             return Err(Error::Approval);
@@ -138,7 +144,7 @@ impl Proposal {
             ram_bytes: LIMITS.memory_bytes,
             processes: LIMITS.tasks,
             scratch_bytes: LIMITS.scratch_bytes,
-            files: self.start.source.files().len() as u64 + 1,
+            files: (self.start.source.files().len() + self.start.home.files().len()) as u64 + 1,
         };
         capacity.admit(claim).map_err(Error::Capacity)?;
         let mut build = || {
@@ -148,8 +154,9 @@ impl Proposal {
                 .canonicalize()
                 .map_err(|_| Error::Storage)
                 .and_then(|source| {
+                    let packages = files.home().canonicalize().map_err(|_| Error::Storage)?;
                     self.tools.check()?;
-                    run(&self.tools, &source, &self.record.recipe)
+                    run(&self.tools, &source, &packages, &self.record.recipe)
                 });
             drop(files);
             store.tidy().map_err(|_| Error::Storage)?;
@@ -163,6 +170,7 @@ impl Proposal {
         Ok(Prepared {
             record: self.record,
             artifact,
+            packages: self.start.home,
         })
     }
 }
@@ -171,12 +179,17 @@ impl Proposal {
 pub struct Prepared {
     record: Record,
     artifact: Sha,
+    packages: Tree,
 }
 
 impl Prepared {
     #[must_use]
     pub fn record(&self) -> &Record {
         &self.record
+    }
+    #[must_use]
+    pub fn packages(&self) -> &Tree {
+        &self.packages
     }
     #[must_use]
     pub fn artifact(&self) -> &Sha {

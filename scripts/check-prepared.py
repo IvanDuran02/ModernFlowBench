@@ -2,10 +2,12 @@
 """Derive the private preparation example without the Rust library."""
 from copy import deepcopy
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
 import runpy
+import tarfile
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -111,4 +113,44 @@ with tempfile.TemporaryDirectory() as folder:
     out.rename(group / "elsewhere")
     out.symlink_to("elsewhere")
     assert outcome(0, group, "output") == "missing", "linked output root"
-print("Private preparation record, build limits and output checks passed.")
+# Archive checks use only a marker file. Never launch Cargo or package code.
+vendor = runpy.run_path(str(helpers / "rust/vendor.py"))["vendor"]
+
+
+def check_archive(names, kind=tarfile.REGTYPE):
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        source, home = tmp / "archives", tmp / "home"
+        source.mkdir()
+        home.mkdir()
+        package = source / "unit-1.crate"
+        with tarfile.open(package, "w:gz") as archive:
+            for name in names:
+                member = tarfile.TarInfo(name)
+                member.type = kind
+                member.size = 4
+                archive.addfile(member, io.BytesIO(b"unit"))
+        try:
+            vendor(source, home)
+        except (ValueError, FileExistsError):
+            return False
+        except (tarfile.TarError, KeyError) as error:
+            raise AssertionError("invalid archive reached extraction") from error
+        dest = home / "vendor/unit-1"
+        checks = json.loads((dest / ".cargo-checksum.json").read_text())
+        assert checks == dict(files={"marker": digest("unit")}, package=sha256(package.read_bytes()).hexdigest()), "wrong vendor checksum"
+        assert (dest / "marker").read_bytes() == b"unit", "missing marker"
+        config = (home / ".cargo/config.toml").read_text()
+        assert 'directory = "/tmp/vendor"' in config and 'replace-with = "prepared"' in config, "wrong Cargo source"
+        return True
+
+
+assert check_archive(["unit-1/marker"]), "valid archive"
+assert not check_archive(["unit-1/marker"] * 2), "duplicate entry"
+assert not check_archive(["unit-1/../marker"]), "escaping file"
+assert not check_archive(["other/marker"]), "wrong package directory"
+assert not check_archive(["unit-1/marker"], tarfile.SYMTYPE), "archive link"
+for limit in ["MAX_BYTES", "MAX_FILES", "MAX_FILE"]:
+    with patch.dict(vendor.__globals__, {limit: 0}):
+        assert not check_archive(["unit-1/marker"]), f"ignored {limit}"
+print("Private preparation record, package archives, build limits and output checks passed.")

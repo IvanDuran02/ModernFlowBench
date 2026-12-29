@@ -37,7 +37,7 @@ The [original plan](../../plan/README.md) remains frozen for provenance. This pa
 
 ## Where M2 ended
 
-Checked on 2026-12-29 at `bc8097c`. The default tests and 36 of the 41 opt-in tests passed again on one Arch Linux machine. CI ran the browser test and caught all 534 planted mistakes. The virtual machine tests and the fake Codex lab were not repeated.
+Checked on 2026-12-29 at `bc8097c`. The default tests and 40 of the 41 opt-in tests passed again on one Arch Linux machine, including the virtual machine and the fake Codex lab. CI ran the last one, the browser test, and caught all 534 planted mistakes.
 
 | Part | What works | What is missing |
 | --- | --- | --- |

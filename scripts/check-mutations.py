@@ -1355,6 +1355,10 @@ CASES = [
     # Split literals keep each mutation target unique in this file.
     ("repo", "scripts/check-mutations.py", "if result." "returncode == 0:", "if False:",
      "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutation-shards.py", ', "PATH": path', "",
+     "check-mutation-shards.py"),
+    ("repo", "crates/bench-environment/examples/stack_lab.rs", "fn main() {",
+     "#[test] #[ignore] fn unlisted_example() {}\nfn main() {", "check-linux-labs.py"),
     ("repo", "scripts/check-mutations.py", 'summary.startswith(' '"FAILED.")', 'True',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'name.rsplit("::", ' '1)[-1] == test', 'test in name',

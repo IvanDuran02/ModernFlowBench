@@ -2,24 +2,37 @@
 
 [Controller](../crates/bench-cli/src/prepare/mod.rs) · [Record](../crates/bench-core/src/suite/prepared/mod.rs) · [Schema](../crates/bench-core/src/suite/prepared/schema.json) · [Example](../crates/bench-core/src/suite/prepared/example.json) · [Independent check](../scripts/check-prepared.py)
 
-The first preparation library builds a synthetic Rust library twice in separate sandboxes. A trusted Rust caller supplies the files. The `prepare` command, importing a [discovery inventory](preflight.md), fetching packages, running services and connecting the record to a [locked suite](suite.md) are still open. No model or harness participates.
+The preparation library builds a synthetic Rust library twice in separate sandboxes. A trusted Rust caller supplies the files and can approve a [local package source](#local-registry-archives). The `prepare` command, importing a [discovery inventory](preflight.md), running services and connecting the record to a [locked suite](suite.md) are still open. No model or harness participates.
 
 ## Review a build
 
-1. Reserve one dedicated Linux runner with the [sandbox prerequisites](trials.md#requirements), system Python, GCC as the system C compiler and an installed x86-64 Rust toolchain. Locate its trusted absolute sysroot outside the project. The host queries the compiler in `/` with an empty environment to locate support files. It never invokes rustup or inspects a user package cache.
+1. Reserve one dedicated Linux runner with the [sandbox prerequisites](trials.md#requirements), system Python, GCC as the system C compiler and an installed x86-64 Rust toolchain. Locate its trusted absolute sysroot outside the project. The host queries the compiler in `/` with an empty environment to locate support files. Tool discovery never invokes rustup or searches user package caches.
 2. For a crate named `units`, `rust::library(root, "units")` takes the sysroot and returns an editable recipe and the installation. Edit the working directory, argument list and expected output together. On a system where `cc` resolves to `/usr/bin/gcc`, the default runs `/tools/bin/cargo build --frozen --lib --config profile.dev.incremental=false --config 'target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc"' --jobs 1 --target-dir /tmp/out`. Supply the manifest bytes, [tree](suite.md#private-formats), lockfile paths, recipe and installation to `Proposal::new`. Only use synthetic inputs that you control. The caller is responsible for matching the tree to the manifest at this stage.
-3. Show the entire `Proposal::review()` privately. Confirm its digest only after checking the inputs, tools, unpinned files, arguments and limits. Give `Proposal::build` that confirmation, a private [suite store](suite.md#reopen-and-recheck) outside the project, and the available [capacity](supervisor.md#from-approval-to-release). A changed recipe needs a fresh confirmation. A decoded record carries no permission.
+3. For registry dependencies, attach the verified archives below. Show the entire `Proposal::review()` privately. Confirm its digest only after checking the inputs, tools, unpinned files, arguments and limits. Give `Proposal::build` that confirmation, a private [suite store](suite.md#reopen-and-recheck) outside the project, and the available [capacity](supervisor.md#from-approval-to-release). A changed recipe needs a fresh confirmation. A decoded record carries no permission.
 4. Each build receives a fresh read-only copy in `/work`, read-only tools, no network and an empty `/tmp` for home and scratch. The host passes the argument list over standard input to a fixed helper inside Bubblewrap. The helper starts the program directly with no input and discards its output. Only a bounded file digest or a failure signal comes back. The two SHA-256 digests must match. A reproducible artifact alone gives no evidence of correctness. The project controls its contents.
 
 The service checks CPU, memory, swap and task limits before starting Bubblewrap. Outside the sandbox it checks the control group's `pids.events` for denied tasks after the build. The helper can report full scratch space only if it survives to inspect the filesystem and finds no free blocks or inodes at exit. It can miss a transient shortage if the program frees space before exiting. A nonzero exit alone cannot establish that a task should be excluded.
 
-The user service manager stops the whole group after 30 seconds and the client gives up after 35 seconds. The caller holds the slot through teardown and must account separately for staging the source copy in the store. This path does not reserve a shared pool or enforce a separate inode quota.
+The user service manager stops the whole group after 30 seconds and the client gives up after 35 seconds. The caller holds the slot through teardown and must account separately for staging the source and package copies in the store. This path does not reserve a shared pool or enforce a separate inode quota.
+
+## Local registry archives
+
+Start with `recipe.packages_digest` empty. Supply one regular `Cargo.lock` in the proposal. The [reader](../crates/bench-cli/src/prepare/rust/lock.rs) accepts the generated Cargo v3 and v4 layout up to 1 MiB and 1,024 distinct crates.io archives. Path packages stay in the source. Git dependencies, other registries, missing checksums and unfamiliar layouts stop the import.
+
+1. Use [`Cache::open`](../crates/bench-cli/src/prepare/cache.rs) with a new private folder outside the project or an existing cache for the same trust scope. Choose `Budget` in archive bytes, archive count and positive idle seconds. For example, 256 MiB, 2,048 archives and 604,800 seconds keep at most a week of idle packages.
+2. Call `Cache::restore` on a fresh proposal. A hit attaches verified copies without any source access. A miss returns `false`. A damaged entry produces an error. Both a miss and a damaged entry require a separate decision to fetch.
+3. For a [local fetch](../crates/bench-cli/src/prepare/packages.rs), pass `Cache::local` an absolute directory containing `name-version.crate` files. This can be the chosen registry folder of an existing Cargo cache. Review `Fetch::review()` privately for the directory, names, versions, sizes and lockfile checksums. Only metadata is read at this point. Confirm `Fetch::digest()` with `Fetch::populate` to read and verify those files, cache the complete set and attach it. Links and special files are refused. The source stays read-only. No package manager or installer runs on the host.
+4. Review the updated build digest separately. Each build receives fresh archives in read-only `/packages`. The [sandbox helper](../crates/bench-cli/src/prepare/rust/vendor.py) copies regular members into a new Cargo directory source in scratch. Both compressed and extracted files are limited to 16 MiB each and 96 MiB in total per set, with at most 20,000 archive members. The helper refuses links, escaping paths and duplicate files. The private database, original registry directory and other archives stay outside the sandbox.
+
+The key covers the trust scope, platform, recipe, driver, limits, tool pins and lockfile hashes. Source-only edits can reuse a set. Reads verify every archive again against the lockfile. No build has a write path back to the cache. Active builds own immutable copies. Keep `Prepared::packages()` with any replay inputs that need to outlive the cache.
+
+`Cache::usage()` shows retained bytes and entries plus the database size including SQLite overhead. On open, inspection, insertion and lookup, idle entries expire and the least recently used sets go first until both limits hold. The limits apply to retained archive payloads. Allow separate space for database pages, the rollback journal, incoming archives and build copies. To reclaim space, close the cache and reopen it with lower limits. Zero entries clears the archive payloads.
 
 ## Which tools are pinned
 
 The [Rust description](../crates/bench-cli/src/prepare/rust.rs) selects Cargo and rustc, compiler libraries, host target libraries, linker helpers, the system linker, GCC and selected support files. The controller resolves the full `/usr/bin/cc` link chain on the host. The final file must be under `/usr`. The recipe passes that same pinned file to Cargo, so GCC can find its plugin without exposing the system's `/etc/alternatives` directory.
 
-GCC can keep `liblto_plugin.so` with its helper programs or with its libraries. The controller reads the selected compiler's `-print-search-dirs` output and looks for the plugin in the program directories first, then the library directories. The plugin only needs to be readable. An ordinary test checks all six support files when `/usr/bin/gcc` is installed.
+The controller looks for `liblto_plugin.so` in the program directories listed by the selected GCC's `-print-search-dirs`. A copy only in the library search path cannot supply the linker plugin. The plugin only needs to be readable. An ordinary test checks all six support files when `/usr/bin/gcc` is installed.
 
 The [launcher](../crates/bench-cli/src/prepare/linux.rs) also uses pinned system tools, the loader and selected runtime libraries. See `tools` for the exact list. All other files under `/usr` remain visible and unpinned, including additional programs, Python modules and shared libraries. The kernel and service manager are trusted.
 
@@ -29,7 +42,9 @@ Preparation streams at most 2 GiB of tools through SHA-256. `Installation::verif
 
 On one Arch Linux x86-64 host with Rust 1.100.0, the release controller took 621 ms to resolve and hash 93 files (608,714,031 bytes) and construct the proposal. Checking their metadata took 67 µs on average over 100 calls in the same process. This was one run with no attempt to clear the filesystem cache.
 
-With the default development profile the same source gave different Rust archives in two clean builds. The template disables incremental compilation. Both fresh builds then produced the same archive. The synthetic build script checked the read-only work tree and created a marker that must be absent at the start of each build. Removing the required README caused a build failure. This library has no external packages.
+With the default development profile the same source gave different Rust archives in two clean builds. The template disables incremental compilation. Both fresh builds then produced the same archive. The synthetic build script checked the read-only work tree and created a marker that must be absent at the start of each build. Removing the required README caused a build failure. That standalone case also passed on [hosted Ubuntu](https://github.com/IvanDuran02/ModernFlowBench/actions/runs/52596215922).
+
+A second case on Arch Linux compiled a synthetic dependency from a local registry archive. The lab then removed the registry directory, reopened the cache and rebuilt without a fetch. The cold and warm runs produced identical records and artifacts. No real package cache was read.
 
 The build script also checked Cargo's choice of GCC and saw only loopback interfaces. Separate synthetic programs linked the output directory to `/usr/bin`, used up the task allowance and filled the scratch disk. The controller refused the linked output and identified each exhausted resource.
 
@@ -45,7 +60,7 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 | `recipe.root` | Project-relative working directory. Empty means the project root. |
 | `recipe.argv` | 1 to 128 UTF-8 strings of at most 4,096 bytes each, without NUL. The first names a pinned executable. |
 | `recipe.artifact` | Path below `/tmp/out`. The build must produce a regular file of 1 byte to 16 MiB. The helper refuses links from `out` through the final component. |
-| `recipe.packages_digest`, `recipe.services_digest` | SHA-256 references to separate package and service inputs. Both must be null to build in this version of the controller. |
+| `recipe.packages_digest`, `recipe.services_digest` | The package pin is null or the [tree digest](suite.md#private-formats) of the verified archive filenames and bytes as ordinary files. The service pin must still be null. |
 | `tools` | Up to 4,096 absolute paths under `/usr` or `/tools`. Each names `sha256` of the exact contents, positive file size `bytes` and Boolean `executable`. |
 | `unpinned` | `["/usr"]`. The paths in `tools` are exceptions. |
 | `driver_digest` | SHA-256 of the launch and preparation code, helpers and limits. |
@@ -56,12 +71,14 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 | Refusal | Next step |
 | --- | --- |
 | `Invalid`, `Limit` | Check the named path, argument, lock or size against the dictionary. For `tasks` reduce concurrency. For `scratch` reduce temporary output. |
-| `Unsupported` | Use an installed Linux x86-64 toolchain and a standalone library. |
+| `Unsupported` | Check the installed Linux x86-64 toolchain, the generated lockfile and the archive layout and expansion limits. |
+| `PackageSource` | Select an absolute local registry directory without links and leave it in place through approval. |
+| `Package` | Restore the named regular archive with its exact lockfile checksum. For a damaged cached copy, approve a new fetch. |
 | `Tool` | Restore the named tool at the same sandbox path or review the updated installation. |
 | `Root` | Select a directory containing files in the source snapshot. |
 | `Approval` | Review the current record and confirm its digest. |
 | `Capacity` | Supply the shortfall in the named pool or wait for capacity. |
-| `Storage` | Check the private store, space and [leftovers](suite.md#clean-up-leftovers). |
+| `Storage` | Check ownership, scope and exclusive access to the private cache or store, space and [leftovers](suite.md#clean-up-leftovers). |
 | `Sandbox` | Check systemd, Bubblewrap and the limits. Creating many small files can exhaust memory before the helper can report a shortage of inodes. |
 | `Artifact` | Check the named output, its path under `/tmp/out` and its size. |
 | `Build` | The program returned a nonzero status. Check resource use, lockfile, inputs and arguments. |

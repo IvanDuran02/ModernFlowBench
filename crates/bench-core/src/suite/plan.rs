@@ -456,6 +456,11 @@ impl Locked {
     pub(super) fn stamp(&self) -> &Stamp {
         &self.draft.index.request.stamp
     }
+    /// Every trial gets the same time.
+    #[must_use]
+    pub fn timeout_seconds(&self) -> u64 {
+        self.draft.index.request.config.timeout_seconds
+    }
     #[must_use]
     pub fn prompt(&self, task: &str) -> Option<&str> {
         let mut entries = self.draft.suite.entries.iter();

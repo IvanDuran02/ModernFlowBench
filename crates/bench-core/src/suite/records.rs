@@ -92,6 +92,12 @@ impl Objects {
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.0.iter().map(|(id, bytes)| (id.as_str(), &**bytes))
     }
+    /// Add bytes of the caller, such as a program that a record names.
+    #[must_use]
+    pub fn with_blob(mut self, bytes: &[u8]) -> Self {
+        self.add(bytes.into());
+        self
+    }
     pub(super) fn add(&mut self, bytes: Arc<[u8]>) -> String {
         let id = hash(&bytes);
         self.0.insert(id.clone(), bytes);

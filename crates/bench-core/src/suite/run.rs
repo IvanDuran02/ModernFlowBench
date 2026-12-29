@@ -59,7 +59,7 @@ pub enum End {
     Timeout,
     /// A request may have used allowance, and no receipt came back.
     Unsettled,
-    /// The coordinator was gone before it recorded an end.
+    /// The coordinator was lost, or could not continue.
     Interrupted,
     Cancelled,
     /// The worker never got its task, so this place in the schedule is free.
@@ -104,7 +104,8 @@ pub struct Report {
     pub detail: Option<String>,
     /// From the task to the end. `None` if nobody measured it.
     pub duration_ms: Option<u64>,
-    /// Inference requests in the journal of the broker, in order.
+    /// Inference requests that the broker got, in order. Its journal knows
+    /// which of them were sent.
     pub operations: Vec<Sha>,
     pub answer: Option<String>,
     pub proof: Proof,
@@ -223,6 +224,13 @@ pub struct Run {
 impl Run {
     pub fn new(plan: &Locked, setup: Setup) -> Result<Self> {
         setup.stamp.check()?;
+        let limits = &setup.limits;
+        let sizes = [limits.memory_bytes, limits.project_bytes, limits.home_bytes];
+        let others = [limits.scratch_bytes, limits.cpu_percent, limits.tasks];
+        let useful = |limit: &u64| (1..=strict::SAFE).contains(limit);
+        if !sizes.iter().chain(&others).all(useful) {
+            return Err(Refusal::Config("limits"));
+        }
         let mut objects = Objects::default();
         let plan_digest = plan.draft().digest();
         let document = SetupDocument {

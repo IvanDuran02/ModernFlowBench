@@ -160,6 +160,12 @@ fn a_report_has_to_be_consistent() {
         ..report(0)
     };
     assert_eq!(refused(silent, Some(&left)), wrong);
+    for wrong in [0, 1 << 53] {
+        let mut setup = setup();
+        setup.limits.tasks = wrong;
+        let limits = Refusal::Config("limits");
+        assert_eq!(Run::new(&plan, setup).err(), Some(limits));
+    }
     let missing = refused(report(plan.schedule().len()), Some(&left));
     assert_eq!(missing, Some(Refusal::Format("cell")));
 

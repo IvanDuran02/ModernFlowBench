@@ -403,6 +403,7 @@ CASES = [
     ("core", "suite/run.rs", "run.objects.stored(&mut object)?;", "", "a_trial_reopens_from_its_digests_alone"),
     ("core", "suite/run.rs", '"applied_tree_digest":start.source.digest()', '"applied_tree_digest":suite.env.tree.digest()',
      "check-suite.py"),
+    ("core", "suite/run.rs", "if !sizes.iter().chain(&others).all(useful)", "if false", "a_report_has_to_be_consistent"),
 ]
 
 

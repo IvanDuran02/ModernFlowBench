@@ -57,7 +57,7 @@ An edit is the difference between the files that the arm started with and those 
 - **Protected paths** are named by the author of the case. An edit that touches one is kept and must not be graded.
 - **Grader markers** in a changed file, a file name or the answer show that the worker has seen a file of the grader. That edit must not be graded either.
 
-`Trial::result` gives the complete project with the edit, or nothing if it must not be graded. Grading itself belongs to M2.7.
+`Trial::result` gives the complete project with the edit, or nothing if it must not be graded. [Offline grading](grading.md) rechecks the suite, records the verdict and can close the run. Once closed, the runner cannot launch another worker.
 
 ## Private executable protocol v2
 

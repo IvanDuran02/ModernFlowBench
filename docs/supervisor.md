@@ -44,3 +44,5 @@ Each of three builds starts a separate transient service and network namespace w
 ## Remaining M2.4 work
 
 The [VM lab](vm-lab.md) now exercises the supervisor with fixed synthetic workloads, independent deadlines and a crash test under KVM. Recovery checks the image lock before stop intent. Keep project execution closed. The [dedicated VM design](roadmap/feasibility.md#storage-and-recovery) still needs production runtime identity and expiry, proof of shutdown for arbitrary service trees, actual host and guest headroom reconciliation, per-volume inode and I/O enforcement, bounded evidence streams and persistent cache retention. Admission across physical and provider pools is still separate. Run the remaining [G03 and G04 fault matrix](roadmap/resources.md#tests-required-for-release) on a protected runner before accepting any project command. No host execution fallback is available.
+
+This continues in [M3](roadmap/README.md#m3-work-packages). M3.2 limits the dependency cache, and M3.6 tests power loss and reboot. The VM stays closed until it is needed for projects that you do not trust.

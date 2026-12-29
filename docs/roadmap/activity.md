@@ -18,7 +18,7 @@ M2 cannot answer this. It records one duration per attempt and the order of the 
 
 Activity never changes a grade. Strict success and the `paired-1` reducer stay as they are.
 
-**Fix [issue 17](https://github.com/IvanDuran02/ModernFlowBench/issues/17) first.** Today the files that a build or a test leaves behind can turn a correct change into a failure. The numbers would then say that testing does harm.
+**Fix [issue 17](https://github.com/IvanDuran02/ModernFlowBench/issues/17) first.** Today the files that a build or a test leaves behind can turn a correct change into a failure. The numbers would then say that testing does harm. [Issue 26](https://github.com/IvanDuran02/ModernFlowBench/issues/26) comes next. A computer that sleeps during an attempt makes it look slow, and no record shows that.
 
 ## What to record
 
@@ -26,6 +26,7 @@ Every millisecond of an attempt belongs to exactly one group.
 
 | Group | What counts |
 | --- | --- |
+| Paused | The computer slept, or the coordinator could not watch for a second or more |
 | Checks | Tests, builds, type checks and linters |
 | Mixed | One command that combines a check with other work, such as an edit, a test run and a commit |
 | Other tools | Reading, searching, editing and all other commands |
@@ -33,7 +34,7 @@ Every millisecond of an attempt belongs to exactly one group.
 | Idle | Nothing known was running |
 | Unknown | The evidence is missing |
 
-If several things run at once, the time goes to the group that comes first in this table. Together the groups add up to the `duration_ms` of the attempt.
+If several things run at once, the time goes to the group that comes first in this table. Together the groups add up to the `duration_ms` of the attempt. Shares leave out paused time, so a sleeping laptop never looks like testing.
 
 The closest thing to actual work is the time for other tools and the model. It includes thinking about a failed test, because nothing tells that apart from thinking about the change.
 
@@ -71,7 +72,7 @@ Checks took 180 seconds, the model 145 and other tools 15. That is 53% of the ti
 
 ## Where the evidence comes from
 
-1. **The coordinator sees most of it.** It relays every model call. A reply names the commands that the model wants to run, and the next request carries their results. The time in between was spent on this computer. The coordinator can also read CPU time and peak memory from the control group of the worker. Call these values `observed`.
+1. **The coordinator sees most of it.** It relays every model call. A reply names the commands that the model wants to run, and the next request carries their results. The time in between was spent on this computer. The coordinator also notices pauses, and it can read CPU time and peak memory from the control group of the worker. Call these values `observed`.
 2. **The harness fills in details.** Its events can say when each command started, when it ended and with which status. This matters if one reply asks for several commands, or if a command goes on in the background. A worker can claim anything, so call these values `reported`. They have to fit between the observed start and end of the attempt.
 3. **Rules sort the commands.** They are data with a version. The plan locks them, and they are the same for every arm. The report shows how much time no rule recognized.
 
@@ -117,7 +118,7 @@ A later experiment could give the worker a local stand-in for CI. The worker han
 
 ## Done when
 
-1. A scripted worker with a known timeline gives the totals that were written down by hand. This includes overlapping commands, a check cut off by the deadline, no events at all and a lost coordinator.
+1. A scripted worker with a known timeline gives the totals that were written down by hand. This includes overlapping commands, a pause during a check, a check cut off by the deadline, no events at all and a lost coordinator.
 2. A second implementation outside Rust derives the same numbers.
 3. The groups add up to the recorded duration of every attempt.
 4. Invented or missing reports change no observed value and no grade.

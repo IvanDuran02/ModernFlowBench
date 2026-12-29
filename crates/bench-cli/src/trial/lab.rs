@@ -446,8 +446,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         received: Vec::new(),
         deadline: boot_ms() + 30_000,
         cancel: &cancel,
-        looked: boot_ms().into(),
-        absent: false.into(),
+        watch: Watch::new(boot_ms()),
     };
     let task = wire::task(session, None, "prompt").unwrap();
     assert_eq!(talk.run(&task, None), Ok("done".into()));

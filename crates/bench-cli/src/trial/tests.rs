@@ -934,6 +934,21 @@ fn a_pause_is_not_held_against_a_worker() {
 /// Only a process of its own can stand still without disturbing others. It does
 /// so while the provider is busy, which takes no time in this test.
 #[test]
+fn no_moment_is_missing_next_to_a_provider() {
+    for takes in [0, 200] {
+        // This happened just before the provider was asked.
+        let watch = Watch::new(boot_ms() - ABSENT_MS);
+        watch.during(|| sleep(Duration::from_millis(takes)));
+        watch.look();
+        assert!(watch.absent.into_inner(), "{takes}");
+        let watch = Watch::new(boot_ms());
+        watch.during(|| sleep(Duration::from_millis(takes)));
+        watch.look();
+        assert!(!watch.absent.into_inner(), "{takes}");
+    }
+}
+
+#[test]
 fn a_pause_is_not_the_time_of_a_provider() {
     const CHILD: &str = "MFB_TEST_PAUSE";
     if std::env::var_os(CHILD).is_none() {

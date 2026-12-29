@@ -28,7 +28,7 @@ use std::{
     os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread::Builder,
@@ -412,11 +412,10 @@ impl<'p> Runner<'p> {
             received: Vec::new(),
             deadline,
             cancel,
-            looked: began.into(),
-            absent: false.into(),
+            watch: Watch::new(began),
         };
         let ended = talk.run(&task, inference);
-        let absent = talk.absent.get();
+        let absent = talk.watch.absent.into_inner();
         self.point("answered")?;
         // A worker can close the conversation and go on.
         let left_early = matches!(ended, Err((End::Exited, _))) && !room.ended();
@@ -563,31 +562,48 @@ fn clean(plan: &Locked, worker: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Do something that may take its time. Also returns whether this process stood
-/// still for a while meanwhile, because it was paused or the computer slept.
-fn watched<T>(work: impl FnOnce() -> T) -> (T, bool) {
-    std::thread::scope(|scope| {
-        // The other end is gone as soon as the work ends, in any way.
-        let (working, ended) = mpsc::channel::<()>();
-        let mut looked = boot_ms();
-        let watcher = Builder::new().spawn_scoped(scope, move || {
-            let mut absent = false;
-            loop {
-                let more = ended.recv_timeout(sandbox::TICK) == Err(RecvTimeoutError::Timeout);
-                let now = boot_ms();
-                absent |= now - looked >= ABSENT_MS;
-                looked = now;
-                if !more {
-                    return absent;
+/// Notices when nobody looked after a worker for so long that it may have lost
+/// time, because this process was paused, busy or the computer slept.
+struct Watch {
+    looked: AtomicI64,
+    absent: AtomicBool,
+}
+
+impl Watch {
+    fn new(now: i64) -> Self {
+        let absent = AtomicBool::new(false);
+        Self {
+            looked: now.into(),
+            absent,
+        }
+    }
+
+    /// Returns the time. No moment may be missing between two looks.
+    fn look(&self) -> i64 {
+        let now = boot_ms();
+        if now - self.looked.swap(now, Ordering::Relaxed) >= ABSENT_MS {
+            self.absent.store(true, Ordering::Relaxed);
+        }
+        now
+    }
+
+    /// Do something that may take its time. Only a process that stands still
+    /// counts as absent meanwhile.
+    fn during<T>(&self, work: impl FnOnce() -> T) -> T {
+        std::thread::scope(|scope| {
+            // The other end is gone as soon as the work ends, in any way.
+            let (working, ended) = mpsc::channel::<()>();
+            // If this does not start, all of the time counts.
+            let _ = Builder::new().spawn_scoped(scope, move || {
+                while ended.recv_timeout(sandbox::TICK) == Err(RecvTimeoutError::Timeout) {
+                    self.look();
                 }
-            }
-        });
-        let result = work();
-        drop(working);
-        // Without a watcher nobody knows.
-        let absent = watcher.ok().and_then(|watcher| watcher.join().ok());
-        (result, absent.unwrap_or(true))
-    })
+            });
+            let result = work();
+            drop(working);
+            result
+        })
+    }
 }
 
 /// Name of the service for one attempt. After a crash it leads to whatever
@@ -618,10 +634,7 @@ struct Talk<'a> {
     received: Vec<u8>,
     deadline: i64,
     cancel: &'a AtomicBool,
-    /// When this last looked after the worker.
-    looked: std::cell::Cell<i64>,
-    /// Whether it once did not for so long that the worker may have lost time.
-    absent: std::cell::Cell<bool>,
+    watch: Watch,
 }
 
 type Ended<T> = std::result::Result<T, (End, String)>;
@@ -633,7 +646,18 @@ fn marked(what: &str) -> (End, String) {
 
 impl Talk<'_> {
     /// Returns the answer of the worker, or why there is none.
-    fn run(&mut self, task: &[u8], mut inference: Option<&mut Inference<'_>>) -> Ended<String> {
+    fn run(&mut self, task: &[u8], inference: Option<&mut Inference<'_>>) -> Ended<String> {
+        let ended = self.converse(task, inference);
+        // It can also end right after a pause.
+        self.watch.look();
+        ended
+    }
+
+    fn converse(
+        &mut self,
+        task: &[u8],
+        mut inference: Option<&mut Inference<'_>>,
+    ) -> Ended<String> {
         // The first line starts the worker.
         self.send(b"\n")?;
         self.send(task)?;
@@ -684,9 +708,7 @@ impl Talk<'_> {
             request_cap: to.request_cap,
         };
         // Only the provider may take its time.
-        let ((simulated, text), absent) = watched(|| (to.script)(input));
-        self.looked.set(boot_ms());
-        self.absent.set(self.absent.get() || absent);
+        let (simulated, text) = self.watch.during(|| (to.script)(input));
         // That can take time. Nothing is sent once the trial has to end.
         self.valid()?;
         // If this coordinator is lost, its successor still knows the request.
@@ -722,10 +744,7 @@ impl Talk<'_> {
 
     /// Fails as soon as this attempt has to end.
     fn valid(&self) -> Ended<()> {
-        let now = boot_ms();
-        if now - self.looked.replace(now) >= ABSENT_MS {
-            self.absent.set(true);
-        }
+        let now = self.watch.look();
         if self.cancel.load(Ordering::Relaxed) {
             return Err((End::Cancelled, "cancelled".into()));
         }

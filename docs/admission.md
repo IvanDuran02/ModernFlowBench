@@ -142,7 +142,7 @@ The opt-in labs require a disposable Linux user session, cgroup v2 with peak cou
 
 ```sh
 cargo test --locked -p modernflowbench --lib admission:: -- --include-ignored --test-threads=1 --nocapture
-cargo test --locked -p modernflowbench --lib trial::lab -- --ignored --test-threads=1 --nocapture
+cargo test --release --locked -p modernflowbench --lib trial::lab -- --ignored --test-threads=1 --nocapture
 cargo test --locked --release -p modernflowbench --lib admission::worker::tests::concurrent_scopes -- --ignored --exact --nocapture
 ```
 

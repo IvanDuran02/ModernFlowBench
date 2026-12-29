@@ -1947,13 +1947,14 @@ fn file_links_have_a_kind_and_must_end_at_selected_files() {
         tree(File::link("./AGENTS.md")).unwrap().digest()
     );
     assert_eq!(Patch::between(&base, &linked).apply(&base).unwrap(), linked);
-    for target in [
-        "CLAUDE.md",
-        "../outside",
-        "/absolute",
-        "missing",
-        "target/debug/tool",
-    ] {
+    assert_eq!(
+        tree(File::link("missing")).err(),
+        Some(Refusal::Link(
+            "CLAUDE.md".into(),
+            "Select the missing link target or remove the link before building a suite.",
+        ))
+    );
+    for target in ["CLAUDE.md", "../outside", "/absolute", "target/debug/tool"] {
         assert!(
             matches!(tree(File::link(target)), Err(Refusal::Link(..))),
             "{target}"

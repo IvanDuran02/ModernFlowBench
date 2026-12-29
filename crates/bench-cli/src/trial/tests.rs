@@ -2254,7 +2254,7 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
         (proposed.lock(&digest).unwrap(), fixture.tree().unwrap())
     };
     let plain = prepare(&fixture);
-    fixture.0["links"] = json!({"CLAUDE.md":"AGENTS.md", "rates":"src/rates.def"});
+    fixture.0["links"] = json!({"CLAUDE.md":"AGENTS.md", "price":"rates", "rates":"src/rates.def"});
     fixture.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
     let linked = prepare(&fixture);
     let solution = fixture.case("heavy", "solutions")["reference"]["src/rates.def"]["data"]
@@ -2271,6 +2271,8 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
         "replace with text",
         "dangling managed",
         "dangling source",
+        "source into managed",
+        "delete source target",
         "loop through instructions",
         "replace target with folder",
         "link to docs",
@@ -2313,10 +2315,16 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
                         unlink(&link);
                         symlink("missing", link).unwrap();
                     }
-                    "dangling source" => {
+                    "dangling source" | "source into managed" => {
                         unlink(&root.join("rates"));
-                        symlink("missing", root.join("rates")).unwrap();
+                        let dest = if change == "dangling source" {
+                            "missing"
+                        } else {
+                            "AGENTS.md"
+                        };
+                        symlink(dest, root.join("rates")).unwrap();
                     }
+                    "delete source target" => unlink(&root.join("src/rates.def")),
                     "loop through instructions" => {
                         unlink(&target);
                         symlink("CLAUDE.md", target).unwrap();
@@ -2341,13 +2349,27 @@ fn managed_link_edits_never_decide_the_grade_of_any_arm() {
             });
             let mut runner = fake.create(plan).unwrap();
             let mut arms = BTreeSet::new();
-            let invalid = change == "dangling source";
+            let invalid = matches!(
+                change,
+                "dangling source" | "source into managed" | "delete source target"
+            );
             for place in plan.schedule() {
                 let arm = &place.arm_id;
                 arms.insert(arm.as_str());
                 let trial = run_next(&mut runner).unwrap();
                 if invalid {
                     assert_eq!(trial.report().end, End::Unusable, "{arm}");
+                    let path = if change == "source into managed" {
+                        "rates"
+                    } else {
+                        "price"
+                    };
+                    let reason = Refusal::Link(path.into(), "A source link is missing its target.");
+                    assert_eq!(
+                        trial.report().detail,
+                        Some(format!("{reason:?}")),
+                        "{arm} {change}"
+                    );
                     continue;
                 }
                 assert_eq!(

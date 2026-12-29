@@ -354,6 +354,7 @@ impl Locked {
             }
         }
         let kept = patch.without(&managed);
+        const MISSING_TARGET: &str = "A source link is missing its target.";
         // Only a changed source link can introduce a step into managed
         // context. Check it before restoring context from the full project.
         // Applying the remaining edit below checks every complete chain.
@@ -370,15 +371,12 @@ impl Locked {
             let dest = links::destination(path, text)
                 .map_err(|reason| Refusal::Link(path.into(), reason))?;
             if self.is_managed(&dest) {
-                return Err(Refusal::Link(
-                    path.into(),
-                    "A source link is missing its target.",
-                ));
+                return Err(Refusal::Link(path.into(), MISSING_TARGET));
             }
         }
         Ok(Edit {
             protected: among(guarded),
-            result: kept.apply(&suite.env.tree)?,
+            result: Tree::checked(kept.apply_files(&suite.env.tree), MISSING_TARGET)?,
             managed,
             patch,
         })

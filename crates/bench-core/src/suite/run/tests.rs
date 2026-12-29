@@ -1145,6 +1145,8 @@ fn source_links_must_belong_to_the_arm_and_managed_links_are_evidence() {
         files.remove("AGENTS.md");
         let stopped = |files: &_| run.record_files(&plan, report(n), Some(files));
         assert_eq!(stopped(&files).err(), missing);
+        files.insert("rates".into(), File::link("private-missing-target"));
+        assert_eq!(stopped(&files).err(), missing);
 
         let mut files = start.files().clone();
         // The same text is evidence on a managed path, never a source link.

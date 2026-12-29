@@ -1,0 +1,1066 @@
+use super::*;
+
+fn plan() -> Subscription {
+    let scope = terms().scope;
+    Subscription {
+        principal: scope.principal,
+        plan: scope.plan,
+        data: scope.data,
+        purpose: scope.purpose,
+        route: Route {
+            billing: Billing::Subscription,
+            ..scope.route
+        },
+        calls_per_attempt: 2,
+        plan_calls: 4,
+        timeout_seconds: 10,
+    }
+}
+
+fn window(plan: Subscription, number: u8) -> Session {
+    Session {
+        route: plan.route,
+        window: id(number),
+        expires_boot_ms: 1_000_000,
+        proof: None,
+        guaranteed_through_ms: 0,
+    }
+}
+
+fn at(b: &Broker, now: i64) {
+    b.state().unwrap().time = Some(now);
+}
+
+fn start_plan(p: Subscription) -> (Scratch, Broker, Lease) {
+    let dir = Scratch::new();
+    let b = Broker::create(&dir.0, id(0)).unwrap();
+    at(&b, 100);
+    b.sign_in(window(p, 10)).unwrap();
+    b.approve_subscription(p, true, true).unwrap();
+    let lease = b.reserve_subscription(p, id(11)).unwrap();
+    (dir, b, lease)
+}
+
+fn call(lease: &Lease, n: u8) -> Request {
+    request(lease.terms(), n, 1)
+}
+
+fn rate(at: Option<i64>) -> Simulated {
+    Simulated::Refused(Refusal::Rate {
+        retry_at_boot_ms: at,
+    })
+}
+
+fn empty(reset_boot_ms: Option<i64>) -> Simulated {
+    Simulated::Refused(Refusal::Allowance { reset_boot_ms })
+}
+
+#[test]
+fn approval_needs_both_grants_and_an_exact_subscription() {
+    let p = plan();
+    let dir = Scratch::new();
+    let b = Broker::create(&dir.0, id(0)).unwrap();
+    at(&b, 100);
+    assert_eq!(b.approve_subscription(p, true, true), Err(Error::Denied));
+    b.sign_in(window(p, 10)).unwrap();
+    for (disclose, consume) in [(false, true), (true, false)] {
+        assert_eq!(
+            b.approve_subscription(p, disclose, consume),
+            Err(Error::Denied)
+        );
+        assert_eq!(b.reserve_subscription(p, id(1)).err(), Some(Error::Denied));
+    }
+    for bad in [
+        Subscription {
+            calls_per_attempt: 0,
+            ..p
+        },
+        Subscription { plan_calls: 1, ..p },
+        Subscription {
+            calls_per_attempt: 10_001,
+            plan_calls: 10_001,
+            ..p
+        },
+        Subscription {
+            timeout_seconds: 0,
+            ..p
+        },
+        Subscription {
+            timeout_seconds: 86_341,
+            ..p
+        },
+        Subscription {
+            route: terms().scope.route,
+            ..p
+        },
+    ] {
+        assert_eq!(
+            b.approve_subscription(bad, true, true),
+            Err(Error::Unenforceable)
+        );
+    }
+    b.approve_subscription(p, true, true).unwrap();
+    for change in [
+        Subscription {
+            principal: id(33),
+            ..p
+        },
+        Subscription { data: id(33), ..p },
+        Subscription {
+            purpose: Purpose::Authoring,
+            ..p
+        },
+        Subscription { plan_calls: 5, ..p },
+        Subscription {
+            calls_per_attempt: 1,
+            ..p
+        },
+        Subscription {
+            timeout_seconds: 11,
+            ..p
+        },
+        Subscription {
+            route: Route {
+                destination: id(33),
+                ..p.route
+            },
+            ..p
+        },
+    ] {
+        assert_eq!(
+            b.reserve_subscription(change, id(11)).err(),
+            Some(Error::Denied)
+        );
+        assert_eq!(
+            b.approve_subscription(change, true, true),
+            Err(Error::Denied)
+        );
+    }
+    let lease = b.reserve_subscription(p, id(11)).unwrap();
+    assert_eq!(b.validate_new_lease(&lease, 1, 400), Err(Error::Denied));
+    assert_eq!(
+        b.reserve_subscription(p, id(11)).err(),
+        Some(Error::Duplicate)
+    );
+    for bound in [0, 2] {
+        assert_eq!(
+            b.infer(&lease, request(lease.terms(), 1, bound), LOST),
+            Err(Error::Unenforceable)
+        );
+    }
+    assert_eq!(b.calls(), Ok(0));
+}
+
+#[test]
+fn subscription_expiry_drift_and_per_use_evidence_stop_dispatch() {
+    let p = plan();
+    let (_dir, b, lease) = start_plan(p);
+    let req = call(&lease, 1);
+    let auth = window(p, 10);
+    b.refresh(Session {
+        expires_boot_ms: 100,
+        ..auth
+    })
+    .unwrap();
+    assert_eq!(b.infer(&lease, req, LOST), Err(Error::Expired));
+    assert_eq!(
+        b.reserve_subscription(p, id(55)).err(),
+        Some(Error::Expired)
+    );
+    b.refresh(Session {
+        proof: session(terms()).proof,
+        ..auth
+    })
+    .unwrap();
+    assert_eq!(b.infer(&lease, req, LOST), Err(Error::Unenforceable));
+    assert_eq!(
+        b.end_window(p.route, id(10), None),
+        Err(Error::Unenforceable)
+    );
+    assert_eq!(
+        b.reserve_subscription(p, id(55)).err(),
+        Some(Error::Unenforceable)
+    );
+    b.refresh(auth).unwrap();
+    let changed = Subscription {
+        route: Route {
+            account: id(99),
+            ..p.route
+        },
+        ..p
+    };
+    assert_eq!(b.refresh(window(changed, 12)), Err(Error::Denied));
+    b.sign_in(window(changed, 12)).unwrap();
+    assert_eq!(b.infer(&lease, req, LOST), Err(Error::Revoked));
+    assert_eq!(b.reserve_subscription(p, id(13)).err(), Some(Error::Denied));
+    assert_eq!(
+        b.reserve_subscription(changed, id(13)).err(),
+        Some(Error::Denied)
+    );
+    assert_eq!(
+        b.approve_subscription(changed, true, true),
+        Err(Error::Denied)
+    );
+    b.approve_subscription(
+        Subscription {
+            plan: id(44),
+            ..changed
+        },
+        true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(b.calls(), Ok(0));
+}
+
+#[test]
+fn approval_survives_reset_but_plan_usage_and_old_leases_do_not_reset() {
+    let p = plan();
+    let (dir, b, lease) = start_plan(p);
+    let first = call(&lease, 1);
+    assert_eq!(
+        b.infer(&lease, first, demand(1, 300)),
+        Ok(Charge::Included(300))
+    );
+    let refused = call(&lease, 2);
+    assert_eq!(
+        b.infer(&lease, refused, empty(Some(500))),
+        Err(Error::Allowance(Some(500)))
+    );
+    assert_eq!(
+        b.entry(refused.operation()).unwrap().status,
+        Status::Refused
+    );
+    at(&b, 600);
+    assert_eq!(
+        b.infer(&lease, call(&lease, 3), LOST),
+        Err(Error::Allowance(Some(500)))
+    );
+    assert_eq!(
+        b.reserve_subscription(p, id(12)).err(),
+        Some(Error::Allowance(Some(500)))
+    );
+    assert_eq!(b.calls(), Ok(2));
+    b.sign_out().unwrap();
+    b.sign_in(window(p, 12)).unwrap();
+    assert_eq!(b.infer(&lease, call(&lease, 4), LOST), Err(Error::Revoked));
+    let next = b.reserve_subscription(p, id(13)).unwrap();
+    assert_eq!(next.window(), id(12));
+    assert_eq!(
+        b.infer(&next, call(&next, 1), demand(2, 0)),
+        Ok(Charge::Included(0))
+    );
+    drop(b);
+
+    let b = Broker::resume(&dir.0, id(0)).unwrap();
+    at(&b, 800);
+    assert_eq!(b.reserve_subscription(p, id(14)).err(), Some(Error::Denied));
+    b.sign_in(window(p, 10)).unwrap();
+    assert_eq!(
+        b.reserve_subscription(p, id(14)).err(),
+        Some(Error::Allowance(Some(500)))
+    );
+    b.sign_out().unwrap();
+    b.sign_in(window(p, 14)).unwrap();
+    let last = b.reserve_subscription(p, id(14)).unwrap();
+    assert_eq!(
+        b.infer(&last, call(&last, 1), demand(3, 0)),
+        Ok(Charge::Included(0))
+    );
+    b.revoke(&last).unwrap();
+    // Three accepted calls (including two with zero reported usage). One
+    // slot remains, too little to reserve the full next two-call attempt.
+    assert_eq!(
+        b.reserve_subscription(p, id(15)).err(),
+        Some(Error::Exhausted)
+    );
+    assert_eq!(b.calls(), Ok(1));
+    let entry = b.entry(first.operation()).unwrap();
+    assert_eq!(entry.reserved_units, 1);
+    assert_eq!(entry.status, Status::Settled(Charge::Included(300)));
+    assert_eq!(entry.cost_usd_micros(), None);
+    assert_eq!(
+        b.entry(refused.operation()).unwrap().status,
+        Status::Refused
+    );
+}
+
+#[test]
+fn proven_refusals_do_not_use_calls_but_have_a_fixed_ceiling() {
+    let p = Subscription {
+        calls_per_attempt: 1,
+        ..plan()
+    };
+    let (_dir, b, lease) = start_plan(p);
+    for (n, hint, expected) in [
+        (1, None, 1100),
+        (2, Some(1100), 3100),
+        (3, Some(7200), 7200),
+    ] {
+        let req = call(&lease, n);
+        assert_eq!(
+            b.infer(&lease, req, rate(hint)),
+            Err(Error::Throttled(expected))
+        );
+        assert_eq!(b.entry(req.operation()).unwrap().status, Status::Refused);
+        at(&b, expected - 1);
+        assert_eq!(
+            b.infer(&lease, call(&lease, n + 1), LOST),
+            Err(Error::Throttled(expected))
+        );
+        assert_eq!(
+            b.reserve_subscription(p, id(13)).err(),
+            Some(Error::Throttled(expected))
+        );
+        at(&b, expected);
+        assert_eq!(b.infer(&lease, req, LOST), Err(Error::Duplicate));
+    }
+    // Each input is new. Dropping a refused request does not reset the count.
+    let peer = Subscription {
+        plan: id(65),
+        plan_calls: 7,
+        ..p
+    };
+    b.approve_subscription(peer, true, true).unwrap();
+    assert_eq!(
+        b.infer(&lease, call(&lease, 4), rate(Some(9000))),
+        Err(Error::RateLimit)
+    );
+    assert_eq!(
+        b.infer(&lease, call(&lease, 5), LOST),
+        Err(Error::RateLimit)
+    );
+    assert_eq!(
+        b.reserve_subscription(peer, id(15)).err(),
+        Some(Error::Throttled(9000))
+    );
+    at(&b, 9000);
+    let other = b.reserve_subscription(peer, id(15)).unwrap();
+    assert_eq!(
+        b.infer(&other, call(&other, 1), demand(8, 0)),
+        Ok(Charge::Included(0))
+    );
+    assert_eq!(
+        b.reserve_subscription(p, id(16)).err(),
+        Some(Error::RateLimit)
+    );
+    assert_eq!(b.calls(), Ok(5));
+    b.sign_out().unwrap();
+    b.sign_in(window(p, 12)).unwrap();
+    b.reserve_subscription(p, id(16)).unwrap();
+}
+
+#[test]
+fn each_accepted_answer_starts_a_fresh_streak() {
+    let p = Subscription {
+        calls_per_attempt: 4,
+        ..plan()
+    };
+    let (_dir, b, lease) = start_plan(p);
+    for n in 1..=4 {
+        let until = 100 + i64::from(n) * 1000;
+        assert_eq!(
+            b.infer(&lease, call(&lease, 2 * n - 1), rate(None)),
+            Err(Error::Throttled(until))
+        );
+        at(&b, until);
+        assert_eq!(
+            b.infer(&lease, call(&lease, 2 * n), demand(n, 0)),
+            Ok(Charge::Included(0))
+        );
+    }
+    assert_eq!(
+        b.infer(&lease, call(&lease, 9), LOST),
+        Err(Error::Exhausted)
+    );
+    assert_eq!(b.calls(), Ok(8));
+}
+
+#[test]
+fn refusals_are_counted_per_attempt_even_on_the_same_plan() {
+    let p = plan();
+    let (_dir, b, first) = start_plan(p);
+    let other = b.reserve_subscription(p, id(33)).unwrap();
+    for (n, until) in [(1, 1100), (2, 3100), (3, 7100)] {
+        assert_eq!(
+            b.infer(&first, call(&first, n), rate(None)),
+            Err(Error::Throttled(until))
+        );
+        at(&b, until);
+    }
+    assert_eq!(
+        b.infer(&other, call(&other, 1), rate(None)),
+        Err(Error::Throttled(8100))
+    );
+    at(&b, 8100);
+    assert_eq!(
+        b.infer(&other, call(&other, 2), demand(2, 1)),
+        Ok(Charge::Included(1))
+    );
+    assert_eq!(
+        b.infer(&first, call(&first, 4), rate(None)),
+        Err(Error::RateLimit)
+    );
+}
+
+#[test]
+fn only_a_confirmed_refusal_returns_the_call_slot() {
+    let p = Subscription {
+        calls_per_attempt: 1,
+        plan_calls: 1,
+        ..plan()
+    };
+    let (_dir, b, lease) = start_plan(p);
+    assert_eq!(
+        b.infer(&lease, call(&lease, 1), rate(Some(0))),
+        Err(Error::Throttled(1100))
+    );
+    at(&b, 1100);
+    assert_eq!(
+        b.infer(&lease, call(&lease, 2), demand(1, 0)),
+        Ok(Charge::Included(0))
+    );
+    assert_eq!(
+        b.infer(&lease, call(&lease, 3), LOST),
+        Err(Error::Exhausted)
+    );
+    assert_eq!(b.calls(), Ok(2));
+    b.revoke(&lease).unwrap();
+    assert_eq!(
+        b.reserve_subscription(p, id(12)).err(),
+        Some(Error::Exhausted)
+    );
+}
+
+#[test]
+fn retry_at_or_after_the_deadline_stops_the_plan() {
+    for retry in [10_100, 10_101, i64::MAX] {
+        let p = plan();
+        let (_dir, b, lease) = start_plan(p);
+        assert_eq!(
+            b.infer(&lease, call(&lease, 1), rate(Some(retry))),
+            Err(Error::RateLimit)
+        );
+        assert_eq!(
+            b.reserve_subscription(p, id(13)).err(),
+            Some(Error::RateLimit)
+        );
+        assert_eq!(b.calls(), Ok(1));
+    }
+    let (_dir, b, lease) = start_plan(plan());
+    at(&b, 10_100);
+    assert_eq!(b.infer(&lease, call(&lease, 1), LOST), Err(Error::Expired));
+    assert_eq!(b.calls(), Ok(0));
+}
+
+#[test]
+fn an_account_stop_precedes_launch_but_preserves_an_accepted_answer() {
+    let p = plan();
+    let (_dir, b, lease) = start_plan(p);
+    let peer = Subscription { plan: id(56), ..p };
+    b.approve_subscription(peer, true, true).unwrap();
+    assert_eq!(b.end_window(p.route, id(33), None), Err(Error::Denied));
+    assert_eq!(
+        b.end_window(terms().scope.route, id(10), None),
+        Err(Error::Denied)
+    );
+    let result = concurrent::while_pending(
+        &b,
+        || b.infer(&lease, call(&lease, 1), demand(1, 21)),
+        || {
+            b.end_window(p.route, id(10), None).unwrap();
+            assert_eq!(
+                b.reserve_subscription(peer, id(44)).err(),
+                Some(Error::Allowance(None))
+            );
+        },
+    );
+    assert_eq!(result, Ok(Charge::Included(21)));
+    assert_eq!(b.validate_lease(&lease), Err(Error::Allowance(None)));
+    assert_eq!(
+        b.infer(&lease, call(&lease, 2), LOST),
+        Err(Error::Allowance(None))
+    );
+    b.sign_out().unwrap();
+    b.sign_in(window(p, 42)).unwrap();
+    b.end_window(p.route, id(42), None).unwrap();
+    assert_eq!(
+        b.reserve_subscription(p, id(13)).err(),
+        Some(Error::Allowance(None))
+    );
+    assert_eq!(b.calls(), Ok(1));
+}
+
+#[test]
+fn an_unknown_result_holds_its_claim_across_a_reset_and_a_dispute_stops_the_plan() {
+    let p = Subscription {
+        plan_calls: 2,
+        ..plan()
+    };
+    let (dir, b, lease) = start_plan(p);
+    let req = call(&lease, 1);
+    let uncertain = Simulated::Throttled {
+        retry_at_boot_ms: 200,
+    };
+    assert_eq!(b.infer(&lease, req, uncertain), Err(Error::Uncertain));
+    assert_eq!(b.entry(req.operation()).unwrap().status, Status::Uncertain);
+    at(&b, 300);
+    assert_eq!(b.infer(&lease, req, LOST), Err(Error::Duplicate));
+    assert_eq!(
+        b.infer(&lease, call(&lease, 2), LOST),
+        Err(Error::Uncertain)
+    );
+    assert_eq!(b.calls(), Ok(1));
+    drop(b);
+    let b = Broker::resume(&dir.0, id(0)).unwrap();
+    at(&b, 400);
+    b.sign_in(window(p, 14)).unwrap();
+    assert_eq!(
+        b.reserve_subscription(p, id(33)).err(),
+        Some(Error::Exhausted)
+    );
+    assert_eq!(
+        b.reconcile(evidence(req, 55, Charge::Billed(20))),
+        Err(Error::Quarantined)
+    );
+    assert_eq!(
+        b.reserve_subscription(p, id(33)).err(),
+        Some(Error::Quarantined)
+    );
+    assert_eq!(
+        b.dispute(req.operation(), 0).unwrap().unwrap().observations,
+        [Charge::Billed(20)]
+    );
+    assert_eq!(b.calls(), Ok(0));
+}
+
+#[test]
+fn withdrawal_fences_every_lease_but_never_discards_a_late_receipt() {
+    let p = plan();
+    let (dir, b, lease) = start_plan(p);
+    let other = b.reserve_subscription(p, id(21)).unwrap();
+    let peer = Subscription {
+        plan: id(42),
+        plan_calls: 6,
+        ..p
+    };
+    b.approve_subscription(peer, true, true).unwrap();
+    let active = b.reserve_subscription(peer, id(23)).unwrap();
+    let req = call(&lease, 1);
+    let result = concurrent::while_pending(
+        &b,
+        || b.infer(&lease, req, demand(8, 42)),
+        || {
+            b.withdraw_subscription(p.plan).unwrap();
+            // Both leases are fenced. Only the unresolved one still holds
+            // its account and plan claims. A peer keeps both permissions.
+            for (l, revoked, held) in [(&lease, true, 2), (&other, true, 0), (&active, false, 2)] {
+                let state: (bool, i64) = b
+                    .state()
+                    .unwrap()
+                    .store
+                    .db
+                    .query_row(
+                        "SELECT revoked,(SELECT count(*) FROM claim WHERE lease_id=id
+                     AND release_proof IS NULL) FROM lease WHERE id=?",
+                        [l.id.hex()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(state, (revoked, held));
+            }
+            assert_eq!(
+                b.infer(&active, call(&active, 1), demand(3, 1)),
+                Ok(Charge::Included(1))
+            );
+            assert_eq!(b.infer(&other, call(&other, 2), LOST), Err(Error::Revoked));
+            assert_eq!(
+                b.reserve_subscription(p, id(22)).err(),
+                Some(Error::Revoked)
+            );
+        },
+    );
+    assert_eq!(result, Err(Error::Revoked));
+    assert_eq!(
+        b.entry(req.operation()).unwrap().status,
+        Status::Settled(Charge::Included(42))
+    );
+    drop(b);
+    let b = Broker::resume(&dir.0, id(0)).unwrap();
+    at(&b, 600);
+    b.sign_in(window(p, 12)).unwrap();
+    assert_eq!(b.approve_subscription(p, true, true), Err(Error::Revoked));
+    assert_eq!(
+        b.reserve_subscription(p, id(41)).err(),
+        Some(Error::Revoked)
+    );
+}
+
+fn v2_ledger() -> Scratch {
+    let dir = Scratch::new();
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.file())
+        .unwrap();
+    let db = rusqlite::Connection::open(dir.file()).unwrap();
+    db.execute_batch(storage::V1).unwrap();
+    db.execute_batch(include_str!("../v2.sql")).unwrap();
+    db.execute("INSERT INTO coordinator VALUES (1,?,1,NULL)", [id(0).hex()])
+        .unwrap();
+    dir
+}
+
+#[test]
+fn reject_schema_drift_in_v2_ledgers() {
+    for sql in [
+        "DROP TRIGGER fence_lease",
+        "CREATE TABLE refusal(operation TEXT PRIMARY KEY REFERENCES dispatch(operation)) STRICT",
+        "PRAGMA user_version=3",
+    ] {
+        let dir = v2_ledger();
+        rusqlite::Connection::open(dir.file())
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+        assert!(
+            matches!(Broker::resume(&dir.0, id(0)), Err(Error::Version)),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn old_ledgers_reopen_without_granting_the_new_route() {
+    let dir = v2_ledger();
+    let b = Broker::resume(&dir.0, id(0)).unwrap();
+    let t = terms();
+    login(&b, t);
+    let lease = reserve(&b, t).unwrap();
+    let req = request(t, 1, 5);
+    assert_eq!(b.infer(&lease, req, rate(None)), Err(Error::Denied));
+    assert_eq!(b.infer(&lease, req, demand(15, 16)), Ok(Charge::Billed(5)));
+    drop(b);
+    let b = Broker::resume(&dir.0, id(0)).unwrap();
+    let p = plan();
+    at(&b, 100);
+    b.sign_in(window(p, 11)).unwrap();
+    assert_eq!(b.approve_subscription(p, true, true), Err(Error::Version));
+    assert_eq!(
+        b.reserve_subscription(p, id(11)).err(),
+        Some(Error::Version)
+    );
+    assert_eq!(b.end_window(p.route, id(11), None), Err(Error::Version));
+    assert_eq!(b.withdraw_subscription(p.plan), Err(Error::Version));
+    assert_eq!(b.entry(req.operation()).unwrap().cost_usd_micros(), Some(5));
+}
+
+#[test]
+fn a_peer_pause_past_the_deadline_stops_without_a_new_dispatch() {
+    let p = plan();
+    let (_dir, b, lease) = start_plan(p);
+    let peer = Subscription {
+        plan: id(22),
+        timeout_seconds: 1,
+        ..p
+    };
+    b.approve_subscription(peer, true, true).unwrap();
+    let short = b.reserve_subscription(peer, id(12)).unwrap();
+    assert_eq!(
+        b.infer(&lease, call(&lease, 1), rate(Some(1200))),
+        Err(Error::Throttled(1200))
+    );
+    let unsent = call(&short, 1);
+    assert_eq!(b.infer(&short, unsent, LOST), Err(Error::RateLimit));
+    assert_eq!(b.entry(unsent.operation()), Err(Error::Denied));
+    at(&b, 1200);
+    assert_eq!(
+        b.reserve_subscription(peer, id(13)).err(),
+        Some(Error::RateLimit)
+    );
+    assert_eq!(
+        b.infer(&lease, call(&lease, 2), demand(8, 1)),
+        Ok(Charge::Included(1))
+    );
+    assert_eq!(b.calls(), Ok(2));
+}
+
+#[test]
+fn a_late_rate_limit_cannot_replace_an_exhaustion_notice() {
+    let p = plan();
+    let (_dir, b, lease) = start_plan(p);
+    let req = call(&lease, 1);
+    let result = concurrent::while_pending(
+        &b,
+        || b.infer(&lease, req, rate(None)),
+        || b.end_window(p.route, id(10), Some(56_000)).unwrap(),
+    );
+    assert_eq!(result, Err(Error::Allowance(Some(56_000))));
+    assert_eq!(b.entry(req.operation()).unwrap().status, Status::Refused);
+    b.state().unwrap().store.boot = "next".into();
+    assert_eq!(
+        b.reserve_subscription(p, id(13)).err(),
+        Some(Error::Allowance(None))
+    );
+}
+
+#[test]
+fn a_confirmed_refusal_and_its_stop_commit_together() {
+    let p = plan();
+    let (dir, b, lease) = start_plan(p);
+    let req = call(&lease, 1);
+    let db = rusqlite::Connection::open(dir.file()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON window_stop
+        BEGIN SELECT RAISE(ABORT, 'full'); END;",
+    )
+    .unwrap();
+    assert_eq!(b.infer(&lease, req, empty(None)), Err(Error::Storage));
+    assert_eq!(b.entry(req.operation()).unwrap().status, Status::Uncertain);
+    assert_eq!(b.infer(&lease, req, LOST), Err(Error::Duplicate));
+    assert_eq!(
+        b.infer(&lease, call(&lease, 2), LOST),
+        Err(Error::Uncertain)
+    );
+    assert_eq!(b.calls(), Ok(1));
+}
+
+#[test]
+fn approval_refusal_and_window_evidence_cannot_be_rewritten() {
+    let p = plan();
+    let (_dir, b, lease) = start_plan(p);
+    // Check the retention trigger before a rate stop adds a foreign key
+    // that would independently prevent deletion of the grant.
+    {
+        let s = b.state().unwrap();
+        assert!(s.store.db.execute("DELETE FROM subscription", []).is_err());
+    }
+    assert_eq!(
+        b.infer(&lease, call(&lease, 1), rate(Some(10_100))),
+        Err(Error::RateLimit)
+    );
+    b.end_window(p.route, id(10), Some(50_000)).unwrap();
+    b.withdraw_subscription(p.plan).unwrap();
+    let s = b.state().unwrap();
+    for sql in [
+        "UPDATE subscription SET revoked=0",
+        "UPDATE subscription SET plan_digest=plan_digest",
+        "DELETE FROM refusal",
+        "UPDATE refusal SET operation=operation",
+        "DELETE FROM rate_stop",
+        "UPDATE rate_stop SET plan_digest=plan_digest",
+        "DELETE FROM window_stop",
+        "UPDATE window_stop SET reset_boot_ms=10",
+    ] {
+        assert!(s.store.db.execute(sql, []).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn a_revoked_attempt_cannot_act_on_a_late_refusal() {
+    let p = plan();
+    let (_dir, b, lease) = start_plan(p);
+    let req = call(&lease, 1);
+    let result = concurrent::while_pending(
+        &b,
+        || b.infer(&lease, req, rate(None)),
+        || b.revoke(&lease).unwrap(),
+    );
+    assert_eq!(result, Err(Error::Revoked));
+    assert_eq!(b.entry(req.operation()).unwrap().status, Status::Refused);
+    assert_eq!(
+        b.reserve_subscription(p, id(39)).err(),
+        Some(Error::Throttled(1100))
+    );
+}
+
+#[test]
+fn each_dispatch_rechecks_the_plan_grant() {
+    let p = plan();
+    let (_dir, b, lease) = start_plan(p);
+    // Model a withdrawn grant with an outstanding lease.
+    b.state()
+        .unwrap()
+        .store
+        .db
+        .execute("UPDATE subscription SET revoked=1", [])
+        .unwrap();
+    assert_eq!(b.infer(&lease, call(&lease, 1), LOST), Err(Error::Revoked));
+    assert_eq!(b.calls(), Ok(0));
+}
+
+#[test]
+fn a_retry_time_never_supplies_or_hides_a_provider_reset() {
+    let p = plan();
+    let (dir, b, lease) = start_plan(p);
+    let peer = Subscription {
+        plan: id(55),
+        timeout_seconds: 3600,
+        ..p
+    };
+    b.approve_subscription(peer, true, true).unwrap();
+    let long = b.reserve_subscription(peer, id(12)).unwrap();
+    at(&b, 9500);
+    assert_eq!(
+        b.infer(&lease, call(&lease, 1), rate(None)),
+        Err(Error::RateLimit)
+    );
+    assert_eq!(
+        b.infer(&long, call(&long, 1), LOST),
+        Err(Error::Throttled(10_500))
+    );
+    at(&b, 10_500);
+    assert_eq!(
+        b.infer(&long, call(&long, 1), demand(2, 3)),
+        Ok(Charge::Included(3))
+    );
+    b.end_window(p.route, id(10), None).unwrap();
+    assert_eq!(
+        b.reserve_subscription(p, id(13)).err(),
+        Some(Error::Allowance(None))
+    );
+    b.end_window(p.route, id(10), Some(18_000_000)).unwrap();
+    b.end_window(p.route, id(10), Some(19_000_000)).unwrap();
+    b.end_window(p.route, id(10), None).unwrap();
+    drop(b);
+    let b = Broker::resume(&dir.0, id(0)).unwrap();
+    at(&b, 3_600_000);
+    b.sign_in(Session {
+        expires_boot_ms: 20_000_000,
+        ..window(p, 10)
+    })
+    .unwrap();
+    for plan in [p, peer] {
+        assert_eq!(
+            b.reserve_subscription(plan, id(13)).err(),
+            Some(Error::Allowance(Some(18_000_000)))
+        );
+    }
+}
+
+#[test]
+fn a_pending_pause_survives_reboot_but_a_completed_wait_does_not() {
+    let p = plan();
+    for completed in [false, true] {
+        let (_dir, b, lease) = start_plan(p);
+        assert_eq!(
+            b.infer(&lease, call(&lease, 1), rate(None)),
+            Err(Error::Throttled(1100))
+        );
+        if completed {
+            at(&b, 1100);
+            assert_eq!(
+                b.infer(&lease, call(&lease, 2), demand(2, 0)),
+                Ok(Charge::Included(0))
+            );
+        }
+        b.sign_out().unwrap();
+        b.state().unwrap().store.boot = "next".into();
+        at(&b, 5000);
+        b.sign_in(window(p, 10)).unwrap();
+        assert_eq!(
+            b.reserve_subscription(p, id(32)).err(),
+            (!completed).then_some(Error::NewWindowRequired)
+        );
+    }
+}
+
+#[test]
+fn a_late_refusal_settles_even_if_the_attempt_expired() {
+    let p = plan();
+    for (response, stop) in [
+        (rate(None), Error::RateLimit),
+        (empty(None), Error::Allowance(None)),
+    ] {
+        let (_dir, b, lease) = start_plan(p);
+        let req = call(&lease, 1);
+        let result =
+            concurrent::while_pending(&b, || b.infer(&lease, req, response), || at(&b, 10_101));
+        assert_eq!(result, Err(Error::Expired));
+        assert_eq!(b.entry(req.operation()).unwrap().status, Status::Refused);
+        assert_eq!(b.reserve_subscription(p, id(19)).err(), Some(stop));
+    }
+}
+
+#[test]
+fn an_unproven_throttle_pauses_peers_without_retrying_the_unknown_call() {
+    let p = plan();
+    let (_dir, b, lease) = start_plan(p);
+    let peer = Subscription { plan: id(55), ..p };
+    b.approve_subscription(peer, true, true).unwrap();
+    let other = b.reserve_subscription(peer, id(12)).unwrap();
+    let short = Subscription {
+        plan: id(56),
+        timeout_seconds: 1,
+        ..p
+    };
+    b.approve_subscription(short, true, true).unwrap();
+    let brief = b.reserve_subscription(short, id(13)).unwrap();
+    let req = call(&lease, 1);
+    assert_eq!(
+        b.infer(
+            &lease,
+            req,
+            Simulated::Throttled {
+                retry_at_boot_ms: 1100
+            }
+        ),
+        Err(Error::Uncertain)
+    );
+    assert_eq!(
+        b.infer(&other, call(&other, 1), LOST),
+        Err(Error::Throttled(1100))
+    );
+    assert_eq!(
+        b.infer(&brief, call(&brief, 1), LOST),
+        Err(Error::RateLimit)
+    );
+    at(&b, 1100);
+    assert_eq!(
+        b.infer(&other, call(&other, 1), demand(7, 1)),
+        Ok(Charge::Included(1))
+    );
+    assert_eq!(b.infer(&lease, req, LOST), Err(Error::Duplicate));
+    assert_eq!(b.entry(req.operation()).unwrap().status, Status::Uncertain);
+    assert_eq!(b.calls(), Ok(2));
+}
+
+#[test]
+fn account_exhaustion_also_fences_original_leases_but_peer_rate_stops_do_not() {
+    let mut t = terms();
+    t.scope.route.billing = Billing::Subscription;
+    let (_dir, b) = start(t);
+    let lease = reserve(&b, t).unwrap();
+    let p = Subscription {
+        plan: id(55),
+        ..plan()
+    };
+    b.approve_subscription(p, true, true).unwrap();
+    // The original pool uses quota units. A call-counting plan cannot mix
+    // units with it, even if the plan and grant are otherwise valid.
+    assert_eq!(b.reserve_subscription(p, id(12)).err(), Some(Error::Denied));
+    let until = t.deadline_boot_ms;
+    assert_eq!(
+        b.infer(
+            &lease,
+            request(t, 1, 1),
+            Simulated::Throttled {
+                retry_at_boot_ms: until
+            }
+        ),
+        Err(Error::Throttled(until))
+    );
+    assert_eq!(
+        b.infer(&lease, request(t, 2, 1), LOST),
+        Err(Error::Throttled(until))
+    );
+    b.end_window(p.route, t.window, None).unwrap();
+    assert_eq!(
+        b.infer(&lease, request(t, 3, 1), LOST),
+        Err(Error::Allowance(None))
+    );
+    assert_eq!(
+        b.reserve_subscription(p, id(12)).err(),
+        Some(Error::Allowance(None))
+    );
+    assert_eq!(b.calls(), Ok(1));
+}
+
+#[test]
+fn a_reused_refusal_receipt_is_quarantined() {
+    let (_dir, b, lease) = start_plan(plan());
+    let req = call(&lease, 2);
+    let collision = Simulated::Demand {
+        provider_key: Id::bind(("refused", req.operation())),
+        units: 1,
+    };
+    assert_eq!(
+        b.infer(&lease, call(&lease, 1), collision),
+        Ok(Charge::Included(1))
+    );
+    assert_eq!(b.infer(&lease, req, rate(None)), Err(Error::Quarantined));
+    assert_eq!(
+        b.entry(req.operation()).unwrap().status,
+        Status::Quarantined
+    );
+    assert_eq!(
+        b.dispute(req.operation(), 0).unwrap().unwrap().reasons,
+        [DisputeReason::ReusedReceipt]
+    );
+}
+
+#[test]
+fn both_legacy_launch_checks_refuse_a_declared_lease() {
+    let p = plan();
+    let (_dir, b, lease) = start_plan(p);
+    assert_eq!(b.validate_lease(&lease), Ok(()));
+    assert_eq!(b.validate_new_lease(&lease, 1, 101), Err(Error::Denied));
+    assert_eq!(b.handoff_deadline(&lease, 1), Err(Error::Denied));
+
+    let peer = b.reserve_subscription(p, id(12)).unwrap();
+    assert_eq!(
+        b.infer(&peer, call(&peer, 1), rate(Some(10_100))),
+        Err(Error::RateLimit)
+    );
+    assert_eq!(b.validate_lease(&lease), Err(Error::RateLimit));
+    assert_eq!(b.handoff_deadline(&lease, 1), Err(Error::Denied));
+}
+
+#[test]
+fn handoff_cannot_skip_a_plan_or_window_stop_behind_a_throttle() {
+    let t = Terms {
+        scope: Scope {
+            route: plan().route,
+            ..terms().scope
+        },
+        allowance: 10,
+        ..terms()
+    };
+    let (_dir, b) = start(t);
+    let unused = reserve(&b, t).unwrap();
+    let peer = reserve(
+        &b,
+        Terms {
+            scope: Scope {
+                attempt: id(35),
+                ..t.scope
+            },
+            ..t
+        },
+    )
+    .unwrap();
+    let pause = Simulated::Throttled {
+        retry_at_boot_ms: 140,
+    };
+    assert_eq!(
+        b.infer(&peer, call(&peer, 1), pause),
+        Err(Error::Throttled(140))
+    );
+    assert_eq!(
+        b.validate_new_lease(&unused, 1, 101),
+        Err(Error::Throttled(140))
+    );
+    assert_eq!(b.handoff_deadline(&unused, 1), Ok(150));
+
+    // Only declared plans can write rate stops. Present one on this test
+    // connection to isolate the legacy handoff check for the same plan.
+    let execute = |sql| b.state().unwrap().store.db.execute_batch(sql).unwrap();
+    execute(
+        "CREATE TEMP VIEW rate_stop AS
+             SELECT account_pool,plan_digest FROM pause CROSS JOIN plan_binding",
+    );
+    assert_eq!(b.handoff_deadline(&unused, 1), Err(Error::RateLimit));
+    execute("DROP VIEW temp.rate_stop");
+
+    b.end_window(t.scope.route, t.window, Some(300)).unwrap();
+    assert_eq!(
+        b.handoff_deadline(&unused, 1),
+        Err(Error::Allowance(Some(300)))
+    );
+    assert_eq!(
+        b.validate_new_lease(&unused, 1, 101),
+        Err(Error::Allowance(Some(300)))
+    );
+    assert_eq!(b.calls(), Ok(1));
+}

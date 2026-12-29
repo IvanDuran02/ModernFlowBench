@@ -17,6 +17,7 @@ use std::{
 
 pub(super) const V1: &str = include_str!("v1.sql");
 const V2: &str = include_str!("v2.sql");
+const V3: &str = include_str!("v3.sql");
 const NAME: &str = "runner.sqlite3";
 /// The largest document of a suite with its digest and what SQLite adds to a
 /// row. No query reads more than that from a damaged file, not even its schema.
@@ -26,6 +27,7 @@ pub(super) struct Store {
     pub db: Connection,
     pub epoch: i64,
     pub boot: String,
+    pub subscriptions: bool,
     // Drop after SQLite has closed.
     _lock: DirectoryLock,
 }
@@ -192,8 +194,11 @@ fn verify(db: &Connection, version: i64) -> Result<()> {
     }
     let reference = Connection::open_in_memory()?;
     reference.execute_batch(V1)?;
-    if version == 2 {
+    if version >= 2 {
         reference.execute_batch(V2)?;
+    }
+    if version == 3 {
+        reference.execute_batch(V3)?;
     }
     if schema(&reference)? != schema(db)? {
         return Err(Error::Version);
@@ -248,12 +253,13 @@ fn install(dir: &Path, runner: Id, migration: bool) -> Result<()> {
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Exclusive)?;
         tx.execute_batch(V2)?;
+        tx.execute_batch(V3)?;
         tx.execute(
             "INSERT INTO coordinator VALUES (1,?,1,?)",
             (runner.hex(), source.as_deref().map(|v| Id::of(v).hex())),
         )?;
         tx.commit()?;
-        verify(&db, 2)?;
+        verify(&db, 3)?;
         drop(db);
         file.sync_all()?;
         fs::rename(&tmp, &path)?;
@@ -281,7 +287,11 @@ impl Store {
             Access::Resume => (),
         }
         let mut db = connect(&dir.join(NAME))?;
-        verify(&db, 2)?;
+        let version = db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
+        if !matches!(version, 2 | 3) {
+            return Err(Error::Version);
+        }
+        verify(&db, version)?;
         let boot = Id::of(&fs::read("/proc/sys/kernel/random/boot_id")?).hex();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let epoch: i64 = tx.query_row(
@@ -300,6 +310,7 @@ impl Store {
             db,
             epoch,
             boot,
+            subscriptions: version == 3,
             _lock: handle,
         })
     }

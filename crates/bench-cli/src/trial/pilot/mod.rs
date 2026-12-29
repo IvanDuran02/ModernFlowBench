@@ -27,8 +27,9 @@ fn stamp(n: u64) -> Stamp {
     }
 }
 
-fn lock_fixture(fixture: &Fixture, driver: &mut dyn Driver) -> Locked {
+fn lock_fixture(fixture: &Fixture, driver: &mut dyn Driver, id: u64) -> Locked {
     let mut config = request();
+    config.stamp = stamp(id);
     config.portable = false;
     config.config.timeout_seconds = 15;
     let draft = fixture
@@ -104,7 +105,7 @@ fn inventory(tree: &Tree) -> serde_json::Value {
     )
 }
 
-fn dispatch(base: &Path, dir: &Path, plan: &Locked, run: u64) -> u64 {
+fn dispatch(base: &Path, dir: &Path, plan: &Locked, source: &Tree, run: u64) -> u64 {
     let count = plan.schedule().len();
     let account = Account::new(count as i64, 1);
     let mut runner =
@@ -138,7 +139,8 @@ fn dispatch(base: &Path, dir: &Path, plan: &Locked, run: u64) -> u64 {
         assert_eq!(report.operations.len(), 1);
         assert!(operations.insert(report.operations[0].to_string()));
         assert_eq!(report.answer.as_deref(), Some("PASS"));
-        let paths = trial.edit().unwrap().patch().paths().collect::<Vec<_>>();
+        let patch = trial.edit().unwrap().patch();
+        let paths = patch.paths().collect::<Vec<_>>();
         let expected: &[&str] = match &*cell.task_id {
             "heavy" => &["src/rates.def"],
             "zero" => &[],
@@ -146,7 +148,7 @@ fn dispatch(base: &Path, dir: &Path, plan: &Locked, run: u64) -> u64 {
             _ => unreachable!(),
         };
         assert_eq!(paths, expected);
-        assert!(trial.result().is_some());
+        assert_eq!(trial.result(), Some(&patch.apply(source).unwrap()));
         let usage = controller.usage(attempt).unwrap().unwrap();
         assert!(usage.staged > 0);
         assert_eq!(usage.reclaimed, Some(usage.staged));
@@ -218,11 +220,7 @@ fn verify(dir: &Path, plan: &Locked, driver: &mut dyn Driver, n: u64) {
     assert_eq!(before, fs::read(journal).unwrap());
 }
 
-fn exercise(fixture: Fixture, recipe: Recipe, tasks: &[&str]) {
-    let started = Instant::now();
-    let source = fixture.tree().unwrap();
-    let mut driver = Verifier::new(recipe).unwrap();
-    let plan = lock_fixture(&fixture, &mut driver);
+fn check_matrix(plan: &Locked, recipe: Recipe, tasks: &[&str]) {
     if matches!(recipe, Recipe::Parcel) {
         let excluded: Vec<_> = plan
             .draft()
@@ -249,18 +247,37 @@ fn exercise(fixture: Fixture, recipe: Recipe, tasks: &[&str]) {
         .collect();
     assert_eq!(seen, expected);
     assert_eq!(plan.schedule().len(), expected.len());
+}
+
+fn exercise(fixture: Fixture, recipe: Recipe, tasks: &[&str]) {
+    let source = fixture.tree().unwrap();
     let scratch = pool();
-    eprintln!(
-        "tasks={tasks:?} setup_ms={} plan={} verifier={}",
-        started.elapsed().as_millis(),
-        plan.draft().digest(),
-        driver.identity()
-    );
+    let mut plans = BTreeSet::new();
+    let mut order = None;
     for cycle in 0..2 {
+        let n = match recipe {
+            Recipe::Parcel => 100,
+            Recipe::Rewards => 300,
+        } + cycle * 10;
+        let started = Instant::now();
+        // A fresh lock even on the same host. One original run per plan.
+        let mut driver = Verifier::new(recipe).unwrap();
+        let plan = lock_fixture(&fixture, &mut driver, n - 1);
+        check_matrix(&plan, recipe, tasks);
+        assert!(plans.insert(plan.draft().digest().to_owned()));
+        assert_eq!(
+            order.get_or_insert_with(|| plan.schedule().to_vec()),
+            plan.schedule()
+        );
+        eprintln!(
+            "tasks={tasks:?} setup_ms={} plan={} verifier={}",
+            started.elapsed().as_millis(),
+            plan.draft().digest(),
+            driver.identity()
+        );
         let began = Instant::now();
         let dir = scratch.0.join(format!("run-{cycle}"));
-        let n = 100 + cycle * 10;
-        let reclaimed = dispatch(&scratch.0, &dir, &plan, n);
+        let reclaimed = dispatch(&scratch.0, &dir, &plan, &source, n);
         let dispatch_ms = began.elapsed().as_millis();
         verify(&dir, &plan, &mut driver, n + 1);
         assert!(matches!(
@@ -306,7 +323,7 @@ fn rewards_round_trip() {
 #[ignore = "dedicated Linux lab with systemd, Bubblewrap and GCC"]
 fn incomplete_schedule() {
     let mut driver = Verifier::new(Recipe::Parcel).unwrap();
-    let plan = lock_fixture(&Fixture::load(), &mut driver);
+    let plan = lock_fixture(&Fixture::load(), &mut driver, 199);
     let scratch = pool();
     let base = &scratch.0;
     let dir = base.join("run");
@@ -369,6 +386,7 @@ fn incomplete_schedule() {
         assert_eq!(first.cost_usd_micros(), None);
     }
     let next = runner.turn().unwrap().unwrap();
+    assert_eq!(next.place(), &plan.schedule()[4]);
     assert_eq!(
         account.inference(&next, &mut |_| unreachable!()).err(),
         Some(broker::Error::Exhausted)

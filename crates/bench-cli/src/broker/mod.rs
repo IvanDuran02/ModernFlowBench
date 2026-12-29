@@ -150,6 +150,12 @@ pub struct Lease {
     id: Id,
     terms: Terms,
 }
+impl Lease {
+    /// What was approved. It says nothing about whether the lease is active.
+    pub fn scope(&self) -> Scope {
+        self.terms.scope
+    }
+}
 
 /// Trusted synthetic provider outcomes. Only the trusted simulator can
 /// supply evidence. The worker channel has no receipt or auth operation.

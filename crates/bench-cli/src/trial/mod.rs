@@ -1,0 +1,585 @@
+//! Run the trials of a locked plan, one confined worker at a time. Library
+//! only: no command can start a worker yet, and inference is synthetic.
+//!
+//! The coordinator writes down what it is about to do, starts a worker in a
+//! disposable sandbox, answers its requests, stops everything in the sandbox,
+//! and only then reads what the worker left.
+mod files;
+mod journal;
+mod sandbox;
+mod wire;
+
+use crate::broker::{
+    self, Billing, Broker, Id, Purpose, Request, Route, Scope, Simulated, Status, boot_ms,
+    storage::{DirectoryLock, is_at, lock},
+};
+use modernflowbench_core::suite::{
+    Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, Namespace, Proof, Refusal, Report, Run, Setup,
+    Sha, Stamp, Tree, Trial,
+};
+use rusqlite::Connection;
+use sandbox::{Host, Spec, Stopped, Systemd};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, DirBuilder, File},
+    io::{self, Read, Write},
+    os::unix::{fs::DirBuilderExt, net::UnixStream},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+pub use journal::Receipt;
+
+/// How much longer than its worker a sandbox may live without a coordinator.
+const GRACE_SECONDS: u64 = 60;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The plan or a stored record does not allow this.
+    Refused(Refusal),
+    /// The folder or database is missing, unsafe, damaged or full.
+    Storage,
+    /// There is already something at this path. Open it if it is a run.
+    Exists,
+    /// Another version of the journal or the sandbox started this run.
+    Version,
+    /// Another coordinator has this run open.
+    Busy,
+    /// Too little space for what a worker could leave.
+    Space,
+    /// The sandbox failed before the worker got its task.
+    Sandbox(&'static str),
+    /// Nobody can tell whether this service has ended.
+    Stuck(String),
+    /// Another attempt took this turn.
+    Stale,
+    /// This permission belongs to another attempt, or the plan forbids it.
+    Scope,
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+impl From<io::Error> for Error {
+    fn from(_: io::Error) -> Self {
+        Self::Storage
+    }
+}
+impl From<rusqlite::Error> for Error {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Storage
+    }
+}
+impl From<broker::Error> for Error {
+    fn from(error: broker::Error) -> Self {
+        match error {
+            broker::Error::Busy => Self::Busy,
+            broker::Error::Version => Self::Version,
+            _ => Self::Storage,
+        }
+    }
+}
+
+/// One place in the schedule for one new attempt. It allows nothing yet.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Turn {
+    cell: usize,
+    place: Cell,
+    attempt: Namespace,
+    plan: Id,
+    data: Id,
+}
+
+impl Turn {
+    #[must_use]
+    pub fn place(&self) -> &Cell {
+        &self.place
+    }
+    /// What someone has to approve before the worker of this attempt may use
+    /// inference. The data is the same for all attempts, as the broker demands:
+    /// every prompt and file of the plan, and the program that reads them.
+    #[must_use]
+    pub fn scope(&self, principal: Id, route: Route) -> Scope {
+        Scope {
+            principal,
+            plan: self.plan,
+            attempt: Id::bind(("trial", &*self.attempt)),
+            data: self.data,
+            purpose: Purpose::Pilot,
+            route,
+        }
+    }
+}
+
+/// Permission for one attempt to use synthetic inference. It ends with this.
+pub struct Inference<'a> {
+    pub broker: &'a Broker,
+    pub lease: broker::Lease,
+    /// Most units that one request may use.
+    pub request_cap: i64,
+    /// What the synthetic provider does with an input, and the text that a
+    /// worker gets if its request was accepted.
+    pub script: &'a mut dyn FnMut(&str) -> (Simulated, String),
+}
+
+impl Drop for Inference<'_> {
+    fn drop(&mut self) {
+        let _ = self.broker.revoke(&self.lease);
+    }
+}
+
+/// The coordinator of one run. It has the only handle to its journal.
+pub struct Runner<'p> {
+    dir: PathBuf,
+    plan: &'p Locked,
+    run: Run,
+    worker: Vec<u8>,
+    host: Box<dyn Host>,
+    #[cfg(test)]
+    crash: Option<&'static str>,
+    lock: DirectoryLock,
+}
+
+impl<'p> Runner<'p> {
+    /// Start a run in a new folder. The parent has to exist. `worker` is an
+    /// executable file that runs with nothing but `/usr` of this system.
+    pub fn create(
+        dir: &Path,
+        plan: &'p Locked,
+        stamp: Stamp,
+        worker: &[u8],
+        limits: Limits,
+    ) -> Result<Self> {
+        Self::create_on(Box::new(Systemd), dir, plan, stamp, worker, limits)
+    }
+    /// Continue a run after its coordinator was closed or lost. An attempt
+    /// that it did not finish is stopped first, and never repeated if its
+    /// worker may have got the task.
+    pub fn open(dir: &Path, plan: &'p Locked) -> Result<Self> {
+        Self::open_on(Box::new(Systemd), dir, plan)
+    }
+
+    fn create_on(
+        host: Box<dyn Host>,
+        dir: &Path,
+        plan: &'p Locked,
+        stamp: Stamp,
+        worker: &[u8],
+        limits: Limits,
+    ) -> Result<Self> {
+        if worker.is_empty() || worker.len() > MAX_FILE {
+            return Err(Refusal::Limit("worker").into());
+        }
+        let sha = |hex: String| Sha::try_from(hex).map_err(Refusal::from);
+        let setup = Setup {
+            stamp,
+            worker_digest: sha(format!("{:x}", Sha256::digest(worker)))?,
+            sandbox_digest: sha(host.digest())?,
+            limits,
+        };
+        let run = Run::new(plan, setup)?;
+        let objects = run.objects().clone().with_blob(worker);
+        // This makes a new folder or fails, so nothing in it can be older.
+        let made = DirBuilder::new().mode(0o700).create(dir);
+        made.map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => Error::Exists,
+            _ => Error::Storage,
+        })?;
+        let lock = journal::install(dir, run.digest(), &objects);
+        Ok(Self {
+            lock: lock.inspect_err(|_| journal::discard(dir))?,
+            dir: dir.into(),
+            plan,
+            run,
+            worker: worker.to_vec(),
+            host,
+            #[cfg(test)]
+            crash: None,
+        })
+    }
+
+    fn open_on(host: Box<dyn Host>, dir: &Path, plan: &'p Locked) -> Result<Self> {
+        let lock = lock(dir)?;
+        let db = journal::open(dir)?;
+        let object = |id: &str| journal::object(&db, id);
+        let run = Run::reopen(plan, &journal::setup(&db)?, object)?;
+        // Later trials would not be comparable with the earlier ones.
+        if host.digest() != *run.setup().sandbox_digest {
+            return Err(Error::Version);
+        }
+        let digest = &run.setup().worker_digest;
+        let worker = object(digest).filter(|b| format!("{:x}", Sha256::digest(b)) == **digest);
+        let runner = Self {
+            worker: worker.ok_or_else(|| Refusal::Blob(digest.to_string()))?,
+            dir: dir.into(),
+            plan,
+            run,
+            host,
+            #[cfg(test)]
+            crash: None,
+            lock,
+        };
+        runner.recover()?;
+        Ok(runner)
+    }
+
+    /// Every operation opens the database again, so that it never answers from
+    /// a file that someone has replaced.
+    fn database(&self) -> Result<Connection> {
+        if !is_at(self.lock.folder(), &self.dir) {
+            return Err(Error::Storage);
+        }
+        journal::open(&self.dir)
+    }
+
+    /// The next place in the schedule, or `None` after the last one.
+    pub fn turn(&self) -> Result<Option<Turn>> {
+        let cell = journal::launched(&self.database()?)?;
+        let mut nonce = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        let attempt = format!("{:032x}", u128::from_be_bytes(nonce));
+        Ok(self.at(cell, attempt.try_into().map_err(Refusal::from)?))
+    }
+    fn at(&self, cell: usize, attempt: Namespace) -> Option<Turn> {
+        let plan = self.plan.draft().digest();
+        let worker = &self.run.setup().worker_digest;
+        Some(Turn {
+            cell,
+            place: self.plan.schedule().get(cell)?.clone(),
+            attempt,
+            plan: Id::bind(("plan", plan)),
+            data: Id::bind(("trial-data-1", plan, worker)),
+        })
+    }
+    /// Everything that a worker gets to see of the plan.
+    fn visible(&self, place: &Cell) -> Result<(&'p str, &'p modernflowbench_core::suite::Start)> {
+        let prompt = self.plan.prompt(&place.task_id);
+        let found = prompt.zip(self.plan.start(&place.arm_id));
+        Ok(found.ok_or(Refusal::Format("cell"))?)
+    }
+
+    /// Receipts of all attempts so far, in order.
+    pub fn receipts(&self) -> Result<Vec<Receipt>> {
+        journal::receipts(&self.database()?)
+    }
+    /// Derive the records behind a receipt again.
+    pub fn trial(&self, receipt: &Receipt) -> Result<Trial> {
+        let db = self.database()?;
+        let object = |id: &str| journal::object(&db, id);
+        let (attempt, capture) = (&receipt.attempt, receipt.capture.as_deref());
+        Ok(self.run.trial(self.plan, attempt, capture, object)?)
+    }
+
+    /// Run one worker to its end. After an error it either never started, or
+    /// nobody knows yet how it ended. Then its sandbox is stopped, and the next
+    /// call or [`Runner::open`] records that.
+    pub fn run(
+        &mut self,
+        turn: Turn,
+        mut inference: Option<Inference<'_>>,
+        cancel: &AtomicBool,
+    ) -> Result<Trial> {
+        self.recover()?;
+        let db = self.database()?;
+        // A turn of another run can have the same number.
+        let next = self.at(journal::launched(&db)?, turn.attempt.clone());
+        if next.as_ref() != Some(&turn) {
+            return Err(Error::Stale);
+        }
+        if let Some(inference) = &inference {
+            let scope = inference.lease.scope();
+            // The plan has no money to spend, and nothing could enforce more.
+            let paid = scope.route.billing != Billing::Subscription;
+            if paid || scope != turn.scope(scope.principal, scope.route) {
+                return Err(Error::Scope);
+            }
+        }
+        let space = rustix::fs::fstatvfs(self.lock.folder()).map_err(io::Error::from)?;
+        if space.f_bavail.saturating_mul(space.f_frsize) < 2 * MAX_BYTES as u64 {
+            return Err(Error::Space);
+        }
+        let (prompt, start) = self.visible(&turn.place)?;
+        let model = self.plan.draft().review()["expected"]["model_id"].as_str();
+        let task = wire::task(&turn.attempt, model, prompt).ok_or(Refusal::Limit("prompt"))?;
+        let setup = self.run.setup();
+        let seconds = self.plan.timeout_seconds();
+        let mut report = Report {
+            attempt: turn.attempt.clone(),
+            cell: turn.cell,
+            end: End::NotStarted,
+            detail: None,
+            duration_ms: None,
+            operations: Vec::new(),
+            answer: None,
+            proof: Proof::Absent,
+        };
+
+        journal::lease(&db, &turn.attempt, turn.cell, &boot()?)?;
+        self.point("leased")?;
+        let name = service(&turn.attempt);
+        let opened = self.host.open(&Spec {
+            name: &name,
+            worker: &self.worker,
+            start,
+            limits: &setup.limits,
+            seconds: seconds + GRACE_SECONDS,
+        });
+        // Until the launch is written down, the worker has not got its task and
+        // this place in the schedule stays free.
+        let room = match opened {
+            Ok(room) if !cancel.load(Ordering::Relaxed) => room,
+            Ok(room) => {
+                report.proof = room.stop()?.proof;
+                report.detail = Some("cancelled".into());
+                return self.finish(report, None);
+            }
+            Err(error) => {
+                report.proof = self.host.clear(&name)?;
+                report.detail = Some(format!("{error:?}"));
+                self.finish(report, None)?;
+                return Err(error);
+            }
+        };
+        self.point("opened")?;
+        journal::launch(&db, &turn.attempt)?;
+        self.point("launched")?;
+
+        let began = boot_ms();
+        let mut talk = Talk {
+            db: &db,
+            stream: room.stream(),
+            session: &turn.attempt,
+            received: Vec::new(),
+            deadline: began + 1000 * seconds as i64,
+            cancel,
+        };
+        let ended = talk.run(&task, inference.as_mut());
+        report.duration_ms = u64::try_from(boot_ms() - began).ok();
+        report.operations = journal::operations(&db, &turn.attempt)?;
+        // No more requests, then no more processes, then the files.
+        drop(inference);
+        self.point("answered")?;
+        let Stopped { proof, project } = room.stop()?;
+        report.proof = proof;
+        self.point("stopped")?;
+        let mut left = None;
+        match ended {
+            Ok(answer) => {
+                report.answer = Some(answer);
+                match files::read(&project) {
+                    Ok(tree) => (report.end, left) = (End::Collected, Some(tree)),
+                    Err(problem) => {
+                        // Names of files can be anything, even commands for a terminal.
+                        let problem = problem.escape_debug().to_string();
+                        (report.end, report.detail) = (End::Unusable, Some(problem));
+                    }
+                }
+            }
+            Err((end, detail)) => (report.end, report.detail) = (end, Some(detail)),
+        }
+        drop(project);
+        self.finish(report, left.as_ref())
+    }
+
+    /// Record how an attempt ended. Nothing of it runs any more.
+    fn finish(&self, mut report: Report, left: Option<&Tree>) -> Result<Trial> {
+        let trial = match self.run.record(self.plan, report.clone(), left) {
+            // The files are too much for the project, or do not fit into it.
+            Err(refusal) if left.is_some() => {
+                (report.end, report.detail) = (End::Unusable, Some(format!("{refusal:?}")));
+                self.run.record(self.plan, report, None)?
+            }
+            other => other?,
+        };
+        self.point("collected")?;
+        // The folder can be somewhere else by now.
+        journal::finish(&mut self.database()?, &trial)?;
+        Ok(trial)
+    }
+
+    /// Finish the attempt of a coordinator that did not. Its worker may have
+    /// done anything, so its files do not count.
+    fn recover(&self) -> Result<()> {
+        let db = self.database()?;
+        let Some(lease) = journal::unfinished(&db)? else {
+            return Ok(());
+        };
+        let proof = if lease.boot == boot()? {
+            self.host.clear(&service(&lease.attempt))?
+        } else {
+            Proof::Restarted
+        };
+        let report = Report {
+            operations: journal::operations(&db, &lease.attempt)?,
+            attempt: lease.attempt.try_into().map_err(Refusal::from)?,
+            cell: lease.cell,
+            end: if lease.launched {
+                End::Interrupted
+            } else {
+                End::NotStarted
+            },
+            detail: None,
+            duration_ms: None,
+            answer: None,
+            proof,
+        };
+        self.finish(report, None).map(drop)
+    }
+
+    /// Tests lose the coordinator here.
+    #[cfg(test)]
+    fn point(&self, name: &str) -> Result<()> {
+        match self.crash {
+            Some(crash) if crash == name => Err(Error::Stuck(name.into())),
+            _ => Ok(()),
+        }
+    }
+    #[cfg(not(test))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    fn point(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Name of the service for one attempt. After a crash it leads to whatever
+/// still runs.
+fn service(attempt: &str) -> String {
+    format!("mfb-trial-{attempt}.service")
+}
+
+/// Nothing survives a restart of the computer.
+fn boot() -> Result<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    Ok(id.trim_end().to_owned())
+}
+
+/// Whether a socket only had nothing to do for a while.
+fn again(error: &io::Error) -> bool {
+    use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    matches!(error.kind(), Interrupted | TimedOut | WouldBlock)
+}
+
+/// The conversation with one worker. It ends at the first message that is not
+/// allowed, so a refused worker cannot keep asking.
+struct Talk<'a> {
+    db: &'a Connection,
+    stream: &'a UnixStream,
+    session: &'a str,
+    received: Vec<u8>,
+    deadline: i64,
+    cancel: &'a AtomicBool,
+}
+
+type Ended<T> = std::result::Result<T, (End, String)>;
+
+impl Talk<'_> {
+    /// Returns the answer of the worker, or why there is none.
+    fn run(&mut self, task: &[u8], mut inference: Option<&mut Inference<'_>>) -> Ended<String> {
+        // The first line starts the worker.
+        self.send(b"\n")?;
+        self.send(task)?;
+        for number in 1.. {
+            let line = self.receive()?;
+            let message = wire::message(self.session, &line);
+            let wrong = || (End::Protocol, format!("message {number}"));
+            let (id, input) = match message.ok_or_else(wrong)? {
+                wire::Message::Answer(answer) => return Ok(answer),
+                wire::Message::Infer { id, input } => (id, input),
+            };
+            if id != number {
+                return Err(wrong());
+            }
+            let refused = || (End::Refused, "inference was not approved".to_owned());
+            let inference = inference.as_mut().ok_or_else(refused)?;
+            let text = self.infer(inference, number, &input)?;
+            let output = wire::output(self.session, number, &text);
+            let long = || (End::Refused, "the output is too long".to_owned());
+            self.send(&output.ok_or_else(long)?)?;
+        }
+        unreachable!("the loop only returns")
+    }
+
+    fn infer(&mut self, to: &mut Inference<'_>, number: u64, input: &str) -> Ended<String> {
+        let request = Request {
+            scope: to.lease.scope(),
+            request: Id::bind((number, input)),
+            request_cap: to.request_cap,
+        };
+        // If this coordinator is lost, its successor still knows the request.
+        let operation = request.operation();
+        journal::operation(self.db, self.session, &operation.hex())
+            .map_err(|error| (End::Interrupted, format!("{error:?}")))?;
+        let (simulated, text) = (to.script)(input);
+        let result = to.broker.infer(&to.lease, request, simulated);
+        // Only the journal of the broker knows whether anything was sent.
+        let entry = to.broker.entry(operation);
+        let sent = !matches!(entry, Err(broker::Error::Denied));
+        let settled = entry.is_ok_and(|entry| matches!(entry.status, Status::Settled(_)));
+        let end = if sent && !settled {
+            End::Unsettled
+        } else {
+            End::Refused
+        };
+        result.map_err(|error| (end, format!("{error:?}")))?;
+        Ok(text)
+    }
+
+    /// Fails as soon as this attempt has to end.
+    fn valid(&self) -> Ended<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err((End::Cancelled, "cancelled".into()));
+        }
+        if boot_ms() >= self.deadline {
+            return Err((End::Timeout, "no answer in time".into()));
+        }
+        Ok(())
+    }
+
+    /// The next line. A worker that never ends it gets no more memory.
+    fn receive(&mut self) -> Ended<Vec<u8>> {
+        let mut part = [0; 1 << 14];
+        let mut searched = 0;
+        loop {
+            let end = self.received[searched..].iter().position(|b| *b == b'\n');
+            // An answer that comes too late does not count.
+            self.valid()?;
+            if let Some(end) = end.map(|end| end + searched) {
+                let rest = self.received.split_off(end + 1);
+                let mut line = std::mem::replace(&mut self.received, rest);
+                line.pop();
+                return Ok(line);
+            }
+            searched = self.received.len();
+            if searched >= wire::MAX_FRAME {
+                return Err((End::Protocol, "a line is too long".into()));
+            }
+            match self.stream.read(&mut part) {
+                Ok(0) => return Err((End::Exited, "no answer".into())),
+                Ok(n) => self.received.extend(&part[..n]),
+                Err(error) if again(&error) => (),
+                Err(_) => return Err((End::Exited, "no answer".into())),
+            }
+        }
+    }
+
+    /// A worker that does not read cannot hold this up.
+    fn send(&mut self, mut bytes: &[u8]) -> Ended<()> {
+        while !bytes.is_empty() {
+            self.valid()?;
+            match self.stream.write(bytes) {
+                Ok(n) => bytes = &bytes[n..],
+                Err(error) if again(&error) => (),
+                Err(_) => return Err((End::Exited, "does not read".into())),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lab;
+#[cfg(test)]
+mod tests;

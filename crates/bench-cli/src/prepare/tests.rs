@@ -21,6 +21,10 @@ fn main() {
     assert_eq!(std::env::current_dir().unwrap(), std::path::Path::new("/work"));
     assert!(std::fs::write("/work/probe", "no").is_err());
     assert!(!std::path::Path::new("/home").exists());
+    assert_eq!(std::env::var("RUSTC_LINKER").unwrap(), "/usr/bin/gcc");
+    for line in std::fs::read_to_string("/proc/net/dev").unwrap().lines().skip(2) {
+        assert_eq!(line.split_once(':').unwrap().0.trim(), "lo");
+    }
     assert_eq!(std::env::var("HOME").unwrap(), "/tmp");
     std::fs::File::create_new("/tmp/clean-start").unwrap();
 }
@@ -61,6 +65,83 @@ fn fake(path: &Path) -> Installation {
 fn program(path: &Path) {
     fs::write(path, b"synthetic compiler").unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn required_pins(record: &Record) {
+    for name in [
+        "/tools/bin/cargo",
+        "/tools/bin/rustc",
+        "/usr/bin/gcc",
+        "/usr/bin/ld",
+        "/usr/bin/as",
+        "/usr/bin/bwrap",
+        "/usr/bin/python3",
+        "/usr/bin/env",
+        "/usr/bin/timeout",
+        "/usr/bin/systemd-run",
+    ] {
+        assert!(record.tools[name].executable, "{name}");
+    }
+    for file in [
+        "libc.so.6",
+        "libm.so.6",
+        "ld-linux-x86-64.so.2",
+        "libgcc_s.so.1",
+        "collect2",
+        "crtbeginS.o",
+        "crtendS.o",
+        "libgcc.a",
+        "libgcc_s.so",
+        "liblto_plugin.so",
+    ] {
+        assert!(
+            record
+                .tools
+                .keys()
+                .any(|name| { name.starts_with("/usr/") && Path::new(name).ends_with(file) }),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn rust_pins_include_a_linker_without_system_alternatives() {
+    let dir = Scratch::new();
+    let root = dir.0.join("rust");
+    let target = root.join("lib/rustlib/x86_64-unknown-linux-gnu");
+    fs::create_dir_all(target.join("lib")).unwrap();
+    fs::create_dir_all(target.join("bin/gcc-ld")).unwrap();
+    let mut installation =
+        rust::with_support(&root, |name| Ok(format!("/usr/lib/gcc/{name}"))).unwrap();
+    assert_eq!(installation.0["/usr/bin/gcc"], Path::new("/usr/bin/gcc"));
+    // Model an installed /usr whose cc needs the unmounted /etc. Exercise
+    // the actual pinning and linker selection on synthetic files only.
+    for path in installation.0.values_mut() {
+        if let Ok(relative) = path.strip_prefix("/usr") {
+            *path = dir.0.join("usr").join(relative);
+        }
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        program(path);
+    }
+    let alias = dir.0.join("usr/bin/cc");
+    std::os::unix::fs::symlink("../../etc/alternatives/cc", &alias).unwrap();
+    assert!(!alias.exists());
+    let proposal = Proposal::new(
+        b"inventory",
+        project(),
+        &[],
+        rust::library("units"),
+        installation,
+    )
+    .unwrap();
+    required_pins(proposal.review());
+    assert!(proposal.review().recipe.argv.windows(2).any(|args| {
+        args == [
+            "--config",
+            r#"target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc""#,
+        ]
+    }));
 }
 
 #[test]
@@ -106,6 +187,37 @@ fn relocation_requires_identical_tools() {
 }
 
 #[test]
+fn approval_binds_manifest_and_driver_contents() {
+    let dir = Scratch::new();
+    let path = dir.0.join("tool");
+    program(&path);
+    let make =
+        |bytes| Proposal::new(bytes, project(), &[], rust::library("units"), fake(&path)).unwrap();
+    let proposal = make(b"inventory");
+    let record = proposal.review();
+    assert_eq!(
+        &*record.manifest_digest,
+        format!("{:x}", Sha256::digest(b"inventory"))
+    );
+    assert_ne!(record.digest(), make(b"changed").review().digest());
+    let driver = serde_json::json!([
+        include_str!("limits.py"),
+        include_str!("build.py"),
+        include_str!("linux.rs"),
+        include_str!("mod.rs"),
+        include_str!("tools.rs"),
+        LIMITS
+    ]);
+    assert_eq!(
+        &*record.driver_digest,
+        format!("{:x}", Sha256::digest(driver.to_string()))
+    );
+    let mut changed = record.clone();
+    changed.driver_digest = record.manifest_digest.clone();
+    assert_ne!(record.digest(), changed.digest());
+}
+
+#[test]
 fn approval_covers_the_exact_recipe_and_capacity_is_required() {
     let dir = Scratch::new();
     let path = dir.0.join("tool");
@@ -130,6 +242,8 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
             "--lib",
             "--config",
             "profile.dev.incremental=false",
+            "--config",
+            r#"target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc""#,
             "--jobs",
             "1",
             "--target-dir",
@@ -138,6 +252,16 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
     );
     let original = propose(recipe.clone()).unwrap();
     let confirmed = original.review().digest();
+    let mut nested = recipe.clone();
+    nested.root = "src".into();
+    assert!(propose(nested.clone()).is_ok());
+    for path in ["sr", "absent", "src/lib.rs"] {
+        nested.root = path.into();
+        assert_eq!(
+            propose(nested.clone()).err(),
+            Some(Error::Root(path.into()))
+        );
+    }
     let mut edited = recipe.clone();
     edited.argv.push("--verbose".into());
     assert_eq!(
@@ -187,6 +311,7 @@ fn rust_library() {
     )
     .unwrap();
     let elapsed = start.elapsed();
+    required_pins(proposal.review());
     let pins = &proposal.review().tools;
     let bytes: u64 = pins.values().map(|tool| tool.bytes).sum();
     let repeat = Instant::now();
@@ -310,6 +435,7 @@ fn launch_only_uses_the_confined_helper() {
     let launch = linux::command(&tools, source, 1);
     let args: Vec<_> = launch.get_args().map(|arg| arg.to_str().unwrap()).collect();
     assert_eq!(launch.get_program(), "/usr/bin/timeout");
+    assert!(!args.contains(&"--share-net"));
     for value in [
         "--user",
         "--wait",
@@ -320,6 +446,11 @@ fn launch_only_uses_the_confined_helper() {
         "TasksMax=48",
         "RuntimeMaxSec=30",
         "KillMode=control-group",
+        "OOMPolicy=kill",
+        "KeyringMode=private",
+        "SystemCallFilter=~@keyring",
+        "SystemCallErrorNumber=EPERM",
+        "SystemCallArchitectures=native",
         "--die-with-parent",
         "--unshare-all",
         "--disable-userns",
@@ -328,6 +459,8 @@ fn launch_only_uses_the_confined_helper() {
         assert!(args.contains(&value), "{value}");
     }
     for row in [
+        &["--setenv", "PATH", "/tools/bin:/usr/bin"][..],
+        &["--ro-bind", "/usr", "/usr"],
         &["--ro-bind", "/fixture", "/work"][..],
         &["--ro-bind", file.to_str().unwrap(), "/tools/bin/cargo"],
         &["--size", "268435456", "--tmpfs", "/tmp"],

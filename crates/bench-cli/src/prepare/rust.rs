@@ -4,10 +4,14 @@ use super::{Error, Installation, Recipe, Result};
 use std::{fs, path::Path, process::Command};
 
 const TARGET: &str = "lib/rustlib/x86_64-unknown-linux-gnu";
+const GCC: &str = "/usr/bin/gcc";
 
 /// Edit the returned arguments before proposing the build.
 #[must_use]
 pub fn library(name: &str) -> Recipe {
+    // The default "cc" can point outside /usr through /etc/alternatives.
+    // Keep GCC at its own path so it can find its support files.
+    let linker = format!(r#"target.x86_64-unknown-linux-gnu.linker="{GCC}""#);
     let argv = [
         "/tools/bin/cargo",
         "build",
@@ -15,6 +19,8 @@ pub fn library(name: &str) -> Recipe {
         "--lib",
         "--config",
         "profile.dev.incremental=false",
+        "--config",
+        &linker,
         "--jobs",
         "1",
         "--target-dir",
@@ -31,6 +37,13 @@ pub fn library(name: &str) -> Recipe {
 
 /// The trusted controller supplies the absolute sysroot outside the checkout.
 pub fn installed(root: &Path) -> Result<Installation> {
+    with_support(root, gcc_support)
+}
+
+pub(super) fn with_support(
+    root: &Path,
+    locate: fn(&str) -> Result<String>,
+) -> Result<Installation> {
     if !root.is_absolute() {
         return Err(Error::Tool("Rust sysroot".into()));
     }
@@ -58,7 +71,7 @@ pub fn installed(root: &Path) -> Result<Installation> {
             tools.0.insert(format!("/tools/{dir}/{name}"), file.path());
         }
     }
-    for path in ["/usr/bin/cc", "/usr/bin/ld", "/usr/bin/as"] {
+    for path in [GCC, "/usr/bin/ld", "/usr/bin/as"] {
         tools.host(path);
     }
     for name in [
@@ -67,24 +80,29 @@ pub fn installed(root: &Path) -> Result<Installation> {
         "crtendS.o",
         "libgcc.a",
         "libgcc_s.so",
+        "liblto_plugin.so",
     ] {
-        let option = if name == "collect2" {
-            "prog-name"
-        } else {
-            "file-name"
-        };
-        let found = Command::new("/usr/bin/cc")
-            .arg(format!("-print-{option}={name}"))
-            .env_clear()
-            .current_dir("/")
-            .output()
-            .map_err(|_| Error::Tool(name.into()))?;
-        let path = String::from_utf8_lossy(&found.stdout);
-        let path = path.trim();
-        if !found.status.success() || !path.starts_with("/usr/") {
-            return Err(Error::Tool(name.into()));
-        }
-        tools.host(path);
+        tools.host(&locate(name)?);
     }
     Ok(tools)
+}
+
+fn gcc_support(name: &str) -> Result<String> {
+    let option = if name == "collect2" {
+        "prog-name"
+    } else {
+        "file-name"
+    };
+    let found = Command::new(GCC)
+        .arg(format!("-print-{option}={name}"))
+        .env_clear()
+        .current_dir("/")
+        .output()
+        .map_err(|_| Error::Tool(name.into()))?;
+    let path = String::from_utf8_lossy(&found.stdout);
+    let path = path.trim();
+    if !found.status.success() || !path.starts_with("/usr/") {
+        return Err(Error::Tool(name.into()));
+    }
+    Ok(path.to_owned())
 }

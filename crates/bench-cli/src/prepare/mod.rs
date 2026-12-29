@@ -23,6 +23,7 @@ pub enum Error {
     Unsupported(&'static str),
     Limit(&'static str),
     Tool(String),
+    Root(String),
     Approval,
     Capacity(supervisor::Error),
     Storage,
@@ -80,6 +81,12 @@ impl Proposal {
     ) -> Result<Self> {
         if recipe.packages_digest.is_some() || recipe.services_digest.is_some() {
             return Err(Error::Unsupported("standalone builds only"));
+        }
+        if !recipe.root.is_empty() {
+            let prefix = format!("{}/", recipe.root);
+            if !tree.files().keys().any(|name| name.starts_with(&prefix)) {
+                return Err(Error::Root(recipe.root));
+            }
         }
         let tools = installation.inspect()?;
         let sha: Sha = format!("{:x}", Sha256::digest(manifest))

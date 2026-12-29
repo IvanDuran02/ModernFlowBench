@@ -62,6 +62,29 @@ fn reading<T>(result: Evidence<T>) -> Reading<T> {
     }
 }
 
+struct CheckRun<'a> {
+    command: &'a Command,
+    // Can this check's outcome be attributed to the files at its finish?
+    coverage: Evidence<()>,
+}
+
+impl Command {
+    fn might_include_check(&self) -> bool {
+        self.group == Group::Mixed || self.programs.contains(&None)
+    }
+}
+
+fn first_check(commands: &[Command]) -> Evidence<u64> {
+    let first = commands.iter().find(|c| c.group == Group::Checks);
+    if commands
+        .iter()
+        .any(|c| c.might_include_check() && first.is_none_or(|f| c.start_ms < f.start_ms))
+    {
+        return Err(Reason::AmbiguousCommand);
+    }
+    first.map(|c| c.start_ms).ok_or(Reason::NeverChecked)
+}
+
 impl Observed {
     /// State numbers have separate namespaces. An observation supersedes
     /// a claim at the same boundary, even when that leaves no common source.
@@ -81,11 +104,59 @@ impl Observed {
         Ok(left == right)
     }
 
-    fn final_version(&self, checks: &[&Command], last: Option<u64>) -> Evidence<FinalVersion> {
-        let Some(check) = checks.iter().max_by_key(|c| c.end_ms) else {
+    fn check_runs<'a>(&self, commands: &'a [Command]) -> Vec<CheckRun<'a>> {
+        let mut runs = Vec::new();
+        let mut latest_end = 0;
+        for (i, cmd) in commands.iter().enumerate() {
+            // Commands are in start order. Only a previous end or the next
+            // start can put another command inside this run.
+            let concurrent = latest_end > cmd.start_ms
+                || commands
+                    .get(i + 1)
+                    .is_some_and(|next| next.start_ms < cmd.end_ms);
+            latest_end = latest_end.max(cmd.end_ms);
+            if cmd.group != Group::Checks {
+                continue;
+            }
+            let coverage = if concurrent {
+                // The check itself could have produced the change, or an
+                // overlapping edit could have left the new version untested.
+                self.unchanged((cmd.start_ms, cmd.start_state), (cmd.end_ms, cmd.end_state))
+                    .and_then(|same| same.then_some(()).ok_or(Reason::ConcurrentChange))
+            } else {
+                Ok(())
+            };
+            runs.push(CheckRun {
+                command: cmd,
+                coverage,
+            });
+        }
+        runs
+    }
+
+    fn final_version(
+        &self,
+        checks: &[CheckRun],
+        commands: &[Command],
+        last: Option<u64>,
+    ) -> Evidence<FinalVersion> {
+        let latest = checks.iter().max_by_key(|r| r.command.end_ms);
+        if commands
+            .iter()
+            .any(|c| c.might_include_check() && latest.is_none_or(|r| c.end_ms >= r.command.end_ms))
+        {
+            return Err(Reason::AmbiguousCommand);
+        }
+        let Some(run) = latest else {
             return Ok(FinalVersion::NeverChecked);
         };
-        if checks.iter().filter(|c| c.end_ms == check.end_ms).count() > 1 {
+        let check = run.command;
+        if checks
+            .iter()
+            .filter(|r| r.command.end_ms == check.end_ms)
+            .count()
+            > 1
+        {
             return Err(Reason::AmbiguousOrder);
         }
         let result = match check.status {
@@ -93,6 +164,7 @@ impl Observed {
             Status::Failed => FinalVersion::Failed,
             Status::Unfinished => return Err(Reason::Unfinished),
         };
+        run.coverage?;
         if self.unchanged((check.end_ms, check.end_state), (self.duration_ms, last))? {
             Ok(result)
         } else {
@@ -100,38 +172,48 @@ impl Observed {
         }
     }
 
-    fn repeats<'a>(&self, checks: &[&'a Command]) -> Evidence<Vec<&'a Command>> {
-        // For each exact invocation, find the most recent run already
-        // finished at this start. Parallel copies are not each other's repeat.
-        let mut runs = std::collections::BTreeMap::<usize, Vec<&Command>>::new();
-        for &check in checks {
-            runs.entry(check.invocation).or_default().push(check);
+    fn repeats<'a>(&self, checks: &[CheckRun<'a>]) -> Evidence<Vec<&'a Command>> {
+        // Parallel copies are not each other's repeat. An interrupted run
+        // can repeat an earlier run but cannot establish a completed check.
+        let mut runs = std::collections::BTreeMap::<usize, Vec<&CheckRun>>::new();
+        for run in checks {
+            if run.command.status != Status::Unfinished {
+                runs.entry(run.command.invocation).or_default().push(run);
+            }
+        }
+        for same in runs.values_mut() {
+            same.sort_by_key(|r| r.command.end_ms);
         }
         let mut repeats = Vec::new();
-        for same in runs.values_mut() {
-            same.sort_by_key(|c| c.end_ms);
-            for &current in same.iter() {
-                let end = same.partition_point(|c| c.end_ms <= current.start_ms);
-                // A sub-millisecond check can start and finish at the same offset.
-                let mut earlier = same[..end]
-                    .iter()
-                    .rev()
-                    .copied()
-                    .filter(|&c| !std::ptr::eq(c, current));
-                let Some(prior) = earlier.next() else {
-                    continue;
-                };
-                if prior.start_ms == current.start_ms
-                    || earlier.next().is_some_and(|c| c.end_ms == prior.end_ms)
-                {
-                    return Err(Reason::AmbiguousOrder);
-                }
-                if self.unchanged(
-                    (prior.end_ms, prior.end_state),
-                    (current.start_ms, current.start_state),
-                )? {
-                    repeats.push(current);
-                }
+        for run in checks {
+            let current = run.command;
+            let Some(same) = runs.get(&current.invocation) else {
+                continue;
+            };
+            let end = same.partition_point(|r| r.command.end_ms <= current.start_ms);
+            // A sub-millisecond check can start and finish at the same offset.
+            let mut earlier = same[..end]
+                .iter()
+                .rev()
+                .copied()
+                .filter(|&r| !std::ptr::eq(r, run));
+            let Some(previous) = earlier.next() else {
+                continue;
+            };
+            let prior = previous.command;
+            if prior.start_ms == current.start_ms
+                || earlier
+                    .next()
+                    .is_some_and(|r| r.command.end_ms == prior.end_ms)
+            {
+                return Err(Reason::AmbiguousOrder);
+            }
+            previous.coverage?;
+            if self.unchanged(
+                (prior.end_ms, prior.end_state),
+                (current.start_ms, current.start_state),
+            )? {
+                repeats.push(current);
             }
         }
         Ok(repeats)
@@ -167,10 +249,7 @@ impl Activity {
         };
         let report = self.0.reported.get();
         let commands = self.commands().unwrap_or_default();
-        let checks: Vec<_> = commands
-            .iter()
-            .filter(|c| c.group == Group::Checks)
-            .collect();
+        let checks = seen.check_runs(commands);
         let repeats = seen.repeats(&checks);
         let mut events = Vec::new();
         let mut mark = |[start, end]: [u64; 2], lane: Lane| {
@@ -245,7 +324,7 @@ impl Activity {
         // Exclude only the time allocated to a limit. A concurrent check
         // contributes to both numerator and denominator.
         let eligible = seen.duration_ms - split.paused_ms - split.provider_limit_ms;
-        let count = |status| checks.iter().filter(|c| c.status == status).count();
+        let count = |status| checks.iter().filter(|r| r.command.status == status).count();
         let measures = report.map(|report| Checks {
             passed: count(Status::Passed),
             failed: count(Status::Failed),
@@ -256,17 +335,12 @@ impl Activity {
                     .then_some([split.checks_ms, eligible])
                     .ok_or(Reason::NoActiveTime),
             ),
-            first_check_ms: reading(
-                checks
-                    .first()
-                    .map(|c| c.start_ms)
-                    .ok_or(Reason::NeverChecked),
-            ),
+            first_check_ms: reading(first_check(commands)),
             repeats: reading(repeats.map(|rows| Repeats {
                 count: rows.len(),
                 ms: repeated,
             })),
-            final_version: reading(seen.final_version(&checks, report.final_state)),
+            final_version: reading(seen.final_version(&checks, commands, report.final_state)),
         });
         Summary {
             between_calls_ms: Reading::known(between),

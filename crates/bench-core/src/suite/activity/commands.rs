@@ -1,6 +1,6 @@
 //! This is the only place raw argument vectors and working directories enter.
 //! A step is an argv, never a piece of shell text to parse or run.
-use super::{Observed, Reason, strict};
+use super::{Observed, Reason, Refusal, strict};
 use crate::inventory::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -118,7 +118,10 @@ impl Report {
         }
         let raw: Input = strict::import(bytes)
             .and_then(|value| strict::typed(&value, "commands"))
-            .map_err(|_| Reason::InvalidReport)?;
+            .map_err(|e| match e {
+                Refusal::Limit(_) => Reason::Limit,
+                _ => Reason::InvalidReport,
+            })?;
         if raw.commands.len() > MAX_COMMANDS {
             return Err(Reason::Limit);
         }

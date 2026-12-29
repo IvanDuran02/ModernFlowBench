@@ -28,6 +28,8 @@ pub enum Reason {
     MissingState,
     DifferentSources,
     AmbiguousOrder,
+    AmbiguousCommand,
+    ConcurrentChange,
     NeverChecked,
     Unfinished,
     NoActiveTime,

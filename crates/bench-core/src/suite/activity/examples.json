@@ -41,8 +41,8 @@
     "expected": {"between_calls_ms":{"value":20,"reason":null},
       "split":{"value":{"paused_ms":10,"checks_ms":25,"mixed_ms":15,"other_tools_ms":5,"provider_limit_ms":0,"model_ms":15,"idle_ms":15,"unknown_ms":15},"reason":null},
       "checks":{"value":{"passed":1,"failed":1,"unfinished":0,"unrecognized_ms":15,
-        "share":{"value":[25,90],"reason":null},"first_check_ms":{"value":20,"reason":null},
-        "repeats":{"value":{"count":0,"ms":0},"reason":null},"final_version":{"value":"changed","reason":null}},"reason":null}}
+        "share":{"value":[25,90],"reason":null},"first_check_ms":{"value":null,"reason":"ambiguous_command"},
+        "repeats":{"value":{"count":0,"ms":0},"reason":null},"final_version":{"value":null,"reason":"ambiguous_command"}},"reason":null}}
   },
   {
     "name": "deadline during a repeat",
@@ -140,6 +140,26 @@
       "split":{"value":{"paused_ms":10,"checks_ms":35,"mixed_ms":5,"other_tools_ms":5,"provider_limit_ms":20,"model_ms":15,"idle_ms":10,"unknown_ms":0},"reason":null},
       "checks":{"value":{"passed":1,"failed":0,"unfinished":0,"unrecognized_ms":0,
         "share":{"value":[35,70],"reason":null},"first_check_ms":{"value":5,"reason":null},
-        "repeats":{"value":{"count":0,"ms":0},"reason":null},"final_version":{"value":"passed","reason":null}},"reason":null}}
+        "repeats":{"value":{"count":0,"ms":0},"reason":null},"final_version":{"value":null,"reason":"ambiguous_command"}},"reason":null}}
+  },
+  {
+    "name":"another command edits the files during a check",
+    "observed":{"value":{
+      "duration_ms":130, "pauses":[], "provider_limit":[], "model":[], "between_calls":[],
+      "cutoff_ms":null,"file_states":[[0,{"value":1,"reason":null}],[60,{"value":2,"reason":null}],
+        [70,{"value":2,"reason":null}],[130,{"value":2,"reason":null}]],
+      "cpu_ms":{"value":70,"reason":null},"peak_memory_bytes":{"value":300,"reason":null}
+    },"reason":null},
+    "report":{"commands":[
+      {"start_ms":0,"end_ms":60,"steps":[["cargo","test"]],"cwd":"/src","status":"passed","start_state":1,"end_state":1},
+      {"start_ms":20,"end_ms":25,"steps":[["apply_patch"]],"cwd":"/src","status":"passed","start_state":1,"end_state":2},
+      {"start_ms":70,"end_ms":130,"steps":[["cargo","test"]],"cwd":"/src","status":"failed","start_state":1,"end_state":1}
+    ], "final_state":1},
+    "activity_digest": "98ccc13499b1ea5cd8db26f64752982ff846dcfd330c30d8bc421bfe88e8b9b7",
+    "expected":{"between_calls_ms":{"value":0,"reason":null},
+      "split":{"value":{"paused_ms":0,"checks_ms":120,"mixed_ms":0,"other_tools_ms":0,"provider_limit_ms":0,"model_ms":0,"idle_ms":10,"unknown_ms":0},"reason":null},
+      "checks":{"value":{"passed":1,"failed":1,"unfinished":0,"unrecognized_ms":0,
+        "share":{"value":[120,130],"reason":null},"first_check_ms":{"value":0,"reason":null},
+        "repeats":{"value":null,"reason":"concurrent_change"},"final_version":{"value":"failed","reason":null}},"reason":null}}
   }
 ]

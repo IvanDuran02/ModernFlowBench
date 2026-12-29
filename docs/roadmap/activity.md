@@ -29,11 +29,11 @@ Every millisecond of an attempt belongs to exactly one group.
 | Paused | The computer slept, or the coordinator could not watch for a second or more |
 | Checks | Tests, builds, type checks and linters |
 | Mixed | One command that combines a check with other work, such as an edit, a test run and a commit |
-| Other tools | Reading, searching, editing and all other commands |
+| Other tools | Reading, searching, editing and other recognized commands |
 | Provider limit | Waiting because the provider allows no call at the moment, for example during a rate limit |
-| Model | Waiting for the model while no command runs |
-| Idle | Nothing known was running |
-| Unknown | The evidence is missing |
+| Model | Waiting for the model while no recognized command runs |
+| Idle | A complete report shows no activity |
+| Unknown | The evidence is missing or no rule recognized the command |
 
 If several things run at once, the time goes to the group that comes first in this table. Together the groups add up to the `duration_ms` of the attempt. Shares leave out paused time and provider limits, so a sleeping laptop or a rate limit never looks like work.
 
@@ -141,11 +141,13 @@ The [schema](../../crates/bench-core/src/suite/activity/schema.json) covers both
 
 ### How the library handles a report
 
-`Activity::record` accepts the report separately as at most 1 MiB of JSON. The [examples](../../crates/bench-core/src/suite/activity/examples.json) use invented inputs. A command arrives with `cwd` (absolute working directory) and `steps` (1 to 16 argument vectors) in place of `invocation`, `programs` and `group`. There may be up to 4,096 commands. Only a command explicitly reported as `running` with a null end and end state can use the coordinator's cutoff. It then counts as unfinished. Never stretch a command to the next model call.
+`Activity::record` accepts the report separately as at most 1 MiB of JSON with up to 250,000 values, counting arrays and objects too. The [examples](../../crates/bench-core/src/suite/activity/examples.json) use invented inputs. A command arrives with `cwd` (absolute working directory) and `steps` (1 to 16 argument vectors) in place of `invocation`, `programs` and `group`. There may be up to 4,096 commands. Only a command explicitly reported as `running` with a null end and end state can use the coordinator's cutoff. It then counts as unfinished. Never stretch a command to the next model call.
 
 The two ordered lists in the rules name exact leading words of each argument vector. The first match wins. A shell string is opaque. These labels describe the reported invocation. For example, even `cargo test --help` matches `cargo test`, and a project script can run tests without matching any rule. A command with only checks counts as one check. A check combined with any other step is mixed. Other recognized tools go under other tools. If nothing matches, the command is unknown. Keep only labels from the rules, discard paths and arguments, and never accept a worker's own classification or invocation number.
 
-An absent report gives `not_reported`. A malformed or inconsistent report gives `invalid_report`. A null end without cutoff evidence gives `missing_end`. The report size, command and step limits give `limit`. Discard the whole report in these cases. The observed values survive unchanged. A plausible lie can still change any measure that uses a report.
+An absent report gives `not_reported`. A malformed or inconsistent report gives `invalid_report`. A null end without cutoff evidence gives `missing_end`. The report size, value, command and step limits give `limit`. Discard the whole report in these cases. The observed values survive unchanged. A plausible lie can still change any measure that uses a report.
+
+Two limits remain for [the recorder](https://github.com/IvanDuran02/ModernFlowBench/issues/44). A single background command with no known end can leave even finished checks out of the summary. The reader currently knows one revision of the rules. Keep that revision and its behavior available when introducing the next one.
 
 ### Reading the totals
 
@@ -154,8 +156,12 @@ An absent report gives `not_reported`. A malformed or inconsistent report gives 
 - `between_calls_ms` counts observed gaps excluding pauses. This bounds foreground work in those gaps. A background check can also run during a model call.
 - `split` assigns every millisecond in [priority order](#what-to-record). With no report, uncovered time is unknown. With an explicit empty list it is idle. A zero in the split means no time was assigned to that group. The check measures themselves are empty with the report's reason when a report is missing. Label a split based on harness claims as reported. Checks, mixed commands and other recognized tools take precedence over a provider limit, which in turn takes precedence over a model wait. An overlap changes the allocation while the observed intervals stay intact.
 - `checks` counts passed, failed and unfinished recognized checks. `share` is the exact pair of check milliseconds and total milliseconds after subtracting `paused_ms` and `provider_limit_ms`, or `no_active_time` if the denominator is zero. `first_check_ms` is elapsed time from launch, including pauses and provider limits, or empty with `never_checked`. `unrecognized_ms` counts the union of wholly unmatched command intervals outside pauses, even during another command. Do not add it to the split.
-- `repeats` counts checks with the same invocation and file state as the most recent such check to finish by their start. Compare the earlier **finish** with the new **start** so a check's own output stays out of this comparison. Count the union of repeat intervals outside pauses once in `ms`.
-- `final_version` is `never_checked` when the report has no recognized check. Otherwise compare the last finish with shutdown. A different state gives `changed`, an equal state gives the check's `passed` or `failed`. An unfinished last check leaves this empty with `unfinished`. No status here proves correctness.
+- `repeats` counts checks with the same invocation and file state as the most recent such check to pass or fail by their start. An interrupted check can itself be a repeat, but cannot make a later run a repeat. Compare the earlier **finish** with the new **start** so a check's own output stays out of this comparison. Count the union of repeat intervals outside pauses once in `ms`.
+- `final_version` is `never_checked` only when the report rules out a check. Otherwise compare the last finish with shutdown. A different state gives `changed`, an equal state gives the check's `passed` or `failed`. An unfinished last check leaves this empty with `unfinished`. No status here proves correctness.
+
+A mixed command can include a check without telling us when it ran or how it ended. An unrecognized step could also run checks. If either could precede the first known check, leave its start time empty with `ambiguous_command`. If either could be the last check, leave the final state empty for the same reason. Counts and shares cover only commands classified as checks.
+
+If another command ran during a check, compare the check's start and end states before using it to describe the final version or to count a later repeat. A change could be the check's own output or an edit. Leave that measure empty with `concurrent_change` if the states differ. If they cannot be compared, give the reason.
 
 Equal file state numbers from one source mean that source saw no change. Prefer the observation at each boundary. Never compare a reported number with an observed one. Missing evidence leaves the affected measure empty with `missing_state`, `different_sources` or the measurement's reason. A tie that prevents choosing the preceding or last check gives `ambiguous_order`.
 

@@ -83,6 +83,7 @@ fn invalid_or_forged_claims_cannot_change_observations() {
         ("start_ms", json!(45001)),
         ("end_ms", json!(340001)),
         ("cwd", json!("")),
+        ("cwd", json!("/work\0project")),
         ("start_ms", json!(0.1)),
         ("start_state", json!(1_u64 << 53)),
         ("steps", json!([])),
@@ -118,6 +119,11 @@ fn invalid_or_forged_claims_cannot_change_observations() {
     let mut compound = case["report"].clone();
     compound["commands"][0]["steps"] = json!(vec![["cat"]; 17]);
     check(compound.to_string().as_bytes(), Reason::Limit);
+    let mut wide = case["report"].clone();
+    wide["commands"][0]["steps"] = json!([vec![""; 250_001]]);
+    let bytes = wide.to_string();
+    assert!(bytes.len() < MAX_REPORT_BYTES);
+    check(bytes.as_bytes(), Reason::Limit);
 
     // A well-formed lie can change the reported split, never the observations.
     let mut lie = case.clone();
@@ -136,8 +142,14 @@ fn cutoff_requires_a_running_command_and_a_coordinator_stop() {
     let mut case = examples().remove(2);
     case["observed"]["value"]["cutoff_ms"] = json!(85);
     assert_eq!(record(&case).commands().unwrap()[1].end_ms, 85);
+    case["report"]["commands"][1]["end_state"] = json!(4);
+    assert_eq!(record(&case).commands(), Err(Reason::MissingEnd));
+    case["report"]["commands"][1]["end_state"] = Value::Null;
     case["report"]["commands"][1]["status"] = json!("passed");
     assert_eq!(record(&case).commands(), Err(Reason::MissingEnd));
+    case["report"]["commands"][1]["end_ms"] = json!(86);
+    assert_eq!(record(&case).commands(), Err(Reason::InvalidReport));
+    case["report"]["commands"][1]["end_ms"] = Value::Null;
     case["report"]["commands"][1]["status"] = json!("running");
     case["observed"]["value"]["cutoff_ms"] = json!(null);
     assert_eq!(record(&case).commands(), Err(Reason::MissingEnd));
@@ -163,6 +175,7 @@ fn inconsistent_coordinator_evidence_is_refused() {
         ("model", json!([[5, 4]])),
         ("model", json!([[90, 101]])),
         ("between_calls", json!([[9, 40]])),
+        ("between_calls", json!([[12, 31], [30, 37]])),
         ("model", json!(vec![[0, 0]; 10001])),
         ("cpu_ms", json!({"value": 1_u64 << 53, "reason":null})),
         ("cpu_ms", json!({"value":null,"reason":null})),
@@ -175,6 +188,7 @@ fn inconsistent_coordinator_evidence_is_refused() {
             json!([[1,{"value":3,"reason":null}],[1,{"value":2,"reason":null}]]),
         ),
         ("file_states", json!([[101,{"value":2,"reason":null}]])),
+        ("file_states", json!([[60,{"value":2,"reason":"limit"}]])),
     ] {
         let mut observed = case["observed"].clone();
         observed["value"][key] = value;
@@ -187,7 +201,7 @@ fn inconsistent_coordinator_evidence_is_refused() {
 
 #[test]
 fn only_the_coordinator_can_supply_provider_limits() {
-    let mut case = examples().pop().unwrap();
+    let mut case = examples().remove(8);
     let seen = case["observed"].clone();
     case["report"]["provider_limit"] = json!([[0, 100]]);
     let invalid = record(&case);
@@ -275,6 +289,119 @@ fn replay_checks_all_three_pins_and_the_exact_format() {
         reopen(&old.bytes()).unwrap().commands(),
         Err(Reason::NotApplicable)
     );
+    for (i, reason) in [(3, "coordinator_lost"), (6, "not_reported")] {
+        let mut doc: Value = serde_json::from_slice(&record(&examples()[i]).bytes()).unwrap();
+        doc["reported"]["reason"] = json!(reason);
+        assert!(reopen(doc.to_string().as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn mixed_and_unknown_commands_cannot_certify_the_first_or_last_check() {
+    for (steps, group) in [
+        (json!([["cargo", "test"], ["git", "commit"]]), Group::Mixed),
+        (json!([["custom"], ["cargo", "test"]]), Group::Mixed),
+        (json!([["bash", "-lc", "cargo test"]]), Group::Unknown),
+        (json!([["cat"], ["custom"]]), Group::OtherTools),
+    ] {
+        let mut case = examples().remove(0);
+        let mut uncertain = case["report"]["commands"][5].clone();
+        uncertain["steps"] = steps.clone();
+        case["report"]["commands"] = json!([uncertain]);
+        assert_eq!(record(&case).commands().unwrap()[0].group, group);
+        for field in ["first_check_ms", "final_version"] {
+            assert_eq!(measures(&case)[field]["reason"], "ambiguous_command");
+        }
+        let mut check = uncertain.clone();
+        check["steps"] = json!([["cargo", "test"]]);
+        check["start_ms"] = json!(5);
+        check["end_ms"] = json!(10);
+        uncertain["status"] = json!("failed");
+        case["report"]["commands"] = json!([check, uncertain]);
+        assert_eq!(measures(&case)["first_check_ms"]["value"], 5);
+        assert_eq!(
+            measures(&case)["final_version"]["reason"],
+            "ambiguous_command"
+        );
+        case["report"]["commands"][0]["steps"] = steps;
+        case["report"]["commands"][1]["steps"] = json!([["cargo", "test"]]);
+        assert_eq!(
+            measures(&case)["first_check_ms"]["reason"],
+            "ambiguous_command"
+        );
+        assert_eq!(measures(&case)["final_version"]["value"], "failed");
+    }
+}
+
+#[test]
+fn edits_during_a_check_leave_coverage_unknown() {
+    let mut case = examples().remove(9);
+    for observed in [true, false] {
+        if !observed {
+            case["observed"]["value"]["file_states"] = json!([]);
+            case["report"]["commands"][0]["end_state"] = json!(2);
+            case["report"]["commands"][2]["start_state"] = json!(2);
+            case["report"]["final_state"] = json!(2);
+        }
+        assert_eq!(measures(&case)["repeats"]["reason"], "concurrent_change");
+        let mut last = case.clone();
+        last["report"]["commands"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            measures(&last)["final_version"]["reason"],
+            "concurrent_change"
+        );
+    }
+    let commands = case["report"]["commands"].as_array_mut().unwrap();
+    commands.pop();
+    commands[1]["start_ms"] = json!(0);
+    commands[0]["start_ms"] = json!(5);
+    commands.swap(0, 1);
+    assert_eq!(
+        measures(&case)["final_version"]["reason"],
+        "concurrent_change"
+    );
+    case["report"]["commands"][1]["start_state"] = Value::Null;
+    assert_eq!(measures(&case)["final_version"]["reason"], "missing_state");
+}
+
+#[test]
+fn the_most_recent_completed_check_is_chosen_by_finish() {
+    let mut case = examples().remove(0);
+    let mut commands = Vec::new();
+    for (start, end, state) in [(0, 30, 2), (5, 20, 1), (50, 60, 2)] {
+        let mut cmd = case["report"]["commands"][5].clone();
+        cmd["start_ms"] = json!(start);
+        cmd["end_ms"] = json!(end);
+        cmd["start_state"] = json!(state);
+        cmd["end_state"] = json!(state);
+        commands.push(cmd);
+    }
+    case["report"]["commands"] = json!(commands);
+    assert_eq!(measures(&case)["repeats"]["value"]["count"], 1);
+    case["report"]["commands"][1]["end_ms"] = json!(30);
+    assert_eq!(measures(&case)["repeats"]["reason"], "ambiguous_order");
+    case["report"]["commands"][0]["status"] = json!("unfinished");
+    assert_eq!(measures(&case)["repeats"]["value"]["count"], 0);
+    case["report"]["commands"].as_array_mut().unwrap().remove(1);
+    assert_eq!(measures(&case)["repeats"]["value"]["count"], 0);
+    case["report"]["final_state"] = json!(3);
+    assert_eq!(measures(&case)["final_version"]["value"], "changed");
+}
+
+#[test]
+fn unmatched_time_remains_visible_even_under_known_work() {
+    let mut case = examples().remove(1);
+    let mut unknown = case["report"]["commands"][4].clone();
+    unknown["start_ms"] = json!(0);
+    unknown["end_ms"] = json!(100);
+    let check = case["report"]["commands"][2].clone();
+    case["report"]["commands"] = json!([unknown, check]);
+    let summary = record(&case).summary();
+    let split = summary.split.get().unwrap();
+    assert_eq!(split.checks_ms, 15);
+    assert_eq!(split.model_ms, 35);
+    assert_eq!(split.unknown_ms, 40);
+    assert_eq!(summary.checks.get().unwrap().unrecognized_ms, 90);
 }
 
 #[test]

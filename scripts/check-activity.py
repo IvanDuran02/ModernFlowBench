@@ -114,29 +114,51 @@ def summary(doc):
         assert a == b and None not in (left, right), "the examples require comparable states"
         return left == right
 
+    def changed_during_overlap(check):
+        concurrent = any(other is not check and other["start_ms"] < check["end_ms"]
+                         and other["end_ms"] > check["start_ms"] for other in commands)
+        return concurrent and not unchanged(check, check["start_ms"], check["start_state"])
+
     checks = [c for c in commands if c["group"] == "checks"]
+    possible = [c for c in commands if c["group"] == "mixed" or None in c["programs"]]
     outcomes = Counter(c["status"] for c in checks)
     repeats = []
     for cmd in checks:
-        earlier = [p for p in checks if p["invocation"] == cmd["invocation"] and p["end_ms"] <= cmd["start_ms"]]
-        if earlier and unchanged(max(earlier, key=lambda c: c["end_ms"]), cmd["start_ms"], cmd["start_state"]):
-            repeats.append(cmd)
-    repeated = {t for c in repeats for t in span(c)} - pauses
+        earlier = [p for p in checks if p is not cmd and p["status"] != "unfinished"
+                   and p["invocation"] == cmd["invocation"] and p["end_ms"] <= cmd["start_ms"]]
+        if earlier:
+            previous = max(earlier, key=lambda c: c["end_ms"])
+            if changed_during_overlap(previous):
+                repetition = missing("concurrent_change")
+                break
+            if unchanged(previous, cmd["start_ms"], cmd["start_state"]):
+                repeats.append(cmd)
+    else:
+        repeated = {t for c in repeats for t in span(c)} - pauses
+        repetition = known(dict(count=len(repeats), ms=len(repeated)))
     final = known("never_checked")
     first = missing("never_checked")
     if checks:
         first = known(min(c["start_ms"] for c in checks))
         last = max(checks, key=lambda c: c["end_ms"])
-        if last["status"] == "unfinished":
+        if any(c["end_ms"] >= last["end_ms"] for c in possible):
+            final = missing("ambiguous_command")
+        elif last["status"] == "unfinished":
             final = missing("unfinished")
+        elif changed_during_overlap(last):
+            final = missing("concurrent_change")
         else:
             final = known(last["status"] if unchanged(last, duration, report["final_state"]) else "changed")
+    if any(not checks or c["start_ms"] < first["value"] for c in possible):
+        first = missing("ambiguous_command")
+    if not checks and possible:
+        final = missing("ambiguous_command")
     active = duration - len(pauses) - split["provider_limit_ms"]
     result["checks"] = known(dict(
         passed=outcomes["passed"], failed=outcomes["failed"], unfinished=outcomes["unfinished"],
         unrecognized_ms=unrecognized, first_check_ms=first, final_version=final,
         share=known([split["checks_ms"], active]) if active else missing("no_active_time"),
-        repeats=known(dict(count=len(repeats), ms=len(repeated)))))
+        repeats=repetition))
     return result
 
 

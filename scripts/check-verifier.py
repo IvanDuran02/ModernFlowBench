@@ -6,7 +6,9 @@ import os
 import runpy
 import stat
 import subprocess
+import sys
 import time
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -16,7 +18,8 @@ if not __debug__:
     raise SystemExit("Assertions required")
 
 helpers = Path(__file__).resolve().parents[1] / "crates/bench-cli/src/verifier"
-observer = runpy.run_path(str(helpers / "collect.py"), init_globals={"BUILD": "trusted helper"})
+observer = runpy.run_path(str(helpers / "collect.py"),
+                          init_globals={"BUILD": "trusted helper", "MANIFEST": "manifest helper"})
 collect = observer["collect"]
 check = observer["checked_tests"]
 tests = dict(target="rates", names=["small", "zero"])
@@ -35,7 +38,8 @@ profile = ["--config", 'profile.dev.panic="unwind"', "--config", 'profile.dev.lt
            "--config", 'profile.release.panic="unwind"', "--config", 'profile.release.lto="off"']
 
 
-def regression(command, data, bound):
+def regression(command, data, bound, manifest=None):
+    assert manifest is None, "unchanged manifest"
     assert command == ["--chdir", "/work/sub", "/tools/bin/cargo", "test", "--frozen", "--jobs", "1",
                        "--target-dir", "/tmp/out", "--test", "rates", "--config", "setting", *profile,
                        "--", "--test-threads=1", "--color", "never", "--format", "pretty"], "fixed test runner"
@@ -44,7 +48,47 @@ def regression(command, data, bound):
 
 
 assert collect(job, regression) == {"tests": True}, "named project tests"
-assert collect(job, lambda *_: None) == {"tests": False}, "unsuccessful runner"
+assert collect(job, lambda *_, **kwargs: None) == {"tests": False}, "unsuccessful runner"
+
+
+def manifests():
+    effective = runpy.run_path(str(helpers / "manifest.py"))["effective"]
+    original = dict(package=dict(autotests=False), test=[dict(name="rates", path="tests/rates.rs")],
+                    bin=[dict(name="helper", path="tests/helpers/helper.rs")])
+    edited = deepcopy(original)
+    edited["package"].update(version="2.0.0", metadata={"a.b": [True, 2, "α\n\"β\""]})
+    edited["bin"].append(dict(name="server", path="src/bin/server.rs"))
+    expected = deepcopy(edited)
+    assert effective(original, edited) == b"", "no overlay for unrelated edits"
+    del edited["package"]["autotests"]
+    edited["test"] = [dict(name="rates", path="tests/rates/main.rs"), dict(name="extra")]
+    for key, path in [("bin", "tests/tools/main.rs"), ("example", "./tests/ex.rs"), ("bench", "src/../tests/b.rs")]:
+        edited.setdefault(key, []).append(dict(name="added", path=path))
+    result = effective(original, edited)
+    assert result and edited == expected, "restore test declarations, keep versions and unrelated targets"
+    if sys.version_info >= (3, 11):
+        import tomllib
+        assert tomllib.loads(result.decode()) == expected, "round trip nested Cargo metadata"
+    assert effective({}, edited) and "test" not in edited and "autotests" not in edited["package"], "restore defaults"
+
+
+manifests()
+source = dict(original="old", path="/work/edited")
+for content in [None, b"", b"normalized"]:
+    calls = []
+
+    def prepare(command, data, bound, manifest=None):
+        calls.append(command)
+        if len(calls) == 1:
+            assert command == ["--chdir", "/work/sub", "/usr/bin/python3", "-I", "-S", "-c",
+                               "manifest helper"], "isolated manifest helper"
+            assert data == b"old" and bound == 16 << 20 and manifest is None, "only original manifest as input"
+            return content
+        assert manifest == ((source["path"], content) if content else None), "mount only a changed manifest"
+        return regression(command, data, bound)
+
+    assert collect(dict(job, manifest=source), prepare) == {"tests": content is not None}, "failed helper"
+    assert len(calls) == (1 if content is None else 2), "no build after a failed helper"
 
 seen = []
 binary = b"\x7fELFprogram"
@@ -156,7 +200,8 @@ def time_slices(stuck):
     remaining = 1
     launches = 0
 
-    def launch(group, args, until, command, data, bound, program):
+    def launch(group, args, until, command, data, bound, program, manifest):
+        assert manifest is None, "no overlay on the hidden probe"
         nonlocal clock, remaining, launches
         assert remaining == 1, "earlier sandbox must be gone before launch"
         assert until - clock == (7 if program is None else 2), "independent time per question"
@@ -193,7 +238,25 @@ time_slices(False)
 time_slices(True)
 
 
-def simulate(status=0, output=b"answer", tasks=0, oom=0, timeout=False, launched=1, report=True):
+def regression_timeout():
+    observe = observer["observe"]
+    clock = 20
+
+    def launch(group, args, until, command, *_):
+        nonlocal clock
+        assert command[-1] == "manifest helper" and until == 27, "both stages share one deadline"
+        clock = until
+        return b"manifest"
+
+    with patch.dict(observe.__globals__, launch_target=launch), patch("time.monotonic", lambda: clock), \
+            patch.object(Path, "read_text", return_value="1"):
+        assert observe(Path("unit"), [], dict(job, manifest=source), 7, 2) == {"tests": False}, "no time for Cargo"
+
+
+regression_timeout()
+
+
+def simulate(status=0, output=b"answer", tasks=0, oom=0, timeout=False, launched=1, report=True, overlay=None):
     # The only real handles are anonymous input and status pipes.
     events = iter([0, 0, tasks, oom])
     launch = observer["launch_target"]
@@ -205,6 +268,10 @@ def simulate(status=0, output=b"answer", tasks=0, oom=0, timeout=False, launched
 
         def spawn(argv, **kwargs):
             assert argv[:2] == ["/usr/bin/bwrap", "--json-status-fd"], "observe sandbox exit"
+            if overlay:
+                assert argv[3:7] == ["/work", "--perms", "0444", "--ro-bind-data"], "read-only manifest after tree"
+                assert argv[8:] == [overlay[0], "cargo"], "resolved manifest path"
+                assert int(argv[7]) in kwargs["pass_fds"] and os.read(int(argv[7]), 100) == overlay[1], "mount data"
             assert os.read(kwargs["stdin"], 100) == b"question", "single target input"
             assert kwargs["stderr"] == subprocess.DEVNULL, "discard diagnostics"
             with patch.object(Path, "write_text", autospec=True) as write:
@@ -217,10 +284,12 @@ def simulate(status=0, output=b"answer", tasks=0, oom=0, timeout=False, launched
             return start.return_value
 
         start.side_effect = spawn
-        return launch(None, [], time.monotonic() + 30, ["/probe"], b"question", 6, binary)
+        return launch(None, ["/work"], time.monotonic() + 30, ["cargo" if overlay else "/probe"],
+                      b"question", 6, None if overlay else binary, overlay)
 
 
 assert simulate() == b"answer", "observed response"
+assert simulate(overlay=(source["path"], b"normalized")) == b"answer", "mounted manifest"
 try:
     assert simulate(oom=1, report=False) is None, "observed OOM kill after launch"
 except ValueError as error:

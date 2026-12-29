@@ -44,7 +44,7 @@ def prefer_sandbox():
     Path("/proc/self/oom_score_adj").write_text("1000")
 
 
-def launch_target(group, args, until, command, data, bound, binary=None):
+def launch_target(group, args, until, command, data, bound, binary=None, manifest=None):
     """Give a single sandbox a single input. Require Bubblewrap's own report
     of launch and exit. Missing service evidence is never a project failure."""
     with ExitStack() as stack:
@@ -61,6 +61,11 @@ def launch_target(group, args, until, command, data, bound, binary=None):
         if binary is not None:
             inherited.append(payload(binary))
             options += ["--perms", "0555", "--ro-bind-data", str(inherited[-1]), "/probe"]
+        if manifest is not None:
+            path, content = manifest
+            inherited.append(payload(content))
+            # The source tree is already mounted at /work.
+            args = [*args, "--perms", "0444", "--ro-bind-data", str(inherited[-1]), path]
         before = counter(group, "pids.events", "max"), counter(group, "memory.events", "oom_kill")
         try:
             child = stack.enter_context(subprocess.Popen(
@@ -108,7 +113,16 @@ def collect(job, run):
                 command += [arg, recipe["argv"][index + 1]]
         command += [*profile, "--", "--test-threads=1", "--color", "never", "--format", "pretty"]
         root = str(Path("/work") / recipe["root"])
-        output = run(["--chdir", root, *command], b"", 1 << 20)
+        overlay = None
+        if "manifest" in job:
+            source = job["manifest"]
+            content = run(["--chdir", root, "/usr/bin/python3", "-I", "-S", "-c", MANIFEST],
+                          source["original"].encode(), 16 << 20)
+            if content is None:
+                return {"tests": False}
+            if content:
+                overlay = source["path"], content
+        output = run(["--chdir", root, *command], b"", 1 << 20, manifest=overlay)
         return {"tests": output is not None and checked_tests(output.decode(errors="replace"), tests["names"])}
 
     inputs = job.pop("inputs")
@@ -143,10 +157,14 @@ def collect(job, run):
 
 
 def observe(group, args, job, seconds, per_question):
-    # The build, each question and the test target start fresh clocks.
-    def run(command, data, bound, binary=None):
-        until = time.monotonic() + (seconds if binary is None else per_question)
-        result = launch_target(group, args, until, command, data, bound, binary)
+    # The manifest helper shares the regression build's deadline.
+    build_end = time.monotonic() + seconds
+
+    def run(command, data, bound, binary=None, manifest=None):
+        until = build_end if binary is None else time.monotonic() + per_question
+        if time.monotonic() >= until:
+            return None
+        result = launch_target(group, args, until, command, data, bound, binary, manifest)
         # Reaping Bubblewrap can precede the last task in its namespace.
         # Only this observer should remain in the service between launches.
         cleanup = min(until, time.monotonic()) + 5
@@ -168,6 +186,8 @@ def main():
         sys.exit(1)
     signal.signal(signal.SIGALRM, deadline)
     job = json.load(sys.stdin)
+    if "tests" in job and sys.version_info < (3, 11):
+        raise RuntimeError("Cargo regressions require tomllib")
     seconds = job.pop("stage_seconds")
     per_question = job.pop("question_seconds")
     json.dump(observe(group, sys.argv[2:], job, seconds, per_question), sys.stdout)

@@ -44,7 +44,7 @@ fn restore_only_the_original_test_and_runner_inputs() {
 }
 
 #[test]
-fn keep_path_dependencies_and_cargo_target_names_without_added_test_code() {
+fn keep_new_path_dependencies_without_added_test_code() {
     let file = File::new(false, b"source");
     let base = Tree::new(
         [
@@ -81,18 +81,11 @@ fn keep_path_dependencies_and_cargo_target_names_without_added_test_code() {
     ] {
         expected.insert(path.into(), file.clone());
     }
-    for path in [
-        "tests/extra.rs",
-        "sub/tests/more/main.rs",
-        "tests/support/tests/extra.rs",
-    ] {
-        expected.insert(path.into(), File::new(false, b""));
-    }
     assert_eq!(clean.files(), &expected);
 }
 
 #[test]
-fn restore_original_helper_crates_and_avoid_alternate_module_paths() {
+fn restore_original_helper_sources_and_keep_edited_manifests() {
     let original = File::new(false, b"original");
     let edit = File::new(false, b"edit");
     let mut files = std::collections::BTreeMap::new();
@@ -111,7 +104,7 @@ fn restore_original_helper_crates_and_avoid_alternate_module_paths() {
     files.insert("linked/Cargo.toml".into(), File::link("manifest"));
     let base = Tree::new(files.clone()).unwrap();
     let mut expected = files.clone();
-    for path in ["Cargo.toml", "linked/manifest", "tests/bin/helper.rs"] {
+    for path in ["Cargo.toml", "linked/manifest", "tests/support/Cargo.toml"] {
         files.insert(path.into(), edit.clone());
         expected.insert(path.into(), edit.clone());
     }
@@ -119,6 +112,7 @@ fn restore_original_helper_crates_and_avoid_alternate_module_paths() {
         "tests/rates/main.rs",
         "tests/detail.rs",
         "tests/bin/main.rs",
+        "tests/bin/helper.rs",
         "tests/bin/.cargo/config",
         "tests/bin/mod.rs",
         "tests/common.rs",
@@ -130,11 +124,8 @@ fn restore_original_helper_crates_and_avoid_alternate_module_paths() {
     ] {
         files.insert(path.into(), edit.clone());
     }
-    files.insert("tests/support/Cargo.toml".into(), edit.clone());
     files.remove("tests/rates.rs");
     files.remove("tests/common/mod.rs");
-    expected.insert("tests/bin/main.rs".into(), File::new(false, b""));
-    expected.insert("linked/tests/extra.rs".into(), File::new(false, b""));
     assert_eq!(
         restored(&base, &Tree::new(files).unwrap()).unwrap().files(),
         &expected
@@ -273,6 +264,64 @@ fn both_the_review_and_original_snapshot_are_required_before_installation() {
     assert!(review(&record, Probe::Executable, None, prepared::LIMITS, 2).is_err());
     record.recipe.services_digest = record.recipe.packages_digest.take();
     assert!(review(&record, Probe::Executable, None, prepared::LIMITS, 2).is_err());
+}
+
+#[test]
+fn regression_manifest_comes_from_the_original_at_the_recipe_root() {
+    let (mut record, _) = example();
+    let mut pin = review(&record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
+    pin.regression = Some(RustTests {
+        target: "rates".into(),
+        names: ["small".into()].into(),
+    });
+    record.recipe.root = "pkg".into();
+    let tree = |path: &str, contents: &[u8]| {
+        Tree::new(
+            [
+                ("Cargo.toml".into(), File::new(false, b"workspace")),
+                ("pkg/Cargo.toml".into(), File::link("../manifest")),
+                ("manifest".into(), File::link(path)),
+                (path.into(), File::new(false, contents)),
+            ]
+            .into(),
+        )
+        .unwrap()
+    };
+    let original = tree("base", b"old");
+    let queries = [
+        Query {
+            check_id: PROJECT_TESTS,
+            input: "",
+        },
+        Query {
+            check_id: "private",
+            input: "ten",
+        },
+    ];
+    for changed in [true, false] {
+        let edit = tree("edited", if changed { b"new" } else { b"old" });
+        let mut runs = 0;
+        let result = collect(
+            &original,
+            &record.recipe,
+            &pin,
+            &edit,
+            &queries,
+            |_, job| {
+                runs += 1;
+                if job.get("tests").is_some() {
+                    let overlay = changed.then(|| json!({"original":"old","path":"/work/edited"}));
+                    assert_eq!(job.get("manifest"), overlay.as_ref());
+                    Some(Response::Tests(true))
+                } else {
+                    assert!(job.get("manifest").is_none());
+                    Some(Response::Answers(vec![None]))
+                }
+            },
+        );
+        assert!(result.is_some());
+        assert_eq!(runs, 2);
+    }
 }
 
 #[test]

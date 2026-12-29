@@ -22,6 +22,7 @@ use std::{
     process::Command,
 };
 
+const MANIFEST: &str = include_str!("manifest.py");
 const COLLECT: &str = include_str!("collect.py");
 const BUILD: &str = include_str!("compile.py");
 const MAX_REPLY: u64 = 8 << 20;
@@ -49,6 +50,7 @@ pub fn review(
         linux::identity(),
         include_str!("project.rs"),
         COLLECT,
+        MANIFEST,
         BUILD
     ]));
     Verification::new(
@@ -173,7 +175,18 @@ fn collect(
         // An edit can make the restored tree invalid, for example by
         // linking a new source file to an added test that we remove.
         if let Some(clean) = restored(base, tree) {
-            let job = json!({"recipe":recipe,"tests":tests});
+            let mut job = json!({"recipe":recipe,"tests":tests});
+            if let Some((_, original)) = manifest(base, &recipe.root)
+                && let Some((path, edited)) = manifest(&clean, &recipe.root)
+                && original != edited
+            {
+                // The observer passes this only to a separate, read-only
+                // sandbox that runs before the regression build.
+                job["manifest"] = json!({
+                    "original": std::str::from_utf8(original).ok()?,
+                    "path": format!("/work/{path}")
+                });
+            }
             let Response::Tests(passed) = run(&clean, job)? else {
                 return None;
             };
@@ -234,9 +247,10 @@ fn command(
     nonce: u128,
 ) -> Command {
     let script = format!(
-        "__name__ = 'verify'\n{}\nBUILD = {}\n{COLLECT}\nmain()",
+        "__name__ = 'verify'\n{}\nBUILD = {}\nMANIFEST = {}\n{COLLECT}\nmain()",
         linux::CHECK,
-        json!(BUILD)
+        json!(BUILD),
+        json!(MANIFEST)
     );
     let mut run = Command::new(linux::TIMEOUT);
     let mut service_limits = pin.limits.clone();
@@ -291,8 +305,12 @@ fn test_input(base: &Tree, tree: &Tree, path: &str) -> bool {
     }) {
         return true;
     }
-    // Restore all original helpers, including their manifests. Only a
-    // newly added crate can contribute new build inputs under tests/.
+    // Cargo resolves the edited lockfile against all edited manifests,
+    // including versions of helper crates under tests/.
+    if Path::new(path).ends_with("Cargo.toml") {
+        return false;
+    }
+    // Restore original helpers. Keep new crates as build dependencies.
     let mut tests = false;
     for (i, _) in path.match_indices('/') {
         let dir = &path[..i];
@@ -308,52 +326,19 @@ fn test_input(base: &Tree, tree: &Tree, path: &str) -> bool {
     tests
 }
 
-fn cargo_target(
-    base: &Tree,
-    edited: &Tree,
-    path: &str,
-    file: &mut modernflowbench_core::suite::File,
-) -> bool {
-    let (root, tail) = if let Some((dir, name)) = path.rsplit_once("/tests/") {
-        (format!("{dir}/"), name)
-    } else if let Some(name) = path.strip_prefix("tests/") {
-        (String::new(), name)
-    } else {
-        return false;
-    };
-    let manifest = format!("{root}Cargo.toml");
-    if !edited.files().contains_key(&manifest)
-        || (!edited.is_link(&manifest)
-            && edited.files().get(&manifest) == base.files().get(&manifest))
-    {
-        return false;
+/// A manifest can be a link. Mount over its resolved file in the
+/// validated tree, never over a path supplied by the sandbox.
+fn manifest<'a>(tree: &'a Tree, root: &str) -> Option<(&'a str, &'a [u8])> {
+    let path = Path::new(root).join("Cargo.toml");
+    let (key, file) = tree.files().get_key_value(path.to_str()?)?;
+    let mut resolved = key.as_str();
+    if file.target().is_some() {
+        let edges = links::inspect(tree.files(), |f| f.target(), |_| false).ok()?;
+        while let Some(Some(dest)) = edges.get(resolved) {
+            resolved = dest;
+        }
     }
-    // Cargo builds helper binaries for integration tests. Retain new
-    // helpers under tests/bin/ but never replace an original one.
-    if tail.starts_with("bin/")
-        && tail.ends_with(".rs")
-        && !matches!(tail, "bin/main.rs" | "bin/mod.rs")
-    {
-        return true;
-    }
-    // Cargo resolves every pathless [[test]], even for --test other.
-    // Keep an empty file only if the original module or target does not
-    // already occupy that name in one of Rust's other layouts.
-    let Some(name) = tail
-        .strip_suffix("/main.rs")
-        .or_else(|| tail.strip_suffix(".rs"))
-        .filter(|s| !s.contains('/'))
-    else {
-        return false;
-    };
-    if [".rs", "/main.rs", "/mod.rs"].iter().any(|suffix| {
-        base.files()
-            .contains_key(&format!("{root}tests/{name}{suffix}"))
-    }) {
-        return false;
-    }
-    *file = modernflowbench_core::suite::File::new(false, b"");
-    true
+    Some((resolved, tree.files()[resolved].bytes()))
 }
 
 /// Select original test files by name and their entire original link chain.
@@ -371,17 +356,11 @@ fn restored(base: &Tree, edited: &Tree) -> Option<Tree> {
         }
     }
     let mut files = edited.files().clone();
-    files.retain(|path, file| {
-        if path
-            .match_indices('/')
-            .any(|(i, _)| restore.contains(&path[..i]))
-        {
-            return false;
-        }
-        if !test_input(base, edited, path) {
-            return true;
-        }
-        !base.files().contains_key(path) && cargo_target(base, edited, path, file)
+    files.retain(|path, _| {
+        !test_input(base, edited, path)
+            && !path
+                .match_indices('/')
+                .any(|(i, _)| restore.contains(&path[..i]))
     });
     for name in restore {
         for (i, _) in name.match_indices('/') {

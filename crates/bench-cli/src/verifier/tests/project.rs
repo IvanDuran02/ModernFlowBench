@@ -465,7 +465,12 @@ fn rust_library_grades_twice_against_private_inputs_and_restored_tests() {
                     Some(("tests/extra.rs", "uncompilable")),
                     "verified",
                 ),
-                (REFERENCE, Some((MANIFEST, disabled.as_str())), "regression"),
+                (REFERENCE, Some((MANIFEST, disabled.as_str())), "verified"),
+                (
+                    REGRESSION,
+                    Some((MANIFEST, disabled.as_str())),
+                    "regression",
+                ),
                 (
                     REGRESSION,
                     Some((SUPPORT, "pub fn same(_: usize, _: usize) {}")),
@@ -537,7 +542,9 @@ fn a_fix_can_change_cargo_profiles_and_declare_new_tests() {
             "[build]\ntarget='x86_64-unknown-linux-gnu'",
             "[[test]]\nname = 'extra'",
             DEPENDENCY,
-            "[[bin]]\nname='helper'\npath='tests/bin/helper.rs'",
+            "[[bin]]\nname='helper'\npath='tests/helpers/echo.rs'",
+            "[[bench]]\nname='bench'\npath='tests/helpers/echo.rs'",
+            "[[example]]\nname='example'\npath='tests/helpers/echo.rs'",
         ] {
             let mut files = fixed.clone();
             if config.starts_with("[build]") {
@@ -561,9 +568,9 @@ fn a_fix_can_change_cargo_profiles_and_declare_new_tests() {
                     files.insert(path.into(), File::new(false, source.as_bytes()));
                 }
             }
-            if config.starts_with("[[bin]]") {
+            if config.contains("tests/helpers/") {
                 files.insert(
-                    "tests/bin/helper.rs".into(),
+                    "tests/helpers/echo.rs".into(),
                     File::new(false, b"fn main() {}"),
                 );
             }
@@ -606,22 +613,42 @@ fn moved_tests_and_renamed_assertions_use_the_original_helpers() {
         let manifest = std::str::from_utf8(base.files()[MANIFEST].bytes()).unwrap();
         let changed = manifest.replace("[package]", "[package]\ndescription='units'");
         fixed.insert(MANIFEST.into(), File::new(false, changed.as_bytes()));
-        for (from, to) in [
-            ("tests/common/mod.rs", "tests/common.rs"),
-            (TEST, "tests/rates/main.rs"),
-            ("", ""),
-        ] {
+        for kind in ["module", "target", "explicit", "version", "rename"] {
             let mut files = fixed.clone();
-            if from.is_empty() {
-                for path in [TEST, "tests/common/mod.rs", SUPPORT] {
-                    let text = std::str::from_utf8(files[path].bytes())
-                        .unwrap()
-                        .replace("same", "equal");
-                    files.insert(path.into(), File::new(false, text.as_bytes()));
+            match kind {
+                "module" => {
+                    let moved = files.remove("tests/common/mod.rs").unwrap();
+                    files.insert("tests/common.rs".into(), moved);
                 }
-            } else {
-                let moved = files.remove(from).unwrap();
-                files.insert(to.into(), moved);
+                "target" | "explicit" => {
+                    let moved = files.remove(TEST).unwrap();
+                    files.insert("tests/rates/main.rs".into(), moved);
+                    if kind == "explicit" {
+                        let declared = format!(
+                            "{changed}\n[[test]]\nname='rates'\npath='tests/rates/main.rs'\n"
+                        );
+                        files.insert(MANIFEST.into(), File::new(false, declared.as_bytes()));
+                    }
+                }
+                "version" => {
+                    for path in ["tests/support/Cargo.toml", "Cargo.lock"] {
+                        let new = std::str::from_utf8(files[path].bytes()).unwrap().replace(
+                            "name='support'\nversion='0.1.0'",
+                            "name='support'\nversion='0.2.0'",
+                        );
+                        assert!(new.contains("0.2.0"));
+                        files.insert(path.into(), File::new(false, new.as_bytes()));
+                    }
+                }
+                "rename" => {
+                    for path in [TEST, "tests/common/mod.rs", SUPPORT] {
+                        let text = std::str::from_utf8(files[path].bytes())
+                            .unwrap()
+                            .replace("same", "equal");
+                        files.insert(path.into(), File::new(false, text.as_bytes()));
+                    }
+                }
+                _ => unreachable!(),
             }
             assert_eq!(
                 driver.observe(&Tree::new(files).unwrap(), &checks, 0),
@@ -629,7 +656,7 @@ fn moved_tests_and_renamed_assertions_use_the_original_helpers() {
                     ("ten".into(), Some("63".into())),
                     (PROJECT_TESTS.into(), Some("ok".into()))
                 ]),
-                "{from} -> {to}"
+                "{kind}"
             );
         }
     });
@@ -760,6 +787,10 @@ fn an_absent_function_is_a_missed_requirement_on_a_healthy_project() {
                 (source(ORIGINAL, REFERENCE), "verified"),
                 (source(ORIGINAL, ALTERNATIVE), "verified"),
                 (source(REGRESSION, REFERENCE), "regression"),
+                (
+                    source(ORIGINAL, REFERENCE).replace("fn cost(", "fn price("),
+                    "regression",
+                ),
             ]
             .into_iter()
             .enumerate()

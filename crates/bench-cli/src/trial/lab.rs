@@ -1,5 +1,5 @@
 //! Hostile workers in the real sandbox. None of them uses the network or any
-//! account, and nothing here is started by ordinary tests.
+//! account. Ordinary tests here never start a sandbox.
 use super::{
     tests::{Account, Fake, check_end_with_detail, demand, hasty, never, setup},
     *,
@@ -46,7 +46,44 @@ fn trial_in(scratch: &Scratch, body: &str) -> Trial {
     let turn = runner.turn().unwrap().unwrap();
     runner.run(turn, None, &never()).unwrap()
 }
-/// `act` gets the name of the service one second after the start.
+
+/// Each trial here has a fresh journal. A lease alone can still precede
+/// the service, especially when the coordinator was stopped during setup.
+fn wait_for_launch(dir: &Path, mut wait: impl FnMut(Duration)) {
+    let db = journal::open(dir).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while journal::launched(&db).unwrap() == 0 {
+        assert!(Instant::now() < end, "sandbox did not launch");
+        wait(Duration::from_millis(10));
+    }
+    wait(Duration::from_secs(1));
+}
+
+#[test]
+fn cleanup_timer_starts_only_after_launch() {
+    let plan = locked();
+    let runner = Fake::new(|_, _| {}).create(&plan).unwrap();
+    let db = runner.database().unwrap();
+    let attempt = "a".repeat(32);
+    journal::lease(&db, &attempt, 0, "boot").unwrap();
+    let mut polls = 0;
+    let mut timer = false;
+    wait_for_launch(&runner.dir, |delay| {
+        if delay == Duration::from_secs(1) {
+            assert_eq!(journal::launched(&db).unwrap(), 1);
+            timer = true;
+        } else {
+            polls += 1;
+            assert!(polls <= 2);
+            if polls == 2 {
+                journal::launch(&db, &attempt).unwrap();
+            }
+        }
+    });
+    assert!(timer);
+}
+
+/// `act` gets the service name one second after launch.
 fn trial_of(plan: &Locked, body: &str, cancel: &AtomicBool, act: &(dyn Fn(&str) + Sync)) -> Trial {
     let scratch = Scratch::new();
     let trial = {
@@ -57,7 +94,7 @@ fn trial_of(plan: &Locked, body: &str, cancel: &AtomicBool, act: &(dyn Fn(&str) 
         let name = service(&turn.attempt);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                sleep(Duration::from_secs(1));
+                wait_for_launch(&dir, sleep);
                 act(&name);
             });
             runner.run(turn, None, cancel).unwrap()

@@ -148,7 +148,9 @@ fn totals_only_records_keep_their_original_policy_and_grade() {
     assert!(!policy.matches(".git") && !policy.matches("pkg/.tox"));
     let mut counts = Omitted::for_policy(Some(policy));
     counts.add(4).unwrap();
-    counts.finish_root("target", (0, 0));
+    let mut roots = OutputRoots::default();
+    roots.finish_root(&mut counts, "target", (0, 0));
+    let counts = roots.finish(counts);
     assert_eq!(json!(counts), json!({"files":1,"bytes":4}));
     let run = Run::new(&plan, setup()).unwrap();
     let mut fixture = Fixture::load();
@@ -208,9 +210,11 @@ fn private_folder_rows_must_agree_with_counts_and_policy() {
     };
     let mut total = Omitted::default();
     total.add(9).unwrap();
-    total.finish_root("src/build", (0, 0));
+    let mut roots = OutputRoots::default();
+    roots.finish_root(&mut total, "src/build", (0, 0));
     total.add(1).unwrap();
-    total.finish_root("tests/.tox", (1, 9));
+    roots.finish_root(&mut total, "tests/.tox", (1, 9));
+    let total = roots.finish(total);
     let trial = record(total.clone()).unwrap();
     let attempt = document(trial.objects(), trial.attempt());
     let capture = document(trial.objects(), trial.capture().unwrap());
@@ -286,31 +290,56 @@ fn private_folder_rows_must_agree_with_counts_and_policy() {
 }
 
 #[test]
+fn all_five_source_like_names_get_individual_paths() {
+    let mut total = Omitted::default();
+    let mut roots = OutputRoots::default();
+    let names = ["build", "dist", "target", "venv", "node_modules"];
+    for name in names {
+        let before = (total.files, total.bytes);
+        total.add(3).unwrap();
+        roots.finish_root(&mut total, &format!("src/{name}"), before);
+    }
+    let rows = roots.finish(total).folders.unwrap();
+    assert!(rows.caches.is_empty());
+    assert_eq!(rows.unlisted, 0);
+    for name in names {
+        let row = &rows.paths[&format!("src/{name}")];
+        assert_eq!((row.files, row.bytes), (1, 3));
+    }
+}
+
+#[test]
 fn bounded_folder_rows_do_not_depend_on_iteration_order() {
     let collect = |indices: Vec<u64>| {
         let mut total = Omitted::default();
-        for path in ["a/.nox", "b/.nox", "bad\nname/build"] {
+        let mut roots = OutputRoots::default();
+        roots.finish_root(&mut total, "a/dist", (0, 0));
+        for path in ["a/.nox", "b/.nox", "bad\nname/build", "z/build"] {
             let before = (total.files, total.bytes);
             total.add(2).unwrap();
-            total.finish_root(path, before);
+            roots.finish_root(&mut total, path, before);
         }
         for n in indices {
             let before = (total.files, total.bytes);
             total.add(n).unwrap();
-            total.finish_root(&format!("src/{n:02}/target"), before);
+            roots.finish_root(&mut total, &format!("src/{n:02}/target"), before);
+            let empty = (total.files, total.bytes);
+            roots.finish_root(&mut total, &format!("a/{n:02}/target"), empty);
         }
-        total
+        roots.finish(total)
     };
     let total = collect((0..20).collect());
     assert_eq!(total, collect((0..20).rev().collect()));
     let rows = total.folders.as_ref().unwrap();
-    assert_eq!((total.files, total.bytes), (23, 196));
+    assert_eq!((total.files, total.bytes), (24, 198));
     assert_eq!(json!(rows.caches), json!({".nox":{"files":2,"bytes":4}}));
-    assert_eq!(rows.unlisted, 5);
+    assert_eq!(rows.unlisted, 27);
     let paths = &rows.paths;
     assert_eq!(paths.len(), 16);
-    assert_eq!(paths["src/15/target"].bytes, 15);
-    assert!(!paths.contains_key("src/16/target"));
+    assert_eq!(paths["z/build"].bytes, 2);
+    assert_eq!(paths["src/00/target"].files, 1);
+    assert_eq!(paths["src/14/target"].bytes, 14);
+    assert!(!paths.contains_key("src/15/target"));
     assert!(total.consistent(locked().generated_dirs().unwrap()));
 }
 
@@ -398,7 +427,9 @@ fn counts_belong_to_captures_with_a_policy() {
         bytes: 9 << 20,
         ..Default::default()
     };
-    full.finish_root("target", (0, 0));
+    let mut roots = OutputRoots::default();
+    roots.finish_root(&mut full, "target", (0, 0));
+    let full = roots.finish(full);
     for omitted in [Omitted::default(), full] {
         let row = Report {
             omitted: Some(omitted.clone()),

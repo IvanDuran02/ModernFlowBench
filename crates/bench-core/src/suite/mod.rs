@@ -73,10 +73,11 @@ pub use plan::{
 pub use profile::{Profile, Start};
 pub use records::{Id, Namespace, Objects, Sha, Stamp};
 pub use run::{
-    Edit, End, Limits, MAX_OPERATIONS, Omitted, Proof, Quota, Report, Run, Setup, Trial, own_exit,
+    Edit, End, Limits, MAX_OPERATIONS, Omitted, OutputRoots, Proof, Quota, Report, Run, Setup,
+    Trial, own_exit,
 };
 pub use strict::MAX_JSON;
-pub use tree::{File, MAX_BYTES, MAX_FILE, MAX_FILES, Patch, Tree};
+pub use tree::{File, MAX_BYTES, MAX_FILE, MAX_FILES, Patch, Tree, valid_path};
 
 pub type Result<T> = std::result::Result<T, Refusal>;
 

@@ -63,7 +63,7 @@ A positive pause total marks the time in the trial. The frozen attempt refers to
 
 ## What counts as the edit
 
-An edit is the difference between the arm's starting files and the source left in `/work`. Empty folders and permissions other than the executable bit are no part of it.
+An edit is the difference between the arm's starting files and the source left in `/work`. Empty folders and permissions other than the executable bit are no part of it. If a source name is invalid UTF-8, the private refusal identifies the closest parent that is a valid project path, when there is one.
 
 The [locked list of build folders](suite.md#reserve-build-folders) applies at every depth and in every arm. Inside them the coordinator counts entries using metadata only. It never opens a file for reading or follows a link. The private evidence keeps totals and a bounded folder summary. As with scratch space, the contents are unavailable for later inspection, including for grader markers. An unexpected file elsewhere stays in the edit, even if a build produced it or the worker added it to `.gitignore`.
 
@@ -140,7 +140,9 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 
 ## Private formats
 
-**All fields are private,** and a changed field needs a new format name. The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The provenance and the identity of the agent are unknown, and tokens are unsupported.
+**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` becomes fixed when all of M3.0 and M3.1 have merged. Until then we can add fields under this name because no user command writes these trials yet. Earlier records keep their original bytes and digests.
+
+The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The provenance and the identity of the agent are unknown, and tokens are unsupported.
 
 | Format | Field | Meaning and units |
 | --- | --- | --- |
@@ -160,9 +162,9 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 | | `operations` | Requests, in order, at most 10,000. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |
 | | `answer_digest`, `edit_digest` | The bytes of the answer and the `edit-1` or `edit-2` document. `null` if there is none. |
 | | `omitted.files`, `omitted.bytes` | Required for a collected edit under `locked-plan-2`. Count every non-directory entry once per name. Sum logical lengths in bytes, including holes in sparse files and each symbolic link's own text. An empty folder contributes zero files and zero bytes. |
-| | `omitted.folders.paths` | Up to 16 outermost `build`, `dist`, `node_modules`, `target` or `venv` directories, keyed by project-relative path. Keep the first in UTF-8 byte order. Each row counts `files` and `bytes` in the entire subtree, including nested output. |
+| | `omitted.folders.paths` | Up to 16 outermost `build`, `dist`, `node_modules`, `target` or `venv` directories, keyed by project-relative path. Prefer folders containing files (even zero-byte files), then names that occur less often among all outermost omitted directories, then earlier paths in UTF-8 byte order. The selected paths are stored in byte order. Each row counts `files` and `bytes` in the entire subtree, including nested output. |
 | | `omitted.folders.caches` | The same counts summed by name for all other reserved directories. Hundreds of `__pycache__` folders use one row and no path slots. |
-| | `omitted.folders.unlisted` | Number of outermost directories in neither map. This includes paths beyond the first 16 and paths the project cannot represent, such as names with control characters or invalid UTF-8, or paths over 2,048 bytes. Their files and bytes still count in the totals. |
+| | `omitted.folders.unlisted` | Number of outermost directories in neither map. This includes paths outside the selected 16 and paths the project cannot represent, such as names with control characters or invalid UTF-8, or paths over 2,048 bytes. Their files and bytes still count in the totals. |
 | | `omitted_reason` | In place of the counts, `no_capture` if there is no edit to inspect or `legacy_plan` if the plan captured the whole project. Absent when the counts are present. |
 | | `proof` | Why nothing runs any more. `emptied` if the control group was killed and is empty or gone, `absent` if the service manager does not know the service, `restarted` if the computer has started again since. |
 | | `protected`, `managed` | Changed paths of each kind. New trials list a managed path only under `managed`. |

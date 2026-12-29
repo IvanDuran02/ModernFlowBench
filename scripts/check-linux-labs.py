@@ -97,7 +97,7 @@ def ignored_tests(*targets):
     return re.findall(r"^(.+): test$", listing.stdout, re.MULTILINE)
 
 
-workspace = ignored_tests("--workspace", "--tests")
+workspace = ignored_tests("--workspace", "--all-targets", "--features", "fixture-tests")
 ignored = set(workspace)
 assert len(workspace) == len(ignored), "give each opt-in test a distinct path"
 cli = set(ignored_tests("-p", "modernflowbench", "--lib"))

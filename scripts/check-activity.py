@@ -50,7 +50,7 @@ def chain(line, bash):
     line = line.rstrip(" \t\n").removesuffix(";")
     if "\n" in line or "\r" in line:
         raise ValueError
-    words, parts, redirect, target, before = [], [], False, False, ""
+    words, parts, file_redirect, target, before = [], [], False, False, ""
     pos = 0
     while pos < len(line):
         if line[pos] in " \t":
@@ -61,19 +61,20 @@ def chain(line, bash):
             raise ValueError
         token, pos = match.group(), match.end()
         if re.fullmatch(WORD, token):
+            literal = re.sub(r'''(?:'([^']*)'|"([^"]*)")''', lambda m: m[1] or m[2] or "", token)
             if target:
+                file_redirect |= literal != "/dev/null"
                 target = False
             elif words or not re.match(r"[A-Za-z_][A-Za-z_0-9]*=", token):
-                words.append(re.sub(r'''(?:'([^']*)'|"([^"]*)")''', lambda m: m[1] or m[2] or "", token))
+                words.append(literal)
         elif target:
             raise ValueError
         elif token in OPERATORS:
             if not words or len(parts) == 15:
                 raise ValueError
-            parts.append((before, words, redirect))
-            before, words, redirect = token, [], False
+            parts.append((before, words, file_redirect))
+            before, words, file_redirect = token, [], False
         else:
-            redirect = True
             target = token not in {"2>&1", "1>&2", ">&2"}
             if target and token not in {"<", "0<", ">", "1>", "2>", ">>", "1>>", "2>>"}:
                 if not bash or token not in {"&>", "&>>"}:
@@ -82,7 +83,7 @@ def chain(line, bash):
                 raise ValueError
     if not words or target:
         raise ValueError
-    return parts + [(before, words, redirect)]
+    return parts + [(before, words, file_redirect)]
 
 
 def program(argv, failed, allow_shell):
@@ -109,21 +110,21 @@ def shell(line, failed, wrapper=""):
     parts = chain(line, wrapper.endswith("bash"))
     labels, pipeline, trailer, masked = [], False, False, False
     condition = ""
-    for i, (before, argv, redirect) in enumerate(parts):
+    for i, (before, argv, file_redirect) in enumerate(parts):
         after = parts[i+1][0] if i+1 < len(parts) else ""
         names, hidden = program(argv, failed, not wrapper)
         check = any(p in rules["checks"] for p in names)
         pipe_filter = pipeline and before == "|" and argv[0] in rules["filters"]
-        trailer = ((pipeline or trailer) and not redirect and before in {"||", ";", "&&"}
+        trailer = ((pipeline or trailer) and not file_redirect and before in {"||", ";", "&&"}
                    and argv[0] in {"true", "echo"})
-        move = argv[0] == "cd" and len(argv) == 2 and not redirect and after in {"&&", ";"}
+        move = argv[0] == "cd" and len(argv) == 2 and not file_redirect and after in {"&&", ";"}
         if not (move or pipe_filter or trailer):
             labels.extend(names)
         pipeline = pipe_filter or check
         if before != "|":
             condition = before
         skipped = (condition == "&&" and failed) or (condition == "||" and not failed)
-        masked |= hidden or (check and (bool(after) or skipped or (failed and redirect)))
+        masked |= hidden or (check and (bool(after) or skipped or (failed and file_redirect)))
     return labels, masked
 
 

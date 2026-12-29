@@ -126,7 +126,7 @@ fn parse(mut line: &str, shell: Shell, status: Status) -> Option<Parsed> {
     let mut trailer = false;
     let mut skipped = false;
     for _ in 0..MAX_STEPS {
-        let (words, redirected) = command(&mut line, matches!(shell, Shell::Bash))?;
+        let (words, file_redirect) = command(&mut line, matches!(shell, Shell::Bash))?;
         let after = ["&&", "||", ";", "|"]
             .into_iter()
             .find(|op| line.starts_with(op));
@@ -136,14 +136,14 @@ fn parse(mut line: &str, shell: Shell, status: Status) -> Option<Parsed> {
         let item = program(&words, matches!(shell, Shell::Unspecified), status)?;
         let name = words[0].as_str();
         let cd =
-            name == "cd" && words.len() == 2 && !redirected && matches!(after, Some("&&" | ";"));
+            name == "cd" && words.len() == 2 && !file_redirect && matches!(after, Some("&&" | ";"));
         // A filter sees the pipeline's output. Its exit status says nothing
         // about the check. An output redirect on echo may instead be an edit.
         let filter = before == "|" && pipeline && RULES.filters.contains(&words[0]);
         // Further messages are harmless too, but a pipe after echo carries
         // the message, not the check output. Keep its consumers visible.
         trailer = (pipeline || trailer)
-            && !redirected
+            && !file_redirect
             && matches!(before, "||" | ";" | "&&")
             && matches!(name, "true" | "echo");
         pipeline = filter || item.checks();
@@ -155,7 +155,7 @@ fn parse(mut line: &str, shell: Shell, status: Status) -> Option<Parsed> {
                 ("&&", Status::Failed) | ("||", Status::Passed)
             );
         }
-        let hidden = after.is_some() || skipped || (redirected && status == Status::Failed);
+        let hidden = after.is_some() || skipped || (file_redirect && status == Status::Failed);
         result.masked |= item.masked || (item.checks() && hidden);
         if !cd && !filter && !trailer {
             result.labels.extend(item.labels);
@@ -171,7 +171,7 @@ fn parse(mut line: &str, shell: Shell, status: Status) -> Option<Parsed> {
 
 fn command(line: &mut &str, bash: bool) -> Option<(Vec<String>, bool)> {
     let mut words = Vec::new();
-    let mut redirected = false;
+    let mut file_redirect = false;
     loop {
         *line = line.trim_start_matches([' ', '\t']);
         if let Some(rest) = ["2>&1", "1>&2", ">&2"]
@@ -181,8 +181,8 @@ fn command(line: &mut &str, bash: bool) -> Option<(Vec<String>, bool)> {
             if !rest.is_empty() && !rest.starts_with([' ', '\t', ';', '&', '|', '>', '<']) {
                 return None;
             }
+            // Joining the worker's open streams needs no file.
             *line = rest;
-            redirected = true;
             continue;
         }
         // Other shells can read &> as a background command followed by a
@@ -193,12 +193,13 @@ fn command(line: &mut &str, bash: bool) -> Option<(Vec<String>, bool)> {
             .find_map(|op| line.strip_prefix(op))
         {
             *line = rest.trim_start_matches([' ', '\t']);
-            word(line)?;
-            redirected = true;
+            // The sandbox provides /dev/null. A different path can fail
+            // to open, even if a later redirect replaces it.
+            file_redirect |= word(line)? != "/dev/null";
             continue;
         }
         if line.is_empty() || line.starts_with([';', '&', '|']) {
-            return (!words.is_empty()).then_some((words, redirected));
+            return (!words.is_empty()).then_some((words, file_redirect));
         }
         let raw = *line;
         let arg = word(line)?;

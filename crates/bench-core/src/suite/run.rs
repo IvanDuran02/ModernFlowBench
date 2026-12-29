@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 pub const MAX_OPERATIONS: usize = 10_000;
 
 mod output;
+pub use output::OutputRoots;
 
 /// Directory entries excluded from an edit by the plan. Count each name
 /// once, including a symbolic link's own length, never its destination.

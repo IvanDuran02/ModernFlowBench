@@ -90,6 +90,7 @@ pub(super) fn capture(
     let mut free = entries(start) + MAX_ENTRIES;
     let mut output_free = Omitted::MAX_ENTRIES;
     let (mut files, mut bytes) = (BTreeMap::new(), 0);
+    let mut roots = suite::OutputRoots::default();
     let mut omitted = Omitted::for_policy(policy);
     let mut before = (0, 0);
     let mut open = |handle: File, path: String, generated| {
@@ -114,7 +115,7 @@ pub(super) fn capture(
         let Some(name) = folder.names.pop() else {
             let done = folders.pop().expect("current folder");
             if done.generated && folders.last().is_some_and(|p| !p.generated) {
-                omitted.finish_root(done.path.trim_end_matches('/'), before);
+                roots.finish_root(&mut omitted, done.path.trim_end_matches('/'), before);
                 before = (omitted.files, omitted.bytes);
             }
             continue;
@@ -198,7 +199,7 @@ pub(super) fn capture(
     }
     // Only the plan can tell whether a dangling link is managed evidence.
     // Run::record_files validates these entries before storing the edit.
-    Ok((files, omitted))
+    Ok((files, roots.finish(omitted)))
 }
 
 /// Open what a handle leads to, even if the worker has taken away its own
@@ -387,6 +388,42 @@ mod tests {
             Tree::new(collect().unwrap().0),
             Err(suite::Refusal::Path(path)) if path == ".git"
         ));
+    }
+
+    #[test]
+    fn repeated_dependency_folders_leave_room_for_source_builds() {
+        let plan = suite::fixture::locked();
+        let scratch = Scratch::new();
+        let root = File::open(&scratch.0).unwrap();
+        let package = |i| scratch.0.join(format!("packages/{i:02}/node_modules"));
+        for i in 0..16 {
+            fs::create_dir_all(package(i)).unwrap();
+        }
+        fs::create_dir_all(scratch.0.join("src/build")).unwrap();
+        fs::write(scratch.0.join("src/build/new"), "").unwrap();
+        for populated in [false, true] {
+            if populated {
+                for i in 0..16 {
+                    fs::write(package(i).join("lib"), "xy").unwrap();
+                }
+                fs::create_dir_all(scratch.0.join("a/target")).unwrap();
+            }
+            let (source, total) = capture(&root, &Tree::default(), Some(&plan)).unwrap();
+            assert!(source.is_empty());
+            let rows = total.folders.unwrap();
+            assert_eq!(
+                (total.files, total.bytes, rows.unlisted),
+                if populated { (17, 32, 2) } else { (1, 0, 1) }
+            );
+            assert_eq!(rows.paths.len(), 16);
+            assert_eq!(rows.paths["src/build"].files, 1);
+            for i in 0..15 {
+                assert!(
+                    rows.paths
+                        .contains_key(&format!("packages/{i:02}/node_modules"))
+                );
+            }
+        }
     }
 
     #[test]

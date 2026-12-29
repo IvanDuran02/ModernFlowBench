@@ -629,23 +629,31 @@ fn polling_a_live_group_is_not_a_pause() {
         memory: File::open(&events).unwrap(),
         kill: File::create(scratch.0.join("cgroup.kill")).unwrap(),
     };
-    let (stream, status) = UnixStream::pair().unwrap();
+    let (stream, _) = UnixStream::pair().unwrap();
+    let (status, _) = UnixStream::pair().unwrap();
     let unit = Unit {
         name: "test".into(),
         stream,
         status,
         group,
-        project: None,
+        project: Some(File::open(&scratch.0).unwrap()),
         client: Client(Command::new("/usr/bin/true").env_clear().spawn().unwrap()),
     };
     let start = super::Reading::now();
     let watch = Watch::new(start);
     // The worker closed its socket but the group is still populated.
     assert!(!unit.ended(&watch));
-    let until = Instant::now() + Duration::from_millis(1_100);
-    assert!(!unit.group.end(until, Some(&watch)));
-    let duration = watch.look() - start.ms();
-    assert!(duration >= 1_000);
+    // The group also takes time to empty after the final stop request.
+    let stopping = watch.look();
+    let stopped = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            sleep(Duration::from_millis(1_100));
+            fs::write(&events, "populated 0\n").unwrap();
+        });
+        Box::new(unit).stop(Some(&watch)).unwrap()
+    });
+    assert!(stopped.at - stopping >= 1_000);
+    let duration = stopped.at - start.ms();
     assert_eq!(watch.paused_ms(duration as u64), 0);
 }
 

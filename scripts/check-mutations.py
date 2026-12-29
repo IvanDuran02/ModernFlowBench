@@ -823,6 +823,8 @@ CASES = [
      "changes_after_the_deadline_do_not_count"),
     ("cli", "trial/sandbox.rs", "self.empty(end, watch)", "self.empty(end, None)",
      "polling_a_live_group_is_not_a_pause"),
+    ("cli", "trial/sandbox.rs", "self.group.end(end, watch)", "self.group.end(end, None)",
+     "polling_a_live_group_is_not_a_pause"),
     ("cli", "trial/sandbox.rs", "Instant::now() + LINGER, Some(watch)", "Instant::now() + LINGER, None",
      "polling_a_live_group_is_not_a_pause"),
     ("cli", "trial/mod.rs", "if stopped.at < deadline {", "if true {", "changes_after_the_deadline_do_not_count"),

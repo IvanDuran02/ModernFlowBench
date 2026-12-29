@@ -468,5 +468,24 @@
       "checks":{"value":{"passed":1,"failed":0,"unfinished":0,"unknown_outcome":0,"unrecognized_ms":0,
         "share":{"value":[70,100],"reason":null},"first_check_ms":{"value":10,"reason":null},
         "repeats":{"value":{"count":0,"ms":0},"reason":null},"final_version":{"value":null,"reason":"concurrent_change"}},"reason":null}}
+  },
+  {
+    "name":"two finished checks and a background command with no evidence of its end",
+    "observed":{"value":{
+      "duration_ms":100,"pauses":[[75,80]],"provider_limit":[],"model":[[45,55]],"between_calls":[],
+      "cutoff_ms":100,"file_states":[],
+      "cpu_ms":{"value":50,"reason":null},"peak_memory_bytes":{"value":300,"reason":null}
+    },"reason":null},
+    "report":{"commands":[
+      {"start_ms":10,"end_ms":20,"steps":["pytest"],"cwd":"/src","status":"failed","start_state":1,"end_state":1},
+      {"start_ms":40,"end_ms":null,"steps":["cargo test"],"cwd":"/src","status":"background","start_state":1,"end_state":null},
+      {"start_ms":60,"end_ms":70,"steps":["pytest"],"cwd":"/src","status":"passed","start_state":1,"end_state":1}
+    ],"final_state":1},
+    "activity_digest": "0b1e66c3e4fc1ffce295f68f5caff7c1e29cd10f4111478eb206724dbd8c6a82",
+    "expected":{"between_calls_ms":{"value":0,"reason":null},
+      "split":{"value":{"paused_ms":5,"checks_ms":20,"mixed_ms":0,"other_tools_ms":0,"provider_limit_ms":0,"model_ms":10,"idle_ms":30,"unknown_ms":35},"reason":null},
+      "checks":{"value":{"passed":1,"failed":1,"unfinished":0,"unknown_outcome":0,"unrecognized_ms":0,
+        "share":{"value":null,"reason":"missing_end"},"first_check_ms":{"value":10,"reason":null},
+        "repeats":{"value":null,"reason":"missing_end"},"final_version":{"value":null,"reason":"missing_end"}},"reason":null}}
   }
 ]

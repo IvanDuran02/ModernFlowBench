@@ -157,17 +157,59 @@ impl Activity {
         report: Option<&[u8]>,
         pin: &str,
     ) -> Result<Self> {
+        Self::build(
+            attempt_digest,
+            observed,
+            report.ok_or(Reason::NotReported),
+            pin,
+            None,
+        )
+    }
+
+    /// An untrusted activity-report-1 uses the same absolute boot clock as
+    /// the coordinator. Neither absolute timestamps nor raw steps survive.
+    pub fn from_harness(
+        attempt_digest: Sha,
+        observed: Reading<Observed>,
+        report: std::result::Result<&[u8], Reason>,
+        pin: &str,
+        launch_ms: u64,
+    ) -> Result<Self> {
+        Self::build(attempt_digest, observed, report, pin, Some(launch_ms))
+    }
+
+    fn build(
+        attempt_digest: Sha,
+        observed: Reading<Observed>,
+        report: std::result::Result<&[u8], Reason>,
+        pin: &str,
+        launch: Option<u64>,
+    ) -> Result<Self> {
         let rules = Rules::pinned(pin)?;
         if !observed.valid(
             Observed::valid,
-            &[Reason::CoordinatorLost, Reason::NotApplicable],
+            &[
+                Reason::CoordinatorLost,
+                Reason::NotApplicable,
+                Reason::Limit,
+                Reason::Unavailable,
+            ],
         ) {
             return Err(Refusal::Format("observed"));
         }
         let reported = match (observed.get(), report) {
             (Err(reason), _) => Reading::missing(reason),
-            (Ok(_), None) => Reading::missing(Reason::NotReported),
-            (Ok(seen), Some(bytes)) => match Report::read(bytes, seen, rules) {
+            (
+                Ok(_),
+                Err(
+                    reason @ (Reason::NotReported
+                    | Reason::InvalidReport
+                    | Reason::Limit
+                    | Reason::Unavailable),
+                ),
+            ) => Reading::missing(reason),
+            (Ok(_), Err(_)) => return Err(Refusal::Format("report reason")),
+            (Ok(seen), Ok(bytes)) => match Report::read(bytes, seen, rules, launch) {
                 Ok(report) => Reading::known(report),
                 Err(reason) => Reading::missing(reason),
             },
@@ -204,12 +246,18 @@ impl Activity {
         let reader = Rules::pinned(rules)?;
         if !doc.observed.valid(
             Observed::valid,
-            &[Reason::CoordinatorLost, Reason::NotApplicable],
+            &[
+                Reason::CoordinatorLost,
+                Reason::NotApplicable,
+                Reason::Limit,
+                Reason::Unavailable,
+            ],
         ) || !match doc.observed.get() {
             Err(reason) => doc.reported == Reading::missing(reason),
             Ok(seen) => doc.reported.valid(
                 |r| r.valid(seen, reader),
                 &[
+                    Reason::Unavailable,
                     Reason::NotReported,
                     Reason::InvalidReport,
                     Reason::MissingEnd,
@@ -228,6 +276,10 @@ impl Activity {
 
     pub fn observed(&self) -> &Reading<Observed> {
         &self.0.observed
+    }
+
+    pub fn missing_end_from_ms(&self) -> Option<u64> {
+        self.0.reported.get().ok()?.missing_end_from_ms
     }
 
     pub fn commands(&self) -> std::result::Result<&[Command], Reason> {

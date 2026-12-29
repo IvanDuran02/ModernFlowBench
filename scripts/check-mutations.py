@@ -886,7 +886,7 @@ CASES = [
      "absence_and_pause_share_the_exact_second_boundary"),
     ("cli", "trial/watch.rs", "                    self.look();\n", "", "a_late_worker_is_not_always_to_blame"),
     ("cli", "trial/watch.rs", "                    self.look();", "self.0.lock().unwrap().last = Reading::now();",
-     "a_pause_is_not_the_time_of_a_provider"),
+     "the_provider_heartbeat_records_a_gap"),
     ("cli", "trial/watch.rs", "let (working, ended) =",
      "self.0.lock().unwrap().last = Reading::now(); let (working, ended) =",
      "no_moment_is_missing_next_to_a_provider"),

@@ -122,7 +122,7 @@ impl Watch {
 mod tests {
     use super::*;
     use std::thread::sleep;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     // The boot clock advances through each simulated sleep. The monotonic
     // clock advances through a process stop but not a system sleep.
@@ -231,6 +231,29 @@ mod tests {
             watch.0.lock().unwrap().observe(reading);
         }
         assert_eq!(watch.paused_ms(121), 0);
+    }
+
+    #[test]
+    fn the_provider_heartbeat_records_a_gap() {
+        // Simulate a process stop immediately before the first heartbeat.
+        let mut start = Reading::now();
+        let gap = ABSENT_MS * NS_PER_MS;
+        start.boot -= gap;
+        start.before -= gap;
+        start.after -= gap;
+        let watch = Watch::new(start);
+        watch.during(|| {
+            // If the provider finishes first, the coordinator can observe
+            // the gap itself and hide a heartbeat that lost the pause.
+            let until = Instant::now() + Duration::from_secs(5);
+            while watch.0.lock().unwrap().last.boot == start.boot {
+                assert!(Instant::now() < until, "no provider heartbeat");
+                sleep(sandbox::TICK);
+            }
+        });
+        assert!(watch.absent());
+        let duration = Reading::now().ms() - start.ms();
+        assert!(watch.paused_ms(duration as u64) >= ABSENT_MS as u64);
     }
 
     #[test]

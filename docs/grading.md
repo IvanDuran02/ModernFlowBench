@@ -52,11 +52,13 @@ Completion counts the weight of each fully met requirement once, including optio
 
 The `parcel` and `rewards` recipes passed on Arch Linux with GCC 16.2.1 and on [Ubuntu 26.04 with GCC 15.2.0](https://github.com/IvanDuran02/ModernFlowBench/actions/runs/52543437480), both on x86-64. No other system was tested.
 
-The script of the sandbox is part of the verifier pin. Grades from before the change for Ubuntu keep their old `script_digest` and still open. A new grade of the same edit gets the new one.
+The script of the sandbox is part of the verifier pin. Grades from before the Ubuntu and link checks keep their old `script_digest` and still open. A new grade of the same edit gets the new one.
 
 Only run it on an approved, disposable host. Use the [compiler lab prerequisites](suite.md#reproduce) and a Python build with SQLite. Select `Verifier::new(Recipe::Parcel)` or `Verifier::new(Recipe::Rewards)` yourself. Neither the worker nor the repository supplies commands. The trusted Rust controller passes project files, inputs and the seed to a transient user service. It keeps check IDs, expected answers, verdicts and the journal outside the target.
 
 [Bubblewrap](../crates/bench-cli/src/verifier/sandbox.py) gives the compiler a read-only project, read-only `/usr`, private scratch space and no outside network. Each question starts a new sandbox with just the program and its input. The controller requires a launch and exit report. It collects at most 4 MiB of executable and 64 KiB of answer per question. A malformed collector reply or absent service report is lost evidence. An invalid program response is a missing answer. The build has 20 seconds and each program has 2 seconds, 96 MiB of address space per process and 16 MiB of scratch. The whole service shares the limits below. A project can exhaust those limits and cause a lost observation. Report retry counts with exploratory results. The client uses a 65 second deadline and a reply limit of 8 MiB. A unit named `mfb-verify-<random>.service` expires even if its caller dies.
+
+The Parcel and Rewards recipes accept regular files only. Pinning a linked project or rechecking a linked suite or plan with either verifier stops before the first build. The refusal names a link. Use a regular-file fixture for these labs. The request builder also refuses links so it can never send target text as file contents.
 
 The recipes accept at most 256 files, 8 MiB of source, 64 KiB per input and 14 program starts per call. A repeated request uses two starts. Larger inputs lose the observation. Keep the tools and system image fixed. The pin covers the named tools and selected headers, not every file under `/usr`, the kernel or the entire system image. The Python standard library, libpython, SQLite, the dynamic loader, GCC’s collect2 and the C startup objects are outside the pin. This lab does not authorize arbitrary projects or provide isolation for hosted workloads.
 

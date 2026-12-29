@@ -38,27 +38,27 @@ impl Root {
         let m = self.fd.metadata()?;
         Ok((m.dev(), m.ino()))
     }
-    fn handle(&self, path: &str) -> io::Result<File> {
+    fn entry(&self, path: &str) -> io::Result<File> {
         Ok(File::from(openat2(
             &self.fd,
             path,
-            OFlags::PATH | OFlags::CLOEXEC,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
         )?))
     }
     pub fn exists(&self, path: &str) -> Result<bool> {
-        match self.handle(path) {
-            Ok(_) => Ok(true),
+        match self.entry(path) {
+            Ok(file) if !file.metadata()?.is_symlink() => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             _ => Err(SCOPE),
         }
     }
     pub fn meta(&self, path: &str) -> Result<Metadata> {
-        Ok(self.handle(path)?.metadata()?)
+        Ok(self.entry(path)?.metadata()?)
     }
     fn reader(&self, path: &str, dir: bool) -> Result<File> {
-        let guard = self.handle(path)?;
+        let guard = self.entry(path)?;
         let meta = guard.metadata()?;
         if !(if dir {
             meta.is_dir()
@@ -108,7 +108,7 @@ impl Root {
     pub fn walk(
         &self,
         base: &str,
-        visit: &mut impl FnMut(&str, bool) -> Result<bool>,
+        visit: &mut impl FnMut(&str, &File, &Metadata) -> Result<bool>,
     ) -> Result<()> {
         let dir = self.reader(if base.is_empty() { "." } else { base }, true)?;
         let before = dir.metadata()?;
@@ -126,16 +126,12 @@ impl Root {
             if path.len() > 2048 || path.matches('/').count() > 64 {
                 return Err(LIMIT);
             }
-            let m = match self.handle(&path) {
-                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
-                    return Err(link_error(&path));
-                }
-                other => other?.metadata()?,
-            };
-            if !(m.is_dir() || m.is_file()) {
+            let handle = self.entry(&path)?;
+            let m = handle.metadata()?;
+            if !(m.is_dir() || m.is_file() || m.is_symlink()) {
                 return Err(SCOPE);
             }
-            if visit(&path, m.is_dir())? && m.is_dir() {
+            if visit(&path, &handle, &m)? && m.is_dir() {
                 self.walk(&path, visit)?
             }
         }

@@ -1191,3 +1191,38 @@ fn a_renamed_store_never_touches_the_one_that_took_its_place() {
     assert!(Store::open(&moved).unwrap().plan(digest).is_ok());
     assert!(second.plan(digest).is_ok());
 }
+
+#[test]
+fn a_reopened_store_copies_the_links_of_each_arm_literally() {
+    let mut fixture = Fixture::load();
+    fixture.0["links"] =
+        serde_json::json!({"CLAUDE.md":"./AGENTS.md", "bin/rates":"../src/rates.def"});
+    fixture.component("project_rules")["paths"] = serde_json::json!(["AGENTS.md", "CLAUDE.md"]);
+    let plan = lock(fixture.propose(request(), &mut Parcel).unwrap());
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("store");
+    let mut store = Store::create(&dir).unwrap();
+    store.save_plan(&plan).unwrap();
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    let plan = store.plan(plan.draft().digest()).unwrap();
+    for arm in ["bare", "ordinary", "portable_current"] {
+        let copy = store.copy(plan.start(arm).unwrap()).unwrap();
+        let alias = copy.source().join("CLAUDE.md");
+        assert_eq!(
+            fs::read_link(copy.source().join("bin/rates"))
+                .unwrap()
+                .as_os_str(),
+            "../src/rates.def"
+        );
+        if arm == "portable_current" {
+            assert_eq!(fs::read_link(alias).unwrap().as_os_str(), "./AGENTS.md");
+        } else {
+            assert_eq!(
+                fs::symlink_metadata(alias).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+    }
+    store.tidy().unwrap();
+}

@@ -36,7 +36,7 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | End | Meaning | Phase |
 | --- | --- | --- |
 | `collected` | An answer in time, and files that can be compared. | `collected` |
-| `unusable` | An answer, but source includes a link or another special file, a path fails the [path rules](suite.md#when-something-is-refused), or the result exceeds the [capture limits](#limits). | `failed` |
+| `unusable` | An answer, but the [link rules](#what-counts-as-the-edit) fail, source includes another special file, a path fails the [path rules](suite.md#when-something-is-refused), or the result exceeds the [capture limits](#limits). | `failed` |
 | `exited` | The worker ended without an answer, with a status that only it can have chosen. | `failed` |
 | `out_of_memory` | The worker ended without an answer or was too late, and the kernel killed something in the sandbox for lack of memory. The worker, the limit or other programs on this computer can be the reason. | `uncertain` |
 | `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow, or a worker that shut the connection down and went on. | `failed` |
@@ -71,9 +71,18 @@ If the verifier cannot find a new source file, check `omitted.folders.paths` in 
 
 Under the expanded policy a worker may use `git init`, `git add` and `git commit`. The coordinator drops a `.git` directory even in a subproject. Files alongside it still count, whether committed or not. Outside reserved directories a `.git` file can point elsewhere. The coordinator never follows it and refuses the capture because project files cannot have that name. The trial ends as `unusable`. Whether future workers start in a repository is open.
 
-The coordinator refuses a symbolic link in place of a build folder. If a tool hard-links a source file into a cache, the coordinator still reads and checks the bytes at the source path. It counts the cache name as output. The [verifier](grading.md#isolated-verifier) rebuilds from the complete snapshot with the source edit applied. It gets independent files. The scorer rejects a submitted patch under a reserved folder, including when it reopens a trial.
+The coordinator refuses a symbolic link in place of a build folder. If a tool hard-links a source entry into a cache, the coordinator still checks the contents or symbolic link text at the source path. It counts the cache name as output. The [verifier](grading.md#isolated-verifier) rebuilds from the complete snapshot with the source edit applied. It gets independent files. The scorer rejects a submitted patch under a reserved folder, including when it reopens a trial.
 
-- **Managed paths** belong to a component that some arm lacks, such as `AGENTS.md` or a README that the bare arm does not have. Changes there are kept as evidence, but no arm is graded on them. Otherwise an arm could win or lose because of a file that others never had.
+Outside those folders the coordinator reads each symbolic link's target text through the link's own handle. It never opens the destination through the link. Every entry must have a valid name and fit the [capture limits](#limits). A file cannot also be a folder. Link text must be UTF-8.
+
+**Managed paths** belong to a component that some arm lacks, such as `AGENTS.md` or a README. On capture and replay, the coordinator sets changes to those paths aside before resolving any links. It keeps the changes as private evidence. A managed link's text can be up to 4,095 bytes, even if it is absolute, escapes the project, forms a loop, points to a folder or has no destination. The coordinator never recreates that link from the evidence or sends its text to a driver or verifier.
+
+For example, suppose the project has `CLAUDE.md -> AGENTS.md` in a managed component. An arm can delete `AGENTS.md`, replace it with a folder or link it back to `CLAUDE.md`. Another arm can recreate names it never received. All arms are graded with the original pair from the full project.
+
+**Ordinary source** keeps the [rules for relative file links](preflight.md#symbolic-links), including the 2,048-byte limit and the checks against absolute paths, escapes and loops. An arm may keep a [project link](suite.md#keep-linked-names-together), change its target, delete it or replace it with a regular file. A new link, including one in place of a regular file, makes the edit unusable. Every source link must still end at a selected file after output and managed edits are removed. Any step into managed context counts as a missing target in every arm.
+
+For example, discovery flags `bin/tool -> ../target/debug/tool` if the build is expected to produce the destination. A suite needs that destination up front. Selecting it makes `target/` source for every arm. If a worker instead points an existing source link into a new output folder, the destination is absent after output is removed. The coordinator refuses the edit and never copies the generated file back.
+
 - **Protected paths** are named by the author of the case. An edit that touches one is kept and must not be graded.
 - **Grader markers** in a changed file, a file name or the answer show that the worker has seen a file of the grader. That edit must not be graded either.
 
@@ -149,7 +158,7 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 | | `exit_code` | Status of the worker, 0 to 255. After a signal it is 128 and the number of the signal. 126 and 127 can come from the shell that starts the worker. `null` if the worker did not end on its own. |
 | | `oom_kills` | How many processes of the sandbox the kernel killed for lack of memory. `null` if nobody counted them. |
 | | `operations` | Requests, in order, at most 10,000. Each was written down right before the broker could get it, so after a crash the last one may never have reached it. The journal of the broker knows which of them were sent and settled. |
-| | `answer_digest`, `edit_digest` | The bytes of the answer and the `edit-1` document. `null` if there is none. |
+| | `answer_digest`, `edit_digest` | The bytes of the answer and the `edit-1` or `edit-2` document. `null` if there is none. |
 | | `omitted.files`, `omitted.bytes` | Required for a collected edit under `locked-plan-2`. Count every non-directory entry once per name. Sum logical lengths in bytes, including holes in sparse files and each symbolic link's own text. An empty folder contributes zero files and zero bytes. |
 | | `omitted.folders.paths` | Up to 16 outermost `build`, `dist`, `node_modules`, `target` or `venv` directories, keyed by project-relative path. Keep the first in UTF-8 byte order. Each row counts `files` and `bytes` in the entire subtree, including nested output. |
 | | `omitted.folders.caches` | The same counts summed by name for all other reserved directories. Hundreds of `__pycache__` folders use one row and no path slots. |
@@ -159,6 +168,9 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 | | `protected`, `managed` | Changed paths of each kind. |
 | | `marked` | A path with a grader marker, `answer` for the answer, or `null`. |
 | `edit-1` | `files` | Per changed path the executable flag and content digest, or `null` if it was deleted. |
+| `edit-2` | `files` | As above, with at least one `link <sha256>` row. The digest names a separate object containing the exact UTF-8 target text. |
+
+Unchanged links have no row. Deleting a link or replacing it with a regular file still uses `edit-1` unless another row records link text. Existing edits keep their original bytes. Readers without link support cannot reopen linked suites. A reader that supports both revisions checks the row kinds, target bytes and resulting tree again on replay.
 
 The expanded list requires `omitted.folders` whenever there is a capture. Earlier `locked-plan-2` plans keep their original list and record only the two totals. Names come from the worker. Treat them as untrusted text and keep the summary as private as the edit. No path or folder count goes into public output.
 
@@ -177,8 +189,8 @@ Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user s
 - **Trust.** The kernel, systemd, Bubblewrap and the user account of the coordinator are trusted. A bug in the kernel could let a worker out. For projects that you do not trust, a [virtual machine](vm-lab.md) is the stronger boundary, and it is not connected yet.
 - **Visible.** A worker can see which programs are installed in `/usr`, and what the kernel tells everyone about the computer. An update of the system between two trials changes the tools of the later one. Nothing notices that yet.
 - **Memory.** All files count towards the memory limit. A dependency cache or a large build can need more than fits.
-- **Capture.** The worker can add 50,000 files and folders, including the roots of output directories. Inside those directories, new plans allow another 100,000 entries in total. The entire walk allows 64 levels of directories and counters up to 2^53 − 1. The [project size limits](suite.md#limits) apply to the remaining files. A larger source tree can still exceed the [verifier's limits](grading.md#isolated-verifier) and give `invalid/grader`. For larger caches, point the tool directly at scratch space. A symbolic link from `target` to `/tmp/target` makes the trial `unusable`.
-- **Disk.** One trial adds at most the changed files, up to 64 MiB, and its records. Nothing is deleted during a run.
+- **Capture.** The worker can add 50,000 files and folders, including the roots of output directories. Inside those directories, new plans allow another 100,000 entries in total. The entire walk allows 64 levels of directories and counters up to 2^53 − 1. The [project size limits](suite.md#limits) include managed files, so an arm with more context can reach a file count or byte limit slightly earlier. A larger source tree can still exceed the [verifier's limits](grading.md#isolated-verifier) and give `invalid/grader`. For larger caches, point the tool directly at scratch space. A symbolic link from `target` to `/tmp/target` makes the trial `unusable`.
+- **Disk.** One trial adds at most the changed files, up to 96 MiB, and its records. Nothing is deleted during a run.
 - **Time.** A coordinator pause is measured between observations. It can include a little ordinary work on either side of the stop. Shorter gaps while awake are indistinguishable from ordinary work. The coordinator reads the monotonic clock on both sides of the boot reading to avoid mistaking a delay between reads for sleep. That delay can hide some sleep. A worker that shares the computer with other programs has less of it.
 - **Workers.** Only scripts have run here. No agent has, and nothing here says anything about a real workflow. Live checks belong to M2.6b.
 - **Order.** Each locked plan still runs one worker at a time. Independent pooled runs can overlap. Provider budgets remain with the broker.

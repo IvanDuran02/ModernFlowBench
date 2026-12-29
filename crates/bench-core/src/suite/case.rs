@@ -211,6 +211,14 @@ impl Case {
         let protected = &oracle.protected;
         let possible = |rule: &String| valid_rule(rule) && !base.blocks(rule);
         require(protected.iter().all(possible), "protected")?;
+        // Changing the destination would also change a protected input.
+        let guarded = |name: &str| protected.iter().any(|rule| covers(rule, name));
+        require(
+            base.links
+                .iter()
+                .all(|(name, dest)| !guarded(name) || guarded(dest)),
+            "protected_link",
+        )?;
         let guarded = solutions.regression.is_some() != regression.is_empty();
         require(guarded, "regression_control")?;
         let mut controls = Vec::<Control>::new();

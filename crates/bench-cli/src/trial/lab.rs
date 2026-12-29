@@ -1167,3 +1167,119 @@ fn pooled_trials_preserve_synthetic_approvals_and_cancellation() {
         assert!(observer.order().unwrap().is_empty());
     }
 }
+
+/// Run alone in release mode so VmHWM measures just this coordinator.
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_project_at_the_suite_limits() {
+    use suite::fixture::{Parcel, request};
+    let mut fixture = Fixture::load();
+    let project = fixture.0["project"].as_object_mut().unwrap();
+    let count = 20_000 - project.len();
+    let used: usize = project
+        .values()
+        .map(|text| text.as_str().unwrap().len())
+        .sum();
+    // Leave room for the controls. The worker uses exactly the last KiB.
+    let bytes = (96 << 20) - used - 1024;
+    for i in 0..count {
+        let size = bytes / count + usize::from(i < bytes % count);
+        let text = format!("{i:08}{}", "x".repeat(size - 8));
+        project.insert(format!("lib/{:04}/{i:05}.txt", i / 100), json!(text));
+    }
+    let start = Instant::now();
+    let draft = fixture.propose(request(), &mut Parcel).unwrap();
+    drop(fixture);
+    let id = draft.digest().to_owned();
+    let objects = draft.lock(&id).unwrap().objects();
+    let lock = start.elapsed();
+    let start = Instant::now();
+    let plan = Locked::reopen(&id, |id| objects.get(id).map(<[u8]>::to_vec)).unwrap();
+    let reopen = start.elapsed();
+    drop(objects);
+    let inputs = plan
+        .schedule()
+        .iter()
+        .map(|cell| sandbox::memory(plan.start(&cell.arm_id).unwrap()))
+        .max()
+        .unwrap();
+    let scratch = Scratch::new();
+    let script = r#"
+with open("lib/0000/00000.txt", "ab") as out:
+    out.write(b"y" * 1024)
+s = os.statvfs("/work")
+answer((s.f_blocks - s.f_bfree) * s.f_frsize)
+"#;
+    let start = Instant::now();
+    let mut runner = Runner::create(
+        &scratch.0.join("run"),
+        &plan,
+        setup().stamp,
+        &worker(script),
+        setup().limits,
+    )
+    .unwrap();
+    let turn = runner.turn().unwrap().unwrap();
+    let trial = runner.run(turn, None, &never()).unwrap();
+    let elapsed = start.elapsed();
+    let used = answer(&trial).as_u64().unwrap();
+    let files = trial.result().unwrap().files();
+    assert_eq!(files.len(), 20_000);
+    assert_eq!(
+        files.values().map(|file| file.bytes().len()).sum::<usize>(),
+        96 << 20
+    );
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let peak = status
+        .lines()
+        .find(|line| line.starts_with("VmHWM:"))
+        .unwrap();
+    println!(
+        "Lock {lock:?}, reopen {reopen:?}, trial {elapsed:?}, {peak}, input allowance {inputs} bytes, /work used {used} bytes"
+    );
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_worker_can_retarget_a_project_link_but_not_restore_build_output() {
+    use suite::fixture::{Parcel, request};
+    let mut fixture = Fixture::load();
+    fixture.0["project"]["pkg/target/tool"] = json!("tracked");
+    fixture.0["links"] = json!({"bin/tool":"../pkg/target/tool", "alias":"bin/tool"});
+    let draft = fixture.propose(request(), &mut Parcel).unwrap();
+    let id = draft.digest().to_owned();
+    let plan = draft.lock(&id).unwrap();
+    let body = r#"
+assert os.readlink("alias") == "bin/tool"
+assert os.readlink("bin/tool") == "../pkg/target/tool"
+os.unlink("bin/tool")
+os.symlink(".././src/rates.def","bin/tool")
+if os.path.lexists("AGENTS.md"):
+    os.unlink("AGENTS.md")
+os.symlink("/" + "x" * 4094, "AGENTS.md")
+os.mkdir("target")
+os.symlink("/outside","target/tool")
+answer("done")
+"#;
+    let trial = trial_of(&plan, body, &NEVER, &|_| {});
+    assert_eq!(answer(&trial), "done");
+    let omitted = trial.report().omitted.as_ref().unwrap();
+    assert_eq!((omitted.files, omitted.bytes), (1, 8));
+    let files = trial.result().unwrap().files();
+    let edit = trial.edit().unwrap();
+    assert_eq!(edit.managed(), ["AGENTS.md"]);
+    let (_, entry) = edit
+        .patch()
+        .files()
+        .find(|(path, _)| *path == "AGENTS.md")
+        .unwrap();
+    assert_eq!(entry.unwrap().target().unwrap().len(), 4095);
+    assert_eq!(
+        files["AGENTS.md"],
+        fixture.tree().unwrap().files()["AGENTS.md"]
+    );
+    assert_eq!(files["alias"].target(), Some("bin/tool"));
+    assert_eq!(files["bin/tool"].target(), Some(".././src/rates.def"));
+    assert_eq!(files["pkg/target/tool"].bytes(), b"tracked");
+    assert!(!files.contains_key("target/tool"));
+}

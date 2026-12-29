@@ -537,13 +537,18 @@ fn marked(folder: &File) -> io::Result<bool> {
     Ok(fs::read(format!("/proc/self/fd/{}", mark.as_raw_fd()))? == MARKED)
 }
 
-/// Tree paths cannot leave `root`, and `create_new` never follows a link.
+/// Trees go into fresh, private roots before any worker can write there.
+/// A checked tree never uses a link as a directory for another entry.
 pub(crate) fn write(root: &Path, tree: &Tree) -> io::Result<()> {
     let mut folders = DirBuilder::new();
     folders.mode(0o700).recursive(true).create(root)?;
     for (path, file) in tree.files() {
         let path = root.join(path);
         folders.create(path.parent().unwrap_or(root))?;
+        if let Some(target) = file.target() {
+            std::os::unix::fs::symlink(target, path)?;
+            continue;
+        }
         let mode = if file.exec() { 0o700 } else { 0o600 };
         let mut options = OpenOptions::new();
         let mut target = options.write(true).create_new(true).mode(mode).open(path)?;

@@ -87,6 +87,14 @@ The [filename rules](../crates/bench-core/src/context.rs) shared with discovery 
 
 **If a material part is blocked,** a plan with `current` is refused. Setting `portable` accepts an arm without the listed parts. That arm is named `portable_current` and recorded as an ablation, so no report can present it as the full setup. A material part in state `unknown`, or an unknown part of the requested agent, does not stop a plan. It appears in `matched_blockers`, and a later report must not call the arms matched while that list has entries.
 
+## Keep linked names together
+
+`File::link("AGENTS.md")` records a symbolic link with that exact target. `Tree::new` checks the [discovery rules](preflight.md#symbolic-links) and requires every chain to end at a selected regular file. A link whose target is missing, even one normally produced by a build, stops the suite before the first build. Supply a complete project or remove that link from the selected source. The planner checks names in memory. Each new workspace receives its own links. See [how an edit records a link](trials.md#what-counts-as-the-edit).
+
+For `CLAUDE.md -> AGENTS.md`, list **both names** in the same instructions component. Bare and ordinary then lack both. Current retains both and checks the text in `AGENTS.md`. Include every intermediate name and every other alias, even a name an agent would never load. A chain outside all components stays ordinary source in every arm. The planner refuses mixed ownership, even if two components currently have the same disposition. It checks the context rules at every name. A link cannot turn agent settings into ordinary documentation. Home overlays and authored case inputs still take regular files only.
+
+If a protected path is a link, protect its target too, all the way to the regular file. Otherwise an edit at the destination would change the protected input.
+
 ## Reserve build folders
 
 The plan reserves these directory names for output. Names match exactly at any depth. A file named `build`, a directory named `build-tools` and folders such as `bin`, `out`, `vendor` and `coverage` stay in the edit. Ignore files have no say.
@@ -159,6 +167,7 @@ The paths of a trial work in this process only, and only while the trial exists.
 | `Format` | Compare the named document with the [schema](../crates/bench-core/src/suite/schema.json). Missing, repeated and extra fields are refused. |
 | `Limit` | Reduce the named input. See the [limits](#limits). `blob` is one file of a case, and `blobs` all of them. `values` counts every object, list, text, number and constant in one document. |
 | `Path` | Use a relative path without `.`, `..`, `.git` or control characters. A path cannot be both a file and a folder. |
+| `Link` | Check the target and [ownership of all linked names](#keep-linked-names-together). |
 | `Blob` | Supply the exact bytes for this SHA-256 as a regular file with one link. If this happens while reopening, restore the stored objects from a trusted copy. |
 | `Case` | Fix the named part of the candidate. See the next table. |
 | `Leak` | Remove the grader marker from the named file, prompt or model identifier. Check whether other grader contents were copied with it. |
@@ -182,6 +191,7 @@ The paths of a trial work in this process only, and only while the trial exists.
 | `prompt`, `canary`, `duplicate` | The prompt is empty, too long or not text. The marker is malformed, escaped or differs between files. An identifier or marker is used twice. |
 | `requirements`, `checks` | A requirement repeats an identifier or has no weight or checks, or none is mandatory. A check is undefined, unused, used twice or too long. |
 | `protected`, `protected_path` | A protected rule is not a valid path or is below a file of the project. A scripted edit touches a protected path or leaves no room for it. |
+| `protected_link` | Add the destination of the protected link to the protected paths. |
 | `regression_control`, `redundant_edit` | Regression checks and a harmful edit need each other, and one is missing. An edit is empty, repeats another or contains an entry without effect. |
 
 | Reason in `Component` | Meaning |
@@ -208,7 +218,7 @@ The folder that `Leftovers` names can hold files that are still needed. Do not d
 
 **All fields are private.** None may appear in a report, telemetry or publication. A worker may see its prompt and the files of its own arm, nothing else. Changing a field requires a new format name.
 
-Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1. Digests are lowercase SHA-256 over those bytes. The digest of a tree covers a map from the SHA-256 of each path to `<0 or 1 for executable> <SHA-256 of contents>`. The snapshot, exclusions and context index of the frozen inventory use the [formats of discovery](preflight.md). The frozen recipe digest covers the `recipe` map below.
+Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1. Digests are lowercase SHA-256 over those bytes. For a tree without links the digest covers a map from the SHA-256 of each path to `<0 or 1 for executable> <SHA-256 of contents>`. With links the digest covers the `tree-2` object. The snapshot, exclusions and context index of the frozen inventory use the [formats of discovery](preflight.md). The frozen recipe digest covers the `recipe` map below.
 
 | Format | Field | Meaning and units |
 | --- | --- | --- |
@@ -218,16 +228,18 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 | `control-evidence-1` | `candidate_id`, `control_id`, `seed`, `driver_digest`, `tree_digest` | Which edit ran, and how. |
 | | `runs` | Digests of two observations with the same seed. |
 | `rejections-1` | `rejected[]` | Candidate, validation and reason for each quarantined case. |
-| | `index_digest` | The `frozen-suite-1` document. |
+| | `index_digest` | The `frozen-suite-1` or `frozen-suite-2` document. |
 | `frozen-suite-1` | `stamp.namespace` | 32 lowercase hex digits. Random and never reused outside tests. |
 | | `stamp.created_ms` | Unix epoch, milliseconds. |
 | | `stack`, `recipe` | Identifiers of the stack, and named build settings. The driver interprets them. |
 | | `files` | Executable flag and content digest per project path. |
 | | `candidates`, `driver_digest`, `seed` | Every imported record, including rejected ones, and how it was run. |
 | | `calls[]` | Every driver call in order. `request_digest` covers the tree digest, the questions and the seed. `seen_digest` names the observation. |
+| `frozen-suite-2` | `files` | Same fields as revision 1. At least one path holds `{"link":"<sha256>"}` instead of `exec` and `digest`. The separate object is the exact UTF-8 target text. |
 | `workflow-1` | `workflow` | How agents work together. Always `solo`, which is one agent. |
 | `profile-1` | `arm_id`, `source_digest`, `home_digest` | The files that one arm starts with. |
 | | `components` | `disposition`, `reason`, `material` and `kind` per component. |
+| `profile-2` | `source_digest` | Same fields as revision 1. Used when this arm retains links. Its source digest names a `tree-2` snapshot. |
 | `preflight-1` | `excluded[]` | Task, first failing arm (`null` if it does not depend on one) and reason. |
 | | `coverage[]` | Per stratum. `tasks` and `kept_tasks` are counts. `weight` and `kept_weight` have no unit. |
 | | `driver_digest`, `seed` | How the preflight ran. The seed is the one of the suite. |
@@ -243,19 +255,31 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 
 New proposals use `locked-plan-2`. Its first list reserved only `.cache`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.venv`, `__pycache__` and the five names in the first row [above](#reserve-build-folders). The reader rebuilds that list or the expanded one and checks the entire digest. A `locked-plan-1` index keeps the original whole-tree capture rules. It has no reserved folders. Reopen old plans, trials and grades under their original digests. Making a new proposal for the same project requires a fresh confirmation.
 
+An older reader can still open plain suites. It refuses a linked suite. Use a reader that understands both revisions to reopen linked plans. There is no conversion of older records. Unknown revisions, a link in revision 1 and a revision 2 suite without a link are refused.
+
 ## Limits
 
-- **Size.** 10,000 project files, 16 MiB per file and 64 MiB together. 1,000 cases with 4 MiB per file and 64 MiB together, 1,000 checks per case, 1,000 stack identifiers and 32 MiB per document. 250,000 values in each imported document, because small values need far more memory than text. 32 MiB of different observations per suite and per plan. 50,000 cells, counted before exclusions. Trees stay in memory, so larger repositories are refused for now. The planner's own work grows with files times cases. With 10,000 files and 100 cases, reopening a plan took 6 seconds in a release build.
+- **Project size.** At most 20,000 files and links, 16 MiB per file and 96 MiB together. Each link counts once with its own target bytes. The limits apply to the original project, each arm, the edits applied to them and the complete tree used for grading. Leave room for additions. If a project exceeds a limit, choose a smaller self-contained root and repeat discovery with `--working-tree`, or select a smaller complete revision.
+- **Other limits.** 1,000 cases with 4 MiB per file and 64 MiB of case inputs together, 1,000 checks per case, 1,000 stack identifiers and 32 MiB per document. 250,000 values in each imported document, because small values need far more memory than text. 32 MiB of different observations per suite and per plan. 50,000 cells, counted before exclusions.
+- **Directory links.** [Issue 32](https://github.com/IvanDuran02/ModernFlowBench/issues/32) tracks internal folder aliases. A directory could expose many files under unreviewed names, so use individual file links for now.
 - **Declarations.** Only project files are compared with the component list, and only by name. Forgotten documentation that is not named like a README, a missing global skill or a wrong `material` flag goes unnoticed.
 - **Contents.** Names and places decide what counts as text for an agent. The rule about settings in Markdown knows the syntax that common agents document today. An agent with another syntax could still start a program that a file names.
 - **Leaks.** The marker finds exact copies of grader files. It misses encoded, partial or paraphrased copies.
 - **Trust.** A digest identifies a plan. It does not show who made it. Someone who can replace both the stored objects and the confirmed digest can invent evidence. Only `recheck` runs the project again.
-- **Drivers.** The in-process driver imitates one small C program. The lab builds that program, not arbitrary projects.
+- **Drivers.** The in-process driver imitates one small C program. The built-in [Parcel and Rewards verifiers](grading.md#isolated-verifier) require regular files. A linked project needs a driver that supports links.
 - **Agents.** [Trials](trials.md) apply the managed and protected paths to what a worker changed. Files of a trial that belong to another user, for example after a rootless container, are not supported. No suite here says anything about a real workflow.
+
+### How the project limits were chosen
+
+Trees stay in memory. The planner repeats work for each case and each profile. The sandbox also needs space rounded up to whole pages for each file. The [admission pool](admission.md) reserves disk for an edit and its rollback copy.
+
+On one Linux machine with 4 KiB pages, we added distinct, evenly sized files to the five-case Parcel fixture. The release probe locked three arms, reopened the plan from memory and ran one scripted trial in Bubblewrap. The worker used the last KiB of the 96 MiB allowance. The complete result had exactly 20,000 entries. Lock took 1.02 s, reopen 1.04 s and the trial 0.70 s. The coordinator peaked at about 300 MiB of resident memory (306,712 KiB). The project used 156 MiB in `/work`. Rounding up the inputs and allowing for directory entries reserved 176 MiB of the fixture's 256 MiB trial budget, leaving 80 MiB for the worker.
+
+For comparison, we also tested two other project limits with a worker that made no edit and the same 1 KiB of headroom. At 10,000 files and 64 MiB the plan took 0.46 s to reopen and the coordinator peaked at 201 MiB. At 20,000 files and 128 MiB it took 1.11 s with a peak of 391 MiB. We chose 96 MiB to leave room for the worker and other coordinators. These measurements use short paths, five cases and one machine. Many tiny files, long paths or more cases can cost more.
 
 ## Reproduce
 
-The default tests need no compiler sandbox, network or account. The second command derives every object behind both example plans in Python, without the Rust planner.
+The default tests need no compiler sandbox, network or account. The second command derives every object behind the example plans, including a linked project, in Python, without the Rust planner.
 
 ```sh
 cargo test --locked -p modernflowbench-core --lib suite
@@ -270,3 +294,9 @@ cargo test --locked -p modernflowbench --lib suite::lab -- --ignored
 ```
 
 All lab tests passed on Arch Linux with GCC 16.2.1, Bubblewrap 0.13.1 and systemd 263. On Ubuntu 26.04 all but the one that mounts folders [run daily](../CONTRIBUTING.md#linux-labs).
+
+To repeat the size measurement with the [trial lab](trials.md#requirements), run the test alone so the coordinator's memory high-water mark belongs to this test.
+
+```sh
+cargo test --release --locked -p modernflowbench --lib trial::lab::a_project_at_the_suite_limits -- --ignored --exact --nocapture
+```

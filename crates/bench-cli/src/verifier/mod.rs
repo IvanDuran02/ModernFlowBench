@@ -113,7 +113,8 @@ impl Verifier {
 fn request(recipe: Recipe, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Option<Value> {
     let files = tree.files();
     let size: usize = files.values().map(|file| file.bytes().len()).sum();
-    if size > 8 << 20
+    if tree.has_links()
+        || size > 8 << 20
         || files.len() > 256
         || queries.len()
             + queries

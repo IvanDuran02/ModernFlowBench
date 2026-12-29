@@ -1,8 +1,8 @@
 //! Immutable source trees and the edits between them. Trees stay in memory,
 //! so the limits below are lower than those of discovery.
-use super::{Refusal, Result, hash, inventory::digest};
+use super::{Refusal, Result, hash, inventory::digest, links};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fmt,
@@ -10,13 +10,20 @@ use std::{
 };
 
 pub const MAX_FILE: usize = 16 << 20;
-pub const MAX_FILES: usize = 10_000;
-pub const MAX_BYTES: usize = 64 << 20;
+pub const MAX_FILES: usize = 20_000;
+pub const MAX_BYTES: usize = 96 << 20;
 
-/// File contents with the executable bit. Copies share immutable bytes only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Plain,
+    Executable,
+    Link,
+}
+
+/// A regular file or a symbolic link. Copies share immutable bytes only.
 #[derive(Clone)]
 pub struct File {
-    exec: bool,
+    mode: Mode,
     bytes: Arc<[u8]>,
     digest: Arc<str>,
 }
@@ -24,16 +31,29 @@ pub struct File {
 impl File {
     #[must_use]
     pub fn new(exec: bool, bytes: &[u8]) -> Self {
+        Self::with_mode(if exec { Mode::Executable } else { Mode::Plain }, bytes)
+    }
+    /// The exact UTF-8 target. Tree construction validates it in context.
+    #[must_use]
+    pub fn link(target: &str) -> Self {
+        Self::with_mode(Mode::Link, target.as_bytes())
+    }
+    fn with_mode(mode: Mode, bytes: &[u8]) -> Self {
         Self {
-            exec,
+            mode,
             bytes: bytes.into(),
             digest: hash(bytes).into(),
         }
     }
     #[must_use]
     pub fn exec(&self) -> bool {
-        self.exec
+        self.mode == Mode::Executable
     }
+    #[must_use]
+    pub fn target(&self) -> Option<&str> {
+        (self.mode == Mode::Link).then(|| std::str::from_utf8(&self.bytes).expect("link from str"))
+    }
+    /// Regular contents or the target text itself. Never dereference a link.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -50,12 +70,17 @@ impl File {
 
 /// The entry format of the discovery snapshot.
 pub(super) fn entry(file: &File) -> String {
-    format!("{} {}", u8::from(file.exec), file.digest)
+    let kind = match file.mode {
+        Mode::Plain => "0",
+        Mode::Executable => "1",
+        Mode::Link => "link",
+    };
+    format!("{kind} {}", file.digest)
 }
 
 impl PartialEq for File {
     fn eq(&self, other: &Self) -> bool {
-        (self.exec, &self.digest) == (other.exec, &other.digest)
+        (self.mode, &self.digest) == (other.mode, &other.digest)
     }
 }
 impl Eq for File {}
@@ -131,10 +156,18 @@ pub(super) fn valid_rule(rule: &str) -> bool {
     valid_path(rule.strip_suffix('/').unwrap_or(rule))
 }
 
+fn blocks(files: &BTreeMap<String, File>, path: &str) -> bool {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    path.match_indices('/')
+        .any(|(end, _)| files.contains_key(&path[..end]))
+}
+
 /// Relative paths and files, checked for escapes, collisions and size.
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
     files: BTreeMap<String, File>,
+    /// Direct edges. The entry itself keeps the original spelling.
+    pub(super) links: BTreeMap<String, String>,
     /// Every driver call needs it, and large trees take milliseconds to hash.
     digest: OnceLock<String>,
 }
@@ -147,27 +180,70 @@ impl PartialEq for Tree {
 impl Eq for Tree {}
 
 impl Tree {
-    pub fn new(files: BTreeMap<String, File>) -> Result<Self> {
-        if files.len() > MAX_FILES
-            || files.values().any(|f| f.bytes.len() > MAX_FILE)
-            || files.values().map(|f| f.bytes.len()).sum::<usize>() > MAX_BYTES
-        {
-            return Err(Refusal::Limit("tree"));
+    /// The first project limit exceeded by this selection. Discovery can
+    /// still save a larger inventory and explain how to narrow the scope.
+    #[must_use]
+    pub fn size_limit(entries: usize, bytes: u64) -> Option<&'static str> {
+        if entries > MAX_FILES {
+            Some("A suite accepts at most 20,000 files and links. Select a smaller project root.")
+        } else if bytes > MAX_BYTES as u64 {
+            Some(
+                "A suite accepts at most 96 MiB of project files and link text. Select a smaller project root.",
+            )
+        } else {
+            None
         }
-        let digest = OnceLock::new();
-        let tree = Self { files, digest };
-        let wrong = |path: &&String| !valid_path(path) || tree.blocks(path);
-        if let Some(path) = tree.files.keys().find(wrong) {
+    }
+    // Size, names and file/folder collisions apply even to private evidence.
+    // Only entries that will form a tree need link resolution.
+    pub(super) fn check_entries(files: &BTreeMap<String, File>) -> Result<()> {
+        if files.values().any(|f| f.bytes.len() > MAX_FILE) {
+            return Err(Refusal::Limit(
+                "A project file exceeds 16 MiB. Split the file or select a smaller root.",
+            ));
+        }
+        let bytes = files.values().map(|f| f.bytes.len() as u64).sum();
+        if let Some(reason) = Self::size_limit(files.len(), bytes) {
+            return Err(Refusal::Limit(reason));
+        }
+        let wrong = |path: &&String| !valid_path(path) || blocks(files, path);
+        if let Some(path) = files.keys().find(wrong) {
             return Err(Refusal::Path(path.clone()));
         }
-        Ok(tree)
+        Ok(())
+    }
+    pub fn new(files: BTreeMap<String, File>) -> Result<Self> {
+        Self::check_entries(&files)?;
+        let edges = links::inspect(&files, File::target, |_| false)
+            .map_err(|(path, reason)| Refusal::Link(path.into(), reason))?;
+        let mut links = BTreeMap::new();
+        for (path, dest) in edges {
+            let name = dest.ok_or_else(|| {
+                Refusal::Link(
+                    path.into(),
+                    "Select the missing link target or remove the link before building a suite.",
+                )
+            })?;
+            links.insert(path.into(), name.into());
+        }
+        Ok(Self {
+            files,
+            links,
+            digest: OnceLock::new(),
+        })
+    }
+    #[must_use]
+    pub fn has_links(&self) -> bool {
+        !self.links.is_empty()
+    }
+    #[must_use]
+    pub fn is_link(&self, path: &str) -> bool {
+        self.links.contains_key(path)
     }
     /// Whether nothing can be at this path, because a file is in the place of a
     /// folder above it. A path that ends with `/` means the same without it.
     pub(super) fn blocks(&self, path: &str) -> bool {
-        let path = path.strip_suffix('/').unwrap_or(path);
-        path.match_indices('/')
-            .any(|(end, _)| self.files.contains_key(&path[..end]))
+        blocks(&self.files, path)
     }
     #[must_use]
     pub fn files(&self) -> &BTreeMap<String, File> {
@@ -176,11 +252,11 @@ impl Tree {
     /// Same value as the discovery snapshot digest for these files.
     #[must_use]
     pub fn digest(&self) -> &str {
-        self.digest.get_or_init(|| digest(&json!(self.snapshot())))
+        self.digest.get_or_init(|| digest(&self.snapshot()))
     }
-    pub(super) fn snapshot(&self) -> BTreeMap<String, String> {
+    pub(super) fn snapshot(&self) -> Value {
         let entry = |(path, file): (&String, &File)| (hash(path.as_bytes()), entry(file));
-        self.files.iter().map(entry).collect()
+        links::snapshot(self.files.iter().map(entry).collect())
     }
 }
 
@@ -196,25 +272,51 @@ impl Patch {
         };
         files.iter().map(file).collect::<Result<_>>().map(Self)
     }
+    pub(super) fn format(&self) -> &'static str {
+        if self
+            .0
+            .values()
+            .flatten()
+            .any(|file| file.target().is_some())
+        {
+            "edit-2"
+        } else {
+            "edit-1"
+        }
+    }
     /// Read an edit whose rows have the format of [`entry`].
     pub(super) fn load(
+        format: &str,
         rows: &BTreeMap<String, Option<String>>,
         blob: &mut impl FnMut(&str) -> Result<Vec<u8>>,
     ) -> Result<Self> {
         let mut file = |row: &String| -> Result<File> {
-            let (exec, id) = row.split_once(' ').ok_or(Refusal::Format("edit"))?;
-            Ok(File::new(exec == "1", &blob(id)?))
+            let (mode, id) = row.split_once(' ').ok_or(Refusal::Format("edit"))?;
+            match mode {
+                "0" | "1" => Ok(File::new(mode == "1", &blob(id)?)),
+                "link" => Ok(File::link(
+                    std::str::from_utf8(&blob(id)?).map_err(|_| Refusal::Format("link"))?,
+                )),
+                _ => Err(Refusal::Format("edit")),
+            }
         };
         let row = |(path, row): (&String, &Option<String>)| {
             Ok((path.clone(), row.as_ref().map(&mut file).transpose()?))
         };
-        rows.iter().map(row).collect::<Result<_>>().map(Self)
+        let patch = Self(rows.iter().map(row).collect::<Result<_>>()?);
+        if patch.format() != format {
+            return Err(Refusal::Format("edit"));
+        }
+        Ok(patch)
     }
     /// Capture an edit relative to the tree the worker actually started from.
     /// Files a profile removed beforehand are not part of the edit.
     #[must_use]
     pub fn between(start: &Tree, end: &Tree) -> Self {
-        let (start, end) = (&start.files, &end.files);
+        Self::from_files(start, &end.files)
+    }
+    pub(super) fn from_files(start: &Tree, end: &BTreeMap<String, File>) -> Self {
+        let start = &start.files;
         let deleted = start.keys().filter(|path| !end.contains_key(*path));
         let changed = end
             .iter()
@@ -227,6 +329,9 @@ impl Patch {
         )
     }
     pub fn apply(&self, base: &Tree) -> Result<Tree> {
+        Tree::new(self.apply_files(base))
+    }
+    pub(super) fn apply_files(&self, base: &Tree) -> BTreeMap<String, File> {
         let mut files = base.files.clone();
         for (path, file) in &self.0 {
             match file {
@@ -234,7 +339,7 @@ impl Patch {
                 None => files.remove(path),
             };
         }
-        Tree::new(files)
+        files
     }
     #[must_use]
     pub fn is_empty(&self) -> bool {

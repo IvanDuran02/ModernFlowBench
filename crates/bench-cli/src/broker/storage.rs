@@ -70,7 +70,7 @@ impl Drop for DirectoryLock {
     }
 }
 
-pub(crate) fn lock(dir: &Path) -> Result<DirectoryLock> {
+pub(crate) fn protected(dir: &Path) -> Result<File> {
     let uid = rustix::process::geteuid().as_raw();
     if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
         return Err(Error::Storage);
@@ -85,7 +85,11 @@ pub(crate) fn lock(dir: &Path) -> Result<DirectoryLock> {
             return Err(Error::Storage);
         }
     }
-    DirectoryLock::new(File::open(dir)?).map_err(|error| match error.kind() {
+    Ok(File::open(dir)?)
+}
+
+pub(crate) fn lock(dir: &Path) -> Result<DirectoryLock> {
+    DirectoryLock::new(protected(dir)?).map_err(|error| match error.kind() {
         io::ErrorKind::WouldBlock => Error::Busy,
         _ => Error::Storage,
     })
@@ -105,6 +109,10 @@ pub(crate) fn private(dir: &File, database: impl AsRef<OsStr>) -> Result<()> {
             Err(error) if !suffix.is_empty() && error.kind() == io::ErrorKind::NotFound => continue,
             file => File::from(file?).metadata()?,
         };
+        // A concurrent commit can unlink the journal between openat2 and stat.
+        if !suffix.is_empty() && meta.nlink() == 0 {
+            continue;
+        }
         if !meta.is_file()
             || meta.nlink() != 1
             || meta.mode() & 0o077 != 0
@@ -282,4 +290,33 @@ fn lock_ends_with_guard_even_if_a_child_still_holds_a_descriptor() {
     drop(inherited);
     assert!(matches!(lock(&dir.0), Err(Error::Busy)));
     drop(successor);
+}
+
+#[test]
+fn a_disappearing_rollback_journal_is_harmless() {
+    let dir = super::tests::Scratch::new();
+    let folder = protected(&dir.0).unwrap();
+    let create = |name| {
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.0.join(name))
+            .unwrap()
+    };
+    create(NAME);
+    let journal = "runner.sqlite3-journal";
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..2000 {
+                create(journal);
+                fs::remove_file(dir.0.join(journal)).unwrap();
+            }
+        });
+        for _ in 0..2000 {
+            private(&folder, NAME).unwrap();
+        }
+    });
+    fs::remove_file(dir.0.join(NAME)).unwrap();
+    assert_eq!(private(&folder, NAME), Err(Error::Storage));
 }

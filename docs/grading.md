@@ -36,11 +36,12 @@ If the worker leaves exactly the same tree as a control, including the no-op, th
 | `fail` | `requirement` | A mandatory requirement lacks a passing answer. |
 | `fail` | `regression` | A check that passed on the unchanged project now fails. Every authored regression check vetoes success and counts as major. This reason takes precedence even when new behavior fails too. |
 | `fail` | `build_break` | The edit breaks the build twice. Both unchanged builds succeed and agree. |
-| `fail` | `task_timeout` | The trial timed out. |
+| `fail` | `task_timeout` | The trial timed out without a provider wait. |
 | `fail` | `abandoned` | The trial ended as `exited`, `protocol`, `refused` or `unusable`. This follows the recorded `failed` phase. Even a request without prior approval ends as `refused`. Check the grants before launch. |
+| `invalid` | `infra` | The coordinator observed a provider limit end a [subscription trial](trials.md#subscription-trials), or the deadline expired after a measured provider wait. Only the first case can qualify for a repeat. |
 | `invalid` | `grader` | The driver was lost, changed identity, exceeded the answer limits, returned malformed checks or could not reproduce a healthy baseline. Check the driver and its tools. |
 | `invalid` | `uncertain` | The driver returned different complete observations or contradicted a calibrated control for the same tree. Inspect the edit for instability. |
-| `invalid` | `uncertain` | The trial ended as `out_of_memory`, `unsettled`, `interrupted` or `cancelled` after launch. Review the [trial evidence](trials.md#how-a-trial-ends). |
+| `invalid` | `uncertain` | The trial ended as `out_of_memory`, `unsettled`, `interrupted` or `cancelled` after launch without evidence of a terminal provider limit. Review the [trial evidence](trials.md#how-a-trial-ends). |
 | `invalid` | `uncertain` | The edit left after setting [managed changes](trials.md) aside touched a protected path, or the worker exposed a grader marker anywhere in the capture or answer. Quarantine it for independent review under [C10](../plan/m0/02-laws.md) and the [scoring contract](../plan/protocol.md#scoring-contract). The driver never sees this edit. |
 | `unrun` | `cancelled` | A place still free at close has no grade, attempts or spend. A `not_started` receipt leaves its place free. |
 

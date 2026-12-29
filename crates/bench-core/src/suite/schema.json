@@ -24,6 +24,8 @@
     { "$ref": "#/$defs/setup" },
     { "$ref": "#/$defs/trial" },
     { "$ref": "#/$defs/trial2" },
+    { "$ref": "#/$defs/setup3" },
+    { "$ref": "#/$defs/trial3" },
     { "$ref": "#/$defs/capture" },
     { "$ref": "#/$defs/linkedCapture" },
     { "$ref": "#/$defs/grade" },
@@ -706,8 +708,121 @@
     },
     "digest": { "anyOf": [{ "$ref": "#/$defs/sha" }, { "type": "null" }] },
     "paths": { "type": "array", "items": { "$ref": "#/$defs/path" }, "maxItems": 20000, "uniqueItems": true },
+    "setup3": {
+      "type": "object", "additionalProperties": false,
+      "required": ["format", "plan_digest", "setup"],
+      "properties": {
+        "format": { "const": "run-setup-3" },
+        "plan_digest": { "$ref": "#/$defs/sha" },
+        "setup": {
+          "$ref": "#/$defs/setup/properties/setup",
+          "properties": { "limits": { "properties": {
+            "inference": {
+              "$ref": "#/$defs/quota",
+              "properties": { "units_per_request": { "const": 1 }, "units": { "maximum": 10000 } }
+            }
+          } } }
+        }
+      }
+    },
+    "measurement": {
+      "type": "object", "additionalProperties": false,
+      "required": ["value", "reason"],
+      "properties": { "value": {}, "reason": {} },
+      "oneOf": [
+        { "properties": { "value": { "not": { "type": "null" } }, "reason": { "type": "null" } } },
+        { "properties": {
+          "value": { "type": "null" },
+          "reason": { "enum": ["missing", "unsupported", "partial", "redacted", "disputed", "not_applicable"] }
+        } }
+      ]
+    },
+    "measuredCount": {
+      "$ref": "#/$defs/measurement",
+      "properties": { "value": { "anyOf": [{ "$ref": "#/$defs/count" }, { "type": "null" }] } }
+    },
+    "measuredDigest": {
+      "$ref": "#/$defs/measurement",
+      "properties": { "value": { "$ref": "#/$defs/digest" } }
+    },
+    "measuredId": {
+      "$ref": "#/$defs/measurement",
+      "properties": { "value": { "$ref": "#/$defs/maybe" } }
+    },
+    "providerCall": {
+      "type": "object", "additionalProperties": false,
+      "required": ["operation", "outcome", "model", "input_tokens", "cached_input_tokens", "output_tokens",
+                   "reasoning_tokens", "quota_units"],
+      "properties": {
+        "operation": { "$ref": "#/$defs/sha" },
+        "outcome": { "enum": ["accepted", "refused", "unsent", "uncertain"] },
+        "model": {
+          "$ref": "#/$defs/measurement",
+          "properties": { "value": { "type": ["string", "null"], "pattern": "^[!-~]{1,128}$" } }
+        },
+        "input_tokens": { "$ref": "#/$defs/measuredCount" },
+        "cached_input_tokens": { "$ref": "#/$defs/measuredCount" },
+        "output_tokens": { "$ref": "#/$defs/measuredCount" },
+        "reasoning_tokens": { "$ref": "#/$defs/measuredCount" },
+        "quota_units": { "$ref": "#/$defs/measuredCount" }
+      }
+    },
+    "trial3": {
+      "$ref": "#/$defs/trialMeasured",
+      "unevaluatedProperties": false,
+      "required": ["window_digest", "retry_of", "gap_ms", "allowance_wait_ms", "provider_limit", "observed", "calls"],
+      "properties": {
+        "format": { "const": "trial-3" },
+        "operations": false,
+        "window_digest": { "$ref": "#/$defs/sha" },
+        "retry_of": { "anyOf": [{ "$ref": "#/$defs/trialFields/properties/attempt" }, { "type": "null" }] },
+        "gap_ms": { "$ref": "#/$defs/measuredCount" },
+        "allowance_wait_ms": { "$ref": "#/$defs/measuredCount" },
+        "provider_limit": { "enum": ["rate", "allowance", null] },
+        "observed": {
+          "type": "object", "additionalProperties": false,
+          "required": ["harness_build_digest", "settings_digest", "model_id", "model_release", "effort"],
+          "properties": {
+            "harness_build_digest": { "$ref": "#/$defs/measuredDigest" },
+            "settings_digest": { "$ref": "#/$defs/measuredDigest" },
+            "model_id": { "$ref": "#/$defs/measuredId" },
+            "model_release": { "$ref": "#/$defs/measuredId" },
+            "effort": { "$ref": "#/$defs/measuredId" }
+          }
+        },
+        "calls": { "type": "array", "maxItems": 40000, "items": { "$ref": "#/$defs/providerCall" } }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "provider_limit": { "type": "string" } } },
+          "then": { "properties": {
+            "end": { "const": "interrupted" }, "answer_digest": { "type": "null" }, "duration_ms": { "type": "integer" },
+            "calls": { "items": { "properties": { "outcome": { "not": { "const": "uncertain" } } } } }
+          } }
+        },
+        {
+          "if": { "properties": { "retry_of": { "type": "null" } } },
+          "then": { "properties": { "gap_ms": { "const": { "value": null, "reason": "not_applicable" } } } },
+          "else": { "properties": { "gap_ms": { "properties": { "reason": { "enum": [null, "missing"] } } } } }
+        },
+        {
+          "if": { "properties": { "end": { "const": "not_started" } } },
+          "then": { "properties": { "calls": { "maxItems": 0 } } }
+        },
+        {
+          "if": { "properties": { "end": { "const": "unsettled" } } },
+          "then": { "properties": { "calls": { "minItems": 1 } } }
+        },
+        {
+          "if": { "properties": { "end": { "const": "collected" } } },
+          "then": { "required": ["omitted"], "properties": { "omitted": { "required": ["folders"] } } },
+          "else": { "required": ["omitted_reason"] }
+        }
+      ]
+    },
     "trial": {
       "$ref": "#/$defs/trialFields",
+      "required": ["operations"],
       "properties": { "format": { "const": "trial-1" } },
       "unevaluatedProperties": false
     },
@@ -720,11 +835,15 @@
     },
     "outputRow": { "$ref": "#/$defs/outputCounts", "unevaluatedProperties": false },
     "trial2": {
-      "$ref": "#/$defs/trialFields",
+      "$ref": "#/$defs/trialMeasured",
       "unevaluatedProperties": false,
+      "required": ["operations"],
+      "properties": { "format": { "const": "trial-2" } }
+    },
+    "trialMeasured": {
+      "$ref": "#/$defs/trialFields",
       "required": ["paused_ms", "pause_reason"],
       "properties": {
-        "format": { "const": "trial-2" },
         "paused_ms": { "description": "Milliseconds within duration_ms, at most duration_ms." },
         "pause_reason": {},
         "omitted_reason": {
@@ -783,7 +902,7 @@
     "trialFields": {
       "type": "object",
       "required": [
-        "format", "setup_digest", "attempt", "cell", "end", "detail", "duration_ms", "operations", "answer_digest",
+        "format", "setup_digest", "attempt", "cell", "end", "detail", "duration_ms", "answer_digest",
         "edit_digest", "exit_code", "oom_kills", "proof", "protected", "managed", "marked"
       ],
       "properties": {

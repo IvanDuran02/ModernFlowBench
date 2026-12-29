@@ -19,7 +19,11 @@ use std::collections::BTreeMap;
 pub const MAX_OPERATIONS: usize = 10_000;
 
 mod output;
+mod provider;
 pub use output::OutputRoots;
+pub use provider::{
+    CallOutcome, Measure, Missing, ObservedControls, ProviderCall, ProviderLimit, ProviderReport,
+};
 
 /// Directory entries excluded from an edit by the plan. Count each name
 /// once, including a symbolic link's own length, never its destination.
@@ -90,6 +94,16 @@ pub struct Quota {
 }
 
 impl Quota {
+    /// A declared plan reserves local calls, independently of reported quota.
+    #[must_use]
+    pub fn calls(count: u64) -> Self {
+        Self {
+            requests: count,
+            units: count,
+            units_per_request: 1,
+        }
+    }
+
     fn useful(&self) -> bool {
         (1..=MAX_OPERATIONS as u64).contains(&self.requests)
             && (1..=strict::SAFE).contains(&self.units)
@@ -217,7 +231,7 @@ impl Report {
     }
 }
 
-/// `run-setup-2`. The run record and all of its trials refer to it.
+/// The run record and all of its trials refer to this setup.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetupDocument {
@@ -233,14 +247,39 @@ enum TrialFormat {
     #[serde(rename = "trial-1")]
     Legacy,
     #[serde(rename = "trial-2")]
-    Current {
-        paused_ms: Option<u64>,
-        pause_reason: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        omitted: Option<Omitted>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        omitted_reason: Option<String>,
+    Current(Measurements),
+    #[serde(rename = "trial-3")]
+    Subscription {
+        #[serde(flatten)]
+        measurements: Measurements,
+        #[serde(flatten)]
+        provider: Box<ProviderReport>,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Measurements {
+    paused_ms: Option<u64>,
+    pause_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omitted: Option<Omitted>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omitted_reason: Option<String>,
+}
+
+impl Measurements {
+    fn new(report: &Report, include_reason: bool) -> Self {
+        Self {
+            paused_ms: report.paused_ms,
+            pause_reason: report.pause_reason().map(str::to_owned),
+            omitted: report.omitted.clone(),
+            omitted_reason: if include_reason {
+                report.omitted_reason().map(str::to_owned)
+            } else {
+                None
+            },
+        }
+    }
 }
 
 /// The report and what follows from it. `strict::typed` enforces the exact
@@ -255,7 +294,8 @@ struct TrialDocument {
     end: End,
     detail: Option<String>,
     duration_ms: Option<u64>,
-    operations: Vec<Sha>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operations: Option<Vec<Sha>>,
     answer_digest: Option<Sha>,
     edit_digest: Option<Sha>,
     exit_code: Option<u64>,
@@ -412,7 +452,7 @@ impl Locked {
 pub struct Run {
     setup: Setup,
     plan_digest: String,
-    /// Digest of the `run-setup-2` document.
+    /// Digest of the run setup document.
     digest: String,
     pub(super) record: String,
     objects: Objects,
@@ -473,8 +513,18 @@ impl Run {
         }
         let mut objects = Objects::default();
         let plan_digest = plan.draft().digest();
+        let format = if let Some(route) = plan.subscription() {
+            if limits.inference != Some(Quota::calls(route.calls_per_attempt))
+                || setup.worker_digest != route.harness_build_digest
+            {
+                return Err(Refusal::Config("subscription setup"));
+            }
+            "run-setup-3"
+        } else {
+            "run-setup-2"
+        };
         let document = SetupDocument {
-            format: "run-setup-2".into(),
+            format: format.into(),
             plan_digest: plan_digest.to_owned().try_into()?,
             setup,
         };
@@ -544,6 +594,21 @@ impl Run {
         self.record_current(plan, report, left, true, Protection::Unmanaged)
     }
 
+    /// Record only coordinator evidence. This creates no launch permission.
+    pub fn record_subscription(
+        &self,
+        plan: &Locked,
+        report: Report,
+        left: Option<&BTreeMap<String, File>>,
+        provider: ProviderReport,
+    ) -> Result<Trial> {
+        let format = TrialFormat::Subscription {
+            measurements: Measurements::new(&report, true),
+            provider: Box::new(provider),
+        };
+        self.derive(plan, report, left, format, Protection::Unmanaged)
+    }
+
     fn record_current(
         &self,
         plan: &Locked,
@@ -552,21 +617,7 @@ impl Run {
         include_reason: bool,
         protection: Protection,
     ) -> Result<Trial> {
-        match (report.duration_ms, report.paused_ms) {
-            (Some(total), Some(paused)) if paused <= total => (),
-            (None, None) => (),
-            _ => return Err(Refusal::Format("report")),
-        }
-        let format = TrialFormat::Current {
-            paused_ms: report.paused_ms,
-            pause_reason: report.pause_reason().map(str::to_owned),
-            omitted: report.omitted.clone(),
-            omitted_reason: if include_reason {
-                report.omitted_reason().map(str::to_owned)
-            } else {
-                None
-            },
-        };
+        let format = TrialFormat::Current(Measurements::new(&report, include_reason));
         self.derive(plan, report, left, format, protection)
     }
 
@@ -579,6 +630,13 @@ impl Run {
         protection: Protection,
     ) -> Result<Trial> {
         self.check_plan(plan)?;
+        if !matches!(format, TrialFormat::Legacy) {
+            match (report.duration_ms, report.paused_ms) {
+                (Some(total), Some(paused)) if paused <= total => (),
+                (None, None) => (),
+                _ => return Err(Refusal::Format("report")),
+            }
+        }
         let filtered = plan.generated_dirs().is_some();
         if filtered && matches!(format, TrialFormat::Legacy) {
             return Err(Refusal::Format("trial"));
@@ -595,7 +653,18 @@ impl Run {
         }
         let cell = plan.schedule().get(report.cell);
         let cell = cell.ok_or(Refusal::Format("cell"))?;
-        let requests = self.setup.limits.inference.map_or(0, |q| q.requests);
+        let requests = match (plan.subscription(), &format) {
+            (Some(route), TrialFormat::Subscription { provider, .. })
+                if provider.valid(route, &report) =>
+            {
+                // Three refusals can precede every accepted call or the final refusal.
+                4 * route.calls_per_attempt
+            }
+            (None, TrialFormat::Legacy | TrialFormat::Current(_)) => {
+                self.setup.limits.inference.map_or(0, |q| q.requests)
+            }
+            _ => return Err(Refusal::Format("subscription trial")),
+        };
         if !consistent(
             &report,
             left.is_some(),
@@ -619,7 +688,7 @@ impl Run {
         let marked = leak(&plan.draft().suite.markers, visible);
 
         let sha = |digest: &Option<String>| digest.clone().map(Sha::try_from).transpose();
-        let evidence = objects.keep(&json!(TrialDocument {
+        let document = TrialDocument {
             format,
             setup_digest: self.digest.clone(),
             attempt: report.attempt.clone(),
@@ -627,7 +696,10 @@ impl Run {
             end: report.end,
             detail: report.detail.clone(),
             duration_ms: report.duration_ms,
-            operations: report.operations.clone(),
+            operations: plan
+                .subscription()
+                .is_none()
+                .then(|| report.operations.clone()),
             answer_digest: sha(&answer_digest)?,
             edit_digest: sha(&edit_digest)?,
             exit_code: report.exit_code,
@@ -636,7 +708,12 @@ impl Run {
             protected: edit.iter().flat_map(|e| e.protected.clone()).collect(),
             managed: edit.iter().flat_map(|e| e.managed.clone()).collect(),
             marked: marked.clone(),
-        }));
+        };
+        let evidence = objects.keep(&json!(document));
+        let provider = match document.format {
+            TrialFormat::Subscription { provider, .. } => Some(provider),
+            _ => None,
+        };
 
         let stamp = &self.setup.stamp;
         let id = |kind| format!("{kind}_{}", &*report.attempt);
@@ -648,7 +725,7 @@ impl Run {
         };
         // The worker cannot vouch for itself, and nothing else can tell yet.
         let unknown = none("unsupported");
-        let attempt = json!({"kind":"attempt","run_id":stamp.id("run"),"cell":cell,
+        let mut attempt = json!({"kind":"attempt","run_id":stamp.id("run"),"cell":cell,
             "attempt_id":id("attempt"),"retry_of":null,"lease_id":id("lease"),
             "phase":report.end.phase(),"provenance":"unknown","observed_controls_digest":null,
             "observed":{"model_id":null,"model_release":null,"harness_id":null,
@@ -661,6 +738,9 @@ impl Run {
                 "skills_available":unknown,"skills_activated":unknown,"memory_reads":unknown,
                 "tool_calls":unknown,"child_count":unknown},
             "evidence_digest":evidence});
+        if let Some(provider) = &provider {
+            provider.apply(&mut attempt)?;
+        }
         let inputs = std::iter::once(&evidence).chain(&answer_digest);
         let inputs: Vec<_> = inputs.map(String::as_str).collect();
         let attempt = objects.record(stamp, attempt, &[&self.record], &inputs);
@@ -689,6 +769,7 @@ impl Run {
         objects.readable()?;
         Ok(Trial {
             report,
+            provider,
             edit,
             marked,
             attempt,
@@ -729,9 +810,23 @@ impl Run {
         };
         let (paused_ms, omitted) = match &seen.format {
             TrialFormat::Legacy => (None, None),
-            TrialFormat::Current {
+            TrialFormat::Current(Measurements {
                 paused_ms, omitted, ..
+            })
+            | TrialFormat::Subscription {
+                measurements:
+                    Measurements {
+                        paused_ms, omitted, ..
+                    },
+                ..
             } => (*paused_ms, omitted.clone()),
+        };
+        let operations = match (&seen.format, seen.operations) {
+            (TrialFormat::Subscription { provider, .. }, None) => {
+                provider.calls.iter().map(|c| c.operation.clone()).collect()
+            }
+            (TrialFormat::Legacy | TrialFormat::Current(_), Some(operations)) => operations,
+            _ => return Err(Refusal::Format("trial")),
         };
         let report = Report {
             attempt: seen.attempt,
@@ -741,7 +836,7 @@ impl Run {
             duration_ms: seen.duration_ms,
             paused_ms,
             omitted,
-            operations: seen.operations,
+            operations,
             answer: answer.map_err(|_| Refusal::Format("answer"))?,
             exit_code: seen.exit_code,
             oom_kills: seen.oom_kills,
@@ -750,7 +845,10 @@ impl Run {
         let left = left.as_ref();
         let trial = match seen.format {
             TrialFormat::Legacy => self.derive(plan, report, left, seen.format, Protection::All)?,
-            TrialFormat::Current { omitted_reason, .. } => {
+            TrialFormat::Subscription { provider, .. } => {
+                self.record_subscription(plan, report, left, *provider)?
+            }
+            TrialFormat::Current(Measurements { omitted_reason, .. }) => {
                 // The first trial-2 records predate both output fields.
                 // Only locked-plan-1 can have records from that period.
                 let with_reason = plan.generated_dirs().is_some() || omitted_reason.is_some();
@@ -795,6 +893,7 @@ impl Edit {
 /// The records of one trial. Every conclusion follows from its report.
 pub struct Trial {
     report: Report,
+    provider: Option<Box<ProviderReport>>,
     edit: Option<Edit>,
     marked: Option<String>,
     attempt: String,
@@ -803,6 +902,10 @@ pub struct Trial {
 }
 
 impl Trial {
+    #[must_use]
+    pub fn provider(&self) -> Option<&ProviderReport> {
+        self.provider.as_deref()
+    }
     #[must_use]
     pub fn report(&self) -> &Report {
         &self.report

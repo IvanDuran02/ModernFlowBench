@@ -148,7 +148,7 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 
 **All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` becomes fixed when all of M3.0 and M3.1 have merged. Until then we can add fields under this name because no user command writes these trials yet. Earlier records keep their original bytes and digests.
 
-The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The provenance and the identity of the agent are unknown, and tokens are unsupported.
+The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting.
 
 | Format | Field | Meaning and units |
 | --- | --- | --- |
@@ -177,6 +177,28 @@ The conventions are those of the [suite formats](suite.md#private-formats), and 
 | | `marked` | A path with a grader marker, `answer` for the answer, or `null`. |
 | `edit-1` | `files` | Per changed path the executable flag and content digest, or `null` if it was deleted. |
 | `edit-2` | `files` | As above, with at least one `link <sha256>` row. The digest names a separate object containing the exact UTF-8 target text. |
+
+### Subscription trials
+
+Only a `locked-plan-3` can use `run-setup-3` and `trial-3`. The setup keeps the fields above. Its worker digest must equal the pinned build, `requests` and `units` both equal the plan's call limit and `units_per_request` is 1. The trial keeps the fields of `trial-2` except `operations`, which the ordered call rows replace.
+
+A measurement has a `value` and a `reason`. Exactly one is null. A missing value uses the frozen reasons `missing`, `unsupported`, `partial`, `redacted`, `disputed` or `not_applicable`. Zero records a measured zero.
+
+| Field | Meaning and units |
+| --- | --- |
+| `window_digest` | Digest of the account allowance window at lease issue. A reset can change this between attempts. |
+| `retry_of` | Null on the original attempt. On a repeat, the original attempt's 32 hex digits. The frozen attempt adds the usual `attempt_` prefix. |
+| `gap_ms` | Milliseconds from the end of the first attempt to handoff of its repeat on Linux `CLOCK_BOOTTIME`. Use `missing` across a reboot or when the clock readings are unavailable and `not_applicable` on the first attempt. |
+| `allowance_wait_ms` | Milliseconds spent waiting for the broker's provider pause during this attempt, already inside `duration_ms`. Use `missing` for lost timing and `not_applicable` before launch. |
+| `provider_limit` | `rate` or `allowance` only if the coordinator saw that limit end the attempt. Otherwise null, including a timeout after a completed wait. |
+| `observed` | Separate measurements of `harness_build_digest`, `settings_digest`, `model_id`, `model_release` and `effort`. Never substitute the requested values. A reported model name alone leaves provenance unknown. |
+| `calls` | One row for each journalled request in order. `operation` is its unique digest. The broker supplies the `outcome` of `accepted`, `refused`, `unsent` or `uncertain`. Nothing follows an uncertain send. |
+| `calls[].model` | Model name reported for that call, measured separately from the identity of the agent. |
+| `calls[].input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`, `quota_units` | Per-call measurements. Cached input is part of input, reasoning is part of output. Each attempt token total remains unknown if any part is unknown. The cost in dollars is unsupported. |
+
+For example, a confirmed exhausted allowance ends an attempt with `end=interrupted` and `provider_limit=allowance`. It receives `invalid/infra` and can qualify for the one planned repeat. A worker that waits 1,000 ms for the provider, resumes and then misses the deadline has `end=timeout`, `allowance_wait_ms.value=1000` and a null `provider_limit`. It also receives `invalid/infra`, without a repeat. A timeout with no provider wait remains a loss.
+
+### Earlier formats and edits
 
 Unchanged links have no row. Deleting a link or replacing it with a regular file still uses `edit-1` unless another row records link text. Existing edits keep their original bytes. Readers without link support cannot reopen linked suites. A reader that supports both revisions checks the row kinds, target bytes and resulting tree again on replay.
 

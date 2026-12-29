@@ -1,0 +1,268 @@
+//! Private trial-3 observations from the coordinator. A refusal proves that
+//! work was declined. A missing reply cannot give a call slot back.
+use super::*;
+use crate::suite::{Id, Subscription};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Missing {
+    Missing,
+    Unsupported,
+    Partial,
+    Redacted,
+    Disputed,
+    NotApplicable,
+}
+
+/// Exactly one of the value and reason is non-null.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Measure<T> {
+    Known { value: T, reason: () },
+    Unknown { value: (), reason: Missing },
+}
+
+impl<T> Measure<T> {
+    pub fn known(value: T) -> Self {
+        Self::Known { value, reason: () }
+    }
+    pub fn unknown(reason: Missing) -> Self {
+        Self::Unknown { value: (), reason }
+    }
+    pub fn value(&self) -> Option<&T> {
+        match self {
+            Self::Known { value, .. } => Some(value),
+            Self::Unknown { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallOutcome {
+    Accepted,
+    Refused,
+    Unsent,
+    Uncertain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderCall {
+    pub operation: Sha,
+    pub outcome: CallOutcome,
+    pub model: Measure<String>,
+    pub input_tokens: Measure<u64>,
+    pub cached_input_tokens: Measure<u64>,
+    pub output_tokens: Measure<u64>,
+    pub reasoning_tokens: Measure<u64>,
+    pub quota_units: Measure<u64>,
+}
+
+impl ProviderCall {
+    /// A synthetic receipt without model or token reporting.
+    #[must_use]
+    pub fn unreported(operation: Sha, outcome: CallOutcome, quota_units: Measure<u64>) -> Self {
+        let reason = match outcome {
+            CallOutcome::Accepted => Missing::Unsupported,
+            CallOutcome::Uncertain => Missing::Missing,
+            CallOutcome::Unsent | CallOutcome::Refused => Missing::NotApplicable,
+        };
+        let tokens = Measure::unknown(reason);
+        Self {
+            operation,
+            outcome,
+            model: Measure::unknown(reason),
+            input_tokens: tokens,
+            cached_input_tokens: tokens,
+            output_tokens: tokens,
+            reasoning_tokens: tokens,
+            quota_units,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        let numbers = [
+            self.input_tokens,
+            self.cached_input_tokens,
+            self.output_tokens,
+            self.reasoning_tokens,
+            self.quota_units,
+        ];
+        let within = |part: Measure<u64>, total: Measure<u64>| {
+            part.value().zip(total.value()).is_none_or(|(a, b)| a <= b)
+        };
+        let no_work = matches!(self.outcome, CallOutcome::Refused | CallOutcome::Unsent);
+        numbers
+            .iter()
+            .filter_map(Measure::value)
+            .all(|&n| n <= strict::SAFE && (!no_work || n == 0))
+            && within(self.cached_input_tokens, self.input_tokens)
+            && within(self.reasoning_tokens, self.output_tokens)
+            && self.model.value().is_none_or(|name| {
+                (1..=128).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic())
+            })
+    }
+}
+
+/// A provider name by itself cannot prove a release, model controls or
+/// harness identity. Never fill these fields from the requested controls.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedControls {
+    pub harness_build_digest: Measure<Sha>,
+    pub settings_digest: Measure<Sha>,
+    pub model_id: Measure<Id>,
+    pub model_release: Measure<Id>,
+    pub effort: Measure<Id>,
+}
+
+impl Default for ObservedControls {
+    fn default() -> Self {
+        Self {
+            harness_build_digest: Measure::unknown(Missing::Unsupported),
+            settings_digest: Measure::unknown(Missing::Unsupported),
+            model_id: Measure::unknown(Missing::Unsupported),
+            model_release: Measure::unknown(Missing::Unsupported),
+            effort: Measure::unknown(Missing::Unsupported),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderLimit {
+    Rate,
+    Allowance,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderReport {
+    pub window_digest: Sha,
+    pub retry_of: Option<Namespace>,
+    pub gap_ms: Measure<u64>,
+    pub allowance_wait_ms: Measure<u64>,
+    /// Only a limit that ended this attempt. A later timeout after a wait
+    /// is infrastructure trouble but cannot authorize a repeat.
+    pub provider_limit: Option<ProviderLimit>,
+    pub observed: ObservedControls,
+    pub calls: Vec<ProviderCall>,
+}
+
+impl ProviderReport {
+    pub(super) fn valid(&self, route: &Subscription, report: &Report) -> bool {
+        let missing = Measure::unknown(Missing::Missing);
+        let na = Measure::unknown(Missing::NotApplicable);
+        let gap = match &self.retry_of {
+            Some(previous) => {
+                route.max_retries == 1
+                    && previous != &report.attempt
+                    && (self.gap_ms == missing
+                        || self.gap_ms.value().is_some_and(|&n| n <= strict::SAFE))
+            }
+            None => self.gap_ms == na,
+        };
+        let wait = match report.duration_ms {
+            Some(total) => self.allowance_wait_ms.value().is_some_and(|&n| n <= total),
+            None if report.end == End::NotStarted => self.allowance_wait_ms == na,
+            None => self.allowance_wait_ms == missing,
+        };
+        if !gap
+            || !wait
+            || !self
+                .calls
+                .iter()
+                .map(|c| &c.operation)
+                .eq(&report.operations)
+        {
+            return false;
+        }
+        let mut accepted = 0;
+        let mut streak = 0;
+        let mut ids = BTreeSet::new();
+        let mut uncertain = false;
+        for call in &self.calls {
+            if !ids.insert(&call.operation)
+                || !call.valid()
+                || uncertain
+                || streak >= 4
+                || accepted >= route.calls_per_attempt
+            {
+                return false;
+            }
+            match call.outcome {
+                CallOutcome::Accepted => {
+                    accepted += 1;
+                    streak = 0;
+                }
+                CallOutcome::Refused => streak += 1,
+                CallOutcome::Unsent => (),
+                CallOutcome::Uncertain => uncertain = true,
+            }
+        }
+        if self.provider_limit.is_some() {
+            return report.end == End::Interrupted
+                && report.duration_ms.is_some()
+                && report.answer.is_none()
+                && !uncertain
+                && accepted < route.calls_per_attempt;
+        }
+        !uncertain
+            || matches!(
+                report.end,
+                End::Unsettled | End::Cancelled | End::Interrupted
+            )
+    }
+
+    pub(super) fn apply(&self, attempt: &mut Value) -> Result<()> {
+        attempt["retry_of"] = json!(
+            self.retry_of
+                .as_ref()
+                .map(|id| format!("attempt_{}", &**id))
+        );
+        let controls = &self.observed;
+        attempt["observed"]["model_id"] = json!(controls.model_id.value());
+        attempt["observed"]["model_release"] = json!(controls.model_release.value());
+        attempt["observed"]["effort"] = json!(controls.effort.value());
+        attempt["observed_controls_digest"] = json!(controls.settings_digest.value());
+        let usage = &mut attempt["usage"];
+        usage["basis"] = json!("subscription");
+        usage["cost_usd_micros"] = json!(Measure::<u64>::unknown(Missing::Unsupported));
+        usage["input_tokens"] = self.sum(|c| c.input_tokens)?;
+        usage["cached_input_tokens"] = self.sum(|c| c.cached_input_tokens)?;
+        usage["output_tokens"] = self.sum(|c| c.output_tokens)?;
+        usage["reasoning_tokens"] = self.sum(|c| c.reasoning_tokens)?;
+        Ok(())
+    }
+
+    fn sum(&self, field: impl Fn(&ProviderCall) -> Measure<u64>) -> Result<Value> {
+        let mut known = false;
+        let mut missing = None;
+        let mut total = 0;
+        for call in &self.calls {
+            match field(call) {
+                Measure::Known { value, .. } => {
+                    known = true;
+                    if value > strict::SAFE - total {
+                        return Err(Refusal::Limit("tokens"));
+                    }
+                    total += value;
+                }
+                Measure::Unknown { reason, .. } => {
+                    missing = Some(match missing {
+                        Some(previous) if previous != reason => Missing::Partial,
+                        _ => reason,
+                    });
+                }
+            }
+        }
+        let result = match (known, missing) {
+            (true, None) => Measure::known(total),
+            (true, Some(_)) => Measure::unknown(Missing::Partial),
+            (false, reason) => Measure::unknown(reason.unwrap_or(Missing::NotApplicable)),
+        };
+        Ok(json!(result))
+    }
+}

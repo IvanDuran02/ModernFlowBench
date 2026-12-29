@@ -1434,3 +1434,294 @@ fn edit_revisions_distinguish_link_text_from_regular_bytes() {
         ));
     }
 }
+
+mod subscriptions {
+    use super::*;
+    use crate::suite::{Grader, fixture::subscription_plan};
+
+    fn setup_for_plan() -> Setup {
+        let mut settings = setup();
+        settings.limits.inference = Some(Quota::calls(3));
+        settings
+    }
+    fn attempted() -> (Report, ProviderReport) {
+        let mut r = report(0);
+        r.end = End::Interrupted;
+        r.answer = None;
+        r.omitted = None;
+        let id = r.operations[0].clone();
+        let provider = ProviderReport {
+            window_digest: "d".repeat(64).try_into().unwrap(),
+            retry_of: None,
+            gap_ms: Measure::unknown(Missing::NotApplicable),
+            allowance_wait_ms: Measure::known(0),
+            provider_limit: Some(ProviderLimit::Rate),
+            observed: ObservedControls::default(),
+            calls: vec![ProviderCall::unreported(
+                id,
+                CallOutcome::Refused,
+                Measure::known(0),
+            )],
+        };
+        (r, provider)
+    }
+    #[test]
+    fn subscription_setup_matches_the_locked_program_and_calls() {
+        let plan = subscription_plan();
+        let mut settings = setup_for_plan();
+        let run = Run::new(&plan, settings.clone()).unwrap();
+        assert_eq!(
+            document(run.objects(), run.digest())["format"],
+            "run-setup-3"
+        );
+        let stored = |id: &str| Some(run.objects().get(id)?.to_vec());
+        Run::reopen(&plan, run.digest(), stored).unwrap();
+        settings.worker_digest = "a".repeat(64).try_into().unwrap();
+        assert!(Run::new(&plan, settings).is_err());
+        for quota in [None, Some(Quota::calls(4)), Some(Quota::calls(2))] {
+            let mut settings = setup_for_plan();
+            settings.limits.inference = quota;
+            assert!(Run::new(&plan, settings).is_err());
+        }
+        let (row, provider) = attempted();
+        assert!(run.record(&plan, row.clone(), None).is_err());
+        let old = locked();
+        let original = Run::new(&old, setup()).unwrap();
+        assert!(
+            original
+                .record_subscription(&old, row, None, provider)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn only_an_observed_limit_can_end_a_trial_for_a_repeat() {
+        let plan = subscription_plan();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let stamp = Stamp {
+            namespace: "c".repeat(32).try_into().unwrap(),
+            created_ms: 4,
+        };
+        let mut parcel = Parcel;
+        let mut grader = Grader::check(&plan, &run, stamp, &mut parcel).unwrap();
+        for (end, limit, wait, status, reason) in [
+            (
+                End::Interrupted,
+                Some(ProviderLimit::Rate),
+                0,
+                "invalid",
+                "infra",
+            ),
+            (
+                End::Interrupted,
+                Some(ProviderLimit::Allowance),
+                0,
+                "invalid",
+                "infra",
+            ),
+            (End::Interrupted, None, 0, "invalid", "uncertain"),
+            (End::Timeout, None, 1, "invalid", "infra"),
+            (End::Timeout, None, 0, "fail", "task_timeout"),
+            (End::Refused, None, 1, "fail", "abandoned"),
+        ] {
+            let (mut row, mut provider) = attempted();
+            row.end = end;
+            row.duration_ms = Some(plan.timeout_seconds() * 1000);
+            provider.provider_limit = limit;
+            provider.allowance_wait_ms = Measure::known(wait);
+            let trial = run
+                .record_subscription(&plan, row, None, provider.clone())
+                .unwrap();
+            let read = run
+                .trial(&plan, trial.attempt(), None, |id| {
+                    Some(trial.objects().get(id)?.to_vec())
+                })
+                .unwrap();
+            assert_eq!(read.provider(), Some(&provider));
+            let grade = grader.grade(&read).unwrap().unwrap();
+            let outcome = &grade.record()["outcome"];
+            assert_eq!(outcome["reason"], reason);
+            assert_eq!(outcome["status"], status);
+            assert_eq!(outcome["strict_pass"].is_null(), status == "invalid");
+        }
+    }
+
+    #[test]
+    fn subscription_evidence_is_bounded_and_cannot_excuse_an_unknown_send() {
+        let plan = subscription_plan();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let reject = |change: fn(&mut Report, &mut ProviderReport)| {
+            let (mut r, mut p) = attempted();
+            change(&mut r, &mut p);
+            assert!(run.record_subscription(&plan, r, None, p).is_err());
+        };
+        reject(|r, _| r.end = End::Cancelled);
+        reject(|r, _| r.end = End::Refused);
+        reject(|r, p| {
+            r.duration_ms = None;
+            r.paused_ms = None;
+            r.oom_kills = None;
+            p.allowance_wait_ms = Measure::unknown(Missing::Missing);
+        });
+        reject(|r, _| r.answer = Some("answer".into()));
+        reject(|_, p| p.allowance_wait_ms = Measure::known(13));
+        reject(|_, p| p.gap_ms = Measure::known(5));
+        reject(|r, p| {
+            p.retry_of = Some(r.attempt.clone());
+            p.gap_ms = Measure::known(0);
+        });
+        reject(|_, p| p.calls[0].outcome = CallOutcome::Uncertain);
+        reject(|_, p| p.calls[0].quota_units = Measure::known(1));
+        reject(|_, p| p.calls[0].operation = "b".repeat(64).try_into().unwrap());
+        reject(|r, p| {
+            r.operations.push(r.operations[0].clone());
+            p.calls.push(p.calls[0].clone());
+        });
+        reject(|_, p| p.calls[0].model = Measure::known("bad\nname".into()));
+        reject(|_, p| {
+            p.calls[0].outcome = CallOutcome::Accepted;
+            p.calls[0].quota_units = Measure::known(strict::SAFE + 1);
+        });
+        reject(|_, p| {
+            let call = &mut p.calls[0];
+            call.outcome = CallOutcome::Accepted;
+            call.input_tokens = Measure::known(4);
+            call.cached_input_tokens = Measure::known(5);
+        });
+        reject(|_, p| {
+            let call = &mut p.calls[0];
+            call.outcome = CallOutcome::Accepted;
+            call.output_tokens = Measure::known(4);
+            call.reasoning_tokens = Measure::known(5);
+        });
+    }
+
+    #[test]
+    fn a_repeat_needs_the_locked_retry_budget() {
+        let mut request = crate::suite::fixture::subscription_request();
+        request.config.subscription.as_mut().unwrap().max_retries = 0;
+        let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
+        let digest = draft.digest().to_owned();
+        let plan = draft.lock(&digest).unwrap();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let (r, mut p) = attempted();
+        assert!(
+            run.record_subscription(&plan, r.clone(), None, p.clone())
+                .is_ok()
+        );
+        p.retry_of = Some("1".repeat(32).try_into().unwrap());
+        p.gap_ms = Measure::known(0);
+        assert!(run.record_subscription(&plan, r, None, p).is_err());
+    }
+
+    #[test]
+    fn subscription_calls_stop_at_the_first_terminal_event() {
+        use CallOutcome::{Accepted as A, Refused as R, Uncertain as U, Unsent as N};
+        let plan = subscription_plan();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let record = |outcomes: &[CallOutcome], end, limit| {
+            let (mut r, mut p) = attempted();
+            r.end = end;
+            p.provider_limit = limit;
+            p.calls = outcomes
+                .iter()
+                .enumerate()
+                .map(|(i, &outcome)| {
+                    let operation = format!("{i:064x}").try_into().unwrap();
+                    ProviderCall::unreported(
+                        operation,
+                        outcome,
+                        Measure::known(u64::from(outcome == A)),
+                    )
+                })
+                .collect();
+            r.operations = p.calls.iter().map(|c| c.operation.clone()).collect();
+            run.record_subscription(&plan, r, None, p)
+        };
+        let limit = Some(ProviderLimit::Rate);
+        assert!(record(&[R, R, R, A, R, R, R, A, R, R, R, A], End::Refused, None).is_ok());
+        assert!(record(&[N, N, N, A], End::Interrupted, limit).is_ok());
+        assert!(record(&[A, A, A, R], End::Interrupted, None).is_err());
+        assert!(record(&[A, A, A], End::Interrupted, limit).is_err());
+        assert!(record(&[R, R, R, R], End::Interrupted, limit).is_ok());
+        assert!(record(&[R, R, R, N, R, A], End::Interrupted, None).is_err());
+        assert!(record(&[R, U], End::Unsettled, None).is_ok());
+        assert!(record(&[R, U, A], End::Interrupted, None).is_err());
+        assert!(record(&[U], End::Refused, None).is_err());
+        assert!(record(&[N; 13], End::Interrupted, None).is_err());
+    }
+
+    #[test]
+    fn subscription_timing_distinguishes_missing_and_inapplicable() {
+        let plan = subscription_plan();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let (mut report, mut provider) = attempted();
+        provider.retry_of = Some("1".repeat(32).try_into().unwrap());
+        provider.gap_ms = Measure::unknown(Missing::Missing);
+        provider.provider_limit = None;
+        report.duration_ms = None;
+        report.paused_ms = None;
+        report.oom_kills = None;
+        let record = |r: &Report, p: &ProviderReport| {
+            run.record_subscription(&plan, r.clone(), None, p.clone())
+        };
+        assert!(record(&report, &provider).is_err());
+        provider.allowance_wait_ms = Measure::unknown(Missing::Missing);
+        assert!(record(&report, &provider).is_ok());
+        provider.gap_ms = Measure::unknown(Missing::NotApplicable);
+        assert!(record(&report, &provider).is_err());
+        provider.retry_of = None;
+        report.end = End::NotStarted;
+        report.operations.clear();
+        provider.calls.clear();
+        assert!(record(&report, &provider).is_err());
+        provider.allowance_wait_ms = Measure::unknown(Missing::NotApplicable);
+        assert!(record(&report, &provider).is_ok());
+    }
+
+    #[test]
+    fn per_call_totals_keep_unknown_parts_and_the_original_attempt() {
+        let plan = subscription_plan();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let (mut r, mut p) = attempted();
+        r.end = End::Refused;
+        p.retry_of = Some("1".repeat(32).try_into().unwrap());
+        p.gap_ms = Measure::known(33_000);
+        p.provider_limit = None;
+        p.calls[0].outcome = CallOutcome::Accepted;
+        p.calls[0].model = Measure::known("model-1.2".into());
+        p.calls[0].input_tokens = Measure::known(8);
+        p.calls[0].output_tokens = Measure::known(4);
+        let mut second = p.calls[0].clone();
+        second.operation = "c".repeat(64).try_into().unwrap();
+        r.operations.push(second.operation.clone());
+        second.output_tokens = Measure::unknown(Missing::Missing);
+        p.calls.push(second);
+        let trial = run
+            .record_subscription(&plan, r.clone(), None, p.clone())
+            .unwrap();
+        let attempt = document(trial.objects(), trial.attempt());
+        assert_eq!(attempt["retry_of"], format!("attempt_{}", "1".repeat(32)));
+        assert_eq!(attempt["usage"]["input_tokens"]["value"], 16);
+        assert_eq!(
+            attempt["usage"]["output_tokens"],
+            json!({"value": null,"reason":"partial"})
+        );
+        assert_eq!(attempt["usage"]["duration_ms"]["value"], 12);
+        assert_eq!(
+            attempt["usage"]["cost_usd_micros"],
+            json!({"value": null,"reason":"unsupported"})
+        );
+        assert_eq!(attempt["usage"]["basis"], "subscription");
+        assert_eq!(attempt["provenance"], "unknown");
+        assert!(attempt["observed"]["model_release"].is_null());
+        let reload = run
+            .trial(&plan, trial.attempt(), None, |id| {
+                Some(trial.objects().get(id)?.to_vec())
+            })
+            .unwrap();
+        assert_eq!(reload.provider(), Some(&p));
+        p.calls[0].input_tokens = Measure::known(strict::SAFE);
+        assert!(run.record_subscription(&plan, r, None, p).is_err());
+    }
+}

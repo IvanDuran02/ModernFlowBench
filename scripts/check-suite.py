@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive every object behind the example suite, four example plans and a run without the Rust code."""
+"""Derive every object behind the example suite, four example plans and two runs without the Rust code."""
 import hashlib
 import json
 import re
@@ -382,6 +382,61 @@ def derive_run(fixture, plan, plan_objects, setup):
     return dict(digest=root, setup=setup, trials=trials, objects=dict(objects), unrun=dict(digest=cell, objects=unused))
 
 
+def subscription_run(bundle, setup):
+    """Two attempts on the first place. One reset in between, no edit."""
+    plan = bundle["plan_digest"]
+    record = json.loads(bundle["objects"][plan])
+    setup = deepcopy(setup)
+    setup["limits"]["inference"].update(requests=3, units=3)
+    run = "run_" + setup["stamp"]["namespace"]
+    objects, ms = Objects(), setup["stamp"]["created_ms"]
+    root = objects.keep(dict(format="run-setup-3", plan_digest=plan, setup=setup))
+    parent = objects.record(ms, [plan], [root], kind="run", run_id=run, plan_id=record["plan_id"],
+                            plan_digest=plan, started_ms=ms)
+    trials = []
+
+    def known(value):
+        return dict(value=value, reason=None)
+
+    na, unknown, partial = (dict(value=None, reason=r) for r in ("not_applicable", "unsupported", "partial"))
+    tokens = ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens"]
+    accepted = dict(outcome="accepted", model=known("model"), quota_units=known(1), input_tokens=known(8),
+                    output_tokens=known(4), reasoning_tokens=unknown, cached_input_tokens=unknown)
+    refused = dict(dict.fromkeys(tokens, na), outcome="refused", model=na, quota_units=known(0))
+    calls = [[dict(refused, operation="a" * 64), dict(accepted, operation="b" * 64),
+              dict(refused, operation="c" * 64)],
+             [dict(accepted, operation="d" * 64), dict(accepted, operation="e" * 64)]]
+    for repeat, rows in enumerate(calls):
+        found, duration = Objects(), 3000 if repeat else 2000
+        name = ("2" if repeat else "1") * 32
+        retry = "1" * 32 if repeat else None
+        observed = dict.fromkeys(["harness_build_digest", "settings_digest", "model_id", "model_release", "effort"],
+                                 unknown)
+        evidence = found.keep(dict(
+            format="trial-3", setup_digest=root, attempt=name, cell=0, end="exited" if repeat else "interrupted",
+            detail=None, duration_ms=duration, paused_ms=0, pause_reason=None, answer_digest=None, edit_digest=None,
+            exit_code=1 if repeat else None, oom_kills=0, proof="emptied", protected=[], managed=[], marked=None,
+            omitted_reason="no_capture", window_digest=("8" if repeat else "7") * 64, retry_of=retry,
+            gap_ms=known(60000) if repeat else na, allowance_wait_ms=known(0 if repeat else 1000),
+            provider_limit=None if repeat else "allowance", observed=observed, calls=rows))
+        usage = dict.fromkeys(tokens, partial)
+        if repeat:
+            usage.update(input_tokens=known(16), output_tokens=known(8), reasoning_tokens=unknown,
+                         cached_input_tokens=unknown)
+        attempt = found.record(
+            ms, [parent], [evidence], kind="attempt", run_id=run, attempt_id="attempt_" + name, lease_id="lease_" + name,
+            cell=record["schedule"][0], retry_of="attempt_" + retry if repeat else None,
+            phase="failed" if repeat else "uncertain", provenance="unknown", observed_controls_digest=None,
+            evidence_digest=evidence,
+            observed=dict.fromkeys(["model_id", "model_release", "harness_id", "harness_version", "effort"]),
+            usage=dict(usage, cost_usd_micros=unknown, duration_ms=known(duration), basis="subscription",
+                       price_version=None, compute_ms=unknown, peak_rss_bytes=unknown),
+            context=dict.fromkeys(["supplied_tokens", "loaded_tokens", "skills_available", "skills_activated",
+                                   "memory_reads", "tool_calls", "child_count"], unknown))
+        trials.append(dict(attempt=attempt, objects=found))
+    return dict(digest=root, setup=setup, trials=trials, objects=objects)
+
+
 def derive_grades(fixture, run):
     """Repeat the controls in a new namespace. Grade each started trial twice."""
     checked = deepcopy(fixture)
@@ -572,6 +627,14 @@ for part, stored in zip([run, *run["trials"]], [bundle, *bundle["trials"]], stri
         assert stored["objects"].get(id) == text, f"Rust did not store {text}"
 assert bundle == run
 
+subscribed = subscription_run(bundles["subscription"], setup)
+for part, stored in zip([subscribed, *subscribed["trials"]],
+                        [bundles["subscription_run"], *bundles["subscription_run"]["trials"]], strict=True):
+    validate(part["objects"])
+    for id, text in part["objects"].items():
+        assert stored["objects"].get(id) == text, f"Rust did not store {text}"
+assert subscribed == bundles["subscription_run"]
+
 # Every private format has an example. These changes make each one invalid.
 samples["edit-2"] = dict(format="edit-2", files={"rates": "link " + sha("./src/parcel.c"),
                                                 "deleted": None, "file": "0 " + sha("text")})
@@ -678,6 +741,21 @@ invalid = {
         lambda d: d["generated_dirs"].update(source_dirs=["tests", "tests"]),
         lambda d: d["generated_dirs"].update(ignore_file=".gitignore"),
         lambda d: d["request"]["expected"].update(effort="")],
+    "run-setup-3": [
+        lambda d: d.pop("plan_digest"), lambda d: d["setup"]["limits"].update(inference=None),
+        lambda d: d["setup"]["limits"]["inference"].update(units_per_request=2),
+        lambda d: d["setup"].pop("worker_digest")],
+    "trial-3": [
+        lambda d: d.update(format="trial-2"), lambda d: d.update(operations=[]),
+        lambda d: d.pop("window_digest"), lambda d: d.pop("allowance_wait_ms"),
+        lambda d: d.pop("provider_limit"), lambda d: d.update(end="cancelled"),
+        lambda d: d.update(provider_limit="timeout"), lambda d: d["gap_ms"].update(reason="missing"),
+        lambda d: d["observed"].pop("model_release"), lambda d: d["observed"]["settings_digest"].pop("reason"),
+        lambda d: d["calls"][0].update(outcome="uncertain"), lambda d: d["calls"][0].pop("quota_units"),
+        lambda d: d["calls"][0]["model"].update(reason="unavailable"),
+        lambda d: d["calls"][0]["input_tokens"].update(value=0),
+        lambda d: d["calls"][1]["model"].update(value="bad model"),
+        lambda d: d["calls"][1]["output_tokens"].update(value=-1)],
     "run-setup-2": [
         lambda d: d["setup"]["limits"].pop("inference"),
         lambda d: d["setup"]["limits"]["inference"].update(requests=10001),
@@ -762,7 +840,7 @@ for name, changes in invalid.items():
         change(document)
         assert not private.is_valid(document), f"{name} accepted change {n}"
     assert not private.is_valid({**samples[name], "extra": 1}), name
-print("Every object of the suite, four plans, the run and its grades agrees with an independent derivation.")
+print("Every object of the suite, four plans, two runs and the grades agrees with an independent derivation.")
 
 # Exercise the installed parser separately from the independent derivation.
 parse_response = runpy.run_path(str(ROOT / "crates/bench-cli/src/verifier/services.py"))["parse_response"]

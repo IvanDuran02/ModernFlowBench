@@ -229,10 +229,9 @@ def derive(fixture, request):
     unknown = sorted(row["component_id"] for row in components if row["state"] == "unknown" and row["material"])
     unknown += [f"expected.{part}" for part in ("model_id", "model_release", "harness_id", "harness_version", "effort")
                 if identity[part] is None]
-    # Neither the original files nor any control uses an output directory.
-    # Every case protects tests/ including any generated folders inside it.
-    generated = dict(names=[".cache", ".dart_tool", ".pytest_cache", ".venv", "__pycache__",
-                            "build", "dist", "node_modules", "target"], source_dirs=["tests"])
+    # No original file, control or protected rule names an output directory.
+    generated = dict(names=[".cache", ".dart_tool", ".mypy_cache", ".pytest_cache", ".venv",
+                            "__pycache__", "build", "dist", "node_modules", "target", "venv"], source_dirs=[])
     index = objects.keep(dict(format="locked-plan-2", suite_digest=suite, components=fixture["components"],
                               request=request, calls=calls, generated_dirs=generated))
     policy = dict(

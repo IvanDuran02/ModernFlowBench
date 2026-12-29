@@ -1478,15 +1478,25 @@ fn a_plan_digest_covers_every_input() {
 fn generated_folders_are_reserved_from_the_complete_suite() {
     let mut fixture = Fixture::load();
     fixture.0["project"]["a/dist/tracked"] = json!("original");
+    fixture.0["project"]["build/lib/dist/tracked"] = json!("nested");
     // Bare never sees this file. It must still get the same policy.
     fixture.0["project"]["docs/target/manual"] = json!("read me");
-    fixture.case("zero", "oracle")["protected"] = json!(["api/build/tests/", "tests/"]);
+    fixture.case("zero", "oracle")["protected"] =
+        json!(["api/build/tests/", "tests/", "x/target/"]);
     fixture.case("heavy", "solutions")["alternative"]["lib/target/new"] = text("needed");
     let draft = propose(&fixture, request()).unwrap();
     let generated = &draft.review()["generated_dirs"];
     assert_eq!(
         generated["source_dirs"],
-        json!(["a/dist", "api/build", "docs/target", "lib/target", "tests"])
+        json!([
+            "a/dist",
+            "api/build",
+            "build",
+            "build/lib/dist",
+            "docs/target",
+            "lib/target",
+            "x/target"
+        ])
     );
     let index = documents(&draft.objects, "locked-plan-2");
     assert_eq!(&index[0]["generated_dirs"], generated);
@@ -1504,11 +1514,12 @@ fn generated_folders_are_reserved_from_the_complete_suite() {
     );
     for dir in [
         "a/dist",
-        "a/dist/target",
         "api/build",
+        "build",
+        "build/lib/dist",
         "docs/target",
         "lib/target",
-        "tests/dist",
+        "x/target",
         "targeted",
         "pkg/DIST",
         "pkg/dist.old",
@@ -1517,8 +1528,16 @@ fn generated_folders_are_reserved_from_the_complete_suite() {
     }
     for dir in [
         "dist",
+        "a/dist/target",
         "b/dist",
+        "build/__pycache__",
+        "build/node_modules",
         "test/target",
+        "tests/dist",
+        "tests/__pycache__",
+        "tests/e2e/node_modules",
+        "tests/.mypy_cache",
+        "venv",
         "tests2/dist",
         "src/pkg/__pycache__",
         "a/node_modules",

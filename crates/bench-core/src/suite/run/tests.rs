@@ -109,6 +109,7 @@ fn sparse_output_counters_never_wrap() {
 fn a_submitted_edit_cannot_reintroduce_generated_output() {
     let mut fixture = Fixture::load();
     fixture.0["project"]["a/dist/source"] = json!("old");
+    fixture.0["project"]["tests/target/original"] = json!("protected source");
     let draft = fixture
         .propose(crate::suite::fixture::request(), &mut Parcel)
         .unwrap();
@@ -121,6 +122,9 @@ fn a_submitted_edit_cannot_reintroduce_generated_output() {
             "target/tool",
             "src/pkg/__pycache__/a.pyc",
             "a/node_modules/bin/b",
+            "tests/__pycache__/test.pyc",
+            "a/dist/__pycache__/injected.pyc",
+            "tests/e2e/node_modules/bin/tool",
         ] {
             let left = after(&plan, n, &[(path, Some("planted"))]);
             assert_eq!(

@@ -517,7 +517,7 @@
           "additionalProperties": false,
           "required": ["names", "source_dirs"],
           "properties": {
-            "names": { "const": [".cache", ".dart_tool", ".pytest_cache", ".venv", "__pycache__", "build", "dist", "node_modules", "target"] },
+            "names": { "const": [".cache", ".dart_tool", ".mypy_cache", ".pytest_cache", ".venv", "__pycache__", "build", "dist", "node_modules", "target", "venv"] },
             "source_dirs": { "type": "array", "items": { "$ref": "#/$defs/path" }, "uniqueItems": true }
           }
         }

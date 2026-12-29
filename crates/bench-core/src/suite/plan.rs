@@ -264,6 +264,7 @@ impl GeneratedDirs {
         let names = [
             ".cache",
             ".dart_tool",
+            ".mypy_cache",
             ".pytest_cache",
             ".venv",
             "__pycache__",
@@ -271,25 +272,24 @@ impl GeneratedDirs {
             "dist",
             "node_modules",
             "target",
+            "venv",
         ];
         let mut policy = Self {
             names: names.map(String::from).into(),
             source_dirs: BTreeSet::new(),
         };
         // Use the complete project, even for files that no arm will see.
-        // Reserve the outermost matching directory and everything in it.
-        // A protected subtree must also stay visible if a worker creates
-        // a build folder *below* the rule, e.g. tests/target/injected.c.
+        // Reserve each matching directory on the path. Other caches,
+        // including tests/__pycache__ under a protected tests/, are output.
         let project = suite.env.tree.files().keys().map(String::as_str);
         let edits = suite.entries.iter().flat_map(|e| e.case.edited());
         let protected = suite.entries.iter().flat_map(|e| &e.case.protected);
-        let paths = project.chain(edits).map(|path| (path, false));
-        let rules = protected.map(|path| (path.trim_end_matches('/'), true));
-        for (path, protected) in paths.chain(rules) {
-            let mut dirs = folders(path).chain([path]);
-            let root = dirs.find(|dir| policy.named(dir));
-            if let Some(dir) = root.or(protected.then_some(path)) {
-                policy.source_dirs.insert(dir.to_owned());
+        let rules = protected.map(|path| path.trim_end_matches('/'));
+        for path in project.chain(edits).chain(rules) {
+            for dir in folders(path).chain([path]) {
+                if policy.named(dir) {
+                    policy.source_dirs.insert(dir.to_owned());
+                }
             }
         }
         policy
@@ -303,10 +303,7 @@ impl GeneratedDirs {
     /// Test a project-relative directory, without a trailing slash.
     #[must_use]
     pub fn matches(&self, dir: &str) -> bool {
-        self.named(dir)
-            && !folders(dir)
-                .chain([dir])
-                .any(|p| self.source_dirs.contains(p))
+        self.named(dir) && !self.source_dirs.contains(dir)
     }
 }
 

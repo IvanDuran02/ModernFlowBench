@@ -89,11 +89,13 @@ The [filename rules](../crates/bench-core/src/context.rs) shared with discovery 
 
 ## Reserve build folders
 
-The plan reserves directories named `.cache`, `.dart_tool`, `.pytest_cache`, `.venv`, `__pycache__`, `build`, `dist`, `node_modules` or `target` for temporary output. Names match exactly, at any depth. A file named `build` and a directory named `build-tools` are ordinary source. Ignore files have no say.
+The plan reserves directories named `.cache`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.venv`, `__pycache__`, `build`, `dist`, `node_modules`, `target` or `venv` for temporary output. Names match exactly, at any depth. A file named `build` and a directory named `build-tools` are ordinary source. Ignore files have no say.
 
-The review lists exceptions as project-relative paths. If the complete snapshot, a scripted edit or a protected rule uses a reserved name, the outermost matching folder at that path and **everything below it** stay under the source rules. Protected subtrees stay visible too, even if someone adds a cache inside one. The planner decides once for all tasks and arms before anyone runs, including files that a profile hides. Reopening derives the same exceptions again.
+The review lists exceptions as exact project-relative paths. Each matching directory on the path of a project file, a scripted edit or a protected rule stays source. The planner decides once for all tasks and arms, including files that a profile hides. Reopening derives the same exceptions again.
 
-For example, tracking `a/dist/index.js` keeps additions, changes and deletions in `a/dist/` visible. A new `b/dist/` is still output. A new source file there would be left out along with the build products. Check these paths before locking. If a task needs such a directory, include it in the snapshot or a scripted solution, or leave that task out. [Capture](trials.md#what-counts-as-the-edit) keeps only totals for discarded output.
+Tracking `a/dist/index.js` keeps edits to it and new files beside it visible. A new `b/dist/` or `a/dist/node_modules/` still counts as output. Protecting `tests/` still quarantines changes to test source while allowing a new `tests/__pycache__/`. If the project already contains a file there, or a rule explicitly names that cache, it stays source too.
+
+A new source file in a reserved folder would be left out along with the build products. Check these paths before locking. If a task needs such a directory, include it in the snapshot or a scripted solution, or leave that task out. See [capture](trials.md#what-counts-as-the-edit).
 
 ## Exclude symmetrically
 
@@ -225,7 +227,7 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 | `locked-plan-1`, `locked-plan-2` | `suite_digest`, `components`, `calls` | The suite, the complete component list and every driver call of the preflight. |
 | | `request.expected` | The requested model, release, harness, version and effort. `null` means unknown. |
 | | `request.stamp`, `config`, `seed`, `portable` | Name and time of the plan, and the settings repeated in its policy. |
-| `locked-plan-2` only | `generated_dirs.names`, `generated_dirs.source_dirs` | Sorted lists of reserved directory names and exceptions, without trailing slashes. Exceptions cover the entire subtree. |
+| `locked-plan-2` only | `generated_dirs.names`, `generated_dirs.source_dirs` | Sorted lists of reserved directory names and exact exceptions, without trailing slashes. Each nested directory is checked separately. |
 
 New proposals use `locked-plan-2`. A `locked-plan-1` index keeps the original whole-tree capture rules. It has no reserved folders. Reopen old plans, trials and grades under their original digests. Making a new proposal for the same project requires a fresh confirmation.
 

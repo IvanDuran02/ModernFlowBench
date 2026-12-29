@@ -248,7 +248,7 @@ fn ancestor_limits_and_bad_measurements() {
     for (key, value, name) in [
         ("cpu.max", "100 0", "cpu.max"),
         ("memory.high", "-1", "memory.high"),
-        ("cpuset.cpus.effective", "1-4,3", "cpuset.cpus.effective"),
+        ("cpuset.cpus.effective", "1-4,4", "cpuset.cpus.effective"),
         ("pids.current", "18446744073709551616", "pids.current"),
         (
             "memory.stat",
@@ -386,11 +386,12 @@ fn start_rechecks_headroom_and_requires_disjoint_populated_groups() {
     a.start(other.attempt, "/user/jobs/one/child").unwrap();
     let third = claim(&dir.0, 3, 5);
     a.reserve(&third).unwrap();
+    group(&dir.0, "one/cgroup.events", "populated 1");
     assert_eq!(a.start(third.attempt, JOB), Err(Group));
 }
 
 thread_local! {
-    static HOOK:Cell<Option<fn(&Controller)>> = const{Cell::new(None)};
+    static HOOK: Cell<Option<fn(&Controller)>> = const { Cell::new(None) };
 }
 pub fn during_measure(owner: &Controller) {
     if let Some(hook) = HOOK.take() {
@@ -398,6 +399,14 @@ pub fn during_measure(owner: &Controller) {
     }
 }
 pub fn interrupt(step: &str, after: bool) {
+    // All four databases must be staged before anyone can publish.
+    if step == "create"
+        && !after
+        && std::env::var("ADMISSION_TASK").is_ok_and(|s| s.starts_with("race"))
+    {
+        send("ready");
+        receive();
+    }
     if std::env::var_os("ADMISSION_DIR").is_some()
         && std::env::var("ADMISSION_KILL").is_ok_and(|v| v == format!("{step}-{after}"))
     {
@@ -422,7 +431,7 @@ fn measurement_is_unlocked_and_expires() {
     let mut db = a.db().unwrap();
     let other = a.db().unwrap();
     other.busy_timeout(std::time::Duration::ZERO).unwrap();
-    let _tx = db.transaction_with_behavior(Immediate).unwrap();
+    let _tx = a.begin(&mut db).unwrap();
     assert_eq!(
         other.execute_batch("BEGIN IMMEDIATE").map_err(Error::from),
         Err(Busy)
@@ -600,8 +609,6 @@ fn child_process() {
     let task = std::env::var("ADMISSION_TASK").unwrap();
     if let Some(index) = task.strip_prefix("race") {
         let index = index.parse::<u8>().unwrap();
-        send("ready");
-        receive();
         match initialize(&dir, &policy(), &fake(&dir)) {
             Ok(()) => send("created"),
             Err(Error::Exists) => send("exists"),

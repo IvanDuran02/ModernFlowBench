@@ -1005,6 +1005,16 @@ fn an_approval_has_to_be_valid_at_the_start() {
     account.broker.sign_out().unwrap();
     let refused = runner.run(turn, Some(inference), &never()).err();
     assert_eq!(refused, Some(Error::Scope));
+
+    // A cap that no request can stay below would look like the worker's fault.
+    for cap in [-1, 0, 2, 3] {
+        let account = Account::new(1, 1);
+        let turn = runner.turn().unwrap().unwrap();
+        let mut inference = account.inference(&turn, &mut script).unwrap();
+        inference.request_cap = cap;
+        let refused = runner.run(turn, Some(inference), &never()).err();
+        assert_eq!(refused, Some(Error::Scope), "{cap}");
+    }
     assert_eq!(fake.events(), Vec::<String>::new());
     assert!(runner.receipts().unwrap().is_empty());
 }
@@ -1129,7 +1139,7 @@ impl Account {
                     max_enforceable_request_micros: 1,
                 },
                 Billing::Subscription => Enforcement::IncludedOnly {
-                    max_enforceable_request_units: 1,
+                    max_enforceable_request_units: 2,
                 },
             }),
         };

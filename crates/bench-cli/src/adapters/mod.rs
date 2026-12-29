@@ -357,7 +357,7 @@ impl Attempt<'_> {
         if boot_ms() >= self.expires {
             return Err(Error::Broker(broker::Error::Expired));
         }
-        self.broker.validate_lease(lease)?;
+        self.broker.validate_lease(lease, 1)?;
         observation
     }
 

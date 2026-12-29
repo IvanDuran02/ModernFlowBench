@@ -332,7 +332,8 @@ impl<'p> Runner<'p> {
             if paid || scope != turn.scope(scope.principal, scope.route) {
                 return Err(Error::Scope);
             }
-            let valid = inference.broker.validate_lease(&inference.lease);
+            let (lease, cap) = (&inference.lease, inference.request_cap);
+            let valid = inference.broker.validate_lease(lease, cap);
             valid.map_err(|error| match error {
                 broker::Error::Storage => Error::Storage,
                 _ => Error::Scope,

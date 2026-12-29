@@ -286,6 +286,9 @@ fn service_requires_matching_recipe_and_tools() {
 #[test]
 #[ignore = "dedicated Linux host with system Python 3.11+, SQLite, Bubblewrap and user systemd"]
 fn python_api() {
+    if !discovery::isolated(true) {
+        return;
+    }
     let dir = Scratch::new();
     let store = Store::create(&dir.0.join("store")).unwrap();
     let build = |tree: Tree| {
@@ -294,7 +297,20 @@ fn python_api() {
         let approved = proposal.review().digest();
         proposal.build(&approved, &store, capacity())
     };
-    let prepared = build(project()).unwrap();
+    let saved = discovery::save(&project(), &dir.0.join("source"));
+    let choices = crate::prepare::discovery::Choices {
+        limits: Some(Limits {
+            tasks: 40,
+            ..LIMITS
+        }),
+        ..Default::default()
+    };
+    let proposal = crate::prepare::discovery::propose(&saved, choices)
+        .unwrap()
+        .proposal;
+    let grant = proposal.review().digest();
+    let prepared = proposal.build(&grant, &store, capacity()).unwrap();
+    assert_eq!(prepared.record().limits.tasks, 40);
     assert_eq!(
         prepared.service(),
         Some(&Service::default().document(&project()).unwrap())

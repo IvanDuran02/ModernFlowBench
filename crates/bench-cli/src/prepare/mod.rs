@@ -1,6 +1,7 @@
 //! Build an approved synthetic project twice with the same installed tools.
 //! Neither discovery data nor a decoded record authorizes execution.
 mod cache;
+pub mod discovery;
 mod linux;
 mod packages;
 pub mod python;
@@ -74,6 +75,7 @@ impl Installation {
 
 /// Review the record before allowing these exact inputs to run.
 pub struct Proposal {
+    needs_packages: bool,
     record: Record,
     tools: Tools,
     start: Start,
@@ -141,6 +143,7 @@ impl Proposal {
         )
         .map_err(Error::Invalid)?;
         Ok(Self {
+            needs_packages: false,
             record,
             tools,
             service,
@@ -153,10 +156,10 @@ impl Proposal {
 
     /// Set the limits before looking up a package set, whose key includes them.
     pub fn with_limits(mut self, limits: Limits) -> Result<Self> {
-        if !limits.valid() || !self.start.home.files().is_empty() {
+        if !self.start.home.files().is_empty() {
             return Err(Error::Invalid(Refusal::Config("build limits")));
         }
-        self.record.limits = limits;
+        self.record = self.record.with_limits(limits).map_err(Error::Invalid)?;
         Ok(self)
     }
 
@@ -192,6 +195,9 @@ impl Proposal {
         capacity: Capacity,
         mut run: impl FnMut(&Tools, &Path, &Path, &Recipe) -> Result<Sha>,
     ) -> Result<Prepared> {
+        if self.needs_packages && self.record.recipe.packages_digest.is_none() {
+            return Err(Error::PackageSource);
+        }
         if confirmed != self.record.digest() {
             return Err(Error::Approval);
         }
@@ -227,6 +233,7 @@ impl Proposal {
         Ok(Prepared {
             record: self.record,
             artifact,
+            source: self.start.source,
             packages: self.start.home,
             service: self.service,
         })
@@ -237,11 +244,16 @@ impl Proposal {
 pub struct Prepared {
     record: Record,
     artifact: Sha,
+    source: Tree,
     packages: Tree,
     service: Option<serde_json::Value>,
 }
 
 impl Prepared {
+    #[must_use]
+    pub fn source(&self) -> &Tree {
+        &self.source
+    }
     #[must_use]
     pub fn record(&self) -> &Record {
         &self.record

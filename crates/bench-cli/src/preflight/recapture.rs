@@ -57,8 +57,7 @@ impl Inventory {
             interactive: false,
             doctor: false,
         };
-        let (_, tmp) = stage(&state)?;
-        let (mut scan, meta) = capture(&req, &root, &state, &tmp.0, true)?;
+        let (_, _stage, mut scan, meta) = capture(&req, &root, &state, true)?;
         let files = scan.retained.take().expect("retained scan");
         let excluded = scan.excluded.len();
         let producer = scan.producer();

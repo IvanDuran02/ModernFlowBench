@@ -291,7 +291,22 @@ pub fn discover(req: Request) -> Result<(String, Inventory)> {
     publish(req, root, has_git)
 }
 
-fn stage(state: &Path) -> Result<(String, Stage)> {
+fn capture(
+    req: &Request,
+    root: &source::Root,
+    state: &Path,
+    keep: bool,
+) -> Result<(String, Stage, scan::Scan, Value)> {
+    let policy = policy::Policy::load(Some(state))?;
+    let repo = if req.working {
+        None
+    } else {
+        Some(git::Repository::locate(root, req, state)?)
+    };
+    SHOW_PATHS.store(req.interactive, Ordering::Relaxed);
+    if !keep {
+        watch_signals()?;
+    }
     let mut random = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
     let id = format!("inventory_{:032x}", u128::from_be_bytes(random));
@@ -300,22 +315,7 @@ fn stage(state: &Path) -> Result<(String, Stage)> {
         .mode(0o700)
         .create(&tmp)
         .map_err(|_| STATE)?;
-    Ok((id, Stage(tmp)))
-}
-
-fn capture(
-    req: &Request,
-    root: &source::Root,
-    state: &Path,
-    dir: &Path,
-    keep: bool,
-) -> Result<(scan::Scan, Value)> {
-    let policy = policy::Policy::load(Some(state))?;
-    let repo = if req.working {
-        None
-    } else {
-        Some(git::Repository::locate(root, req, state)?)
-    };
+    let stage = Stage(tmp);
     let scope = digest(&json!([
         root.identity()?,
         hash(root.path.as_os_str().as_encoded_bytes()),
@@ -328,14 +328,18 @@ fn capture(
     let mut scan = scan::Scan::new(policy, scope);
     scan.retained = keep.then(Default::default);
     let capture = if let Some(repo) = repo {
-        git::capture(repo, root, req, &mut scan, dir)
+        git::capture(repo, root, req, &mut scan, &stage.0)
     } else {
         scan.working(root)
             .map(|()| json!({"history":"none","source":"working_tree"}))
     };
-    let meta = capture.inspect_err(|cause| scan.report_stop(cause))?;
+    let meta = capture.inspect_err(|cause| {
+        if !keep {
+            scan.report_stop(cause);
+        }
+    })?;
     root.check()?;
-    Ok((scan, meta))
+    Ok((id, stage, scan, meta))
 }
 
 fn publish(req: Request, root: source::Root, has_git: bool) -> Result<(String, Inventory)> {
@@ -349,11 +353,8 @@ fn publish(req: Request, root: source::Root, has_git: bool) -> Result<(String, I
         git::dependencies()?;
     }
     let state = state_root(&root.path, true)?.ok_or(STATE)?;
-    SHOW_PATHS.store(req.interactive, Ordering::Relaxed);
-    watch_signals()?;
-    let (id, stage) = stage(&state)?;
+    let (id, stage, scan, meta) = capture(&req, &root, &state, false)?;
     let dir = &stage.0;
-    let (scan, meta) = capture(&req, &root, &state, dir, false)?;
     let producer = scan.producer();
     let (mut inv, blobs, summary) = scan.finish(&meta, has_git)?;
     inv["inventory_id"] = json!(id);

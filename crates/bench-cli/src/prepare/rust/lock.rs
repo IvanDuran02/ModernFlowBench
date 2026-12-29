@@ -29,10 +29,18 @@ pub(in crate::prepare) fn packages(proposal: &Proposal) -> Result<Vec<Package>> 
         return Err(LOCK);
     };
     let file = &proposal.start.source.files()[path];
-    if path.rsplit('/').next() != Some("Cargo.lock")
-        || file.target().is_some()
-        || file.bytes().len() > 1 << 20
-    {
+    if path.rsplit('/').next() != Some("Cargo.lock") {
+        return Err(LOCK);
+    }
+    let packages = parse(file)?;
+    if packages.is_empty() {
+        return Err(Error::Unsupported("no registry dependencies"));
+    }
+    Ok(packages)
+}
+
+pub(in crate::prepare) fn parse(file: &modernflowbench_core::suite::File) -> Result<Vec<Package>> {
+    if file.target().is_some() || file.bytes().len() > 1 << 20 {
         return Err(LOCK);
     }
     let text = std::str::from_utf8(file.bytes()).map_err(|_| LOCK)?;
@@ -76,9 +84,6 @@ pub(in crate::prepare) fn packages(proposal: &Proposal) -> Result<Vec<Package>> 
                 }
             }
         }
-    }
-    if packages.is_empty() {
-        return Err(Error::Unsupported("no registry dependencies"));
     }
     Ok(packages)
 }

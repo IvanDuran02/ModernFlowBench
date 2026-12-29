@@ -2,7 +2,20 @@
 
 [Controller](../crates/bench-cli/src/prepare/mod.rs) · [Record](../crates/bench-core/src/suite/prepared/mod.rs) · [Schema](../crates/bench-core/src/suite/prepared/schema.json) · [Example](../crates/bench-core/src/suite/prepared/example.json) · [Independent check](../scripts/check-prepared.py)
 
-The preparation library builds a synthetic Rust library or a [Python API with SQLite](#python-api-with-sqlite) twice in separate sandboxes. A trusted Rust caller supplies the files and can approve a [local package source](#local-registry-archives). The `prepare` command, importing a [discovery inventory](preflight.md) and connecting the record to a [locked suite](suite.md) are still open. No model or harness participates.
+The preparation library builds a Rust library, Rust program or [Python API with SQLite](#python-api-with-sqlite) twice in separate sandboxes. The examples use synthetic projects only. No model or harness participates. The command and [suite integration](suite.md) are still open.
+
+## Start with discovery
+
+1. Call `preflight::discover(request)`. Store the returned `Inventory` together in trusted private stage storage. It contains the resolved repository path, inventory ID and SHA-256 of the exact manifest bytes. Only the ID belongs in command output. Keep the checkout and private state separate.
+2. Call [`prepare::discovery::propose(&inventory, Choices::default())`](../crates/bench-cli/src/prepare/discovery.rs). It captures the original commit even if HEAD moved, or rescans the explicitly selected working tree. It compares the manifest, inventory and four sidecars byte for byte, including scope, context, policy and exclusions. Resolve open sensitive matches, missing link targets and external inputs before proceeding. The [suite limits](suite.md#private-formats) apply during capture.
+3. For open choices, show the single private list of `Decision` values. Each gives a stable `reason`, what was `found`, what is `missing` and a suggested `fix`. Pass the chosen project-relative `entry`, target, trusted toolchain, service or limits on the next call. Without a supported selection there is no proposal.
+4. On success, review the source selection, exclusion count, project settings, toolchain and proposal. If `packages` is nonempty, show cache usage and budget and [restore or import the archives](#local-registry-archives) before build approval. Review both the final record and any service document. After two successful builds, `Prepared::source()` retains the verified tree alongside the package copies and service.
+
+The [metadata reader](../crates/bench-cli/src/prepare/detect.py) uses isolated system Python 3.11+ in `/`. It receives at most 4 MiB of names and selected UTF-8 metadata before JSON encoding. It parses TOML and Python syntax as data. It never imports project modules. Its process has 128 MiB and two CPU seconds.
+
+- **Rust.** Choose a `Cargo.toml` with a sibling `Cargo.lock`. The reader recognizes libraries, `src/main.rs` and declared `[[bin]]` programs. Use `lib:NAME` or `bin:NAME` if several match. A workspace member needing its parent's lock is unsupported. Review project Cargo configuration paths, build scripts, local proc macros and toolchain files. These hints cannot enumerate code in dependency archives.
+- **Installed tools.** Without an explicit sysroot the controller checks `/usr` and folder names under `$RUSTUP_HOME/toolchains` (default `$HOME/.rustup/toolchains`). It never runs those candidates during selection. The nearest toolchain file requires a matching channel folder, optionally suffixed by `-x86_64-unknown-linux-gnu`. The system installation cannot prove a channel by its name. Supply a trusted absolute sysroot if several match or the folder list exceeds 255. Keep installations outside the checkout.
+- **Python.** Choose `app.py`. The reader looks for `db/migrate.sql` or `db/migrations` and `db/seed.sql` beside it and in its ancestors. It checks direct imports and common requirements and project declarations for external packages and database clients. Dynamic imports, local module names and conditional dependencies can defeat these hints. The offline build and readiness check still have to pass.
 
 ## Review a Rust build
 

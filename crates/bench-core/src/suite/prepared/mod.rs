@@ -110,6 +110,12 @@ impl Record {
         Ok(record)
     }
 
+    pub fn with_limits(mut self, limits: Limits) -> Result<Self> {
+        self.limits = limits;
+        self.check()?;
+        Ok(self)
+    }
+
     fn check(&self) -> Result<()> {
         if self.format != FORMAT
             || self.platform != "linux-x86_64"

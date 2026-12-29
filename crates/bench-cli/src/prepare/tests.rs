@@ -354,6 +354,12 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
         larger.build_with(&pin, &store, capacity(), |_, _, _, _| panic!("too large")),
         Err(Error::Capacity(_))
     ));
+    let mut pending = propose(recipe.clone()).unwrap();
+    pending.needs_packages = true;
+    assert_eq!(
+        pending.build(&confirmed, &store, capacity()).err(),
+        Some(Error::PackageSource)
+    );
     let mut nested = recipe.clone();
     nested.root = "src".into();
     assert!(propose(nested.clone()).is_ok());
@@ -401,14 +407,16 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
 #[test]
 #[ignore = "dedicated Linux host with an installed Rust toolchain, Bubblewrap and user systemd"]
 fn rust_library() {
+    if !discovery::isolated(true) {
+        return;
+    }
     let dir = Scratch::new();
     let store = Store::create(&dir.0.join("store")).unwrap();
     let cargo = std::env::var_os("CARGO").expect("installed Cargo");
     let root = Path::new(&cargo).parent().unwrap().parent().unwrap();
     let start = Instant::now();
-    let (recipe, tools) = rust::library(root, "units").unwrap();
-    let proposal =
-        Proposal::new(b"fixture", project(), &["Cargo.lock".into()], recipe, tools).unwrap();
+    let folder = dir.0.join("source");
+    let proposal = discovery::rust(&discovery::save(&project(), &folder), root);
     let elapsed = start.elapsed();
     let compiler = fs::canonicalize("/usr/bin/cc").unwrap();
     required_pins(proposal.review(), compiler.to_str().unwrap());
@@ -430,6 +438,13 @@ fn rust_library() {
         "Both fresh library builds produced {}",
         &**evidence.artifact()
     );
+    assert_eq!(evidence.source(), &project());
+    fs::remove_file(folder.join("src/lib.rs")).unwrap();
+    fs::write(folder.join("src/main.rs"), "fn main() {}").unwrap();
+    let app = discovery::rust(&discovery::inventory(&folder, true), root);
+    assert_eq!(app.review().recipe.artifact, "debug/units");
+    let grant = app.review().digest();
+    app.build(&grant, &store, capacity()).unwrap();
     packages::offline_library(root, &store);
     let mut missing = project().files().clone();
     missing.remove("README.md");

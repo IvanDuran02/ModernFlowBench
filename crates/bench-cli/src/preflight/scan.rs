@@ -192,7 +192,7 @@ impl Scan {
             return Err(LIMIT);
         }
         let id = hash(path.as_bytes());
-        if let Some(files) = &mut self.retained {
+        let content = if let Some(files) = &mut self.retained {
             use modernflowbench_core::suite::File;
             if let Some(reason) = Tree::size_limit(files.len() + 1, self.bytes) {
                 return Err(Problem("project_too_large", reason));
@@ -200,9 +200,12 @@ impl Scan {
             let file = target
                 .as_deref()
                 .map_or_else(|| File::new(exec, data), File::link);
+            let content = file.digest().to_owned();
             files.insert(path.to_owned(), file);
-        }
-        let content = hash(data);
+            content
+        } else {
+            hash(data)
+        };
         let kind = if target.is_some() {
             "link"
         } else if exec {

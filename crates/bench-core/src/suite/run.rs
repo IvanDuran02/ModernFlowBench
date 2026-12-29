@@ -30,11 +30,12 @@ impl Omitted {
     /// Include one non-directory entry. Sparse lengths need not fit in a
     /// JSON counter, even with a small sandbox memory limit.
     pub fn add(&mut self, bytes: u64) -> Result<()> {
-        if self.files >= strict::SAFE || bytes > strict::SAFE.saturating_sub(self.bytes) {
+        let total = self.bytes.saturating_add(bytes);
+        if self.files >= strict::SAFE || total > strict::SAFE {
             return Err(Refusal::Limit("omitted"));
         }
         self.files += 1;
-        self.bytes += bytes;
+        self.bytes = total;
         Ok(())
     }
 }

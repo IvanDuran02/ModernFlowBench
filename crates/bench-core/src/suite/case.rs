@@ -276,6 +276,7 @@ impl Case {
         Shown {
             digest: seen.digest.clone(),
             lost: seen.what == Observation::Lost,
+            silent: matches!(&seen.what, Observation::Answers(rows) if rows.iter().all(|(_, answer)| answer.is_none())),
             failed: self.failed(&seen.what),
         }
     }
@@ -341,6 +342,7 @@ impl Case {
         }
         Ok(Proof {
             reason: self.rejection(&runs),
+            silent: runs["noop"][0].silent,
             noop: runs["noop"][0].digest.clone(),
             reference: runs["reference"][0].digest.clone(),
             rows,
@@ -396,6 +398,7 @@ impl Case {
 struct Shown<'a> {
     digest: String,
     lost: bool,
+    silent: bool,
     failed: Option<BTreeSet<&'a str>>,
 }
 /// Two runs of one control with the same seed.
@@ -406,6 +409,7 @@ pub(super) struct Proof {
     pub(super) rows: Vec<Value>,
     /// Why the case has to stay out. `None` makes it eligible.
     pub(super) reason: Option<&'static str>,
+    pub(super) silent: bool,
     /// Digests of what the preflight has to see again.
     pub(super) noop: String,
     pub(super) reference: String,

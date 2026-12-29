@@ -346,12 +346,17 @@ fn observe(
     let queries = case.queries();
     // Trial::result applies the unmanaged delta to the complete project.
     // Missing output and a broken build both need a contemporaneous
-    // unchanged control. It must reproduce the whole rechecked baseline.
+    // control whose answers reproduce the rechecked suite.
     let mut healthy = true;
     let mut run = || -> Result<_> {
         let seen = session.observe(&suite.env.tree, tree, &queries, suite.seed)?;
         let missing = matches!(&seen.what, Observation::Answers(rows) if rows.iter().any(|(_, answer)| answer.is_none()));
-        if missing {
+        if missing && entry.silent {
+            // No unchanged answer can show that output collection still
+            // works. Use the known-good reference from this recheck.
+            let reference = case.reference().apply(&suite.env.tree)?;
+            healthy &= session.call(&reference, &queries, suite.seed)?.digest == entry.reference;
+        } else if missing {
             // A case may ask for a crash to be fixed. The corresponding
             // missing baseline answer is expected. Require a live witness.
             let base = if tree == &suite.env.tree {

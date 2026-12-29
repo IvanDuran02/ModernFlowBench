@@ -703,6 +703,10 @@ GRADING = [
      "incomplete_installation_does_not_block_recovery"),
     ("core", "suite/run.rs", "let run = Self::restore(plan, document.setup)?;", "let run = Self::new(plan, document.setup)?;",
      "unusable_controls_block_dispatch"),
+    ("core", "suite/grade.rs", "if missing && entry.silent", "if false",
+     "a_silent_baseline_needs_a_live_reference"),
+    ("core", "suite/grade.rs", "?.digest == entry.reference", "?.digest != entry.reference",
+     "a_silent_baseline_needs_a_live_reference"),
 ]
 CASES = GRADING if sys.argv[1:] == ["--grading"] else CASES + GRADING
 

@@ -186,6 +186,7 @@ pub struct Rejection {
 pub(super) struct Entry {
     pub(super) case: Case,
     validation_id: String,
+    pub(super) silent: bool,
     pub(super) noop: String,
     pub(super) reference: String,
 }
@@ -240,6 +241,7 @@ impl Cases {
                 None => entries.push(Entry {
                     case,
                     validation_id,
+                    silent: proof.silent,
                     noop: proof.noop,
                     reference: proof.reference,
                 }),

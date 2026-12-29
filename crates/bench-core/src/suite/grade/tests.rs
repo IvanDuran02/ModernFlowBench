@@ -627,3 +627,67 @@ fn a_known_crash_still_loses_if_the_edit_does_not_fix_it() {
         reopened(&plan, &run, &trial, &grade);
     }
 }
+
+#[test]
+fn a_silent_baseline_needs_a_live_reference() {
+    struct Silent<'a>(&'a Cell<bool>);
+    impl Driver for Silent<'_> {
+        fn identity(&self) -> String {
+            "8".repeat(64)
+        }
+        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+            let mut seen = Parcel.observe(tree, queries, seed);
+            if let Observation::Answers(rows) = &mut seen {
+                for (id, answer) in rows {
+                    if self.0.get()
+                        || (id.starts_with("heavy_") && answer.as_deref() == Some("refused\n"))
+                    {
+                        *answer = None;
+                    }
+                }
+            }
+            seen
+        }
+    }
+
+    let mut f = Fixture::load();
+    let candidate = f.case("heavy", "candidate");
+    candidate["regression_checks"] = json!([]);
+    candidate["requirements"][0]["checks"] = json!(["heavy_first", "heavy_limit"]);
+    f.case("heavy", "oracle")["checks"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(2);
+    f.case("heavy", "solutions")["regression"] = Value::Null;
+    let dead = Cell::new(false);
+    for recheck_only in [false, true] {
+        let mut silent = Silent(&dead);
+        let driver: &mut dyn Driver = if recheck_only {
+            &mut Parcel
+        } else {
+            &mut silent
+        };
+        let draft = f.propose(request(), driver).unwrap();
+        let digest = draft.digest().to_owned();
+        let plan = draft.lock(&digest).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let mut grader = Grader::check(&plan, &run, stamp(), &mut silent).unwrap();
+        for (edit, reason) in [
+            ("noop", "requirement"),
+            ("partial", "requirement"),
+            ("reference", "verified"),
+        ] {
+            let trial = run
+                .record(&plan, report(&plan), Some(&left(&plan, edit)))
+                .unwrap();
+            let grade = grader.grade(&trial).unwrap().unwrap();
+            assert_eq!(grade.record()["outcome"]["reason"], reason);
+            reopened(&plan, &run, &trial, &grade);
+            dead.set(true);
+            let lost = grader.grade(&trial).unwrap().unwrap();
+            assert_eq!(lost.record()["outcome"]["reason"], "grader");
+            reopened(&plan, &run, &trial, &lost);
+            dead.set(false);
+        }
+    }
+}

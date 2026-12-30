@@ -1469,11 +1469,7 @@ mod subscriptions {
     fn subscription_setup_matches_the_locked_program_and_calls() {
         let plan = subscription_plan();
         let mut settings = setup_for_plan();
-        assert_eq!(
-            Run::new(&plan, settings.clone()).err(),
-            Some(Refusal::Config("subscription runner"))
-        );
-        let run = Run::restore(&plan, settings.clone()).unwrap();
+        let run = Run::new(&plan, settings.clone()).unwrap();
         assert_eq!(
             document(run.objects(), run.digest())["format"],
             "run-setup-3"
@@ -1481,11 +1477,11 @@ mod subscriptions {
         let stored = |id: &str| Some(run.objects().get(id)?.to_vec());
         Run::reopen(&plan, run.digest(), stored).unwrap();
         settings.worker_digest = "a".repeat(64).try_into().unwrap();
-        assert!(Run::restore(&plan, settings).is_err());
+        assert!(Run::new(&plan, settings).is_err());
         for quota in [None, Some(Quota::calls(4)), Some(Quota::calls(2))] {
             let mut settings = setup_for_plan();
             settings.limits.inference = quota;
-            assert!(Run::restore(&plan, settings).is_err());
+            assert!(Run::new(&plan, settings).is_err());
         }
         let (row, provider) = attempted();
         assert!(run.record(&plan, row.clone(), None).is_err());
@@ -1501,7 +1497,7 @@ mod subscriptions {
     #[test]
     fn only_an_observed_limit_can_end_a_trial_for_a_repeat() {
         let plan = subscription_plan();
-        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
         let stamp = Stamp {
             namespace: "c".repeat(32).try_into().unwrap(),
             created_ms: 4,
@@ -1560,7 +1556,7 @@ mod subscriptions {
             .unwrap();
         let digest = draft.digest().to_owned();
         let plan = draft.lock(&digest).unwrap();
-        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
         let stamp = Stamp {
             namespace: "c".repeat(32).try_into().unwrap(),
             created_ms: 4,
@@ -1633,12 +1629,22 @@ mod subscriptions {
     #[test]
     fn subscription_evidence_is_bounded_and_cannot_excuse_an_unknown_send() {
         let plan = subscription_plan();
-        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
         let reject = |change: fn(&mut Report, &mut ProviderReport)| {
             let (mut r, mut p) = attempted();
             change(&mut r, &mut p);
             assert!(run.record_subscription(&plan, r, None, p).is_err());
         };
+        reject(|r, _| r.exit_code = Some(0));
+        reject(|r, _| r.exit_code = Some(1));
+        reject(|r, _| r.oom_kills = Some(1));
+        reject(|r, _| r.oom_kills = None);
+        // The provider evidence needs its own elapsed time check even
+        // before the general report checks for a lost coordinator.
+        let (mut row, mut observed) = attempted();
+        row.duration_ms = None;
+        observed.allowance_wait_ms = Measure::unknown(Missing::Missing);
+        assert!(!observed.valid(plan.subscription().unwrap(), &row));
         reject(|r, _| r.end = End::Cancelled);
         reject(|r, _| r.end = End::Refused);
         reject(|r, p| {
@@ -1687,7 +1693,7 @@ mod subscriptions {
         let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
         let digest = draft.digest().to_owned();
         let plan = draft.lock(&digest).unwrap();
-        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
         let (r, mut p) = attempted();
         assert!(
             run.record_subscription(&plan, r.clone(), None, p.clone())
@@ -1702,7 +1708,7 @@ mod subscriptions {
     fn subscription_calls_stop_at_the_first_terminal_event() {
         use CallOutcome::{Accepted as A, Refused as R, Uncertain as U, Unsent as N};
         let plan = subscription_plan();
-        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
         let record = |outcomes: &[CallOutcome], end, limit| {
             let (mut r, mut p) = attempted();
             r.end = end;
@@ -1755,7 +1761,7 @@ mod subscriptions {
         let plan = draft.lock(&digest).unwrap();
         let mut settings = setup();
         settings.limits.inference = Some(Quota::calls(1));
-        let run = Run::restore(&plan, settings).unwrap();
+        let run = Run::new(&plan, settings).unwrap();
         let (mut r, mut p) = attempted();
         p.provider_limit = None;
         r.operations.clear();
@@ -1784,7 +1790,7 @@ mod subscriptions {
     #[test]
     fn subscription_timing_distinguishes_missing_and_inapplicable() {
         let plan = subscription_plan();
-        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
         let (mut report, mut provider) = attempted();
         provider.retry_of = Some("1".repeat(32).try_into().unwrap());
         provider.gap_ms = Measure::unknown(Missing::Missing);
@@ -1816,7 +1822,7 @@ mod subscriptions {
     #[test]
     fn one_place_keeps_both_attempts_and_excludes_the_reset_gap() {
         let plan = subscription_plan();
-        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
         let stamp = Stamp {
             namespace: "c".repeat(32).try_into().unwrap(),
             created_ms: 4,
@@ -1923,7 +1929,7 @@ mod subscriptions {
     fn proven_non_work_preserves_token_totals_across_a_repeat() {
         use CallOutcome::{Accepted, Refused, Uncertain, Unsent};
         let plan = subscription_plan();
-        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
         let stamp = Stamp {
             namespace: "c".repeat(32).try_into().unwrap(),
             created_ms: 4,
@@ -1986,9 +1992,80 @@ mod subscriptions {
     }
 
     #[test]
+    fn token_absence_reasons_survive_a_repeat() {
+        use CallOutcome::{Accepted, Refused, Uncertain};
+        let plan = subscription_plan();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let stamp = Stamp {
+            namespace: "c".repeat(32).try_into().unwrap(),
+            created_ms: 4,
+        };
+        let mut parcel = Parcel;
+        let mut grader = Grader::check(&plan, &run, stamp, &mut parcel).unwrap();
+        let mut grade = |rows: &[(CallOutcome, Option<u64>)], repeat: bool| {
+            let (mut r, mut p) = attempted();
+            if repeat {
+                p.retry_of = Some(r.attempt.clone());
+                p.gap_ms = Measure::known(10);
+                p.provider_limit = None;
+                r.attempt = "1".repeat(32).try_into().unwrap();
+            }
+            r.operations.clear();
+            p.calls.clear();
+            for (i, &(outcome, count)) in rows.iter().enumerate() {
+                let op: Sha = format!("{:064x}", i + if repeat { 10 } else { 0 })
+                    .try_into()
+                    .unwrap();
+                r.operations.push(op.clone());
+                let mut call = ProviderCall::unreported(op, outcome, Measure::known(0));
+                if let Some(n) = count {
+                    call.input_tokens = Measure::known(n);
+                    call.cached_input_tokens = Measure::known(n);
+                    call.output_tokens = Measure::known(n);
+                    call.reasoning_tokens = Measure::known(n);
+                }
+                p.calls.push(call);
+            }
+            let trial = run.record_subscription(&plan, r, None, p).unwrap();
+            grader.grade(&trial).unwrap().unwrap().cell().clone()
+        };
+        let unsupported = (Accepted, None);
+        let zero = (Accepted, Some(0));
+        let partial = &[(Accepted, Some(80)), unsupported][..];
+        for (first, second, expected) in [
+            (partial, &[unsupported][..], Missing::Partial),
+            (partial, &[(Uncertain, None)], Missing::Partial),
+            (&[], &[unsupported, unsupported], Missing::Unsupported),
+            (&[(Refused, None)], &[unsupported], Missing::Unsupported),
+            (&[unsupported], &[], Missing::Unsupported),
+            (&[zero], &[unsupported], Missing::Partial),
+            (&[unsupported], &[zero], Missing::Partial),
+            (&[unsupported], &[(Uncertain, None)], Missing::Missing),
+        ] {
+            let cells = run
+                .cells(&plan, vec![grade(first, false), grade(second, true)])
+                .unwrap();
+            let usage = &cells[0].record()["usage"];
+            assert_eq!(usage["duration_ms"]["value"], 24);
+            for key in [
+                "input_tokens",
+                "cached_input_tokens",
+                "output_tokens",
+                "reasoning_tokens",
+            ] {
+                assert_eq!(
+                    usage[key],
+                    json!(Measure::<u64>::unknown(expected)),
+                    "{first:?} {second:?} {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn per_call_totals_keep_unknown_parts_and_the_original_attempt() {
         let plan = subscription_plan();
-        let run = Run::restore(&plan, setup_for_plan()).unwrap();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
         let (mut r, mut p) = attempted();
         r.end = End::Refused;
         p.retry_of = Some("1".repeat(32).try_into().unwrap());

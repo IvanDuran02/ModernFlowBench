@@ -1,5 +1,6 @@
 //! What a coordinator has to know after a crash, in the order in which it
 //! happened.
+pub(super) mod provider;
 use super::{Error, Result, recording};
 use crate::broker::storage::{self, DirectoryLock, connect};
 use modernflowbench_core::suite::activity::Activity;
@@ -14,6 +15,12 @@ use std::{
 const NAME: &str = "run.sqlite3";
 const V1: &str = include_str!("v1.sql");
 const V2: &str = concat!(include_str!("v1.sql"), include_str!("v2.sql"));
+
+const V3: &str = concat!(
+    include_str!("v1.sql"),
+    include_str!("v2.sql"),
+    include_str!("v3.sql")
+);
 
 /// Digests of the records of one attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,16 +40,25 @@ pub(super) struct Lease {
 }
 
 /// Set up the journal in an empty folder.
-pub(super) fn install(dir: &Path, setup: &str, objects: &Objects) -> Result<DirectoryLock> {
+pub(super) fn install(
+    dir: &Path,
+    setup: &str,
+    objects: &Objects,
+    retries: Option<u64>,
+) -> Result<DirectoryLock> {
     let lock = storage::lock(dir)?;
     let path = dir.join(NAME);
     let mut new = OpenOptions::new();
     let file = new.write(true).create_new(true).mode(0o600).open(&path)?;
     let mut db = connect(&path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(V2)?;
+    tx.execute_batch(if retries.is_some() { V3 } else { V2 })?;
     keep(&tx, objects)?;
-    tx.execute("INSERT INTO run VALUES(1,?)", [setup])?;
+    if let Some(max) = retries {
+        tx.execute("INSERT INTO run VALUES(1,?,?)", (setup, max))?;
+    } else {
+        tx.execute("INSERT INTO run VALUES(1,?)", [setup])?;
+    }
     tx.commit()?;
     file.sync_all()?;
     for folder in dir.ancestors().take(2) {
@@ -61,10 +77,29 @@ pub(super) fn discard(dir: &Path) {
 
 pub(super) fn open(dir: &Path) -> Result<Connection> {
     let path = dir.join(NAME);
-    match storage::database(&path, V2) {
-        Err(crate::broker::Error::Version) => Ok(storage::database(&path, V1)?),
-        result => Ok(result?),
+    let version: i64 = connect(&path)?.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let schema = match version {
+        1 => V1,
+        2 => V2,
+        3 => V3,
+        _ => return Err(Error::Version),
+    };
+    Ok(storage::database(&path, schema)?)
+}
+
+pub(super) fn open_for(dir: &Path, plan: &super::Locked) -> Result<Connection> {
+    let db = open(dir)?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if (version == 3) != plan.subscription().is_some() {
+        return Err(Error::Version);
     }
+    if let Some(route) = plan.subscription() {
+        let max: u64 = db.query_row("SELECT max_retries FROM run", [], |row| row.get(0))?;
+        if max != route.max_retries {
+            return Err(Refusal::Mismatch.into());
+        }
+    }
+    Ok(db)
 }
 
 pub(super) fn setup(db: &Connection) -> Result<String> {
@@ -88,7 +123,7 @@ pub(super) fn keep(tx: &Transaction<'_>, objects: &Objects) -> Result<()> {
     Ok(())
 }
 
-/// The next place in the schedule. Every launch used one up.
+/// Count launches, including both attempts of any repeated place.
 pub(super) fn launched(db: &Connection) -> Result<usize> {
     let count: i64 = db.query_row("SELECT count(*) FROM launch", [], |row| row.get(0))?;
     usize::try_from(count).map_err(|_| Error::Storage)
@@ -148,11 +183,16 @@ pub(super) fn finish(
     db: &mut Connection,
     trial: &Trial,
     activity: Option<&Activity>,
+    stopped_ms: Option<i64>,
 ) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     keep(&tx, trial.objects())?;
-    let row = params![&*trial.report().attempt, trial.attempt(), trial.capture()];
-    tx.execute("INSERT INTO result VALUES(?,?,?)", row)?;
+    if let Some(provider) = trial.provider() {
+        provider::finish(&tx, trial, provider, stopped_ms)?;
+    } else {
+        let row = params![&*trial.report().attempt, trial.attempt(), trial.capture()];
+        tx.execute("INSERT INTO result VALUES(?,?,?)", row)?;
+    }
     if let Some(activity) = activity {
         let objects = Objects::default().with_blob(&activity.bytes());
         let (digest, _) = objects.iter().next().ok_or(Error::Storage)?;

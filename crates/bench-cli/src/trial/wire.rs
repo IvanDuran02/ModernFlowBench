@@ -5,6 +5,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// Longest line. A prompt of 64 KiB fits even if JSON escapes all of it.
 pub(super) const MAX_FRAME: usize = 512 << 10;
 pub(super) const MAX_REQUEST: usize = 2 << 20;
+/// What is read of a queue: at least one more request and an answer.
+pub(super) const MAX_QUEUED: usize = MAX_REQUEST + MAX_FRAME;
 pub(super) const SCRIPT: u8 = 2;
 pub(super) const INSTALLED: u8 = 3;
 

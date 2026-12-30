@@ -18,6 +18,38 @@ pub struct Subscription {
     pub timeout_seconds: u64,
 }
 
+/// A lease covers preparation and cleanup as well as the attempt. Only the
+/// attempt's own deadline is relevant to the response to a rate limit.
+#[derive(Clone, Copy)]
+pub(super) struct Grant {
+    pub binding: Id,
+    pub timeout_ms: i64,
+    pub deadline: i64,
+}
+
+impl Lease {
+    pub(crate) fn declared(&self) -> bool {
+        self.subscription.is_some()
+    }
+
+    /// Only the trusted runner sets this, at handoff before the first write.
+    /// For direct broker calls the attempt starts when the lease is reserved.
+    pub(crate) fn begin_attempt(&mut self, began: i64) {
+        if let Some(grant) = &mut self.subscription {
+            grant.deadline = began
+                .saturating_add(grant.timeout_ms)
+                .min(self.terms.deadline_boot_ms);
+        }
+    }
+
+    pub(super) fn in_time(&self, now: i64) -> Result<()> {
+        if self.subscription.is_some_and(|grant| now >= grant.deadline) {
+            return Err(Error::Expired);
+        }
+        Ok(())
+    }
+}
+
 /// The trusted provider has positively confirmed that it declined a call.
 /// An ambiguous throttle must use `Simulated::Throttled` instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +157,15 @@ impl Broker {
         let login = s.login.ok_or(Error::Denied)?;
         let now = s.now();
         let lifetime = plan.timeout_seconds as i64 * 1000;
-        let deadline = now.checked_add(lifetime).ok_or(Error::Expired)?;
+        let grant = Grant {
+            binding: plan.binding(),
+            timeout_ms: lifetime,
+            deadline: now.checked_add(lifetime).ok_or(Error::Expired)?,
+        };
+        let deadline = grant
+            .deadline
+            .checked_add(TRIAL_GRACE_SECONDS as i64 * 1000)
+            .ok_or(Error::Expired)?;
         let t = Terms {
             scope: Scope {
                 principal: plan.principal,
@@ -145,7 +185,40 @@ impl Broker {
             deadline_boot_ms: deadline,
             settle_by_boot_ms: deadline,
         };
-        s.store.reserve(t, now, login, Some(plan.binding()))
+        s.store.reserve(t, now, login, Some(grant))
+    }
+
+    /// Consent and login must cover handoff. The controller checks the
+    /// window separately before launch and again at each dispatch.
+    pub(crate) fn subscription_deadline(&self, lease: &Lease) -> Result<i64> {
+        if lease.subscription.is_none() {
+            return Err(Error::Denied);
+        }
+        let s = self.state()?;
+        s.validate_active(lease, 1)?;
+        s.store.unused(lease)?;
+        let login = s.session.ok_or(Error::Denied)?.expires_boot_ms;
+        if login < lease.terms.deadline_boot_ms {
+            return Err(Error::Expired);
+        }
+        Ok(lease.terms.deadline_boot_ms)
+    }
+
+    /// Order the launch record against peer pauses and window stops. The
+    /// caller writes only the launch row here and never calls back into us.
+    pub(crate) fn record_launch<T>(&self, lease: &Lease, record: impl FnOnce() -> T) -> Result<T> {
+        let _ready = self.valid_lease(lease, 1, false)?;
+        Ok(record())
+    }
+
+    /// Check a peer's pause against the live worker's deadline before
+    /// preparing a reply. The final dispatch repeats this under the lock.
+    pub(crate) fn subscription_ready(&self, lease: &Lease) -> Result<()> {
+        let s = self.state()?;
+        let status = s.lease_status(lease, 1, false);
+        let now = s.now();
+        lease.in_time(now)?;
+        s.store.dispatch_status(lease, now, status)
     }
 
     /// Trusted observation before launch or between calls. Accepted replies
@@ -237,6 +310,7 @@ pub(super) fn refused(
     lease: &Lease,
     now: i64,
     boot: &str,
+    active: bool,
 ) -> Result<Error> {
     let pool = account(lease.scope().route, lease.window());
     db.execute("INSERT INTO refusal VALUES (?)", [operation.hex()])?;
@@ -265,8 +339,14 @@ pub(super) fn refused(
             if let Some(error) = stopped(db, &pool, lease.scope().plan, boot)? {
                 return Ok(error);
             }
-            if delay.is_none() || until >= lease.terms.deadline_boot_ms {
+            // The pause is shared even when the original caller can no
+            // longer use the answer. Only a live attempt can stop its plan.
+            let grant = lease.subscription.ok_or(Error::Denied)?;
+            if active && (delay.is_none() || until.saturating_sub(now) >= grant.timeout_ms) {
                 return stop_plan(db, lease);
+            }
+            if active && until >= grant.deadline {
+                return Ok(Error::RetryTooLate(until));
             }
             Ok(Error::Throttled(until))
         }

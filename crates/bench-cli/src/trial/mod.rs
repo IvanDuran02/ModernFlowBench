@@ -11,6 +11,7 @@ mod journal;
 mod pooled;
 mod recording;
 mod sandbox;
+mod subscription;
 mod watch;
 mod wire;
 
@@ -34,6 +35,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, DirBuilder, File},
     io::{self, Read, Write},
+    ops::ControlFlow,
     os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -74,6 +76,13 @@ pub enum Error {
     /// The broker could not end the approval. The trial is recorded, unless
     /// this names another error.
     Unrevoked(Option<Box<Error>>),
+    /// A new attempt was cancelled before reservation.
+    Cancelled,
+    /// No new task may start in this provider window.
+    Provider {
+        reason: broker::Error,
+        message: String,
+    },
     /// Another attempt took this turn.
     Stale,
     /// This permission belongs to something else or has ended, or the plan
@@ -113,6 +122,7 @@ pub struct Turn {
     cell: usize,
     place: Cell,
     attempt: Namespace,
+    retry_of: Option<Namespace>,
     /// Digest of the setup, because another run can have the same plan.
     run: String,
     plan: Id,
@@ -254,7 +264,12 @@ impl<'p> Runner<'p> {
             io::ErrorKind::AlreadyExists => Error::Exists,
             _ => Error::Storage,
         })?;
-        let lock = journal::install(dir, run.digest(), &objects);
+        let lock = journal::install(
+            dir,
+            run.digest(),
+            &objects,
+            plan.subscription().map(|r| r.max_retries),
+        );
         Ok(Self {
             lock: lock.inspect_err(|_| journal::discard(dir))?,
             dir: dir.into(),
@@ -279,7 +294,7 @@ impl<'p> Runner<'p> {
         program: Option<Installed>,
     ) -> Result<Self> {
         let lock = lock(dir)?;
-        let db = journal::open(dir)?;
+        let db = journal::open_for(dir, plan)?;
         let object = |id: &str| journal::object(&db, id);
         let run = Run::reopen(plan, &journal::setup(&db)?, object)?;
         grading::require_open(dir, &run)?;
@@ -314,7 +329,7 @@ impl<'p> Runner<'p> {
         if !is_at(self.lock.folder(), &self.dir) {
             return Err(Error::Storage);
         }
-        let db = journal::open(&self.dir)?;
+        let db = journal::open_for(&self.dir, self.plan)?;
         // A file of another run can have the same name.
         if journal::setup(&db)? != self.run.digest() {
             return Err(Refusal::Mismatch.into());
@@ -324,28 +339,64 @@ impl<'p> Runner<'p> {
 
     /// The next place in the schedule, or `None` after the last one.
     pub fn turn(&self) -> Result<Option<Turn>> {
-        let cell = journal::launched(&self.database()?)?;
+        let db = self.database()?;
+        // A launch without a result must be settled before the subscription
+        // cursor can decide whether this place was used.
+        if self.plan.subscription().is_some() && journal::unfinished(&db)?.is_some() {
+            self.recover()?;
+        }
+        let cell = self.next(&db)?;
         let mut nonce = [0; 16];
         File::open("/dev/urandom")?.read_exact(&mut nonce)?;
         let attempt = format!("{:032x}", u128::from_be_bytes(nonce));
         Ok(self.at(cell, attempt.try_into().map_err(Refusal::from)?))
     }
-    fn at(&self, cell: usize, attempt: Namespace) -> Option<Turn> {
-        let plan = self.plan.draft().digest();
-        let worker = &self.run.setup().worker_digest;
+    fn next(&self, db: &Connection) -> Result<(usize, Option<Namespace>)> {
+        if self.plan.subscription().is_none() {
+            return Ok((journal::launched(db)?, None));
+        }
+        let (cell, previous) = journal::provider::next(db)?;
+        if let Some(id) = &previous {
+            let prior: String =
+                db.query_row("SELECT record FROM result WHERE attempt=?", [&**id], |r| {
+                    r.get(0)
+                })?;
+            let trial = self
+                .run
+                .trial(self.plan, &prior, None, |id| journal::object(db, id))?;
+            journal::provider::verify(db, &trial)?;
+            if trial.report().cell != cell
+                || &trial.report().attempt != id
+                || trial
+                    .provider()
+                    .is_none_or(|p| p.provider_limit.is_none() || p.retry_of.is_some())
+            {
+                return Err(Refusal::Mismatch.into());
+            }
+        }
+        Ok((cell, previous))
+    }
+
+    fn at(&self, (cell, retry_of): (usize, Option<Namespace>), attempt: Namespace) -> Option<Turn> {
         Some(Turn {
             cell,
             place: self.plan.schedule().get(cell)?.clone(),
+            retry_of,
             attempt,
             run: self.run.digest().to_owned(),
-            plan: Id::bind(("plan", plan)),
-            data: match &self.program {
-                Some(program) => {
-                    Id::bind(("trial-data-2", plan, worker, program.settings_digest()))
-                }
-                None => Id::bind(("trial-data-1", plan, worker)),
-            },
+            plan: Id::bind(("plan", self.plan.draft().digest())),
+            data: self.data(),
         })
+    }
+    /// What leaves the computer: everything in the plan, and the program that
+    /// reads it. The settings of an installed one decide what it sends.
+    fn data(&self) -> Id {
+        let plan = self.plan.draft().digest();
+        let worker = &self.run.setup().worker_digest;
+        match &self.program {
+            Some(program) => Id::bind(("trial-data-2", plan, worker, program.settings_digest())),
+            None => Id::bind(("trial-data-1", plan, worker)),
+        }
     }
     /// Everything that a worker gets to see of the plan.
     fn visible(&self, place: &Cell) -> Result<(&'p str, &'p modernflowbench_core::suite::Start)> {
@@ -375,7 +426,9 @@ impl<'p> Runner<'p> {
         let db = self.database()?;
         let object = |id: &str| journal::object(&db, id);
         let (attempt, capture) = (&receipt.attempt, receipt.capture.as_deref());
-        Ok(self.run.trial(self.plan, attempt, capture, object)?)
+        let trial = self.run.trial(self.plan, attempt, capture, object)?;
+        journal::provider::verify(&db, &trial)?;
+        Ok(trial)
     }
 
     /// Run one worker to its end. After most errors it either never started, or
@@ -385,10 +438,23 @@ impl<'p> Runner<'p> {
     pub fn run(
         &mut self,
         turn: Turn,
-        mut inference: Option<Inference<'_>>,
+        inference: Option<Inference<'_>>,
         cancel: &AtomicBool,
     ) -> Result<Trial> {
-        let mut result = self.carry_out(&turn, inference.as_mut(), cancel);
+        if self.plan.subscription().is_some() {
+            return Err(Error::Scope);
+        }
+        self.run_with(turn, inference, cancel, &mut |_| {})
+    }
+
+    fn run_with(
+        &mut self,
+        turn: Turn,
+        mut inference: Option<Inference<'_>>,
+        cancel: &AtomicBool,
+        on_wait: &mut dyn FnMut(i64),
+    ) -> Result<Trial> {
+        let mut result = self.carry_out(&turn, inference.as_mut(), cancel, on_wait);
         if let Some(pool) = self.host.pool()
             && let Err(error) = pool.release()
         {
@@ -408,6 +474,7 @@ impl<'p> Runner<'p> {
         turn: &Turn,
         mut inference: Option<&mut Inference<'_>>,
         cancel: &AtomicBool,
+        on_wait: &mut dyn FnMut(i64),
     ) -> Result<Trial> {
         self.recover()?;
         self.plan.check_controls()?;
@@ -417,7 +484,7 @@ impl<'p> Runner<'p> {
         }
         let db = self.database()?;
         // A turn of another run can have the same number.
-        let next = self.at(journal::launched(&db)?, turn.attempt.clone());
+        let next = self.at(self.next(&db)?, turn.attempt.clone());
         if next.as_ref() != Some(turn) {
             return Err(Error::Stale);
         }
@@ -436,11 +503,18 @@ impl<'p> Runner<'p> {
                 return Err(Error::Scope);
             }
             let (lease, cap) = (&inference.lease, inference.request_cap);
-            let valid = inference.broker.validate_new_lease(lease, cap, through);
-            valid.map_err(|error| match error {
-                broker::Error::Storage => Error::Storage,
-                _ => Error::Scope,
-            })?;
+            if self.plan.subscription().is_some() {
+                inference
+                    .broker
+                    .subscription_deadline(lease)
+                    .map_err(|error| self.provider_stop(error, turn))?;
+            } else {
+                let valid = inference.broker.validate_new_lease(lease, cap, through);
+                valid.map_err(|error| match error {
+                    broker::Error::Storage => Error::Storage,
+                    _ => Error::Scope,
+                })?;
+            }
         }
         let space = rustix::fs::fstatvfs(self.lock.folder()).map_err(io::Error::from)?;
         if space.f_bavail.saturating_mul(space.f_frsize) < 2 * MAX_BYTES as u64 {
@@ -477,7 +551,12 @@ impl<'p> Runner<'p> {
         if let Some(pool) = pool {
             pool.reserve(turn, &setup.limits, seconds + GRACE_SECONDS)?;
         }
-        journal::lease(&db, &turn.attempt, turn.cell, &boot()?)?;
+        if self.plan.subscription().is_some() {
+            let window = inference.as_ref().ok_or(Error::Scope)?.lease.window();
+            journal::provider::lease(&db, turn, &boot()?, &window.hex())?;
+        } else {
+            journal::lease(&db, &turn.attempt, turn.cell, &boot()?)?;
+        }
         self.point("leased")?;
         let name = service(&turn.attempt);
         let opening = boot_ms();
@@ -529,7 +608,26 @@ impl<'p> Runner<'p> {
             report.detail = Some(harness::CHANGED.into());
             return self.finish(report, None, None);
         }
-        journal::launch(&db, &turn.attempt)?;
+        // A pause during preparation leaves this place free. After launch
+        // it blocks only new sends, including the very first one.
+        if let Some(a) = inference.as_deref()
+            && a.lease.declared()
+        {
+            let record = || journal::launch(&db, &turn.attempt);
+            match a.broker.record_launch(&a.lease, record) {
+                Ok(written) => written?,
+                Err(reason) => {
+                    report.proof = room.stop(None)?.proof;
+                    report.detail = Some(subscription::notice(
+                        reason,
+                        self.plan.schedule().len() - turn.cell,
+                    ));
+                    return self.finish(report, None, None);
+                }
+            }
+        } else {
+            journal::launch(&db, &turn.attempt)?;
+        }
         self.point("launched")?;
 
         let start_time =
@@ -537,20 +635,27 @@ impl<'p> Runner<'p> {
                 Ok(start) => start,
                 Err((end, detail)) => {
                     let stopped = room.stop(None)?;
-                    report.end = end;
                     report.detail = Some(detail);
                     report.proof = stopped.proof;
+                    report.end = end;
                     // The coordinator was present but the worker never started.
                     report.duration_ms = Some(0);
                     report.paused_ms = Some(0);
                     (report.exit_code, report.oom_kills) = (stopped.exit_code, stopped.oom_kills);
-                    return self.finish(report, None, None);
+                    let timing = journal::provider::Timing {
+                        stopped_ms: Some(stopped.at),
+                        ..Default::default()
+                    };
+                    return self.finish_timed(report, None, None, timing);
                 }
             };
         // Activity, the watch and the deadline share one origin. Waiting
         // for the pool after the launch record is outside the worker's time.
         let began = start_time.ms();
         let deadline = began + 1000 * seconds as i64;
+        if let Some(approval) = &mut inference {
+            approval.lease.begin_attempt(began);
+        }
         let record = self.plan.activity_rules_digest().is_some() && recording::enabled();
         let sampler = if record && inference.is_some() {
             recording::sampler::Sampler::start(room.sample_root(), self.plan.generated_dirs())
@@ -568,36 +673,102 @@ impl<'p> Runner<'p> {
             deadline,
             cancel,
             watch: Watch::new(start_time),
+            timing: Default::default(),
+            on_wait,
+            pending: None,
+            operations: 0,
+            remaining: self.plan.schedule().len()
+                - turn.cell
+                - usize::from(
+                    turn.retry_of.is_some()
+                        || self.plan.subscription().is_none_or(|p| p.max_retries == 0),
+                ),
             recorder: record.then(|| {
                 let mut recorder = Recorder::new(began);
                 recorder.sampler = sampler;
                 recorder
             }),
         };
+        #[cfg(test)]
+        {
+            talk.operations = tests::UNSENT_ROWS.take();
+        }
         let mut ended = talk.run(&task, inference.as_deref_mut());
+        let mut timing = talk.timing;
         let recorder = talk.recorder;
         let watch = talk.watch;
         let absent = watch.absent();
+        let pending = talk.pending;
         let mut received = talk.received;
         self.point("answered")?;
-        // A worker can close the conversation and go on.
-        let left_early = matches!(ended, Err((End::Exited, _))) && !room.ended(&watch);
+        // A provider limit only ends an attempt that could still have gone on.
+        let closed = matches!(ended, Err((End::Exited, _)))
+            || (timing.limit.is_some() && sandbox::shut(room.stream()));
+        // It may still write, so take only what is queued and never wait for
+        // more. What comes later is read after the stop.
+        if closed && room.stream().set_nonblocking(true).is_ok() {
+            received.extend(sandbox::unread(room.stream()).0);
+        }
+        let settled = |bytes: &[u8]| {
+            queued(
+                self.program.as_ref(),
+                self.plan,
+                &turn.attempt,
+                pending?,
+                bytes,
+            )
+        };
+        // A worker can close the conversation and go on. If its answer is
+        // here already, nobody has to wait and see.
+        let left_early = closed && settled(&received).is_none() && !room.ended(&watch);
         // Everything else can take time, so it has to wait.
         let stopped = room.stop(Some(&watch))?;
+        let unclear = stopped.oom_kills != Some(0) || absent;
         // A worker may have written while the provider was busy. Look for
         // markers across the boundary between the partial line and the socket.
-        if let Err((End::Exited | End::Protocol | End::Refused | End::Timeout, _)) = ended {
+        if timing.limit.is_some()
+            || matches!(
+                ended,
+                Err((End::Exited | End::Protocol | End::Refused | End::Timeout, _))
+            )
+        {
             received.extend(stopped.unread);
-            if self.plan.leaks(&received) {
+            // An answer may precede both a refusal and the worker's own
+            // exit. Even an accepted reply may have found a closed socket.
+            if !unclear
+                && (timing.limit.is_some() || matches!(ended, Err((End::Exited, _))))
+                && pending.is_some()
+                && let Some(result) = settled(&received).or_else(|| stopped.more.then(overfull))
+            {
+                timing.limit = None;
+                ended = match result {
+                    // We have no arrival timestamp for a queued line. The
+                    // normal capture check applies the same bound to answers.
+                    Err((End::Protocol | End::Refused, _)) if stopped.at >= deadline => {
+                        Err((End::Interrupted, "stopped after the deadline".into()))
+                    }
+                    other => other,
+                };
+            }
+            if ended.is_err() && self.plan.leaks(&received) {
+                timing.limit = None;
                 ended = Err(marked("request"));
             }
         }
+        // With no conclusive message, let the ordinary exit rules decide.
+        if timing.limit.is_some() && (closed || stopped.exit_code.is_some() || unclear) {
+            timing.limit = None;
+            ended = Err((End::Exited, "no answer".into()));
+        }
         // Cancellation or revocation can race with the last socket operation
         // or the stop itself. Never hide an unsettled dispatch.
-        if matches!(
-            ended,
-            Ok(_) | Err((End::Exited | End::Timeout | End::Protocol | End::Refused, _))
-        ) {
+        let limit = timing.limit.take();
+        if limit.is_some()
+            || matches!(
+                ended,
+                Ok(_) | Err((End::Exited | End::Timeout | End::Protocol | End::Refused, _))
+            )
+        {
             let checked = pool.map(|p| p.check(pooled::Phase::Stopped));
             if cancel.load(Ordering::Relaxed) {
                 ended = Err((End::Cancelled, "cancelled".into()));
@@ -609,6 +780,8 @@ impl<'p> Runner<'p> {
                 && let Err(reason) = approval.valid()
             {
                 ended = Err(reason);
+            } else {
+                timing.limit = limit;
             }
         }
         report.operations = journal::operations(&db, &turn.attempt)?;
@@ -661,22 +834,43 @@ impl<'p> Runner<'p> {
         }
         drop(project);
         let evidence = recorder.map(|recorder| recorder.finish(&report, &watch, stopped.scratch));
-        self.finish(report, left.as_ref(), evidence)
+        timing.stopped_ms = Some(stopped.at);
+        self.finish_timed(report, left.as_ref(), evidence, timing)
     }
 
     /// Record how an attempt ended. Nothing of it runs any more.
     fn finish(
         &self,
-        mut report: Report,
+        report: Report,
         left: Option<&files::Source>,
         evidence: Option<recording::Evidence>,
     ) -> Result<Trial> {
-        let trial = match self.run.record_files(self.plan, report.clone(), left) {
+        self.finish_timed(report, left, evidence, journal::provider::Timing::default())
+    }
+
+    fn finish_timed(
+        &self,
+        mut report: Report,
+        left: Option<&files::Source>,
+        evidence: Option<recording::Evidence>,
+        timing: journal::provider::Timing,
+    ) -> Result<Trial> {
+        let record = |report: Report, files| {
+            if self.plan.subscription().is_some() {
+                let provider = journal::provider::evidence(&self.database()?, &report, &timing)?;
+                Ok(self
+                    .run
+                    .record_subscription(self.plan, report, files, provider)?)
+            } else {
+                Ok(self.run.record_files(self.plan, report, files)?)
+            }
+        };
+        let trial = match record(report.clone(), left) {
             // The files are too much for the project, or do not fit into it.
-            Err(refusal) if left.is_some() => {
+            Err(Error::Refused(refusal)) if left.is_some() => {
                 report.omitted = None;
                 (report.end, report.detail) = (End::Unusable, Some(format!("{refusal:?}")));
-                self.run.record(self.plan, report, None)?
+                record(report, None)?
             }
             other => other?,
         };
@@ -689,7 +883,12 @@ impl<'p> Runner<'p> {
         let activity = pin
             .map(|pin| recording::document(&trial, pin, evidence))
             .transpose()?;
-        journal::finish(&mut self.database()?, &trial, activity.as_ref())?;
+        journal::finish(
+            &mut self.database()?,
+            &trial,
+            activity.as_ref(),
+            timing.stopped_ms,
+        )?;
         self.point("committed")?;
         Ok(trial)
     }
@@ -812,10 +1011,16 @@ struct Talk<'a> {
     stream: &'a UnixStream,
     session: &'a str,
     received: Vec<u8>,
+    /// Worker request number and cap until its reply has been delivered.
+    pending: Option<(u64, u64)>,
     deadline: i64,
     cancel: &'a AtomicBool,
     watch: Watch,
     recorder: Option<Recorder>,
+    timing: journal::provider::Timing,
+    on_wait: &'a mut dyn FnMut(i64),
+    remaining: usize,
+    operations: u64,
 }
 
 type Ended<T> = std::result::Result<T, (End, String)>;
@@ -823,6 +1028,74 @@ type Ended<T> = std::result::Result<T, (End, String)>;
 fn marked(what: &str) -> (End, String) {
     let detail = format!("the {what} has a grader marker");
     (End::Interrupted, detail)
+}
+
+/// An answer or a mistake could lie in the part that was not read.
+fn overfull() -> Ended<String> {
+    let detail = "more messages were waiting than can be checked";
+    Err((End::Interrupted, detail.into()))
+}
+
+/// Apply the same protocol checks to live and queued messages. Continue with
+/// the input of a request, or break with the answer.
+fn decode(
+    program: Option<&Installed>,
+    plan: &Locked,
+    session: &str,
+    number: u64,
+    line: &[u8],
+) -> Ended<ControlFlow<String, String>> {
+    let message = wire::message(harness::version(program), session, line);
+    // A marker in the answer is checked at grading, alongside the files.
+    let request = match &message {
+        Some(wire::Message::Infer { input: text, .. } | wire::Message::Answer(_, text)) => {
+            text.as_bytes()
+        }
+        Some(_) => &[],
+        None => line,
+    };
+    if plan.leaks(request) {
+        return Err(marked("request"));
+    }
+    let wrong = || (End::Protocol, format!("message {number}"));
+    match message.ok_or_else(wrong)? {
+        wire::Message::Answer(answer, _) => Ok(ControlFlow::Break(answer)),
+        wire::Message::TooLarge => Err(harness::too_large()),
+        wire::Message::BrokenExchange => Err(harness::broken_exchange()),
+        wire::Message::Infer { id, .. } if id != number => Err(wrong()),
+        wire::Message::Infer { input, .. } => Ok(ControlFlow::Continue(input)),
+    }
+}
+
+/// After stopping the sandbox, keep the first conclusive message if
+/// there is one. No more requests may be dispatched.
+fn queued(
+    program: Option<&Installed>,
+    plan: &Locked,
+    session: &str,
+    (pending, cap): (u64, u64),
+    bytes: &[u8],
+) -> Option<Ended<String>> {
+    for (number, frame) in (pending + 1..).zip(bytes.split_inclusive(|&b| b == b'\n')) {
+        let line = frame.strip_suffix(b"\n");
+        // An unfinished line must still have room for its line feed.
+        if let Some(reason) = harness::oversized(program, line.unwrap_or(frame).len() + 1) {
+            return Some(Err(reason));
+        }
+        match decode(program, plan, session, number, line?) {
+            Err(reason) => return Some(Err(reason)),
+            Ok(ControlFlow::Break(answer)) => return Some(Ok(answer)),
+            Ok(ControlFlow::Continue(_)) if number > cap => {
+                return Some(Err((End::Refused, "too many requests".into())));
+            }
+            Ok(ControlFlow::Continue(input)) => {
+                if let Err(reason) = harness::approved(program, plan, input) {
+                    return Some(Err(reason));
+                }
+            }
+        }
+    }
+    None
 }
 
 impl broker::CallMonitor for Talk<'_> {
@@ -864,42 +1137,22 @@ impl Talk<'_> {
         for number in 1.. {
             let line = self.receive(inference.as_deref())?;
             let received_at = self.recorder.as_ref().map(|_| boot_ms());
-            let message = wire::message(version, self.session, &line);
-            // Whoever knows a marker has seen something that it must not see.
-            // That matters more than anything else about a request.
-            let request = match &message {
-                Some(wire::Message::TooLarge | wire::Message::BrokenExchange) => &[],
-                Some(wire::Message::Infer { input: text, .. } | wire::Message::Answer(_, text)) => {
-                    text.as_bytes()
-                }
-                None => &line,
+            let input = match decode(self.program, self.plan, self.session, number, &line)? {
+                ControlFlow::Break(answer) => return Ok(answer),
+                ControlFlow::Continue(input) => input,
             };
-            if self.plan.leaks(request) {
-                return Err(marked("request"));
-            }
-            let wrong = || (End::Protocol, format!("message {number}"));
-            let (id, input) = match message.ok_or_else(wrong)? {
-                wire::Message::TooLarge => return Err(harness::too_large()),
-                wire::Message::BrokenExchange => return Err(harness::broken_exchange()),
-                wire::Message::Answer(answer, _) => return Ok(answer),
-                wire::Message::Infer { id, input } => (id, input),
-            };
-            if id != number {
-                return Err(wrong());
-            }
             if let (Some(recorder), Some(received_at)) = (&mut self.recorder, received_at) {
                 recorder.request(received_at);
             }
             let refused = || (End::Refused, "inference was not approved".to_owned());
             let inference = inference.as_mut().ok_or_else(refused)?;
             // The broker refuses that as well, but this comes before the journal.
-            if number > inference.lease.terms().max_calls as u64 {
+            let cap = inference.lease.terms().max_calls as u64;
+            if number > cap {
                 return Err((End::Refused, "too many requests".into()));
             }
-            let input = match self.program {
-                Some(agent) => agent.request(self.plan, &input)?,
-                None => input,
-            };
+            let input = harness::approved(self.program, self.plan, input)?;
+            self.pending = Some((number, cap));
             let text = self.infer(inference, number, &input)?;
             let output = wire::output(version, self.session, number, &text);
             // The worker is not to blame for what a provider returns.
@@ -914,6 +1167,7 @@ impl Talk<'_> {
                 harness::check_reply(self.plan, &text)?;
             }
             self.send(&output, Some(inference))?;
+            self.pending = None;
             if let Some(recorder) = &mut self.recorder {
                 recorder.delivered(boot_ms());
             }
@@ -922,6 +1176,9 @@ impl Talk<'_> {
     }
 
     fn infer(&mut self, to: &mut Inference<'_>, number: u64, input: &str) -> Ended<String> {
+        if self.plan.subscription().is_some() {
+            return self.subscribed(to, number, input);
+        }
         let request = Request {
             scope: to.lease.scope(),
             request: Id::bind((number, input)),
@@ -992,12 +1249,8 @@ impl Talk<'_> {
             self.check(inference)?;
             let end = end.map(|end| end + searched);
             let size = end.unwrap_or(self.received.len()) + 1;
-            if self.program.is_some() {
-                if size > wire::MAX_REQUEST {
-                    return Err(harness::too_large());
-                }
-            } else if size > wire::MAX_FRAME {
-                return Err((End::Protocol, "a line is too long".into()));
+            if let Some(reason) = harness::oversized(self.program, size) {
+                return Err(reason);
             }
             if let Some(end) = end {
                 let rest = self.received.split_off(end + 1);

@@ -24,6 +24,7 @@ struct Source {
     retry_of: Option<Namespace>,
     provider_limit: Option<ProviderLimit>,
     window: Option<Sha>,
+    model_work: bool,
     grade: String,
     driver: String,
     exploratory: bool,
@@ -103,6 +104,7 @@ impl CellRecord {
             attempt_digest: trial.attempt().into(),
             retry_of: trial.provider().and_then(|p| p.retry_of.clone()),
             provider_limit: trial.provider().and_then(|p| p.provider_limit),
+            model_work: trial.provider().is_some_and(|p| p.work().next().is_some()),
             window: trial.provider().map(|p| p.window_digest.clone()),
             grade: digest.into(),
             driver: grade["verifier_digest"]
@@ -138,6 +140,17 @@ impl CellRecord {
             "reasoning_tokens",
             "duration_ms",
         ] {
+            // Zero tokens from no model work cannot make an unsupported
+            // total partial. A measured zero on an accepted call can.
+            if key != "duration_ms" {
+                if !first.model_work {
+                    continue;
+                }
+                if !last.model_work {
+                    record["usage"][key] = self.record["usage"][key].clone();
+                    continue;
+                }
+            }
             let read = |row: &Value| strict::typed::<Measure<u64>>(&row["usage"][key], "usage");
             record["usage"][key] = Measure::sum([read(&self.record)?, read(&record)?])?;
         }

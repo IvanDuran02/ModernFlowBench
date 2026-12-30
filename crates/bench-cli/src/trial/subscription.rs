@@ -1,0 +1,278 @@
+//! Subscription authority and provider waits belong to the coordinator.
+//! A worker sends exactly the same requests as on the legacy path.
+use super::*;
+use crate::broker::{Charge, Error as Limit, Subscription};
+use modernflowbench_core::suite::{CallOutcome, Measure, Missing, ProviderCall, ProviderLimit};
+use std::time::Duration;
+
+fn pin(hex: &Sha) -> Id {
+    Id(std::array::from_fn(|n| {
+        u8::from_str_radix(&hex[2 * n..2 * n + 2], 16).expect("validated SHA-256")
+    }))
+}
+
+pub(super) fn notice(reason: Limit, remaining: usize) -> String {
+    let now = boot_ms();
+    let message = match reason {
+        Limit::Allowance(Some(at)) if at > now => format!(
+            "Subscription allowance used up. Reset expected in {} seconds.",
+            ((at - now) as u64).div_ceil(1000)
+        ),
+        Limit::Allowance(_) => "Subscription allowance used up.".into(),
+        Limit::Throttled(_) => return "Provider paused before launch. Request a new turn to wait and resume.".into(),
+        Limit::RateLimit => "Rate limits stopped this plan.".into(),
+        Limit::NewWindowRequired => "This computer restarted during a provider pause. A new allowance window is required.".into(),
+        Limit::RetryTooLate(_) => return "The provider pause reaches this attempt's deadline. Wait for it to finish before continuing.".into(),
+        _ => return format!("{reason:?}"),
+    };
+    let resume = match reason {
+        Limit::RateLimit => "Resume this plan on the same account in the next window.",
+        _ => "Resume this plan on the same account after the reset.",
+    };
+    format!("{message} Remaining places: {remaining}. {resume}")
+}
+
+fn sleep_until(until: i64) {
+    let left = until.saturating_sub(boot_ms()).max(0);
+    std::thread::sleep(sandbox::TICK.min(Duration::from_millis(left as u64)));
+}
+
+impl Runner<'_> {
+    /// Exact terms to review and approve. No session or grant is created.
+    pub fn subscription(&self, principal: Id) -> Result<Subscription> {
+        let settings = self.plan.subscription().ok_or(Error::Scope)?;
+        let digest = self.plan.draft().digest();
+        let calls = settings.calls_per_attempt;
+        let attempts = self.plan.schedule().len() as u64 * (1 + settings.max_retries);
+        Ok(Subscription {
+            principal,
+            plan: Id::bind(("plan", digest)),
+            data: self.data(),
+            purpose: Purpose::Pilot,
+            route: Route {
+                provider: pin(&settings.provider_digest),
+                account: pin(&settings.account_digest),
+                billing: Billing::Subscription,
+                destination: pin(&settings.destination_digest),
+                harness_build: pin(&settings.harness_build_digest),
+                model_controls: Id::bind((
+                    "subscription-controls-1",
+                    self.plan.expected(),
+                    &settings.settings_digest,
+                    settings.repository,
+                )),
+            },
+            calls_per_attempt: calls as i64,
+            plan_calls: (attempts * calls) as i64,
+            timeout_seconds: self.plan.timeout_seconds(),
+        })
+    }
+
+    /// Use the existing approvals for this plan. Notify the caller at the
+    /// start of each wait with the boot-clock retry time in milliseconds.
+    pub fn run_subscription(
+        &mut self,
+        turn: Turn,
+        broker: &Broker,
+        principal: Id,
+        script: &mut dyn FnMut(&str) -> (Simulated, String),
+        cancel: &AtomicBool,
+        mut on_wait: impl FnMut(i64),
+    ) -> Result<Trial> {
+        self.recover()?;
+        if self
+            .at(self.next(&self.database()?)?, turn.attempt.clone())
+            .as_ref()
+            != Some(&turn)
+        {
+            return Err(Error::Stale);
+        }
+        let plan = self.subscription(principal)?;
+        let attempt = turn.scope(principal, plan.route).attempt;
+        let mut announced = None;
+        let lease = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            match broker.reserve_subscription(plan, attempt) {
+                Ok(lease) => break lease,
+                Err(Limit::Throttled(until)) => {
+                    if announced != Some(until) {
+                        on_wait(until);
+                        announced = Some(until);
+                    }
+                    sleep_until(until);
+                }
+                Err(reason) => return Err(self.provider_stop(reason, &turn)),
+            }
+        };
+        let inference = Inference {
+            broker,
+            lease,
+            request_cap: 1,
+            script,
+        };
+        self.run_with(turn, Some(inference), cancel, &mut on_wait)
+    }
+
+    pub(super) fn provider_stop(&self, reason: Limit, turn: &Turn) -> Error {
+        match reason {
+            Limit::Allowance(_) | Limit::RateLimit | Limit::NewWindowRequired => Error::Provider {
+                reason,
+                message: notice(reason, self.plan.schedule().len() - turn.cell),
+            },
+            Limit::Storage | Limit::Busy | Limit::Version => reason.into(),
+            _ => Error::Scope,
+        }
+    }
+}
+
+impl Talk<'_> {
+    fn limited(&mut self, reason: Limit) -> (End, String) {
+        // The broker can notice expiry before the next coordinator tick.
+        // Preserve a timeout or cancellation already seen by the watch.
+        if reason == Limit::Expired
+            && let Err(end) = self.valid()
+        {
+            return end;
+        }
+        let limit = match reason {
+            Limit::Allowance(_) => ProviderLimit::Allowance,
+            Limit::RateLimit | Limit::RetryTooLate(_) => ProviderLimit::Rate,
+            _ => return (End::Interrupted, format!("{reason:?}")),
+        };
+        self.timing.limit = Some(limit);
+        (End::Interrupted, notice(reason, self.remaining))
+    }
+
+    /// The wait is inside the deadline. Count the part that actually elapsed,
+    /// including a wait interrupted by the user or by withdrawal of consent.
+    fn wait_for_provider(&mut self, to: &Inference<'_>, until: i64) -> Ended<()> {
+        if until >= self.deadline {
+            return Err(self.limited(Limit::RetryTooLate(until)));
+        }
+        let from = boot_ms();
+        if from >= until {
+            return Ok(());
+        }
+        (self.on_wait)(until);
+        let result = loop {
+            if let Err(reason) = self.check(Some(to)) {
+                // This pause would have ended before the deadline. A late
+                // wakeup cannot turn it into a terminal provider limit.
+                break Err(reason);
+            }
+            if boot_ms() >= until {
+                break Ok(());
+            }
+            // Another trial may have exhausted the window or extended the pause.
+            match to.broker.subscription_ready(&to.lease) {
+                Ok(()) => break Ok(()),
+                Err(Limit::Throttled(_)) => sleep_until(until),
+                Err(reason) => break Err(self.limited(reason)),
+            }
+        };
+        let end = boot_ms().min(until);
+        self.timing.wait_ms += (end - from).max(0) as u64;
+        if let Some(recorder) = &mut self.recorder {
+            recorder.allowance_wait(from, end);
+        }
+        result
+    }
+
+    fn provider_ready(&mut self, to: &Inference<'_>) -> Ended<()> {
+        loop {
+            self.check(Some(to))?;
+            match to.broker.subscription_ready(&to.lease) {
+                Ok(()) => return Ok(()),
+                Err(Limit::Throttled(until)) => self.wait_for_provider(to, until)?,
+                Err(reason) => return Err(self.limited(reason)),
+            }
+        }
+    }
+
+    pub(super) fn subscribed(
+        &mut self,
+        to: &mut Inference<'_>,
+        number: u64,
+        input: &str,
+    ) -> Ended<String> {
+        let storage = |error: Error| (End::Interrupted, format!("{error:?}"));
+        let limit = self
+            .plan
+            .subscription()
+            .expect("declared subscription")
+            .operation_limit();
+        loop {
+            if self.operations >= limit {
+                return Err((End::Interrupted, "Provider operation journal full".into()));
+            }
+            self.provider_ready(to)?;
+            // A new broker operation for every proven refusal. Do not
+            // consume another worker request number on the wire.
+            self.operations += 1;
+            let request = Request {
+                scope: to.lease.scope(),
+                request: Id::bind(("subscription-call-1", number, self.operations, input)),
+                request_cap: 1,
+            };
+            let (response, text) = self.watch.during(|| (to.script)(input));
+            self.check(Some(to))?;
+            let operation = request.operation();
+            journal::operation(self.db, self.session, &operation.hex()).map_err(storage)?;
+            let result = to.broker.infer_while(&to.lease, request, response, self);
+            let mut units = Measure::unknown(Missing::Missing);
+            let outcome = match to.broker.entry(operation) {
+                Ok(entry) => match entry.status {
+                    Status::Settled(Charge::Included(n)) => {
+                        // Trial numbers must be exactly representable as JSON
+                        // integers. The broker retains the full receipt.
+                        units = if (0..1_i64 << 53).contains(&n) {
+                            Measure::known(n as u64)
+                        } else {
+                            Measure::unknown(Missing::Unsupported)
+                        };
+                        CallOutcome::Accepted
+                    }
+                    Status::Settled(Charge::ProvenUnsent) => CallOutcome::Unsent,
+                    Status::Refused => CallOutcome::Refused,
+                    _ => CallOutcome::Uncertain,
+                },
+                Err(Limit::Denied) if result.is_err() => CallOutcome::Unsent,
+                _ => CallOutcome::Uncertain,
+            };
+            if matches!(outcome, CallOutcome::Unsent | CallOutcome::Refused) {
+                units = Measure::known(0);
+            }
+            let op = operation
+                .hex()
+                .try_into()
+                .map_err(|_| (End::Interrupted, "bad operation".into()))?;
+            let call = ProviderCall::unreported(op, outcome, units);
+            journal::provider::call(self.db, &call).map_err(storage)?;
+            if outcome == CallOutcome::Uncertain {
+                return Err((
+                    End::Unsettled,
+                    "Provider outcome unknown. Reconcile this call before continuing.".into(),
+                ));
+            }
+            match result {
+                Ok(_) if outcome == CallOutcome::Accepted => {
+                    return if self.plan.leaks(text.as_bytes()) {
+                        Err(marked("reply"))
+                    } else {
+                        Ok(text)
+                    };
+                }
+                Err(Limit::Exhausted) => return Err((End::Refused, "too many requests".into())),
+                Err(Limit::Throttled(until))
+                    if matches!(outcome, CallOutcome::Refused | CallOutcome::Unsent) =>
+                {
+                    self.wait_for_provider(to, until)?;
+                }
+                Err(reason) => return Err(self.limited(reason)),
+                Ok(_) => return Err((End::Interrupted, "Contradictory broker receipt".into())),
+            }
+        }
+    }
+}

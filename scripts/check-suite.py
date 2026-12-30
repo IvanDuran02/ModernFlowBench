@@ -913,6 +913,7 @@ invalid = {
         lambda d: d.update(format="trial-2"), lambda d: d.update(operations=[]),
         lambda d: d.pop("window_digest"), lambda d: d.pop("allowance_wait_ms"),
         lambda d: d.pop("provider_limit"), lambda d: d.update(end="cancelled"),
+        lambda d: d.update(exit_code=0), lambda d: d.update(oom_kills=1), lambda d: d.update(oom_kills=None),
         lambda d: d.update(provider_limit="timeout"), lambda d: d["gap_ms"].update(reason="missing"),
         lambda d: d["observed"].pop("model_release"), lambda d: d["observed"]["settings_digest"].pop("reason"),
         lambda d: d["calls"][0].update(outcome="uncertain"), lambda d: d["calls"][0].pop("quota_units"),

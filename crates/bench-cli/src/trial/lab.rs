@@ -653,6 +653,92 @@ fn installed_program_ends_like_a_script_during_a_call() {
     });
 }
 
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_provider_limit_ends_an_installed_program_like_a_script() {
+    use tests::installed::{ending, executable, pinned};
+    use tests::subscriptions::{limited, next, quota, signed_in};
+
+    let waiting = "Subscription allowance used up";
+    let large = r#"content="x" * (2 << 20)"#;
+    // The program ends before the refusal, or waits longer than that. After an
+    // error the relay waits until it is stopped.
+    let check = |(state, end, patience), content, (expected, code), detail: &str| {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("program");
+        let program = ending(state, end, patience).replace(r#"content="text""#, content);
+        executable(&path, program.as_bytes());
+        let plan = pinned(&path);
+        let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+        let (dir, stamp) = (scratch.0.join("run"), setup().stamp);
+        let runner = Runner::create_installed(&dir, &plan, stamp, agent, quota(&plan)).unwrap();
+        let (mut runner, _ledger, broker, _) = signed_in(runner);
+        // Give the relay its second to see that a program goes on.
+        let wait = if end == "stay" { 2_000 } else { 600 };
+        let trial = next(&mut runner, &broker, |_| {
+            sleep(Duration::from_millis(wait));
+            limited()
+        })
+        .unwrap();
+        let report = trial.report();
+        let case = format!("{state}, {end}, {patience}: {report:?}");
+        // The coordinator can stop it before it is gone.
+        let status = report.exit_code.filter(|code| *code != 0);
+        assert_eq!((report.end, status), (expected, code), "{case}");
+        let found = report.detail.as_deref().unwrap_or_default();
+        assert!(found.contains(detail), "{case}");
+        let repeat = detail == waiting;
+        let asked = state == "open" && content != large;
+        assert_eq!(broker.calls(), Ok(u64::from(asked)), "{case}");
+        let limit = trial.provider().unwrap().provider_limit;
+        assert_eq!(limit.is_some(), repeat, "{case}");
+        let turn = runner.turn().unwrap().unwrap();
+        assert_eq!(turn.cell, usize::from(!repeat), "{case}");
+        assert_eq!(turn.retry_of.is_some(), repeat, "{case}");
+    };
+    let text = r#"content="text""#;
+    let (broken, too_large) = (harness::broken_exchange().1, harness::too_large().1);
+    let check = &check;
+    std::thread::scope(|scope| {
+        for (program, content, end, detail) in [
+            (
+                ("open", "done", 60.),
+                text,
+                (End::Interrupted, None),
+                waiting,
+            ),
+            (("open", "done", 0.3), text, (End::Collected, None), ""),
+            (("open", "exit", 0.3), text, (End::Exited, Some(3)), ""),
+            (
+                ("open", "kill", 0.3),
+                text,
+                (End::Interrupted, Some(137)),
+                "signal",
+            ),
+            (
+                ("open", "done", 60.),
+                large,
+                (End::Refused, None),
+                &*too_large,
+            ),
+            (
+                ("open", "stay", 0.3),
+                text,
+                (End::Interrupted, None),
+                &*broken,
+            ),
+            (
+                ("body", "stay", 0.3),
+                text,
+                (End::Interrupted, None),
+                &*broken,
+            ),
+        ] {
+            scope.spawn(move || check(program, content, end, detail));
+        }
+    });
+}
+
 /// Give a worker its task, wait for its answer, and return its folder.
 fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
     let (db, cancel) = (rusqlite::Connection::open_in_memory().unwrap(), never());
@@ -668,6 +754,11 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         received: Vec::new(),
         deadline: boot_ms() + 30_000,
         cancel: &cancel,
+        timing: Default::default(),
+        on_wait: &mut |_| {},
+        remaining: 0,
+        pending: None,
+        operations: 0,
         recorder: None,
         watch: Watch::new(Reading::now()),
     };
@@ -1716,4 +1807,232 @@ with open("cache.db", "w+b") as data:
         checks.final_version.get().unwrap_err(),
         Reason::ConcurrentChange
     );
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_subscription_resumes_in_a_clean_sandbox() {
+    use tests::subscriptions::{accepted, limited, login, next};
+    const KEY: &str = "MFB_PLANTED_ACCOUNT";
+    // Plant an invented marker in the coordinator's environment without
+    // changing the environment shared with other tests.
+    let Ok(marker) = std::env::var(KEY) else {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.env(KEY, unused());
+        ran_one_test(child.args([
+            "--ignored",
+            "--exact",
+            "trial::lab::a_subscription_resumes_in_a_clean_sandbox",
+        ]));
+        return;
+    };
+    let scratch = Scratch::new();
+    let file = scratch.0.join("account-marker");
+    fs::write(&file, &marker).unwrap();
+    let script = worker(
+        &(format!("ACCOUNT_FILE = {}", json!(file))
+            + r#"
+assert not os.path.exists(ACCOUNT_FILE)
+assert 'MFB_PLANTED_ACCOUNT' not in os.environ
+with open('src/parcel.c', 'a') as source:
+    source.write(infer(1, 'edit'))
+with open('src/parcel.c') as source:
+    assert source.read().endswith('/* lab */')
+answer(infer(2, 'checked'))
+"#),
+    );
+    let plan = subscription_plan(&script, 30);
+    let dir = scratch.0.join("run");
+    let (mut runner, ledger, broker, terms) = subscribed(&dir, &plan, &script);
+    let first = next(&mut runner, &broker, |input| {
+        assert_eq!(input, "edit");
+        limited()
+    })
+    .unwrap();
+    assert_eq!(first.report().end, End::Interrupted);
+    assert!(matches!(
+        next(&mut runner, &broker, |_| panic!()),
+        Err(Error::Provider { .. })
+    ));
+    drop(runner);
+    drop(broker);
+    let broker = Broker::resume(&ledger.0, Id::of(b"lab")).unwrap();
+    broker.sign_in(login(terms, b"two")).unwrap();
+    let mut runner = Runner::open(&dir, &plan).unwrap();
+    let mut replies = [("edit", "/* lab */"), ("checked", "done")]
+        .into_iter()
+        .enumerate();
+    let second = next(&mut runner, &broker, |input| {
+        assert!(!input.contains(&marker));
+        let (n, (question, text)) = replies.next().unwrap();
+        assert_eq!(input, question);
+        (accepted(n as u8).0, text.into())
+    })
+    .unwrap();
+    assert_eq!(answer(&second), "done");
+    assert!(
+        second.result().unwrap().files()["src/parcel.c"]
+            .bytes()
+            .ends_with(b"/* lab */")
+    );
+    assert_eq!(
+        second.provider().unwrap().retry_of.as_ref(),
+        Some(&first.report().attempt)
+    );
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+    assert_eq!(runner.receipts().unwrap().len(), 2);
+    assert_eq!(fs::read_to_string(file).unwrap(), marker);
+}
+
+fn subscription_plan(script: &[u8], seconds: u64) -> Locked {
+    let mut request = suite::fixture::subscription_request();
+    request.config.timeout_seconds = seconds;
+    request
+        .config
+        .subscription
+        .as_mut()
+        .unwrap()
+        .harness_build_digest = Id::of(script).hex().try_into().unwrap();
+    tests::lock_plan(request)
+}
+
+fn subscribed<'p>(
+    dir: &Path,
+    plan: &'p Locked,
+    script: &[u8],
+) -> (Runner<'p>, Scratch, Broker, broker::Subscription) {
+    use tests::subscriptions::{login, principal};
+    let mut limits = setup().limits;
+    limits.inference = Some(Quota::calls(3));
+    let runner = Runner::create(dir, plan, setup().stamp, script, limits).unwrap();
+    let terms = runner.subscription(principal()).unwrap();
+    let ledger = Scratch::new();
+    let broker = Broker::create(&ledger.0, Id::of(b"lab")).unwrap();
+    broker.sign_in(login(terms, b"one")).unwrap();
+    broker.approve_subscription(terms, true, true).unwrap();
+    (runner, ledger, broker, terms)
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_subscription_refusal_after_worker_exit_does_not_earn_a_repeat() {
+    use tests::subscriptions::{limited, next};
+    let script = worker("send(infer=dict(id=1, input='edit'))\nsys.exit(1)");
+    let plan = subscription_plan(&script, 10);
+    let scratch = Scratch::new();
+    let (mut runner, _ledger, broker, _) = subscribed(&scratch.0.join("run"), &plan, &script);
+    broker::tests::concurrent::before_reply(&broker, || sleep(Duration::from_millis(800)));
+    let trial = next(&mut runner, &broker, |_| limited()).unwrap();
+    assert_eq!(trial.report().exit_code, Some(1));
+    assert_eq!(trial.report().end, End::Exited);
+    assert_eq!(trial.provider().unwrap().provider_limit, None);
+    assert_eq!(runner.receipts().unwrap().len(), 1);
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_subscription_pause_cannot_extend_to_a_late_wakeup() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use tests::subscriptions::{pause, principal};
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = Path::new(&dir);
+        let script = worker("infer(1, 'edit')");
+        let plan = subscription_plan(&script, 3);
+        let (mut runner, _ledger, broker, _) = subscribed(&dir.join("run"), &plan, &script);
+        let turn = runner.turn().unwrap().unwrap();
+        let trial = runner
+            .run_subscription(
+                turn,
+                &broker,
+                principal(),
+                &mut |_| pause(),
+                &never(),
+                |_| fs::write(dir.join("waiting"), "").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(trial.report().end, End::Interrupted);
+        assert_eq!(
+            trial.report().detail.as_deref(),
+            Some("nobody listened for a while")
+        );
+        assert!(trial.report().paused_ms.unwrap() >= 3000);
+        let provider = trial.provider().unwrap();
+        assert_eq!(provider.provider_limit, None);
+        assert!((1..=1000).contains(provider.allowance_wait_ms.value().unwrap()));
+        assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+        return;
+    }
+    let scratch = Scratch::new();
+    let name = "trial::lab::a_subscription_pause_cannot_extend_to_a_late_wakeup";
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", name])
+        .env(CHILD, &scratch.0)
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while !scratch.0.join("waiting").exists() {
+        assert!(Instant::now() < end && child.try_wait().unwrap().is_none());
+        sleep(Duration::from_millis(5));
+    }
+    let pid = Pid::from_child(&child);
+    kill_process(pid, Signal::STOP).unwrap();
+    sleep(Duration::from_millis(3500));
+    kill_process(pid, Signal::CONT).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_subscription_keeps_a_message_queued_during_inference() {
+    use tests::subscriptions::{accepted, limited, next};
+    // The worker stays alive after this, but nobody can finish the exchange.
+    // Python closes the handle as well once nothing refers to the object.
+    let shut = |how| format!("kept = socket.socket(fileno=1); kept.shutdown(socket.{how})");
+    let (both, write, read) = (shut("SHUT_RDWR"), shut("SHUT_WR"), shut("SHUT_RD"));
+    let answered = format!("send(answer='done'); {both}");
+    let writing = format!("{read}\nwhile True: os.write(1, b' '); time.sleep(0.02)");
+    for (message, reply, end) in [
+        (&*both, limited(), End::Protocol),
+        (&write, limited(), End::Protocol),
+        (&read, limited(), End::Protocol),
+        (&both, accepted(1), End::Protocol),
+        (&writing, limited(), End::Protocol),
+        (&writing, accepted(1), End::Protocol),
+        (&answered, limited(), End::Collected),
+        (&answered, accepted(1), End::Collected),
+        ("send(answer='done')", limited(), End::Collected),
+        ("print('nonsense', flush=True)", limited(), End::Protocol),
+        (
+            "send(answer='done'); sys.exit(0)",
+            limited(),
+            End::Collected,
+        ),
+        (
+            "send(answer='done'); sys.exit(0)",
+            accepted(1),
+            End::Collected,
+        ),
+    ] {
+        let script = worker(&format!(
+            "send(infer=dict(id=1, input='edit'))\n{message}\ntime.sleep(60)"
+        ));
+        let plan = subscription_plan(&script, 10);
+        let scratch = Scratch::new();
+        let (mut runner, _ledger, broker, _) = subscribed(&scratch.0.join("run"), &plan, &script);
+        broker::tests::concurrent::before_reply(&broker, || sleep(Duration::from_millis(400)));
+        let mut reply = Some(reply);
+        let trial = next(&mut runner, &broker, |_| reply.take().unwrap()).unwrap();
+        assert_eq!(trial.report().end, end, "{message}");
+        // It waits at most five seconds to see whether the worker ends.
+        assert!(trial.report().duration_ms.unwrap() < 9_000, "{message}");
+        if end == End::Collected {
+            assert_eq!(trial.report().answer.as_deref(), Some("done"));
+            // Nobody waits to see whether the worker ends as well.
+            assert!(trial.report().duration_ms.unwrap() < 4_000, "{message}");
+        }
+        assert_eq!(trial.provider().unwrap().provider_limit, None);
+        assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+        assert_eq!(broker.calls(), Ok(1));
+    }
 }

@@ -261,7 +261,7 @@ fn a_record_cannot_replace_the_installed_program() {
     let with_program = |places: &[&'static str]| {
         let (plan, copy) = (plan(places, &[CARGO]), Copy::new(places));
         let fake = Fake::new(|_, _| {});
-        let agent = Installed::inspect(Path::new("/usr/bin/true"), plan.expected(), None).unwrap();
+        let agent = Installed::labelled(Path::new("/usr/bin/true"), plan.expected(), None).unwrap();
         let runner = Runner::create_worker(
             Box::new(fake.clone()),
             &fake.dir(),

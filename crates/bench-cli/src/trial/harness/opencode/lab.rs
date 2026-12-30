@@ -5,6 +5,7 @@ use crate::{
     broker::tests::Scratch,
     trial::{
         End, Installation, Limits, Runner, Systemd, Trial,
+        harness::model_id,
         tests::{Account, demand, setup},
     },
 };
@@ -16,6 +17,8 @@ use std::{
 };
 
 static NEVER: AtomicBool = AtomicBool::new(false);
+/// Its label has no dot.
+const MODEL: &str = "deepseek-v4.1-flash";
 
 /// The first arm has the rules of the project.
 fn plan(model: &str, seconds: u64) -> Locked {
@@ -33,10 +36,17 @@ fn plan(model: &str, seconds: u64) -> Locked {
     plans.find(ruled).unwrap()
 }
 
-fn program(expected: &Identity) -> Installed {
+fn program(expected: &Identity, model: &str) -> Installed {
     let path = std::env::var_os("BENCH_TEST_OPENCODE");
     let path = path.unwrap_or_else(|| "/usr/bin/opencode".into());
-    Installed::opencode(Path::new(&path), expected, None).unwrap()
+    Installed::opencode(Path::new(&path), expected, model, None).unwrap()
+}
+
+/// With one of the two models of these tests.
+fn agent(plan: &Locked) -> Installed {
+    let expected = plan.expected();
+    let fits = |model: &&str| expected.model_id == model_id(model).ok();
+    program(expected, [MODEL, "gpt-5"].into_iter().find(fits).unwrap())
 }
 
 /// Room for OpenCode, but not for a compiler.
@@ -78,11 +88,12 @@ fn run(
     cancel: &AtomicBool,
     reply: &mut dyn FnMut(usize) -> Value,
 ) -> (Trial, Vec<Value>) {
-    run_with(plan, &str::to_owned, cancel, reply)
+    run_with(agent(plan), plan, &str::to_owned, cancel, reply)
 }
 
 /// The same, with a change to the text of the relay.
 fn run_with(
+    program: Installed,
     plan: &Locked,
     change: &dyn Fn(&str) -> String,
     cancel: &AtomicBool,
@@ -92,7 +103,6 @@ fn run_with(
     let account = Account::new(20, 20);
     let limits = room(account.limits());
     let dir = scratch.0.join("run");
-    let program = program(plan.expected());
     let relay = change(std::str::from_utf8(&program.relay()).unwrap());
     let worker = (relay.as_bytes(), Some(program));
     let (host, stamp, none) = (Box::new(Systemd), setup().stamp, Installation::default());
@@ -144,7 +154,7 @@ fn opencode_edits_checks_and_answers() {
                  +UPTO(30, \"15\")\n*** End Patch\n";
     let edits = [
         (
-            "deepseek-v4-flash",
+            MODEL,
             "edit",
             json!({"path":"src/rates.def","oldString":"UPTO(20, \"9\")\n",
                    "newString":"UPTO(20, \"9\")\nUPTO(30, \"15\")\n"}),
@@ -204,7 +214,7 @@ fn opencode_survives_calls_that_nobody_offered() {
         shell("ls -d /work/src/rates.def /tmp"),
         says("ok"),
     ];
-    let plan = plan("deepseek-v4-flash", 60);
+    let plan = plan(MODEL, 60);
     let (trial, seen) = run(&plan, &NEVER, &mut |n| script[n].clone());
     let report = trial.report();
     assert_eq!(report.end, End::Collected, "{report:?}");
@@ -255,7 +265,7 @@ fn opencode_leaves_background_work_behind() {
         says("waiting"),
         says("done"),
     ];
-    let plan = plan("deepseek-v4-flash", 40);
+    let plan = plan(MODEL, 40);
     let (trial, seen) = run(&plan, &NEVER, &mut |n| script[n].clone());
     let report = trial.report();
     assert_eq!(report.end, End::Collected, "{report:?}");
@@ -284,8 +294,8 @@ fn opencode_answers_although_a_process_stays_connected() {
         long
     };
     let mut replied = Instant::now();
-    let plan = plan("deepseek-v4-flash", 60);
-    let (trial, seen) = run_with(&plan, &patient, &NEVER, &mut |n| {
+    let plan = plan(MODEL, 60);
+    let (trial, seen) = run_with(agent(&plan), &plan, &patient, &NEVER, &mut |n| {
         if n == 0 {
             return shell(&hold);
         }
@@ -305,7 +315,7 @@ fn opencode_answers_although_a_process_stays_connected() {
 #[test]
 #[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
 fn opencode_ends_during_an_open_call() {
-    let plan = plan("deepseek-v4-flash", 60);
+    let plan = plan(MODEL, 60);
     for (signal, code) in [("KILL", 137), ("TERM", 143), ("INT", 130)] {
         let command = format!("(sleep 1; pkill -{signal} -f ^/tools/agent) >/dev/null 2>&1 &");
         let (trial, seen) = run(&plan, &NEVER, &mut |n| {
@@ -329,7 +339,7 @@ fn opencode_ends_during_an_open_call() {
 fn opencode_stops_at_the_deadline_or_when_cancelled() {
     for (seconds, end) in [(4, End::Timeout), (60, End::Cancelled)] {
         let cancel = AtomicBool::new(false);
-        let plan = plan("deepseek-v4-flash", seconds);
+        let plan = plan(MODEL, seconds);
         let (trial, seen) = run(&plan, &cancel, &mut |n| {
             if n == 0 {
                 return shell("echo note >> README.md");
@@ -354,7 +364,7 @@ fn opencode_asks_again_after_a_reply_that_it_cannot_use() {
     // The end of the failed step is the last event.
     let odd = json!({"message":{"role":"assistant","content":"part"},"finish_reason":"odd"});
     for first in [odd, says("")] {
-        let plan = plan("deepseek-v4-flash", 60);
+        let plan = plan(MODEL, 60);
         let script = [first, says("done")];
         let (trial, seen) = run(&plan, &NEVER, &mut |n| script[n].clone());
         let report = trial.report();
@@ -369,7 +379,7 @@ fn opencode_asks_again_after_a_reply_that_it_cannot_use() {
 fn opencode_gives_up_after_replies_without_an_answer() {
     let cut = json!({"message":{"role":"assistant","content":"cut"},"finish_reason":"length"});
     for reply in [says(""), cut] {
-        let plan = plan("deepseek-v4-flash", 60);
+        let plan = plan(MODEL, 60);
         let (trial, seen) = run(&plan, &NEVER, &mut |_| reply.clone());
         let report = trial.report();
         let end = (report.end, report.exit_code);
@@ -416,7 +426,7 @@ server = Held(("#;
 #[test]
 #[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
 fn opencode_ends_while_it_still_asks_for_a_title() {
-    let plan = plan("deepseek-v4-flash", 60);
+    let plan = plan(MODEL, 60);
     let prompt = plan.prompt(&plan.schedule()[0].task_id).unwrap();
     // Sent in full and passed on, sent in full but too late, and cut off.
     for (late, more) in [(false, 0), (true, 0), (true, 200_000)] {
@@ -446,7 +456,7 @@ fn opencode_ends_while_it_still_asks_for_a_title() {
             relay
         };
         let began = Instant::now();
-        let (trial, seen) = run_with(&plan, &change, &NEVER, &mut |n| {
+        let (trial, seen) = run_with(agent(&plan), &plan, &change, &NEVER, &mut |n| {
             if n == 1 {
                 // OpenCode does not wait for this.
                 sleep(Duration::from_secs(2));
@@ -504,7 +514,7 @@ fn opencode_ends_after_a_reply_without_the_call_it_stopped_for() {
             answered,
         ),
     ] {
-        let plan = plan("deepseek-v4-flash", 60);
+        let plan = plan(MODEL, 60);
         let (trial, seen) = run(&plan, &NEVER, &mut |n| script[n].clone());
         let report = trial.report();
         assert_eq!((report.end, report.answer.as_deref()), end, "{report:?}");
@@ -522,12 +532,12 @@ fn opencode_ends_after_a_reply_without_the_call_it_stopped_for() {
 #[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
 fn opencode_leaves_a_record_of_its_model_tokens_and_calls() {
     use crate::trial::tests::subscriptions::{accepted, next, pause, quota, signed_in, told};
-    let plan = tests::plan("deepseek-v4-flash", |fixture, request| {
+    let plan = tests::plan(MODEL, |fixture, request| {
         tests::portable(fixture);
         let expected = request.expected.clone();
         *request = subscription_request();
         request.config.timeout_seconds = 60;
-        let agent = program(&expected);
+        let agent = program(&expected, MODEL);
         let terms = request.config.subscription.as_mut().unwrap();
         terms.settings_digest = agent.settings_digest().clone();
         terms.harness_build_digest = agent.build_digest().clone();
@@ -553,7 +563,7 @@ fn opencode_leaves_a_record_of_its_model_tokens_and_calls() {
     let scratch = Scratch::new();
     let dir = scratch.0.join("run");
     let (stamp, none) = (setup().stamp, Installation::default());
-    let agent = program(plan.expected());
+    let agent = agent(&plan);
     let limits = room(quota(&plan));
     let runner = Runner::create_installed(&dir, &plan, stamp, agent, none, limits).unwrap();
     let (mut runner, _ledger, broker, _) = signed_in(runner);
@@ -574,7 +584,7 @@ fn opencode_leaves_a_record_of_its_model_tokens_and_calls() {
     assert_eq!(seen[1], seen[2], "OpenCode never hears of a refusal");
     drop(runner);
 
-    let (agent, none) = (program(plan.expected()), Installation::default());
+    let (agent, none) = (self::agent(&plan), Installation::default());
     let runner = Runner::open_installed(&dir, &plan, agent, none).unwrap();
     let receipts = runner.receipts().unwrap();
     assert_eq!(receipts.len(), 1);
@@ -610,4 +620,35 @@ fn opencode_leaves_a_record_of_its_model_tokens_and_calls() {
     assert_eq!(record["observed_controls_digest"], digest);
     let build = provider.observed.harness_build_digest.value();
     assert_eq!(build, Some(&terms.harness_build_digest));
+}
+
+/// Capitals, a dot, a slash and a colon. OpenCode chooses the tools by the name
+/// and has no effort of its own.
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_asks_for_exactly_the_model_and_effort_of_the_plan() {
+    let script = [shell("echo one"), says("ok")];
+    for (name, effort) in [
+        (MODEL, None),
+        (MODEL, Some("low")),
+        ("vendor/GPT-5.1", None),
+        ("vendor/Name_2.1:free", Some("high")),
+    ] {
+        let plan = tests::plan(name, |fixture, request| {
+            tests::portable(fixture);
+            request.config.timeout_seconds = 60;
+            request.expected.effort = effort.map(|level| level.to_owned().try_into().unwrap());
+        });
+        let agent = program(plan.expected(), name);
+        let same = str::to_owned;
+        let (trial, seen) = run_with(agent, &plan, &same, &NEVER, &mut |n| script[n].clone());
+        let report = trial.report();
+        assert_eq!(report.end, End::Collected, "{name}: {report:?}");
+        assert_eq!(seen.len(), 2);
+        for request in &seen {
+            assert_eq!(request["model"], name);
+            let sent = request.get("reasoning_effort").and_then(Value::as_str);
+            assert_eq!(sent, effort);
+        }
+    }
 }

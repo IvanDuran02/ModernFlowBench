@@ -9,7 +9,9 @@ use std::collections::BTreeSet;
 
 #[derive(Serialize)]
 pub(super) struct Policy {
+    /// The provider's own spelling. Two models can have the same label.
     pub model: String,
+    pub label: Id,
     pub effort: Option<Id>,
     pub output: u32,
     pub max_tokens_field: &'static str,
@@ -19,26 +21,29 @@ pub(super) struct Policy {
 }
 
 impl Policy {
-    pub(super) fn new(identity: &Identity, output: Option<u32>) -> Result<Self> {
-        let model = identity
-            .model_id
-            .as_deref()
-            .ok_or(Refusal::Config("model ID"))?;
+    pub(super) fn new(identity: &Identity, model: &str, output: Option<u32>) -> Result<Self> {
+        let label = super::model_id(model)?;
+        if identity.model_id.as_ref() != Some(&label) {
+            return Err(Refusal::Config("model name").into());
+        }
         let output = output.unwrap_or(32_000);
         if output == 0 {
             return Err(Refusal::Config("output tokens").into());
         }
+        // OpenCode ignores capitals as well when it chooses the tools.
+        let family = model.to_ascii_lowercase();
         let mut tools = vec!["read", "glob", "grep", "shell", "opencode_worktree_remove"];
-        if model.contains("gpt-") && !model.contains("oss") && !model.contains("gpt-4") {
+        if family.contains("gpt-") && !family.contains("oss") && !family.contains("gpt-4") {
             tools.push("patch");
         } else {
             tools.extend(["edit", "write"]);
         }
         Ok(Self {
             model: model.into(),
+            label,
             effort: identity.effort.clone(),
             output,
-            max_tokens_field: if model.contains("deepseek") {
+            max_tokens_field: if family.contains("deepseek") {
                 "max_tokens"
             } else {
                 "max_completion_tokens"

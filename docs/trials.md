@@ -202,7 +202,7 @@ The v2 dictionary and privacy rules apply with these changes. Request bodies and
 | Message | Field | Meaning |
 | --- | --- | --- |
 | All | `version` | Integer 3. Either side rejects any other version. |
-| Task | `model` | Required plan model ID. |
+| Task | `model` | Required `model_id` of the plan. It is the [label](opencode.md#model-and-effort) of the model, not the provider's name for it. |
 | Request | `infer.input` | UTF-8 text containing a JSON Chat Completions request. The entire protocol line, including escaping and line feed, fits in 2,097,152 bytes. |
 | Reply | `output.text` | A complete JSON Chat Completions reply as text. The relay emits server-sent events, preserving reasoning, tool calls, usage and `finish_reason`, including `length`. |
 | Answer | `dropped` | Optional and never empty. The beginning of requests that nobody sent, as text, for the marker check only. Bytes that are not UTF-8 are replaced. It does not count for the limit of the answer, but the whole line fits in 2,097,152 bytes. |
@@ -210,9 +210,9 @@ The v2 dictionary and privacy rules apply with these changes. Request bodies and
 
 Tasks, replies and answers still have a 524,288-byte line limit. The output token budget is the supplied model limit, defaulting to 32,000. Tokens do not guarantee a byte length. A provider reply that cannot fit interrupts the trial. A request over 2 MiB is refused before dispatch and counts as a failure, as does a provider `context_length_exceeded` error after dispatch.
 
-The [coordinator](../crates/bench-cli/src/trial/harness/request.rs) requires the exact model, `reasoning_effort` when set, and `max_tokens` for DeepSeek or `max_completion_tokens` otherwise. It accepts only `stream: true` with usage enabled from the program and asks the synthetic provider for a complete reply with `stream: false`. No other top-level fields beyond these controls, `messages` and `tools` are allowed. JSON must have unique keys, safe integers, at most 32 levels of containers and 250,000 values.
+The [coordinator](../crates/bench-cli/src/trial/harness/request.rs) requires the provider's own name for the model, not its label, `reasoning_effort` as in the plan or none if the plan has `null`, and `max_tokens` for DeepSeek or `max_completion_tokens` otherwise. It accepts only `stream: true` with usage enabled from the program and asks the synthetic provider for a complete reply with `stream: false`. No other top-level fields beyond these controls, `messages` and `tools` are allowed. JSON must have unique keys, safe integers, at most 32 levels of containers and 250,000 values.
 
-Messages contain a role and text. An assistant may include `reasoning_content` and function calls with IDs, names and argument strings, with null content allowed for calls. Tool results carry `tool_call_id`. Only function tools with name, description, parameter schema and optional `strict: false` are supported. A tool may be offered as `read`, `glob`, `grep`, `shell`, `opencode_worktree_remove` and either `patch` for GPT-5 style IDs or `edit` and `write` otherwise. A call in the history may have any name of 1 to 64 letters, digits, `_` and `-`, because a model can ask for a tool that does not exist. Tool descriptions, schemas and results are untrusted. The coordinator never executes them.
+Messages contain a role and text. An assistant may include `reasoning_content` and function calls with IDs, names and argument strings, with null content allowed for calls. Tool results carry `tool_call_id`. Only function tools with name, description, parameter schema and optional `strict: false` are supported. A tool may be offered as `read`, `glob`, `grep`, `shell`, `opencode_worktree_remove` and either `patch` or `edit` and `write`, [by the name of the model](opencode.md#model-and-effort). A call in the history may have any name of 1 to 64 letters, digits, `_` and `-`, because a model can ask for a tool that does not exist. Tool descriptions, schemas and results are untrusted. The coordinator never executes them.
 
 ## Approve inference
 

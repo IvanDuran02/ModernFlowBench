@@ -23,7 +23,7 @@ fn asks(most: u64) -> Fake {
 
 fn begin<'p>(fake: &Fake, plan: &'p Locked) -> (Runner<'p>, Scratch, Broker, Subscription) {
     *fake.0.exit.lock().unwrap() = (None, Some(0));
-    let agent = Installed::inspect(Path::new(PROGRAM), plan.expected(), None).unwrap();
+    let agent = Installed::labelled(Path::new(PROGRAM), plan.expected(), None).unwrap();
     signed_in(start_installed(fake, plan, agent, quota(plan)))
 }
 
@@ -223,7 +223,7 @@ fn a_program_that_nobody_checked_after_its_stop_was_not_observed() {
     let plan = pinned(&path);
     let fake = asks(1);
     *fake.0.exit.lock().unwrap() = (None, Some(0));
-    let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+    let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
     let runner = start_installed(&fake, &plan, agent, quota(&plan));
     let (mut runner, _dir, broker, _) = signed_in(runner);
     let change = move || tests::installed::executable(&path, b"another");

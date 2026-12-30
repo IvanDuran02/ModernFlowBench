@@ -857,7 +857,7 @@ fn whatever_is_missing_has_a_name() {
 fn installed_launch_binds_the_program_read_only() {
     let file = "/usr/bin/true";
     let expected = modernflowbench_core::suite::fixture::request().expected;
-    let agent = super::Installed::inspect(Path::new(file), &expected, None).unwrap();
+    let agent = super::Installed::labelled(Path::new(file), &expected, None).unwrap();
     let (_, extra) = Extra::check(
         &modernflowbench_core::suite::fixture::locked(),
         Some(&agent),

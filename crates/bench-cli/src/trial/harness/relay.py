@@ -21,7 +21,7 @@ policy = settings["policy"]
 frame = settings["max_frame"]
 task = json.loads(sys.stdin.buffer.readline(frame + 1))
 session = task["session"]
-if sys.argv[1:] != ["--mfb-v3"] or task["version"] != 3 or task["model"] != policy["model"]:
+if sys.argv[1:] != ["--mfb-v3"] or task["version"] != 3 or task["model"] != policy["label"]:
     raise ValueError("task")
 
 grace = 1  # Seconds for something that comes soon, or never.

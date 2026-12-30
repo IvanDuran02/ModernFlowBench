@@ -138,7 +138,7 @@ mod tests {
     fn a_reported_number_is_known_missing_or_disputed() {
         let program = Path::new("/usr/bin/true");
         let plan = pinned(program);
-        let agent = Installed::inspect(program, plan.expected(), None).unwrap();
+        let agent = Installed::labelled(program, plan.expected(), None).unwrap();
         let read = |text: &str| {
             let (op, units) = ("a".repeat(64).try_into().unwrap(), Measure::known(1));
             let mut call = ProviderCall::unreported(op, CallOutcome::Accepted, units);

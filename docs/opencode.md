@@ -15,7 +15,7 @@ OpenCode runs once per trial as `opencode run --standalone --format json --title
 | Instructions | `AGENTS.md` of the project, otherwise its `CLAUDE.md`. Also those in subfolders and in the home folder | The same files | No. The first requests were identical, except that a linked `AGENTS.md` is named by its target |
 | Project settings, agents, commands, plugins, skills | Off, and refused in an arm | [Loaded](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/config.mdx) | Yes, so nothing is left out silently |
 | Compaction | Off | [On](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/compaction.mdx) | **Yes, in long tasks.** Where a session would be summarized and go on, a trial fails at the limit of the model or of a request ([#102](https://github.com/IvanDuran02/ModernFlowBench/issues/102)) |
-| Tools | `read`, `glob`, `grep`, `shell` and `edit` with `write`, or `patch` for GPT-5 | [Also](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/tools.mdx) web, questions, subagents, skills and MCP | Yes. The sandbox has no network and nobody can answer |
+| Tools | `read`, `glob`, `grep`, `shell` and `edit` with `write`, or `patch` for [GPT-5 and later](#model-and-effort) | [Also](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/tools.mdx) web, questions, subagents, skills and MCP | Yes. The sandbox has no network and nobody can answer |
 | Permissions | These tools may do everything, also outside the project | [Some actions ask first](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/permissions.mdx) | Only where somebody would say no. The sandbox is the limit |
 | Title of the session | Fixed | A second request to the model writes it | No, and it saves a call |
 | Time limits for a reply | Off | After a while OpenCode asks again | No. The trial has its own deadline, and a slow reply is not paid for twice |
@@ -25,6 +25,16 @@ OpenCode runs once per trial as `opencode run --standalone --format json --title
 OpenCode also offers `opencode_worktree_remove` although no rule allows it. In the lab it refused the project, a subfolder and `/tmp`, and left them intact.
 
 An arm with OpenCode settings, agents, commands, plugins or skills is refused before a run exists, with `Config("OpenCode settings or skills in an arm")`. This covers `opencode.json`, `opencode.jsonc`, `.opencode/`, `.claude/skills/`, `.agents/skills/` and, in the home folder, everything of OpenCode except its `AGENTS.md`. Mark such a component as `blocked_host` in the [profile](suite.md) and accept a `portable` comparison, or keep it out of the comparison.
+
+## Model and effort
+
+`Installed::opencode` takes the provider's own name for the model, such as `deepseek-v4.1-flash`. OpenCode gets exactly this name, and a request with any other name is refused. The name may have letters, digits, `.`, `_`, `-`, `/` and `:`. Anything else is refused with `Config("model name")` before a run exists. With a `#`, for example, OpenCode never sent a request.
+
+A plan cannot hold every name, so its `model_id` is a label. `harness::model_id` makes it: lower case, with `-` for `.`, `/` and `:`, up to 64 characters and a letter first. `deepseek-v4.1-flash` becomes `deepseek-v4-1-flash`. Two models can have the same label. The settings digest pins the exact name, and a run does not open with another one. Compare names, never labels.
+
+The name also decides the tools and the field for the token limit, without regard to capitals, as in OpenCode. A name with `gpt-` gets `patch`, unless it has `oss` or `gpt-4`. A name with `deepseek` gets `max_tokens` instead of `max_completion_tokens`.
+
+The effort of the plan is in every request as `reasoning_effort`. If it is `null`, none is set and the provider decides. OpenCode adds no effort of its own then, and a request that has one is refused.
 
 ## Answer and calls
 
@@ -58,4 +68,4 @@ The ordinary tests use a stand-in that prints the events of OpenCode. The lab ne
 cargo test --locked --release -p modernflowbench --lib -- --ignored --test-threads=4 harness::opencode::lab
 ```
 
-Set `BENCH_TEST_OPENCODE` if the program is not `/usr/bin/opencode`. The lab edits with both kinds of tools, runs a failing command and answers. It also covers unknown tools, processes left behind, idle connections, also after the end, a deadline, a cancellation, three signals during an open call, replies that OpenCode cannot use or that stop for a call without having one, and an end while the call for a title is open, late or only half sent. One trial on a subscription plan checks that the stored run has the model, tokens and calls of the script and nothing else ([reported usage](trials.md#reported-usage)).
+Set `BENCH_TEST_OPENCODE` if the program is not `/usr/bin/opencode`. The lab edits with both kinds of tools, runs a failing command and answers. It also covers unknown tools, processes left behind, idle connections, also after the end, a deadline, a cancellation, three signals during an open call, replies that OpenCode cannot use or that stop for a call without having one, and an end while the call for a title is open, late or only half sent. Models with a dot, a slash, a colon and capitals in their name are asked for by exactly this name, with and without an effort. One trial on a subscription plan checks that the stored run has the model, tokens and calls of the script and nothing else ([reported usage](trials.md#reported-usage)).

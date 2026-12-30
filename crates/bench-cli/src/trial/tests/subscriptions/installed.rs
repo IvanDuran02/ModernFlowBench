@@ -81,7 +81,7 @@ fn queued_lines(limit: bool) {
             true => (pinned(program), "low"),
             false => (plan("gpt-5"), "high"),
         };
-        let agent = Installed::inspect(program, plan.expected(), None).unwrap();
+        let agent = Installed::labelled(program, plan.expected(), None).unwrap();
         // What no ordinary socket buffer holds.
         let queued = Arc::new(Mutex::new(String::new()));
         let lines = queued.clone();
@@ -138,7 +138,7 @@ fn an_installed_program_and_its_settings_are_part_of_every_approval() {
     let program = Path::new("/usr/bin/true");
     let plan = pinned(program);
     let fake = Fake::new(|_, _| panic!());
-    let agent = Installed::inspect(program, plan.expected(), None).unwrap();
+    let agent = Installed::labelled(program, plan.expected(), None).unwrap();
     let settings = agent.settings_digest().clone();
     let runner = start_installed(&fake, &plan, agent, quota(&plan));
     let worker = &runner.run.setup().worker_digest;

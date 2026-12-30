@@ -31,6 +31,8 @@ pub const MAX_REPLY: usize = 512 << 10;
 /// A streamed reply repeats several hundred bytes around every few letters.
 pub const MAX_STREAM: usize = 64 << 20;
 const CONNECT: Duration = Duration::from_secs(15);
+/// Whoever says how much time is left may count in whole milliseconds.
+const ROUNDING: Duration = Duration::from_millis(5);
 /// Linux never splits a write of this size to a pipe.
 const ONE_PIECE: usize = 4096;
 /// The start of the line that curl writes at the end.
@@ -87,6 +89,9 @@ pub enum Reason {
     Start,
     /// Nobody waits any more.
     Stopped,
+    /// The deadline passed while the computer slept, and curl may still have
+    /// been connecting.
+    Slept,
     TooLarge,
     /// The reply contains the key.
     Key,
@@ -176,8 +181,10 @@ impl Sender {
         if !whole || !free(&reply.pipe) || !free(&report.pipe) {
             return Sent::Unsent(Reason::Start);
         }
-        // True as soon as curl can have the address.
+        // True as soon as curl can have the address. From then on it connects
+        // until `connects` at most, and only then a request can still start.
         let mut handed = false;
+        let mut connects = Instant::now();
         let mut alive: Option<Alive> = None;
         loop {
             let open = reply.read() | report.read();
@@ -195,6 +202,7 @@ impl Sender {
                 }
                 return self.judge(status, &report.bytes, reply.bytes);
             }
+            let asked = Instant::now();
             let Some(now) = left().filter(|now| !now.reply.is_zero()) else {
                 let running = matches!(curl.0.try_wait(), Ok(None));
                 return match alive {
@@ -207,6 +215,11 @@ impl Sender {
             };
             if now.send.is_zero() {
                 let time = Instant::now();
+                // curl's clock stands still while the computer sleeps. It would
+                // go on connecting and send the request after the deadline.
+                if handed && reply.bytes.is_empty() && time + ROUNDING < connects {
+                    return Sent::Unknown(Reason::Slept);
+                }
                 alive
                     .get_or_insert_with(|| Alive::new(time))
                     .look(time, || answers(curl.0.id()));
@@ -229,6 +242,7 @@ impl Sender {
                     match pipe.write(self.tail(path, now).as_bytes()) {
                         Ok(_) => {
                             handed = true;
+                            connects = asked + now.send.min(CONNECT);
                             config = None;
                         }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {}
@@ -246,7 +260,13 @@ impl Sender {
             if let Some(pipe) = config.as_ref().filter(|_| !head.is_empty()) {
                 wait.push(PollFd::new(pipe, PollFlags::OUT));
             }
-            let tick = if handed && open { 100 } else { 2 };
+            let tick = if !handed || !open {
+                2
+            } else if reply.bytes.is_empty() && asked < connects {
+                10 // After a sleep, stop curl before it gets an answer.
+            } else {
+                100
+            };
             let tick = Duration::from_millis(tick).min(now.reply);
             let _ = poll(&mut wait, Timespec::try_from(tick).ok().as_ref());
         }

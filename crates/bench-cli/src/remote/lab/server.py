@@ -70,6 +70,8 @@ def serve(connection):
         return
     if mode == "silent":
         time.sleep(60)
+    if mode == "hesitates":
+        time.sleep(1)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     name = mode if mode in ("wrong-name", "unknown-issuer") else "good"
     context.load_cert_chain(f"{folder}/{name}.pem", f"{folder}/{name}.key")

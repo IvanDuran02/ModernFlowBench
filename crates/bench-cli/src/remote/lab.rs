@@ -221,6 +221,7 @@ impl<'a> Lab<'a> {
             self.nothing_left();
             self.broken_connections();
             self.deadline();
+            self.sleep();
             self.crash();
             self.killed_coordinator();
             drop(end);
@@ -413,6 +414,26 @@ impl<'a> Lab<'a> {
         let log = self.seen("stream");
         let connections = log.iter().filter(|line| *line == "connection");
         assert_eq!(connections.count(), cases.len());
+    }
+
+    /// The deadline passes in a sleep, while curl waits for the encrypted
+    /// connection. Its own clock would still leave it several seconds.
+    fn sleep(&mut self) {
+        for mode in ["silent", "hesitates"] {
+            let _server = self.serve(mode);
+            let began = Instant::now();
+            let sent = self.sender.send(&chat("{}"), &mut || {
+                let awake = began.elapsed() < Duration::from_millis(500);
+                let left = seconds(if awake { 9 } else { 0 }, 9);
+                (began.elapsed() < Duration::from_secs(8)).then_some(left)
+            });
+            assert_eq!(sent, Sent::Unknown(Reason::Slept), "{mode}");
+            // Time for a request that should not exist.
+            sleep(Duration::from_secs(1));
+            let log = self.seen(mode);
+            assert_eq!(log.iter().filter(|line| *line == "connection").count(), 1);
+            assert!(!log.iter().any(|line| line.starts_with("request")));
+        }
     }
 
     fn crash(&mut self) {

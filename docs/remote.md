@@ -35,6 +35,8 @@ If the time runs out during a model call, a slow model is a loss and a dead conn
 
 A connection without any answer for about 30 seconds ends with an error.
 
+**After a sleep:** curl does not count the time in which the computer sleeps, so it would go on connecting after the deadline and then send the request. If the deadline passes while curl's own time for connecting is not over, and nothing of the reply has come, the coordinator stops curl at once. The result is `Unknown`, because the request may have left before the sleep.
+
 ## The key
 
 A key has 8 to 512 letters, digits or `-._~+/=`. It is kept in memory and goes to curl through the pipe. It is never in an argument, an environment variable or a file.
@@ -49,7 +51,7 @@ This does not protect the key from other programs of the same user that read the
 - `setpriv` from util-linux.
 - A direct connection. It does not work behind a proxy that everything has to go through.
 - The files of curl and setpriv are checked, the libraries they load are not.
-- If the computer sleeps while curl connects, the request can leave after its time is over, because curl does not count the sleep.
+- If the last answer before sending had already arrived when the computer fell asleep, the request can still leave in the moment of waking up.
 - OpenCode asks every client for a name of its own. Ours is `modernflowbench/<version>`. Each attempt gets its own session ID.
 
 ## Evidence
@@ -60,7 +62,7 @@ The [tests](../crates/bench-cli/src/remote/tests.rs) use a script in place of cu
 cargo test --locked -p modernflowbench --lib remote::
 ```
 
-The lab runs the real curl against a fake provider. In its sandbox `opencode.ai` leads to the fake one, and the system trusts a certificate that openssl made for this test. It covers refused, silent and broken connections, a provider that vanishes without a goodbye, replies in pieces before and after the deadline, wrong certificates, redirects, slow, cut-off and too large replies, a crash of curl and a killed coordinator. The server counts what reaches it. Meanwhile the arguments, the environment and the open files of all processes are searched for the key, and all files afterwards.
+The lab runs the real curl against a fake provider. In its sandbox `opencode.ai` leads to the fake one, and the system trusts a certificate that openssl made for this test. It covers refused, silent and broken connections, a provider that vanishes without a goodbye, replies in pieces before and after the deadline, a deadline that passes in a sleep while curl connects, wrong certificates, redirects, slow, cut-off and too large replies, a crash of curl and a killed coordinator. The server counts what reaches it. Meanwhile the arguments, the environment and the open files of all processes are searched for the key, and all files afterwards.
 
 It needs a trusted Linux host with Bubblewrap, unprivileged namespaces, GNU timeout, Python and `/usr/bin/openssl`. The system's certificates have to be in `/etc/ssl/certs/ca-certificates.crt`.
 

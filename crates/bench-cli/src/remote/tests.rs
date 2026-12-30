@@ -17,6 +17,9 @@ const HOUR: Left = Left {
     reply: Duration::from_secs(3600),
 };
 
+/// curl's own time for connecting, unless a test is about that.
+const BRIEF: Duration = Duration::from_millis(100);
+
 /// In two parts, so that no file of this test contains it.
 pub(super) fn planted() -> String {
     ["oc_sk_planted", "0123456789abcdef"].join("_")
@@ -283,8 +286,14 @@ fn remote_stops_when_nobody_waits() {
     let mark = dir.0.join("late");
     let body = json!({"mark":mark,"wait":0.3}).to_string();
     let mut late = || {
-        let send = if mark.exists() { none } else { HOUR.send };
-        Some(Left { send, ..HOUR })
+        if mark.exists() {
+            std::thread::sleep(BRIEF);
+            return Some(Left { send: none, ..HOUR });
+        }
+        Some(Left {
+            send: BRIEF,
+            ..HOUR
+        })
     };
     assert!(matches!(
         sender.send(&chat(&body), &mut late),
@@ -307,10 +316,16 @@ fn past_the_deadline(todo: &Value, deadline: f64, end: f64) -> Sent {
     let mut began = None;
     sender(&script()).send(&chat(&todo.to_string()), &mut || {
         if !mark.exists() {
-            return Some(HOUR);
+            return Some(Left {
+                send: BRIEF,
+                ..HOUR
+            });
         }
-        let waited = began.get_or_insert_with(Instant::now).elapsed();
-        let left = |end| Duration::from_secs_f64(end).checked_sub(waited);
+        let start = *began.get_or_insert_with(|| Instant::now() + BRIEF);
+        let left = |end| {
+            let end = start + Duration::from_secs_f64(end);
+            end.checked_duration_since(Instant::now())
+        };
         if left(end).is_none() {
             // Whatever ends now ends before the last look.
             std::thread::sleep(Duration::from_millis(300));
@@ -320,6 +335,37 @@ fn past_the_deadline(todo: &Value, deadline: f64, end: f64) -> Sent {
             reply: left(end)?,
         })
     })
+}
+
+/// The deadline passes long before curl's own time for connecting ends. Only a
+/// sleep does that, because curl's clock stands still then.
+#[test]
+fn remote_never_connects_after_a_sleep() {
+    let dir = Scratch::new();
+    let slept = |todo: Value, awake: u32| {
+        let mark = dir.0.join(format!("{awake}"));
+        let mut todo = todo;
+        todo["mark"] = json!(mark);
+        let mut asked = 0;
+        let sent = sender(&script()).send(&chat(&todo.to_string()), &mut || {
+            asked += u32::from(mark.exists());
+            let send = if asked > awake {
+                Duration::ZERO
+            } else {
+                HOUR.send
+            };
+            Some(Left { send, ..HOUR })
+        });
+        (sent, asked)
+    };
+    let stopped = Sent::Unknown(Reason::Slept);
+    assert_eq!(slept(json!({"wait":30}), 0), (stopped, 1));
+    // The reply has begun, so the request had already left.
+    let (sent, _) = slept(json!({"early":"{","wait":0.5,"size":3}), 20);
+    assert!(matches!(sent, Sent::Reply { body, .. } if body == b"{xxx"));
+    // Until then it asks more often, to be faster than an answer.
+    let (_, asked) = slept(json!({"wait":2}), 1_000_000);
+    assert!(asked > 40, "{asked}");
 }
 
 #[test]
@@ -374,7 +420,7 @@ fn remote_late_needs_an_answer_after_the_deadline() {
         // It broke, after the proof as well.
         (json!({"port":true,"wait":6.5,"exit":56}), 0.0, 9.0, broken),
         (
-            json!({"port":true,"wait":6.6,"exit":56}),
+            json!({"port":true,"wait":6.7,"exit":56}),
             0.0,
             6.5,
             stopped(),

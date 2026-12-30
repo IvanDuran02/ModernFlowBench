@@ -316,50 +316,84 @@ fn alternate_busy_and_fast_questions_at_the_task_and_cpu_boundaries() {
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
 fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
     let f = units();
-    let limits = ServiceLimits {
+    let tree = f.tree().unwrap();
+    let probe = || Probe::RustFunction("cost".into());
+    let limits = || ServiceLimits {
         cpu_percent: 100,
         tasks: 64,
         timeout_seconds: 3,
         ..LIMITS
     };
-    with_limits(
-        &f.tree().unwrap(),
-        Probe::RustFunction("cost".into()),
-        limits,
-        1,
-        |driver| {
-            let draft = f.propose(request(), driver).unwrap();
-            let id = draft.digest().to_owned();
-            let plan = draft.lock(&id).unwrap();
-            let run = Run::new(&plan, setup()).unwrap();
-            let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
-            let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
-            // Cargo and the test harness need more tasks than the standalone probe.
-            for (i, (input, threads, reason)) in [(10, 56, "requirement"), (0, 51, "regression")]
-                .into_iter()
-                .enumerate()
-            {
-                let body = format!(
-                    r#"
-                    if n != {input} {{ return {REFERENCE} }}
-                    for _ in 0..{threads} {{
-                        std::thread::spawn(|| loop {{ std::hint::spin_loop() }});
-                    }}
-                    loop {{ std::thread::park() }}
-                "#
-                );
-                let mut files = start.files().clone();
-                files.insert(LIB.into(), File::new(false, library(&body).as_bytes()));
-                let trial = run
-                    .record(&plan, report(i), Some(&Tree::new(files).unwrap()))
-                    .unwrap();
-                let grade = grader.grade(&trial).unwrap().unwrap();
-                let outcome = &grade.record()["outcome"];
-                assert_eq!(outcome["reason"], reason);
-                assert_eq!(outcome["status"], "fail");
-            }
-        },
-    );
+    let edit = |tree: &Tree, input: usize, threads: usize, end: &str| {
+        let body = format!(
+            r#"
+            if n != {input} {{ return {REFERENCE} }}
+            for _ in 0..{threads} {{
+                std::thread::spawn(|| loop {{ std::hint::spin_loop() }});
+            }}
+            {end}
+        "#
+        );
+        let mut files = tree.files().clone();
+        files.insert(LIB.into(), File::new(false, library(&body).as_bytes()));
+        Tree::new(files).unwrap()
+    };
+    // An early crash gets the same grade as a hang. Only the time tells them
+    // apart.
+    let hang = "loop { std::thread::park() }";
+    let reaches = |driver: &mut Project<'_>, input, threads, queries: &[Query<'_>], seconds| {
+        for (end, late) in [(hang, true), ("std::process::exit(1)", false)] {
+            let tree = edit(&tree, input, threads, end);
+            let started = std::time::Instant::now();
+            let seen = driver.observe(&tree, queries, 0);
+            let elapsed = started.elapsed();
+            println!("{end}: {elapsed:?} of {seconds} s");
+            let none = queries.iter().map(|q| (q.check_id.into(), None));
+            assert_eq!(seen, Observation::Answers(none.collect()));
+            let reached = elapsed >= std::time::Duration::from_secs(seconds);
+            assert_eq!(reached, late, "{end} after {elapsed:?} of {seconds} s");
+        }
+    };
+    with_limits(&tree, probe(), limits(), 1, |driver| {
+        let draft = f.propose(request(), driver).unwrap();
+        let id = draft.digest().to_owned();
+        let plan = draft.lock(&id).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
+        let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+        // Cargo and the test harness need more tasks than the standalone probe.
+        for (i, (input, threads, reason)) in [(10, 56, "requirement"), (0, 51, "regression")]
+            .into_iter()
+            .enumerate()
+        {
+            let tree = edit(start, input, threads, hang);
+            let trial = run.record(&plan, report(i), Some(&tree)).unwrap();
+            let grade = grader.grade(&trial).unwrap().unwrap();
+            let outcome = &grade.record()["outcome"];
+            assert_eq!(outcome["reason"], reason);
+            assert_eq!(outcome["status"], "fail");
+        }
+        let check_id = PROJECT_TESTS;
+        reaches(
+            driver,
+            0,
+            51,
+            &[Query {
+                check_id,
+                input: "",
+            }],
+            3,
+        );
+    });
+    // Without the named tests, and with enough questions of one second to
+    // stand out from the build.
+    open_project(&tree, probe(), None, limits(), 1, |driver| {
+        let queries = ["a", "b", "c", "d"].map(|check_id| Query {
+            check_id,
+            input: "10",
+        });
+        reaches(&mut driver.unwrap(), 10, 56, &queries, 4);
+    });
 }
 
 fn stamp() -> Stamp {

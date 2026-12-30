@@ -2,6 +2,7 @@ use super::*;
 use crate::broker::tests::Scratch;
 use modernflowbench_core::suite::{
     Locked,
+    authored::Authored,
     fixture::{Fixture, Parcel, locked, request, subscription_plan},
 };
 use serde_json::{Value, json};
@@ -674,4 +675,85 @@ fn an_environment_can_pin_many_tools() {
     let id = save_environment(&state.0, &environment).unwrap();
     let again = super::environment(&state.0, &id).unwrap();
     assert_eq!(again.prepared, environment.prepared);
+}
+
+fn authored() -> Authored {
+    let example = include_bytes!("../../../bench-core/src/suite/authored.example.json");
+    Authored::read(example).unwrap()
+}
+
+fn set() -> Namespace {
+    "0123456789abcdef".repeat(2).try_into().unwrap()
+}
+
+#[test]
+fn cases_come_back_as_written_and_stay_bound_to_their_environment() {
+    let (state, environment) = prepared();
+    let dir = state.0.as_path();
+    let save = |file: &Authored| cases::save(dir, &set(), ENVIRONMENT, file);
+    assert_eq!(save(&authored()), Err(Error::Unknown));
+    environment::save(dir, ENVIRONMENT, &environment).unwrap();
+    save(&authored()).unwrap();
+    let path = dir.join(format!("stage_cases_{}.json", &*set()));
+    let entry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let example: Value = serde_json::from_str(include_str!("cases.example.json")).unwrap();
+    assert_eq!(entry, example);
+    let again = super::cases(dir, &set()).unwrap();
+    assert_eq!(again.environment_id, ENVIRONMENT);
+    assert_eq!(again.authored.document(), authored().document());
+    assert_eq!(save(&authored()), Err(Error::Storage));
+    let first = save_cases(dir, ENVIRONMENT, &authored()).unwrap();
+    assert_ne!(first, save_cases(dir, ENVIRONMENT, &authored()).unwrap());
+    assert!(super::cases(dir, &first).is_ok());
+
+    // What nobody can read must not become a candidate.
+    let mut broken = authored().document().clone();
+    broken["cases"][1]["prompt"] = json!(1);
+    let broken = Authored::parse(broken).unwrap();
+    let refused = save_cases(dir, ENVIRONMENT, &broken).err();
+    assert_eq!(refused, Some(Error::Damaged));
+
+    let reopen = |change: &dyn Fn(&mut Value)| {
+        let mut entry = example.clone();
+        change(&mut entry["record"]);
+        entry["digest"] = json!(digest(&entry["record"]));
+        fs::write(&path, entry.to_string()).unwrap();
+        super::cases(dir, &set()).err()
+    };
+    assert_eq!(reopen(&|_| ()), None);
+    let other = |id: &str| id.replace('0', "1");
+    for (change, expected) in [
+        (
+            &|r: &mut Value| r["id"] = json!(other(r["id"].as_str().unwrap())),
+            Error::Damaged,
+        ),
+        (
+            &|r| r["environment_id"] = json!(other(ENVIRONMENT)),
+            Error::Unknown,
+        ),
+        (
+            &|r| r["cases"]["cases"][0]["prompt"] = json!(1),
+            Error::Damaged,
+        ),
+        (&|r| r["cases"]["format"] = json!("other"), Error::Damaged),
+        (&|r| r["validated"] = json!(true), Error::Damaged),
+        (&|r| r["format"] = json!("cases-stage-2"), Error::Version),
+    ] as [(&dyn Fn(&mut Value), Error); 6]
+    {
+        assert_eq!(reopen(change), Some(expected));
+    }
+}
+
+#[test]
+fn cases_can_be_larger_than_any_other_record() {
+    let (state, environment) = prepared();
+    let dir = state.0.as_path();
+    environment::save(dir, ENVIRONMENT, &environment).unwrap();
+    let mut large = authored().document().clone();
+    // More than the most that is read of a record in another format.
+    large["cases"][0]["partial"]["src/lib.rs"]["data"] = json!("x".repeat(MOST));
+    let file = Authored::parse(large.clone()).unwrap();
+    let saved = save_cases(dir, ENVIRONMENT, &file).unwrap();
+    let again = super::cases(dir, &saved).unwrap();
+    assert!(again.authored.document() == &large);
 }

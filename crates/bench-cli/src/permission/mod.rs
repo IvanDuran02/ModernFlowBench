@@ -340,6 +340,17 @@ fn visible(text: &str, columns: u16) -> String {
     shown
 }
 
+/// One line of text from a file, without anything that could change how the
+/// terminal shows it.
+#[must_use]
+pub fn line(text: &str, most: usize) -> String {
+    let mut short: String = text.chars().take(most).collect();
+    if short.len() < text.len() {
+        short.push('…');
+    }
+    visible(&short.replace('\n', " "), u16::MAX)
+}
+
 /// Takes no place, or looks like a space without being one. Mostly the
 /// characters that Unicode allows a program to ignore.
 fn hides(c: char) -> bool {

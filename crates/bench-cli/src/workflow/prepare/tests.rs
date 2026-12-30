@@ -454,3 +454,19 @@ fn a_name_from_the_project_cannot_change_the_screen() {
         assert_eq!(shown(name), expected);
     }
 }
+
+#[test]
+fn a_failed_build_names_only_options_that_can_help() {
+    use prepare::Error;
+    let options = |error: &Error| {
+        let (code, reason, text) = failed(error);
+        assert_eq!((code, reason), (2, "config"), "{text}");
+        ["--memory-mib", "--timeout-seconds"].map(|option| text.contains(option))
+    };
+    // The compiler can remove a file that filled the scratch space, so the
+    // build looks like any other that fails.
+    assert_eq!(options(&Error::Build), [true, false]);
+    assert_eq!(options(&Error::Limit("memory")), [true, false]);
+    assert_eq!(options(&Error::Limit("tasks")), [false, false]);
+    assert_eq!(options(&Error::Sandbox), [true, true]);
+}

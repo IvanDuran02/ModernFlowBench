@@ -40,7 +40,14 @@ pub(crate) struct DirectoryLock {
 impl DirectoryLock {
     /// Fails with `WouldBlock` while someone else has locked this folder.
     pub(crate) fn new(handle: File) -> io::Result<Self> {
-        flock(&handle, FlockOperation::NonBlockingLockExclusive)?;
+        Self::take(handle, FlockOperation::NonBlockingLockExclusive)
+    }
+    /// Several owners can share a folder. Nobody can lock it alone meanwhile.
+    pub(crate) fn shared(handle: File) -> io::Result<Self> {
+        Self::take(handle, FlockOperation::NonBlockingLockShared)
+    }
+    fn take(handle: File, operation: FlockOperation) -> io::Result<Self> {
+        flock(&handle, operation)?;
         let owner = std::process::id();
         Ok(Self { handle, owner })
     }

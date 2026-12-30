@@ -1,5 +1,6 @@
 //! Hostile workers in the real sandbox. None of them uses the network or any
 //! account. Ordinary tests here never start a sandbox.
+mod neutral;
 mod prepared;
 use super::{
     tests::{Account, Fake, check_end_with_detail, demand, hasty, never, setup},
@@ -228,6 +229,7 @@ answer({
     "adapter": errno(lambda: open("/adapter", "a")),
     "keys": errno(lambda: syscall(250, 0, -4, 0)),
     "key names": errno(lambda: open("/proc/keys")),
+    "boot options": errno(lambda: open("/proc/cmdline")),
     "namespace": errno(lambda: syscall(272, 0x10000000)) is not None,
     "device": errno(lambda: open("/dev/new", "w")),
     "null": errno(lambda: open("/dev/null", "w").write("text")),
@@ -271,6 +273,7 @@ answer({
         "slash": "Read-only file system",
         "keys": denied,
         "key names": "Permission denied",
+        "boot options": "Permission denied",
         "namespace": true,
         "device": "Read-only file system",
         "null": null,
@@ -513,7 +516,7 @@ fn installed_program_endings_reach_the_coordinator() {
         let scratch = Scratch::new();
         let path = scratch.0.join("program");
         executable(&path, bytes);
-        let program = Installed::inspect(&path, plan.expected(), None).unwrap();
+        let program = Installed::labelled(&path, plan.expected(), None).unwrap();
         let mut runner = Runner::create_installed(
             &scratch.0.join("run"),
             &plan,
@@ -600,7 +603,7 @@ fn installed_program_ends_like_a_script_during_a_call() {
             Some(program) => {
                 let path = scratch.0.join("program");
                 executable(&path, program.as_bytes());
-                let program = Installed::inspect(&path, plan.expected(), None).unwrap();
+                let program = Installed::labelled(&path, plan.expected(), None).unwrap();
                 let none = Installation::default();
                 Runner::create_installed(&dir, &plan, stamp, program, none, limits)
             }
@@ -684,7 +687,7 @@ fn a_provider_limit_ends_an_installed_program_like_a_script() {
         let program = ending(state, end, patience).replace(r#"content="text""#, content);
         executable(&path, program.as_bytes());
         let plan = pinned(&path);
-        let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+        let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
         let (dir, stamp) = (scratch.0.join("run"), setup().stamp);
         let none = Installation::default();
         let runner =

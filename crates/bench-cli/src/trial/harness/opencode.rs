@@ -20,10 +20,14 @@ const BUILD: &str = "cff1806e924875ca92d97f15c9c50d3a61c85a8d7d5a6a5f1d5ab3e82cc
 const SEARCH: &str = "/usr/bin/rg";
 
 impl Installed {
-    /// The tested OpenCode build. Supply the model's known output limit or
-    /// None for the 32,000 fallback.
-    pub fn opencode(path: &Path, identity: &Identity, output: Option<u32>) -> Result<Self> {
-        let policy = Policy::new(identity, output)?;
+    /// The tested OpenCode build, with the model as in [`Self::inspect`].
+    pub fn opencode(
+        path: &Path,
+        identity: &Identity,
+        model: &str,
+        output: Option<u32>,
+    ) -> Result<Self> {
+        let policy = Policy::new(identity, model, output)?;
         let tools = tools(path)?;
         if *tools.pins()[AGENT].sha256 != *BUILD {
             return Err(Error::Sandbox("needs OpenCode 2.6.7 for Linux x86-64"));

@@ -47,7 +47,7 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 
 ### Tools of a prepared project
 
-A plan with a [prepared project](suite.md#use-a-prepared-project) names every tool of the approved build with its digest. Pass the installation, for example from `rust::library`, to `Runner::create_installed` or `Runner::open_installed`. It must lead to exactly the files in the record. Workers find those below `/tools` at the same place, read-only and alike in every arm. Tools in `/usr` are checked too, but a worker already has them. A project whose tools are all in `/usr` needs no mount and keeps the sandbox digest of an ordinary run.
+A plan with a [prepared project](suite.md#use-a-prepared-project) names every tool of the approved build with its digest. Pass the installation, for example from `rust::library`, to `Runner::create_installed` or `Runner::open_installed`. It must lead to the files in the record. Others are ignored. Workers find those below `/tools` at the same place, read-only and alike in every arm. Tools in `/usr` are checked too, but a worker already has them. A project whose tools are all in `/usr` needs no mount and keeps the sandbox digest of an ordinary run.
 
 If Cargo is among them, `cargo test`, `cargo clippy` and `cargo fmt` work without further settings:
 
@@ -58,20 +58,42 @@ If Cargo is among them, `cargo test`, `cargo clippy` and `cargo fmt` work withou
 | `CARGO_NET_OFFLINE` | `true` | A dependency that is not in the lock fails at once with the name of the package. |
 | `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` | The compiler of the approved recipe | `/usr/bin/cc` can lead through `/etc`, which no sandbox has. |
 
-A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. Workers get [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`, even if this computer or the project has them. Projects with registry packages are refused for now, because no worker gets the archives yet. A [pooled run](admission.md) cannot supply tools either, so a plan that needs them gives `Tools`.
+A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. Workers get [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`, even if this computer or the project has them. Projects with registry packages are refused for now, because no worker gets the archives yet. A [pooled run](admission.md) takes no installation, so a plan that needs tools from outside `/usr` gives `Tools` unless their [copy](#copies-of-tools) is complete.
 
 The coordinator checks the tools four times:
 
 | When | Check | If a tool is not the approved one |
 | --- | --- | --- |
-| Creating or opening a run | All files are hashed. A kept copy in another folder is fine. | `Tools` names it. There is no run, or it stays as it was. |
+| Creating or opening a run | All files are hashed, those outside `/usr` in their [copy](#copies-of-tools). A lost attempt is [recorded first](#how-a-trial-ends). | `Tools` names it. There is no run, or no new trial. |
 | Before preparing a sandbox | Device, inode, length and change time. Only a file with a difference is hashed again. The same bytes are still the approved tool, for example after a repeated installation. | `Tools` names it. The place stays free. |
 | Right before the launch | Device, inode, length and change time only. | `not_started`, and the detail names the tool. The place stays free. This holds even for the same bytes, because the open sandbox may have another file. |
 | After stopping the worker | Device, inode, length and change time only. | `interrupted` in every arm, even for the same bytes, because nobody knows what the worker saw in between. A provider limit then permits no repeat. |
 
-The checks hash hundreds of megabytes once per run and read only metadata after that. They assume a trusted installation. Update a toolchain between runs, or keep a copy of the old one until the run is closed.
+The checks hash hundreds of megabytes once per run and read only metadata after that. They assume a trusted installation. An update of tools in `/usr` stops the run until their approved version is back.
 
-The worker can see the host path of each mounted tool in `/proc/self/mountinfo`. A toolchain in a home folder [reveals the login name](https://github.com/IvanDuran02/ModernFlowBench/issues/140) this way. See the advice for [installed programs](#private-executable-protocol-v3).
+### Copies of tools
+
+A worker can read in `/proc/self/mountinfo` where each of its files comes from. A toolchain or program is often in a home folder, so its path would tell an agent the login name of the user. The coordinator therefore copies everything outside `/usr` to `/var/tmp/modernflowbench-1/` and mounts it from there. This holds for the tools of a prepared project and for an [installed program](#private-executable-protocol-v3), in every arm. If another user of the computer has this folder, the number is the next one up to 64.
+
+| Rule | Details |
+| --- | --- |
+| Private | Only the user can open the folder. It is refused if it is a link or open to others. Copies are read-only even for the user. |
+| Complete | Each list of files has one folder, named by its digest. The files are hashed while they are copied to a temporary folder and once more after they were moved into place. Runs that start at once share one copy. |
+| Checked | Creating or opening a run hashes the whole copy. A missing or damaged file is made again from the installation, for example after `systemd-tmpfiles` deleted it. That service removes files in `/var/tmp` after 30 days by default, but leaves a folder alone while a run has it open. |
+| Never replaced by other bytes | An update of the toolchain does not affect a run with a complete copy. If a file is lost as well, opening gives `Tools` with its place. Install the old version, or prepare the project again and start a new run. |
+| Bounded | All copies together take at most 2 GiB, enough for three Rust toolchains, and 2 GiB of the disk stay free. The ones unused for longest go first, but never one that an open run uses. The toolchain and the installed program of one run have to fit together. If that is not enough, nothing is created or deleted, and `Space` says how many bytes are missing. |
+
+A new copy of a Rust toolchain took 1.1 seconds on [the measured host](prepare.md#what-the-lab-measured), and checking it again 0.3 seconds. It has 98 files with 646 MB.
+
+### What a worker learns about the computer
+
+The [lab](#reproduce) installs a toolchain and a program below an invented login name. Then scripts and installed programs search everything that they can read outside `/usr`, in every arm. They find neither that name nor the login name, home folder, computer name or machine ID of the real user. They also find no name or serial number of its input devices, USB devices and disks, because a device such as "Ann's Mouse" often names its owner.
+
+At the top of `/proc`, a worker can only read [a short list](../crates/bench-cli/src/trial/sandbox.rs) of files and folders that builds and tests use, such as `cpuinfo`, `meminfo` and `sys`. Every other file is unreadable and every other folder is empty, whichever drivers a computer has. The same holds for `/proc/sys` and its folders `fs` and `kernel`, where somebody can choose paths such as the one for memory dumps. For example, `asound` shows the name of the computer, `bus` those of input devices, and with ZFS `spl` shows data sets, which often have the login name. Something that a driver adds during a trial stays visible until that trial ends. A worker also cannot read the log of the kernel or watch other programs with `perf`, even on computers that let every user do that.
+
+The number of the user stays visible in the options of mounts, for example `uid=1000`. So do the NIS domain of a computer that has one, the name of its kernel, which somebody who builds one can choose, and the label of the file system with `/usr`. The lab does not search the installed program itself, which can contain the path where somebody built it.
+
+**The name of the disk stays visible.** Bubblewrap shows where `/usr` and the copies are stored, for example `/dev/mapper/ann--laptop-root`. `trial::disks` returns these names. [Before a run with a real provider](https://github.com/IvanDuran02/ModernFlowBench/issues/145) the user has to see and approve them, because an agent can send them.
 
 ## How a trial ends
 
@@ -101,7 +123,7 @@ A line counts only once all of it is in the socket. A worker whose answer is lar
 
 If the sandbox stopped at or after the deadline, the coordinator cannot prove when a queued message arrived. A conclusive line then gives `interrupted` with no repeat. A long absence or uncertain memory status also prevents grading a queued answer. If the deadline already passed **while waiting for a reply or writing it to a worker that does not read**, the [runner can miss a finished answer](https://github.com/IvanDuran02/ModernFlowBench/issues/108) and report a timeout instead. An exit first seen at shutdown cannot establish that an answer arrived in time.
 
-**After a crash,** `Runner::open` first stops whatever is left of the last attempt. On a subscription run, asking for a turn after a runner error also recovers an unfinished attempt. Then it records it as `interrupted` or `not_started` and continues with the next free place. If the service manager cannot say whether everything has stopped, opening fails and nothing is recorded. A sandbox also ends on its own about one minute after the deadline, even if nobody comes back. If the coordinator is lost while a sandbox still starts, its worker finds nobody at the other end and does not run.
+**After a crash,** `Runner::open` first stops whatever is left of the last attempt and records it as `interrupted` or `not_started`. Only then it checks the tools and the installed program. If one of them changed, opening fails, but nothing is left open, so the finished trials can be graded and then reported. In a prepared project, grading needs the approved tools as well. Otherwise the run continues with the next free place. On a subscription run, asking for a turn after a runner error also recovers an unfinished attempt. If the service manager cannot say whether everything has stopped, opening fails and nothing is recorded. A sandbox also ends on its own about one minute after the deadline, even if nobody comes back. If the coordinator is lost while a sandbox still starts, its worker finds nobody at the other end and does not run.
 
 ## Time and pauses
 
@@ -168,11 +190,9 @@ Everything from the worker is untrusted, and so is every file that it leaves. Al
 
 [Schema](../crates/bench-cli/src/trial/fixtures/executable-v3.schema.json) · [Example with four possible endings](../crates/bench-cli/src/trial/fixtures/installed.jsonl) · [Negative cases](../crates/bench-cli/src/trial/wire.rs) · [Stand-in](../crates/bench-cli/src/trial/fixtures/standin.py)
 
-OpenCode has [its own page](opencode.md). For any other program that takes the relay's address, use `Installed::inspect` on a trusted executable before each `Runner::create_installed` or `Runner::open_installed`. The program and Python together may be up to 2 GiB. Inspection hashes the program without keeping a copy and refuses even a grader marker prefix. The launch binds it read-only at `/tools/agent`. The kernel can share its file pages. Only the small relay is copied per trial. Neither the host path nor the installed file goes in the journal. Keep the installation available to resume.
+OpenCode has [its own page](opencode.md). For any other program that takes the relay's address, use `Installed::inspect` on a trusted executable before each `Runner::create_installed` or `Runner::open_installed`. The program and Python together may be up to 2 GiB. Inspection hashes the program and refuses even a grader marker prefix. The launch binds it read-only at `/tools/agent`, from a [copy](#copies-of-tools) unless it is in `/usr`. The kernel can share its file pages. Only the small relay is copied per trial. Neither the host path nor the installed file goes in the journal. Keep the installation available to resume.
 
-Use an installation path without private information, such as a system package under `/usr/bin`. The worker can see the source path of a bind mount in `/proc/self/mountinfo` and could include it in a model request or its answer.
-
-The controller checks device, inode, byte length and change time before launch and after stopping. A change detected before launch leaves the turn free. A change during a trial invalidates its result. This assumes a trusted installation and does not defend against a hostile host. The worker digest is the SHA-256 of the installed program. The settings digest binds the installed files, relay, model, effort, tools, output limit in tokens, disabled header and chunk timeouts and both line limits. It enters the sandbox digest and the approval scope. Opening with changed settings or the other protocol fails. Existing scripts and stored runs keep v2 unchanged. There is no automatic conversion.
+The controller checks device, inode, byte length and change time of the mounted file before launch and after stopping. An update of the installation does not affect an open run. A change detected before launch leaves the turn free. A change during a trial invalidates its result. This assumes a trusted installation and does not defend against a hostile host. The worker digest is the SHA-256 of the installed program. The settings digest binds the installed files, relay, model, effort, tools, output limit in tokens, disabled header and chunk timeouts and both line limits. It enters the sandbox digest and the approval scope. Opening with changed settings or the other protocol fails. Existing scripts and stored runs keep v2 unchanged. There is no automatic conversion.
 
 The [relay](../crates/bench-cli/src/trial/harness/relay.py) starts as `/adapter --mfb-v3`. It gives the program a loopback URL and JSON settings as arguments and writes the prompt to standard input. The stand-in posts one request at a time to `/v1/chat/completions` and writes the answer to standard output. Only the coordinator may dispatch. No HTTP headers, destination or authority cross this interface. The coordinator owns the deadline and cancellation.
 
@@ -202,7 +222,7 @@ The v2 dictionary and privacy rules apply with these changes. Request bodies and
 | Message | Field | Meaning |
 | --- | --- | --- |
 | All | `version` | Integer 3. Either side rejects any other version. |
-| Task | `model` | Required plan model ID. |
+| Task | `model` | Required `model_id` of the plan. It is the [label](opencode.md#model-and-effort) of the model, not the provider's name for it. |
 | Request | `infer.input` | UTF-8 text containing a JSON Chat Completions request. The entire protocol line, including escaping and line feed, fits in 2,097,152 bytes. |
 | Reply | `output.text` | A complete JSON Chat Completions reply as text. The relay emits server-sent events, preserving reasoning, tool calls, usage and `finish_reason`, including `length`. |
 | Answer | `dropped` | Optional and never empty. The beginning of requests that nobody sent, as text, for the marker check only. Bytes that are not UTF-8 are replaced. It does not count for the limit of the answer, but the whole line fits in 2,097,152 bytes. |
@@ -210,9 +230,9 @@ The v2 dictionary and privacy rules apply with these changes. Request bodies and
 
 Tasks, replies and answers still have a 524,288-byte line limit. The output token budget is the supplied model limit, defaulting to 32,000. Tokens do not guarantee a byte length. A provider reply that cannot fit interrupts the trial. A request over 2 MiB is refused before dispatch and counts as a failure, as does a provider `context_length_exceeded` error after dispatch.
 
-The [coordinator](../crates/bench-cli/src/trial/harness/request.rs) requires the exact model, `reasoning_effort` when set, and `max_tokens` for DeepSeek or `max_completion_tokens` otherwise. It accepts only `stream: true` with usage enabled from the program and asks the synthetic provider for a complete reply with `stream: false`. No other top-level fields beyond these controls, `messages` and `tools` are allowed. JSON must have unique keys, safe integers, at most 32 levels of containers and 250,000 values.
+The [coordinator](../crates/bench-cli/src/trial/harness/request.rs) requires the provider's own name for the model, not its label, `reasoning_effort` as in the plan or none if the plan has `null`, and `max_tokens` for DeepSeek or `max_completion_tokens` otherwise. It accepts only `stream: true` with usage enabled from the program and asks the synthetic provider for a complete reply with `stream: false`. No other top-level fields beyond these controls, `messages` and `tools` are allowed. JSON must have unique keys, safe integers, at most 32 levels of containers and 250,000 values.
 
-Messages contain a role and text. An assistant may include `reasoning_content` and function calls with IDs, names and argument strings, with null content allowed for calls. Tool results carry `tool_call_id`. Only function tools with name, description, parameter schema and optional `strict: false` are supported. A tool may be offered as `read`, `glob`, `grep`, `shell`, `opencode_worktree_remove` and either `patch` for GPT-5 style IDs or `edit` and `write` otherwise. A call in the history may have any name of 1 to 64 letters, digits, `_` and `-`, because a model can ask for a tool that does not exist. Tool descriptions, schemas and results are untrusted. The coordinator never executes them.
+Messages contain a role and text. An assistant may include `reasoning_content` and function calls with IDs, names and argument strings, with null content allowed for calls. Tool results carry `tool_call_id`. Only function tools with name, description, parameter schema and optional `strict: false` are supported. A tool may be offered as `read`, `glob`, `grep`, `shell`, `opencode_worktree_remove` and either `patch` or `edit` and `write`, [by the name of the model](opencode.md#model-and-effort). A call in the history may have any name of 1 to 64 letters, digits, `_` and `-`, because a model can ask for a tool that does not exist. Tool descriptions, schemas and results are untrusted. The coordinator never executes them.
 
 ## Approve inference
 
@@ -233,11 +253,13 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 | `Refused` | See the [reasons of the planner](suite.md#when-something-is-refused). `Limit("worker")` means an empty worker file or one above 16 MiB. `Leak("worker")` means that this file contains a grader marker. A run that was made with such a file can still be read, but it starts nothing. `Config("limits")` means a limit below 1, a size that is not a multiple of the memory page of this computer (usually 4,096 bytes), too little memory, or an invalid inference budget. After the files of the largest arm, 32 MiB and the size of the worker have to be left. `Mismatch` means another plan, or a journal or records that do not belong to this run. |
 | `Storage` | The path is relative or contains `..`. Use an absolute one. Or the folder or journal is missing, damaged, moved, linked or open to other users, or the disk is full. Put the folder back where it was, or restore a complete copy. |
 | `Exists` | There is something at this path. Open it if it is a run, or choose another path. |
-| `Version` | Another build started this run, with another journal or sandbox. Finish it with that build, or start a new run. |
+| `Version` | Another build started this run, with another journal or sandbox, or the installed program or Python changed. Finish it with that build and those versions, or start a new run. |
 | `Busy` | Another process has this run open. |
 | `Space` | Free at least 128 MiB where the run is stored. |
 | `Sandbox` | This computer cannot start a sandbox, so this place is still free. A text with `needs` names what is [missing](#requirements). `needs a user session` means that the service manager of the user does not answer. Log in as that user, or run `loginctl enable-linger`. `did not start` can mean that user namespaces are forbidden, or that the memory limit is too low. If opening a run gives this, the last attempt has no result yet. It gets one as soon as opening works again. |
-| `Tools` | The named tool is missing, has other bytes than in the approved preparation, or was not part of it. No worker started. Supply the toolchain of the preparation, or prepare the project again and start a new run. |
+| `Tools` with a place, such as `/tools/bin/cargo` | This tool is missing, has other bytes than in the approved preparation, or was not part of it. No worker started. Install the old version, or prepare the project again and start a new run. For `/tools/agent`, install the old version of the program. |
+| `Tools` with `Space` | So many bytes are missing on the disk with `/var/tmp` for a [copy of the tools](#copies-of-tools). Nothing was created or deleted. Free that much space. |
+| `Tools` with a text about copies | The [folder](#copies-of-tools) in `/var/tmp` is a link or open to other users, its disk permits no programs (`noexec`), open runs, including this one, need all 2 GiB, or another run has worked on the copies for a minute. Close other runs, or delete the folder while no run is open. A toolchain in `/usr` needs no copy. |
 | `Stuck` | Look at the named service with `systemctl --user status`. End it, then open the run again. |
 | `Provider` | No worker started. Show the plan or window stop message. The remaining places stay open. |
 | `Cancelled` | The user cancelled before lease issue. The turn stays open. |
@@ -247,16 +269,16 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 
 ## Private formats
 
-**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. The private subscription formats `run-setup-3`, `trial-3` and run journal v3 stay open for corrections until the OpenCode integration in M3.4c merges. Earlier records keep their original bytes and digests.
+**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3`, `trial-3` and versions 3 and 4 of the run journal, since a trial with OpenCode records its model, tokens and calls. Earlier records keep their original bytes and digests.
 
-The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting.
+The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting. In the third the [provider's own numbers](#reported-usage) count.
 
 | Format | Field | Meaning and units |
 | --- | --- | --- |
 | `run-setup-2` | `plan_digest` | The confirmed plan. |
 | | `setup.stamp` | `namespace` is random and names the run. `created_ms` is its start in Unix milliseconds. |
 | | `setup.worker_digest` | The bytes of the worker. |
-| | `setup.sandbox_digest` | How the sandbox is set up, without the limits. With tools of a prepared project below `/tools` it also covers their places and digests and the [variables](#tools-of-a-prepared-project). Of the programs in `/usr` it covers only those pinned for an installed worker. |
+| | `setup.sandbox_digest` | How the sandbox is set up, without the limits. With tools of a prepared project below `/tools` it also covers their places and digests and the [variables](#tools-of-a-prepared-project), but not where they are stored. Of the programs in `/usr` it covers only those pinned for an installed worker. |
 | | `setup.limits` | `memory_bytes` for everything together. `project_bytes` and `home_bytes`, which a worker can add to the files of its arm. `scratch_bytes` for `/tmp`, and again for `/dev/shm`. `cpu_percent`, where 100 is one processor. `tasks`, a count of processes and threads. All sizes are multiples of the memory page. |
 | | `setup.limits.inference` | `null` disables inference. Otherwise `requests` allows 1 to 10,000 calls per trial. `units` is the total subscription allowance per trial. Each call needs at least `units_per_request` remaining, from 1 to `units`. |
 | `trial-2` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |
@@ -294,12 +316,30 @@ A measurement has a `value` and a `reason`. Exactly one is null. A missing value
 | `gap_ms` | Milliseconds from the end of the first attempt to handoff of its repeat on Linux `CLOCK_BOOTTIME`. Use `missing` across a reboot or when the clock readings are unavailable and `not_applicable` on the first attempt. |
 | `allowance_wait_ms` | Milliseconds spent waiting for the broker's provider pause during this attempt, already inside `duration_ms`. Use `missing` for lost timing and `not_applicable` before launch. |
 | `provider_limit` | `rate` or `allowance` only if the coordinator saw that limit end the attempt. Requires `exit_code` null and `oom_kills` zero. Otherwise null, including a timeout after a completed wait. |
-| `observed` | Separate measurements of `harness_build_digest`, `settings_digest`, `model_id`, `model_release` and `effort`. Never substitute the requested values. A reported model name alone leaves provenance unknown. |
+| `observed` | Separate measurements of `harness_build_digest`, `settings_digest`, `model_id`, `model_release` and `effort`. [What is known](#reported-usage) about an installed program, otherwise `unsupported`. Never substitute the requested model. A reported model name alone leaves provenance unknown. |
 | `calls` | One row per journalled operation in order. `operation` is its unique digest. The broker supplies the `outcome` of `accepted`, `refused`, `unsent` or `uncertain`. Nothing follows an uncertain send. |
 | `calls[].model` | Model name reported for that call, measured separately from the identity of the agent. |
 | `calls[].input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`, `quota_units` | Per-call measurements. Cached input is part of input, reasoning is part of output. The cost in dollars is unsupported. |
 
 Sum each token field over accepted and uncertain calls. Refused and unsent calls contribute zero. An attempt with no calls used zero tokens. If just some values are known, the total is unknown with reason `partial`. If none are known, use the shared reason, or `missing` when the reasons differ. Keep the individual reasons on the calls.
+
+#### Reported usage
+
+For an [installed program](#private-executable-protocol-v3) the coordinator reads model and tokens from the complete reply that it got from the provider. Nothing comes from the program or the relay. An accepted call counts even if its reply is refused later or never reaches the program, because the provider has done the work. The reply of a script is not read, so its numbers are `unsupported`.
+
+| In the reply | Recorded as |
+| --- | --- |
+| `model` | `model`. It has 1 to 128 visible ASCII characters, otherwise it is `disputed`. With a grader marker it is `redacted` |
+| `usage.prompt_tokens` | `input_tokens` |
+| `usage.prompt_tokens_details.cached_tokens` or `usage.prompt_cache_hit_tokens` | `cached_input_tokens`. If both are there, they have to agree |
+| `usage.completion_tokens` | `output_tokens` |
+| `usage.completion_tokens_details.reasoning_tokens` | `reasoning_tokens` |
+
+A field that is absent or `null` is `missing` and never 0. A number of tokens that is not a whole number below 2³² is `disputed`. If a part is larger than its total, nobody knows which of the two is wrong, so both are `disputed`. None of this ends a trial. Another protocol needs only its own parser in [usage.rs](../crates/bench-cli/src/trial/harness/usage.rs).
+
+`observed` states what the coordinator has checked itself. `harness_build_digest` and `settings_digest` are those of the installed program. They were compared with the plan before the launch, and its files were still the same after the stop. `effort` is the one in every request that the coordinator approves, once a provider has accepted such a request. Until then, and if the plan names none, it is `missing`. `model_id` and `model_release` stay `unsupported`, whatever name the provider gives. An attempt whose coordinator was lost has only its calls. A reader accepts either no observation or exactly these values for the plan.
+
+#### Limits of a record
 
 The journal has room for four sends per allowed call plus 4,096 extra rows per attempt, at most 44,096 rows. A peer can pause the broker after the coordinator writes an operation and before it sends anything. These unsent operations take rows without consuming calls or resetting the refusal count. For example, a one-call attempt can record an unsent operation, three refusals and an accepted call. Before writing another operation, check `Subscription::operation_limit()`. If the record is full, stop with `interrupted`, preserve the rows and leave `provider_limit` null. The grade is `invalid/uncertain` with no repeat.
 

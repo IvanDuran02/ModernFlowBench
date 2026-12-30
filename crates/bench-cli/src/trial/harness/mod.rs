@@ -2,20 +2,41 @@
 //! model. A relay inside the sandbox has the same authority as any script.
 mod opencode;
 mod request;
+mod usage;
 
 use super::{
     End, Error, Limits, Locked, Refusal, Result, Runner, Sha, Stamp, Start, Systemd, memory, wire,
 };
 use crate::prepare::{Installation, Tools};
-use modernflowbench_core::{inventory::digest, suite::Identity};
+use modernflowbench_core::{
+    inventory::digest,
+    suite::{Id, Identity},
+};
 use request::Policy;
 use serde_json::{Value, json};
 use std::path::Path;
+
+pub(super) use usage::observed;
 
 pub(super) const CHANGED: &str = "installed program changed";
 const AGENT: &str = "/tools/agent";
 const PYTHON: &str = "/usr/bin/python3";
 const RELAY: &str = include_str!("relay.py");
+
+/// The label of a model in plans and records, made from the provider's name for
+/// it. Lower case, and `-` for a dot, slash or colon. It keeps a grader marker,
+/// so that no plan can be made with one. OpenCode never sent a request for a
+/// name with `#`, so no name can have any other character.
+pub fn model_id(model: &str) -> Result<Id> {
+    let label = |c: char| match c.to_ascii_lowercase() {
+        c @ ('a'..='z' | '0'..='9' | '_' | '-') => Some(c),
+        '.' | '/' | ':' => Some('-'),
+        _ => None,
+    };
+    let label: Option<String> = model.chars().map(label).collect();
+    let id: Option<Id> = label.and_then(|text| text.try_into().ok());
+    Ok(id.ok_or(Refusal::Config("model name"))?)
+}
 
 /// Trusted local installation, single use. Inspect anew for every create or open.
 pub struct Installed {
@@ -29,10 +50,23 @@ pub struct Installed {
 impl Installed {
     /// A controller-selected program that takes the loopback provider URL and
     /// JSON settings as arguments, reads the prompt and prints its answer.
-    /// Supply the model's known output limit or None for the 32,000 fallback.
-    pub fn inspect(path: &Path, identity: &Identity, output: Option<u32>) -> Result<Self> {
-        let policy = Policy::new(identity, output)?;
+    /// `model` is the provider's name for it, whose [`model_id`] is in
+    /// `identity`. Supply its known output limit or None for the 32,000 fallback.
+    pub fn inspect(
+        path: &Path,
+        identity: &Identity,
+        model: &str,
+        output: Option<u32>,
+    ) -> Result<Self> {
+        let policy = Policy::new(identity, model, output)?;
         Ok(Self::pinned(tools(path)?, policy, None))
+    }
+
+    /// For a model whose name is its own label.
+    #[cfg(test)]
+    pub(super) fn labelled(path: &Path, identity: &Identity, output: Option<u32>) -> Result<Self> {
+        let model = identity.model_id.as_deref().unwrap_or_default();
+        Self::inspect(path, identity, model, output)
     }
 
     fn pinned(tools: Tools, policy: Policy, opencode: Option<Value>) -> Self {
@@ -81,8 +115,8 @@ impl Installed {
 
     pub(super) fn verify(&self, plan: &Locked) -> Result<Sha> {
         let expected = plan.expected();
-        if expected.model_id.as_deref() != Some(&self.policy.model)
-            || expected.effort.as_deref() != self.policy.effort.as_deref()
+        if expected.model_id.as_ref() != Some(&self.policy.label)
+            || expected.effort != self.policy.effort
             || plan.subscription().is_some_and(|s| {
                 s.settings_digest != self.settings || &s.harness_build_digest != self.build_digest()
             })
@@ -117,22 +151,22 @@ fn tools(path: &Path) -> Result<Tools> {
 fn installed_settings_pin_the_interpreter_separately() {
     let expected = modernflowbench_core::suite::fixture::request().expected;
     let path = Path::new("/usr/bin/true");
-    let original = Installed::inspect(path, &expected, None).unwrap();
+    let original = Installed::labelled(path, &expected, None).unwrap();
     // Substitute only the interpreter bytes. Neither executable is run.
     let tools = Installation::programs(AGENT, [(AGENT, path), (PYTHON, path)]).unwrap();
-    let changed = Installed::pinned(tools, Policy::new(&expected, None).unwrap(), None);
+    let changed = Installed::pinned(tools, Policy::new(&expected, "model", None).unwrap(), None);
     assert_eq!(original.build_digest(), changed.build_digest());
     assert_ne!(original.settings_digest(), changed.settings_digest());
 }
 
-pub(super) fn sandbox(host: String, program: Option<&Installed>) -> String {
-    match program {
-        Some(agent) => digest(&json!([
+pub(super) fn sandbox(host: String, settings: Option<&Sha>) -> String {
+    match settings {
+        Some(settings) => digest(&json!([
             "installed-1",
             host,
             "--ro-bind",
             "--mfb-v3",
-            agent.settings
+            settings
         ])),
         None => host,
     }

@@ -248,7 +248,13 @@ impl Talk<'_> {
                 .hex()
                 .try_into()
                 .map_err(|_| (End::Interrupted, "bad operation".into()))?;
-            let call = ProviderCall::unreported(op, outcome, units);
+            let mut call = ProviderCall::unreported(op, outcome, units);
+            // Whatever happens to this reply from here on, the work is done.
+            if outcome == CallOutcome::Accepted
+                && let Some(agent) = self.program
+            {
+                agent.usage(self.plan, &text).record(&mut call);
+            }
             journal::provider::call(self.db, &call).map_err(storage)?;
             if outcome == CallOutcome::Uncertain {
                 return Err((

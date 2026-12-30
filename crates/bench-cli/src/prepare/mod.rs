@@ -22,6 +22,7 @@ use modernflowbench_core::suite::{
 pub use packages::{Fetch, Package};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+pub(crate) use tools::copies::Copies;
 pub use tools::{Installation, Tools};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,6 +44,10 @@ pub enum Error {
     Signal(u8),
     Artifact(String),
     Unstable,
+    /// Why no neutral copy of the tools can be used.
+    Copies(&'static str),
+    /// So many bytes are missing for a copy of the tools.
+    Space(u64),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 

@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     broker::tests::Scratch,
-    trial::{tests::installed::Relay, wire::Message},
+    trial::{harness::model_id, tests::installed::Relay, wire::Message},
 };
 use modernflowbench_core::suite::{
     Request,
@@ -12,7 +12,7 @@ use std::fs;
 
 pub(super) fn plan(model: &str, change: impl FnOnce(&mut Fixture, &mut Request)) -> Locked {
     let (mut fixture, mut request) = (Fixture::load(), request());
-    request.expected.model_id = Some(model.to_owned().try_into().unwrap());
+    request.expected.model_id = Some(model_id(model).unwrap());
     request.expected.effort = Some("high".to_owned().try_into().unwrap());
     change(&mut fixture, &mut request);
     let draft = fixture.propose(request, &mut Parcel).unwrap();
@@ -31,7 +31,7 @@ fn accepted() -> Locked {
 
 /// Everything except the digest of the build.
 fn agent(path: &Path) -> Installed {
-    let policy = Policy::new(accepted().expected(), None).unwrap();
+    let policy = Policy::new(accepted().expected(), "gpt-5", None).unwrap();
     let start = start(&policy);
     Installed::pinned(tools(path).unwrap(), policy, Some(start))
 }
@@ -103,6 +103,18 @@ for name, part in [("step_start", {}), ("text", dict(text=text)), ("step_finish"
 }
 
 #[test]
+fn opencode_gets_the_exact_name_and_no_unset_effort() {
+    let name = "deepseek-v4.1-flash";
+    let plan = plan(name, |_, request| request.expected.effort = None);
+    let start = start(&Policy::new(plan.expected(), name, None).unwrap());
+    let config = &start["config"];
+    assert_eq!(config["model"], "bench/deepseek-v4.1-flash");
+    let model = &config["providers"]["bench"]["models"][name];
+    assert_eq!(model["compatibility"]["maxTokensField"], "max_tokens");
+    assert_eq!(model.get("settings"), None);
+}
+
+#[test]
 fn opencode_answers_with_its_last_step() {
     let start = |id: &str| json!({"type":"step_start","part":{"messageID":id}});
     let text = |id: &str, text: &str| json!({"type":"text","part":{"messageID":id,"text":text}});
@@ -136,7 +148,18 @@ fn opencode_answers_with_its_last_step() {
     let failed = [start("a"), text("a", "It fails."), json!({"type":"retry"})];
     let late = [text("a", "It fails."), finish("a", "error")];
     assert_eq!(print(&[&failed, &last, &late], ""), answer);
+    // It stopped for a call that the reply did not have.
+    let nothing = [
+        start("b"),
+        text("b", "It wörks."),
+        finish("b", "tool-calls"),
+    ];
+    assert_eq!(print(&[&nothing], ""), answer);
+    assert_eq!(print(&[&first, &nothing], ""), answer);
+    let late = [start("a"), finish("a", "tool-calls"), first[2].clone()];
+    assert_eq!(print(&[&late], ""), broken);
     // It ended well but never finished, or nobody can tell.
+    assert_eq!(print(&[&[start("a"), finish("a", "length")]], ""), broken);
     assert_eq!(print(&[], ""), broken);
     assert_eq!(print(&[&first], ""), broken);
     assert_eq!(print(&[&last, &[start("c")]], ""), broken);
@@ -157,7 +180,13 @@ fn opencode_answers_with_its_last_step() {
 
 #[test]
 fn opencode_needs_the_tested_build() {
-    let error = Installed::opencode(Path::new("/usr/bin/true"), accepted().expected(), None).err();
+    let error = Installed::opencode(
+        Path::new("/usr/bin/true"),
+        accepted().expected(),
+        "gpt-5",
+        None,
+    )
+    .err();
     let needs = Error::Sandbox("needs OpenCode 2.6.7 for Linux x86-64");
     assert_eq!(error, Some(needs));
 
@@ -177,7 +206,7 @@ fn opencode_refuses_arms_that_it_would_change() {
     let with_skill = plan("gpt-5", |_, _| ());
     assert_eq!(agent.verify(&with_skill), Err(refusal.into()));
     // Other programs take any arm, and their approval is another one.
-    let other = Installed::inspect(Path::new("/usr/bin/true"), with_skill.expected(), None);
+    let other = Installed::labelled(Path::new("/usr/bin/true"), with_skill.expected(), None);
     let other = other.unwrap();
     assert!(other.verify(&with_skill).is_ok());
     assert_ne!(other.settings_digest(), agent.settings_digest());

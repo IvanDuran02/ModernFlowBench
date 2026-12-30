@@ -11,6 +11,7 @@ use crate::broker::{
     Enforcement, Session, Terms,
     tests::{Scratch, expire_before_sending},
 };
+use crate::prepare::Copies;
 use computer::{computer, older};
 use modernflowbench_core::suite::{
     MAX_FILES,
@@ -106,6 +107,8 @@ struct Shared {
     memory: Mutex<Vec<u64>>,
     supplied: Mutex<Vec<[Vec<String>; 2]>>,
     computer: Mutex<Computer>,
+    /// Bytes that have to stay free next to copies of tools.
+    reserve: AtomicU64,
     /// Runs when a sandbox stops.
     stopping: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
@@ -140,11 +143,12 @@ impl Fake {
             memory: Mutex::default(),
             supplied: Mutex::default(),
             computer: Mutex::new(computer("one", 1, 1)),
+            reserve: AtomicU64::new(0),
             stopping: Mutex::default(),
         };
         Self(Arc::new(shared), "fake-1")
     }
-    fn dir(&self) -> PathBuf {
+    pub(super) fn dir(&self) -> PathBuf {
         self.0.scratch.0.join("run")
     }
     pub(super) fn create<'p>(&self, plan: &'p Locked) -> Result<Runner<'p>> {
@@ -165,7 +169,7 @@ impl Fake {
     fn open<'p>(&self, plan: &'p Locked) -> Result<Runner<'p>> {
         Runner::open_on(Box::new(self.clone()), &self.dir(), plan)
     }
-    fn events(&self) -> Vec<String> {
+    pub(super) fn events(&self) -> Vec<String> {
         std::mem::take(&mut self.0.events.lock().unwrap())
     }
 }
@@ -189,6 +193,13 @@ impl Host for Fake {
     }
     fn computer(&self) -> Result<Computer> {
         Ok(self.0.computer.lock().unwrap().clone())
+    }
+    fn copies(&self) -> Copies {
+        Copies {
+            base: self.0.scratch.0.clone(),
+            reserve: self.0.reserve.load(Ordering::Relaxed),
+            ..Copies::default()
+        }
     }
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
         self.0.note("open");

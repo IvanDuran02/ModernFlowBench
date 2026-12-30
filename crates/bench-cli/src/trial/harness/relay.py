@@ -21,7 +21,7 @@ policy = settings["policy"]
 frame = settings["max_frame"]
 task = json.loads(sys.stdin.buffer.readline(frame + 1))
 session = task["session"]
-if sys.argv[1:] != ["--mfb-v3"] or task["version"] != 3 or task["model"] != policy["model"]:
+if sys.argv[1:] != ["--mfb-v3"] or task["version"] != 3 or task["model"] != policy["label"]:
     raise ValueError("task")
 
 grace = 1  # Seconds for something that comes soon, or never.
@@ -294,7 +294,8 @@ class Text:
 class Events:
     """The JSON lines of `opencode run`. Its answer is the text of the last step."""
     def __init__(self):
-        self.rest, self.step, self.text, self.finished = b"", None, b"", False
+        self.rest, self.step, self.text = b"", None, b""
+        self.reason, self.called = None, False
 
     def add(self, data):
         *lines, self.rest = (self.rest + data).split(b"\n")
@@ -302,20 +303,26 @@ class Events:
             raise ValueError("event")
         for event in map(json.loads, lines):
             kind = event["type"]
-            if kind not in ("step_start", "text", "step_finish"):
+            if kind not in ("step_start", "text", "tool_use", "step_finish"):
                 continue
             part = event["part"]
             if kind == "step_start":
-                self.step, self.text, self.finished = part["messageID"], b"", False
+                self.step, self.text = part["messageID"], b""
+                self.reason, self.called = None, False
             elif part["messageID"] != self.step:
                 pass  # The end of a failed step can come after a good one.
             elif kind == "text":
                 self.text += part["text"].encode()
+            elif kind == "tool_use":
+                self.called = True
             else:
-                self.finished = part["reason"] == "stop"
+                self.reason = part["reason"]
 
     def answer(self):
-        if self.rest or not self.finished:
+        # A reply can stop for a call and have none. OpenCode ends there. After a
+        # call it always goes on, so without another step something is missing.
+        done = self.reason == "stop" or self.reason == "tool-calls" and not self.called
+        if self.rest or not done:
             raise ValueError("no last step")
         return self.text
 

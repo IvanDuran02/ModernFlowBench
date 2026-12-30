@@ -1,9 +1,10 @@
 //! The coordinator owns these rows. A lost reply is never inferred from a
 //! later send or from the worker's account of the conversation.
 use super::*;
+use crate::trial::harness;
 use modernflowbench_core::suite::{
-    CallOutcome, End, Measure, Missing, Namespace, ObservedControls, ProviderCall, ProviderLimit,
-    ProviderReport, Report,
+    CallOutcome, End, Locked, Measure, Missing, Namespace, ObservedControls, ProviderCall,
+    ProviderLimit, ProviderReport, Report,
 };
 
 #[derive(Default)]
@@ -11,6 +12,8 @@ pub(in crate::trial) struct Timing {
     pub stopped_ms: Option<i64>,
     pub wait_ms: u64,
     pub limit: Option<ProviderLimit>,
+    /// The installed program was still the approved one after the stop.
+    pub unchanged: bool,
 }
 
 fn ident(s: String) -> Result<Namespace> {
@@ -151,11 +154,25 @@ pub(super) fn finish(
             limit
         ],
     )?;
-    verify(tx, trial)
+    indexed(tx, trial)
+}
+
+/// Reading needs no installed program. Its coordinator recorded either nothing
+/// about it, or exactly what the plan demands.
+pub(in crate::trial) fn verify(db: &Connection, plan: &Locked, trial: &Trial) -> Result<()> {
+    if let Some((provider, terms)) = trial.provider().zip(plan.subscription()) {
+        let (build, settings) = (&terms.harness_build_digest, &terms.settings_digest);
+        let effort = plan.expected().effort.as_ref();
+        let known = harness::observed(build, settings, effort, &provider.calls);
+        if ![ObservedControls::default(), known].contains(&provider.observed) {
+            return Err(Refusal::Mismatch.into());
+        }
+    }
+    indexed(db, trial)
 }
 
 /// The frozen evidence, the launch and the indexed repeat decision must agree.
-pub(in crate::trial) fn verify(db: &Connection, trial: &Trial) -> Result<()> {
+fn indexed(db: &Connection, trial: &Trial) -> Result<()> {
     let Some(provider) = trial.provider() else {
         return Ok(());
     };
@@ -195,11 +212,16 @@ pub(in crate::trial) fn verify(db: &Connection, trial: &Trial) -> Result<()> {
             None => None,
             _ => return Err(Refusal::Mismatch.into()),
         },
+        unchanged: false,
+    };
+    let again = ProviderReport {
+        observed: provider.observed.clone(),
+        ..evidence(db, report, &timing)?
     };
     if started != (report.end != End::NotStarted)
         || stopped_ms.is_some() != report.duration_ms.is_some()
         || operations(db, &report.attempt)? != report.operations
-        || &evidence(db, report, &timing)? != provider
+        || &again != provider
     {
         return Err(Refusal::Mismatch.into());
     }

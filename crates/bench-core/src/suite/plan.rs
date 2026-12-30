@@ -142,9 +142,7 @@ impl Request {
             )?;
             require(route.max_retries <= 1, "max_retries")?;
             require(
-                self.expected.model_id.is_some()
-                    && self.expected.effort.is_some()
-                    && self.expected.harness_id.is_some(),
+                self.expected.model_id.is_some() && self.expected.harness_id.is_some(),
                 "expected",
             )?;
         } else {
@@ -991,7 +989,6 @@ mod subscriptions {
         reject(|r| r.config.subscription.as_mut().unwrap().calls_per_attempt = 10_001);
         reject(|r| r.config.subscription.as_mut().unwrap().max_retries = 2);
         reject(|r| r.expected.model_id = None);
-        reject(|r| r.expected.effort = None);
         reject(|r| r.expected.harness_id = None);
         let mut r = subscription_request();
         r.config.subscription.as_mut().unwrap().max_retries = 0;
@@ -1048,6 +1045,31 @@ mod subscriptions {
             let different = propose(strict::typed(&changed, "request").unwrap());
             assert_ne!(different.digest(), digest);
             assert!(different.lock(&digest).is_err());
+        }
+    }
+
+    /// Not every model has levels, and nobody may invent one.
+    #[test]
+    fn subscription_effort_can_be_left_to_the_provider() {
+        let fixture = Fixture::load();
+        let mut request = subscription_request();
+        let blocked = |request: &Request| {
+            let draft = fixture.propose(request.clone(), &mut Parcel).unwrap();
+            let blockers = draft.review()["policy"]["matched_blockers"].to_string();
+            let digest = draft.digest().to_owned();
+            let objects = draft.lock(&digest).unwrap().objects();
+            let again = Locked::reopen(&digest, |id| Some(objects.get(id)?.to_vec())).unwrap();
+            assert_eq!(again.expected().effort, request.expected.effort);
+            blockers.contains("expected.effort")
+        };
+        assert!(!blocked(&request));
+        request.expected.effort = None;
+        assert!(blocked(&request));
+        let mut changed = json!(request);
+        assert!(strict::typed::<Request>(&changed, "request").is_ok());
+        for effort in [json!(""), json!("High"), json!(3)] {
+            changed["expected"]["effort"] = effort;
+            assert!(strict::typed::<Request>(&changed, "request").is_err());
         }
     }
 

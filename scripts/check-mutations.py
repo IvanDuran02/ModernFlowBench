@@ -4,12 +4,15 @@
 Works on throwaway copies of the sources. Every worker has its own copy."""
 
 import argparse
+import ast
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -2011,7 +2014,7 @@ CASES = [
     ("repo", "scripts/check-mutations.py", "for name in " "failures.split())",
      'for name in ' 'failures.split()) and " ... FAILED" in output',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", "indices[shard - 1" "::len(SHARDS)]", "indices[shard::len(SHARDS)]",
+    ("repo", "scripts/check-mutations.py", "indices[shard - 1" "::len(parts)]", "indices[shard::len(parts)]",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'jobs["result"] ' '!= "success"', "False",
      "check-mutation-shards.py"),
@@ -2019,14 +2022,59 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", "if caught " "!= indices:", "if False:",
      "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if jobs != ' '{"result": "skipped", "outputs": {}}', "if False",
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if os.environ[' '"MUTATION_SELECTION"] != "success":', "if False:",
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if shard not ' 'in parts:', "if False:",
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '(len(indices) + 63)' ' // 64', '12',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if sources[path].count' '(old) != 1:', 'if False:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if not paths or not ' 'all((root / p).is_file() for p in paths):', 'if False:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'listing() - ' 'listing("--ignored")', 'listing()',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'or (not binary and ' 'required - names)', '',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if event == ' '"pull_request":', 'if True:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"HEAD^1", "HEAD", ' '"--"', '"HEAD^2", "HEAD", "--"',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"--no-renames", ' '"--name-only"', '"--find-renames", "--name-only"',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'return all_indices, "merge base ' 'or selection unavailable"', 'return [], "unknown"',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if any(shared(path, assigned) ' 'for path in paths):', 'if False:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '(previous - ' 'current).items()', '[]', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"helpers", ' '"shared", "test_support"', '"helpers", "shared"',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'old != new or ' 'current != Counter(cases)', 'current != Counter(cases)',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", "tree.body." "remove(node)", "pass", "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if case in ' 'added:', 'if False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'elif source(*case[:2]) ' 'in paths:', 'elif False:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'elif paths & ' 'files[i]:', 'elif False:', "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "if: ${{ always() }}", "if: ${{ success() }}",
      "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "github.event.pull_request.number || github.run_id", "github.ref",
+    ("repo", ".github/workflows/ci.yml", "github.event.pull_request.number ||", "github.ref ||",
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "${{ github.event_name == 'pull_request' }}", "true",
      "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]",
-     "shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "&& github.ref == 'refs/heads/main'", "", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "if: github.event_name != 'push' || github.ref != 'refs/heads/main'",
+     "if: github.event_name != 'push'", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/setup.yml", "branches: [main]", "branches: [other]", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "shard: ${{ fromJSON(needs.selection.outputs.shards) }}",
+     "shard: [1]", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "needs.selection.outputs.shards != '[]'", "true", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "fetch-depth: 2\n      - id: select", "fetch-depth: 1\n      - id: select",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "--matrix", "--help", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "needs.selection.result", "needs.shards.result", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "timeout-minutes: 20", "timeout-minutes: 30",
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "--shard ${{ matrix.shard }}", "--shard 1",
@@ -2035,13 +2083,12 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "steps.check.outputs.shard_6", "steps.check.outputs.shard_5",
      "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py --verify-shards", "run: true",
+    ("repo", ".github/workflows/ci.yml", "--verify-shards", "--grading",
      "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "--verify-shards", "--help", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "toJSON(needs.shards)", "toJSON(needs)", "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py",
-     "continue-on-error: true\n        run: python3 -I scripts/check-mutations.py", "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'verify_shards(json.loads(' 'os.environ["MUTATION_JOBS"]))',
+    ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py --verify-shards",
+     "continue-on-error: true\n        run: python3 -I scripts/check-mutations.py --verify-shards", "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'verify_shards(json.loads(' 'os.environ["MUTATION_JOBS"]), indices)',
      "pass", "check-mutation-shards.py"),
     ("cli", "verifier/sandbox.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
     ("cli", "supervisor/lab.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
@@ -2057,7 +2104,7 @@ CASES = [
      "check-linux-labs.py"),
     ("repo", "CONTRIBUTING.md", "supervisor::tests::stack_isolation_cold_and_warm", "stale", "check-linux-labs.py"),
     ("cli", "admission/worker.rs", '"admission::worker::tests::crash_child"', '"missing"', "check-linux-labs.py"),
-    ("repo", ".github/workflows/ci.yml", "render::instrumented_hostile_report", "missing", "check-linux-labs.py"),
+    ("repo", ".github/workflows/setup.yml", "render::instrumented_hostile_report", "missing", "check-linux-labs.py"),
     ("repo", "scripts/lab/probe-codex.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
     ("repo", ".github/workflows/labs.yml", "workflow_dispatch:", "pull_request:", "check-linux-labs.py"),
     ("repo", ".github/workflows/labs.yml", "refs/heads/main", "refs/heads/other", "check-linux-labs.py"),
@@ -3823,32 +3870,189 @@ CASES += [
 CASES += GRADING
 
 
-def select(cases, shard):
-    indices = list(range(len(cases)))
-    return indices if shard is None else indices[shard - 1::len(SHARDS)]
+RUNNER = "scripts/check-mutations.py"
 
 
-def verify_shards(jobs):
+def source(crate, filename):
+    return filename if crate == "repo" else f"crates/bench-{crate}/src/{filename}"
+
+
+def test_files(root, cases):
+    """Index test declarations by crate. A shared name selects every matching file."""
+    units = defaultdict(set)
+    for crate in {c for c, *_, t in cases if not t.endswith((".py", ".rs"))}:
+        for path in (root / f"crates/bench-{crate}/src").rglob("*.rs"):
+            for name in re.findall(r"#\[test\]\s*(?:#\[.*\]\s*)*fn\s+(\w+)\s*\(", path.read_text()):
+                units[crate, name].add(str(path.relative_to(root)))
+    files = []
+    for crate, _, _, _, name in cases:
+        if name.endswith(".py"):
+            files.append({f"scripts/{name}"})
+        elif name.endswith(".rs"):
+            files.append({f"crates/bench-{crate}/tests/{name}"})
+        else:
+            files.append(units[crate, name])
+    return files
+
+
+def check_catalog(root, cases, files):
+    sources = {}
+    for (crate, filename, old, _, name), paths in zip(cases, files, strict=True):
+        path = source(crate, filename)
+        if path not in sources:
+            sources[path] = (root / path).read_text()
+        if sources[path].count(old) != 1:
+            raise RuntimeError(f"Update mutation target in {path}: {old}")
+        if not paths or not all((root / p).is_file() for p in paths):
+            raise RuntimeError(f"Missing mutation test for {path}: {name}")
+
+
+def catalog(text):
+    """Read the base as data. Only changes inside literal case lists can be local."""
+    tree = ast.parse(text)
+    entries = Counter()
+    for node in list(tree.body):
+        if isinstance(node, (ast.Assign, ast.AugAssign)) and isinstance(node.value, ast.List):
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            if isinstance(target, ast.Name) and target.id in {"CASES", "GRADING"}:
+                entries.update(ast.literal_eval(node.value))
+                node.value.elts.clear()
+                # A new section can add a whole CASES += [...] block.
+                if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
+                    tree.body.remove(node)
+    return ast.dump(tree), entries
+
+
+def shared(path, assigned):
+    file = Path(path)
+    helpers = {"fixture", "fixtures", "testdata", "common", "helper", "helpers", "shared", "test_support"}
+    return (
+        file.name in {"Cargo.toml", "Cargo.lock", "build.rs", "setup", "requirements-dev.txt",
+                      "rust-toolchain", "rust-toolchain.toml"}
+        or path.startswith((".github/workflows/", ".github/actions/", "plan/"))
+        or ".cargo" in file.parts or file.stem in helpers or not helpers.isdisjoint(file.parts)
+        # These files also supply shared helpers to tests in other modules.
+        or path in {"crates/bench-cli/src/broker/tests.rs", "crates/bench-cli/src/trial/tests.rs",
+                    "crates/bench-cli/src/admission/tests.rs", "crates/bench-cli/src/suite/tests.rs",
+                    "crates/bench-cli/src/admission/worker.rs"}
+        or (path not in assigned and ("tests" in file.parts or file.stem in {"tests", "test"}))
+    )
+
+
+def affected(root, cases, files, report):
+    """Compare the tested merge to its actual first parent, never to a moving branch."""
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.PIPE,
+                                       timeout=15).decode()
+
+    all_indices = list(range(len(cases)))
+    try:
+        git("rev-parse", "--verify", "HEAD^2")
+        changed = git("diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD", "--")
+        paths = set(changed.split("\0")) - {""}
+        added = set()
+        if RUNNER in paths:
+            old, previous = catalog(git("show", f"HEAD^1:{RUNNER}"))
+            new, current = catalog((root / RUNNER).read_text())
+            # Show the previous check even if a workflow change forces a full run.
+            if report:
+                for case, count in (previous - current).items():
+                    print(f"Removed or changed entry ({count}): {json.dumps(case)}")
+            if old != new or current != Counter(cases):
+                return all_indices, "mutation runner changed"
+            added = (current - previous).keys()
+        assigned = set().union(*files)
+        if any(shared(path, assigned) for path in paths):
+            return all_indices, "shared fixture, workflow or build input changed"
+        if not all(files):
+            return all_indices, "could not locate every test"
+    except (OSError, subprocess.SubprocessError, ValueError, SyntaxError, TypeError, RecursionError):
+        return all_indices, "merge base or selection unavailable"
+
+    matches = Counter()
+    indices = []
+    for i, case in enumerate(cases):
+        if case in added:
+            matches["entry"] += 1
+        elif source(*case[:2]) in paths:
+            matches["source"] += 1
+        elif paths & files[i]:
+            matches["test"] += 1
+        else:
+            continue
+        indices.append(i)
+    return indices, f"{matches['entry']} new or changed entries, {matches['source']} source, {matches['test']} test"
+
+
+def selection(event, validate, root=ROOT, cases=CASES, *, report=False):
+    files = test_files(root, cases)
+    if validate:
+        check_catalog(root, cases, files)
+    if event == "pull_request":
+        return affected(root, cases, files, report)
+    return list(range(len(cases))), "full run"
+
+
+def shards(indices):
+    # Aim for at most 64 replays per job until we reach the runner budget.
+    return list(SHARDS)[:(len(indices) + 63) // 64]
+
+
+def select(indices, shard):
+    parts = shards(indices)
+    if shard not in parts:
+        raise RuntimeError(f"Unexpected share {shard}")
+    return indices[shard - 1::len(parts)]
+
+
+def verify_shards(jobs, indices):
+    if not indices:
+        if jobs != {"result": "skipped", "outputs": {}}:
+            raise RuntimeError("Expected a skipped matrix without results")
+        return
     if jobs["result"] != "success":
         raise RuntimeError(f"Mutation jobs did not succeed: {jobs['result']}")
     # Derive the expected job for each entry independently of the runner's slices.
-    expected = {f"shard_{n}": [] for n in SHARDS}
-    for i in range(len(CASES)):
-        expected[f"shard_{1 + i % len(SHARDS)}"].append(str(i))
+    parts = shards(indices)
+    expected = {f"shard_{n}": [] for n in parts}
+    for position, i in enumerate(indices):
+        expected[f"shard_{1 + position % len(parts)}"].append(str(i))
     expected = {name: ",".join(entries) for name, entries in expected.items()}
     if jobs["outputs"] != expected:
         raise RuntimeError("Missing or incorrect mutation results. Check each share's completed indices.")
 
 
-def run(work, crate, test):
+def command(crate, test):
     package = "modernflowbench" if crate == "cli" else f"modernflowbench-{crate}"
     command = ["cargo", "test", "--offline", "--locked", "-p", package, "--lib", test]
     if test.endswith(".rs"):
         command[-2:] = ["--features", "fixture-tests", "--test", test.removesuffix(".rs")]
     if test.endswith(".py"):
         command = [sys.executable, "-I", f"scripts/{test}"]
+    return command
+
+
+def check_compiled(cases):
+    # Setup has already built the libraries. Catch disabled modules, ignored
+    # tests and orphaned files even when this PR selects no replays.
+    targets = defaultdict(set)
+    for crate, *_, name in cases:
+        if not name.endswith(".py"):
+            targets[crate, name if name.endswith(".rs") else ""].add(name)
+    for (crate, binary), required in targets.items():
+        def listing(*args):
+            output = subprocess.check_output([*command(crate, binary), "--", "--list", *args],
+                                             cwd=ROOT, text=True, timeout=120)
+            return set(re.findall(r"^(.+): test$", output, re.M))
+
+        names = {test.rsplit("::", 1)[-1] for test in listing() - listing("--ignored")}
+        if not names or (not binary and required - names):
+            raise RuntimeError(f"Missing tests in {crate} {binary}: {sorted(required - names)}")
+
+
+def run(work, crate, test):
     return subprocess.run(
-        command, cwd=work,
+        command(crate, test), cwd=work,
         # Copies stay small without debug information. A test that fails can
         # leave files behind, so its temporary folder is deleted with the copy.
         env={**os.environ, "CARGO_TARGET_DIR": str(work / "target"), "CARGO_PROFILE_DEV_DEBUG": "0",
@@ -3861,7 +4065,7 @@ def prepare(base):
     """Copy the sources and require that every test passes without a mistake."""
     base.mkdir()
     (base / "tmp").mkdir(mode=0o700)
-    for filename in ["Cargo.toml", "Cargo.lock", "CONTRIBUTING.md"]:
+    for filename in ["Cargo.toml", "Cargo.lock", "CONTRIBUTING.md", "setup"]:
         shutil.copy(ROOT / filename, base)
     for folder in ["crates", "plan", "scripts", ".github"]:
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)
@@ -3896,7 +4100,7 @@ def replay(work, cases, indices):
     # the CLI after a core mutation makes Cargo rebuild its core dependency.
     for i in sorted(indices, key=lambda i: cases[i][:2]):
         crate, filename, old, new, test = cases[i]
-        path = work / filename if crate == "repo" else work / f"crates/bench-{crate}/src/{filename}"
+        path = work / source(crate, filename)
         if not path.resolve().is_relative_to(work):
             raise RuntimeError("mutation target escaped the temporary workspace")
         original = path.read_text()
@@ -3925,16 +4129,41 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--grading", action="store_true", help="run the grading cases only")
+    mode.add_argument("--check-catalog", action="store_true", help="validate targets and compiled test names")
+    mode.add_argument("--matrix", action="store_true", help="list CI shares to start")
     mode.add_argument("--shard", type=int, choices=SHARDS, help="run one CI share")
     mode.add_argument("--verify-shards", action="store_true", help="check CI results in MUTATION_JOBS")
     args = parser.parse_args()
-    if args.verify_shards:
-        verify_shards(json.loads(os.environ["MUTATION_JOBS"]))
-        print(f"All {len(CASES)} regressions were caught across {len(SHARDS)} jobs")
+    cases = GRADING if args.grading else CASES
+    if args.check_catalog:
+        check_catalog(ROOT, CASES, test_files(ROOT, CASES))
+        check_compiled(CASES)
+        print(f"Checked all {len(CASES)} targets and test names")
         return
 
-    cases = GRADING if args.grading else CASES
-    indices = select(cases, args.shard)
+    if args.matrix or args.verify_shards or args.shard:
+        indices, why = selection(os.environ.get("GITHUB_EVENT_NAME"), args.matrix, report=args.verify_shards)
+        print(f"Selected {len(indices)} of {len(cases)} known mistakes ({why})", flush=True)
+    else:
+        indices = list(range(len(cases)))
+    if args.matrix:
+        matrix = json.dumps(shards(indices))
+        print(f"CI shares: {matrix}")
+        if "GITHUB_OUTPUT" in os.environ:
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print(f"shards={matrix}", file=output)
+        return
+    if args.verify_shards:
+        if os.environ["MUTATION_SELECTION"] != "success":
+            raise RuntimeError("Selection job did not succeed")
+        verify_shards(json.loads(os.environ["MUTATION_JOBS"]), indices)
+        if indices:
+            print(f"All {len(indices)} selected regressions were caught across {len(shards(indices))} jobs")
+        else:
+            print("No known mistakes selected. No replay jobs needed.")
+        return
+    if args.shard is not None:
+        indices = select(indices, args.shard)
     # On disk, because /tmp is often kept in memory.
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/var/tmp")) as directory:
         base = Path(directory).resolve() / "base"

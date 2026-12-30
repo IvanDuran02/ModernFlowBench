@@ -118,7 +118,7 @@ child = "admission::worker::tests::crash_child"
 worker = (ROOT / "crates/bench-cli/src/admission/worker.rs").read_text()
 assert re.search(rf'"--exact",\s*"{child}",\s*"--ignored"', worker), "real_crashes starts its child"
 browser = "render::instrumented_hostile_report"
-assert f"{browser} -- --ignored --exact" in (ROOT / ".github/workflows/ci.yml").read_text(), "run the browser"
+assert f"{browser} -- --ignored --exact" in (ROOT / ".github/workflows/setup.yml").read_text(), "run the browser"
 hosted.update([child, browser])
 
 section = (ROOT / "CONTRIBUTING.md").read_text().split("### Linux labs")[1].split("### ")[0]

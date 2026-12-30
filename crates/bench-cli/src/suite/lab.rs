@@ -81,12 +81,14 @@ const HOSTILE: &str = r#"
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 extern char **environ;
 
@@ -113,8 +115,19 @@ int main(void) {
         inet_pton(AF_INET, "1.1.1.1", &to.sin_addr);
         int s = socket(AF_INET, SOCK_DGRAM, 0);
         found = s >= 0 && !connect(s, (struct sockaddr *)&to, sizeof to);
+        // Other kinds of sockets. The kernel refuses the first one as well, but
+        // with another error. More of them could load drivers without the rule.
+        int kinds[] = {AF_PACKET, AF_ALG, AF_VSOCK};
+        for (int n = 0; n < 3; n++)
+            found |= socket(kinds[n], SOCK_DGRAM, 0) >= 0 || errno != EAFNOSUPPORT;
         break;
     }
+    case 'q': // Keys of the user, and sockets without the call `socket`.
+        found = syscall(SYS_keyctl, 6, -4, 0, 0) >= 0 || errno != EPERM;
+        // The kernel itself would only miss an address.
+        found |= syscall(SYS_io_uring_setup, 1, NULL) >= 0 || errno != EPERM;
+        found |= syscall(SYS_perf_event_open, NULL, 0, -1, -1, 0) >= 0 || errno != EPERM;
+        break;
     case 'm': // Leave a mark for the next question, or find one.
         found = readable("/work/mark");
         close(open("/work/mark", O_CREAT | O_WRONLY, 0600));
@@ -144,6 +157,7 @@ fn a_hostile_program_only_affects_its_own_answers() {
         ("environment", "e\n", nothing.clone()),
         ("handles", "h\n", nothing.clone()),
         ("network", "n\n", nothing.clone()),
+        ("calls", "q\n", nothing.clone()),
         ("mark", "m\n", nothing.clone()),
         ("mark_again", "m\n", nothing.clone()),
         ("crash", "c\n", None),

@@ -555,6 +555,24 @@ fn rust_library() {
             "import signal\nsignal.raise_signal(signal.SIGTERM)",
             Error::Signal(15),
         ),
+        // The signal says that a build gets no other kinds of sockets, and none
+        // of these calls. The kernel itself would only miss an address.
+        (
+            r#"import ctypes, errno, signal, socket
+libc = ctypes.CDLL(None, use_errno=True)
+calls = [(libc.syscall(call, *args), ctypes.get_errno()) for call, args in
+         [(425, (1, None)), (298, (None, 0, -1, -1, 0))]]
+def missing(family):
+    try:
+        socket.socket(family, socket.SOCK_DGRAM).close()
+    except OSError as error:
+        return error.errno == errno.EAFNOSUPPORT
+families = [n for n in (1, 2, 16, 17, 38, 40) if not missing(n)]
+if families == [1, 2, 16] and calls == [(-1, errno.EPERM)] * 2:
+    signal.raise_signal(signal.SIGUSR1)
+"#,
+            Error::Signal(10),
+        ),
         (
             "import os\nos.symlink('/usr/bin', '/tmp/out')",
             Error::Artifact("env".into()),
@@ -730,8 +748,11 @@ fn launch_only_uses_the_confined_helper() {
             "-p", "RuntimeMaxSec=10", "-p", "CPUQuota=200%",
             "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "-p", "LimitCORE=0",
             "-p", "TimeoutStopSec=1", "-p", "KillMode=control-group",
-            "-p", "KeyringMode=private", "-p", "SystemCallFilter=~@keyring",
+            "-p", "KeyringMode=private",
+            "-p", "SystemCallFilter=~@keyring syslog perf_event_open \
+                   io_uring_setup io_uring_enter io_uring_register",
             "-p", "SystemCallErrorNumber=EPERM", "-p", "SystemCallArchitectures=native",
+            "-p", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
             "/usr/bin/env", "-i", "/usr/bin/python3", "-I", "-S", "-c",
             include_str!("limits.py"), &limits,
             "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user",

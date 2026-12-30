@@ -96,9 +96,15 @@ pub(crate) fn service(
         "TimeoutStopSec=1".into(),
         "KillMode=control-group".into(),
         "KeyringMode=private".into(),
-        "SystemCallFilter=~@keyring".into(),
+        // The same calls as in a trial. The last three can open sockets past the
+        // last rule here.
+        "SystemCallFilter=~@keyring syslog perf_event_open \
+         io_uring_setup io_uring_enter io_uring_register"
+            .into(),
         "SystemCallErrorNumber=EPERM".into(),
         "SystemCallArchitectures=native".into(),
+        // Others can lead out of an empty network, such as `AF_VSOCK`.
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK".into(),
     ] {
         run.arg("-p").arg(property);
     }

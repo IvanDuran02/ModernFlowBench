@@ -586,21 +586,36 @@ fn hidden_answer(keys: &'static [u8], stop: &AtomicBool) -> (Option<String>, Str
     let mode = || format!("{:?}", tcgetattr(&command).unwrap());
     let before = mode();
     (&person).write_all(b"typed too early\n").unwrap();
-    let mut screen = person.try_clone().unwrap();
+    let screen = person.try_clone().unwrap();
     let watcher = std::thread::spawn(move || {
-        let (mut seen, mut answered) = (String::new(), false);
-        while !seen.ends_with("\n") {
-            let mut some = [0; 4096];
-            let size = screen.read(&mut some).unwrap();
-            seen.push_str(std::str::from_utf8(&some[..size]).unwrap());
-            if seen.ends_with("Key: ") && !answered {
-                // Only from now on nothing is shown any more.
-                seen.clear();
-                screen.write_all(keys).unwrap();
-                answered = true;
+        let more = |seen: &mut String| {
+            let limit = Timespec {
+                tv_sec: 5,
+                tv_nsec: 0,
+            };
+            let mut wait = [PollFd::new(&screen, PollFlags::IN)];
+            if poll(&mut wait, Some(&limit)) != Ok(1) {
+                // Ctrl+C ends the question, so that the test ends as well.
+                (&screen).write_all(b"\x03").unwrap();
+                panic!("nothing new on the terminal for 5 seconds after {seen:?}");
             }
+            let mut some = [0; 4096];
+            let size = (&screen).read(&mut some).unwrap();
+            seen.push_str(std::str::from_utf8(&some[..size]).unwrap());
+        };
+        // What was typed too early is still shown, in the same piece or alone.
+        let mut seen = String::new();
+        while !seen.contains("Key: ") {
+            more(&mut seen);
         }
-        seen
+        let (_, after) = seen.split_once("Key: ").unwrap();
+        let mut after = after.to_owned();
+        // Only from now on nothing is shown any more.
+        (&screen).write_all(keys).unwrap();
+        while !after.contains('\n') {
+            more(&mut after);
+        }
+        after
     });
     let output = command.try_clone().unwrap();
     let answer = hidden(&command, output, "Key:", stop);

@@ -115,9 +115,7 @@ impl Recorder {
         self.delivered = Some(self.offset(at));
     }
 
-    // The present broker refuses immediately. M3.4b will supply the two
-    // boot-clock readings around each actual wait for allowance.
-    #[allow(dead_code)]
+    // The two boot-clock readings around an actual wait for allowance.
     pub(super) fn allowance_wait(&mut self, from: i64, to: i64) {
         if self.provider.len() <= LIMIT {
             self.provider.push([self.offset(from), self.offset(to)]);

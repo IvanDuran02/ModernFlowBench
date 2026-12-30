@@ -95,7 +95,7 @@ fn study(example: Example) -> Locked {
 // calculation. No sandbox, broker, worker file or verifier installation.
 fn record(dir: &Path, plan: &Locked, count: usize, example: Example) {
     let run = Run::new(plan, setup()).unwrap();
-    let _lock = journal::install(dir, run.digest(), run.objects()).unwrap();
+    let _lock = journal::install(dir, run.digest(), run.objects(), None).unwrap();
     let mut db = journal::open(dir).unwrap();
     for (i, place) in plan.schedule().iter().take(count).enumerate() {
         let arm = place.arm_id.as_str();
@@ -218,7 +218,7 @@ fn record(dir: &Path, plan: &Locked, count: usize, example: Example) {
             reported.then_some(report.to_string().as_bytes()),
         )
         .unwrap();
-        journal::finish(&mut db, &trial, Some(&activity)).unwrap();
+        journal::finish(&mut db, &trial, Some(&activity), None).unwrap();
     }
     drop(_lock);
     let store = Grades::open(dir, plan).unwrap();
@@ -665,7 +665,7 @@ fn a_pending_attempt_needs_recovery() {
     let plan = locked();
     let run = Run::new(&plan, setup()).unwrap();
     {
-        let _lock = journal::install(&dir.0, run.digest(), run.objects()).unwrap();
+        let _lock = journal::install(&dir.0, run.digest(), run.objects(), None).unwrap();
         let db = journal::open(&dir.0).unwrap();
         let id = "1".repeat(32);
         journal::lease(&db, &id, 0, "test").unwrap();
@@ -686,7 +686,7 @@ fn older_journals_keep_pause_warnings_on_both_summaries() {
     let plan = legacy_plan();
     let run = Run::new(&plan, setup()).unwrap();
     {
-        let _lock = journal::install(&dir.0, run.digest(), run.objects()).unwrap();
+        let _lock = journal::install(&dir.0, run.digest(), run.objects(), None).unwrap();
         let mut db = journal::open(&dir.0).unwrap();
         db.execute_batch("DROP TABLE activity; PRAGMA user_version=1;")
             .unwrap();
@@ -708,7 +708,7 @@ fn older_journals_keep_pause_warnings_on_both_summaries() {
             journal::lease(&db, &report.attempt, cell, "test").unwrap();
             journal::launch(&db, &report.attempt).unwrap();
             let trial = legacy_trial(&run, &plan, report).unwrap();
-            journal::finish(&mut db, &trial, None).unwrap();
+            journal::finish(&mut db, &trial, None, None).unwrap();
             let read =
                 |id| serde_json::from_slice::<Value>(&journal::object(&db, id).unwrap()).unwrap();
             let evidence = read(trial.attempt())["evidence_digest"]

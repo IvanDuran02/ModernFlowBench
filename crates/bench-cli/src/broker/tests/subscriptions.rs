@@ -433,7 +433,7 @@ fn only_a_confirmed_refusal_returns_the_call_slot() {
 }
 
 #[test]
-fn retry_at_or_after_the_deadline_stops_the_plan() {
+fn a_pause_as_long_as_a_fresh_attempt_stops_the_plan() {
     for retry in [10_100, 10_101, i64::MAX] {
         let p = plan();
         let (_dir, b, lease) = start_plan(p);
@@ -657,6 +657,69 @@ fn old_ledgers_reopen_without_granting_the_new_route() {
 }
 
 #[test]
+fn original_handoff_checks_the_account_even_during_a_pause() {
+    // Both ledgers must support original leases. Only v3 has window stops.
+    for original in [true, false] {
+        let dir = if original {
+            v2_ledger()
+        } else {
+            Scratch::new()
+        };
+        let b = if original {
+            Broker::resume(&dir.0, id(0))
+        } else {
+            Broker::create(&dir.0, id(0))
+        }
+        .unwrap();
+        let t = Terms {
+            allowance: 10,
+            ..terms()
+        };
+        login(&b, t);
+        let lease = reserve(&b, t).unwrap();
+        assert_eq!(b.validate_lease(&lease), Ok(()));
+        let peer = Terms {
+            scope: Scope {
+                plan: id(34),
+                attempt: id(35),
+                ..t.scope
+            },
+            ..t
+        };
+        let other = reserve(&b, peer).unwrap();
+        let req = request(peer, 2, 1);
+        let pause = Simulated::Throttled {
+            retry_at_boot_ms: 140,
+        };
+        assert_eq!(b.infer(&other, req, pause), Err(Error::Throttled(140)));
+        assert_eq!(b.validate_lease(&lease), Err(Error::Throttled(140)));
+        assert_eq!(
+            b.validate_new_lease(&lease, 1, 101),
+            Err(Error::Throttled(140))
+        );
+        assert_eq!(b.handoff_deadline(&lease, 1), Ok(150));
+
+        // The peer's dispute freezes the account and its own plan only.
+        assert_eq!(
+            b.reconcile(evidence(req, 3, Charge::Billed(2))),
+            Err(Error::Quarantined)
+        );
+        let own_plan = Id::bind(("plan", t.scope.plan)).hex();
+        assert!(
+            !b.state()
+                .unwrap()
+                .store
+                .db
+                .prepare("SELECT 1 FROM frozen_pool WHERE pool_id=?")
+                .unwrap()
+                .exists([own_plan])
+                .unwrap()
+        );
+        assert_eq!(b.handoff_deadline(&lease, 1), Err(Error::Quarantined));
+    }
+}
+
+#[test]
 fn a_peer_pause_past_the_deadline_stops_without_a_new_dispatch() {
     let p = plan();
     let (_dir, b, lease) = start_plan(p);
@@ -803,14 +866,14 @@ fn a_retry_time_never_supplies_or_hides_a_provider_reset() {
     let long = b.reserve_subscription(peer, id(12)).unwrap();
     at(&b, 9500);
     assert_eq!(
-        b.infer(&lease, call(&lease, 1), rate(None)),
+        b.infer(&lease, call(&lease, 1), rate(Some(19_500))),
         Err(Error::RateLimit)
     );
     assert_eq!(
         b.infer(&long, call(&long, 1), LOST),
-        Err(Error::Throttled(10_500))
+        Err(Error::Throttled(19_500))
     );
-    at(&b, 10_500);
+    at(&b, 19_500);
     assert_eq!(
         b.infer(&long, call(&long, 1), demand(2, 3)),
         Ok(Charge::Included(3))
@@ -870,7 +933,7 @@ fn a_pending_pause_survives_reboot_but_a_completed_wait_does_not() {
 fn a_late_refusal_settles_even_if_the_attempt_expired() {
     let p = plan();
     for (response, stop) in [
-        (rate(None), Error::RateLimit),
+        (rate(None), Error::Throttled(11_101)),
         (empty(None), Error::Allowance(None)),
     ] {
         let (_dir, b, lease) = start_plan(p);
@@ -1063,4 +1126,315 @@ fn handoff_cannot_skip_a_plan_or_window_stop_behind_a_throttle() {
         Err(Error::Allowance(Some(300)))
     );
     assert_eq!(b.calls(), Ok(1));
+}
+
+#[test]
+fn attempt_clock_starts_at_handoff_and_never_borrows_cleanup_time() {
+    let p = plan();
+    let (_dir, b, mut lease) = start_plan(p);
+    assert_eq!(lease.terms().deadline_boot_ms, 70_100);
+    lease.begin_attempt(1100);
+    at(&b, 10_200);
+    assert_eq!(
+        b.infer(&lease, call(&lease, 1), demand(31, 1)),
+        Ok(Charge::Included(1))
+    );
+    at(&b, 11_100);
+    let late = call(&lease, 2);
+    assert_eq!(b.infer(&lease, late, LOST), Err(Error::Expired));
+    assert_eq!(b.entry(late.operation()), Err(Error::Denied));
+    assert_eq!(b.validate_active(&lease, 1), Ok(()));
+    at(&b, 70_100);
+    assert_eq!(b.validate_active(&lease, 1), Err(Error::Expired));
+    assert_eq!(b.calls(), Ok(1));
+
+    let (_dir, b, lease) = start_plan(p);
+    b.state().unwrap().after_commit = Some(10_100);
+    let req = call(&lease, 1);
+    assert_eq!(b.infer(&lease, req, LOST), Err(Error::Expired));
+    assert_eq!(
+        b.entry(req.operation()).unwrap().status,
+        Status::Settled(Charge::ProvenUnsent)
+    );
+    assert_eq!(b.calls(), Ok(0));
+}
+
+#[test]
+fn a_short_pause_near_the_deadline_only_ends_this_attempt() {
+    for retry in [600_100, 610_100] {
+        let p = Subscription {
+            timeout_seconds: 600,
+            ..plan()
+        };
+        let (_dir, b, lease) = start_plan(p);
+        at(&b, 550_100);
+        assert_eq!(
+            b.infer(&lease, call(&lease, 1), rate(Some(retry))),
+            Err(Error::RetryTooLate(retry))
+        );
+        assert_eq!(
+            b.reserve_subscription(p, id(22)).err(),
+            Some(Error::Throttled(retry))
+        );
+        at(&b, retry);
+        let next = b.reserve_subscription(p, id(22)).unwrap();
+        assert_eq!(
+            b.infer(&next, call(&next, 1), demand(31, 4)),
+            Ok(Charge::Included(4))
+        );
+    }
+}
+
+#[test]
+fn a_peer_with_time_left_can_continue_on_the_same_plan() {
+    let p = plan();
+    let (_dir, b, first) = start_plan(p);
+    at(&b, 7_600);
+    let peer = b.reserve_subscription(p, id(22)).unwrap();
+    at(&b, 9_600);
+    assert_eq!(
+        b.infer(&peer, call(&peer, 1), rate(None)),
+        Err(Error::Throttled(10_600))
+    );
+    let request = call(&first, 1);
+    assert_eq!(
+        b.infer(&first, request, LOST),
+        Err(Error::RetryTooLate(10_600))
+    );
+    assert_eq!(b.entry(request.operation()), Err(Error::Denied));
+    at(&b, 10_600);
+    assert_eq!(
+        b.infer(&peer, call(&peer, 2), demand(31, 1)),
+        Ok(Charge::Included(1))
+    );
+    assert_eq!(b.calls(), Ok(2));
+}
+
+#[test]
+fn a_revoked_or_expired_refusal_only_pauses_peers() {
+    for (revoked, now, retry, until) in [
+        (true, 10_200, None, 11_200),
+        (true, 100, Some(50_000), 50_000),
+        (false, 10_200, Some(50_000), 50_000),
+    ] {
+        let p = plan();
+        let (_dir, b, lease) = start_plan(p);
+        let req = call(&lease, 1);
+        let result = concurrent::while_pending(
+            &b,
+            || b.infer(&lease, req, rate(retry)),
+            || {
+                if revoked {
+                    b.revoke(&lease).unwrap();
+                }
+                at(&b, now);
+            },
+        );
+        assert_eq!(
+            result,
+            Err(if revoked {
+                Error::Revoked
+            } else {
+                Error::Expired
+            })
+        );
+        assert_eq!(b.entry(req.operation()).unwrap().status, Status::Refused);
+        assert_eq!(
+            b.reserve_subscription(p, id(22)).err(),
+            Some(Error::Throttled(until))
+        );
+        at(&b, until);
+        b.revoke(&lease).unwrap();
+        b.reserve_subscription(p, id(22)).unwrap();
+    }
+}
+
+#[test]
+fn an_unsent_request_preserves_both_call_budget_and_refusal_streak() {
+    struct Cancel;
+    impl CallMonitor for Cancel {
+        fn allowed(&self) -> bool {
+            false
+        }
+        fn during_reply<T>(&self, _: impl FnOnce() -> T) -> T {
+            panic!("a cancelled operation cannot be sent")
+        }
+    }
+    let p = Subscription {
+        calls_per_attempt: 1,
+        ..plan()
+    };
+    let (_dir, b, lease) = start_plan(p);
+    assert_eq!(
+        b.infer(&lease, call(&lease, 1), rate(None)),
+        Err(Error::Throttled(1100))
+    );
+    at(&b, 1100);
+    let req = call(&lease, 2);
+    assert_eq!(
+        b.infer_while(&lease, req, LOST, &Cancel),
+        Err(Error::Expired)
+    );
+    assert_eq!(
+        b.entry(req.operation()).unwrap().status,
+        Status::Settled(Charge::ProvenUnsent)
+    );
+    assert_eq!(
+        b.infer(&lease, call(&lease, 3), rate(None)),
+        Err(Error::Throttled(3100))
+    );
+    at(&b, 3100);
+    assert_eq!(
+        b.infer(&lease, call(&lease, 4), demand(54, 1)),
+        Ok(Charge::Included(1))
+    );
+    assert_eq!(b.calls(), Ok(3));
+}
+
+#[test]
+fn two_plans_keep_separate_durable_stops_in_one_window() {
+    let a = plan();
+    let (dir, b, lease) = start_plan(a);
+    let peer = Subscription { plan: id(22), ..a };
+    b.approve_subscription(peer, true, true).unwrap();
+    assert_eq!(
+        b.infer(&lease, call(&lease, 1), rate(Some(10_100))),
+        Err(Error::RateLimit)
+    );
+    at(&b, 10_100);
+    let other = b.reserve_subscription(peer, id(23)).unwrap();
+    assert_eq!(
+        b.infer(&other, call(&other, 1), rate(Some(20_100))),
+        Err(Error::RateLimit)
+    );
+    drop(b);
+    let b = Broker::resume(&dir.0, id(0)).unwrap();
+    at(&b, 20_100);
+    b.sign_in(window(a, 10)).unwrap();
+    for p in [a, peer] {
+        assert_eq!(
+            b.reserve_subscription(p, id(24)).err(),
+            Some(Error::RateLimit)
+        );
+    }
+}
+
+#[test]
+fn a_fourth_refusal_without_a_hint_still_pauses_peers() {
+    let p = plan();
+    let (_dir, b, lease) = start_plan(p);
+    let peer = Subscription { plan: id(55), ..p };
+    b.approve_subscription(peer, true, true).unwrap();
+    let other = b.reserve_subscription(peer, id(22)).unwrap();
+    for (n, until) in [(1, 1100), (2, 3100), (3, 7100)] {
+        assert_eq!(
+            b.infer(&lease, call(&lease, n), rate(None)),
+            Err(Error::Throttled(until))
+        );
+        at(&b, until);
+    }
+    assert_eq!(
+        b.infer(&lease, call(&lease, 4), rate(None)),
+        Err(Error::RateLimit)
+    );
+    at(&b, 8099);
+    assert_eq!(
+        b.infer(&other, call(&other, 1), LOST),
+        Err(Error::Throttled(8100))
+    );
+    at(&b, 8100);
+    assert_eq!(
+        b.infer(&other, call(&other, 1), demand(42, 0)),
+        Ok(Charge::Included(0))
+    );
+}
+
+#[test]
+fn own_call_limit_precedes_an_exhausted_window() {
+    let p = Subscription {
+        calls_per_attempt: 1,
+        ..plan()
+    };
+    let (_dir, b, lease) = start_plan(p);
+    assert_eq!(
+        b.infer(&lease, call(&lease, 1), demand(23, 0)),
+        Ok(Charge::Included(0))
+    );
+    b.end_window(p.route, id(10), None).unwrap();
+    assert_eq!(
+        b.infer(&lease, call(&lease, 2), LOST),
+        Err(Error::Exhausted)
+    );
+    assert_eq!(b.calls(), Ok(1));
+}
+
+#[test]
+fn an_original_lease_cannot_clear_a_pause_for_another_boot() {
+    let mut t = terms();
+    t.scope.route.billing = Billing::Subscription;
+    let (_dir, b) = start(t);
+    let lease = reserve(&b, t).unwrap();
+    assert_eq!(
+        b.infer(
+            &lease,
+            request(t, 1, 1),
+            Simulated::Throttled {
+                retry_at_boot_ms: 110
+            }
+        ),
+        Err(Error::Throttled(110))
+    );
+    at(&b, 110);
+    assert_eq!(
+        b.infer(&lease, request(t, 2, 1), demand(42, 1)),
+        Ok(Charge::Included(1))
+    );
+    b.sign_out().unwrap();
+    b.state().unwrap().store.boot = "after reboot".into();
+    login(&b, t);
+    t.scope.attempt = id(44);
+    assert_eq!(reserve(&b, t).err(), Some(Error::NewWindowRequired));
+}
+
+#[test]
+fn a_cancelled_controller_settles_the_refusal_without_stopping_the_plan() {
+    struct Cancel(std::cell::Cell<bool>);
+    impl CallMonitor for Cancel {
+        fn allowed(&self) -> bool {
+            !self.0.get()
+        }
+        fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
+            self.0.set(true);
+            reply()
+        }
+    }
+    let p = plan();
+    let (_dir, b, lease) = start_plan(p);
+    let req = call(&lease, 1);
+    let controller = Cancel(std::cell::Cell::new(false));
+    assert_eq!(
+        b.infer_while(&lease, req, rate(Some(15_000)), &controller),
+        Err(Error::Expired)
+    );
+    assert_eq!(b.entry(req.operation()).unwrap().status, Status::Refused);
+    assert_eq!(
+        b.reserve_subscription(p, id(22)).err(),
+        Some(Error::Throttled(15_000))
+    );
+    at(&b, 15_000);
+    b.reserve_subscription(p, id(22)).unwrap();
+}
+
+#[test]
+fn a_pause_cannot_land_between_the_last_check_and_the_launch_record() {
+    let (_dir, b, lease) = start_plan(plan());
+    let held = b.record_launch(&lease, || b.0.try_lock().is_err()).unwrap();
+    assert!(held);
+    assert!(b.0.try_lock().is_ok());
+    b.end_window(lease.scope().route, lease.window(), None)
+        .unwrap();
+    assert_eq!(
+        b.record_launch(&lease, || panic!()),
+        Err(Error::Allowance(None))
+    );
 }

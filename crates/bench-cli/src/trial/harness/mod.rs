@@ -123,6 +123,26 @@ pub(super) fn version(program: Option<&Installed>) -> u8 {
     }
 }
 
+/// What may be sent for this input. Only a script chooses all of it.
+pub(super) fn approved(
+    program: Option<&Installed>,
+    plan: &Locked,
+    input: String,
+) -> super::Ended<String> {
+    match program {
+        Some(agent) => agent.request(plan, &input),
+        None => Ok(input),
+    }
+}
+
+/// How the conversation ends if a line has this length with its line feed.
+pub(super) fn oversized(program: Option<&Installed>, size: usize) -> Option<(End, String)> {
+    match program {
+        Some(_) => (size > wire::MAX_REQUEST).then(too_large),
+        None => (size > wire::MAX_FRAME).then(|| (End::Protocol, "a line is too long".into())),
+    }
+}
+
 pub(super) fn too_large() -> (End, String) {
     (End::Refused, "model request exceeds 2 MiB".into())
 }

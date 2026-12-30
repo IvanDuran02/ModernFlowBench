@@ -215,6 +215,8 @@ impl ProviderReport {
         if self.provider_limit.is_some() {
             return report.end == End::Interrupted
                 && report.duration_ms.is_some()
+                && report.exit_code.is_none()
+                && report.oom_kills == Some(0)
                 && report.answer.is_none()
                 && !uncertain
                 && accepted < route.calls_per_attempt;
@@ -247,14 +249,16 @@ impl ProviderReport {
         Ok(())
     }
 
-    fn sum(&self, field: impl Fn(&ProviderCall) -> Measure<u64>) -> Result<Value> {
-        // Refused and unsent operations provably did no work. A lost
-        // response, on the other hand, can leave part of the total unknown.
-        let work = self
-            .calls
+    // Refused and unsent operations provably did no work. A lost reply
+    // can leave part of the total unknown.
+    pub(in crate::suite) fn work(&self) -> impl Iterator<Item = &ProviderCall> {
+        self.calls
             .iter()
-            .filter(|call| matches!(call.outcome, CallOutcome::Accepted | CallOutcome::Uncertain));
-        Measure::sum(work.map(field))
+            .filter(|call| matches!(call.outcome, CallOutcome::Accepted | CallOutcome::Uncertain))
+    }
+
+    fn sum(&self, field: impl Fn(&ProviderCall) -> Measure<u64>) -> Result<Value> {
+        Measure::sum(self.work().map(field))
     }
 }
 
@@ -273,6 +277,8 @@ impl Measure<u64> {
                     total += value;
                 }
                 Measure::Unknown { reason, .. } => {
+                    // A partial subtotal already contains a measured part.
+                    known |= reason == Missing::Partial;
                     missing = Some(match missing {
                         Some(previous) if previous != reason => Missing::Missing,
                         _ => reason,

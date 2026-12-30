@@ -179,8 +179,9 @@ def collect(job, run):
     recipe = job["recipe"]
     cargo = recipe["argv"][0] == "/tools/bin/cargo"
     if cargo:
-        # A project can move this folder, even into its read-only source.
-        redirect = ["--config", 'build.build-dir="/tmp/out"']
+        # A project can move this folder, even into its read-only source. And
+        # if an edit deletes the manifest, Cargo would build a parent folder.
+        redirect = ["--config", 'build.build-dir="/tmp/out"', "--manifest-path", "Cargo.toml"]
         recipe = dict(recipe, argv=recipe["argv"] + redirect)
         job = dict(job, recipe=recipe)
     # The probe is a separate Rust consumer. Its dependency must supply

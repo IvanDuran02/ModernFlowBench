@@ -35,7 +35,7 @@ assert not check(body, []), "empty test inventory"
 
 recipe = dict(root="sub", argv=["/tools/bin/cargo", "build", "--config", "setting"])
 redirect = ["--config", 'build.build-dir="/tmp/out"']
-redirected = dict(recipe, argv=recipe["argv"] + redirect)
+redirected = dict(recipe, argv=recipe["argv"] + redirect + ["--manifest-path", "Cargo.toml"])
 job = dict(recipe=recipe, tests=tests)
 profile = ["--config", 'profile.dev.panic="unwind"', "--config", 'profile.dev.lto="off"',
            "--config", 'profile.release.panic="unwind"', "--config", 'profile.release.lto="off"']
@@ -479,7 +479,7 @@ loaded_libraries()
 
 
 def unavailable(command, data, bound):
-    assert json.loads(data)["recipe"]["argv"] == recipe["argv"] + redirect + profile, "linkable Rust library"
+    assert json.loads(data)["recipe"]["argv"] == redirected["argv"] + profile, "linkable Rust library"
     return b"probe-unavailable"
 
 

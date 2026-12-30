@@ -4462,6 +4462,7 @@ GRADING = [
     ("cli", "verifier/collect.py", 'if command == ["/probe"] else build_end', 'if binary is not None else build_end',
      "check-verifier.py"),
     ("cli", "verifier/collect.py", 'recipe["argv"] + redirect', 'recipe["argv"]', "check-verifier.py"),
+    ("cli", "verifier/collect.py", ', "--manifest-path", "Cargo.toml"]', "]", "check-verifier.py"),
     ("cli", "verifier/collect.py", 'metadata(recipe, "--color", "never")', "metadata(recipe)", "check-verifier.py"),
     ("cli", "verifier/collect.py", '    except Exception:\n', '    except ValueError:\n', "check-verifier.py"),
     ("cli", "verifier/collect.py", 'b"", 65536)', 'b"", 1 << 20)', "check-verifier.py"),

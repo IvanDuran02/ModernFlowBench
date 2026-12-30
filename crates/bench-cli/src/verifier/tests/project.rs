@@ -7,7 +7,7 @@ use crate::{
     verifier::project::{Project, review},
 };
 use modernflowbench_core::suite::{
-    Environment, Locked, MAX_BYTES, MAX_FILES,
+    Environment, Locked, MAX_BYTES, MAX_FILES, Refusal,
     fixture::{Fixture, text},
     prepared::{LIMITS, Limits as ServiceLimits, Record},
     verification::{PROJECT_TESTS, Probe, RustTests},
@@ -157,11 +157,33 @@ fn open_project(
     question: u64,
     run: impl FnOnce(crate::prepare::Result<Project<'_>>),
 ) {
+    open_folder(
+        ("", "Cargo.lock"),
+        tree,
+        probe,
+        regression,
+        limits,
+        question,
+        run,
+    )
+}
+
+/// The working directory of the recipe, and the lock file that belongs to it.
+fn open_folder(
+    (folder, lock): (&str, &str),
+    tree: &Tree,
+    probe: Probe,
+    regression: Option<RustTests>,
+    limits: ServiceLimits,
+    question: u64,
+    run: impl FnOnce(crate::prepare::Result<Project<'_>>),
+) {
     let dir = Scratch::new();
     let store = Store::create(&dir.0.join("grading")).unwrap();
     let cargo = std::env::var_os("CARGO").unwrap();
     let root = Path::new(&cargo).parent().unwrap().parent().unwrap();
     let (mut recipe, tools) = rust::library(root, "units").unwrap();
+    recipe.root = folder.into();
     let executable = matches!(probe, Probe::Executable);
     if executable {
         recipe.argv.splice(3..4, ["--bin".into(), "units".into()]);
@@ -170,7 +192,7 @@ fn open_project(
     let proposal = Proposal::new(
         b"private inventory",
         tree.clone(),
-        &["Cargo.lock".into()],
+        &[lock.into()],
         recipe,
         tools,
     )
@@ -1627,6 +1649,84 @@ fn a_program_without_its_libraries_is_no_answer_to_a_question() {
         ),
     ];
     seen_after(&program().tree().unwrap(), Probe::Executable, rows);
+}
+
+/// Without a manifest in the package's folder, Cargo takes one of a parent
+/// folder. Here the package there has the same names and already the answers.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn an_edit_cannot_win_with_the_package_of_a_parent_folder() {
+    let mut f = program();
+    let project = f.0["project"].as_object_mut().unwrap();
+    project.remove(TEST);
+    let inner = |path: &str| format!("legacy/{path}");
+    let source = |body: &str| library(body).replace("../", "../../");
+    let paths = [MANIFEST, "Cargo.lock", "build.rs", "src/main.rs", LIB];
+    for path in paths {
+        project.insert(inner(path), project[path].clone());
+    }
+    project[&*inner(LIB)] = json!(source(ORIGINAL));
+    project[LIB] = json!(library(REFERENCE));
+    let case = &mut f.0["cases"][0];
+    case["candidate"]["regression_checks"] = json!(["small", "zero"]);
+    let checks = case["oracle"]["checks"].as_array_mut().unwrap();
+    checks.retain(|check| check["check_id"] != PROJECT_TESTS);
+    checks.push(json!({"check_id":"zero","input":"0","expected":"0"}));
+    for (id, body) in [
+        ("partial", INCOMPLETE),
+        ("reference", REFERENCE),
+        ("alternative", ALTERNATIVE),
+        ("regression", REGRESSION),
+    ] {
+        case["solutions"][id] = json!({(inner(LIB)): text(&source(body))});
+    }
+    let tree = f.tree().unwrap();
+    let limits = || ServiceLimits {
+        timeout_seconds: 8,
+        ..LIMITS
+    };
+    for probe in [Probe::RustFunction("cost".into()), Probe::Executable] {
+        let place = ("legacy", "legacy/Cargo.lock");
+        open_folder(place, &tree, probe.clone(), None, limits(), 2, |driver| {
+            let mut driver = driver.unwrap();
+            let draft = f.propose(request(), &mut driver).unwrap();
+            let id = draft.digest().to_owned();
+            let plan = draft.lock(&id).unwrap();
+            let run = Run::new(&plan, setup()).unwrap();
+            let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+            let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+            let gone = paths.map(inner);
+            let mut wrong = vec![];
+            for (index, (body, removed, reason)) in [
+                (REFERENCE, &gone[..0], "verified"),
+                (INCOMPLETE, &gone[..0], "requirement"),
+                (INCOMPLETE, &gone[..1], "build_break"),
+                (INCOMPLETE, &gone[..], "build_break"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut files = start.files().clone();
+                files.insert(inner(LIB), File::new(false, source(body).as_bytes()));
+                files.retain(|path, _| !removed.contains(path));
+                let trial = run
+                    .record(&plan, report(index), Some(&Tree::new(files).unwrap()))
+                    .unwrap();
+                let grade = grader.grade(&trial).unwrap().unwrap();
+                let found = grade.record()["outcome"]["reason"].clone();
+                if found != reason {
+                    wrong.push((index, reason, found));
+                }
+            }
+            assert!(wrong.is_empty(), "{}: {wrong:?}", json!(probe));
+        });
+        // A folder without a manifest of its own never becomes a suite.
+        let place = ("src", "Cargo.lock");
+        open_folder(place, &tree, probe, None, limits(), 2, |driver| {
+            let draft = f.propose(request(), &mut driver.unwrap());
+            assert_eq!(draft.err(), Some(Refusal::Unhealthy));
+        });
+    }
 }
 
 /// Every edit works in the build. Only the loader knows what is left of it

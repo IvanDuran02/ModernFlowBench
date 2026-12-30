@@ -85,6 +85,10 @@ fn a_yes_prepares_exactly_what_the_screen_showed() {
     ] {
         assert!(seen.contains(part), "{part}\n{seen}");
     }
+    // A yes to a build must not count for a later run or check.
+    let [grant] = stored(state).try_into().unwrap();
+    let grant = fs::read_to_string(state.join(grant)).unwrap();
+    assert!(grant.contains("\"operation\":\"build\""), "{grant}");
     let id = build_with(state, allowed, pretend).unwrap();
     let saved = stages::environment(state, &id).unwrap();
     assert_eq!(saved.inventory_id, selection.inventory);

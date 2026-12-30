@@ -82,12 +82,17 @@ def rust():
             break
     targets = []
     lib = manifest.get("lib", {})
-    if ("lib" in manifest or package.get("autolib", True)) and str(root / lib.get("path", "src/lib.rs")) in files:
-        if not option(lib, "proc-macro") and set(option(lib, "crate-type") or ["lib"]) & {"lib", "rlib"}:
-            targets.append("lib:" + lib.get("name", name))
+    found = str(root / lib.get("path", "src/lib.rs")) in files
+    library = "lib" in manifest or found and package.get("autolib", True)
+    if library and found and not option(lib, "proc-macro") and set(option(lib, "crate-type") or ["lib"]) & {"lib", "rlib"}:
+        targets.append("lib:" + lib.get("name", name))
+        library = False
     targets += ["bin:" + b for b in sorted(programs(manifest, package))]
     if not targets:
         ask("rust_target", entry, "a build target", "Select a library or declare a [[bin]] program.")
+    elif target is None and library:
+        ask("rust_target", targets, "a supported library",
+            "The library's type or path is not supported. Choose a program to continue without it.")
     elif target not in targets and (target is not None or len(targets) > 1):
         ask("rust_target", targets, "one target", "Choose a library or program.")
     else:

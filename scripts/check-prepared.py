@@ -94,7 +94,6 @@ for text, sources, targets in [
     (new + "[lib]\ncrate-type = ['cdylib', 'rlib']\n", [lib], ["lib:my-unit"]),
     (new + "[lib]\ncrate-type = ['cdylib']\n", [lib], []),
     (new + "[lib]\ncrate_type = ['cdylib']\n", [lib], []),
-    (new + "[lib]\nproc-macro = true\n", [lib, main], ["bin:my-unit"]),
     (new + "[lib]\nproc_macro = true\n", [lib], []),
     (new, [main], ["bin:my-unit"]),
     (new, [extra], ["bin:extra"]),
@@ -122,6 +121,13 @@ for text, sources, targets in [
     for name in targets:
         expect(name, inputs, "Cargo.toml", name, key="target")
         expect(name, nested, "crate/Cargo.toml", name, key="target")
+
+# Never leave out a library without asking. The user can still name a program.
+for text, source in [(new + "[lib]\nproc-macro = true\n", lib), (new + "[lib]\ncrate-type = ['cdylib']\n", lib),
+                     (new + "[lib]\npath = 'src/../src/lib.rs'\n", lib), (unit + "[lib]\n", "src/my-unit.rs")]:
+    inputs = {"Cargo.toml": text, source: "", main: ""}
+    expect([("rust_target", ["bin:my-unit"])], inputs, "Cargo.toml", key="target")
+    expect("bin:my-unit", inputs, "Cargo.toml", "bin:my-unit", key="target")
 
 entry = "crate/Cargo.toml"
 crate = {entry: new, "crate/src/lib.rs": ""}

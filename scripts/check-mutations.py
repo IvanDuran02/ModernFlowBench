@@ -1362,7 +1362,7 @@ CASES = [
     ("cli", "trial/harness/usage.rs", "effort.filter(|_| calls.iter().any(accepted))", "effort",
      "a_repeat_after_a_limit_records_its_own_calls"),
     ("cli", "trial/harness/usage.rs", "call.outcome == CallOutcome::Accepted", "call.outcome != CallOutcome::Accepted",
-     "stored_evidence_names_no_other_program_or_effort"),
+     "a_repeat_after_a_limit_records_its_own_calls"),
     ("cli", "trial/subscription.rs", "if outcome == CallOutcome::Accepted\n                && let Some(agent)", "if let Some(agent)",
      "only_what_a_provider_reports_for_accepted_calls_is_counted"),
     ("cli", "trial/mod.rs", "is_some_and(|agent| !agent.changed());", "is_some();",

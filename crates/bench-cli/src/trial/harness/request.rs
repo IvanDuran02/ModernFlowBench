@@ -65,7 +65,17 @@ impl Policy {
                 && exact(f, &["name", "arguments"])
                 && f["arguments"].is_string()
         };
-        (valid && value["type"] == "function" && self.tools.contains(&name)).then_some(name)
+        // A model can call a tool that does not exist. OpenCode answers that and
+        // repeats the name. Only a declaration offers a tool.
+        let known = if declaration {
+            self.tools.contains(&name)
+        } else {
+            (1..=64).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        };
+        (valid && value["type"] == "function" && known).then_some(name)
     }
 
     fn message(&self, message: &Value) -> bool {

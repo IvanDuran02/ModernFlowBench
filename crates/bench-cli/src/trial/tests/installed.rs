@@ -642,7 +642,12 @@ fn installed_body_has_closed_controls_and_tools() {
         ("/tools/0/type", json!("extension")),
         ("/messages/0/role", json!("developer")),
         ("/messages/0/content", json!([{"url":"example"}])),
-        ("/messages/1/tool_calls/0/function/name", json!("question")),
+        ("/messages/1/tool_calls/0/function/name", json!("")),
+        ("/messages/1/tool_calls/0/function/name", json!("a b")),
+        (
+            "/messages/1/tool_calls/0/function/name",
+            json!("n".repeat(65)),
+        ),
         ("/messages/1/tool_calls/0/function/arguments", json!({})),
     ] {
         let mut bad = body.clone();
@@ -659,6 +664,12 @@ fn installed_body_has_closed_controls_and_tools() {
         let mut bad = body.clone();
         bad.pointer_mut(path).unwrap()["extra"] = json!(null);
         assert!(!approved(&bad.to_string()), "{path}");
+    }
+    // A model called a tool that nobody offered. That is only a report.
+    for name in ["bash", "functions_read", &"n".repeat(64)] {
+        let mut old = body.clone();
+        old["messages"][1]["tool_calls"][0]["function"]["name"] = json!(name);
+        assert!(approved(&old.to_string()), "{name}");
     }
     let mut strict = body.clone();
     strict["tools"][0]["function"]["strict"] = json!(true);

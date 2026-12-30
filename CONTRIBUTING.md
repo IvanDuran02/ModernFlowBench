@@ -60,9 +60,9 @@ The workflow check keeps pull requests away from keys, from write access and fro
 
 The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. The suite check derives every record of the example suite and plans in Python and compares them. The [activity check](docs/roadmap/activity.md#private-activity-1) reconstructs the example documents and counts individual milliseconds in Python. Both implementations must match the same digests and hand calculations. The [report check](docs/report.md#independent-check) compares fifteen private exports with a Python calculation from the trial and grade journals.
 
-Run `.venv/bin/python -I scripts/check-mutations.py` to check all known mistakes locally. This offline check puts mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test or check. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once. One share with four workers peaked at about 3.8 GiB in `/var/tmp` when sampled every three seconds. Allow at least 6 GiB of free space there and more for larger builds. Set `TMPDIR` to use another disk.
+Run `.venv/bin/python -I scripts/check-mutations.py` to check all known mistakes locally. This offline check puts mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test or check. When changing those expressions, update the corresponding mutation in the same PR. A mistake may take three minutes, and each run on the unchanged sources before it ten. It runs up to four builds at once. One share with four workers peaked at about 3.8 GiB in `/var/tmp` when sampled every three seconds. Allow at least 6 GiB of free space there and more for larger builds. Set `TMPDIR` to use another disk.
 
-The [goal](https://github.com/IvanDuran02/ModernFlowBench/issues/67) is under ten minutes from push to the final check, including the wait for runners. Setup checks every target and test name. A pull request replays what belongs to its changes, and the full list runs on `main` after the merge.
+The [goal](https://github.com/IvanDuran02/ModernFlowBench/issues/67) is under ten minutes from push to the final check, including the wait for runners. Setup checks every target and test name. A pull request replays what belongs to its changes, and the full list runs on `main` twice a day.
 
 **On a pull request** CI compares the tested merge with its first parent. It replays new or changed entries and those whose source or test file changed. It also replays:
 
@@ -72,11 +72,11 @@ The [goal](https://github.com/IvanDuran02/ModernFlowBench/issues/67) is under te
 
 Only a change that can break the check itself runs the full list on a pull request: code in `check-mutations.py` outside its entries and `TEST_USERS`, `check-mutation-shards.py`, `ci.yml`, a missing test or an unknown base.
 
-**The risk:** a shared change can leave a single test unable to notice its mistake. The sample holds only some of the tests, so this may show up on `main` after the merge instead of in the pull request. Two more dependencies are followed only on `main`. A changed file that is itself the source of an entry selects just its own entries, even if other code reads it as data, such as `suite/schema.json`. Files that a Python check reads from another folder and other scripts that it runs are not traced.
+**The risk:** a shared change can leave a single test unable to notice its mistake. The sample holds only some of the tests, so this may show up only in the next full list on `main`. Two more dependencies are followed only there. A changed file that is itself the source of an entry selects just its own entries, even if other code reads it as data, such as `suite/schema.json`. Files that a Python check reads from another folder and other scripts that it runs are not traced.
 
 CI aims for 64 entries per job, up to twelve jobs. **Detection of known mistakes** repeats the selection, reports why, lists the previous versions of removed or changed entries and requires each selected entry exactly once, or a skipped matrix when nothing applies. To repeat one full-list job locally, append `--shard 1` through `--shard 12`.
 
-**On `main`** every merge runs [setup](.github/workflows/setup.yml). A full list in progress always finishes. A newer merge replaces only a waiting one, which then shows as cancelled, and the newer run covers both. GitHub's CI badge also says "failing" after a cancelled run, so open the [runs on main](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/ci.yml?query=branch%3Amain) to see the difference. Each run names the merges since the last full list that passed, and a failed one names the mistake that escaped, both under Annotations.
+**On `main`** every merge runs [setup](.github/workflows/setup.yml). The full list runs at 10:17 and 22:17 UTC, because it needs up to twelve runners for up to an hour and pull requests would wait for them. GitHub sometimes starts a scheduled run hours late. To check a merge sooner, start [CI](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/ci.yml) by hand on `main`, for example after a change that can weaken tests anywhere. Neither stops the other. Each run names the merges since the last full list that passed, and a failed one names the mistake that escaped, both under Annotations.
 
 New pushes to a pull request cancel its older runs. Manual CI and release checks each run setup and the full list on their own commit.
 
@@ -128,9 +128,9 @@ Keep changes focused. Explain the behavior, include the commands you ran and not
 
 ## Maintainer release process
 
-[CI](.github/workflows/ci.yml) runs for pull requests, pushes to main and manual dispatches. [Draft release](.github/workflows/release.yml) is triggered by a pushed numeric version tag such as `v0.1.0`. Only maintainers should push release tags.
+[CI](.github/workflows/ci.yml) runs for pull requests, twice a day on main and on manual dispatches. [Draft release](.github/workflows/release.yml) is triggered by a pushed numeric version tag such as `v0.1.0`. Only maintainers should push release tags.
 
-1. Review the release commit on main, including the workflow, license and version metadata. Check that CI passes and the tag does not already exist. Confirm [Linux labs](#linux-labs) passed for that commit, dispatching the workflow on main if needed, and complete the manual tests.
+1. Review the release commit on main, including the workflow, license and version metadata. Check that [Setup](.github/workflows/setup.yml) passed for it, that the last full CI run on main passed and that the tag does not already exist. Confirm [Linux labs](#linux-labs) passed for that commit, dispatching the workflow on main if needed, and complete the manual tests.
 2. Create an annotated tag at the approved commit and push that specific tag. The workflow reruns CI, verifies main ancestry and packages tracked files.
 3. Inspect the draft GitHub release and its notes. Download both assets into one directory and run `sha256sum --check ModernFlowBench.zip.sha256`. Unpack into a new directory and repeat the contributor checks.
 4. Publish the reviewed draft manually when ready. This workflow distributes a source and specification archive. It does not publish to crates.io, deploy a site or upload benchmark data.

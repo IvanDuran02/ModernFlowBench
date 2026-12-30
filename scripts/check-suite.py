@@ -430,7 +430,8 @@ def derive_run(fixture, plan, plan_objects, setup):
 
 
 def subscription_run(bundle, setup, fixture):
-    """Two attempts on the first place. One reset in between, no edit."""
+    """Two attempts on the first place, with one reset in between. Then two that
+    ran out of time while the model was busy. No edit."""
     plan = bundle["plan_digest"]
     record = json.loads(bundle["objects"][plan])
     setup = deepcopy(setup)
@@ -453,26 +454,38 @@ def subscription_run(bundle, setup, fixture):
     calls = [[dict(refused, operation="a" * 64), dict(accepted, operation="b" * 64),
               dict(refused, operation="c" * 64)],
              [dict(accepted, operation="d" * 64), dict(accepted, operation="e" * 64)]]
-    for repeat, rows in enumerate(calls):
-        found, duration = Objects(), 3000 if repeat else 2000
-        name = ("2" if repeat else "1") * 32
+    # The reply to the last request never got complete.
+    lost = dict(value=None, reason="missing")
+    early = dict(accepted, model=unknown, output_tokens=unknown)
+    late = dict(dict.fromkeys(tokens, lost), outcome="uncertain", model=lost, quota_units=lost)
+    calls += [[dict(early, operation=a * 64), dict(late, operation=b * 64)] for a, b in ("34", "56")]
+    limit = record["cell_limit"]
+    known_tokens = [(known(8), known(4)), (known(16), known(8)), *[(dict(lost, reason="partial"), lost)] * 2]
+    for ordinal, rows in enumerate(calls):
+        repeat, timeout = ordinal == 1, ordinal > 1
+        found, duration = Objects(), [2000, 3000, limit + 20000, limit + 20000][ordinal]
+        name = "1256"[ordinal] * 32
         retry = "1" * 32 if repeat else None
+        place = max(0, ordinal - 1)
         observed = dict.fromkeys(["harness_build_digest", "settings_digest", "model_id", "model_release", "effort"],
                                  unknown)
         evidence = found.keep(dict(
-            format="trial-3", setup_digest=root, attempt=name, cell=0, end="exited" if repeat else "interrupted",
+            format="trial-3", setup_digest=root, attempt=name, cell=place,
+            end=["interrupted", "exited", "timeout", "timeout"][ordinal],
             detail=None, duration_ms=duration, paused_ms=0, pause_reason=None, answer_digest=None, edit_digest=None,
             exit_code=1 if repeat else None, oom_kills=0, proof="emptied", protected=[], managed=[], marked=None,
-            omitted_reason="no_capture", window_digest=("8" if repeat else "7") * 64, retry_of=retry,
-            gap_ms=known(60000) if repeat else na, allowance_wait_ms=known(0 if repeat else 1000),
-            provider_limit=None if repeat else "allowance", observed=observed, calls=rows))
+            omitted_reason="no_capture", window_digest=("8" if ordinal else "7") * 64, retry_of=retry,
+            gap_ms=known(60000) if repeat else na, allowance_wait_ms=known([1000, 0, 0, 1000][ordinal]),
+            provider_limit=None if ordinal else "allowance", observed=observed, calls=rows))
         # Only the accepted calls used tokens. No call reported the subsets.
-        usage = dict(input_tokens=known(16 if repeat else 8), output_tokens=known(8 if repeat else 4),
-                     reasoning_tokens=unknown, cached_input_tokens=unknown)
+        # Nobody knows what an open call used.
+        used, written = known_tokens[ordinal]
+        subset = lost if timeout else unknown
+        usage = dict(input_tokens=used, output_tokens=written, reasoning_tokens=subset, cached_input_tokens=subset)
         attempt = found.record(
             ms, [parent], [evidence], kind="attempt", run_id=run, attempt_id="attempt_" + name, lease_id="lease_" + name,
-            cell=record["schedule"][0], retry_of="attempt_" + retry if repeat else None,
-            phase="failed" if repeat else "uncertain", provenance="unknown", observed_controls_digest=None,
+            cell=record["schedule"][place], retry_of="attempt_" + retry if repeat else None,
+            phase="failed" if ordinal else "uncertain", provenance="unknown", observed_controls_digest=None,
             evidence_digest=evidence,
             observed=dict.fromkeys(["model_id", "model_release", "harness_id", "harness_version", "effort"]),
             usage=dict(usage, cost_usd_micros=unknown, duration_ms=known(duration), basis="subscription",
@@ -483,16 +496,18 @@ def subscription_run(bundle, setup, fixture):
     result = dict(digest=root, setup=setup, trials=trials, objects=objects)
     place = record["schedule"][0]
     rows = [dict(attempt="1" * 32, place=place, end="interrupted", provider_limit="allowance"),
-            dict(attempt="2" * 32, place=place, end="exited", expected=dict(phase="failed"))]
+            dict(attempt="2" * 32, place=place, end="exited", expected=dict(phase="failed")),
+            *(dict(attempt=name * 32, place=record["schedule"][cell], end="timeout", waited=waited,
+                   expected=dict(phase="failed")) for name, cell, waited in [("5", 1, False), ("6", 2, True)])]
     derive_grades(dict(fixture, trials=rows), result, regrade=False)
     # By hand: the 1 s wait is inside the first 2 s. Then 60 s away, then 3 s.
     # The grade on the second attempt closes exactly one place in 5 s.
-    parents = [id for t in trials for id in (t["attempt"], t["grades"][0]["digest"])]
+    parents = [id for t in trials[:2] for id in (t["attempt"], t["grades"][0]["digest"])]
     grade = trials[1]["grades"][0]
     selected = json.loads(grade["objects"][grade["digest"]])
     cells = Objects()
     cell = cells.record(ms, parents, [], kind="cell", run_id=run, cell=place, grade_id=selected["grade_id"],
-                        attempt_ids=["attempt_" + row["attempt"] for row in rows],
+                        attempt_ids=["attempt_" + row["attempt"] for row in rows[:2]],
                         outcome=dict(status="fail", strict_pass=False, reason="abandoned",
                                      regression="unknown", drift="unknown"),
                         usage=dict(input_tokens=known(24), output_tokens=known(12), reasoning_tokens=unknown,
@@ -537,7 +552,7 @@ def subscription_journal(run):
     operation = "INSERT INTO operation VALUES(?,?)"
     receipt = "INSERT INTO provider_call VALUES(?,?)"
     assert next_turn() == [(0, None)]
-    for ordinal, trial in enumerate(run["trials"]):
+    for ordinal, trial in enumerate(run["trials"][:2]):
         store(trial["objects"])
         attempt = json.loads(trial["objects"][trial["attempt"]])
         row = json.loads(trial["objects"][attempt["evidence_digest"]])
@@ -680,7 +695,7 @@ def derive_grades(fixture, run, regrade=True, pin=None):
                 reason = "verified" if all(r in met or not r["mandatory"] for r in required) else "requirement"
                 if regression == "major":
                     reason = "regression"
-        elif row.get("provider_limit"):
+        elif row.get("provider_limit") or row.get("waited"):
             reason = "infra"
         elif row["expected"]["phase"] == "failed":
             reason = "task_timeout" if row["end"] == "timeout" else "abandoned"
@@ -875,6 +890,10 @@ for grade, actual in zip(pinned, bundles["pinned"], strict=True):
 assert named, "an example with a reason"
 
 subscribed = subscription_run(bundles["subscription"], setup, fixture)
+for trial in subscribed["trials"][2:]:
+    late = json.loads(trial["objects"][json.loads(trial["objects"][trial["attempt"]])["evidence_digest"]])
+    # Whether the call was paid is open. The model was too slow either way.
+    assert private.is_valid(late), "An open call has to allow a timeout"
 subscription_journal(subscribed)
 validate(subscribed["combined"]["objects"])
 for trial in subscribed["trials"]:
@@ -1024,6 +1043,11 @@ invalid = {
         lambda d: d["calls"][0].update(outcome="uncertain"), lambda d: d["calls"][0].pop("quota_units"),
         lambda d: d["calls"][0]["model"].update(reason="unavailable"),
         lambda d: d["calls"][0]["input_tokens"].update(value=0),
+        # Only a proof of a busy model lets an open call count against the worker.
+        *(lambda d, change=change: (d.update(dict(provider_limit=None, **change)),
+                                    d["calls"][0].update(outcome="uncertain")) for change in [
+            dict(end="exited", exit_code=1), dict(end="out_of_memory", oom_kills=1),
+            dict(end="protocol"), dict(end="refused")]),
         lambda d: d["calls"][1]["model"].update(value="bad model"),
         lambda d: d["calls"][1]["output_tokens"].update(value=-1)],
     "run-setup-2": [

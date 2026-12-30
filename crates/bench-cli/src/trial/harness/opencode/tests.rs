@@ -158,6 +158,8 @@ fn opencode_answers_with_its_last_step() {
     assert_eq!(print(&[&first, &nothing], ""), answer);
     let late = [start("a"), finish("a", "tool-calls"), first[2].clone()];
     assert_eq!(print(&[&late], ""), broken);
+    // This call belongs to an earlier step.
+    assert_eq!(print(&[&first, &nothing, &first[2..3]], ""), answer);
     // It ended well but never finished, or nobody can tell.
     assert_eq!(print(&[&[start("a"), finish("a", "length")]], ""), broken);
     assert_eq!(print(&[], ""), broken);

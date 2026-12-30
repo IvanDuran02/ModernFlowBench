@@ -123,10 +123,7 @@ fn run_with(
     };
     let inference = account.inference(&turn, &mut provider).unwrap();
     let trial = runner.run(turn, Some(inference), cancel).unwrap();
-    // Without time for its reply the last one never leaves.
-    let late = matches!(trial.report().end, End::Timeout | End::Cancelled);
-    let sent = seen.len() - usize::from(late);
-    assert_eq!(account.broker.calls(), Ok(sent as u64));
+    assert_eq!(account.broker.calls(), Ok(seen.len() as u64));
     (trial, seen)
 }
 

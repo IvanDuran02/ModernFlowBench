@@ -47,7 +47,7 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 
 ### Tools of a prepared project
 
-A plan with a [prepared project](suite.md#use-a-prepared-project) names every tool of the approved build with its digest. Pass the installation, for example from `rust::library`, to `Runner::create_installed` or `Runner::open_installed`. It must lead to exactly the files in the record. Workers find those below `/tools` at the same place, read-only and alike in every arm. Tools in `/usr` are checked too, but a worker already has them. A project whose tools are all in `/usr` needs no mount and keeps the sandbox digest of an ordinary run.
+A plan with a [prepared project](suite.md#use-a-prepared-project) names every tool of the approved build with its digest. Pass the installation, for example from `rust::library`, to `Runner::create_installed` or `Runner::open_installed`. It must lead to the files in the record. Others are ignored. Workers find those below `/tools` at the same place, read-only and alike in every arm. Tools in `/usr` are checked too, but a worker already has them. A project whose tools are all in `/usr` needs no mount and keeps the sandbox digest of an ordinary run.
 
 If Cargo is among them, `cargo test`, `cargo clippy` and `cargo fmt` work without further settings:
 
@@ -58,20 +58,38 @@ If Cargo is among them, `cargo test`, `cargo clippy` and `cargo fmt` work withou
 | `CARGO_NET_OFFLINE` | `true` | A dependency that is not in the lock fails at once with the name of the package. |
 | `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` | The compiler of the approved recipe | `/usr/bin/cc` can lead through `/etc`, which no sandbox has. |
 
-A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. Workers get [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`, even if this computer or the project has them. Projects with registry packages are refused for now, because no worker gets the archives yet. A [pooled run](admission.md) cannot supply tools either, so a plan that needs them gives `Tools`.
+A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. Workers get [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`, even if this computer or the project has them. Projects with registry packages are refused for now, because no worker gets the archives yet. A [pooled run](admission.md) takes no installation, so a plan that needs tools from outside `/usr` gives `Tools` unless their [copy](#copies-of-tools) is complete.
 
 The coordinator checks the tools four times:
 
 | When | Check | If a tool is not the approved one |
 | --- | --- | --- |
-| Creating or opening a run | All files are hashed. A kept copy in another folder is fine. | `Tools` names it. There is no run, or it stays as it was. |
+| Creating or opening a run | All files are hashed, those outside `/usr` in their [copy](#copies-of-tools). A lost attempt is [recorded first](#how-a-trial-ends). | `Tools` names it. There is no run, or no new trial. |
 | Before preparing a sandbox | Device, inode, length and change time. Only a file with a difference is hashed again. The same bytes are still the approved tool, for example after a repeated installation. | `Tools` names it. The place stays free. |
 | Right before the launch | Device, inode, length and change time only. | `not_started`, and the detail names the tool. The place stays free. This holds even for the same bytes, because the open sandbox may have another file. |
 | After stopping the worker | Device, inode, length and change time only. | `interrupted` in every arm, even for the same bytes, because nobody knows what the worker saw in between. A provider limit then permits no repeat. |
 
-The checks hash hundreds of megabytes once per run and read only metadata after that. They assume a trusted installation. Update a toolchain between runs, or keep a copy of the old one until the run is closed.
+The checks hash hundreds of megabytes once per run and read only metadata after that. They assume a trusted installation. An update of tools in `/usr` stops the run until their approved version is back.
 
-The worker can see the host path of each mounted tool in `/proc/self/mountinfo`. A toolchain in a home folder [reveals the login name](https://github.com/IvanDuran02/ModernFlowBench/issues/140) this way. See the advice for [installed programs](#private-executable-protocol-v3).
+### Copies of tools
+
+A worker can read in `/proc/self/mountinfo` where each of its files comes from. A toolchain or program is often in a home folder, so its path would tell an agent the login name of the user. The coordinator therefore copies everything outside `/usr` to `/var/tmp/modernflowbench-1/` and mounts it from there. This holds for the tools of a prepared project and for an [installed program](#private-executable-protocol-v3), in every arm. If another user of the computer has this folder, the number is the next one up to 64.
+
+| Rule | Details |
+| --- | --- |
+| Private | Only the user can open the folder. It is refused if it is a link or open to others. Copies are read-only even for the user. |
+| Complete | Each list of files has one folder, named by its digest. The files are hashed while they are copied to a temporary folder and once more after they were moved into place. Runs that start at once share one copy. |
+| Checked | Creating or opening a run hashes the whole copy. A missing or damaged file is made again from the installation, for example after `systemd-tmpfiles` deleted it. That service removes files in `/var/tmp` after 30 days by default, but leaves a folder alone while a run has it open. |
+| Never replaced by other bytes | An update of the toolchain does not affect a run with a complete copy. If a file is lost as well, opening gives `Tools` with its place. Install the old version, or prepare the project again and start a new run. |
+| Bounded | All copies together take at most 2 GiB, enough for three Rust toolchains, and 2 GiB of the disk stay free. The ones unused for longest go first, but never one that an open run uses. If that is not enough, nothing is created or deleted, and `Space` says how many bytes are missing. |
+
+A new copy of a Rust toolchain took 1.1 seconds on [the measured host](prepare.md#what-the-lab-measured), and checking it again 0.3 seconds. It has 98 files with 646 MB.
+
+### What a worker learns about the computer
+
+The [lab](#reproduce) installs a toolchain and a program below an invented login name. Then scripts and installed programs search everything that they can read outside `/usr`, in every arm. They find neither that name nor the login name, home folder, computer name or machine ID of the real user. The number of the user is not visible either. The start options of the kernel and the list of sound devices are hidden because they contain such names.
+
+**The name of the disk stays visible.** Bubblewrap shows where `/usr` and the copies are stored, for example `/dev/mapper/ann--laptop-root`. `trial::disks` returns these names. [Before a run with a real provider](https://github.com/IvanDuran02/ModernFlowBench/issues/145) the user has to see and approve them, because an agent can send them.
 
 ## How a trial ends
 
@@ -168,11 +186,9 @@ Everything from the worker is untrusted, and so is every file that it leaves. Al
 
 [Schema](../crates/bench-cli/src/trial/fixtures/executable-v3.schema.json) · [Example with three possible endings](../crates/bench-cli/src/trial/fixtures/installed.jsonl) · [Negative cases](../crates/bench-cli/src/trial/wire.rs) · [Stand-in](../crates/bench-cli/src/trial/fixtures/standin.py)
 
-Use `Installed::inspect` on a trusted executable before each `Runner::create_installed` or `Runner::open_installed`. The program and Python together may be up to 2 GiB. Inspection hashes the program without keeping a copy and refuses even a grader marker prefix. The launch binds it read-only at `/tools/agent`. The kernel can share its file pages. Only the small relay is copied per trial. Neither the host path nor the installed file goes in the journal. Keep the installation available to resume.
+Use `Installed::inspect` on a trusted executable before each `Runner::create_installed` or `Runner::open_installed`. The program and Python together may be up to 2 GiB. Inspection hashes the program and refuses even a grader marker prefix. The launch binds it read-only at `/tools/agent`, from a [copy](#copies-of-tools) unless it is in `/usr`. The kernel can share its file pages. Only the small relay is copied per trial. Neither the host path nor the installed file goes in the journal. Keep the installation available to resume.
 
-Use an installation path without private information, such as a system package under `/usr/bin`. The worker can see the source path of a bind mount in `/proc/self/mountinfo` and could include it in a model request or its answer.
-
-The controller checks device, inode, byte length and change time before launch and after stopping. A change detected before launch leaves the turn free. A change during a trial invalidates its result. This assumes a trusted installation and does not defend against a hostile host. The worker digest is the SHA-256 of the installed program. The settings digest binds the installed files, relay, model, effort, tools, output limit in tokens, disabled header and chunk timeouts and both line limits. It enters the sandbox digest and the approval scope. Opening with changed settings or the other protocol fails. Existing scripts and stored runs keep v2 unchanged. There is no automatic conversion.
+The controller checks device, inode, byte length and change time of the mounted file before launch and after stopping. An update of the installation does not affect an open run. A change detected before launch leaves the turn free. A change during a trial invalidates its result. This assumes a trusted installation and does not defend against a hostile host. The worker digest is the SHA-256 of the installed program. The settings digest binds the installed files, relay, model, effort, tools, output limit in tokens, disabled header and chunk timeouts and both line limits. It enters the sandbox digest and the approval scope. Opening with changed settings or the other protocol fails. Existing scripts and stored runs keep v2 unchanged. There is no automatic conversion.
 
 The [relay](../crates/bench-cli/src/trial/harness/relay.py) starts as `/adapter --mfb-v3`. It gives the program a loopback URL and JSON settings as arguments and writes the prompt to standard input. The stand-in posts one request at a time to `/v1/chat/completions` and writes the answer to standard output. Only the coordinator may dispatch. No HTTP headers, destination or authority cross this interface. The coordinator owns the deadline and cancellation.
 
@@ -230,7 +246,9 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 | `Busy` | Another process has this run open. |
 | `Space` | Free at least 128 MiB where the run is stored. |
 | `Sandbox` | This computer cannot start a sandbox, so this place is still free. A text with `needs` names what is [missing](#requirements). `needs a user session` means that the service manager of the user does not answer. Log in as that user, or run `loginctl enable-linger`. `did not start` can mean that user namespaces are forbidden, or that the memory limit is too low. If opening a run gives this, the last attempt has no result yet. It gets one as soon as opening works again. |
-| `Tools` | The named tool is missing, has other bytes than in the approved preparation, or was not part of it. No worker started. Supply the toolchain of the preparation, or prepare the project again and start a new run. |
+| `Tools` with a place, such as `/tools/bin/cargo` | This tool is missing, has other bytes than in the approved preparation, or was not part of it. No worker started. Install the old version, or prepare the project again and start a new run. For `/tools/agent`, install the old version of the program. |
+| `Tools` with `Space` | So many bytes are missing on the disk with `/var/tmp` for a [copy of the tools](#copies-of-tools). Nothing was created or deleted. Free that much space. |
+| `Tools` with a text about copies | The [folder](#copies-of-tools) in `/var/tmp` is a link or open to other users, its disk permits no programs (`noexec`), open runs need all 2 GiB, or another run has worked on the copies for a minute. Close other runs, or delete the folder while no run is open. A toolchain in `/usr` needs no copy. |
 | `Stuck` | Look at the named service with `systemctl --user status`. End it, then open the run again. |
 | `Provider` | No worker started. Show the plan or window stop message. The remaining places stay open. |
 | `Cancelled` | The user cancelled before lease issue. The turn stays open. |
@@ -249,7 +267,7 @@ The conventions are those of the [suite formats](suite.md#private-formats), and 
 | `run-setup-2` | `plan_digest` | The confirmed plan. |
 | | `setup.stamp` | `namespace` is random and names the run. `created_ms` is its start in Unix milliseconds. |
 | | `setup.worker_digest` | The bytes of the worker. |
-| | `setup.sandbox_digest` | How the sandbox is set up, without the limits. With tools of a prepared project below `/tools` it also covers their places and digests and the [variables](#tools-of-a-prepared-project). Of the programs in `/usr` it covers only those pinned for an installed worker. |
+| | `setup.sandbox_digest` | How the sandbox is set up, without the limits. With tools of a prepared project below `/tools` it also covers their places and digests and the [variables](#tools-of-a-prepared-project), but not where they are stored. Of the programs in `/usr` it covers only those pinned for an installed worker. |
 | | `setup.limits` | `memory_bytes` for everything together. `project_bytes` and `home_bytes`, which a worker can add to the files of its arm. `scratch_bytes` for `/tmp`, and again for `/dev/shm`. `cpu_percent`, where 100 is one processor. `tasks`, a count of processes and threads. All sizes are multiples of the memory page. |
 | | `setup.limits.inference` | `null` disables inference. Otherwise `requests` allows 1 to 10,000 calls per trial. `units` is the total subscription allowance per trial. Each call needs at least `units_per_request` remaining, from 1 to `units`. |
 | `trial-2` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |

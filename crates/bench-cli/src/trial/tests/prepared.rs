@@ -89,6 +89,20 @@ pub(in crate::trial) fn create<'p>(
     Runner::create_worker(host, dir, plan, setup().stamp, worker, tools, limits)
 }
 
+/// The same with a script or an installed program.
+pub(in crate::trial) fn start_on<'p>(
+    host: Box<dyn Host>,
+    dir: &Path,
+    plan: &'p Locked,
+    (script, program): (&[u8], Option<Installed>),
+    tools: Installation,
+) -> Result<Runner<'p>> {
+    let relay = program.as_ref().map(Installed::relay);
+    let worker = (relay.as_deref().unwrap_or(script), program);
+    let Setup { stamp, limits, .. } = setup();
+    Runner::create_worker(host, dir, plan, stamp, worker, tools, limits)
+}
+
 pub(in crate::trial) fn start<'p>(
     fake: &Fake,
     plan: &'p Locked,
@@ -106,8 +120,20 @@ fn wrong(place: &str) -> Option<Error> {
     Some(Error::Tools(prepare::Error::Tool(place.into())))
 }
 
+/// What a worker gets at this place, or the system's own tool.
+fn used(runner: &Runner<'_>, copy: &Copy, place: &str) -> PathBuf {
+    let [_, files] = runner.extra.arguments();
+    let mut files = files.chunks(3).filter(|mount| mount[2] == place);
+    files
+        .next()
+        .map_or(copy.file(place), |mount| (&mount[1]).into())
+}
+
 /// The same bytes in a new file, as after a repeated installation.
-fn rewrite(file: &Path, bytes: &[u8]) {
+pub(super) fn rewrite(file: &Path, bytes: &[u8]) {
+    // A finished copy is read-only.
+    let folder = file.parent().unwrap();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
     // The old file stays until then, so the new one cannot get its number.
     let new = file.with_extension("new");
     executable(&new, bytes);
@@ -134,7 +160,10 @@ fn every_arm_gets_exactly_the_checked_tools() {
     let env = env.map(|(name, value)| ["--setenv", name, value].map(String::from));
     // The system's own compiler is checked, but it is already in `/usr`.
     let files = [CARGO, RUSTDOC, DRIVER].map(|place| {
-        let file = copy.file(place).into_os_string().into_string().unwrap();
+        let file = used(&runner, &copy, place);
+        assert!(file.starts_with(fake.0.scratch.0.join("modernflowbench-1")));
+        assert_eq!(fs::read(&file).unwrap(), place.as_bytes());
+        let file = file.into_os_string().into_string().unwrap();
         ["--ro-bind".into(), file, place.into()]
     });
     let supplied = fake.0.supplied.lock().unwrap();
@@ -148,29 +177,95 @@ fn every_arm_gets_exactly_the_checked_tools() {
 fn a_run_needs_the_tools_of_its_preparation() {
     let (plan, copy) = (project(), copy());
     let fake = Fake::new(|inside, _| inside.answer());
-    assert_eq!(fake.create(&plan).err(), wrong(CARGO));
+    assert_eq!(fake.create(&plan).err(), wrong(CC));
     // Even a tool that no worker gets on its own.
     for place in [DRIVER, CC] {
         executable(&copy.file(place), b"other");
         assert_eq!(start(&fake, &plan, copy.tools()).err(), wrong(place));
         executable(&copy.file(place), place.as_bytes());
     }
-    let more = Copy::new(&[CARGO, RUSTDOC, DRIVER, CC, "/tools/more"]);
-    let refused = start(&fake, &plan, more.tools());
-    assert_eq!(refused.err(), wrong("/tools/more"));
-    assert!(!fake.dir().exists());
     let unprepared = locked();
     let refused = start(&fake, &unprepared, copy.tools());
     assert_eq!(refused.err(), wrong(CARGO));
+    assert!(!fake.dir().exists());
 
-    drop(start(&fake, &plan, copy.tools()).unwrap());
-    assert_eq!(fake.open(&plan).err(), wrong(CARGO));
+    // The record decides what a worker gets, not the installation.
+    let more = Copy::new(&[CARGO, RUSTDOC, DRIVER, CC, "/tools/more"]);
+    let runner = start(&fake, &plan, more.tools()).unwrap();
+    assert_eq!(runner.extra.arguments()[1].len(), 3 * 3);
+    drop(runner);
     executable(&copy.file(CC), b"other");
     assert_eq!(open(&fake, &plan, copy.tools()).err(), wrong(CC));
     // An update can leave the old toolchain at another place.
     let kept = self::copy();
     let mut runner = open(&fake, &plan, kept.tools()).unwrap();
     assert_eq!(run_next(&mut runner).unwrap().report().end, End::Collected);
+}
+
+#[test]
+fn a_run_goes_on_with_its_copy_after_an_update() {
+    let (plan, copy) = (project(), copy());
+    let fake = Fake::new(|inside, _| inside.answer());
+    let mut runner = start(&fake, &plan, copy.tools()).unwrap();
+    let file = used(&runner, &copy, DRIVER);
+    let folder = fs::File::open(file.parent().unwrap()).unwrap();
+    // Nobody may remove the copy as long as the run is open.
+    let lock = || DirectoryLock::new(folder.try_clone().unwrap());
+    // The user updates the toolchain during a trial and between two.
+    let source = copy.file(DRIVER);
+    ON_OPEN.set(Some(Box::new(move || rewrite(&source, b"new"))));
+    for _ in 0..2 {
+        assert!(lock().is_err());
+        assert_eq!(run_next(&mut runner).unwrap().report().end, End::Collected);
+    }
+    drop(runner);
+    drop(lock().unwrap());
+    let runner = open(&fake, &plan, copy.tools()).unwrap();
+    assert!(lock().is_err());
+    drop(runner);
+
+    // `systemd-tmpfiles` can delete single old files between two sessions.
+    let lose = || {
+        rewrite(&file, b"");
+        fs::remove_file(&file).unwrap();
+    };
+    lose();
+    assert_eq!(open(&fake, &plan, copy.tools()).err(), wrong(DRIVER));
+    rewrite(&copy.file(DRIVER), DRIVER.as_bytes());
+    let mut runner = open(&fake, &plan, copy.tools()).unwrap();
+    assert_eq!(run_next(&mut runner).unwrap().report().end, End::Collected);
+    // This is a mistake of somebody else while the run is open.
+    lose();
+    assert_eq!(run_next(&mut runner).err(), wrong(DRIVER));
+    drop(runner);
+    let mut runner = open(&fake, &plan, copy.tools()).unwrap();
+    assert_eq!(run_next(&mut runner).unwrap().report().end, End::Collected);
+}
+
+#[test]
+fn a_run_without_space_for_its_tools_leaves_nothing_behind() {
+    let (plan, copy) = (project(), copy());
+    let fake = Fake::new(|inside, _| inside.answer());
+    fake.0.reserve.store(1 << 62, Ordering::Relaxed);
+    let refused = start(&fake, &plan, copy.tools()).err();
+    let Some(Error::Tools(prepare::Error::Space(missing))) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(missing > 1 << 61);
+    assert!(!fake.dir().exists());
+    let copies = fake.0.scratch.0.join("modernflowbench-1");
+    assert_eq!(fs::read_dir(copies).unwrap().count(), 0);
+    fake.0.reserve.store(0, Ordering::Relaxed);
+    start(&fake, &plan, copy.tools()).unwrap();
+}
+
+#[test]
+fn a_mount_needs_a_place_that_names_nobody() {
+    let (plan, copy) = (project(), copy());
+    let record = &plan.preparation().unwrap().record.tools;
+    let tools = copy.tools().verify(record).unwrap();
+    let refused = Error::Sandbox("would show where a tool is installed");
+    assert_eq!(extra::Extra::default().mount(&tools), Err(refused));
 }
 
 /// Everything in the journal of this run.
@@ -259,24 +354,25 @@ fn tools_are_read_again_before_a_launch_if_somebody_wrote_them() {
     let mut runner = start(&fake, &plan, copy.tools()).unwrap();
     let count = |runner: &Runner<'_>| runner.receipts().unwrap().len();
     for (cell, place) in [DRIVER, CC].into_iter().enumerate() {
+        let file = used(&runner, &copy, place);
         // Between two trials.
-        rewrite(&copy.file(place), b"other");
+        rewrite(&file, b"other");
         assert_eq!(run_next(&mut runner).err(), wrong(place));
         assert_eq!(count(&runner), 3 * cell);
-        rewrite(&copy.file(place), place.as_bytes());
+        rewrite(&file, place.as_bytes());
 
         // While the sandbox opens. It can already hold another file, even if
         // the approved bytes are back.
         for bytes in [b"other".as_slice(), place.as_bytes()] {
-            let file = copy.file(place);
-            ON_OPEN.set(Some(Box::new(move || rewrite(&file, bytes))));
+            let changed = file.clone();
+            ON_OPEN.set(Some(Box::new(move || rewrite(&changed, bytes))));
             let trial = run_next(&mut runner).unwrap();
             assert_eq!(trial.report().end, End::NotStarted);
             let detail = format!("prepared tool changed: {place}");
             assert_eq!(trial.report().detail, Some(detail));
             assert_eq!(runner.turn().unwrap().unwrap().cell, cell);
             // The same bytes in a new file are still the approved tool.
-            rewrite(&copy.file(place), place.as_bytes());
+            rewrite(&file, place.as_bytes());
         }
         let trial = run_next(&mut runner).unwrap();
         assert_eq!(
@@ -298,7 +394,7 @@ fn tools_written_during_a_trial_invalidate_it_in_every_arm() {
     });
     let mut runner = start(&fake, &plan, copy.tools()).unwrap();
     for place in plan.schedule().iter().zip([DRIVER, CC].iter().cycle()) {
-        let (file, place) = (copy.file(place.1), *place.1);
+        let (file, place) = (used(&runner, &copy, place.1), *place.1);
         let stop = move || rewrite(&file, place.as_bytes());
         *fake.0.stopping.lock().unwrap() = Some(Box::new(stop));
         let trial = run_next(&mut runner).unwrap();

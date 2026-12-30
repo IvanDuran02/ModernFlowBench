@@ -4,6 +4,7 @@
 //! The coordinator writes down what it is about to do, starts a worker in a
 //! disposable sandbox, answers its requests, stops everything in the sandbox,
 //! and only then reads what the worker left.
+mod disks;
 mod extra;
 mod files;
 pub mod grading;
@@ -46,6 +47,7 @@ use std::{
 };
 use watch::{Reading, Watch};
 
+pub use disks::disks;
 pub use journal::{Receipt, computer::Computer};
 
 /// Memory that a worker needs at least, besides its own file and those of its
@@ -247,7 +249,7 @@ impl<'p> Runner<'p> {
         dir: &Path,
         plan: &'p Locked,
         stamp: Stamp,
-        (worker, program): (&[u8], Option<Installed>),
+        (worker, mut program): (&[u8], Option<Installed>),
         tools: Installation,
         limits: Limits,
     ) -> Result<Self> {
@@ -268,7 +270,7 @@ impl<'p> Runner<'p> {
             sandbox_digest: sha(extra.sandbox(&*host, settings))?,
             limits,
         };
-        let tools = extra.supply(plan, program.as_ref(), tools)?;
+        let tools = extra.supply(&host.copies(), plan, program.as_mut(), &tools)?;
         let computer = host.computer()?;
         let run = Run::new(plan, setup)?;
         memory(plan, &run.setup().limits, worker)?;
@@ -312,7 +314,7 @@ impl<'p> Runner<'p> {
         host: Box<dyn Host>,
         dir: &Path,
         plan: &'p Locked,
-        program: Option<Installed>,
+        mut program: Option<Installed>,
         tools: Installation,
     ) -> Result<Self> {
         let lock = lock(dir)?;
@@ -355,7 +357,10 @@ impl<'p> Runner<'p> {
         {
             return Err(Error::Version);
         }
-        let tools = runner.extra.supply(plan, program.as_ref(), tools)?;
+        let copies = runner.host.copies();
+        let tools = runner
+            .extra
+            .supply(&copies, plan, program.as_mut(), &tools)?;
         (runner.program, runner.tools) = (program, tools.into());
         Ok(runner)
     }

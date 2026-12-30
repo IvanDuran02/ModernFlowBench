@@ -6,7 +6,7 @@ use super::{
     harness::{self, Installed},
     sandbox::Host,
 };
-use crate::prepare::{self, Installation, Tools};
+use crate::prepare::{self, Copies, Installation, Tools};
 use modernflowbench_core::{
     inventory::digest,
     suite::{
@@ -45,18 +45,21 @@ impl Extra {
         Ok(extra)
     }
 
-    /// Check the tools of the project, and mount them and the program for its
+    /// Check the tools of the project and the program, and mount them for its
     /// workers. Without a preparation there are no tools to supply.
     pub fn supply(
         &mut self,
+        copies: &Copies,
         plan: &Locked,
-        program: Option<&Installed>,
-        installation: Installation,
+        program: Option<&mut Installed>,
+        installation: &Installation,
     ) -> Result<Tools> {
         let none = BTreeMap::new();
         let approved = plan.preparation().map_or(&none, |p| &p.record.tools);
-        let tools = installation.verify(approved).map_err(Error::Tools)?;
+        let tools = copies.supply(approved, installation);
+        let tools = tools.map_err(Error::Tools)?;
         if let Some(program) = program {
+            program.tools = copies.keep(&program.tools).map_err(Error::Tools)?;
             self.mount(&program.tools)?;
         }
         self.mount(&tools)?;
@@ -64,7 +67,10 @@ impl Extra {
     }
 
     /// One place cannot hold two files. The record names its own places.
-    fn mount(&mut self, tools: &Tools) -> Result<()> {
+    pub(super) fn mount(&mut self, tools: &Tools) -> Result<()> {
+        if !tools.neutral() {
+            return Err(Error::Sandbox("would show where a tool is installed"));
+        }
         for (place, file) in tools.mounts() {
             let refused = || Error::Tools(prepare::Error::Tool(place.into()));
             let file = file.to_str().ok_or_else(refused)?;

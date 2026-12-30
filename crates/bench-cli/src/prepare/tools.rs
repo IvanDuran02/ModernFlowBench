@@ -1,5 +1,6 @@
 //! A trusted installation and its short-lived checks. Only sandbox paths
 //! and contents enter the record. Host paths never come from a recipe.
+pub(crate) mod copies;
 use super::{Error, Result};
 use modernflowbench_core::suite::prepared::Tool;
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
@@ -7,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, Metadata},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
 };
@@ -38,6 +39,8 @@ pub struct Installation(pub(super) BTreeMap<String, PathBuf>);
 pub struct Tools {
     files: BTreeMap<String, (PathBuf, Identity)>,
     pub(super) pins: BTreeMap<String, Tool>,
+    /// Nobody removes the copies among these files before the end of this.
+    copies: Option<copies::Used>,
 }
 
 impl Installation {
@@ -96,6 +99,16 @@ impl Installation {
 }
 
 fn inspect(path: &Path, remaining: u64, agent: bool) -> io::Result<(Identity, Tool)> {
+    read(path, remaining, agent, &mut io::sink())
+}
+
+/// Hash a file. Without `agent`, `copy` gets every byte that was hashed.
+fn read(
+    path: &Path,
+    remaining: u64,
+    agent: bool,
+    copy: &mut dyn Write,
+) -> io::Result<(Identity, Tool)> {
     // Inspect first. Never open a pipe or device as an installed tool.
     let handle = File::from(openat2(
         CWD,
@@ -132,7 +145,17 @@ fn inspect(path: &Path, remaining: u64, agent: bool) -> io::Result<(Identity, To
             block.copy_within(end - kept..end, 0);
         }
     } else {
-        io::copy(&mut input, &mut hash)?
+        let mut block = vec![0; 256 << 10];
+        let mut total = 0;
+        loop {
+            let n = input.read(&mut block)?;
+            if n == 0 {
+                break total;
+            }
+            hash.update(&block[..n]);
+            copy.write_all(&block[..n])?;
+            total += n as u64;
+        }
     };
     if bytes != before.bytes || identity(&file.metadata()?) != before {
         return Err(io::ErrorKind::InvalidData.into());

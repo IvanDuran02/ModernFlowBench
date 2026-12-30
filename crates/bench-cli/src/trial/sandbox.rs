@@ -8,7 +8,7 @@ use super::{
     journal::computer::Computer,
     wire,
 };
-use crate::{broker::boot_ms, suite::write};
+use crate::{broker::boot_ms, prepare::Copies, suite::write};
 use modernflowbench_core::{
     inventory::digest,
     suite::{Limits, Proof, Start, Tree},
@@ -70,6 +70,10 @@ pub(super) trait Host {
     /// Signs of a change that no digest covers.
     fn computer(&self) -> Result<Computer> {
         Computer::read()
+    }
+    /// Where tools from outside `/usr` get a path that names nobody.
+    fn copies(&self) -> Copies {
+        Copies::default()
     }
     /// Prepare a sandbox. The worker does not run before it gets a line. An
     /// error can leave something behind for [`Host::clear`].
@@ -140,6 +144,11 @@ IFS=: read -r _ _ group </proc/self/cgroup && exec /usr/bin/cat \"/sys/fs/cgroup
 /// The worker takes the place of this shell when the first line arrives.
 const WAIT: &str = "echo ready && read -r _ && exec \"$@\"";
 
+/// The drivers in this folder print the real name of the computer and those of
+/// its devices, such as a headset. Without sound it does not exist, and then
+/// Bubblewrap cannot put anything there.
+const SOUND: &str = "/proc/asound";
+
 /// The kernel only gives out memory in these.
 pub(super) fn page() -> u64 {
     rustix::param::page_size() as u64
@@ -191,6 +200,7 @@ fn arguments(
     limits: &Limits,
     seconds: u64,
     (extra, version): (&Extra, u8),
+    sound: bool,
 ) -> Vec<String> {
     let [env, files] = extra.arguments();
     let text = |rows: &[&str]| rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>();
@@ -246,14 +256,15 @@ fn arguments(
     ] {
         args.extend(text(&["--symlink", target, link]));
     }
-    // Names of keys are private too.
-    args.extend(text(&[
-        "--proc",
-        "/proc",
-        "--ro-bind",
-        "/dev/null",
-        "/proc/keys",
-    ]));
+    args.extend(text(&["--proc", "/proc"]));
+    // Names of keys and of the disk that this computer started from.
+    for private in ["/proc/keys", "/proc/cmdline"] {
+        args.extend(text(&["--ro-bind", "/dev/null", private]));
+    }
+    if sound {
+        args.extend(text(&["--perms", "0555", "--tmpfs", SOUND]));
+        args.extend(text(&["--remount-ro", SOUND]));
+    }
     args.extend(text(&["--dev", "/dev"]));
     for (size, place) in [
         (limits.project_bytes, "/work"),
@@ -328,9 +339,11 @@ impl Host for Systemd {
             tasks: 0,
             inference: None,
         };
-        // Neither do they contain what only some runs supply.
+        // Neither do they contain what only some runs supply. A computer can
+        // load its sound drivers later, and no worker notices them.
         let none = (&Extra::default(), wire::SCRIPT);
-        digest(&json!(["sandbox-1", arguments("", "", &limits, 0, none)]))
+        let arguments = arguments("", "", &limits, 0, none, true);
+        digest(&json!(["sandbox-1", arguments]))
     }
 
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
@@ -396,7 +409,8 @@ impl Systemd {
             socket.set_write_timeout(Some(TICK))?;
         }
         let kind = (spec.extra, spec.version);
-        let mut args = arguments(spec.name, &handle, &limits, spec.seconds, kind);
+        let sound = Path::new(SOUND).exists();
+        let mut args = arguments(spec.name, &handle, &limits, spec.seconds, kind, sound);
         let stdin = match &pin {
             Some((file, _)) => {
                 let start = args
@@ -857,20 +871,43 @@ fn whatever_is_missing_has_a_name() {
 fn installed_launch_binds_the_program_read_only() {
     let file = "/usr/bin/true";
     let expected = modernflowbench_core::suite::fixture::request().expected;
-    let agent = super::Installed::inspect(Path::new(file), &expected, None).unwrap();
+    let mut agent = super::Installed::inspect(Path::new(file), &expected, None).unwrap();
     let plan = modernflowbench_core::suite::fixture::locked();
     let mut extra = Extra::new(&plan).unwrap();
-    let none = Default::default();
-    extra.supply(&plan, Some(&agent), none).unwrap();
+    let (copies, none) = (Copies::default(), Default::default());
+    extra
+        .supply(&copies, &plan, Some(&mut agent), &none)
+        .unwrap();
     let limits = super::tests::setup().limits;
-    let args = arguments("unit", "worker", &limits, 1, (&extra, wire::INSTALLED));
+    let installed = (&extra, wire::INSTALLED);
+    let args = arguments("unit", "worker", &limits, 1, installed, true);
     assert!(
         args.windows(3)
             .any(|w| w == ["--ro-bind", file, "/tools/agent"])
     );
     assert!(args.ends_with(&["/adapter".to_owned(), "--mfb-v3".to_owned()]));
     let none = (&Extra::default(), wire::SCRIPT);
-    let args = arguments("unit", "worker", &limits, 1, none);
+    let args = arguments("unit", "worker", &limits, 1, none, true);
     assert!(!args.iter().any(|s| s == file));
     assert_eq!(args.last().unwrap(), "--mfb-v2");
+}
+
+#[test]
+fn names_of_this_computer_are_hidden_after_proc_is_there() {
+    let limits = super::tests::setup().limits;
+    let hidden = |sound| {
+        let none = (&Extra::default(), wire::SCRIPT);
+        let args = arguments("unit", "worker", &limits, 1, none, sound);
+        let at = |rows: &[&str]| args.windows(rows.len()).position(|args| args == rows);
+        let proc = at(&["--proc", "/proc"]).unwrap();
+        let after = |rows: &[&str]| at(rows).is_some_and(|place| place > proc);
+        assert!(after(&["--ro-bind", "/dev/null", "/proc/keys"]));
+        assert!(after(&["--ro-bind", "/dev/null", "/proc/cmdline"]));
+        let empty = after(&["--perms", "0555", "--tmpfs", SOUND]);
+        assert_eq!(empty, after(&["--remount-ro", SOUND]));
+        empty
+    };
+    assert!(hidden(true));
+    // Bubblewrap would fail without this folder.
+    assert!(!hidden(false));
 }

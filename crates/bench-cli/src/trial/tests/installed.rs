@@ -484,12 +484,20 @@ fn installed_program_is_never_a_trial_copy() {
     };
     assert_eq!(open(Some(42)).err(), Some(Error::Version));
     let mut runner = open(None).unwrap();
+    // The run has its own copy of the program.
     let changed = path.clone();
     ON_OPEN.set(Some(Box::new(move || executable(&changed, b"replacement"))));
     let trial = run_next(&mut runner).unwrap();
+    assert_eq!(trial.report().end, End::Collected);
+    let copy = PathBuf::from(&runner.extra.arguments()[1][1]);
+    assert_ne!(copy, path);
+    ON_OPEN.set(Some(Box::new(move || {
+        super::prepared::rewrite(&copy, b"replacement")
+    })));
+    let trial = run_next(&mut runner).unwrap();
     assert_eq!(trial.report().end, End::NotStarted);
     assert_eq!(trial.report().detail.as_deref(), Some(harness::CHANGED));
-    assert_eq!(runner.turn().unwrap().unwrap().cell, 0);
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
     drop(runner);
     assert_eq!(open(None).err(), Some(Error::Version));
 
@@ -498,7 +506,9 @@ fn installed_program_is_never_a_trial_copy() {
         inside.write(format!("{answer}\n").as_bytes());
     });
     let mut runner = start(&second, &plan, inspect(None).unwrap(), limits);
-    *second.0.stopping.lock().unwrap() = Some(Box::new(move || executable(&path, b"another")));
+    let copy = PathBuf::from(&runner.extra.arguments()[1][1]);
+    let stop = move || super::prepared::rewrite(&copy, b"another");
+    *second.0.stopping.lock().unwrap() = Some(Box::new(stop));
     assert_eq!(
         run_next(&mut runner).unwrap().report().end,
         End::Interrupted

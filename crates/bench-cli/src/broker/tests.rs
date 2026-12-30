@@ -24,6 +24,11 @@ impl Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
+        // Copies of tools are read-only for everybody.
+        let copies = fs::read_dir(self.0.join("modernflowbench-1"));
+        for copy in copies.into_iter().flatten().flatten() {
+            let _ = fs::set_permissions(copy.path(), fs::Permissions::from_mode(0o700));
+        }
         let removed = fs::remove_dir_all(&self.0);
         // Some tests have moved it.
         let gone = !self.0.exists();

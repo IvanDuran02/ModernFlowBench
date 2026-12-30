@@ -499,6 +499,17 @@ fn rust_library() {
         pins.len(),
         repeat.elapsed() / 100
     );
+    // A trial needs a copy with a path that names nobody.
+    let base = dir.0.clone();
+    let copies = Copies {
+        base,
+        ..Copies::default()
+    };
+    for kind in ["new", "kept"] {
+        let start = Instant::now();
+        assert!(copies.keep(&proposal.tools).unwrap().neutral());
+        println!("{kind} copy {:?}", start.elapsed());
+    }
     let confirmed = proposal.review().digest();
     let evidence = proposal.build(&confirmed, &store, capacity()).unwrap();
     assert_eq!(evidence.record().digest(), confirmed);

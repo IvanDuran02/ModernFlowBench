@@ -4415,6 +4415,11 @@ GRADING = [
      "a_reason_never_decides_and_has_its_own_formats"),
     ("core", "suite/driver.rs", "            explains: false,", "            explains: true,",
      "a_reason_is_told_but_never_frozen"),
+    # A pinned verifier alone is no permission to store a reason.
+    ("core", "suite/freeze.rs", "Session::new(driver, &env.identity, env.calls, env.objects)?;", "Session::new(driver, &env.identity, env.calls, env.objects)?.explaining(true);",
+     "a_reason_never_enters_a_prepared_suite_or_its_plan"),
+    ("core", "suite/plan.rs", "Session::new(driver, identity, vec![], Objects::default())?;", "Session::new(driver, identity, vec![], Objects::default())?.explaining(true);",
+     "a_reason_never_enters_a_prepared_suite_or_its_plan"),
     ("core", "suite/driver.rs", "document.format != format(reason) || ", "",
      "an_observation_with_a_reason_needs_its_own_format_and_evidence"),
     ("core", "suite/driver.rs", " || !what.named()", "",

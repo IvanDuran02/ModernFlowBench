@@ -2397,6 +2397,8 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'jobs["outputs"] ' '!= expected', "False",
      "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'always + [("repo", test) ' 'for test in sorted(scripts)]', "always",
+     "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", "if caught " "!= indices:", "if False:",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if jobs != ' '{"result": "skipped", "outputs": {}}', "if False",
@@ -2535,7 +2537,7 @@ CASES = [
     ("repo", ".github/workflows/labs.yml", "-ge 15", "-ge 14", "check-linux-labs.py"),
     ("repo", ".github/workflows/labs.yml", "bash scripts/lab/linux.sh", "true", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "set -euo pipefail", "set -eu", "check-linux-labs.py"),
-    ("repo", "scripts/lab/linux.sh", "--release", "", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "test --locked --release", "test --locked", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "[1-9][0-9]*", "[0-9]+", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "lab trial::lab::", "lab trial::lab:: --skip pooled_recovery",
      "check-linux-labs.py"),
@@ -4603,8 +4605,26 @@ CASES += [
      'an_environment_comes_back_with_everything_that_was_prepared'),
     ("cli", "permission/mod.rs", "    dialog(answer, io::stderr()", "    dialog(io::stdin().lock(), io::stderr()",
      "keys_for_one_question_never_answer_the_next"),
-    ("cli", "permission/mod.rs", "tcflush(&input, QueueSelector::IFlush).is_ok()", "true",
-     "keys_for_one_question_never_answer_the_next"),
+    ("cli", "permission/mod.rs", "LocalModes::ICANON | ", "",
+     "a_question_waits_for_a_second_without_any_key"),
+    ("cli", "permission/mod.rs", "LocalModes::ECHO | ", "",
+     "a_question_waits_for_a_second_without_any_key"),
+    ("cli", "permission/mod.rs", "tv_sec: 1,", "tv_sec: 0,",
+     "a_question_waits_for_a_second_without_any_key"),
+    ("cli", "permission/mod.rs", "Keys::Some if Instant::now() < end => {}", "Keys::Some if false => {}",
+     "a_question_waits_for_a_second_without_any_key"),
+    ("cli", "permission/mod.rs", "released && keys == Keys::None", "released",
+     "whoever_never_stops_typing_is_not_asked"),
+    ("cli", "permission/mod.rs", " | LocalModes::ISIG;", ";",
+     "ctrl_c_works_before_the_question_and_leaves_the_terminal_as_it_was"),
+    ("cli", "permission/mod.rs", "if keys == Keys::Stop {", "if false {",
+     "ctrl_c_works_before_the_question_and_leaves_the_terminal_as_it_was"),
+    ("cli", "permission/mod.rs", "tcsetattr(self.input, OptionalActions::Flush, &self.before).is_ok()", "true",
+     "ctrl_c_works_before_the_question_and_leaves_the_terminal_as_it_was"),
+    ("cli", "permission/mod.rs", "self.before.local_modes.contains(LocalModes::ISIG) && ", "",
+     "ctrl_c_works_before_the_question_and_leaves_the_terminal_as_it_was"),
+    ("cli", "permission/mod.rs", "stop != 0 && ", "",
+     "ctrl_c_works_before_the_question_and_leaves_the_terminal_as_it_was"),
     ("cli", "permission/mod.rs", "input.take(64)", "input.take(1 << 20)", "only_a_complete_line_with_yes_is_a_yes"),
     ("cli", "permission/mod.rs", 'std::env::var("CI").as_deref() != Ok("true")', "true",
      "only_a_terminal_on_both_sides_outside_ci_is_attended"),
@@ -4680,6 +4700,82 @@ CASES += [
      "a_job_without_a_pool_gets_what_all_groups_above_it_leave"),
 ]
 
+# M3.5. Prepare builds what the person saw, once, and logs no private path.
+CASES += [
+    ("cli", 'workflow/prepare.rs', 'permission::obtain(state, Operation::Build, ask, derive)?',
+     'permission::obtain(state, Operation::Check, ask, derive)?',
+     'a_yes_prepares_exactly_what_the_screen_showed'),
+    ("cli", 'workflow/prepare.rs', 'inventory: inventory.id,',
+     'inventory: format!("inventory_{}", "0".repeat(32)),',
+     'a_yes_prepares_exactly_what_the_screen_showed'),
+    ("cli", 'workflow/prepare.rs', 'limits: Some(selection.limits.clone()),',
+     'limits: None,',
+     'a_yes_prepares_exactly_what_the_screen_showed'),
+    ("cli", 'workflow/prepare.rs', 'suite::Error::Busy => Stop::Busy,',
+     'suite::Error::Busy => Stop::Work,',
+     'only_one_build_uses_the_work_folder_at_a_time'),
+    ("cli", 'workflow/prepare.rs', 'toolchain: selection.toolchain.clone(),',
+     'toolchain: None,',
+     'a_tool_that_changes_while_the_question_is_open_is_not_approved'),
+    ("cli", 'workflow/prepare.rs', 'text.bytes().all(simple)',
+     'true',
+     'a_name_from_the_project_cannot_change_the_screen'),
+    ("cli", 'commands/prepare.rs', 'attended: !unattended && permission::attended(),',
+     'attended: permission::attended(),',
+     'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', 'slot.replace(value.clone()).is_some()',
+     '{ slot.replace(value.clone()); false }',
+     'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', 'if !limits.valid() {',
+     'if false {',
+     'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', 'Stop::Open(list) if *attended',
+     'Stop::Open(list)',
+     'check-prepare-command.py'),
+    ("cli", 'permission/mod.rs', 'std::env::var("CI").as_deref() != Ok("true")',
+     'true',
+     'check-prepare-command.py'),
+    ("cli", 'preflight/mod.rs', 'remember(&inventory)?;',
+     '',
+     'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', '"rust_target" if item.found.is_array() => ". Add one of these',
+     '"rust_target" => ". Add one of these',
+     'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', '"migration" | "seed" if !found.is_empty() =>',
+     '"migration" | "seed" if false =>',
+     'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', 'only.reason == "scope_denied"',
+     'false',
+     'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', '_ if attended =>',
+     '_ if false =>',
+     'check-prepare-command.py'),
+    ("cli", 'prepare/discovery.rs', 'Error::Tool(path) => ask(',
+     'Error::Tool(path) if false => ask(',
+     'a_missing_tool_is_named_before_any_question'),
+    ("cli", 'workflow/prepare.rs', 'ram_bytes: 1 << 30,',
+     'ram_bytes: 0,',
+     'a_build_leaves_room_for_everything_else'),
+    ("cli", 'workflow/prepare.rs', 'emergency: RESERVE,',
+     'emergency: supervisor::Limits::default(),',
+     'a_build_leaves_room_for_everything_else'),
+    ("cli", 'workflow/prepare.rs', 'service: prepared.service().cloned(),\n        toolchain,',
+     'service: prepared.service().cloned(),\n        toolchain: toolchain.and(None),',
+     'a_rust_project_keeps_its_toolchain_and_shows_what_is_not_listed'),
+    ("cli", 'workflow/prepare.rs', 'if !review.packages.is_empty() {',
+     'if false {',
+     'a_rust_project_keeps_its_toolchain_and_shows_what_is_not_listed'),
+    ("cli", 'workflow/prepare.rs', 'if review.excluded > 0 {',
+     'if false {',
+     'a_rust_project_keeps_its_toolchain_and_shows_what_is_not_listed'),
+    ("cli", 'workflow/prepare.rs', 'if settings.len() > LISTED {',
+     'if false {',
+     'a_rust_project_keeps_its_toolchain_and_shows_what_is_not_listed'),
+    ("repo", 'scripts/lab/linux.sh', "echo 'Lab failed: bench prepare' >&2\n    failed=1",
+     "echo 'Lab failed: bench prepare' >&2",
+     'check-linux-labs.py'),
+]
+
 
 CASES += GRADING
 
@@ -4745,6 +4841,7 @@ TEST_USERS = {
     CLI + "admission/worker.rs": (CLI + "trial/",),
     CLI + "broker/tests.rs": (CLI,),
     CLI + "broker/tests/concurrent.rs": (CLI + "trial/",),
+    CLI + "prepare/tests": (CLI + "workflow/",),  # And the files in prepare/tests/.
     CLI + "suite/tests.rs": (CLI + "suite/", CLI + "trial/"),
     CLI + "trial/tests": (CLI + "trial/",),  # And the files in trial/tests/.
     "crates/bench-core/examples/lock_suite.rs": ("scripts/check-suite.py",),
@@ -4924,17 +5021,21 @@ def run(work, crate, test):
     )
 
 
-def prepare(base):
-    """Copy the sources and require that every test passes without a mistake."""
+def prepare(base, assigned=()):
+    """Copy the sources and require that every test passes without a mistake.
+
+    A script that already fails here would seem to catch each of its mistakes."""
     base.mkdir()
     (base / "tmp").mkdir(mode=0o700)
     for filename in ["Cargo.toml", "Cargo.lock", "CONTRIBUTING.md", "setup"]:
         shutil.copy(ROOT / filename, base)
     for folder in ["crates", "plan", "scripts", ".github"]:
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)
-    for crate, test in [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"),
-                        ("core", "check-suite.py"), ("repo", "check-mutation-shards.py"),
-                        ("repo", "check-linux-labs.py"), ("repo", "check-scan-memory.py")]:
+    always = [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"),
+              ("core", "check-suite.py"), ("repo", "check-mutation-shards.py"),
+              ("repo", "check-linux-labs.py"), ("repo", "check-scan-memory.py")]
+    scripts = {test for *_, test in assigned if test.endswith(".py")} - {test for _, test in always}
+    for crate, test in always + [("repo", test) for test in sorted(scripts)]:
         baseline = run(base, crate, test)
         if baseline.returncode:
             raise RuntimeError(baseline.stdout)
@@ -5030,7 +5131,7 @@ def main():
     # On disk, because /tmp is often kept in memory.
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/var/tmp")) as directory:
         base = Path(directory).resolve() / "base"
-        prepare(base)
+        prepare(base, [cases[i] for i in indices])
         copies = [base.with_name(f"copy{n}") for n in range(WORKERS)]
         for copy in copies:
             shutil.copytree(base, copy, symlinks=True)

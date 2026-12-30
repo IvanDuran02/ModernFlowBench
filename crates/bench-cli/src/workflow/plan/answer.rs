@@ -326,3 +326,107 @@ fn rule(reason: &str) -> &'static str {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preset::{Preset, tests::example};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn every_fault_has_its_own_advice() {
+        let mut wrong = example();
+        for (path, value) in [
+            ("/format", json!("agent-preset-2")),
+            ("/program", json!("opencode")),
+            ("/model", json!("two words")),
+            ("/output_tokens", json!(0)),
+            ("/subscription/provider", json!("")),
+            ("/subscription/account", json!("")),
+            ("/subscription/destination", json!("models.example.com")),
+            ("/calls_per_attempt", json!(0)),
+            ("/max_retries", json!(2)),
+            ("/limits/processes", json!(0)),
+        ] {
+            *wrong.pointer_mut(path).unwrap() = value;
+        }
+        let agent = Preset::read(wrong.to_string().as_bytes()).unwrap_err();
+        assert_eq!(agent.len(), 10);
+        let texts: BTreeSet<_> = agent.iter().map(|fault| field(fault.reason)).collect();
+        // Provider and account are the same kind of name.
+        assert_eq!(texts.len(), 9);
+
+        let reasons = [
+            "state",
+            "empty",
+            "duplicate",
+            "claimed_twice",
+            "path",
+            "credential",
+            "home_file",
+            "settings",
+            "agent_file",
+            "runtime_file",
+        ];
+        let texts: BTreeSet<_> = reasons.map(rule).into();
+        assert_eq!(texts.len(), reasons.len());
+        let named = |why: &Refusal| part(why).text;
+        for why in [
+            Refusal::Component("notes".into(), "state"),
+            Refusal::Path("notes".into()),
+            Refusal::Link("notes".into(), "Advice."),
+            Refusal::Leak("notes".into()),
+        ] {
+            assert!(named(&why).starts_with("notes"), "{why:?}");
+        }
+        let blocked = Stop::Blocked((0..15).map(|n| format!("part-{n}")).collect());
+        let text = &points(&blocked, &[])[0].text;
+        assert!(text.contains("part-11 and 3 more. Compare"), "{text}");
+        let same = |profiles: &[Profile]| points(&Stop::Same("current"), profiles)[0].text.clone();
+        assert!(
+            same(&[Profile::Ordinary, Profile::Current])
+                .ends_with("Nothing is left to compare with this setup.")
+        );
+    }
+
+    #[test]
+    fn a_stop_that_a_repeat_can_solve_is_not_a_fault_of_the_files() {
+        let answer = |stop: Stop| {
+            let (code, reason, _) = failed(&stop, false);
+            (code, reason)
+        };
+        for stop in [
+            Stop::Lost("task".into()),
+            Stop::Suite(suite::Stop::Lost(vec![])),
+            Stop::Suite(suite::Stop::Room),
+        ] {
+            assert_eq!(answer(stop), (3, "incomplete"));
+        }
+        for stop in [Stop::Unattended, Stop::Declined, Stop::Unchecked] {
+            assert_eq!(answer(stop), (2, "approval_required"));
+        }
+        for stop in [
+            Stop::Faults(Faults::default()),
+            Stop::Changed,
+            Stop::Nothing(vec![]),
+            Stop::Suite(suite::Stop::Stale),
+        ] {
+            assert_eq!(answer(stop), (2, "config"));
+        }
+        for (error, expected) in [
+            (Error::Busy, (2, "busy")),
+            (Error::Unknown, (2, "invalid_artifact")),
+            (Error::Damaged, (4, "internal")),
+            (Error::Storage, (4, "internal")),
+        ] {
+            assert_eq!(answer(error.into()), expected);
+        }
+        let missing = suite::Stop::Tool(Some("/tools/bin/cargo".into()));
+        assert_eq!(answer(missing.into()), (2, "missing_dependency"));
+        let missing = suite::Stop::Tool(Some("/tools/bin/cargo".into()));
+        let list = list(&missing.into(), &[]);
+        assert_eq!(list.as_deref(), Some("Changed: bin/cargo"));
+        assert_eq!(answer(suite::Stop::Ungradable.into()), (2, "unsupported"));
+    }
+}

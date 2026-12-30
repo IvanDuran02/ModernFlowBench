@@ -153,8 +153,11 @@ pub(super) fn screen(selection: &Selection, inputs: &Inputs, draft: &Draft) -> S
     let policy = &review["policy"];
     let (attempts, calls) = (count(&policy["max_attempts"]), count(&policy["max_calls"]));
     lines.push(format!(
-        "Runs       {cells}, which is {} tasks in {} arms, {} each",
-        tasks.len(),
+        "Runs       {cells}, which is {} in {} arms, {} each",
+        match tasks.len() {
+            1 => "1 task".into(),
+            many => format!("{many} tasks"),
+        },
         arms.len(),
         times(selection.repetitions)
     ));

@@ -14,14 +14,14 @@ use std::{
 };
 
 #[derive(Clone, Copy, PartialEq)]
-struct Identity {
+pub(super) struct Identity {
     device: u64,
     inode: u64,
     bytes: u64,
     changed: (i64, i64),
 }
 
-fn identity(meta: &Metadata) -> Identity {
+pub(super) fn identity(meta: &Metadata) -> Identity {
     Identity {
         device: meta.dev(),
         inode: meta.ino(),

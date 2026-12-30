@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 from copy import deepcopy
 from hashlib import sha256
 import errno
+import gzip
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, call, patch
+import zlib
 
 from jsonschema import Draft202012Validator as Validator
 
@@ -181,7 +183,8 @@ folder = {"app.py": code, "db/seed.sql": "x", "db/migrations/README.md": "x"}
 expect([("migration", [])], folder, "app.py")
 expect("db/migrations", {**folder, "db/migrations/1.sql": "x"}, "app.py", key="migration")
 
-launch = runpy.run_path(str(helpers / "limits.py"))["launch"]
+observer = runpy.run_path(str(helpers / "limits.py"))
+launch, stream = observer["launch"], observer["stream"]
 outcome = runpy.run_path(str(helpers / "build.py"))["outcome"]
 with tempfile.TemporaryDirectory() as folder:
     group = Path(folder)
@@ -208,6 +211,17 @@ with tempfile.TemporaryDirectory() as folder:
         child.wait.return_value = 0
         child.stdout.read.return_value = b"1" * 65
         assert launch(group, expected["limits"], []) is None, "long response"
+    with patch("subprocess.run") as start:
+        for status in [0, 3]:
+            start.return_value.returncode = status
+            assert stream(group, expected["limits"], ["arg"]) == status, "lost exit status"
+        # The output goes straight to the host.
+        assert start.call_args == call(["/usr/bin/bwrap", "arg"]), "wrong launcher"
+        start.reset_mock()
+        start.return_value.returncode = 0
+        (group / "pids.max").write_text("1")
+        assert stream(group, expected["limits"], []) == 1 and not start.called, "launched without limits"
+        (group / "pids.max").write_text(controls["pids.max"])
 
     out = group / "out"
     out.mkdir()
@@ -228,7 +242,7 @@ with tempfile.TemporaryDirectory() as folder:
             space.return_value = SimpleNamespace(f_bavail=blocks, f_files=2, f_favail=files)
             assert outcome(1, group, "output") == "scratch", "full scratch space"
     with output.open("wb") as target:
-        target.truncate((16 << 20) + 1)
+        target.truncate((256 << 20) + 1)
     assert outcome(0, group, "output") == "missing", "oversized output"
     output.write_bytes(b"")
     assert outcome(0, group, "output") == "missing", "empty output"
@@ -237,45 +251,72 @@ with tempfile.TemporaryDirectory() as folder:
     out.symlink_to("elsewhere")
     assert outcome(0, group, "output") == "missing", "linked output root"
 # Archive checks use only a marker file. Never launch Cargo or package code.
-vendor = runpy.run_path(str(helpers / "rust/vendor.py"))["vendor"]
+unpack = runpy.run_path(str(helpers / "rust/vendor.py"))
 
 
-def check_archive(names, kind=tarfile.REGTYPE):
+def sent(*members, data=b"unit", change=lambda raw: raw):
+    """What the helper sends for one archive, or None if it refuses it."""
     with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        source, home = tmp / "archives", tmp / "home"
-        source.mkdir()
-        home.mkdir()
-        package = source / "unit-1.crate"
-        with tarfile.open(package, "w:gz") as archive:
-            for name in names:
+        file = Path(folder, "unit-1.crate")
+        with tarfile.open(file, "w:gz") as archive:
+            for name, kind, mode in members:
                 member = tarfile.TarInfo(name)
-                member.type = kind
-                member.size = 4
-                archive.addfile(member, io.BytesIO(b"unit"))
+                member.type, member.mode, member.linkname = kind, mode, "marker"
+                member.size = len(data) if kind == tarfile.REGTYPE else 0
+                archive.addfile(member, io.BytesIO(data))
+        file.write_bytes(change(file.read_bytes()))
+        output = io.BytesIO()
         try:
-            vendor(source, home)
-        except (ValueError, FileExistsError):
-            return False
+            unpack["send"](Path(folder), output)
+        except (ValueError, EOFError, gzip.BadGzipFile):
+            return None
         except (tarfile.TarError, KeyError) as error:
-            raise AssertionError("invalid archive reached extraction") from error
-        dest = home / "vendor/unit-1"
-        checks = json.loads((dest / ".cargo-checksum.json").read_text())
-        assert checks == dict(files={"marker": digest("unit")}, package=sha256(package.read_bytes()).hexdigest()), "wrong vendor checksum"
-        assert (dest / "marker").read_bytes() == b"unit", "missing marker"
-        config = (home / ".cargo/config.toml").read_text()
-        assert 'directory = "/tmp/vendor"' in config and 'replace-with = "prepared"' in config, "wrong Cargo source"
-        return True
+            raise AssertionError("an invalid member was opened") from error
+    return output.getvalue()
 
 
-assert check_archive(["unit-1/marker"]), "valid archive"
-assert not check_archive(["unit-1/marker"] * 2), "duplicate entry"
-assert not check_archive(["unit-1/../marker"]), "escaping file"
-assert not check_archive(["other/marker"]), "wrong package directory"
-assert not check_archive(["unit-1/marker"], tarfile.SYMTYPE), "archive link"
-for limit in ["MAX_BYTES", "MAX_FILES", "MAX_FILE"]:
-    with patch.dict(vendor.__globals__, {limit: 0}):
-        assert not check_archive(["unit-1/marker"]), f"ignored {limit}"
+plain, program = ("unit-1/marker", tarfile.REGTYPE, 0o644), ("unit-1/bin/run", tarfile.REGTYPE, 0o755)
+directory = ("unit-1/bin", tarfile.DIRTYPE, 0o755)
+rows = [b'["unit-1", "marker", false, 4]\nunit', b'["unit-1", "bin/run", true, 4]\nunit']
+assert sent(plain, directory, program) == b"".join(rows), "valid archive"
+assert sent(("unit-1/./marker", tarfile.REGTYPE, 0o644)) == rows[0], "path with a dot"
+# The host refuses this path, so it has to see it.
+assert sent(("unit-1/../marker", tarfile.REGTYPE, 0o644)) == rows[0].replace(b"marker", b"../marker"), "hidden escape"
+large = b"0123456789abcdef" * 10_000
+assert sent(plain, data=large) == b'["unit-1", "marker", false, 160000]\n' + large, "large file"
+for name in ["other/marker", "marker", "/unit-1/marker", "unit-10/marker"]:
+    assert sent((name, tarfile.REGTYPE, 0o644)) is None, f"wrong package folder {name}"
+for kind in [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE]:
+    assert sent(("unit-1/other", kind, 0o644)) is None, f"special member {kind}"
+# A cut or changed archive, even if its list of files still looks complete.
+def shorter(raw):
+    """Valid entries, but the compressed data stops before the second one."""
+    whole = gzip.decompress(raw)
+    packer = zlib.compressobj(wbits=31)
+    return packer.compress(whole[:1024]) + packer.flush(zlib.Z_FULL_FLUSH)
+
+
+assert sent(plain, program, change=shorter) is None, "missing entry"
+assert sent(plain, change=lambda raw: raw[:-9]) is None, "missing end"
+assert sent(plain, change=lambda raw: raw[:-8] + bytes(8)) is None, "wrong checksum"
+with patch.dict(unpack["send"].__globals__, MAX_MEMBERS=2):
+    assert sent(plain, program), "as many members as allowed"
+    assert sent(plain, directory, program) is None, "ignored MAX_MEMBERS"
+
+# Only the exit status can say that something is wrong. Output could pass for
+# the end of a file.
+for error, status in [(None, None), (ValueError(), 3), (tarfile.ReadError(), 3), (EOFError(), 3),
+                      (gzip.BadGzipFile(), 3), (zlib.error(), 3)]:
+    with tempfile.TemporaryDirectory() as folder, patch("sys.stdout", SimpleNamespace(buffer=io.BytesIO())) as output, \
+            patch("gzip.open", side_effect=error), patch.object(Path, "iterdir", return_value=[Path("a.crate")] if error else []):
+        try:
+            runpy.run_path(str(helpers / "rust/vendor.py"), run_name="__main__")
+            found = None
+        except SystemExit as stop:
+            found = stop.code
+        except Exception:
+            found = "crash"
+        assert (found, output.buffer.getvalue()) == (status, b""), f"wrong end after {error!r}"
 print("Private preparation record, package archives, build limits and output checks passed.")
 
 

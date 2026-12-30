@@ -1,6 +1,7 @@
 //! Rust defaults. Resolve a trusted installed toolchain explicitly, never
 //! rustup proxies, project configuration or the caller's PATH.
 pub(super) mod lock;
+pub(super) mod offline;
 use super::{Error, Installation, Recipe, Record, Result};
 pub(super) use lock::packages;
 use std::{
@@ -41,9 +42,10 @@ pub(super) fn program(recipe: &mut Recipe, name: &str) {
 }
 
 /// Whether `bench prepare` creates this recipe for a Rust library or program.
-/// Only the working directory, the name and the linker are free, and the linker
-/// has to be a pinned tool. With any other recipe an edit could move the file
-/// to a place that the verifier does not know, or put another one there.
+/// Only the working directory, the name, the packages and the linker are free,
+/// and the linker has to be a pinned tool. With any other recipe an edit could
+/// move the file to a place that the verifier does not know, or put another one
+/// there.
 pub(crate) fn proposed(record: &Record) -> bool {
     let recipe = &record.recipe;
     let linker = recipe.argv.iter().find_map(|arg| arg.strip_prefix(LINKER));
@@ -59,6 +61,7 @@ pub(crate) fn proposed(record: &Record) -> bool {
         program(&mut expected, name);
     }
     expected.root.clone_from(&recipe.root);
+    expected.packages_digest.clone_from(&recipe.packages_digest);
     *recipe == expected
         && record.tools.contains_key(&linker)
         && recipe.artifact.matches('/').count() == 1
@@ -79,6 +82,10 @@ pub(crate) fn recipe(name: &str, compiler: &str) -> Recipe {
         "1",
         "--target-dir",
         "/tmp/out",
+        // A project can move this folder on its own, even into its source,
+        // which is read-only.
+        "--config",
+        "build.build-dir=\"/tmp/out\"",
     ];
     Recipe {
         root: String::new(),

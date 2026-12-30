@@ -690,9 +690,9 @@ fn a_check_starts_only_alone_and_with_enough_room() {
         scratch_bytes: (256 << 20) + (2 << 30),
         files: 4 + 10_000,
     };
-    let project = start(&check, &store, enough, &place);
-    let Ok(project) = project else {
-        panic!("{:?}", project.err());
+    let project = match start(&check, &store, enough, &place) {
+        Ok(project) => project,
+        Err(stop) => panic!("{stop:?}"),
     };
     assert!(project.strict, "a limit is no evidence about an edit");
     drop(project);

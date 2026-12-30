@@ -28,9 +28,19 @@ def launch(group, limits, args):
     return answer
 
 
-if __name__ == "__main__":
+def stream(group, limits, args):
+    """The host reads the output itself, up to its own limits. Without the
+    exit status 0 it does not count."""
+    return subprocess.run(["/usr/bin/bwrap", *args]).returncode if enforced(group, limits) else 1
+
+
+def main(run):
     group = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().strip().split("::")[1])
-    answer = launch(group, json.loads(sys.argv[1]), sys.argv[2:])
+    return run(group, json.loads(sys.argv[1]), sys.argv[2:])
+
+
+if __name__ == "__main__":
+    answer = main(launch)
     if answer is None:
         sys.exit(1)
     sys.stdout.buffer.write(answer)

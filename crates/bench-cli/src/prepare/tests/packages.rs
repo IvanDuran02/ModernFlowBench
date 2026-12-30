@@ -1,5 +1,8 @@
 use super::*;
 use crate::broker::Id;
+use modernflowbench_core::suite::{MAX_BYTES, MAX_FILE, MAX_FILES};
+use rust::offline::{finish, read};
+use std::io::Write;
 
 const NAME: &str = "rate-1.0.0.crate";
 const BUDGET: Budget = Budget {
@@ -8,7 +11,156 @@ const BUDGET: Budget = Budget {
     idle_seconds: 3600,
 };
 
-pub(super) fn locked(data: &[u8]) -> String {
+/// Room to unpack the small archives of these tests.
+pub(crate) fn roomy() -> Capacity {
+    let mut room = capacity();
+    room.available.ram_bytes += MAX_BYTES as u64;
+    room.available.scratch_bytes += 1 << 20;
+    room
+}
+
+/// As if every archive had its own bytes as the only source file.
+pub(crate) fn unpacked<'a>(
+    store: &'a Store,
+    record: &Record,
+    archives: &Tree,
+    capacity: Capacity,
+) -> Result<Offline<'a>> {
+    Offline::with(store, record, archives, capacity, |copy| {
+        assert_eq!(fs::read_dir(copy.source()).unwrap().count(), 0);
+        let file = |(name, file): (&String, &File)| {
+            assert_eq!(fs::read(copy.home().join(name)).unwrap(), file.bytes());
+            let package = name.strip_suffix(".crate").unwrap();
+            (format!("{package}/src/lib.rs"), file.clone())
+        };
+        Ok(archives.files().iter().map(file).collect())
+    })
+}
+
+impl Proposal {
+    /// Neither build runs, and the archives can have any contents.
+    pub(crate) fn build_with(
+        self,
+        confirmed: &str,
+        store: &Store,
+        capacity: Capacity,
+        run: impl FnMut(&Tools, &Path, &Offline<'_>, &Recipe) -> Result<Sha>,
+    ) -> Result<Prepared> {
+        let unpack = |p: &Self| unpacked(store, &p.record, &p.start.home, capacity);
+        self.build_from(confirmed, store, capacity, unpack, run)
+    }
+}
+
+pub(crate) fn archives(packages: &[&str]) -> Tree {
+    let file = |name: &&str| (format!("{name}.crate"), File::new(false, name.as_bytes()));
+    Tree::new(packages.iter().map(file).collect()).unwrap()
+}
+
+pub(crate) fn attach(proposal: &mut Proposal, archives: &Tree) {
+    proposal.attach(archives.clone()).unwrap();
+}
+
+/// The approval of a build with these archives.
+pub(crate) fn approved(archives: &Tree) -> Record {
+    let mut recipe = rust::recipe("units", "/usr/bin/gcc");
+    let sha = |text: &str| Sha::try_from(text.to_owned()).unwrap();
+    if !archives.files().is_empty() {
+        recipe.packages_digest = Some(sha(archives.digest()));
+    }
+    let some = sha(&"a".repeat(64));
+    let cargo = Tool {
+        sha256: some.clone(),
+        bytes: 1,
+        executable: true,
+    };
+    let tools = [("/tools/bin/cargo".into(), cargo)].into();
+    Record::new(some.clone(), &project(), &[], recipe, tools, some).unwrap()
+}
+
+/// The unpacked files of these packages. Nothing runs.
+pub(crate) fn offline<'a>(store: &'a Store, packages: &[&str]) -> Offline<'a> {
+    let archives = archives(packages);
+    unpacked(store, &approved(&archives), &archives, roomy()).unwrap()
+}
+
+/// A registry archive. A member without text is a link.
+pub(crate) fn archive(members: &[(&str, Option<&str>)]) -> Vec<u8> {
+    let mut child = std::process::Command::new("/usr/bin/python3")
+        .env_clear()
+        .current_dir("/")
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            r#"
+import io, json, sys, tarfile
+with tarfile.open(mode="w|gz", fileobj=sys.stdout.buffer) as tar:
+    for path, text in json.load(sys.stdin):
+        member = tarfile.TarInfo(path)
+        if text is None:
+            member.type, member.linkname = tarfile.SYMTYPE, "Cargo.toml"
+        data = (text or "").encode()
+        member.size = len(data)
+        tar.addfile(member, io.BytesIO(data))
+"#,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let members = serde_json::json!(members).to_string();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(members.as_bytes()).unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    output.stdout
+}
+
+/// Many data files that hardly shrink, next to an empty library.
+pub(crate) fn bulk(name: &str, files: usize, bytes: usize) -> Vec<u8> {
+    let output = std::process::Command::new("/usr/bin/python3")
+        .env_clear()
+        .current_dir("/")
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            r#"
+import gzip, io, random, sys, tarfile
+name, files, size = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+data = random.Random(name)
+with gzip.GzipFile(fileobj=sys.stdout.buffer, mode="wb", compresslevel=1) as out, tarfile.open(fileobj=out, mode="w|") as tar:
+    def add(path, text):
+        member = tarfile.TarInfo(f"{name}-1.0.0/{path}")
+        member.size = len(text)
+        tar.addfile(member, io.BytesIO(text))
+    add("Cargo.toml", f'[package]\nname = "{name}"\nversion = "1.0.0"\nedition = "2021"\n'.encode())
+    add("src/lib.rs", b"")
+    for n in range(files):
+        add(f"data/{n // 100}/{n}", data.randbytes(size))
+"#,
+        ])
+        .args([name, &files.to_string(), &bytes.to_string()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    output.stdout
+}
+
+/// The only dependency of these projects, without any code of others.
+pub(crate) const RATE: [(&str, Option<&str>); 2] = [
+    (
+        "rate-1.0.0/Cargo.toml",
+        Some("[package]\nname = \"rate\"\nversion = \"1.0.0\"\nedition = \"2021\"\n"),
+    ),
+    (
+        "rate-1.0.0/src/lib.rs",
+        Some("pub const FACTOR: usize = 7;"),
+    ),
+];
+
+pub(crate) fn locked(data: &[u8]) -> String {
     let sha = File::new(false, data);
     format!(
         r#"version = 4
@@ -73,29 +225,7 @@ fn put(cache: &mut Cache, p: &mut Proposal, dir: &Path) {
 /// by Cargo inside the networkless lab.
 pub(super) fn offline_library(root: &Path, store: &Store) {
     let dir = Scratch::new();
-    let archive = std::process::Command::new("/usr/bin/python3")
-        .env_clear()
-        .current_dir("/")
-        .args([
-            "-I",
-            "-S",
-            "-c",
-            r#"
-import io, sys, tarfile
-with tarfile.open(mode="w|gz", fileobj=sys.stdout.buffer) as tar:
-    for path, data in [
-        ("Cargo.toml", b'[package]\nname = "rate"\nversion = "1.0.0"\nedition = "2021"\n'),
-        ("src/lib.rs", b'pub const FACTOR: usize = 7;'),
-    ]:
-        member = tarfile.TarInfo("rate-1.0.0/" + path)
-        member.size = len(data)
-        tar.addfile(member, io.BytesIO(data))
-"#,
-        ])
-        .output()
-        .unwrap();
-    assert!(archive.status.success());
-    let data = archive.stdout;
+    let data = archive(&RATE);
     let lock = locked(&data);
     let cache_dir = dir.0.join("cache");
     let origin = dir.0.join("registry");
@@ -113,7 +243,7 @@ with tarfile.open(mode="w|gz", fileobj=sys.stdout.buffer) as tar:
         }
         drop(cache);
         let confirm = p.review().digest();
-        p.build(&confirm, store, capacity()).unwrap()
+        p.build(&confirm, store, roomy()).unwrap()
     };
     let cold = build(true);
     fs::remove_dir_all(origin.as_path()).unwrap();
@@ -227,8 +357,10 @@ fn fetch_binds_origin_sizes_and_locked_bytes() {
         Some(p.start.home.digest())
     );
     assert!(cache.restore(&mut p).is_err());
-    let mut available = capacity();
-    available.available.files = p.start.source.files().len() as u64 + 1;
+    // The unpacked files stay next to the source: one with its list of
+    // checksums, the settings and five folders.
+    let mut available = roomy();
+    available.available.files = p.start.source.files().len() as u64 + 8;
     let confirm = p.review().digest();
     assert_eq!(
         p.build_with(
@@ -410,13 +542,311 @@ fn package_set_is_atomic_and_disposable() {
     let confirmed = p.review().digest();
     let mut calls = 0;
     let result = p
-        .build_with(&confirmed, &store, capacity(), |_, _, packages, _| {
+        .build_with(&confirmed, &store, roomy(), |_, source, packages, _| {
             calls += 1;
-            assert_eq!(fs::read(packages.join(NAME)).unwrap(), data);
-            fs::remove_file(packages.join(NAME)).unwrap();
+            let (_, root) = packages.mounts().next().unwrap();
+            for name in ["rate", "extra"] {
+                let file = root.join(name.to_owned() + "-1.0.0/src/lib.rs");
+                assert_eq!(fs::read(file).unwrap(), data);
+            }
+            // Its own copy of the project, but the same packages.
+            assert_eq!(copies(&dir), 2);
+            fs::remove_file(source.join("README.md")).unwrap();
             Ok("a".repeat(64).try_into().unwrap())
         })
         .unwrap();
     assert_eq!(calls, 2);
     assert_eq!(result.packages().files()[NAME].bytes(), data);
+}
+
+/// Folders in the store of a test.
+fn copies(dir: &Scratch) -> usize {
+    fs::read_dir(dir.0.join("store/copies")).unwrap().count()
+}
+
+#[test]
+fn only_the_approved_archives_are_unpacked() {
+    let dir = Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let (none, one) = (archives(&[]), archives(&["rate-1.0.0"]));
+    let mut other = one.files().clone();
+    other.insert("rate-1.0.0.crate".into(), File::new(false, b"other"));
+    let changed = Tree::new(other).unwrap();
+    let more = archives(&["rate-1.0.0", "extra-1.0.0"]);
+    for (record, archives) in [
+        (&one, &none),
+        (&one, &changed),
+        (&one, &more),
+        (&none, &one),
+    ] {
+        let result = Offline::with(&store, &approved(record), archives, roomy(), |_| {
+            panic!("not approved")
+        });
+        assert_eq!(result.err(), Some(Error::Invalid(Refusal::Mismatch)));
+    }
+    // Without packages nothing changes for a project, and nothing is needed.
+    let mut empty = roomy();
+    empty.available = supervisor::Limits::default();
+    let result = Offline::with(&store, &approved(&none), &none, empty, |_| {
+        panic!("nothing")
+    });
+    let offline = result.unwrap();
+    assert_eq!(offline.mounts().count(), 0);
+    offline.check().unwrap();
+    let claim = supervisor::Limits::FIXTURE;
+    assert_eq!(offline.claim(claim), claim);
+    assert_eq!(copies(&dir), 0);
+}
+
+#[test]
+fn unpacked_packages_stay_as_they_are_until_the_end() {
+    let dir = Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let archives = archives(&["rate-1.0.0"]);
+    let packages = offline(&store, &["rate-1.0.0"]);
+    let places: Vec<_> = packages
+        .mounts()
+        .map(|(place, _)| place.to_owned())
+        .collect();
+    assert_eq!(places, ["/packages", "/.cargo"]);
+    let (_, root) = packages.mounts().next().unwrap();
+    let (_, settings) = packages.mounts().last().unwrap();
+    let list = fs::read(root.join("rate-1.0.0/.cargo-checksum.json")).unwrap();
+    let sha = archives.files()["rate-1.0.0.crate"].digest();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&list).unwrap(),
+        serde_json::json!({"files": {"src/lib.rs": sha}, "package": sha})
+    );
+    assert_eq!(
+        fs::read_to_string(settings.join("config.toml")).unwrap(),
+        "[source.crates-io]\nreplace-with = \"prepared\"\n[source.prepared]\ndirectory = \"/packages\"\n"
+    );
+    // Another trial and its end change nothing.
+    store.tidy().unwrap();
+    packages.check().unwrap();
+    drop(packages);
+    assert_eq!(copies(&dir), 0);
+
+    type Change = fn(&Path, &Path);
+    let changes: [Change; 7] = [
+        |source, _| fs::write(source, b"other bytes").unwrap(),
+        |source, _| fs::write(source, b"rate-1.0.0").unwrap(),
+        |source, _| fs::remove_file(source).unwrap(),
+        |source, _| fs::set_permissions(source, fs::Permissions::from_mode(0o700)).unwrap(),
+        // Cargo would run this one.
+        |source, _| fs::write(source.with_file_name("../build.rs"), b"").unwrap(),
+        |source, _| fs::create_dir(source.with_file_name("more")).unwrap(),
+        |_, settings| fs::write(settings.join("config"), b"").unwrap(),
+    ];
+    for (number, change) in changes.into_iter().enumerate() {
+        let packages = offline(&store, &["rate-1.0.0"]);
+        let folders: Vec<_> = packages.mounts().map(|(_, path)| path).collect();
+        packages.check().unwrap();
+        change(&folders[0].join("rate-1.0.0/src/lib.rs"), folders[1]);
+        let changed = Some(Error::Tool("/packages".into()));
+        assert_eq!(packages.check().err(), changed, "{number}");
+    }
+    store.tidy().unwrap();
+    assert_eq!(copies(&dir), 0);
+}
+
+#[test]
+fn a_build_stops_when_its_packages_change() {
+    let dir = Scratch::new();
+    let lock = locked(b"data");
+    fs::write(dir.0.join(NAME), b"data").unwrap();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let mut cache = Cache::open(&dir.0.join("cache"), Id::of(b"change"), BUDGET).unwrap();
+    let change = |packages: &Offline<'_>| {
+        let (_, root) = packages.mounts().next().unwrap();
+        fs::write(root.join("rate-1.0.0/src/lib.rs"), b"fake").unwrap();
+    };
+    // Before the first build, during it and during the second one.
+    for changed in 0..=2 {
+        let mut p = fixture(&dir.0, &lock);
+        put(&mut cache, &mut p, &dir.0);
+        let confirmed = p.review().digest();
+        let unpack = |p: &Proposal| {
+            let packages = unpacked(&store, &p.record, &p.start.home, roomy())?;
+            if changed == 0 {
+                change(&packages);
+            }
+            Ok(packages)
+        };
+        let mut calls = 0;
+        let run = |_: &Tools, _: &Path, packages: &Offline<'_>, _: &Recipe| {
+            calls += 1;
+            if calls == changed {
+                change(packages);
+            }
+            Ok("a".repeat(64).try_into().unwrap())
+        };
+        let result = p.build_from(&confirmed, &store, roomy(), unpack, run);
+        assert_eq!(result.err(), Some(Error::Tool("/packages".into())));
+        assert_eq!(calls, changed);
+    }
+}
+
+#[test]
+fn unpacking_needs_room_for_the_archives_and_the_files() {
+    let dir = Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let archives = archives(&["rate-1.0.0"]);
+    let record = approved(&archives);
+    let short = |change: fn(&mut supervisor::Limits)| {
+        let mut room = roomy();
+        // Exactly what the unpacked files need next to a service.
+        room.available.scratch_bytes = (256 << 20) + 3 * 4096;
+        room.available.files = 1 + 8;
+        change(&mut room.available);
+        let result = unpacked(&store, &record, &archives, room);
+        store.tidy().unwrap();
+        match result.err() {
+            None => None,
+            Some(Error::Capacity(supervisor::Error::Insufficient(pool, missing))) => {
+                Some((pool, missing))
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    use supervisor::Pool::{Files, RamBytes, ScratchBytes};
+    assert_eq!(short(|_| ()), None);
+    assert_eq!(short(|room| room.ram_bytes -= 1), Some((RamBytes, 1)));
+    assert_eq!(short(|room| room.files -= 1), Some((Files, 1)));
+    assert_eq!(short(|room| room.files = 1), Some((Files, 1)));
+    assert_eq!(
+        short(|room| room.scratch_bytes -= 1),
+        Some((ScratchBytes, 1))
+    );
+    let archive_only = short(|room| room.scratch_bytes = 256 << 20);
+    assert_eq!(archive_only, Some((ScratchBytes, 4096)));
+}
+
+#[test]
+fn the_host_checks_everything_that_the_helper_sends() {
+    let known = archives(&["rate-1.0.0", "extra-1.0.0"]);
+    let refused = Some(Error::Unsupported(
+        "Cargo archive layout or expansion limit",
+    ));
+    let get = |text: &str, limit| read(text.as_bytes(), &known, limit);
+    let one = r#"["rate-1.0.0","src/lib.rs",false,4]"#.to_owned() + "\nrate";
+    let two = one.clone() + "[\"extra-1.0.0\",\"run\",true,0]\n";
+    let files = get(&two, 4).unwrap();
+    assert_eq!(
+        files,
+        [
+            (
+                "rate-1.0.0/src/lib.rs".to_owned(),
+                File::new(false, b"rate")
+            ),
+            ("extra-1.0.0/run".to_owned(), File::new(true, b"")),
+        ]
+        .into()
+    );
+    assert_eq!(get("", 0), Ok(Default::default()));
+    // A file twice, and one byte too much alone and in total.
+    assert_eq!(get(&(one.clone() + &one), 8).err(), refused);
+    assert_eq!(get(&one, 3).err(), refused);
+    let more = one.clone() + "[\"extra-1.0.0\",\"run\",true,4]\nmore";
+    assert_eq!(get(&more, 8).unwrap().len(), 2);
+    assert_eq!(get(&more, 7).err(), refused);
+    for header in [
+        r#"["other-1.0.0","src/lib.rs",false,0]"#,
+        r#"["rate-1.0.0","src/lib.rs",false,-1]"#,
+        r#"["rate-1.0.0","src/lib.rs",false]"#,
+        r#"["rate-1.0.0","\udc80",false,0]"#,
+        "text",
+        "",
+        &format!(r#"["rate-1.0.0","{}",false,0]"#, "a".repeat(16 << 10)),
+        &format!(r#"["rate-1.0.0","big",false,{}]"#, MAX_FILE + 1),
+    ] {
+        let result = get(&format!("{header}\n"), MAX_BYTES).err();
+        assert_eq!(result, refused, "{header:.60}");
+    }
+    // Even complete files need the right exit status.
+    let whole = |status| finish(get(&two, 4), status).err();
+    assert_eq!(whole(Some(0)), None);
+    assert_eq!(whole(Some(3)), refused);
+    assert_eq!(whole(Some(1)), Some(Error::Sandbox));
+    assert_eq!(whole(None), Some(Error::Sandbox));
+    let cut = |status| finish(Err(Error::Sandbox), status).err();
+    assert_eq!(cut(Some(3)), refused);
+    assert_eq!(cut(Some(0)), Some(Error::Sandbox));
+    assert_eq!(finish(get(&two, 3), None).err(), refused);
+    // The helper stopped in the middle, for example without any memory left.
+    assert_eq!(get(&one[..one.len() - 1], 4).err(), Some(Error::Sandbox));
+    let rows = |count| -> String {
+        let row = |n| format!("[\"rate-1.0.0\",\"{n}\",false,0]\n");
+        (0..count).map(row).collect()
+    };
+    assert_eq!(get(&rows(MAX_FILES), 0).unwrap().len(), MAX_FILES);
+    assert_eq!(get(&rows(MAX_FILES + 1), 0).err(), refused);
+
+    // Together with the settings they have to be a valid tree.
+    let dir = Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let record = approved(&known);
+    let arrange = |paths: &[&str]| {
+        let file = |path: &&str| ((*path).to_owned(), File::new(false, b"x"));
+        let files = paths.iter().map(file).collect();
+        Offline::with(&store, &record, &known, roomy(), |_| Ok(files))
+            .map(drop)
+            .err()
+    };
+    assert_eq!(
+        arrange(&["rate-1.0.0/src/lib.rs", "extra-1.0.0/.gitignore"]),
+        None
+    );
+    for path in [
+        "rate-1.0.0/../../escape",
+        "rate-1.0.0//etc/passwd",
+        "rate-1.0.0/",
+        "rate-1.0.0",
+        "other-1.0.0/src/lib.rs",
+        "rate-1.0.0/.cargo-checksum.json",
+        "rate-1.0.0/.git/config",
+    ] {
+        assert_eq!(arrange(&["rate-1.0.0/a", path]), refused, "{path}");
+    }
+    // A file cannot also be a folder.
+    assert_eq!(arrange(&["rate-1.0.0/a", "rate-1.0.0/a/b"]), refused);
+}
+
+#[test]
+#[ignore = "requires user systemd and Bubblewrap"]
+fn archives_are_unpacked_in_the_sandbox() {
+    let dir = Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let tools = Installation::system().unwrap().inspect().unwrap();
+    let unpack = |data: &[u8]| {
+        let archives = Tree::new([(NAME.to_owned(), File::new(false, data))].into()).unwrap();
+        let record = approved(&archives);
+        let result = Offline::open(&store, &tools, &record, &archives, roomy());
+        result.map(|packages| {
+            let (_, root) = packages.mounts().next().unwrap();
+            fs::read_to_string(root.join("rate-1.0.0/src/lib.rs")).unwrap()
+        })
+    };
+    let refused = Error::Unsupported("Cargo archive layout or expansion limit");
+    let good = archive(&RATE);
+    assert_eq!(unpack(&good), Ok("pub const FACTOR: usize = 7;".into()));
+    let with = |path, text| {
+        let [toml, code] = RATE;
+        archive(&[toml, code, (path, text)])
+    };
+    for data in [
+        with("rate-1.0.0/link", None),
+        with("rate-1.0.0/src/lib.rs", Some("twice")),
+        with("rate-1.0.0/../../escape", Some("")),
+        with("/etc/escape", Some("")),
+        with("other-1.0.0/src/lib.rs", Some("")),
+        b"not an archive".to_vec(),
+        // Cut in the middle and right before the end.
+        good[..good.len() / 2].to_vec(),
+        good[..good.len() - 9].to_vec(),
+    ] {
+        assert_eq!(unpack(&data).err().as_ref(), Some(&refused));
+    }
+    store.tidy().unwrap();
+    assert_eq!(copies(&dir), 0);
 }

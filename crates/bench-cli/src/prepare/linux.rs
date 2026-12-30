@@ -6,7 +6,7 @@ use serde_json::json;
 use std::{
     fs::File,
     io::{Read, Write},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
 };
 
 pub(crate) const CHECK: &str = include_str!("limits.py");
@@ -18,10 +18,10 @@ const BUILD: &str = concat!(
     "\n",
     include_str!("build.py")
 );
-const VENDORED: &str = concat!(
-    include_str!("rust/vendor.py"),
-    "\n",
-    include_str!("build.py")
+const STREAM: &str = concat!(
+    "__name__ = 'unpack'\n",
+    include_str!("limits.py"),
+    "\nsys.exit(main(stream))"
 );
 pub(crate) const TIMEOUT: &str = "/usr/bin/timeout";
 
@@ -31,6 +31,7 @@ pub(crate) fn identity() -> Sha {
         BUILD,
         include_str!("python.rs"),
         include_str!("rust/vendor.py"),
+        include_str!("rust/offline.rs"),
         include_str!("linux.rs"),
         include_str!("mod.rs"),
         include_str!("tools.rs"),
@@ -44,34 +45,39 @@ pub(super) fn configure(
     run: &mut Command,
     tools: &Tools,
     source: &Path,
-    packages: Option<&Path>,
+    packages: &Offline<'_>,
     nonce: u128,
     limits: &Limits,
 ) {
-    service(run, tools, source, packages, nonce, limits, None);
-    run.args([
-        "/usr/bin/python3",
-        "-I",
-        "-S",
-        "-c",
-        if packages.is_some() { VENDORED } else { BUILD },
-    ]);
+    let mounts = packages.mounts();
+    service(run, tools, source, mounts, nonce, limits, Job::Build);
+    run.args(["/usr/bin/python3", "-I", "-S", "-c", BUILD]);
 }
 
 /// The observer runs outside Bubblewrap. Preparation has one fixed build
-/// helper. Verification runs fresh targets and checks their exit reports.
-pub(crate) fn service(
+/// helper, and one that unpacks archives. Verification runs fresh targets and
+/// checks their exit reports with the given script.
+pub(crate) enum Job<'a> {
+    Build,
+    Unpack,
+    Verify(&'a str),
+}
+
+/// `mounts` are the packages and their places. Like the tools they are
+/// read-only.
+pub(crate) fn service<'a>(
     run: &mut Command,
-    tools: &Tools,
+    tools: &'a Tools,
     source: &Path,
-    packages: Option<&Path>,
+    mounts: impl IntoIterator<Item = (&'a str, &'a Path)>,
     nonce: u128,
     limits: &Limits,
-    verifier: Option<&str>,
+    job: Job<'_>,
 ) {
-    let (name, observer, oom) = match verifier {
-        None => ("prepare", CHECK, "OOMPolicy=kill"),
-        Some(script) => ("verify", script, "OOMPolicy=continue"),
+    let (name, observer, oom) = match job {
+        Job::Build => ("prepare", CHECK, "OOMPolicy=kill"),
+        Job::Unpack => ("unpack", STREAM, "OOMPolicy=kill"),
+        Job::Verify(script) => ("verify", script, "OOMPolicy=continue"),
     };
     let timeout = (limits.timeout_seconds + 5).to_string();
     run.args(["--kill-after=2", &timeout, "/usr/bin/systemd-run"])
@@ -161,10 +167,7 @@ pub(crate) fn service(
     .arg("--ro-bind")
     .arg(source)
     .arg("/work");
-    if let Some(dir) = packages {
-        run.arg("--ro-bind").arg(dir).arg("/packages");
-    }
-    for (target, path) in tools.mounts() {
+    for (target, path) in mounts.into_iter().chain(tools.mounts()) {
         run.arg("--ro-bind").arg(path).arg(target);
     }
     run.args(["--remount-ro", "/", "--chdir", "/work"])
@@ -175,14 +178,8 @@ pub(crate) fn service(
         .stderr(Stdio::null());
 }
 
-pub(super) fn build(
-    tools: &Tools,
-    source: &Path,
-    packages: &Path,
-    recipe: &Recipe,
-    service: Option<&serde_json::Value>,
-    limits: &Limits,
-) -> Result<Sha> {
+/// Start a service under a name that no other one has.
+pub(super) fn start(configure: impl FnOnce(&mut Command, u128)) -> Result<Child> {
     let mut random = [0; 16];
     let failed = |_| Error::Sandbox;
     File::open("/dev/urandom")
@@ -190,18 +187,19 @@ pub(super) fn build(
         .map_err(failed)?;
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or(Error::Sandbox)?;
     let mut run = Command::new(TIMEOUT);
-    configure(
-        &mut run,
-        tools,
-        source,
-        recipe.packages_digest.as_ref().map(|_| packages),
-        u128::from_be_bytes(random),
-        limits,
-    );
-    let mut child = run
-        .env("XDG_RUNTIME_DIR", runtime)
-        .spawn()
-        .map_err(failed)?;
+    configure(&mut run, u128::from_be_bytes(random));
+    run.env("XDG_RUNTIME_DIR", runtime).spawn().map_err(failed)
+}
+
+pub(super) fn build(
+    tools: &Tools,
+    source: &Path,
+    packages: &Offline<'_>,
+    recipe: &Recipe,
+    service: Option<&serde_json::Value>,
+    limits: &Limits,
+) -> Result<Sha> {
+    let mut child = start(|run, nonce| configure(run, tools, source, packages, nonce, limits))?;
     // Only the fixed helper in Bubblewrap interprets the approved arguments.
     let mut job = json!(recipe);
     job["service"] = json!(service);
@@ -217,7 +215,7 @@ pub(super) fn build(
         .expect("pipe")
         .take(65)
         .read_to_end(&mut answer);
-    let status = child.wait().map_err(failed)?;
+    let status = child.wait().map_err(|_| Error::Sandbox)?;
     result(
         status.success() && sent.is_ok() && read.is_ok(),
         answer,
@@ -241,11 +239,6 @@ pub(super) fn result(complete: bool, answer: Vec<u8>, recipe: &Recipe) -> Result
     let service = recipe.services_digest.is_some();
     if answer == b"sqlite-full" && service {
         return Err(Error::Limit("SQLite capacity"));
-    }
-    if answer == b"archive" {
-        return Err(Error::Unsupported(
-            "Cargo archive layout or expansion limit",
-        ));
     }
     for stage in [
         "migration",

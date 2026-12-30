@@ -21,6 +21,7 @@ LABS = [
     "--exact broker::tests::separate_worker_namespace",
     "--exact supervisor::tests::isolated_cold_warm_build",
     "--exact prepare::tests::rust_library",
+    "--exact prepare::tests::packages::archives_are_unpacked_in_the_sandbox",
     "--exact prepare::tests::http::python_api",
     "trial::lab::",
     "verifier::tests::",

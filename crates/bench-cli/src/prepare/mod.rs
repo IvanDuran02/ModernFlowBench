@@ -20,6 +20,7 @@ use modernflowbench_core::suite::{
     prepared::{LIMITS, Preparation, Record},
 };
 pub use packages::{Fetch, Package};
+pub(crate) use rust::offline::Offline;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 pub(crate) use tools::copies::Copies;
@@ -184,22 +185,24 @@ impl Proposal {
     pub fn build(self, confirmed: &str, store: &Store, capacity: Capacity) -> Result<Prepared> {
         let service = self.service.clone();
         let limits = self.record.limits.clone();
-        self.build_with(
+        self.build_from(
             confirmed,
             store,
             capacity,
+            |p| Offline::open(store, &p.tools, &p.record, &p.start.home, capacity),
             |tools, source, packages, recipe| {
                 linux::build(tools, source, packages, recipe, service.as_ref(), &limits)
             },
         )
     }
 
-    pub(crate) fn build_with(
+    fn build_from<'a>(
         self,
         confirmed: &str,
-        store: &Store,
+        store: &'a Store,
         capacity: Capacity,
-        mut run: impl FnMut(&Tools, &Path, &Path, &Recipe) -> Result<Sha>,
+        unpack: impl FnOnce(&Self) -> Result<Offline<'a>>,
+        mut run: impl FnMut(&Tools, &Path, &Offline<'_>, &Recipe) -> Result<Sha>,
     ) -> Result<Prepared> {
         if self.needs_packages && self.record.recipe.packages_digest.is_none() {
             return Err(Error::PackageSource);
@@ -207,29 +210,36 @@ impl Proposal {
         if confirmed != self.record.digest() {
             return Err(Error::Approval);
         }
+        // Both builds use the same files, like every later worker and grade.
+        let packages = unpack(&self)?;
+        let source = Start {
+            source: self.start.source,
+            home: Tree::default(),
+        };
         let limits = &self.record.limits;
-        let claim = supervisor::Limits {
+        let claim = packages.claim(supervisor::Limits {
             cpu_millis: 10 * limits.cpu_percent,
             ram_bytes: limits.memory_bytes,
             processes: limits.tasks,
             scratch_bytes: limits.scratch_bytes,
-            files: (self.start.source.files().len() + self.start.home.files().len()) as u64 + 1,
-        };
+            files: source.source.files().len() as u64 + 1,
+        });
         capacity.admit(claim).map_err(Error::Capacity)?;
         let mut build = || {
-            let files = store.copy(&self.start).map_err(|_| Error::Storage)?;
+            let files = store.copy(&source).map_err(|_| Error::Storage)?;
             let result = files
                 .source()
                 .canonicalize()
                 .map_err(|_| Error::Storage)
                 .and_then(|source| {
-                    let packages = files.home().canonicalize().map_err(|_| Error::Storage)?;
                     self.tools.check()?;
+                    packages.check()?;
                     run(&self.tools, &source, &packages, &self.record.recipe)
                 });
             drop(files);
             store.tidy().map_err(|_| Error::Storage)?;
             self.tools.check()?;
+            packages.check()?;
             result
         };
         let artifact = build()?;
@@ -239,7 +249,7 @@ impl Proposal {
         Ok(Prepared {
             record: self.record,
             artifact,
-            source: self.start.source,
+            source: source.source,
             packages: self.start.home,
             service: self.service,
         })

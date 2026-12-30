@@ -338,7 +338,7 @@ fn start<'a>(
     let project = Project::open(
         store,
         &check.tree,
-        &check.parts.record,
+        (&check.parts.record, &check.parts.packages),
         place(installed),
         check.pin.clone(),
         &check.pin.digest(),

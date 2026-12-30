@@ -1,5 +1,6 @@
 use super::*;
-use modernflowbench_core::suite::File;
+use crate::prepare::tests::{installation, packages, pins};
+use modernflowbench_core::suite::{File, Refusal};
 
 #[test]
 fn restore_only_the_original_test_and_runner_inputs() {
@@ -155,9 +156,16 @@ fn the_observer_needs_its_own_time_and_survives_an_oom_kill() {
     let tools = Installation::default().verify(&Default::default()).unwrap();
     let (record, _) = example();
     let pin = review(&record, Probe::Executable, None, prepared::LIMITS, 3).unwrap();
+    let dir = crate::broker::tests::Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let extra = packages::offline(&store, &["rate-1.0.0"]);
     for (questions, seconds) in [(0, 40), (1, 48), (60, 520), (1000, 8040)] {
-        let cmd = command(&tools, Path::new("/source"), &pin, questions, 0);
+        let cmd = command(&tools, Path::new("/source"), &extra, &pin, questions, 0);
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        for (place, path) in extra.mounts() {
+            let mount = ["--ro-bind", path.to_str().unwrap(), place];
+            assert!(args.windows(3).any(|three| three == mount), "{place}");
+        }
         assert_eq!(args[1], (seconds + 5).to_string());
         assert!(args.contains(&format!("RuntimeMaxSec={seconds}").as_str()));
         assert!(args.contains(&"OOMPolicy=continue"));
@@ -165,14 +173,17 @@ fn the_observer_needs_its_own_time_and_survives_an_oom_kill() {
     }
 }
 
-/// A project whose tools are never started.
-fn idle<'a>(store: &'a Store, base: &'a Tree, record: &'a Record) -> Project<'a> {
+/// A project with one package and a tool of its own, which is never started.
+fn idle<'a>(store: &'a Store, base: &'a Tree, record: &'a Record, tool: &Path) -> Project<'a> {
+    std::fs::copy("/usr/bin/true", tool).unwrap();
+    let tools = || installation([("/tools/bin/cargo", tool.to_owned())]);
     let pin = review(record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
     Project {
         store,
         base,
         recipe: &record.recipe,
-        tools: Installation::default().verify(&Default::default()).unwrap(),
+        tools: tools().verify(&pins(tools())).unwrap(),
+        packages: packages::offline(store, &["rate-1.0.0"]),
         identity: pin.digest(),
         pin,
         capacity: Capacity {
@@ -180,8 +191,9 @@ fn idle<'a>(store: &'a Store, base: &'a Tree, record: &'a Record) -> Project<'a>
                 cpu_millis: 1000,
                 ram_bytes: 512 << 20,
                 processes: 48,
-                scratch_bytes: 256 << 20,
-                files: base.files().len() as u64 + 1,
+                // Three files and five folders with packages stay all the time.
+                scratch_bytes: (256 << 20) + 3 * 4096,
+                files: base.files().len() as u64 + 1 + 8,
             },
             committed: Limits::default(),
             emergency: Limits::default(),
@@ -196,7 +208,7 @@ fn only_a_grade_counts_a_limit_as_a_missing_answer() {
     let (record, base) = example();
     let dir = crate::broker::tests::Scratch::new();
     let store = Store::create(&dir.0.join("store")).unwrap();
-    let grade = idle(&store, &base, &record);
+    let grade = idle(&store, &base, &record, &dir.0.join("tool"));
     let ask = json!({"recipe":record.recipe,"inputs":["1"]});
     let mut sent = ask.clone();
     sent["stage_seconds"] = json!(30);
@@ -217,14 +229,76 @@ fn every_service_needs_capacity_for_its_actual_source_tree() {
     let (record, base) = example();
     let dir = crate::broker::tests::Scratch::new();
     let store = Store::create(&dir.0.join("store")).unwrap();
-    let mut driver = idle(&store, &base, &record);
+    let tool = dir.0.join("tool");
+    let mut driver = idle(&store, &base, &record, &tool);
     let mut files = base.files().clone();
     files.insert("extra".into(), File::new(false, b"x"));
     let bigger = Tree::new(files).unwrap();
     assert!(driver.run(&bigger, |_| panic!("no room")).is_none());
     assert!(driver.run(&base, |_| Some(Response::Tests(true))).is_some());
+    driver.capacity.available.scratch_bytes -= 1;
+    assert!(driver.run(&base, |_| panic!("no room")).is_none());
+    driver.capacity.available.scratch_bytes += 1;
     driver.capacity.enforced = false;
     assert!(driver.run(&base, |_| panic!("limits inactive")).is_none());
+    // Nothing counts from the moment on that a package is different.
+    driver.capacity.enforced = true;
+    assert_eq!(driver.identity(), driver.identity);
+    let (_, folder) = driver.packages.mounts().next().unwrap();
+    let file = folder.join("rate-1.0.0/src/lib.rs");
+    let change = |_: &Path| {
+        std::fs::write(&file, "fake").unwrap();
+        Some(Response::Tests(true))
+    };
+    assert!(driver.run(&base, change).is_none());
+    assert!(driver.run(&base, |_| panic!("changed packages")).is_none());
+    assert_eq!(driver.identity(), "");
+    // The same is true for a tool.
+    driver.packages = packages::offline(&store, &["rate-1.0.0"]);
+    assert!(driver.run(&base, |_| Some(Response::Tests(true))).is_some());
+    let change = |_: &Path| {
+        std::fs::write(&tool, "other tool").unwrap();
+        Some(Response::Tests(true))
+    };
+    assert!(driver.run(&base, change).is_none());
+    assert!(driver.run(&base, |_| panic!("changed tool")).is_none());
+}
+
+#[test]
+fn a_verifier_only_opens_with_the_packages_of_its_approval() {
+    let (mut record, base) = example();
+    let program = Path::new("/usr/bin/true").canonicalize().unwrap();
+    // The recipe starts the first one and names the other as its linker.
+    let names = ["/tools/bin/cargo", "/usr/bin/gcc"];
+    let tools = || installation(names.map(|name| (name, program.clone())));
+    record.tools = pins(tools());
+    let capacity = Capacity {
+        available: Limits::default(),
+        committed: Limits::default(),
+        emergency: Limits::default(),
+        enforced: true,
+    };
+    let dir = crate::broker::tests::Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let open = |record: &Record, archives: &Tree| {
+        let pin = review(record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
+        let (build, approved) = ((record, archives), pin.digest());
+        Project::open(&store, &base, build, tools(), pin, &approved, capacity).err()
+    };
+    let archives = packages::archives(&["rate-1.0.0"]);
+    let mut other = archives.files().clone();
+    let name = "rate-1.0.0.crate";
+    other.insert(name.into(), File::new(false, b"another archive"));
+    let changed = Tree::new(other).unwrap();
+    let wrong = Some(Error::Invalid(Refusal::Mismatch));
+    assert_eq!(open(&record, &Tree::default()), None);
+    assert_eq!(open(&record, &archives), wrong);
+    let sha = archives.digest().to_owned();
+    record.recipe.packages_digest = Some(sha.try_into().unwrap());
+    assert_eq!(open(&record, &Tree::default()), wrong);
+    assert_eq!(open(&record, &changed), wrong);
+    // The right ones only lack the room to unpack them.
+    assert!(matches!(open(&record, &archives), Some(Error::Capacity(_))));
 }
 
 #[test]
@@ -243,7 +317,7 @@ fn both_the_review_and_original_snapshot_are_required_before_installation() {
         Project::open(
             &store,
             base,
-            &record,
+            (&record, &Tree::default()),
             Installation::default(),
             pin.clone(),
             approved,
@@ -261,7 +335,7 @@ fn both_the_review_and_original_snapshot_are_required_before_installation() {
             Project::open(
                 &store,
                 &base,
-                &record,
+                (&record, &Tree::default()),
                 Installation::default(),
                 stale.clone(),
                 &approved,
@@ -304,11 +378,13 @@ fn only_the_recipes_of_bench_prepare_are_graded() {
         recipe.argv.splice(3..4, ["--bin".into(), name.into()]);
         recipe.artifact = format!("debug/{name}");
     };
-    let accepted: [&dyn Fn(&mut Recipe); 4] = [
+    let pin = || Some("a".repeat(64).try_into().unwrap());
+    let accepted: [&dyn Fn(&mut Recipe); 5] = [
         &|_| (),
         &|r| r.root = "crates/units".into(),
         &|r| program(r, "tool-x"),
         &|r| *r = rust::recipe("my-unit", other),
+        &|r| r.packages_digest = pin(),
     ];
     for (number, change) in accepted.into_iter().enumerate() {
         assert!(named(&changed(change)).is_ok(), "{number}");
@@ -324,12 +400,12 @@ fn only_the_recipes_of_bench_prepare_are_graded() {
     let artifact = |path: &'static str| move |r: &mut Recipe| r.artifact = path.into();
     let output = |folder: &'static str, path: &'static str| {
         move |r: &mut Recipe| {
-            *r.argv.last_mut().unwrap() = folder.into();
+            let place = r.argv.iter().position(|arg| arg == "/tmp/out");
+            r.argv[place.unwrap()] = folder.into();
             r.artifact = path.into();
         }
     };
-    let pin = || Some("a".repeat(64).try_into().unwrap());
-    let refused: [&dyn Fn(&mut Recipe); 31] = [
+    let refused: [&dyn Fn(&mut Recipe); 30] = [
         // An alias or another program that starts Cargo.
         &start(&["/tools/bin/cargo", "graded"]),
         &start(&["/tools/bin/cargo", "b"]),
@@ -376,7 +452,6 @@ fn only_the_recipes_of_bench_prepare_are_graded() {
         &|r| *r = rust::recipe("units", "/work/cc"),
         &|r| *r = rust::recipe("units", "/usr/bin/cc"),
         &|r| *r = rust::recipe("units", "gcc"),
-        &|r| r.packages_digest = pin(),
         &|r| r.services_digest = pin(),
     ];
     for (number, change) in refused.into_iter().enumerate() {
@@ -406,7 +481,8 @@ fn opened(base: &Tree, record: &Record, pin: Verification) -> Result<()> {
         enforced: true,
     };
     let (tools, approved) = (Installation::default(), pin.digest());
-    Project::open(&store, base, record, tools, pin, &approved, capacity).map(|_| ())
+    let build = (record, &Tree::default());
+    Project::open(&store, base, build, tools, pin, &approved, capacity).map(|_| ())
 }
 
 #[test]

@@ -154,7 +154,8 @@ with tempfile.TemporaryDirectory() as folder:
         prepared["recipe"].update(
             argv=["/tools/bin/cargo", "build", "--frozen", *(["--bin", program] if program else ["--lib"]),
                   "--config", "profile.dev.incremental=false", "--config",
-                  'target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc"', "--jobs", "1", "--target-dir", "/tmp/out"],
+                  'target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc"', "--jobs", "1", "--target-dir", "/tmp/out",
+                  "--config", 'build.build-dir="/tmp/out"'],
             artifact="debug/" + (program or "libprices.rlib"))
         prepared["tools"].update({tool: prepared["tools"]["/tools/bin/cargo"]
                                   for tool in ["/tools/bin/rustc", "/tools/bin/rustdoc", "/usr/bin/gcc"]})

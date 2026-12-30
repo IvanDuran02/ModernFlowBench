@@ -40,24 +40,27 @@ pub(super) fn program(recipe: &mut Recipe, name: &str) {
     recipe.artifact = format!("debug/{name}");
 }
 
-/// Whether [`library`] proposes this recipe, or the same one for a program. The
-/// working directory is free. In all others an edit could move the file to a
-/// place that the verifier does not know, or put another one there.
-pub(crate) fn proposed(recipe: &Recipe) -> bool {
-    let compiler = recipe.argv.iter().find_map(|arg| arg.strip_prefix(LINKER));
-    let Some(Ok(compiler)) = compiler.map(serde_json::from_str::<String>) else {
+/// Whether `bench prepare` creates this recipe for a Rust library or program.
+/// Only the working directory, the name and the linker are free, and the linker
+/// has to be a pinned tool. With any other recipe an edit could move the file
+/// to a place that the verifier does not know, or put another one there.
+pub(crate) fn proposed(record: &Record) -> bool {
+    let recipe = &record.recipe;
+    let linker = recipe.argv.iter().find_map(|arg| arg.strip_prefix(LINKER));
+    let Some(Ok(linker)) = linker.map(serde_json::from_str::<String>) else {
         return false;
     };
     let name = recipe.artifact.strip_prefix("debug/lib");
     let name = name.and_then(|name| name.strip_suffix(".rlib"));
-    let mut expected = self::recipe(name.unwrap_or_default(), &compiler);
+    let mut expected = self::recipe(name.unwrap_or_default(), &linker);
     if let Some([option, name]) = recipe.argv.get(3..5)
         && option == "--bin"
     {
         program(&mut expected, name);
     }
-    recipe.argv == expected.argv
-        && recipe.artifact == expected.artifact
+    expected.root.clone_from(&recipe.root);
+    *recipe == expected
+        && record.tools.contains_key(&linker)
         && recipe.artifact.matches('/').count() == 1
 }
 

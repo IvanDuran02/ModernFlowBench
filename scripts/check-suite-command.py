@@ -123,8 +123,8 @@ with tempfile.TemporaryDirectory() as folder:
             argv=["/tools/bin/cargo", "build", "--frozen", target, "--config", "profile.dev.incremental=false", "--config",
                   'target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc"', "--jobs", "1", "--target-dir", "/tmp/out"],
             artifact="debug/libprices.rlib")
-        prepared["tools"].update({f"/tools/bin/{tool}": prepared["tools"]["/tools/bin/cargo"]
-                                  for tool in ["rustc", "rustdoc"]})
+        prepared["tools"].update({tool: prepared["tools"]["/tools/bin/cargo"]
+                                  for tool in ["/tools/bin/rustc", "/tools/bin/rustdoc", "/usr/bin/gcc"]})
         service = change.pop("service", None)
         if service:
             prepared["recipe"]["services_digest"] = digest(service)

@@ -134,6 +134,8 @@ fn example() -> (Record, Tree) {
     .unwrap();
     // The example has no recipe of a real project.
     record.recipe = rust::recipe("units", "/usr/bin/gcc");
+    let tool = record.tools["/tools/bin/cargo"].clone();
+    record.tools.insert("/usr/bin/gcc".into(), tool);
     let files = example["source"]
         .as_object()
         .unwrap()
@@ -200,7 +202,7 @@ fn every_service_needs_capacity_for_its_actual_source_tree() {
 
 #[test]
 fn both_the_review_and_original_snapshot_are_required_before_installation() {
-    let (mut record, base) = example();
+    let (record, base) = example();
     let pin = review(&record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
     let dir = crate::broker::tests::Scratch::new();
     let store = Store::create(&dir.0.join("store")).unwrap();
@@ -252,10 +254,6 @@ fn both_the_review_and_original_snapshot_are_required_before_installation() {
         )
         .is_err()
     );
-    record.recipe.packages_digest = Some("a".repeat(64).try_into().unwrap());
-    assert!(review(&record, Probe::Executable, None, prepared::LIMITS, 2).is_err());
-    record.recipe.services_digest = record.recipe.packages_digest.take();
-    assert!(review(&record, Probe::Executable, None, prepared::LIMITS, 2).is_err());
 }
 
 /// With any other recipe an edit could have another program graded, or lose
@@ -265,7 +263,8 @@ fn only_the_recipes_of_bench_prepare_are_graded() {
     let (mut record, base) = example();
     // Every installation has more programs that a recipe could start.
     let tool = record.tools["/tools/bin/cargo"].clone();
-    for name in ["/usr/bin/env", "/usr/bin/make"] {
+    let other = "/usr/bin/x86_64-linux-gnu-gcc-15";
+    for name in ["/usr/bin/env", "/usr/bin/make", other] {
         record.tools.insert(name.into(), tool.clone());
     }
     let named = |record: &Record| review(record, Probe::Executable, None, prepared::LIMITS, 2);
@@ -282,8 +281,7 @@ fn only_the_recipes_of_bench_prepare_are_graded() {
         &|_| (),
         &|r| r.root = "crates/units".into(),
         &|r| program(r, "tool-x"),
-        // The controller resolves the compiler on this computer.
-        &|r| *r = rust::recipe("my-unit", "/usr/bin/x86_64-linux-gnu-gcc-15"),
+        &|r| *r = rust::recipe("my-unit", other),
     ];
     for (number, change) in accepted.into_iter().enumerate() {
         assert!(named(&changed(change)).is_ok(), "{number}");
@@ -303,7 +301,8 @@ fn only_the_recipes_of_bench_prepare_are_graded() {
             r.artifact = path.into();
         }
     };
-    let refused: [&dyn Fn(&mut Recipe); 26] = [
+    let pin = || Some("a".repeat(64).try_into().unwrap());
+    let refused: [&dyn Fn(&mut Recipe); 31] = [
         // An alias or another program that starts Cargo.
         &start(&["/tools/bin/cargo", "graded"]),
         &start(&["/tools/bin/cargo", "b"]),
@@ -346,6 +345,12 @@ fn only_the_recipes_of_bench_prepare_are_graded() {
         &|r| r.argv.truncate(4),
         &|r| drop(r.argv.remove(2)),
         &|r| r.argv[7] = "target.x86_64-unknown-linux-gnu.linker=cc".into(),
+        // A linker that the approval does not name, such as one of the project.
+        &|r| *r = rust::recipe("units", "/work/cc"),
+        &|r| *r = rust::recipe("units", "/usr/bin/cc"),
+        &|r| *r = rust::recipe("units", "gcc"),
+        &|r| r.packages_digest = pin(),
+        &|r| r.services_digest = pin(),
     ];
     for (number, change) in refused.into_iter().enumerate() {
         let refused = changed(change);

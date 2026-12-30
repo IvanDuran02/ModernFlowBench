@@ -37,12 +37,9 @@ pub fn review(
     question_timeout_seconds: u64,
 ) -> Result<Verification> {
     Record::read(&prepared.bytes(), &prepared.digest()).map_err(Error::Invalid)?;
-    if prepared.recipe.packages_digest.is_some() || prepared.recipe.services_digest.is_some() {
-        return Err(Error::Unsupported("standalone builds only"));
-    }
-    if !rust::proposed(&prepared.recipe) {
+    if !rust::proposed(prepared) {
         return Err(Error::Unsupported(
-            "only Rust libraries and programs with the recipe of bench prepare",
+            "this version grades only Rust recipes as bench prepare creates them, without packages or services. Issue #153 is the place for more",
         ));
     }
     if (!matches!(probe, Probe::Executable) || regression.is_some())

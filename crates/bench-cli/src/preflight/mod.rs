@@ -4,7 +4,7 @@ mod policy;
 mod scan;
 mod source;
 
-use crate::output;
+use crate::{output, stages};
 use modernflowbench_core::{inventory::digest, suite::links};
 use rustix::fs::statvfs;
 use serde_json::{Value, json};
@@ -271,8 +271,23 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
         return Ok(report);
     }
     let (text, inventory) = publish(req, root, has_git)?;
+    remember(&inventory)?;
     result["refs"] = json!({"inventory_id":inventory.id});
-    Ok(text)
+    Ok(format!(
+        "{text}\nNext        bench prepare --inventory {}",
+        inventory.id
+    ))
+}
+
+/// Keep the project's path in private state, so that `prepare` finds it again.
+fn remember(inventory: &Inventory) -> Result<()> {
+    let state = state_root(&inventory.root, false)?.ok_or(STATE)?;
+    let Inventory {
+        root,
+        id,
+        manifest_digest,
+    } = inventory;
+    stages::patient(|| stages::save_inventory(&state, id, root, manifest_digest)).map_err(|_| STATE)
 }
 
 /// Only for private stage storage. The public discovery result contains the ID alone.

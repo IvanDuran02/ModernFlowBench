@@ -4,7 +4,7 @@ use crate::prepare::discovery::{Choices, propose, propose_with};
 use std::{env, os::unix::fs::symlink, process::Command};
 
 // Set private roots in a fresh process, without changing other tests' environment.
-pub(super) fn isolated(lab: bool) -> bool {
+pub(crate) fn isolated(lab: bool) -> bool {
     if env::var_os("MFB_PRIVATE_DISCOVERY").is_some() {
         return true;
     }
@@ -39,7 +39,7 @@ pub(super) fn inventory(root: &Path, working: bool) -> Inventory {
     saved
 }
 
-pub(super) fn save(tree: &Tree, root: &Path) -> Inventory {
+pub(crate) fn save(tree: &Tree, root: &Path) -> Inventory {
     for (name, file) in tree.files() {
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -233,13 +233,28 @@ fn decisions_are_specific_and_collected() {
     assert_eq!(reasons(), ["dependency_source", "toolchain"]);
 }
 
-fn toolchain(path: &Path) {
+pub(crate) fn toolchain(path: &Path) {
     for dir in ["lib", "bin", "bin/gcc-ld"] {
         fs::create_dir_all(path.join(rust::TARGET).join(dir)).unwrap();
     }
     fs::create_dir_all(path.join("bin")).unwrap();
     program(&path.join("bin/cargo"));
     program(&path.join("bin/rustc"));
+}
+
+/// Ordinary checks run no sandbox, so its programs may be missing. One file in
+/// this folder stands in for everything below `/usr`.
+pub(crate) fn without_sandbox(folder: &Path) -> impl Fn(Installation) -> Installation {
+    let system = folder.join("program");
+    program(&system);
+    move |mut tools| {
+        for (name, path) in &mut tools.0 {
+            if name.starts_with("/usr/") {
+                path.clone_from(&system);
+            }
+        }
+        tools
+    }
 }
 
 #[test]
@@ -269,17 +284,7 @@ fn a_complete_project_becomes_one_proposal() {
     for name in ["fixture", "other"] {
         toolchain(&tools.join(name));
     }
-    // Ordinary checks need no sandbox, so its programs may be missing here.
-    let system = dir.0.join("program");
-    program(&system);
-    let place = |mut tools: Installation| {
-        for (name, path) in &mut tools.0 {
-            if name.starts_with("/usr/") {
-                path.clone_from(&system);
-            }
-        }
-        tools
-    };
+    let place = without_sandbox(&dir.0);
     let ask = |choices: Choices| {
         propose_with(&inventory(&root, true), choices, &place).map_err(|list| {
             list.into_iter()

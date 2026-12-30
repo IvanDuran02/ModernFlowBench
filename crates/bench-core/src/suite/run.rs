@@ -495,6 +495,12 @@ fn consistent(report: &Report, edited: bool, limit: u64, requests: u64) -> bool 
         && report.operations.len() as u64 <= requests
 }
 
+/// An original trial without a captured edit, before pauses were recorded.
+#[cfg(any(test, feature = "fixture-tests"))]
+pub fn legacy_trial(run: &Run, plan: &Locked, report: Report) -> Result<Trial> {
+    run.derive(plan, report, None, TrialFormat::Legacy, Protection::All)
+}
+
 impl Run {
     pub fn new(plan: &Locked, setup: Setup) -> Result<Self> {
         plan.check_controls()?;

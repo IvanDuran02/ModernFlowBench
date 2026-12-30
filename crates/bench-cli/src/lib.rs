@@ -6,6 +6,7 @@ mod ids;
 pub mod output;
 pub mod preflight;
 pub mod prepare;
+pub mod report;
 pub mod supervisor;
 use ids::Namespace;
 mod records;
@@ -13,6 +14,7 @@ pub mod render;
 #[cfg(test)]
 #[path = "verifier/fixture.rs"]
 mod rewards;
+pub mod stages;
 mod store;
 pub mod suite;
 pub mod trial;

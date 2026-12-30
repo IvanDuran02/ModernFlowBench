@@ -259,6 +259,23 @@ impl Case {
         })
     }
 
+    // A local test report can veto success. It cannot establish any
+    // requirement, even if the author assigns it to a mandatory check.
+    pub(super) fn check_project_tests(&self, enabled: bool) -> Result<()> {
+        use super::verification::PROJECT_TESTS;
+        let named = self.checks.iter().find(|c| *c.check_id == *PROJECT_TESTS);
+        if enabled != named.is_some()
+            || named.is_some_and(|c| {
+                !c.input.is_empty()
+                    || c.expected != "ok"
+                    || !self.regression.iter().any(|id| **id == *PROJECT_TESTS)
+            })
+        {
+            return Err(Refusal::Case(self.id.to_string(), "project_tests"));
+        }
+        Ok(())
+    }
+
     pub(super) fn queries(&self) -> Vec<Query<'_>> {
         let checks = self.checks.iter();
         let query = checks.map(|check| Query {

@@ -252,6 +252,12 @@ impl Store {
         Ok(tx.commit()?)
     }
 
+    /// Check only the registration. To verify the stored bytes before use,
+    /// reopen the content with [`Self::suite`] or [`Self::plan`].
+    pub(crate) fn has_suite(&self, digest: &str) -> Result<bool> {
+        known(&self.database()?, "suite", digest)
+    }
+
     /// Rebuild a saved suite. Every byte is checked against `digest`.
     pub fn suite(&self, digest: &str) -> Result<Suite> {
         let db = self.database()?;

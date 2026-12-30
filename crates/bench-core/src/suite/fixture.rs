@@ -1,6 +1,7 @@
 //! The synthetic parcel project from `fixture.json`, with an in-process driver
 //! that imitates its C build. Nothing here runs project code.
-pub use super::plan::totals_plan;
+pub use super::plan::{legacy_plan, totals_plan};
+pub use super::run::legacy_trial;
 use super::{
     Cases, Config, Draft, Driver, Environment, File, Id, Locked, Observation, Proof, Query, Report,
     Request, Result, Run, Setup, Suite, Tree, Trial, hash,
@@ -152,6 +153,45 @@ pub fn request() -> Request {
         "expected":{"model_id":"model","model_release":"model_1","harness_id":"harness",
             "harness_version":"v1","effort":null}});
     serde_json::from_value(request).expect("request")
+}
+
+/// Same three arms, with a synthetic subscription declaration.
+#[must_use]
+pub fn subscription_request() -> Request {
+    let mut request = request();
+    request.expected.effort = Some("low".to_owned().try_into().unwrap());
+    let config = &mut request.config;
+    config.config_version = "subscription-1".into();
+    config.max_spend_usd_micros = None;
+    let pin = |name: &[u8]| hash(name).try_into().unwrap();
+    config.subscription = Some(super::Subscription {
+        billing: super::Billing::Subscription,
+        provider_digest: pin(b"provider"),
+        account_digest: pin(b"account"),
+        destination_digest: pin(b"destination"),
+        harness_build_digest: pin(b"worker"),
+        settings_digest: pin(b"settings"),
+        repository: super::Repository::None,
+        calls_per_attempt: 3,
+        max_retries: 1,
+    });
+    request
+}
+
+#[must_use]
+pub fn subscription_plan() -> Locked {
+    let draft = Fixture::load()
+        .propose(subscription_request(), &mut Parcel)
+        .unwrap();
+    let digest = draft.digest().to_owned();
+    draft.lock(&digest).unwrap()
+}
+
+/// Reconstruct a private subscription example without starting a runner.
+pub fn subscription_run(plan: &Locked) -> Result<Run> {
+    let mut settings = setup();
+    settings.limits.inference = Some(super::Quota::calls(3));
+    Run::restore(plan, settings)
 }
 
 /// The plan for [`request`].

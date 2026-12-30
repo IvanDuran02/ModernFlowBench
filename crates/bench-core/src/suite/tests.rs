@@ -1282,7 +1282,7 @@ fn settings_outside_the_contract_are_refused() {
     );
     // Nothing can enforce a spending limit yet, so none is accepted.
     assert_eq!(
-        refused(|r| r.config.max_spend_usd_micros = 1),
+        refused(|r| r.config.max_spend_usd_micros = Some(1)),
         Some(Refusal::Unenforceable)
     );
     assert_eq!(
@@ -1798,6 +1798,7 @@ fn a_consistent_forgery_does_not_survive_the_rebuild() {
     );
     for (kind, field, value) in [
         ("plan", "format", json!("locked-plan-3")),
+        ("plan", "format", json!("locked-plan-4")),
         ("plan", "calls", json!({})),
         ("plan", "extra", json!(1)),
         ("suite", "format", json!("frozen-suite-2")),

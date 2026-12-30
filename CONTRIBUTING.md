@@ -30,11 +30,13 @@ PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
 .venv/bin/python -I scripts/check-suite.py
 .venv/bin/python -I scripts/check-prepared.py
 .venv/bin/python -I scripts/check-activity.py
+.venv/bin/python -I scripts/check-report.py
 .venv/bin/python -I scripts/check-demo.py
 .venv/bin/python -I scripts/check-routes.py
 .venv/bin/python -I scripts/check-ledger.py
 .venv/bin/python -I scripts/check-scan-memory.py
 .venv/bin/python -I scripts/check-preflight.py
+.venv/bin/python -I scripts/check-stages.py
 ```
 
 The preflight test uses synthetic repositories and a pseudo-terminal. Add `--large` for an optional 100,000-file test on disposable storage. It builds a Git index as well as a working tree. Each large scan must stay below 256 MiB. The check samples the scanner’s own high-water mark in Linux procfs every five milliseconds. Memory used by Git or the Python driver is separate. If your temporary directory has a small quota, select a larger trusted volume with `TMPDIR=/var/tmp .venv/bin/python -I scripts/check-preflight.py --large`. The Python ledger check uses the v1 design fixture with SQLite 3.37 or later. Workspace tests exercise new v3 broker ledgers and reopen v2 ledgers in private temporary directories. The [separate worker test](docs/broker.md#evidence-and-limits) needs an isolated Linux lab and is opt-in. The [M2.8 admission library](docs/admission.md) lets independent scripted runs share one Linux resource pool. The [supervisor tests](docs/supervisor.md#reproduce) require Linux procfs and a temporary filesystem supporting anonymous inodes, hard links, `RENAME_NOREPLACE` and a reported inode capacity. A filesystem reporting zero total inodes is unsupported. Set `TMPDIR` to a trusted compatible volume for these tests. The isolated GCC build, the [sandbox for trials](docs/trials.md#reproduce), [KVM probes](docs/vm-lab.md) and [two-stack lab](docs/environment-lab.md) are opt-in. Ordinary CI tests the environment graph and synthetic device slot without starting services. The optional [provider and VM lab](docs/roadmap/feasibility.md) is separate and never runs in setup or ordinary PR checks.
@@ -49,11 +51,11 @@ The demo check runs the release binary in a temporary home with an empty tool pa
 BENCH_TEST_BROWSER=google-chrome cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
 ```
 
-The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. The suite check derives every record of the example suite and plans in Python and compares them. The [activity check](docs/roadmap/activity.md#private-activity-1) reconstructs the example documents and counts individual milliseconds in Python. Both implementations must match the same digests and hand calculations.
+The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. The suite check derives every record of the example suite and plans in Python and compares them. The [activity check](docs/roadmap/activity.md#private-activity-1) reconstructs the example documents and counts individual milliseconds in Python. Both implementations must match the same digests and hand calculations. The [report check](docs/report.md#independent-check) compares fourteen private exports with a Python calculation from the trial and grade journals.
 
 Run `.venv/bin/python -I scripts/check-mutations.py` to check all known mistakes locally. This offline check puts mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test or check. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once. One share with four workers peaked at about 3.8 GiB in `/var/tmp` when sampled every three seconds. Allow at least 6 GiB of free space there and more for larger builds. Set `TMPDIR` to use another disk.
 
-The [goal](https://github.com/IvanDuran02/ModernFlowBench/issues/67) is under ten minutes from push to the final check, including the wait for runners. CI divides the full list among six jobs, including on release checks. To repeat one job locally, append `--shard 1` through `--shard 6`. Each job takes every sixth entry starting at its own position and reports the indices it caught. **Detection of known mistakes** requires all six jobs to succeed and every entry to appear exactly once. Setup runs the final command with complete, incomplete and cancelled results without rebuilding the mutations.
+The [goal](https://github.com/IvanDuran02/ModernFlowBench/issues/67) is under ten minutes from push to the final check, including the wait for runners. CI divides the full list among twelve jobs, including on release checks. To repeat one job locally, append `--shard 1` through `--shard 12`. Each job takes every twelfth entry starting at its own position and reports the indices it caught. **Detection of known mistakes** requires all twelve jobs to succeed and each to report exactly its assigned entries. Setup runs the final command with complete, incomplete and cancelled results without rebuilding the mutations.
 
 A push to a pull request cancels any older CI run for that same pull request. Runs on `main`, releases and the scheduled Linux labs keep running.
 

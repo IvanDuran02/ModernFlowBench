@@ -509,7 +509,7 @@ fn lab_command(
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::inherit());
     (command, script)
 }
 

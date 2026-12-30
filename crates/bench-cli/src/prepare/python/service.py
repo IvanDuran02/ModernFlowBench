@@ -210,6 +210,11 @@ def committed(sql):
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             timeout=2, check=True)
     answer = json.loads(result.stdout)
+    if answer == "query-format":
+        raise ValueError(
+            "SQLite before 3.53.2 can lose oversized printf() and format() results. "
+            "Avoid these functions or use a newer SQLite."
+        )
     if answer == "query-quotes":
         raise ValueError(
             "No double quotes in the supplied SELECT, even in text or comments. "

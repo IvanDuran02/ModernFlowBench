@@ -1,0 +1,17 @@
+{
+  "record": {
+    "format": "inventory-stage-1",
+    "inventory_id": "inventory_0123456789abcdef0123456789abcdef",
+    "root": [
+      47,
+      119,
+      111,
+      114,
+      107,
+      47,
+      255
+    ],
+    "manifest_digest": "d3e6f9750320ff86cff1b9b76179bd5f9670d4d5b1cdcf91624de442fee96c88"
+  },
+  "digest": "b50d0efa2f316dca7af65484509e31c9cd899a014777a1d460a3b56dccbc6c78"
+}

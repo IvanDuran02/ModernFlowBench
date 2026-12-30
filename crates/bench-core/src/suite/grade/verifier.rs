@@ -18,6 +18,10 @@ struct Pin {
 }
 
 pub(super) fn verify(document: &Value, identity: &str) -> Result<()> {
+    if document["format"] == "verifier-2" {
+        crate::suite::verification::Verification::read(document, identity)?;
+        return Ok(());
+    }
     let pin: Pin = strict::typed(document, "verifier")?;
     if pin.format != "verifier-1"
         || !matches!(pin.recipe.as_str(), "parcel" | "rewards")

@@ -1,10 +1,13 @@
-//! Lock two plans for the synthetic parcel project, record a run of one, and
+//! Lock plans for the synthetic parcel project, record two runs, and
 //! print every object behind them. `scripts/check-suite.py` derives the same
 //! results on its own.
 use modernflowbench_core::suite::{
-    CellRecord, Driver, Grader, Locked, Objects, Observation, Profile, Query, Request, Result, Run,
-    Stamp, Tree,
-    fixture::{Fixture, Parcel, request, setup},
+    CallOutcome, CellRecord, Driver, End, Grader, Locked, Measure, Missing, Objects, Observation,
+    ObservedControls, Profile, Proof, ProviderCall, ProviderLimit, ProviderReport, Query, Report,
+    Request, Result, Run, Stamp, Tree,
+    fixture::{Fixture, Parcel, request, setup, subscription_request, subscription_run},
+    prepared::LIMITS,
+    verification::{Probe, RustTests, Verification},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -27,6 +30,90 @@ fn lock(fixture: &Fixture, request: Request) -> Result<(Locked, Value)> {
 
 fn cell(row: &CellRecord) -> Value {
     json!({"digest":row.digest(),"objects":texts(row.objects())})
+}
+
+fn subscribed(plan: &Locked) -> Result<Value> {
+    let run = subscription_run(plan)?;
+    let mut trials = Vec::new();
+    let stamp = Stamp {
+        namespace: "c".repeat(32).try_into()?,
+        created_ms: 4,
+    };
+    let mut parcel = Parcel;
+    let mut grader = Grader::check(plan, &run, stamp, &mut parcel)?;
+    let mut launched = Vec::new();
+    for repeat in [false, true] {
+        let mut calls = Vec::new();
+        let outcomes = if repeat {
+            vec![("d", CallOutcome::Accepted), ("e", CallOutcome::Accepted)]
+        } else {
+            vec![
+                ("a", CallOutcome::Refused),
+                ("b", CallOutcome::Accepted),
+                ("c", CallOutcome::Refused),
+            ]
+        };
+        for (id, outcome) in outcomes {
+            let charged = outcome == CallOutcome::Accepted;
+            let mut call = ProviderCall::unreported(
+                id.repeat(64).try_into()?,
+                outcome,
+                Measure::known(u64::from(charged)),
+            );
+            if charged {
+                call.model = Measure::known("model".into());
+                call.input_tokens = Measure::known(8);
+                call.output_tokens = Measure::known(4);
+            }
+            calls.push(call);
+        }
+        let report = Report {
+            attempt: (if repeat { "2" } else { "1" }).repeat(32).try_into()?,
+            cell: 0,
+            end: if repeat {
+                End::Exited
+            } else {
+                End::Interrupted
+            },
+            detail: None,
+            duration_ms: Some(if repeat { 3000 } else { 2000 }),
+            paused_ms: Some(0),
+            omitted: None,
+            operations: calls.iter().map(|c| c.operation.clone()).collect(),
+            answer: None,
+            exit_code: repeat.then_some(1),
+            oom_kills: Some(0),
+            proof: Proof::Emptied,
+        };
+        let provider = ProviderReport {
+            window_digest: (if repeat { "8" } else { "7" }).repeat(64).try_into()?,
+            retry_of: repeat.then(|| "1".repeat(32).try_into()).transpose()?,
+            gap_ms: if repeat {
+                Measure::known(60_000)
+            } else {
+                Measure::unknown(Missing::NotApplicable)
+            },
+            allowance_wait_ms: Measure::known(if repeat { 0 } else { 1000 }),
+            provider_limit: (!repeat).then_some(ProviderLimit::Allowance),
+            observed: ObservedControls::default(),
+            calls,
+        };
+        let trial = run.record_subscription(plan, report, None, provider)?;
+        let grade = grader.grade(&trial)?.expect("a launched attempt");
+        launched.push(grade.cell().clone());
+        let grades = [
+            json!({"digest":grade.digest(),"objects":texts(grade.objects()),"cell":cell(grade.cell())}),
+        ];
+        trials.push(
+            json!({"attempt":trial.attempt(),"objects":texts(trial.objects()),
+            "capture":trial.capture(),"result":null,"grades":grades}),
+        );
+    }
+    let cells = run.cells(plan, launched)?;
+    Ok(
+        json!({"digest":run.digest(),"setup":run.setup(),"trials":trials,"objects":texts(run.objects()),
+        "combined":cell(&cells[0])}),
+    )
 }
 
 // This second driver loses its identity after the controls. No answer
@@ -99,9 +186,24 @@ fn main() -> Result<()> {
     linked.0["links"] = json!({"CLAUDE.md":"./AGENTS.md"});
     linked.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
     let (_, linked) = lock(&linked, request())?;
+    let verifier = Verification::new(
+        "a".repeat(64).try_into()?,
+        "b".repeat(64).try_into()?,
+        "c".repeat(64).try_into()?,
+        LIMITS,
+        2,
+        Probe::RustFunction("cost".into()),
+        Some(RustTests {
+            target: "rates".into(),
+            names: ["small".into(), "zero".into()].into(),
+        }),
+    )?;
+    let (subscription_plan, subscription) = lock(&fixture, subscription_request())?;
+    let subscription_run = subscribed(&subscription_plan)?;
     println!(
         "{}",
-        json!({"portable":portable,"full":full,"run":run,"linked":linked})
+        json!({"portable":portable,"full":full,"run":run,"linked":linked,"subscription":subscription,
+            "subscription_run":subscription_run,"verifier":verifier,"verifier_digest":verifier.digest()})
     );
     Ok(())
 }

@@ -2,7 +2,7 @@
 //! Neither discovery data nor a decoded record authorizes execution.
 mod cache;
 pub mod discovery;
-mod linux;
+pub(crate) mod linux;
 mod packages;
 pub mod python;
 pub mod rust;

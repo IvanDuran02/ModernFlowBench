@@ -21,9 +21,28 @@ def rows(db, sql):
     db.execute("PRAGMA query_only=ON")
     db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
     db.set_authorizer(authorize)
-    # Decode TEXT explicitly so invalid UTF-8 is distinct from a reader fault.
-    db.text_factory = bytes.decode
+    blocked_format = False
+
+    def reject_format(*_):
+        nonlocal blocked_format
+        blocked_format = True
+        raise ValueError("query-format")
+
     try:
+        if sqlite3.sqlite_version_info < (3, 53, 2):
+            # Either formatter can silently return NULL on overflow. The
+            # authorizer misses generated columns used by implicit joins.
+            db.text_factory = bytes
+            for step in db.cursor().execute("EXPLAIN " + sql):
+                opcode, operand = step[1], step[5]
+                if opcode in (b"Function", b"PureFunc") and operand.lower().startswith((b"printf(", b"format(")):
+                    return json.dumps("query-format")
+            # FTS4 can run separate SQL to fetch external content. Register
+            # after EXPLAIN has loaded the schema with the original functions.
+            for name in ("printf", "format"):
+                db.create_function(name, -1, reject_format, deterministic=True)
+        # Decode TEXT explicitly so invalid UTF-8 is distinct from a reader fault.
+        db.text_factory = bytes.decode
         cursor = db.execute(sql)
         if len(cursor.description) > 16:
             return json.dumps("query-columns")
@@ -31,6 +50,8 @@ def rows(db, sql):
     except UnicodeDecodeError:
         return json.dumps("query-value")
     except sqlite3.Error as error:
+        if blocked_format:
+            return json.dumps("query-format")
         # Only the supplied SELECT can fail on a missing table or column.
         if getattr(error, "sqlite_errorcode", 0) & 255 == sqlite3.SQLITE_ERROR:
             return json.dumps("query")

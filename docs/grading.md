@@ -1,10 +1,10 @@
-# M2.7 independent grading and offline regrade
+# Independent grading and offline regrade
 
 [Roadmap](roadmap/README.md) · [Scorer](../crates/bench-core/src/suite/grade.rs) · [Journal](../crates/bench-cli/src/trial/grading/mod.rs) · [Schema](../crates/bench-core/src/suite/schema.json) · [Examples](../crates/bench-core/examples/lock_suite.rs) · [Independent check](../scripts/check-suite.py)
 
 A [trial](trials.md) records what a worker left. A trusted driver builds those files and asks the questions of the frozen case. The scorer compares each answer with the expected text. Only the scorer sees that text. A worker that prints a verdict gets no credit for it.
 
-This is a Rust library for synthetic projects. It adds no command. The scripted parcel driver gives `synthetic` checks. It models rate tables and the help title. It cannot tell whether an arbitrary change to the C source works. Use the compiler lab for that. The [isolated verifier](../crates/bench-cli/src/verifier/mod.rs) gives `external` checks on a dedicated Linux lab host. One fixture compares a C handler's HTTP reply with the records committed by a separate SQLite process. Neither driver needs a provider.
+This is a Rust library for synthetic projects. It adds no command. The scripted parcel driver gives `synthetic` checks. It models rate tables and the help title. It cannot tell whether an arbitrary change to the C source works. Use the compiler lab for that. The [isolated verifier](../crates/bench-cli/src/verifier/mod.rs) gives `external` checks on a dedicated Linux lab host. One fixture compares a C handler's HTTP reply with the records committed by a separate SQLite process. The [prepared project verifier](#prepared-project-verifier) also runs private probes and named project tests. No driver needs a provider.
 
 ## Grade a run
 
@@ -16,13 +16,15 @@ This is a Rust library for synthetic projects. It adds no command. The scripted 
 6. Call `Grades::close(None)` when dispatch is over. It stores a frozen [cell](../plan/m0/01-data.md) for each place in schedule order. **This cancels every remaining place and closes the run to further launches.** A pending attempt or a missing grade blocks closure. Recover the attempt with the runner or finish grading first.
 7. To keep a separate exploratory set, regrade every launched attempt and call `close(Some(&driver_digest))`. `Grades::cells` reads a closed set and checks its bytes against the launch journal and replayed grades. The usage and attempt IDs stay the same. Missing regrades never fall back to originals. These records do not select a winner.
 
+For a report after an interruption, recover any unfinished attempt and grade the finished ones. Call `Grades::snapshot(None)` to read the schedule without closing it. With `sealed: false`, an unrun cell means **not run yet**. You can still continue the run. A missing grade gives `not graded yet`. A sealed snapshot verifies the stored cells. Named regrades must already be sealed.
+
 When reading a duration, check `CellRecord::paused_ms()` and `CellRecord::pause_reason()` alongside it. Both come from the [trial evidence](trials.md#time-and-pauses) on each replay. The frozen cell JSON still contains the full duration. A positive pause total means the duration includes a pause.
 
 In memory, use `Grader::check` with the locked plan and its run. Pass a reopened `Trial` to `grade`, or the trial and its original `Grade` to `regrade`. Keep the objects of each grade. `Grade::reopen` needs access to both sets for a regrade.
 
 ## How a verdict is reached
 
-The driver gets the complete project with the unmanaged edit. It also gets the check IDs, inputs and suite seed. It builds twice from scratch. It must give the same observation both times. Each answer must carry the full check ID in the frozen order. A missing, repeated, extra or reordered ID invalidates the observation. An explicit `None` for a question means the program **ran** and gave no usable answer. That check failed.
+The driver gets the complete project with the unmanaged edit. It also gets the check IDs, inputs and suite seed. It builds twice from scratch. It must give the same observation both times. Each answer must carry the full check ID in the frozen order. A missing, repeated, extra or reordered ID invalidates the observation. An explicit `None` for a question means the project built but gave no usable answer. For example, the program may have crashed or the requested function may be missing. That check failed.
 
 `Trial::result` applies the edit to a fresh copy of the **complete** project. [Generated files](suite.md#reserve-build-folders) never enter the patch. The scorer checks the patch against the plan again during replay, before handing any source to the verifier. The verifier has no access to the worker's directory. Its limits still apply to the reconstructed source, including unexpected files outside the reserved folders.
 
@@ -36,17 +38,93 @@ If the worker leaves exactly the same tree as a control, including the no-op, th
 | `fail` | `requirement` | A mandatory requirement lacks a passing answer. |
 | `fail` | `regression` | A check that passed on the unchanged project now fails. Every authored regression check vetoes success and counts as major. This reason takes precedence even when new behavior fails too. |
 | `fail` | `build_break` | The edit breaks the build twice. Both unchanged builds succeed and agree. |
-| `fail` | `task_timeout` | The trial timed out. |
+| `fail` | `task_timeout` | The trial timed out without a provider wait. |
 | `fail` | `abandoned` | The trial ended as `exited`, `protocol`, `refused` or `unusable`. This follows the recorded `failed` phase. Even a request without prior approval ends as `refused`. Check the grants before launch. |
+| `invalid` | `infra` | The coordinator observed a provider limit end a [subscription trial](trials.md#subscription-trials), or the deadline expired after a measured provider wait. Only the first case can qualify for a repeat. |
 | `invalid` | `grader` | The driver was lost, changed identity, exceeded the answer limits, returned malformed checks or could not reproduce a healthy baseline. Check the driver and its tools. |
 | `invalid` | `uncertain` | The driver returned different complete observations or contradicted a calibrated control for the same tree. Inspect the edit for instability. |
-| `invalid` | `uncertain` | The trial ended as `out_of_memory`, `unsettled`, `interrupted` or `cancelled` after launch. Review the [trial evidence](trials.md#how-a-trial-ends). |
+| `invalid` | `uncertain` | The trial ended as `out_of_memory`, `unsettled`, `interrupted` or `cancelled` after launch without evidence of a terminal provider limit. Review the [trial evidence](trials.md#how-a-trial-ends). |
 | `invalid` | `uncertain` | The edit left after setting [managed changes](trials.md) aside touched a protected path, or the worker exposed a grader marker anywhere in the capture or answer. Quarantine it for independent review under [C10](../plan/m0/02-laws.md) and the [scoring contract](../plan/protocol.md#scoring-contract). The driver never sees this edit. |
 | `unrun` | `cancelled` | A place still free at close has no grade, attempts or spend. A `not_started` receipt leaves its place free. |
 
 Pass and fail have `strict_pass` true and false respectively. Invalid has no strict result. The scorer never invents a capture. Without usable checks it records an adjudication, no completion and unknown regression coverage. Drift stays unknown because the agent identity is unverified.
 
 Completion counts the weight of each fully met requirement once, including optional ones, divided by all requirement weight. Every check of that requirement has to pass. Round to the nearest millionth, ties to even. A regression can leave completion at 1,000,000 ppm and still lose. In the [parcel examples](../crates/bench-core/src/suite/fixture.json), the 29 kg limit misses the mandatory 30 kg check. The last edit accepts 30 kg but charges the wrong price for 20 kg. They lose with 0 and 1,000,000 ppm respectively.
+
+## Prepared project verifier
+
+Use this library only for approved synthetic inputs on a dedicated [Linux lab host](prepare.md#review-a-build). It never needs a worker, provider or model. The private [example](../crates/bench-cli/src/verifier/tests/project.rs) uses the `units` Rust library from preparation. This first version takes a standalone build without a package cache or services. Keep its [prepared record](prepare.md#private-prepared-environment-1) for regrading.
+
+### Write a hidden check
+
+1. Choose an interface for the suite. For a Rust function such as `pub fn cost(n: usize) -> usize`, use `Probe::RustFunction("cost".into())`. The generated program parses trimmed input with `FromStr` and prints the result with `Display`, without a newline. For a prepared native program, `Probe::Executable` uses its standard input and output directly.
+2. Write [case checks](suite.md#write-a-case) with exact input and expected output. For example, if every tenth unit is free at seven points apiece, ten units cost 63 and 21 units cost 133. Use `{"check_id":"many","input":"21","expected":"133"}`. Include boundary inputs and old behavior. A program that only discounts an order of exactly ten must lose.
+3. For a different library interface, pass UTF-8 Rust source as `Probe::RustSource`. Include the literal canary of one case in a comment. Use the library as `subject`. Read one question and print values. Keep assertions, expected answers, check IDs and solutions out of the probe. An example for a pair of orders follows.
+
+```rust
+// Replace this comment with the case marker.
+fn main() {
+    let line = std::io::read_to_string(std::io::stdin()).unwrap();
+    let mut orders = line.split_whitespace().map(|s| s.parse::<usize>().unwrap());
+    let first = subject::cost(orders.next().unwrap());
+    let second = subject::cost(orders.next().unwrap());
+    print!("{first},{second}");
+}
+```
+
+For this probe, input `10 21` should give `63,133`. The trusted controller passes the probe to the compiler on standard input in a fresh build sandbox. It never adds the probe to the trial tree or a command line. **Candidate code in the verifier can see the question and may learn the probe.** Keep secrets out. The scorer alone compares answers. Neither the program, a build script nor a test framework can submit a verdict, choose the check ID or see the expected text. A correct transcript establishes the observed behavior on those inputs. It cannot rule out special cases or establish how the answer was computed.
+
+### Check a new function
+
+For a task that adds `discounted(n)`, name it in `Probe::RustFunction` even if the original library only has `cost(n)`. The initial health check builds the project alone. If the project builds but the probe cannot compile against its interface, the build stays successful and each external question has no answer. A missing mandatory answer loses after the [control checks](#how-a-verdict-is-reached). Both solution controls must compile the probe and answer all questions before the suite can qualify.
+
+All external questions in this suite use one probe. If it needs a missing function, the original cannot answer old questions through it either. Use the project's named tests for old behavior such as `cost(3) == 21`. For independent evidence about that behavior, use an entry point that already exists and can answer both sets of questions, or grade the old interface separately. Never label an unanswered baseline check a regression.
+
+### Add the project's tests
+
+For a Cargo integration target `tests/rates.rs`, supply `RustTests` with target `rates` and the complete set of test names, for example `small` and `zero`. In **each** case add `project_tests` to `regression_checks` and `{"check_id":"project_tests","input":"","expected":"ok"}` to the oracle. Only a regression can use this check. Omit the runner and the check together for a suite with only external questions.
+
+Hidden checks build the complete edited project with the usual restoration of managed files. For named tests, `Project::open` first checks the original package in the sandbox. The package at the recipe root must have the named integration target under its own `tests/` folder and a manifest readable by Python 3.11 or later with `tomllib`. If `cargo metadata --frozen` lists a package inside that folder, opening the verifier refuses named tests. A fixture named `Cargo.toml` outside the package graph is ordinary test data. Hidden checks can still run without named tests.
+
+The regression run restores the entire original `tests/` folder of that one package, including fixtures, and removes additions there. It restores `.cargo/config` and `.cargo/config.toml` at every depth and follows original file links through their full chains. Other members' tests and `src/tests/` stay as edited.
+
+In the selected package manifest the controller restores `[[test]]`, `package.autotests` and every `[[bin]]`, `[[example]]` and `[[bench]]` with a path under `tests/`. Other settings, `Cargo.lock` and `build.rs` stay as edited. A separate sandbox reads a changed manifest. If it needs a replacement, the controller mounts the same read-only version for the metadata check and the test run.
+
+Before compiling tests the verifier asks Cargo to load the restored tree with `cargo metadata --frozen`. If restoration, manifest parsing or this check fails, the whole observation is lost, even if a hidden answer was already wrong. The grade is `invalid/grader`. Examples include adding a required crate under `tests/`, leaving `default-run` pointing at a removed helper and using syntax Cargo accepts but the installed `tomllib` rejects. Moving a declared helper binary from `tests/` to `src/bin/` under the same name can also leave conflicting declarations and give `invalid/grader`. The manifest helper and metadata check each allow 16 MiB of output and share the regression deadline with Cargo tests.
+
+Once the restored tree loads, any unsuccessful test run counts as a regression loss after the [control checks](#how-a-verdict-is-reached). A correct implementation can lose if the edit removes a development dependency or a feature listed in the original test's `required-features`. It can also lose if compilation needs an `[env]` setting added to `.cargo/config.toml`, or if a program or build script needs a new file under `tests/`. Restoration removes those additions.
+
+Inspect `Grade::changed_manifests()` for changes to files named `Cargo.toml` and their original link destinations. This list comes from the recorded edit, so it can include restored fixtures. Only the author's [protected rules](suite.md#write-a-case) quarantine an edit to tests.
+
+The runner uses `cargo test --frozen --package <id> --test rates` with the selected package's full ID from Cargo metadata. This distinguishes a dependency with the same name. It uses one job, the build's `--config` pairs and the standard Rust test harness with one test thread. It requires success and a complete, ordered run with the exact names, no ignored or filtered tests and no extra output. Use plain test names even for `#[should_panic]`. For Rust library probes and project tests, the controller sets the Cargo development and release profiles to unwind on panic and turns off link-time optimization for all arms. Custom harnesses and tests embedded in implementation files are outside this rule.
+
+The hidden build still reads the edited Cargo settings. When Cargo puts the native artifact under `x86_64-unknown-linux-gnu/` because of an explicit build target, the probe looks there if the prepared location is empty. The linker searches both the profile's `deps/` directory and all its `build/*/*/out/` directories for dependencies. Rust flags can force a library to abort on panic. If the normal probe cannot link, the compiler tries once with `-Cpanic=abort` within the same build deadline.
+
+A procedural macro built for the host together with an explicit native target can prevent the separate probe from linking. A reference solution with that combination failed qualification on Cargo 1.100. If only the trial introduces the combination, for example by adding its own macro crate to a project with an explicit build target, the same link failure leaves mandatory questions unanswered. The trial loses even if the implementation is correct. [Issue #93](https://github.com/IvanDuran02/ModernFlowBench/issues/93) tracks this limit and support for helper packages under `tests/`.
+
+This evidence has **`co_resident` assurance**. The project controls code in the test process. It can alter behavior under test, redirect a target or imitate a transcript. The named tests can veto a pass and cannot earn one on their own. Cover important regressions with additional `external` questions. These still compare actual answers outside the sandbox even if project code prints a passing test report.
+
+### Approve and run
+
+Call `verifier::project::review` with the prepared record, probe, optional regression target, build limits and timeout in seconds per question. Review the document privately with the corresponding record and source. Give `Project::open` the approved digest, the same tree, installation, record and settings, a [private store](suite.md#reopen-and-recheck) and reserved capacity. The controller verifies the installation by contents at open and checks metadata around each service. Use this driver for suite validation, preflight and [grading](#grade-a-run). The locked suite pins the original verifier. After reopening, `Locked::verifier_inputs()` returns the complete original tree and the private verifier document. A different approved verifier needs its own control recheck and can only append exploratory regrades. No command dispatches this path automatically.
+
+Each observation stages one read-only [suite-sized project](suite.md#limits) at a time, including relative file links. Budget separately for the source copy, filesystem metadata and controller memory. Service scratch is a fresh bounded memory filesystem. The networkless build returns at most 16 MiB of executable. Every question starts a new sandbox. Each input and response has a 64 KiB limit, with up to 1,000 questions and equal shares of a 7 MiB budget for JSON-encoded answers. Large answers cannot displace later ones. Test output stops at 1 MiB. No project diagnostics go to logs. The host, ambient system files and installation must meet the [same trust assumptions as preparation](prepare.md#which-tools-are-pinned).
+
+The build and each question get independent deadlines. The service budgets the build limit and the full limit for every question. It also allows five seconds per question for the observer to resume after CPU throttling and reap the sandbox. Before the next clock starts, the observer checks that it is the only task left in the service. Missing that cleanup deadline loses the observation. Individual deadlines stay fixed. The separate regression build and run get one build limit together. The outer service limit includes five seconds for startup and five for collection and shutdown. Its client gets five more seconds. None of these allowances increases the time available to project code.
+
+The sandbox has a higher out-of-memory kill priority than the outside observer. If a confirmed launch loses its exit report, a new kill recorded by the memory controller counts as a missing answer. Without that evidence, the missing report is a verifier fault. A timeout, crash, denied task, excessive output or missing test result during a check gives no answer. Two matching observations and a healthy contemporaneous control are required for a loss under [C07](../plan/m0/02-laws.md). A confirmed broken build gives `fail/build_break`. Different observations give `invalid/uncertain`. Lost service evidence, a changed tool or a failed health check cannot count against the agent.
+
+## One grade per scheduled place
+
+The core checks [subscription trial records](trials.md#subscription-trials) in offline examples. The private formats and `paired-subscription-1` remain open to corrections until the subscription runner merges in M3.4b part 2b.
+
+A subscription run allows one repeat of a place when the plan permits it and a provider limit observed by the coordinator ended the original attempt. Both launches need grades. Each keeps its own trial, window, usage and activity. If the allowance ran out, the repeat must belong to a new window of the same account. Closing before a repeat leaves the original `invalid/infra` result. A later place cannot take the repeat's turn.
+
+`paired-subscription-1` keeps both attempt IDs in order, uses the repeat's grade and adds both attempts' durations and token totals. A missing part keeps the total unknown. An attempt with only refused or unsent calls, or no calls at all, contributes zero tokens.
+
+In the [independent example](../scripts/check-suite.py), the original attempt lasts 2 seconds including 1 second of waiting. After 60 seconds away, the repeat takes 3 seconds and fails. This is **one scheduled failure lasting 5 seconds**. The 60-second gap remains in `trial-3`. Three accepted calls each used 8 input and 4 output tokens. The two refusals leave the totals at 24 input and 12 output tokens. Cached input and reasoning remain unsupported.
+
+Both reducers use the same [paired arithmetic](../crates/bench-core/src/score.rs). All frozen `paired-1` vectors apply to both. A normal subscription analysis is descriptive. Its locked protocol does not make it exploratory. Offline regrades remain exploratory.
 
 ## Isolated verifier
 
@@ -84,7 +162,7 @@ All fields and observations are private. Keep them out of reports, telemetry and
 | `calls` | In order, two observations and up to two unchanged builds. Empty for an adjudication without a test. `null` if the identity changed or the answers could not be stored within the limit. |
 | `calls[].request_digest`, `calls[].seen_digest` | SHA-256 of the array of tree digest, queries and seed, and of the private `observation-1` document. |
 
-For external assurance the grade's `verifier_digest` must also resolve to a `verifier-1` document in the manifest. Its SHA-256 must match the identity used for the controls. The host checks the pinned files for replacement or changes before and after each observation.
+For isolated checks the grade's `verifier_digest` must also resolve to a `verifier-1` or `verifier-2` document in the manifest. Its SHA-256 must match the identity used for the controls. The host checks the pinned files for replacement or changes before and after each observation.
 
 | Field of `verifier-1` | Meaning and units |
 | --- | --- |
@@ -93,6 +171,17 @@ For external assurance the grade's `verifier_digest` must also resolve to a `ver
 | `toolchain_digest` | SHA-256 over the ordered file hashes in the [tool list](../crates/bench-cli/src/verifier/tools.rs). |
 | `memory_bytes`, `tasks` | 268435456 bytes, no swap, at most 32 tasks. |
 | `timeout_seconds`, `cpu_percent` | 60 seconds of wall time and 100 percent of one CPU. |
+
+| Field of `verifier-2` | Meaning and units |
+| --- | --- |
+| `format`, `isolation` | `verifier-2`, `bubblewrap`. The document is also inline as `verifier` in [frozen-suite-2](suite.md#private-formats). Its SHA-256 equals the suite's `driver_digest`. Older verifier documents and grades reopen with their original digests. |
+| `snapshot_digest`, `prepared_digest` | SHA-256 of the full original source inventory and the reviewed prepared record, including recipe and installed tool identities. |
+| `script_digest` | SHA-256 covering the preparation launcher, project controller, compiler helper and outside observer. |
+| `probe` | `"executable"`, `{"rust_function":"cost"}` or `{"rust_source":"…"}`. Names are ASCII Rust paths up to 256 bytes. Source is 1 to 65,536 UTF-8 bytes. |
+| `regression` | `null` or one Cargo integration `target` (1–128 ASCII letters, digits, hyphens or underscores, no leading hyphen) and sorted `names` (1–1,000 distinct ASCII Rust paths). |
+| `limits.memory_bytes`, `limits.scratch_bytes` | 64 MiB through 64 GiB RAM including scratch, no swap. Scratch from 1 MiB through the RAM limit. Both values must be multiples of 4,096 bytes. Preparation defaults to 512 MiB RAM and 256 MiB scratch. |
+| `limits.tasks`, `limits.cpu_percent`, `limits.timeout_seconds` | 8–64 tasks, 100–6,400 percent of one CPU, 1–3,600 seconds per build or regression run. Defaults 48, 100 and 30. Same for every arm. |
+| `question_timeout_seconds` | 1–3,600 seconds for each external question. The example uses 2. |
 
 The frozen [grade](../plan/m0/schemas/local.schema.json) points to this document through each check, or through `adjudication_digest` without checks. Its ID starts with `grade_` and the first 32 hex digits of the evidence digest. The manifest names the capture or attempt, the rechecked suite and any original grade. The manifest time is the stamp of the recheck in Unix milliseconds. The driver identity is its SHA-256 over the build, toolchain and limits.
 
@@ -127,6 +216,12 @@ cargo test --locked -p modernflowbench --lib trial::grading
 ```
 
 The [compiler check](../scripts/check-types.py) verifies that a caller cannot create a grader with an unchecked driver. The [independent check](../scripts/check-suite.py) derives the example records byte for byte. It rejects unknown versions, missing fields, malformed digests and impossible call counts. The journal tests lose a process during creation and append, then reopen twice. The offline test uses a run with no worker file or broker.
+
+The prepared Rust labs use the [preparation prerequisites](prepare.md#review-a-build). The library lab grades the original, an incomplete discount, two solutions, a regression and edits to tests and the manifest. The source probe lab runs twice on 20,000 entries totaling 96 MiB, with two relative links. The executable lab checks a crash after printing success, excessive output and a timeout. The library lab also checks a slow optional question and memory pressure during a build or a question. Two more labs cover Cargo profile settings and declared tests, and a task adding a new function. One lab follows 60 CPU-bound questions with a fast one under the same service quota. At the 64-task ceiling and the 100 percent CPU floor, one lab alternates busy and fast questions. Another checks that a hanging mandatory question and a hanging project test each lose with a three-second build limit and one second per question. The test restoration labs cover edits to helpers and fixtures, moved targets, renamed and removed workspace members, missing development dependencies and unsupported layouts. Qualification checks cover packages inside tests, unreadable manifests and a procedural macro with an explicit target. The path dependency lab builds a library with two local dependencies and checks an edit that introduces them. A separate lab tests a correct edit and a regression when the package depends on an older version of itself. The older Cargo layout is covered by a synthetic directory test. Run the labs in release mode.
+
+```sh
+cargo test --locked --release -p modernflowbench --lib verifier::tests::project -- --ignored --test-threads=1
+```
 
 The optional [compiler lab](suite.md#reproduce) compares GCC grades with scripted grades. The comparison wrapper keeps synthetic assurance. The second lab exercises the pinned verifier, including false success, duplicate writes, a forged audit field and an unexpected database exit.
 

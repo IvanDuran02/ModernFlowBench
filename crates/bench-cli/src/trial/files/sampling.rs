@@ -24,14 +24,23 @@ pub(super) struct Stamp {
 
 impl Stamp {
     pub(super) fn new(meta: &Metadata) -> Self {
-        Self {
+        let stamp = Self {
             dev: meta.dev(),
             inode: meta.ino(),
             size: meta.len(),
             mode: meta.mode(),
             modified: (meta.mtime(), meta.mtime_nsec()),
             changed: (meta.ctime(), meta.ctime_nsec()),
+        };
+        #[cfg(test)]
+        if tests::FIXED_TIMES.get() && meta.is_file() {
+            return Self {
+                modified: (0, 0),
+                changed: (0, 0),
+                ..stamp
+            };
         }
+        stamp
     }
 
     pub(super) fn verify(&self, file: &File) -> Result<(), Problem> {
@@ -54,6 +63,8 @@ type Entries = BTreeMap<String, (u32, DigestBytes)>;
 #[derive(Default)]
 pub(in crate::trial) struct States {
     numbers: BTreeMap<DigestBytes, u64>,
+    #[cfg(test)]
+    before_publish: Option<tests::BeforePublish>,
 }
 
 pub(super) struct Scan<'a> {
@@ -115,6 +126,10 @@ impl States {
             hash.update(name.as_bytes());
             hash.update((mode & 0o170100).to_be_bytes());
             hash.update(content);
+        }
+        #[cfg(test)]
+        if let Some(probe) = self.before_publish.take() {
+            probe(&mut scan);
         }
         if Instant::now() >= scan.until {
             return Err(Reason::Limit);
@@ -197,6 +212,31 @@ mod tests {
         os::unix::fs::{PermissionsExt, symlink},
         os::unix::net::UnixListener,
     };
+
+    pub(super) type BeforePublish = Box<dyn FnOnce(&mut Scan<'_>)>;
+
+    // Model the unchanged timestamps of two writes through one shared
+    // mapping, even on filesystems that update them. The lab uses mmap.
+    thread_local! {
+        pub(super) static FIXED_TIMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn identical_stamps_do_not_allow_reusing_a_digest() {
+        let scratch = Scratch::new();
+        let root = File::open(&scratch.0).unwrap();
+        let file = scratch.0.join("source");
+        let mut states = States::default();
+        FIXED_TIMES.set(true);
+        fs::write(&file, "a").unwrap();
+        let first = Stamp::new(&fs::metadata(&file).unwrap());
+        for (bytes, expected) in [("a", 1), ("b", 2), ("a", 1)] {
+            fs::write(&file, bytes).unwrap();
+            assert!(Stamp::new(&fs::metadata(&file).unwrap()) == first);
+            assert_eq!(states.sample(&root, None, &|| false), Ok(expected));
+        }
+        FIXED_TIMES.set(false);
+    }
 
     #[test]
     fn samples_compare_names_modes_contents_and_link_text_without_touching_output() {
@@ -291,6 +331,44 @@ mod tests {
     }
 
     #[test]
+    fn a_live_walk_uses_the_full_limits_and_rejects_a_late_result() {
+        let scratch = Scratch::new();
+        let root = File::open(&scratch.0).unwrap();
+        let budget = Duration::from_millis(500);
+        let earliest = Instant::now() + budget;
+        let mut states = States {
+            before_publish: Some(Box::new(move |scan| {
+                assert_eq!((scan.max_files, scan.max_bytes), (20_000, 96 << 20));
+                assert!((earliest..=Instant::now() + budget).contains(&scan.until));
+                // Let the walk finish in time, but the digest arrive too late.
+                scan.until = Instant::now();
+            })),
+            ..States::default()
+        };
+        assert_eq!(states.sample(&root, None, &|| false), Err(Reason::Limit));
+        assert!(states.before_publish.is_none() && states.numbers.is_empty());
+    }
+
+    #[test]
+    fn a_walk_cancelled_during_hashing_has_no_state() {
+        use std::{cell::Cell, rc::Rc};
+
+        let scratch = Scratch::new();
+        let root = File::open(&scratch.0).unwrap();
+        let cancelled = Rc::new(Cell::new(false));
+        let stop = cancelled.clone();
+        let mut states = States {
+            before_publish: Some(Box::new(move |_| stop.set(true))),
+            ..States::default()
+        };
+        assert_eq!(
+            states.sample(&root, None, &|| cancelled.get()),
+            Err(Reason::Unavailable)
+        );
+        assert!(cancelled.get() && states.numbers.is_empty());
+    }
+
+    #[test]
     fn a_tree_outside_the_capture_rules_has_no_live_sample() {
         let scratch = Scratch::new();
         let root = File::open(&scratch.0).unwrap();
@@ -315,7 +393,7 @@ mod tests {
 
     #[test]
     fn changing_a_file_or_its_directory_during_a_read_discards_the_sample() {
-        for folder in [false, true] {
+        for target in ["src/main", "src", ""] {
             let scratch = Scratch::new();
             let root = File::open(&scratch.0).unwrap();
             let mut states = States::default();
@@ -323,16 +401,21 @@ mod tests {
             fs::create_dir(&container).unwrap();
             let path = container.join("main");
             fs::write(&path, "x").unwrap();
-            let write = |_: &str| {
-                let target = if folder {
-                    container.join("other")
+            // Even on a coarse clock, a write now will change the timestamp.
+            let item = scratch.0.join(target);
+            File::open(&item)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+            let change = |_: &str| {
+                if item == path {
+                    fs::write(&item, "y").unwrap();
                 } else {
-                    path.clone()
-                };
-                fs::write(target, "new").unwrap();
+                    fs::write(item.join("other"), "y").unwrap();
+                }
             };
             assert_eq!(
-                states.scan(&root, None, &|| false, TIME, (2, 100), Some(&write)),
+                states.scan(&root, None, &|| false, TIME, (2, 100), Some(&change)),
                 Err(Reason::Unavailable)
             );
             assert!(states.numbers.is_empty());

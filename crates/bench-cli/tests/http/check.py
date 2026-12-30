@@ -60,7 +60,80 @@ for sql in ('SELECT count(*) FROM awards WHERE "status" IS NOT NULL',
         raise AssertionError("accepted a double quote")
 fails("SELECT count(*) FROM orders", "query")
 fails("SELECT CAST(x'ff' AS TEXT)", "query-value")
-fails("SELECT length(printf('%100000s', 'x'))", "query-size")
+fails("SELECT length(hex(zeroblob(40000)))", "query-size")
+assert committed("SELECT 'format(-1)', NULL AS printf, hex(x'ff')") == [["format(-1)", None, "FF"]]
+with closing(sqlite3.connect(DATABASE)) as db:
+    db.executescript("""
+        CREATE VIEW label AS SELECT PrInTf('%s', 'ok') AS value;
+        CREATE TABLE labels(v, rendered AS (printf('%100000s', v)), next AS (v+1));
+        INSERT INTO labels(v) VALUES(1);
+        CREATE VIEW matched AS SELECT count(*) AS n FROM labels a JOIN labels b USING(rendered);
+        CREATE TABLE pragma_table_xinfo(information, n AS (information+1));
+        INSERT INTO pragma_table_xinfo(information) VALUES(10);
+    """)
+    if sqlite3.sqlite_version_info >= (3, 38, 0):
+        db.executescript("""
+            CREATE TABLE names(v, rendered AS (format('%100000s', v)));
+            INSERT INTO names(v) VALUES(1);
+        """)
+assert committed("SELECT v, next FROM labels") == [[1, 2]]
+assert committed("SELECT n FROM pragma_table_xinfo") == [[11]]
+oversized = [
+    "SELECT length(printf('%100000s', 'x'))",
+    "SELECT coalesce(printf('%100000s', 'x'), 'lost')",
+    "SELECT rendered FROM labels",
+    "SELECT count(*) FROM labels a JOIN labels b USING(rendered)",
+    "SELECT count(*) FROM labels a NATURAL JOIN labels b",
+    "SELECT count(*) FROM labels a LEFT JOIN labels b USING(rendered) WHERE b.v IS NULL",
+    "SELECT n FROM matched",
+]
+with closing(sqlite3.connect(DATABASE)) as db:
+    modules = {name for name, in db.execute("PRAGMA module_list")}
+    db.executescript("""
+        CREATE TABLE notes(id INTEGER PRIMARY KEY, title, body, doc AS (printf('%s %s', title, body)));
+        INSERT INTO notes(title, body) VALUES(hex(zeroblob(20000)), hex(zeroblob(20000)));
+    """)
+    if "fts4" in modules:
+        db.executescript("""
+            CREATE VIRTUAL TABLE bycolumn USING fts4(content='notes', doc);
+            INSERT INTO bycolumn(docid, doc) SELECT id, doc FROM notes;
+            CREATE VIRTUAL TABLE plain USING fts4(subject);
+            INSERT INTO plain VALUES('hello');
+        """)
+        assert db.execute("SELECT length(doc) FROM bycolumn").fetchone() == (80001,)
+assert committed("SELECT id FROM notes") == [[1]]
+if "json_each" in modules:
+    assert committed("SELECT value FROM json_each('[1, 2]')") == [[1], [2]]
+if "fts4" in modules:
+    assert committed("SELECT subject FROM plain") == [["hello"]]
+    # Check the reader's exact reason before the controller translates it.
+    expected = "query-format" if sqlite3.sqlite_version_info < (3, 53, 2) else "query-size"
+    for sql in [
+        "SELECT length(doc) FROM bycolumn",
+        "SELECT count(*) FROM bycolumn WHERE doc IS NULL",
+        "SELECT count(*) FROM bycolumn WHERE bycolumn MATCH '0*' AND doc IS NULL",
+    ]:
+        raw = subprocess.check_output([sys.executable, "-I", "-S", "-c", QUERY], input=sql.encode(), timeout=2)
+        assert json.loads(raw) == expected, (sql, raw)
+else:
+    print("Skipping external content checks because SQLite lacks FTS4", file=sys.stderr)
+short = ["SELECT value FROM label"]
+if sqlite3.sqlite_version_info >= (3, 38, 0):
+    oversized.extend(["SELECT length(format('%100000s', 'x'))", "SELECT rendered FROM names"])
+    short.append("SELECT FORMAT('%s', 'ok')")
+if sqlite3.sqlite_version_info < (3, 53, 2):
+    for sql in oversized + short:
+        try:
+            committed(sql)
+        except ValueError as error:
+            assert "3.53.2" in str(error)
+        else:
+            raise AssertionError("accepted unsafe formatting in " + sql)
+else:
+    for sql in oversized:
+        fails(sql, "query-size")
+    for sql in short:
+        assert committed(sql) == [["ok"]]
 fails("SELECT zeroblob(65537)", "query-size")
 fails("SELECT * FROM wide", "query-columns")
 fails("VALUES " + ",".join(["(0)"] * 17), "query-rows")

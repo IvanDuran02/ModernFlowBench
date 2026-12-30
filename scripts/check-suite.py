@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Derive every object behind the example suite, three example plans and a run without the Rust code."""
+"""Derive every object behind the example suite, four example plans and two runs without the Rust code."""
 import hashlib
 import json
 import re
 import runpy
+import sqlite3
 import subprocess
 from collections import Counter
 from copy import deepcopy
@@ -11,6 +12,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from jsonschema import Draft202012Validator as Validator
+from referencing import Registry, Resource
 
 if not __debug__:
     raise SystemExit("Run without -O so assertions are checked.")
@@ -103,7 +105,7 @@ class Objects(dict):
 
     def record(self, created_ms, inputs, blobs, **fields):
         """A frozen record, and the manifest that names its direct parents and inputs."""
-        id = self.keep({**fields, "schema_version": "1.0"})
+        id = self.keep({"schema_version": "1.0", **fields})
         self.keep(dict(schema_version="1.0", kind="manifest", producer="authored_1", created_ms=created_ms,
                        artifact_kind=fields["kind"], artifact_digest=id, inputs=inputs, blobs=blobs))
         return id
@@ -242,12 +244,19 @@ def derive(fixture, request):
                             ".svelte-kit", ".tox", ".turbo", ".venv",
                             "__pycache__", "build", "dist", "node_modules", "target", "venv"], source_dirs=[])
     rules = objects.keep(json.loads((SUITE / "activity/rules.json").read_text(), object_pairs_hook=unique))
-    index = objects.keep(dict(format="locked-plan-2", suite_digest=suite, components=fixture["components"],
+    declaration = config.get("subscription")
+    revision = "subscription-1" if declaration else "1.0"
+    retries = declaration["max_retries"] if declaration else 0
+    index = objects.keep(dict(format="locked-plan-3" if declaration else "locked-plan-2", suite_digest=suite, components=fixture["components"],
                               request=request, calls=calls, generated_dirs=generated, activity_rules_digest=rules))
     policy = dict(
         format="plan-policy-1", approvals=[], config=config, portable=portable, order="order-1", seed=request["seed"],
         timeout="equal_deadline", holdout=None, max_retries=0, resource="synthetic", matched_blockers=unknown,
         index_digest=index)
+    if declaration:
+        attempts = len(kept) * len(arms) * config["repetitions"] * (1 + retries)
+        policy.update(format="plan-policy-2", max_retries=retries,
+                      max_attempts=attempts, max_calls=attempts * declaration["calls_per_attempt"])
     preflight = dict(format="preflight-1", driver_digest=driver, seed=seed, excluded=excluded,
                      coverage=[dict(stratum=stratum, **coverage[stratum]) for stratum in sorted(coverage)])
     workflow, policy_digest, preflight_digest = map(
@@ -268,14 +277,16 @@ def derive(fixture, request):
     schedule = list(order(request["seed"], kept, arms, config["repetitions"]))
     plan = objects.record(
         request["stamp"]["created_ms"], [suite], [policy_digest, index, preflight_digest, workflow, rules, *digests],
-        kind="plan", plan_id=f"plan_{request['stamp']['namespace']}", suite_id=name("suite"), protocol="1.0",
-        reducer="paired-1", design="tasks", purpose="pilot", primary=primary, arms=[dict(
+        kind="plan", plan_id=f"plan_{request['stamp']['namespace']}", suite_id=name("suite"),
+        schema_version=revision, protocol=revision,
+        reducer="paired-subscription-1" if declaration else "paired-1", design="tasks", purpose="pilot", primary=primary, arms=[dict(
             arm_id=arm, profile="ablation" if arm == "portable_current" else p,
             treatment="other" if arm == "portable_current" else "none", expected=identity, profile_digest=profile,
             workflow_digest=workflow, isolation="synthetic") for (arm, p), profile in zip(arms.items(), digests)],
         tasks=tasks, repetitions=config["repetitions"], schedule=schedule, budget="deadline",
-        cell_limit=1000 * config["timeout_seconds"], global_usd_micros=0, timeout_seconds=config["timeout_seconds"],
-        max_workers=config["max_workers"], max_retries=0, fail_on_new_regression=config["fail_on_new_regression"],
+        cell_limit=1000 * config["timeout_seconds"], global_usd_micros=config["max_spend_usd_micros"],
+        timeout_seconds=config["timeout_seconds"],
+        max_workers=config["max_workers"], max_retries=retries, fail_on_new_regression=config["fail_on_new_regression"],
         policy_digest=policy_digest, preflight_digest=preflight_digest)
     # Every task in every arm and repetition, exactly once.
     cells = {(c["task_id"], c["arm_id"], c["repetition"]) for c in schedule}
@@ -372,8 +383,206 @@ def derive_run(fixture, plan, plan_objects, setup):
     return dict(digest=root, setup=setup, trials=trials, objects=dict(objects), unrun=dict(digest=cell, objects=unused))
 
 
-def derive_grades(fixture, run):
-    """Repeat the controls in a new namespace. Grade each started trial twice."""
+def subscription_run(bundle, setup, fixture):
+    """Two attempts on the first place. One reset in between, no edit."""
+    plan = bundle["plan_digest"]
+    record = json.loads(bundle["objects"][plan])
+    setup = deepcopy(setup)
+    setup["limits"]["inference"].update(requests=3, units=3)
+    run = "run_" + setup["stamp"]["namespace"]
+    objects, ms = Objects(), setup["stamp"]["created_ms"]
+    root = objects.keep(dict(format="run-setup-3", plan_digest=plan, setup=setup))
+    parent = objects.record(ms, [plan], [root], kind="run", run_id=run, plan_id=record["plan_id"],
+                            plan_digest=plan, started_ms=ms)
+    trials = []
+
+    def known(value):
+        return dict(value=value, reason=None)
+
+    na, unknown = (dict(value=None, reason=r) for r in ("not_applicable", "unsupported"))
+    tokens = ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens"]
+    accepted = dict(outcome="accepted", model=known("model"), quota_units=known(1), input_tokens=known(8),
+                    output_tokens=known(4), reasoning_tokens=unknown, cached_input_tokens=unknown)
+    refused = dict(dict.fromkeys(tokens, na), outcome="refused", model=na, quota_units=known(0))
+    calls = [[dict(refused, operation="a" * 64), dict(accepted, operation="b" * 64),
+              dict(refused, operation="c" * 64)],
+             [dict(accepted, operation="d" * 64), dict(accepted, operation="e" * 64)]]
+    for repeat, rows in enumerate(calls):
+        found, duration = Objects(), 3000 if repeat else 2000
+        name = ("2" if repeat else "1") * 32
+        retry = "1" * 32 if repeat else None
+        observed = dict.fromkeys(["harness_build_digest", "settings_digest", "model_id", "model_release", "effort"],
+                                 unknown)
+        evidence = found.keep(dict(
+            format="trial-3", setup_digest=root, attempt=name, cell=0, end="exited" if repeat else "interrupted",
+            detail=None, duration_ms=duration, paused_ms=0, pause_reason=None, answer_digest=None, edit_digest=None,
+            exit_code=1 if repeat else None, oom_kills=0, proof="emptied", protected=[], managed=[], marked=None,
+            omitted_reason="no_capture", window_digest=("8" if repeat else "7") * 64, retry_of=retry,
+            gap_ms=known(60000) if repeat else na, allowance_wait_ms=known(0 if repeat else 1000),
+            provider_limit=None if repeat else "allowance", observed=observed, calls=rows))
+        # Only the accepted calls used tokens. No call reported the subsets.
+        usage = dict(input_tokens=known(16 if repeat else 8), output_tokens=known(8 if repeat else 4),
+                     reasoning_tokens=unknown, cached_input_tokens=unknown)
+        attempt = found.record(
+            ms, [parent], [evidence], kind="attempt", run_id=run, attempt_id="attempt_" + name, lease_id="lease_" + name,
+            cell=record["schedule"][0], retry_of="attempt_" + retry if repeat else None,
+            phase="failed" if repeat else "uncertain", provenance="unknown", observed_controls_digest=None,
+            evidence_digest=evidence,
+            observed=dict.fromkeys(["model_id", "model_release", "harness_id", "harness_version", "effort"]),
+            usage=dict(usage, cost_usd_micros=unknown, duration_ms=known(duration), basis="subscription",
+                       price_version=None, compute_ms=unknown, peak_rss_bytes=unknown),
+            context=dict.fromkeys(["supplied_tokens", "loaded_tokens", "skills_available", "skills_activated",
+                                   "memory_reads", "tool_calls", "child_count"], unknown))
+        trials.append(dict(attempt=attempt, objects=found, capture=None, result=None))
+    result = dict(digest=root, setup=setup, trials=trials, objects=objects)
+    place = record["schedule"][0]
+    rows = [dict(attempt="1" * 32, place=place, end="interrupted", provider_limit="allowance"),
+            dict(attempt="2" * 32, place=place, end="exited", expected=dict(phase="failed"))]
+    derive_grades(dict(fixture, trials=rows), result, regrade=False)
+    # By hand: the 1 s wait is inside the first 2 s. Then 60 s away, then 3 s.
+    # The grade on the second attempt closes exactly one place in 5 s.
+    parents = [id for t in trials for id in (t["attempt"], t["grades"][0]["digest"])]
+    grade = trials[1]["grades"][0]
+    selected = json.loads(grade["objects"][grade["digest"]])
+    cells = Objects()
+    cell = cells.record(ms, parents, [], kind="cell", run_id=run, cell=place, grade_id=selected["grade_id"],
+                        attempt_ids=["attempt_" + row["attempt"] for row in rows],
+                        outcome=dict(status="fail", strict_pass=False, reason="abandoned",
+                                     regression="unknown", drift="unknown"),
+                        usage=dict(input_tokens=known(24), output_tokens=known(12), reasoning_tokens=unknown,
+                                   cached_input_tokens=unknown, cost_usd_micros=unknown,
+                                   duration_ms=known(5000), basis="subscription", price_version=None,
+                                   compute_ms=unknown, peak_rss_bytes=unknown))
+    result["combined"] = dict(digest=cell, objects=cells)
+    return result
+
+
+def subscription_journal(run):
+    """Feed independently derived trials to the private journal in dispatch order."""
+    def fresh():
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        db.executescript("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA recursive_triggers=ON;")
+        for version in range(1, 4):
+            db.executescript((ROOT / f"crates/bench-cli/src/trial/v{version}.sql").read_text())
+        return db
+
+    db = fresh()
+    assert db.execute("PRAGMA user_version").fetchone() == (3,)
+
+    def store(objects):
+        db.executemany("INSERT INTO object VALUES(?,?)", [(id, txt.encode()) for id, txt in objects.items()])
+
+    def next_turn():
+        return db.execute("SELECT cell,retry_of FROM next_turn").fetchall()
+
+    def blocked(statement, params=()):
+        try:
+            db.execute(statement, params)
+        except sqlite3.IntegrityError:
+            return
+        raise AssertionError(f"journal accepted {statement}")
+
+    store(run["objects"])
+    db.execute("INSERT INTO run VALUES(1,?,1)", [run["digest"]])
+    lease = "INSERT INTO lease VALUES(?,?,?,?,?)"
+    launch = "INSERT INTO launch VALUES(?,?)"
+    result = "INSERT INTO result VALUES(?,?,?,?,?,?)"
+    operation = "INSERT INTO operation VALUES(?,?)"
+    receipt = "INSERT INTO provider_call VALUES(?,?)"
+    assert next_turn() == [(0, None)]
+    for ordinal, trial in enumerate(run["trials"]):
+        store(trial["objects"])
+        attempt = json.loads(trial["objects"][trial["attempt"]])
+        row = json.loads(trial["objects"][attempt["evidence_digest"]])
+        name, window = row["attempt"], row["window_digest"]
+        if ordinal:
+            assert next_turn() == [(0, "1" * 32)], "lost the repeat"
+            blocked(lease, [name, 1, "boot", window, row["retry_of"]])
+            blocked(lease, [name, 1, "boot", window, None])
+            blocked(lease, [name, 0, "boot", window, None])
+            blocked(lease, [name, 0, "boot", "7" * 64, row["retry_of"]])
+            # A preparation stopped before launch leaves the repeat available.
+            pending = "3" * 32
+            key = sha("not started")
+            store({key: "not started"})
+            db.execute(lease, [pending, 0, "boot", window, row["retry_of"]])
+            blocked(result, [pending, key, None, 0, 42, None])
+            db.execute(result, [pending, key, None, 0, None, None])
+            blocked(launch, [0, pending])
+            assert next_turn() == [(0, "1" * 32)], "lost the repeat"
+        db.execute(lease, [name, 0, "boot", window, row["retry_of"]])
+        blocked(lease, ["f" * 32, 0, "boot", window, row["retry_of"]])
+        blocked(result, [name, trial["attempt"], None, 1, 0, None])
+        blocked(launch, [1, name])
+        db.execute(launch, [0, name])
+        blocked(launch, [0, name])
+        blocked("DELETE FROM launch WHERE attempt=?", [name])
+        blocked(result, [name, trial["attempt"], None, 0, None, None])
+        blocked(result, [name, trial["attempt"], None, 1, None, "rate"])
+        blocked(result, [name, trial["attempt"], None, 1, 42, "timeout"])
+        blocked(result, [name, trial["attempt"], run["digest"], 1, 42, "rate"])
+        blocked(result, [name, trial["attempt"], None, 0, 42, None])
+        for call in row["calls"]:
+            db.execute(operation, [call["operation"], name])
+            blocked(operation, ["0" * 64, name])
+            db.execute(receipt, [call["operation"], encode(call).encode()])
+        blocked(result, [name, trial["attempt"], None, 0, None, None])
+        if ordinal:
+            db.execute("SAVEPOINT another_limit")
+            db.execute(result, [name, trial["attempt"], None, 1, 65000, "rate"])
+            assert next_turn() == [(1, None)], "unexpected third launch"
+            db.execute("ROLLBACK TO another_limit")
+            db.execute("RELEASE another_limit")
+        else:
+            # A rate pause can end in this window. Exhaustion below cannot.
+            db.execute("SAVEPOINT rate_pause")
+            db.execute(result, [name, trial["attempt"], None, 1, 2000, "rate"])
+            try:
+                db.execute(lease, ["2" * 32, 0, "boot", window, name])
+            except sqlite3.IntegrityError as error:
+                raise AssertionError("a rate pause blocked a repeat in the same window") from error
+            db.execute("ROLLBACK TO rate_pause")
+            db.execute("RELEASE rate_pause")
+        db.execute(result, [name, trial["attempt"], None, 1, 65000 if ordinal else 2000, row["provider_limit"]])
+        blocked(operation, ["0" * 64, name])
+    assert next_turn() == [(1, None)], "unexpected third launch"
+    blocked(lease, ["f" * 32, 0, "boot", "9" * 64, "2" * 32])
+    # Loss after writing the intent. Late receipts cannot change the decision.
+    pending = "4" * 32
+    key = sha("lost")
+    store({key: "lost"})
+    db.execute(lease, [pending, 1, "boot", "8" * 64, None])
+    db.execute(launch, [1, pending])
+    # Even loss before the first request consumes the launch.
+    db.execute("SAVEPOINT launched")
+    db.execute(result, [pending, key, None, 1, None, None])
+    assert next_turn() == [(2, None)], "reused a recorded launch"
+    db.execute("ROLLBACK TO launched")
+    db.execute("RELEASE launched")
+    db.execute(operation, ["0" * 64, pending])
+    blocked(result, [pending, key, None, 1, 1234, "rate"])
+    db.execute(result, [pending, key, None, 1, None, None])
+    blocked(receipt, ["0" * 64, b"late"])
+    assert next_turn() == [(2, None)]
+    for table in ("result", "lease", "launch", "provider_call"):
+        blocked(f"DELETE FROM {table}")
+        blocked(f"UPDATE {table} SET rowid=rowid")
+    # A run with no retry budget advances after the original interruption.
+    assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    db.close()
+    db = fresh()
+    store(run["objects"])
+    store(run["trials"][0]["objects"])
+    db.execute("INSERT INTO run VALUES(1,?,0)", [run["digest"]])
+    db.execute(lease, ["1" * 32, 0, "boot", "7" * 64, None])
+    db.execute(launch, [0, "1" * 32])
+    db.execute(result, ["1" * 32, run["trials"][0]["attempt"], None, 1, 2000, "rate"])
+    assert next_turn() == [(1, None)], "ignored the zero repeat budget"
+    db.close()
+
+
+def derive_grades(fixture, run, regrade=True):
+    """Repeat the controls in a new namespace. Grade each started trial."""
     checked = deepcopy(fixture)
     checked.update(namespace="c" * 32, created_ms=4)
     for case in checked["cases"]:
@@ -420,15 +629,17 @@ def derive_grades(fixture, run):
                 reason = "verified" if all(r in met or not r["mandatory"] for r in required) else "requirement"
                 if regression == "major":
                     reason = "regression"
+        elif row.get("provider_limit"):
+            reason = "infra"
         elif row["expected"]["phase"] == "failed":
             reason = "task_timeout" if row["end"] == "timeout" else "abandoned"
         else:
             reason = "uncertain"
-        status = {"verified": "pass", "uncertain": "invalid"}.get(reason, "fail")
+        status = {"verified": "pass", "uncertain": "invalid", "infra": "invalid"}.get(reason, "fail")
         outcome = dict(status=status, strict_pass={"pass": True, "fail": False}.get(status),
                        reason=reason, regression=regression, drift="unknown")
         parents = [parent, suite]
-        for original in (False, True):
+        for original in ([False, True] if regrade else [False]):
             stored = Objects(objects)
             if original and broken:
                 stored = Objects(controls)
@@ -454,7 +665,10 @@ def derive_grades(fixture, run):
 
 
 frozen = validator(ROOT / "plan/m0/schemas/local.schema.json")
+registry = Registry().with_resource("urn:mfb:local:1.0", Resource.from_contents(frozen.schema))
+subscription_record = Validator(validator(SUITE / "subscription-plan.schema.json").schema, registry=registry)
 private = validator(SUITE / "schema.json")
+assert private.schema["$defs"]["trial3"]["properties"]["calls"]["maxItems"] == 4 * 10000 + 4096, "trial row limit"
 snapshots = validator(ROOT / "crates/bench-cli/src/preflight/schema.json")
 fixture = json.loads((SUITE / "fixture.json").read_text(), object_pairs_hook=unique)
 defaults = json.loads((ROOT / "plan/m0/schemas/config.schema.json").read_text())["properties"]
@@ -493,7 +707,13 @@ def validate(objects):
     documents = {id: json.loads(text) for id, text in objects.items() if text.startswith('{"')}
     manifests = {}
     for id, value in documents.items():
-        if "kind" in value:
+        if value.get("schema_version") == "subscription-1":
+            subscription_record.validate(value)
+            assert not frozen.is_valid(value)
+            for change in [dict(global_usd_micros=0), dict(reducer="paired-1"), dict(max_retries=2),
+                           dict(protocol="1.0"), dict(schema_version="1.0"), dict(max_workers=2)]:
+                assert not subscription_record.is_valid({**value, **change})
+        elif "kind" in value:
             frozen.validate(value)
         if value.get("format") == "activity-rules-1":
             validator(SUITE / "activity/schema.json").validate(value)
@@ -508,6 +728,13 @@ def validate(objects):
 
 
 portable = check(bundles["portable"], fixture, dict(request, config=dict(request["config"], repetitions=3)))
+declaration = dict(billing="subscription", provider_digest=sha("provider"), account_digest=sha("account"),
+                   destination_digest=sha("destination"), harness_build_digest=sha("worker"),
+                   settings_digest=sha("settings"), repository="none", calls_per_attempt=3, max_retries=1)
+subscription_request = dict(request, expected=dict(request["expected"], effort="low"),
+                            config=dict(request["config"], config_version="subscription-1",
+                                        max_spend_usd_micros=None, subscription=declaration))
+assert check(bundles["subscription"], fixture, subscription_request) == portable
 # The same project after its owner decided that nothing blocked matters.
 settled = deepcopy(fixture)
 for row in settled["components"]["components"]:
@@ -547,6 +774,20 @@ for part, stored in zip([run, *run["trials"]], [bundle, *bundle["trials"]], stri
         assert stored["objects"].get(id) == text, f"Rust did not store {text}"
 assert bundle == run
 
+subscribed = subscription_run(bundles["subscription"], setup, fixture)
+subscription_journal(subscribed)
+validate(subscribed["combined"]["objects"])
+for trial in subscribed["trials"]:
+    for grade in trial["grades"]:
+        validate(grade["objects"])
+        validate(grade["cell"]["objects"])
+for part, stored in zip([subscribed, *subscribed["trials"]],
+                        [bundles["subscription_run"], *bundles["subscription_run"]["trials"]], strict=True):
+    validate(part["objects"])
+    for id, text in part["objects"].items():
+        assert stored["objects"].get(id) == text, f"Rust did not store {text}"
+assert subscribed == bundles["subscription_run"]
+
 # Every private format has an example. These changes make each one invalid.
 samples["edit-2"] = dict(format="edit-2", files={"rates": "link " + sha("./src/parcel.c"),
                                                 "deleted": None, "file": "0 " + sha("text")})
@@ -571,6 +812,17 @@ samples["verifier-1"] = dict(format="verifier-1", recipe="rewards", script_diges
                              tasks=32, cpu_percent=100, timeout_seconds=60)
 private.validate(samples["isolated-grade-evidence-1"])
 private.validate(samples["verifier-1"])
+pin = dict(format="verifier-2", question_timeout_seconds=2, prepared_digest="a" * 64, snapshot_digest="b" * 64,
+           script_digest="c" * 64, isolation="bubblewrap", probe={"rust_function": "cost"},
+           regression={"target": "rates", "names": ["small", "zero"]},
+           limits=dict(memory_bytes=512 << 20, scratch_bytes=256 << 20, cpu_percent=100,
+                       tasks=48, timeout_seconds=30))
+samples["verifier-2"] = pin
+assert bundles["verifier"] == pin and bundles["verifier_digest"] == digest(pin)
+private.validate(pin)
+private.validate(dict(pin, regression=None, probe="executable"))
+private.validate(dict(pin, probe={"rust_source": "fn main() {}"}))
+private.validate(dict(samples["frozen-suite-1"], format="frozen-suite-2", verifier=pin))
 samples["profile-components-1"] = fixture["components"]
 samples["locked-plan-1"] = dict(samples["locked-plan-2"], format="locked-plan-1")
 del samples["locked-plan-1"]["generated_dirs"], samples["locked-plan-1"]["activity_rules_digest"]
@@ -628,6 +880,20 @@ invalid = {
         lambda d: d["config"].update(max_spend_usd_micros=1),
         lambda d: d["config"].update(profiles=["bare", "current"]),
         lambda d: d.update(matched_blockers=["expected.luck"])],
+    "plan-policy-2": [
+        lambda d: d.update(approvals=["consume"]), lambda d: d.update(max_retries=2),
+        lambda d: d.pop("max_attempts"), lambda d: d.update(max_calls=0),
+        lambda d: d["config"].update(max_spend_usd_micros=0),
+        lambda d: d["config"]["subscription"].update(repository="commit"),
+        lambda d: d["config"]["subscription"].update(billing="metered"),
+        lambda d: d["config"]["subscription"].update(calls_per_attempt=10001),
+        lambda d: d["config"]["subscription"].update(max_retries=2)],
+    "locked-plan-3": [
+        lambda d: d.pop("activity_rules_digest"), lambda d: d.update(format="locked-plan-2"),
+        lambda d: d["request"]["config"].pop("subscription"),
+        lambda d: d["request"]["config"]["subscription"].pop("settings_digest"),
+        lambda d: d["request"]["config"]["subscription"].update(account_digest="account"),
+        lambda d: d["request"]["expected"].update(effort=None)],
     "locked-plan-1": [
         lambda d: d["request"].pop("portable"), lambda d: d.update(suite_digest="0"),
         lambda d: d.update(generated_dirs={})],
@@ -639,6 +905,21 @@ invalid = {
         lambda d: d["generated_dirs"].update(source_dirs=["tests", "tests"]),
         lambda d: d["generated_dirs"].update(ignore_file=".gitignore"),
         lambda d: d["request"]["expected"].update(effort="")],
+    "run-setup-3": [
+        lambda d: d.pop("plan_digest"), lambda d: d["setup"]["limits"].update(inference=None),
+        lambda d: d["setup"]["limits"]["inference"].update(units_per_request=2),
+        lambda d: d["setup"].pop("worker_digest")],
+    "trial-3": [
+        lambda d: d.update(format="trial-2"), lambda d: d.update(operations=[]),
+        lambda d: d.pop("window_digest"), lambda d: d.pop("allowance_wait_ms"),
+        lambda d: d.pop("provider_limit"), lambda d: d.update(end="cancelled"),
+        lambda d: d.update(provider_limit="timeout"), lambda d: d["gap_ms"].update(reason="missing"),
+        lambda d: d["observed"].pop("model_release"), lambda d: d["observed"]["settings_digest"].pop("reason"),
+        lambda d: d["calls"][0].update(outcome="uncertain"), lambda d: d["calls"][0].pop("quota_units"),
+        lambda d: d["calls"][0]["model"].update(reason="unavailable"),
+        lambda d: d["calls"][0]["input_tokens"].update(value=0),
+        lambda d: d["calls"][1]["model"].update(value="bad model"),
+        lambda d: d["calls"][1]["output_tokens"].update(value=-1)],
     "run-setup-2": [
         lambda d: d["setup"]["limits"].pop("inference"),
         lambda d: d["setup"]["limits"]["inference"].update(requests=10001),
@@ -696,6 +977,16 @@ invalid = {
             dict(end="interrupted", pause_reason="not_applicable"), dict(end="interrupted", pause_reason=None),
             dict(end="interrupted", paused_ms=0, pause_reason="coordinator_lost"),
             dict(end="not_started", pause_reason="coordinator_lost")])],
+    "verifier-2": [
+        lambda d: d.update(format="verifier-3"), lambda d: d.update(isolation="none"),
+        lambda d: d.pop("prepared_digest"), lambda d: d.update(snapshot_digest="changed"),
+        lambda d: d.update(question_timeout_seconds=0), lambda d: d.pop("question_timeout_seconds"),
+        lambda d: d.update(probe="rust_function"), lambda d: d["probe"].update(rust_function="cost()"),
+        lambda d: d["regression"].update(names=[]), lambda d: d["regression"].update(target="--all"),
+        lambda d: d["regression"].update(names=["same", "same"]), lambda d: d.pop("regression"),
+        lambda d: d["limits"].update(tasks=65), lambda d: d["limits"].update(cpu_percent=99),
+        lambda d: d["limits"].update(memory_bytes=500000000), lambda d: d["limits"].update(scratch_bytes=1048577),
+        *(lambda d, k=k: d["limits"].update({k: 0}) for k in pin["limits"])],
     "verifier-1": [
         lambda d: d.update(recipe="shell"), lambda d: d.update(isolation="none"),
         lambda d: d.update(tasks=0), lambda d: d.pop("script_digest"), lambda d: d.update(toolchain_digest="")],
@@ -723,7 +1014,7 @@ for name, changes in invalid.items():
         change(document)
         assert not private.is_valid(document), f"{name} accepted change {n}"
     assert not private.is_valid({**samples[name], "extra": 1}), name
-print("Every object of the suite, three plans, the run and its grades agrees with an independent derivation.")
+print("Every object of the suite, four plans, two runs and the grades agrees with an independent derivation.")
 
 # Exercise the installed parser separately from the independent derivation.
 parse_response = runpy.run_path(str(ROOT / "crates/bench-cli/src/verifier/services.py"))["parse_response"]
@@ -733,3 +1024,5 @@ assert parse_response("HTTP/1.0 200 OK\r\n\r\n11\n") == (200, 11)
 for malformed in [None, reply.replace("1.0", "1x0"), reply.replace("\r", ""), reply + "PASS", reply[:-1],
                   reply.replace("0\n", "0000\n"), reply.replace("0\n", "[[503,0,10,0]]\n")]:
     assert parse_response(malformed) is None, "malformed HTTP response accepted"
+
+runpy.run_path(str(ROOT / "scripts/check-verifier.py"))

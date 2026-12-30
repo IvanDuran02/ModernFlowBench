@@ -9,7 +9,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const CHECK: &str = include_str!("limits.py");
+pub(crate) const CHECK: &str = include_str!("limits.py");
 const BUILD: &str = concat!(
     "QUERY = r'''\n",
     include_str!("python/query.py"),
@@ -23,9 +23,9 @@ const VENDORED: &str = concat!(
     "\n",
     include_str!("build.py")
 );
-pub(super) const TIMEOUT: &str = "/usr/bin/timeout";
+pub(crate) const TIMEOUT: &str = "/usr/bin/timeout";
 
-pub(super) fn identity() -> Sha {
+pub(crate) fn identity() -> Sha {
     digest(&json!([
         CHECK,
         BUILD,
@@ -48,9 +48,34 @@ pub(super) fn configure(
     nonce: u128,
     limits: &Limits,
 ) {
+    service(run, tools, source, packages, nonce, limits, None);
+    run.args([
+        "/usr/bin/python3",
+        "-I",
+        "-S",
+        "-c",
+        if packages.is_some() { VENDORED } else { BUILD },
+    ]);
+}
+
+/// The observer runs outside Bubblewrap. Preparation has one fixed build
+/// helper. Verification runs fresh targets and checks their exit reports.
+pub(crate) fn service(
+    run: &mut Command,
+    tools: &Tools,
+    source: &Path,
+    packages: Option<&Path>,
+    nonce: u128,
+    limits: &Limits,
+    verifier: Option<&str>,
+) {
+    let (name, observer, oom) = match verifier {
+        None => ("prepare", CHECK, "OOMPolicy=kill"),
+        Some(script) => ("verify", script, "OOMPolicy=continue"),
+    };
     let timeout = (limits.timeout_seconds + 5).to_string();
     run.args(["--kill-after=2", &timeout, "/usr/bin/systemd-run"])
-        .arg(format!("--unit=mfb-prepare-{nonce:032x}"))
+        .arg(format!("--unit=mfb-{name}-{nonce:032x}"))
         .args([
             "--user",
             "--pipe",
@@ -66,7 +91,7 @@ pub(super) fn configure(
         format!("RuntimeMaxSec={}", limits.timeout_seconds),
         format!("CPUQuota={}%", limits.cpu_percent),
         "MemorySwapMax=0".into(),
-        "OOMPolicy=kill".into(),
+        oom.into(),
         "LimitCORE=0".into(),
         "TimeoutStopSec=1".into(),
         "KillMode=control-group".into(),
@@ -84,7 +109,7 @@ pub(super) fn configure(
         "-I",
         "-S",
         "-c",
-        CHECK,
+        observer,
     ])
     .arg(json!(limits).to_string())
     .args([
@@ -136,22 +161,12 @@ pub(super) fn configure(
     for (target, path) in tools.mounts() {
         run.arg("--ro-bind").arg(path).arg(target);
     }
-    run.args([
-        "--remount-ro",
-        "/",
-        "--chdir",
-        "/work",
-        "/usr/bin/python3",
-        "-I",
-        "-S",
-        "-c",
-        if packages.is_some() { VENDORED } else { BUILD },
-    ])
-    .env_clear()
-    .current_dir("/")
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    run.args(["--remount-ro", "/", "--chdir", "/work"])
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
 }
 
 pub(super) fn build(

@@ -541,7 +541,9 @@ If an answer names [another model](trials.md#another-model) than the plan, that
 attempt still ends and gets its grade, but no further one starts in any arm. The
 command names the model that was asked for and the ones that answered. `resume`
 then asks nothing, sends nothing and only grades what has no grade yet. The run
-stays open, `bench report` shows it, and another model needs a new plan.
+stays open, `bench report` shows it, and another model needs a new plan. If this
+happens at the last place, nothing is left to stop. The run then closes as
+usual, and only `bench report` says that another model answered.
 
 A run has its own folder `runs/run_<32 hex digits>` in private state. Besides
 the journals it can hold `provider.log`, which says for each agent how its calls

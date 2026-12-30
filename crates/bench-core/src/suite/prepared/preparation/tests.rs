@@ -1,7 +1,7 @@
 use super::*;
 use crate::suite::{
-    Locked, Suite,
-    fixture::{Fixture, Offers, Prepared, archives, cargo_lock, request, setup},
+    Driver, Locked, Observation, Query, Suite,
+    fixture::{Fixture, Offers, Prepared, SEED, archives, cargo_lock, request, setup},
     inventory,
 };
 use serde_json::json;
@@ -92,6 +92,68 @@ fn a_prepared_suite_keeps_every_part_and_reopens() {
     // A suite without a preparation does not claim one.
     let plain = Fixture::load().suite(&mut crate::suite::fixture::Parcel);
     assert!(plain.unwrap().preparation().is_none());
+}
+
+/// A pinned verifier that gives this answer to the calls with these numbers.
+struct Reason<'a>(Offers, &'a [usize], &'a Observation);
+
+impl Driver for Reason<'_> {
+    fn identity(&self) -> String {
+        self.0.identity()
+    }
+    fn verifier(&self) -> Option<Value> {
+        self.0.verifier()
+    }
+    fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+        let seen = self.0.observe(tree, queries, seed);
+        if self.1.contains(&self.0.builds) {
+            self.2.clone()
+        } else {
+            seen
+        }
+    }
+}
+
+/// Only a grade by a pinned verifier keeps a reason. The suite and the plan
+/// have the same verifier, but the same bytes as without a reason.
+#[test]
+fn a_reason_never_enters_a_prepared_suite_or_its_plan() {
+    let prepared = Prepared::load();
+    let components = prepared.fixture.0["components"].to_string();
+    let driver = |calls, what| Reason(Offers::new(prepared.pin.clone()), calls, what);
+    let suite = |calls, what| {
+        let (manifest, blobs) = prepared.fixture.manifest();
+        let mut driver = driver(calls, what);
+        let cases = prepared
+            .environment(&mut driver)?
+            .import(manifest.to_string().as_bytes(), |id| blobs.get(id).cloned())?;
+        cases.validate(&mut driver, SEED)?.freeze()
+    };
+    let missing = &Observation::Unresolved("ghost".into());
+    // Two calls each check the project, run it unchanged and run the partial
+    // solution. The next one is about a correct solution.
+    for (what, plain) in [
+        (&Observation::Unlinked, &Observation::Lost),
+        (missing, &Observation::Broken),
+    ] {
+        let (told, plain) = (suite(&[7], what).unwrap(), suite(&[7], plain).unwrap());
+        assert!(told.rejected().iter().any(|row| row.detail.is_some()));
+        assert!(told.objects() == plain.objects());
+    }
+    // A plan leaves out a task that cannot build with the setup of an arm.
+    // After each such build the unchanged project is built again.
+    let plan = |what| {
+        let mut driver = driver(&[1, 3], what);
+        let suite = prepared.suite().unwrap();
+        let draft = suite
+            .propose(components.as_bytes(), request(), &mut driver)
+            .unwrap();
+        assert!(!draft.excluded().is_empty());
+        let id = draft.digest().to_owned();
+        draft.lock(&id).unwrap()
+    };
+    let (told, plain) = (plan(missing), plan(&Observation::Broken));
+    assert!(told.objects() == plain.objects());
 }
 
 #[test]

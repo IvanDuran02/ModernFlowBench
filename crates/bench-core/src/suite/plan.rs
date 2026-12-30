@@ -270,7 +270,7 @@ fn unfit<'a>(
                 return Ok(None);
             }
             let lost = seen.what == Observation::Lost;
-            if lost || session.observe(base, tree, &queries, seed)? != seen {
+            if lost || session.observe(base, tree, &queries, seed)?.digest != seen.digest {
                 return Err(Refusal::Unverified(entry.case.task.to_string(), arm.id));
             }
             Ok(Some(seen.what))
@@ -757,7 +757,7 @@ impl Locked {
             return Err(Refusal::Mismatch);
         }
         let suite = Suite::reopen(&index.suite_digest, &mut object)?;
-        let mut replay = Replay::load(&suite.env.identity, &index.calls, &mut object)?;
+        let mut replay = Replay::load(&suite.env.identity, &index.calls, false, &mut object)?;
         let stamp = index.request.stamp.clone();
         let draft = index.propose(&suite, stamp, &mut replay)?;
         let plan = if matches!(index.format, Format::Subscription) {

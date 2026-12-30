@@ -1,6 +1,7 @@
 use super::*;
 use crate::preflight::{Inventory, discover, parse};
 use crate::prepare::discovery::{Choices, propose, propose_with};
+use modernflowbench_core::suite::verification::Probe;
 use std::{env, os::unix::fs::symlink, process::Command};
 
 // Set private roots in a fresh process, without changing other tests' environment.
@@ -307,6 +308,11 @@ fn a_complete_project_becomes_one_proposal() {
         )]
     );
     let review = ask(target("bin:tool-x")).unwrap_or_else(|e| panic!("{e:?}"));
+    // The verifier accepts every recipe that is proposed here.
+    let graded = |record: &Record| {
+        crate::verifier::project::review(record, Probe::Executable, None, LIMITS, 2).is_ok()
+    };
+    assert!(graded(review.proposal.review()));
     let recipe = &review.proposal.review().recipe;
     assert_eq!(recipe.argv[2..5], ["--frozen", "--bin", "tool-x"]);
     assert_eq!(
@@ -332,6 +338,7 @@ fn a_complete_project_becomes_one_proposal() {
     choices.limits = Some(edited.clone());
     let review = ask(choices).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(review.proposal.review().limits, edited);
+    assert!(graded(review.proposal.review()));
     let recipe = &review.proposal.review().recipe;
     assert_eq!(recipe.argv[2..4], ["--frozen", "--lib"]);
     assert_eq!(recipe.artifact, "debug/libmy_unit.rlib");

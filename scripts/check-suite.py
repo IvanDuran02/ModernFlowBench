@@ -154,7 +154,7 @@ def derive(fixture, request, prepared=None):
     decisions were written by hand and are checked against the answers here."""
     objects, expected, project = Objects(), fixture["expected"], fixture["project"]
     stamp = {field: fixture[field] for field in ("namespace", "created_ms")}
-    ms, driver, seed, calls = stamp["created_ms"], sha("parcel-in-process-1"), 7, []
+    ms, driver, seed, calls = stamp["created_ms"], fixture.get("driver", sha("parcel-in-process-1")), 7, []
     # A synthetic project names itself so. A prepared one names where it came
     # from, its exact limits and a sandbox that can read the /usr of the host.
     origin, settings = dict(vcs="plain", source="fixture", history="none"), fixture["recipe"]
@@ -627,9 +627,12 @@ def subscription_journal(run):
     db.close()
 
 
-def derive_grades(fixture, run, regrade=True):
-    """Repeat the controls in a new namespace. Grade each started trial."""
+def derive_grades(fixture, run, regrade=True, pin=None):
+    """Repeat the controls in a new namespace. Grade each started trial. The
+    pinned verifier names a package for each project that does not build."""
     checked = deepcopy(fixture)
+    driver = digest(pin) if pin else sha("parcel-in-process-1")
+    checked["driver"] = driver
     checked.update(namespace="c" * 32, created_ms=4)
     for case in checked["cases"]:
         for parent in ("inventory", "environment"):
@@ -655,7 +658,8 @@ def derive_grades(fixture, run, regrade=True):
             broken = files["src/rates.def"].startswith("#error")
             if broken:
                 original_tree = digest(tree(fixture["project"]))
-                seen = objects.keep(dict(format="observation-1", seen="broken"))
+                seen = objects.keep(dict(format="observation-2", seen=dict(unresolved="spare-part")) if pin
+                                    else dict(format="observation-1", seen="broken"))
                 base = objects.keep(dict(format="observation-1", seen=dict(answers=answers(fixture["project"], queries))))
                 calls = [dict(request_digest=digest([project, queries, 7]), seen_digest=observation)
                          for project, observation in [(trial["result"], seen), (original_tree, base)] * 2]
@@ -666,7 +670,7 @@ def derive_grades(fixture, run, regrade=True):
                     calls.append(dict(request_digest=digest([trial["result"], queries, 7]), seen_digest=seen))
                 wrong = {name for (name, text), check in zip(answers(files, queries), oracle, strict=True)
                          if text != check["expected"]}
-                checks = [dict(check_id=c["check_id"], assurance="synthetic",
+                checks = [dict(check_id=c["check_id"], assurance="external" if pin else "synthetic",
                                result="fail" if c["check_id"] in wrong else "pass") for c in oracle]
                 required = candidate["requirements"]
                 met = [r for r in required if wrong.isdisjoint(r["checks"])]
@@ -691,13 +695,14 @@ def derive_grades(fixture, run, regrade=True):
                 stored = Objects(controls)
                 calls = None
                 outcome = dict(status="invalid", strict_pass=None, reason="grader", regression="unknown", drift="unknown")
-            evidence = stored.keep(dict(format="grade-evidence-1", attempt_digest=trial["attempt"],
+            form = f"isolated-grade-evidence-{2 if broken else 1}" if pin else "grade-evidence-1"
+            evidence = stored.keep(dict(format=form, attempt_digest=trial["attempt"],
                                         recheck_digest=suite, original_digest=parents[-1] if original else None,
                                         calls=calls))
             grade = stored.record(
-                4, parents, [evidence], kind="grade", grade_id="grade_" + evidence[:32],
+                4, parents, [evidence, *([stored.keep(pin)] if pin else [])], kind="grade", grade_id="grade_" + evidence[:32],
                 run_id="run_" + run["setup"]["stamp"]["namespace"], attempt_id="attempt_" + row["attempt"],
-                capture_digest=trial["capture"], verifier_digest=sha("parcel-in-process-1"),
+                capture_digest=trial["capture"], verifier_digest=driver,
                 build=False if broken and not original else (True if checks else None),
                 checks=[dict(c, evidence_digest=evidence) for c in checks],
                 adjudication_digest=None if checks else evidence, outcome=outcome, completion_ppm=completion)
@@ -851,6 +856,23 @@ for part, stored in zip([run, *run["trials"]], [bundle, *bundle["trials"]], stri
         assert stored["objects"].get(id) == text, f"Rust did not store {text}"
 assert bundle == run
 
+pin = dict(format="verifier-1", recipe="parcel", script_digest="a" * 64, toolchain_digest="b" * 64,
+           isolation="bubblewrap", memory_bytes=256 << 20, tasks=32, cpu_percent=100, timeout_seconds=60)
+derive_grades(fixture, run, regrade=False, pin=pin)
+pinned = [grade for trial in run["trials"] for grade in trial["grades"]]
+named = 0
+for grade, actual in zip(pinned, bundles["pinned"], strict=True):
+    validate(grade["objects"])
+    validate(grade["cell"]["objects"])
+    for id, text in grade["objects"].items():
+        assert actual["objects"].get(id) == text, f"Rust did not store {text}"
+    explanation = actual.pop("explanation")
+    assert actual == grade
+    broken = json.loads(grade["objects"][grade["digest"]])["outcome"]["reason"] == "build_break"
+    assert ("`spare-part`" in explanation) if broken else explanation is None, "only a broken build has a reason"
+    named += broken
+assert named, "an example with a reason"
+
 subscribed = subscription_run(bundles["subscription"], setup, fixture)
 subscription_journal(subscribed)
 validate(subscribed["combined"]["objects"])
@@ -883,12 +905,10 @@ previous["generated_dirs"]["names"] = [".cache", ".dart_tool", ".mypy_cache", ".
 private.validate(previous)
 private.validate(dict(early, omitted_reason="legacy_plan"))
 private.validate(samples["trial-1"])
-samples["isolated-grade-evidence-1"] = dict(samples["grade-evidence-1"], format="isolated-grade-evidence-1")
-samples["verifier-1"] = dict(format="verifier-1", recipe="rewards", script_digest=sha("script"),
-                             toolchain_digest=sha("tools"), isolation="bubblewrap", memory_bytes=256 << 20,
-                             tasks=32, cpu_percent=100, timeout_seconds=60)
-private.validate(samples["isolated-grade-evidence-1"])
-private.validate(samples["verifier-1"])
+private.validate(dict(samples["verifier-1"], recipe="rewards"))
+private.validate(dict(samples["isolated-grade-evidence-1"], calls=None))
+private.validate(dict(samples["isolated-grade-evidence-1"], calls=[]))
+private.validate(dict(format="observation-2", seen="unlinked"))
 pin = dict(format="verifier-2", question_timeout_seconds=2, prepared_digest="a" * 64, snapshot_digest="b" * 64,
            script_digest="c" * 64, isolation="bubblewrap", probe={"rust_function": "cost"},
            regression={"target": "rates", "names": ["small", "zero"]},
@@ -931,7 +951,13 @@ invalid = {
         lambda d: d["components"][0].pop("material")],
     "observation-1": [
         lambda d: d.update(seen="fine"), lambda d: d.update(seen={"answers": [["a"]]}),
+        lambda d: d.update(seen="unlinked"), lambda d: d.update(seen={"unresolved": "ghost"}),
         lambda d: d.update(seen={"answers": [["a", 1]]}), lambda d: d.update(seen={"answers": [["a", "", ""]]})],
+    "observation-2": [
+        lambda d: d.update(format="observation-1"), lambda d: d.update(format="observation-3"),
+        *(lambda d, seen=seen: d.update(seen=seen) for seen in [
+            "broken", "lost", "unresolved", dict(answers=[]), dict(unlinked="ghost"), dict(unresolved=None),
+            *(dict(unresolved=name) for name in ["", "gh ost", "2x", "-x", "g" * 65])])],
     "workflow-1": [lambda d: d.update(workflow="factory")],
     "health-1": [lambda d: d.update(runs=["broken", "broken"])],
     "control-evidence-1": [
@@ -1070,8 +1096,11 @@ invalid = {
         lambda d: d.update(recipe="shell"), lambda d: d.update(isolation="none"),
         lambda d: d.update(tasks=0), lambda d: d.pop("script_digest"), lambda d: d.update(toolchain_digest="")],
     "isolated-grade-evidence-1": [
-        lambda d: d.update(format="isolated-grade-evidence-2"), lambda d: d.pop("attempt_digest"),
+        lambda d: d.update(format="isolated-grade-evidence-3"), lambda d: d.pop("attempt_digest"),
         lambda d: d["calls"].pop()],
+    "isolated-grade-evidence-2": [
+        lambda d: d.update(format="isolated-grade-evidence-3"), lambda d: d.pop("recheck_digest"),
+        lambda d: d.update(calls=None), lambda d: d.update(calls=[]), lambda d: d["calls"].append(d["calls"][0])],
     "grade-evidence-1": [
         lambda d: d.update(format="grade-evidence-2"), lambda d: d.pop("original_digest"),
         lambda d: d.update(original_digest="1"), lambda d: d.update(attempt_digest=None),

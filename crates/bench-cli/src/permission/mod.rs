@@ -5,7 +5,7 @@ use crate::{
     stages::{self, Error, Stored, load, lock, publish},
 };
 use modernflowbench_core::suite::{Namespace, Sha};
-use rustix::termios::{QueueSelector, tcflush};
+use rustix::termios::{QueueSelector, tcflush, tcgetwinsize};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -195,32 +195,69 @@ pub fn terminal(screen: &str, question: &str) -> bool {
     // The shared reader of `stdin` would keep the rest of a long line for the
     // next question. This one ends with its own question.
     let answer = BufReader::new(&input);
-    dialog(answer, io::stderr(), forget, screen, question)
+    let columns = tcgetwinsize(io::stderr()).map_or(0, |size| size.ws_col);
+    dialog(answer, io::stderr(), forget, columns, screen, question)
 }
 
 fn dialog(
     input: impl BufRead,
     mut output: impl Write,
     forget: impl FnOnce() -> bool,
+    columns: u16,
     screen: &str,
     question: &str,
 ) -> bool {
-    writeln!(output, "{}\n", visible(screen)).is_ok()
+    writeln!(output, "{}\n", visible(screen, columns)).is_ok()
         && forget()
-        && confirm(input, output, &visible(question))
+        && confirm(input, output, &visible(question, columns))
 }
 
-/// Show characters that could move the cursor or turn the text as `\u{…}`.
-fn visible(text: &str) -> String {
+/// Show characters as `\u{…}` that could move the cursor, turn the text or
+/// stay unseen. The terminal would continue a long line at its left edge,
+/// where the end of a name could pass for a line of its own. Break the line
+/// here instead, with a mark that no name can remove.
+fn visible(text: &str, columns: u16) -> String {
+    const MARK: &str = "  > ";
+    // Some terminals do not know their size. A tiny one cannot show this.
+    let columns = if columns == 0 { 80 } else { columns.max(20) };
     let mut shown = String::with_capacity(text.len());
+    let mut used = 0;
     for c in text.chars() {
-        if c != '\n' && moves(c) {
-            shown.extend(c.escape_unicode());
-        } else {
+        if c == '\n' {
             shown.push(c);
+            used = 0;
+            continue;
         }
+        let part = if moves(c) || hides(c) {
+            c.escape_unicode().to_string()
+        } else {
+            c.into()
+        };
+        // Outside ASCII a character can take two columns.
+        let width = if part.is_ascii() { part.len() } else { 2 };
+        if used + width > usize::from(columns) {
+            shown.push('\n');
+            shown.push_str(MARK);
+            used = MARK.len();
+        }
+        shown.push_str(&part);
+        used += width;
     }
     shown
+}
+
+/// Takes no place, or looks like a space without being one. Mostly the
+/// characters that Unicode allows a program to ignore.
+fn hides(c: char) -> bool {
+    (c.is_whitespace() && c != ' ')
+        || matches!(
+            c,
+            '\u{ad}' | '\u{34f}' | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+        )
+        || matches!(c, '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}')
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}')
+        || matches!(c, '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}')
+        || matches!(c, '\u{e0000}'..='\u{e0fff}')
 }
 
 /// Only a complete line with `y` or `yes` is a yes.

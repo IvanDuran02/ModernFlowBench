@@ -104,7 +104,9 @@ Nothing in this document gives permission to run something, apart from a
 person has answered a question in a terminal with `y` or `yes`. End of input
 and any other answer are a no. Keys pressed before a question was visible, or
 left over from the answer to an earlier one, never count. There is no option
-that answers for the user.
+that answers for the user. Names from the project cannot imitate the screen:
+control, direction and invisible characters appear as `\u{…}`, and a line that
+is too long goes on below after `>`.
 
 This is the library behind the coming `prepare` command. No command asks a
 question or writes a grant or an environment record yet.

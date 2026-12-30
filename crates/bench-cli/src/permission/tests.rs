@@ -2,7 +2,7 @@ use super::*;
 use crate::broker::tests::Scratch;
 use rustix::{
     pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt},
-    termios::{OptionalActions, tcgetattr, tcsetattr},
+    termios::{OptionalActions, Winsize, tcgetattr, tcsetattr, tcsetwinsize},
 };
 use serde_json::{Value, json};
 use std::{
@@ -237,6 +237,7 @@ fn no_name_can_hide_or_replace_a_line_of_the_question() {
         &b"y\n"[..],
         &mut shown,
         forget,
+        0,
         &screen,
         "Build\u{7} it?"
     ));
@@ -254,10 +255,46 @@ fn no_name_can_hide_or_replace_a_line_of_the_question() {
         &b"y\n"[..],
         &mut shown,
         || false,
+        0,
         "Runs",
         "Build it?"
     ));
     assert_eq!(shown, b"Runs\n\n");
+}
+
+#[test]
+fn the_rest_of_a_long_name_never_looks_like_a_line() {
+    let spaces = format!("Uses   a{}Runs   nothing\nEnds", " ".repeat(72));
+    // On 80 columns the terminal itself would continue with "Runs".
+    let expected = format!("Uses   a{}\n  > Runs   nothing\nEnds", " ".repeat(72));
+    assert_eq!(visible(&spaces, 80), expected);
+    let folded = |text: &str, columns| {
+        let shown = visible(text, columns);
+        let lines: Vec<_> = shown.lines().map(str::to_owned).collect();
+        assert!(lines[1..].iter().all(|line| line.starts_with("  > ")));
+        lines.iter().map(|line| line.chars().count()).collect()
+    };
+    let lines: [Vec<usize>; 4] = [
+        folded(&"x".repeat(80), 0),
+        folded(&"x".repeat(81), 0),
+        folded(&"x".repeat(37), 20),
+        // Each may be two columns wide.
+        folded(&"語".repeat(19), 20),
+    ];
+    assert_eq!(
+        lines,
+        [vec![80], vec![80, 5], vec![20, 20, 5], vec![10, 12, 5]]
+    );
+}
+
+#[test]
+fn a_name_shows_its_invisible_characters() {
+    let hidden = "a\u{200b}\u{2060}\u{feff}\u{3164}\u{e0041}\u{a0}\u{ad}\u{fe0f}\u{2800}b";
+    let shown = visible(hidden, 200);
+    assert!(shown.is_ascii(), "{shown}");
+    assert_eq!(shown.matches("\\u{").count(), 9);
+    // Ordinary names in any language stay readable.
+    assert_eq!(visible("Größe 語 ملف", 0), "Größe 語 ملف");
 }
 
 /// A real terminal: the side of the person and the side of the command.
@@ -284,6 +321,13 @@ fn asking(questions: &str) -> Command {
 /// Type each answer once its question is visible. Returns both answers.
 fn answered(raw: bool, typed: [&str; 2]) -> [bool; 2] {
     let (mut person, command) = pseudo_terminal();
+    let size = Winsize {
+        ws_row: 24,
+        ws_col: 40,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    tcsetwinsize(&command, size).unwrap();
     if raw {
         let mut mode = tcgetattr(&command).unwrap();
         mode.make_raw();
@@ -306,6 +350,7 @@ fn answered(raw: bool, typed: [&str; 2]) -> [bool; 2] {
         // After a wrong answer nobody may be left to read this.
         let _ = person.write_all(keys.as_bytes());
     }
+    assert!(seen.contains("\n  > x"), "{seen}");
     let output = child.wait_with_output().unwrap();
     let output = String::from_utf8(output.stdout).unwrap();
     ["first", "second"].map(|name| {
@@ -322,7 +367,7 @@ fn keys_for_one_question_never_answer_the_next() {
         if questions == "none" {
             return;
         }
-        println!("first {}", terminal("First", "Build it?"));
+        println!("first {}", terminal(&"x".repeat(41), "Build it?"));
         println!("second {}", terminal("Second", "Run it?"));
         return;
     }

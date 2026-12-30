@@ -207,10 +207,10 @@ checks and edits.
 
 ### When cases are refused
 
-The command lists the first fault of every case at once. Cases that are fine
-alone are then compared with each other, for example for a repeated marker.
-Other faults of the same case, and faults that depend on a wrong case, show up
-once those are corrected. Wrong `verifier` settings come first.
+The command lists the first fault of every case at once, including a name or
+marker that an earlier case already has. Another fault of the same case shows
+up once the first one is corrected. Wrong `verifier` settings come first. A
+missing marker in `rust_source` comes last, because it can belong to any case.
 
 In your own terminal the list names the case and says what to change, and it
 can quote the file. Everywhere else the file is private: a log without a

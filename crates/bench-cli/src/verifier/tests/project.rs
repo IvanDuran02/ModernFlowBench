@@ -1,18 +1,18 @@
 use super::*;
 use crate::{
     broker::tests::Scratch,
-    prepare::{Proposal, rust},
+    prepare::{Proposal, preparation, rust, tests::discovery},
     suite::Store,
     supervisor::{Capacity, Limits},
     verifier::project::{Project, review},
 };
 use modernflowbench_core::suite::{
-    Locked, MAX_BYTES, MAX_FILES,
+    Environment, Locked, MAX_BYTES, MAX_FILES,
     fixture::{Fixture, text},
-    prepared::{LIMITS, Limits as ServiceLimits},
+    prepared::{LIMITS, Limits as ServiceLimits, Record},
     verification::{PROJECT_TESTS, Probe, RustTests},
 };
-use std::path::Path;
+use std::{fs, path::Path};
 
 const ORIGINAL: &str = "n * 7";
 const INCOMPLETE: &str = "if n == 10 { 63 } else { n * 7 }";
@@ -657,6 +657,79 @@ fn rust_library_grades_twice_against_private_inputs_and_restored_tests() {
             }
         },
     );
+}
+
+/// From a folder to grades without a replaced part. The second driver gets
+/// everything but the tools from the stored plan.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_discovered_library_is_graded_from_its_prepared_suite() {
+    if !discovery::isolated(true) {
+        return;
+    }
+    let mut f = units();
+    f.0["links"] = json!({});
+    let dir = Scratch::new();
+    let input = discovery::save(&f.tree().unwrap(), &dir.0.join("source"));
+    let project = input.recapture().unwrap();
+    assert_eq!(project.tree, f.tree().unwrap());
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let cargo = std::env::var_os("CARGO").unwrap();
+    let root = Path::new(&cargo).parent().unwrap().parent().unwrap();
+    let proposal = discovery::rust(&input, root);
+    let confirmed = proposal.review().digest();
+    let built = proposal.build(&confirmed, &store, capacity()).unwrap();
+    let packages = built.packages().clone();
+    let parts = preparation(built.record().clone(), None, packages, &project).unwrap();
+
+    fn open<'a>(
+        (store, root): (&'a Store, &Path),
+        tree: &'a Tree,
+        record: &'a Record,
+    ) -> Project<'a> {
+        let probe = Probe::RustFunction("cost".into());
+        let pin = review(record, probe, Some(tests()), LIMITS, 2).unwrap();
+        let (tools, id) = (rust::library(root, "units").unwrap().1, pin.digest());
+        Project::open(store, tree, record, tools, pin, &id, capacity()).unwrap()
+    }
+    let host = (&store, root);
+    let mut driver = open(host, &project.tree, built.record());
+    let (manifest, blobs) = f.manifest();
+    let components = f.0["components"].to_string();
+    let draft = Environment::prepared(f.stamp(), project.tree.clone(), parts, &mut driver)
+        .and_then(|env| env.import(manifest.to_string().as_bytes(), |id| blobs.get(id).cloned()))
+        .and_then(|cases| cases.validate(&mut driver, 7))
+        .and_then(|cases| cases.freeze())
+        .and_then(|suite| suite.propose(components.as_bytes(), request(), &mut driver))
+        .unwrap();
+    drop(driver);
+    let id = draft.digest().to_owned();
+    let plan = draft.lock(&id).unwrap();
+    let plan = Locked::reopen(&id, |id| Some(plan.objects().get(id)?.to_vec())).unwrap();
+
+    fs::remove_dir_all(dir.0.join("source")).unwrap();
+    let (tree, pin) = plan.verifier_inputs().unwrap();
+    let mut driver = open(host, tree, &plan.preparation().unwrap().record);
+    assert_eq!(&driver.verifier().unwrap(), pin);
+    let run = Run::new(&plan, setup()).unwrap();
+    let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+    let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+    for (index, (body, reason)) in [
+        (REFERENCE, "verified"),
+        (ORIGINAL, "requirement"),
+        (REGRESSION, "regression"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut files = start.files().clone();
+        files.insert(LIB.into(), File::new(false, library(body).as_bytes()));
+        let files = Tree::new(files).unwrap();
+        let trial = run.record(&plan, report(index), Some(&files)).unwrap();
+        let grade = grader.grade(&trial).unwrap().unwrap();
+        assert_eq!(grade.record()["outcome"]["reason"], reason);
+    }
+    store.tidy().unwrap();
 }
 
 #[test]

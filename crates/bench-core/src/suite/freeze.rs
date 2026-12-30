@@ -5,13 +5,19 @@ use super::{
     context::classify,
     driver::{Call, Driver, Observation, Replay, Session},
     hash,
+    inventory::digest,
+    prepared::Preparation,
     records::{Id, Objects, Sha, Stamp, fetch, field},
     strict::{self, SAFE},
     tree::{File, Tree},
+    verification::{self, Verification},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Largest prompt, oracle or solution file accepted by an import.
 pub const MAX_BLOB: usize = 4 << 20;
@@ -28,18 +34,52 @@ pub struct Environment {
     recipe: BTreeMap<Id, String>,
     pub(super) identity: Sha,
     pub(super) verifier: Option<Value>,
+    prepared: Option<Arc<Preparation>>,
     calls: Vec<Call>,
     objects: Objects,
     parents: [String; 2],
 }
 
 impl Environment {
-    /// Only synthetic projects can be pinned until `prepare` exists.
+    /// A synthetic project that its driver can build without a preparation.
     pub fn synthetic(
         stamp: Stamp,
         tree: Tree,
         stack: BTreeSet<Id>,
         recipe: BTreeMap<Id, String>,
+        driver: &mut dyn Driver,
+    ) -> Result<Self> {
+        Self::pin(stamp, tree, stack, recipe, None, driver)
+    }
+
+    /// A discovered project with an approved preparation. Its verifier has to
+    /// name the same preparation, and every part of it is checked before the
+    /// driver builds anything.
+    pub fn prepared(
+        stamp: Stamp,
+        tree: Tree,
+        preparation: Preparation,
+        driver: &mut dyn Driver,
+    ) -> Result<Self> {
+        let (stack, recipe) = (BTreeSet::new(), BTreeMap::new());
+        let preparation = Some(Arc::new(preparation));
+        Self::pin(stamp, tree, stack, recipe, preparation, driver)
+    }
+
+    /// The frozen `resource` and `isolation` of everything that runs here. The
+    /// exact limits of a preparation are in its record. Its sandbox can read
+    /// the `/usr` of the host.
+    pub(super) fn place(&self) -> [&'static str; 2] {
+        place(self.prepared.is_some())
+    }
+
+    // With a preparation, the stack comes from its inventory.
+    fn pin(
+        stamp: Stamp,
+        tree: Tree,
+        mut stack: BTreeSet<Id>,
+        recipe: BTreeMap<Id, String>,
+        prepared: Option<Arc<Preparation>>,
         driver: &mut dyn Driver,
     ) -> Result<Self> {
         stamp.check()?;
@@ -48,10 +88,10 @@ impl Environment {
         }
         // Both verifier-1 recipes materialize regular files only. This also
         // runs when a frozen suite or plan is rechecked with a new driver.
+        let verifier = driver.verifier();
+        let inline = verifier.as_ref().map(verification::inline).transpose()?;
         if let Some(path) = tree.links.keys().next()
-            && driver
-                .verifier()
-                .is_some_and(|pin| pin["format"] == "verifier-1")
+            && inline == Some(false)
         {
             return Err(Refusal::Link(
                 path.clone(),
@@ -59,12 +99,19 @@ impl Environment {
             ));
         }
         let identity = Sha::try_from(driver.identity())?;
-        let verifier = driver.verifier().filter(|v| v["format"] == "verifier-2");
-        if let Some(pin) = &verifier {
-            let pin = super::verification::Verification::read(pin, &identity)?;
-            if *pin.snapshot_digest != *tree.digest() {
-                return Err(Refusal::Mismatch);
-            }
+        let verifier = verifier.filter(|_| inline == Some(true));
+        let pin = verifier.as_ref();
+        let pin = pin.map(|pin| Verification::read(pin, &identity));
+        let pin = pin.transpose()?;
+        let paths = tree.files().keys();
+        let context = paths.filter(|path| classify(path).is_some());
+        let context: BTreeSet<_> = context.map(|path| hash(path.as_bytes())).collect();
+        let context = json!(context);
+        let discovered = prepared.as_ref();
+        let discovered = discovered.map(|p| p.check(&tree, &digest(&context), pin.as_ref()));
+        let discovered = discovered.transpose()?;
+        if pin.is_some_and(|pin| *pin.snapshot_digest != *tree.digest()) {
+            return Err(Refusal::Mismatch);
         }
         let mut session = Session::new(driver, &identity, vec![], Objects::default())?;
         let runs = [session.call(&tree, &[], 0)?, session.call(&tree, &[], 0)?];
@@ -81,27 +128,49 @@ impl Environment {
             objects.add(file.shared());
         }
         let snapshot = objects.keep(&tree.snapshot());
-        let exclusions = objects.keep(&json!([]));
-        let paths = tree.files().keys();
-        let context = paths.filter(|path| classify(path).is_some());
-        let context: BTreeSet<_> = context.map(|path| hash(path.as_bytes())).collect();
-        let context = objects.keep(&json!(context));
+        let context = objects.keep(&context);
+        let (exclusions, plan, origin) = match (&prepared, discovered) {
+            (Some(prepared), Some(found)) => {
+                for document in prepared.documents() {
+                    objects.add(document);
+                }
+                for file in prepared.packages.files().values() {
+                    objects.add(file.shared());
+                }
+                let origin = [json!(found.vcs), json!(found.source), json!(found.history)];
+                stack = found.stack;
+                (
+                    found.exclusions_digest.to_string(),
+                    prepared.record.digest(),
+                    origin,
+                )
+            }
+            _ => {
+                let [exclusions, plan] = [json!([]), json!(recipe)].map(|d| objects.keep(&d));
+                (
+                    exclusions,
+                    plan,
+                    ["plain", "fixture", "none"].map(Value::from),
+                )
+            }
+        };
+        let [vcs, source, history] = origin;
         let inventory = objects.record(
             &stamp,
             json!({"kind":"inventory","inventory_id":stamp.id("inventory"),
-                "snapshot_digest":snapshot,"vcs":"plain","source":"fixture","stack":stack,
-                "exclusions_digest":exclusions,"history":"none","context_index_digest":context}),
+                "snapshot_digest":snapshot,"vcs":vcs,"source":source,"stack":stack,
+                "exclusions_digest":exclusions,"history":history,"context_index_digest":context}),
             &[],
             &[&snapshot, &exclusions, &context],
         );
-        let plan = objects.keep(&json!(recipe));
+        let [resource, isolation] = place(prepared.is_some());
         let health = objects.keep(&json!({"format":"health-1","driver_digest":identity,
             "tree_digest":tree.digest(),"runs":[runs[0].digest,runs[1].digest]}));
         let environment = objects.record(
             &stamp,
             json!({"kind":"environment","environment_id":stamp.id("environment"),
                 "inventory_id":stamp.id("inventory"),"recipe_digest":plan,"image_digest":null,
-                "resource":"synthetic","isolation":"synthetic","health_digest":health}),
+                "resource":resource,"isolation":isolation,"health_digest":health}),
             &[&inventory],
             &[&plan, &health],
         );
@@ -113,6 +182,7 @@ impl Environment {
             recipe,
             identity,
             verifier,
+            prepared,
             objects,
             parents: [inventory, environment],
         })
@@ -167,7 +237,7 @@ impl Environment {
         }
         let markers = cases.iter().map(|case| case.canary.clone()).collect();
         if let Some(pin) = &self.verifier {
-            super::verification::Verification::read(pin, &self.identity)?.bind(&markers, &cases)?;
+            Verification::read(pin, &self.identity)?.bind(&markers, &cases)?;
         }
         let prompts = cases.iter().map(|case| ("prompt", case.prompt.as_bytes()));
         let files = self.tree.files().iter();
@@ -321,15 +391,74 @@ struct Index {
     driver_digest: Sha,
     #[serde(skip_serializing_if = "Option::is_none")]
     verifier: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prepared: Option<Prepared>,
     candidates: Vec<Value>,
     seed: u64,
     calls: Vec<Call>,
+}
+/// The record leads to every other document of the preparation.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Prepared {
+    record_digest: Sha,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packages: Option<BTreeMap<String, Stored>>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Stored {
     Regular { exec: bool, digest: Sha },
     Link { link: Sha },
+}
+
+impl Stored {
+    fn rows(files: &BTreeMap<String, File>) -> BTreeMap<String, Self> {
+        let row = |(path, file): (&String, &File)| {
+            let digest = Sha::try_from(file.digest().to_owned()).expect("file digest");
+            let row = if file.target().is_some() {
+                Self::Link { link: digest }
+            } else {
+                Self::Regular {
+                    exec: file.exec(),
+                    digest,
+                }
+            };
+            (path.clone(), row)
+        };
+        files.iter().map(row).collect()
+    }
+
+    fn tree(
+        rows: &BTreeMap<String, Self>,
+        object: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Tree> {
+        let mut files = BTreeMap::new();
+        for (path, stored) in rows {
+            let id = match stored {
+                Self::Regular { digest, .. } => digest,
+                Self::Link { link } => link,
+            };
+            let bytes = object(id).filter(|bytes| hash(bytes) == **id);
+            let bytes = bytes.ok_or_else(|| Refusal::Blob(id.to_string()))?;
+            let file = match stored {
+                Self::Regular { exec, .. } => File::new(*exec, &bytes),
+                Self::Link { .. } => {
+                    File::link(std::str::from_utf8(&bytes).map_err(|_| Refusal::Format("link"))?)
+                }
+            };
+            files.insert(path.clone(), file);
+        }
+        Tree::new(files)
+    }
+}
+
+fn place(prepared: bool) -> [&'static str; 2] {
+    if prepared {
+        ["other", "restricted"]
+    } else {
+        ["synthetic", "synthetic"]
+    }
 }
 
 fn suite_format(current: bool) -> &'static str {
@@ -351,25 +480,20 @@ impl Validated {
         if self.entries.is_empty() {
             return Err(Refusal::NoEligibleCase(self.rejected));
         }
-        let stored = |(path, file): (&String, &File)| {
-            let digest = Sha::try_from(file.digest().to_owned()).expect("file digest");
-            let row = if file.target().is_some() {
-                Stored::Link { link: digest }
-            } else {
-                Stored::Regular {
-                    exec: file.exec(),
-                    digest,
-                }
-            };
-            (path.clone(), row)
-        };
+        let prepared = env.prepared.as_ref().map(|prepared| Prepared {
+            record_digest: prepared.record.digest().try_into().expect("sha256"),
+            packages: prepared.archives().map(Stored::rows),
+        });
+        // A preparation always comes with a verifier.
+        let current = env.tree.has_links() || env.verifier.is_some();
         let index = env.objects.keep(&json!(Index {
-            format: suite_format(env.tree.has_links() || env.verifier.is_some()).into(),
+            format: suite_format(current).into(),
             verifier: env.verifier.clone(),
+            prepared,
             stamp: env.stamp.clone(),
             stack: env.stack.clone(),
             recipe: env.recipe.clone(),
-            files: env.tree.files().iter().map(stored).collect(),
+            files: Stored::rows(env.tree.files()),
             driver_digest: env.identity.clone(),
             candidates: self.candidates,
             seed: self.seed,
@@ -440,13 +564,28 @@ impl Suite {
         &self.env.objects
     }
 
+    /// The project and the private verifier document that a new driver has to
+    /// match. Never send either to a worker.
+    #[must_use]
+    pub fn verifier_inputs(&self) -> Option<(&Tree, &Value)> {
+        self.env.verifier.as_ref().map(|pin| (&self.env.tree, pin))
+    }
+    /// The approved inputs behind the verifier. They name tools by content and
+    /// give nobody permission to run them.
+    #[must_use]
+    pub fn preparation(&self) -> Option<&Preparation> {
+        self.env.prepared.as_deref()
+    }
+
     /// Build a suite again from stored objects. `digest` is trusted. The
     /// objects are not, and neither is any conclusion recorded in them.
     pub fn reopen(digest: &str, mut object: impl FnMut(&str) -> Option<Vec<u8>>) -> Result<Self> {
         let index = Index::find(digest, &mut object)?;
         let mut replay = Replay::load(&index.driver_digest, &index.calls, false, &mut object)?;
         replay.verifier = index.verifier.clone();
-        let suite = index.build(&mut object, &mut replay)?;
+        let tree = Stored::tree(&index.files, &mut object)?;
+        let prepared = index.preparation(&mut object)?;
+        let suite = index.build(tree, prepared, &mut object, &mut replay)?;
         if suite.digest != digest {
             return Err(Refusal::Mismatch);
         }
@@ -498,7 +637,9 @@ impl Suite {
             }
         }
         index.stamp = stamp;
-        let again = index.build(&mut object, driver);
+        // Share the files. A second copy of a large project is not needed.
+        let (tree, prepared) = (self.env.tree.clone(), self.env.prepared.clone());
+        let again = index.build(tree, prepared, &mut object, driver);
         let rejected = match &again {
             Ok(suite) => &suite.rejected,
             Err(Refusal::NoEligibleCase(rejected)) => rejected,
@@ -543,35 +684,47 @@ impl Index {
                 .files
                 .values()
                 .any(|row| matches!(row, Stored::Link { .. }));
-        if index.format != suite_format(current) {
+        // An older build can meet a verifier that it does not know. Name that
+        // version instead of reporting damage.
+        let outside = match &index.verifier {
+            Some(pin) => !verification::inline(pin)?,
+            None => false,
+        };
+        let packages = index.prepared.as_ref().and_then(|p| p.packages.as_ref());
+        if index.format != suite_format(current)
+            || outside
+            || packages.is_some_and(BTreeMap::is_empty)
+            || index.prepared.is_some() && !index.recipe.is_empty()
+        {
             return Err(Refusal::Format("suite"));
         }
         Ok(index)
     }
 
+    fn preparation(
+        &self,
+        object: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Option<Arc<Preparation>>> {
+        let Some(prepared) = &self.prepared else {
+            return Ok(None);
+        };
+        let packages = match &prepared.packages {
+            Some(rows) => Stored::tree(rows, object)?,
+            None => Tree::default(),
+        };
+        let loaded = Preparation::load(&prepared.record_digest, packages, object)?;
+        Ok(Some(Arc::new(loaded)))
+    }
+
     fn build(
         &self,
+        tree: Tree,
+        prepared: Option<Arc<Preparation>>,
         object: &mut impl FnMut(&str) -> Option<Vec<u8>>,
         driver: &mut dyn Driver,
     ) -> Result<Suite> {
-        let mut files = BTreeMap::new();
-        for (path, stored) in &self.files {
-            let id = match stored {
-                Stored::Regular { digest, .. } => digest,
-                Stored::Link { link } => link,
-            };
-            let bytes = object(id).filter(|bytes| hash(bytes) == **id);
-            let bytes = bytes.ok_or_else(|| Refusal::Blob(id.to_string()))?;
-            let file = match stored {
-                Stored::Regular { exec, .. } => File::new(*exec, &bytes),
-                Stored::Link { .. } => {
-                    File::link(std::str::from_utf8(&bytes).map_err(|_| Refusal::Format("link"))?)
-                }
-            };
-            files.insert(path.clone(), file);
-        }
         let (stack, recipe) = (self.stack.clone(), self.recipe.clone());
-        Environment::synthetic(self.stamp.clone(), Tree::new(files)?, stack, recipe, driver)?
+        Environment::pin(self.stamp.clone(), tree, stack, recipe, prepared, driver)?
             .import(json!(self.candidates).to_string().as_bytes(), object)?
             .validate(driver, self.seed)?
             .freeze()

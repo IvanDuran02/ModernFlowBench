@@ -4,7 +4,7 @@
 
 A comparison is only as good as its tasks. Before any agent runs, this library asks two questions. Can each grader tell a correct change from an incomplete or harmful one? Does every task work in every arm? Tasks that fail either question stay out, with a visible reason.
 
-This is a library for trusted Rust callers and synthetic projects. `bench suite build`, `bench suite validate`, `bench suite freeze` and `bench plan` still return `2 unsupported`. The planner runs nothing itself. A trusted driver builds the project and reports what it saw. The default tests use an in-process driver. The optional [lab](#reproduce) repeats their decisions with GCC in a sandbox.
+This is a library for trusted Rust callers. It takes a synthetic project, or a [discovered and prepared one](#use-a-prepared-project). `bench suite build`, `bench suite validate`, `bench suite freeze` and `bench plan` still return `2 unsupported`. The planner runs nothing itself. A trusted driver builds the project and reports what it saw. The default tests use an in-process driver. The optional [lab](#reproduce) repeats their decisions with GCC in a sandbox.
 
 ## From project to locked plan
 
@@ -12,7 +12,7 @@ Each step consumes the proof from the one before it. Skipping a step does not co
 
 | Step | What has to hold |
 | --- | --- |
-| `Environment` | The unchanged synthetic project builds twice. |
+| `Environment` | The unchanged project builds twice. A prepared one first has to match its discovery, its packages and its verifier. |
 | `Cases` | Every imported byte, identifier and path is valid. No prompt, project file or file name contains a grader marker. |
 | `Validated` | Every scripted edit ran twice with one driver and one seed. |
 | `Suite` | At least one case is eligible. Rejected cases stay listed. |
@@ -86,6 +86,22 @@ A case that cannot prove itself is quarantined with one of these reasons.
 The [filename rules](../crates/bench-core/src/context.rs) shared with discovery report files that an agent might load. Each of them needs an owner before a plan can exist. Files that belong to a blocked component are left out of every arm. A replaced or unknown component cannot own project files, so that no arm loses them without a visible reason. Declare project settings as `blocked_host`, and as `material` if they could change results. Known agent files cannot count as documentation. Files that can start programs, such as `.mcp.json`, `.vscode/mcp.json` or hook settings, cannot count as documentation, instructions, skills or memory. Instructions, skills and memory in state `available` must be nothing but text. Agents also read [settings from Markdown](../crates/bench-core/src/suite/markdown.rs), such as hooks or another model in the front matter, and run commands written as `` !`command` ``. The planner refuses these commands, a fence of three backticks immediately followed by `!` anywhere in the text, invalid UTF-8 and NUL. Front matter has to be a plain list of known fields between two lines that are exactly `---`. Other openings or ends, such as `---json`, `+++` or `...`, and control characters or unusual line separators in it are refused, because other programs could read them differently. Spaces, empty lines, byte order marks and control characters before it change nothing. Home files have stricter rules, because the benchmark writes them itself. Each must be a Markdown file (`.md` or `.mdc`) in UTF-8 without the executable bit, inside the folder of a known agent such as `.codex` or `.claude`. Its place has to match the kind of the component. Skills are in `skills/<name>/`, memory is below a folder named `memory` or `memories`, and everything else counts as instructions. Known credential files and private keys are refused. These rules apply to every listed file, even if no selected arm uses it. Declare a skill that needs scripts, or a customization in another place, as `blocked_host` for now.
 
 **If a material part is blocked,** a plan with `current` is refused. Setting `portable` accepts an arm without the listed parts. That arm is named `portable_current` and recorded as an ablation, so no report can present it as the full setup. A material part in state `unknown`, or an unknown part of the requested agent, does not stop a plan. It appears in `matched_blockers`, and a later report must not call the arms matched while that list has entries.
+
+## Use a prepared project
+
+`Environment::prepared` takes the project, the verifier and what [preparation](prepare.md#hand-the-result-to-a-suite) left behind. It compares every part before the first build, and again each time a suite or plan is reopened:
+
+- The project is the one in the record and in the inventory, with the same context files.
+- The manifest names the inventory, and the inventory names the exclusions.
+- The archives are exactly those that `Cargo.lock` lists. There is one lockfile, and no archive is missing, extra, changed, executable or a link.
+- The verifier names the digest of this record.
+
+The suite keeps all of it, including the archives, so it reopens without the project folder or the package cache. Its records give the real origin of the project instead of `fixture`, `resource` is `other` and `isolation` is `restricted`, because the sandbox can read the `/usr` of the host. The exact limits are in the record. `Suite::preparation` and `Locked::preparation` return the parts. **They do not permit a build.** Someone still has to approve the record and supply the installed tools.
+
+Two things do not work yet:
+
+- **Python APIs.** `verifier-2` only knows Rust builds, so a suite would promise grades that never looked at the service. It is refused.
+- **A tool update.** The record pins every tool by content. After an update, the project needs a new preparation, a new verifier and a new suite. Saved suites, grades and reports stay readable, but `recheck` and regrading refuse the new verifier. [Issue 125](https://github.com/IvanDuran02/ModernFlowBench/issues/125) tracks this.
 
 ## Keep linked names together
 
@@ -175,6 +191,8 @@ The paths of a trial work in this process only, and only while the trial exists.
 | `Leak` | Remove the grader marker from the named file, prompt or model identifier. Check whether other grader contents were copied with it. |
 | `Unhealthy` | Repair the project, recipe or driver until the unchanged project builds twice. |
 | `Driver` | Use the driver that checked the environment, or `recheck` with the new one. Do not update the driver or its toolchain while a suite or plan is built. |
+| `Prepared` | Follow the text. It names the part of the [preparation](#use-a-prepared-project) that is wrong or missing. |
+| `Verifier` | This build does not know the named verifier version. Use the build that wrote the suite, or a newer one. The suite is not damaged. |
 | `NoEligibleCase` | Fix the listed cases. |
 | `Component` | Fix the named component. See the next table. |
 | `Unreviewed` | Add the file to a component of the right kind. |
@@ -221,9 +239,9 @@ The folder that `Leftovers` names can hold files that are still needed. Do not d
 
 **All fields are private.** None may appear in a report, telemetry or publication. A worker may see its prompt and the files of its own arm, nothing else. Changing a field in a fixed format requires a new format name.
 
-`locked-plan-2` is fixed. The private [subscription formats](#subscription-plans) `locked-plan-3` and `plan-policy-2` stay open for corrections until the OpenCode integration in M3.4c merges. Readers still check earlier plans under their original rules and digests. See also the [trial format](trials.md#private-formats).
+`locked-plan-2` is fixed. `frozen-suite-2`, `prepared-environment-1` and `http-sqlite-1` are fixed since `frozen-suite-2` can hold a prepared environment. The private [subscription formats](#subscription-plans) `locked-plan-3` and `plan-policy-2` stay open for corrections until the OpenCode integration in M3.4c merges. Readers still check earlier plans under their original rules and digests. See also the [trial format](trials.md#private-formats).
 
-Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1. Digests are lowercase SHA-256 over those bytes. For a tree without links the digest covers a map from the SHA-256 of each path to `<0 or 1 for executable> <SHA-256 of contents>`. With links the digest covers the `tree-2` object. The snapshot, exclusions and context index of the frozen inventory use the [formats of discovery](preflight.md). The frozen recipe digest covers the `recipe` map below.
+Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1. Digests are lowercase SHA-256 over those bytes. For a tree without links the digest covers a map from the SHA-256 of each path to `<0 or 1 for executable> <SHA-256 of contents>`. With links the digest covers the `tree-2` object. The snapshot, exclusions and context index of the frozen inventory use the [formats of discovery](preflight.md). The frozen recipe digest covers the `recipe` map below, or the [prepared record](prepare.md#private-prepared-environment-1).
 
 | Format | Field | Meaning and units |
 | --- | --- | --- |
@@ -243,6 +261,8 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 | | `calls[]` | Every driver call in order. `request_digest` covers the tree digest, the questions and the seed. `seen_digest` names the observation. |
 | `frozen-suite-2` | `files` | Same fields as revision 1. A linked path holds `{"link":"<sha256>"}` instead of `exec` and `digest`. The separate object is the exact UTF-8 target text. |
 | | `verifier` | Optional private [verifier-2](grading.md#private-evidence) with digest `driver_digest`. Revision 2 requires a link, a verifier pin or both. |
+| | `prepared.record_digest` | Optional. SHA-256 of the prepared record, whose bytes are an object of the suite. It leads to the manifest, the inventory, the exclusions and any [service document](prepare.md#private-http-sqlite-1), which are stored the same way. Requires `verifier` and an empty `recipe`. |
+| | `prepared.packages` | One row per registry archive, `{"exec":false,"digest":"<sha256>"}` under its file name. 1 to 1,024 rows, or no field. The contents are objects of the suite. |
 | `workflow-1` | `workflow` | How agents work together. Always `solo`, which is one agent. |
 | `profile-1` | `arm_id`, `source_digest`, `home_digest` | The files that one arm starts with. |
 | | `components` | `disposition`, `reason`, `material` and `kind` per component. |
@@ -252,7 +272,7 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 | | `driver_digest`, `seed` | How the preflight ran. The seed is the one of the suite. |
 | `plan-policy-1` | `config` | Effective settings. `timeout_seconds` is in seconds, `max_spend_usd_micros` in millionths of a US dollar. |
 | | `approvals`, `holdout`, `max_retries` | Always `[]`, `null` and 0. |
-| | `order`, `seed`, `timeout`, `resource` | `order-1` and its seed, the same deadline for every arm, and `synthetic`. |
+| | `order`, `seed`, `timeout`, `resource` | `order-1` and its seed, the same deadline for every arm, and `synthetic`, or `other` for a prepared project. |
 | | `portable`, `matched_blockers` | Whether missing parts were accepted, and what prevents a matched claim. |
 | | `index_digest` | The locked plan index, including its capture policy when present. |
 | `locked-plan-1`, `locked-plan-2` | `suite_digest`, `components`, `calls` | The suite, the complete component list and every driver call of the preflight. |
@@ -282,11 +302,12 @@ A subscription needs a new proposal and confirmation. Every field below is priva
 
 Proposals without a subscription use `locked-plan-2`. Its first list reserved only `.cache`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.venv`, `__pycache__` and the five names in the first row [above](#reserve-build-folders). The reader rebuilds that list or the expanded one and checks the entire digest. A `locked-plan-1` index keeps the original whole-tree capture rules. It has no reserved folders. Reopen old plans, trials and grades under their original digests. Making a new proposal for the same project requires a fresh confirmation.
 
-A revision 1 reader can open plain suites without a verifier pin. Use a reader that understands both revisions for linked plans and the prepared project verifier. There is no conversion of older records. Unknown revisions, a link in revision 1 and a revision 2 suite without a link or verifier pin are refused.
+A revision 1 reader can open plain suites without a verifier pin. Use a reader that understands both revisions for linked plans and the prepared project verifier. A build from before the `prepared` field refuses such a suite as an unknown field. There is no conversion of older records. Unknown revisions, a link in revision 1 and a revision 2 suite without a link or verifier pin are refused.
 
 ## Limits
 
 - **Project size.** At most 20,000 files and links, 16 MiB per file and 96 MiB together. Each link counts once with its own target bytes. The limits apply to the original project, each arm, the edits applied to them and the complete tree used for grading. Leave room for additions. If a project exceeds a limit, choose a smaller self-contained root and repeat discovery with `--working-tree`, or select a smaller complete revision.
+- **Archives.** At most 96 MiB of registry archives with 16 MiB each, counted apart from the project. The plan store and the grade journal of each run keep their own copy.
 - **Other limits.** 1,000 cases with 4 MiB per file and 64 MiB of case inputs together, 1,000 checks per case, 1,000 stack identifiers and 32 MiB per document. 250,000 values in each imported document, because small values need far more memory than text. 32 MiB of different observations per suite and per plan. 50,000 cells, counted before exclusions.
 - **Directory links.** [Issue 32](https://github.com/IvanDuran02/ModernFlowBench/issues/32) tracks internal folder aliases. A directory could expose many files under unreviewed names, so use individual file links for now.
 - **Declarations.** Only project files are compared with the component list, and only by name. Forgotten documentation that is not named like a README, a missing global skill or a wrong `material` flag goes unnoticed.
@@ -303,6 +324,14 @@ Trees stay in memory. The planner repeats work for each case and each profile. T
 On one Linux machine with 4 KiB pages, we added distinct, evenly sized files to the five-case Parcel fixture. The release probe locked three arms, reopened the plan from memory and ran one scripted trial in Bubblewrap. The worker used the last KiB of the 96 MiB allowance. The complete result had exactly 20,000 entries. Lock took 1.02 s, reopen 1.04 s and the trial 0.70 s. The coordinator peaked at about 300 MiB of resident memory (306,712 KiB). The project used 156 MiB in `/work`. Rounding up the inputs and allowing for directory entries reserved 176 MiB of the fixture's 256 MiB trial budget, leaving 80 MiB for the worker.
 
 For comparison, we also tested two other project limits with a worker that made no edit and the same 1 KiB of headroom. At 10,000 files and 64 MiB the plan took 0.46 s to reopen and the coordinator peaked at 201 MiB. At 20,000 files and 128 MiB it took 1.11 s with a peak of 391 MiB. We chose 96 MiB to leave room for the worker and other coordinators. These measurements use short paths, five cases and one machine. Many tiny files, long paths or more cases can cost more.
+
+A later probe of the same kind measured prepared suites with 19,990 files and 1,024 archives. The archives add their own size once, so the planner loads them with the suite:
+
+| Project and archives | Lock | Reopen a plan | Recheck | Reopen one grade | Stored objects |
+| --- | --- | --- | --- | --- | --- |
+| 1 and 0 MiB | 0.57 s | 0.72 s, 47 MiB peak | 0.6 s, 63 MiB | 0.7 s, 93 MiB | 5 MiB |
+| 96 and 0 MiB | 0.86 s | 1.21 s, 141 MiB | 0.7 s, 158 MiB | 0.8 s, 188 MiB | 100 MiB |
+| 96 and 96 MiB | 0.84 s | 1.11 s, 239 MiB | 0.7 s, 257 MiB | 0.9 s, 287 MiB | 196 MiB |
 
 ## Reproduce
 

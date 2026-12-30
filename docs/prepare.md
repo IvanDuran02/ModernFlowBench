@@ -2,7 +2,7 @@
 
 [Controller](../crates/bench-cli/src/prepare/mod.rs) · [Record](../crates/bench-core/src/suite/prepared/mod.rs) · [Schema](../crates/bench-core/src/suite/prepared/schema.json) · [Example](../crates/bench-core/src/suite/prepared/example.json) · [Independent check](../scripts/check-prepared.py)
 
-The preparation library builds a Rust library, Rust program or [Python API with SQLite](#python-api-with-sqlite) twice in separate sandboxes. The examples use synthetic projects only. No model or harness participates. The [`bench prepare` command](commands.md#prepare-a-discovered-project) does the steps below for projects without registry packages. The [suite integration](suite.md) is still open.
+The preparation library builds a Rust library, Rust program or [Python API with SQLite](#python-api-with-sqlite) twice in separate sandboxes. The examples use synthetic projects only. No model or harness participates. The [`bench prepare` command](commands.md#prepare-a-discovered-project) does the steps below for projects without registry packages. A Rust result can go [into a suite](#hand-the-result-to-a-suite), but no command does that yet.
 
 ## Start with discovery
 
@@ -20,13 +20,22 @@ The [metadata reader](../crates/bench-cli/src/prepare/detect.py) uses isolated s
 ## Review a Rust build
 
 1. Reserve one dedicated Linux runner with the [sandbox prerequisites](trials.md#requirements), system Python, GCC as the system C compiler and an installed x86-64 Rust toolchain. Locate its trusted absolute sysroot outside the project. The host queries the compiler in `/` with an empty environment to locate support files. Tool discovery never invokes rustup or searches user package caches.
-2. For a crate named `units`, `rust::library(root, "units")` takes the sysroot and returns an editable recipe and the installation. Edit the working directory, argument list and expected output together. On a system where `cc` resolves to `/usr/bin/gcc`, the default runs `/tools/bin/cargo build --frozen --lib --config profile.dev.incremental=false --config 'target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc"' --jobs 1 --target-dir /tmp/out`. Supply the manifest bytes, [tree](suite.md#private-formats), lockfile paths, recipe and installation to `Proposal::new`. Only use synthetic inputs that you control. The caller is responsible for matching the tree to the manifest at this stage.
+2. For a crate named `units`, `rust::library(root, "units")` takes the sysroot and returns an editable recipe and the installation. Edit the working directory, argument list and expected output together. On a system where `cc` resolves to `/usr/bin/gcc`, the default runs `/tools/bin/cargo build --frozen --lib --config profile.dev.incremental=false --config 'target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc"' --jobs 1 --target-dir /tmp/out`. Supply the manifest bytes, [tree](suite.md#private-formats), lockfile paths, recipe and installation to `Proposal::new`. Only use synthetic inputs that you control. The caller is responsible for matching the tree to the manifest at this stage. A suite checks it later.
 3. For registry dependencies, attach the verified archives below. Show the entire `Proposal::review()` privately. Confirm its digest only after checking the inputs, tools, unpinned files, arguments and limits. Give `Proposal::build` that confirmation, a private [suite store](suite.md#reopen-and-recheck) outside the project, and the available [capacity](supervisor.md#from-approval-to-release). A changed recipe needs a fresh confirmation. A decoded record carries no permission.
 4. Each build receives a fresh read-only copy in `/work`, read-only tools, a private network namespace with only loopback and an empty `/tmp` for home and scratch. The host passes the argument list over standard input to a fixed helper inside Bubblewrap. The helper starts the program directly with no input and discards its output. Only a bounded file digest or a failure signal comes back. The two SHA-256 digests must match. A reproducible artifact alone gives no evidence of correctness. The project controls its contents.
 
 The service checks CPU, memory, swap and task limits before starting Bubblewrap. Outside the sandbox it checks the control group's `pids.events` for denied tasks after the build. The helper can report full scratch space only if it survives to inspect the filesystem and finds no free blocks or inodes at exit. It can miss a transient shortage if the program frees space before exiting. A nonzero exit alone cannot establish that a task should be excluded.
 
 By default the user service manager stops the whole group after 30 seconds. The client gives up five seconds after the configured timeout. Use `Proposal::with_limits` before attaching packages. The caller holds the slot through teardown and must account separately for staging the source and package copies in the store. This path does not reserve a shared pool or enforce a separate inode quota.
+
+## Hand the result to a suite
+
+`prepare::preparation(record, service, packages, &snapshot)` collects what a suite keeps: the record, the service document, the archives and the exact manifest, inventory and exclusions of the discovery. Take the first three from the `Prepared` result, or read the stored parts again after a restart. `preflight::Inventory::recapture` supplies the snapshot. The function reads the service against the project again. Then:
+
+1. [Review a verifier](grading.md#prepared-project-verifier) for the same record.
+2. Give the project, the parts and the verifier to `Environment::prepared`. It [compares all of them](suite.md#use-a-prepared-project) before the first build.
+
+Nothing in this step approves or runs a build. A suite for a Python API is refused for now.
 
 ## Python API with SQLite
 
@@ -106,7 +115,7 @@ On Arch Linux the API lab built the same bytecode twice. A [separate start](../c
 
 ## Private prepared-environment-1
 
-Both `prepared-environment-1` and `http-sqlite-1` remain open until `frozen-suite-2` merges. The default examples keep their exact bytes and digests. Earlier readers refuse edited limits. The driver digest tracks changes to the actual launcher.
+Both `prepared-environment-1` and `http-sqlite-1` are fixed since [suites](suite.md#private-formats) can hold them. A changed field needs a new format name. The default examples keep their exact bytes and digests. Earlier readers refuse edited limits. The driver digest tracks changes to the actual launcher.
 
 All fields and file names are private. Keep them out of reports. Use the [suite encoding](suite.md#private-formats) and its path rules. `Record::read` requires canonical bytes and a trusted SHA-256. It rejects duplicates, extra or missing fields, other versions and documents over 1 MiB. This is a new sidecar. Earlier suites and plans have none and keep their original digests. No migration runs.
 

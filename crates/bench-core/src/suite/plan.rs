@@ -530,9 +530,10 @@ impl Suite {
             "plan-policy-1"
         };
         let max_retries = route.map_or(0, |r| r.max_retries);
+        let [resource, isolation] = self.env.place();
         let mut policy = json!({"format":policy_format,"approvals":[],"config":config,
             "portable":request.portable,"order":"order-1","seed":request.seed,
-            "timeout":"equal_deadline","holdout":null,"max_retries":max_retries,"resource":"synthetic",
+            "timeout":"equal_deadline","holdout":null,"max_retries":max_retries,"resource":resource,
             "matched_blockers":request.expected.unknown(components.unknown()),
             "index_digest":objects.keep(&json!(index))});
         if let Some(route) = route {
@@ -563,7 +564,7 @@ impl Suite {
             records.push(
                 json!({"arm_id":arm.id,"profile":profile,"treatment":treatment,
                 "expected":request.expected,"profile_digest":digest,"workflow_digest":workflow,
-                "isolation":"synthetic"}),
+                "isolation":isolation}),
             );
             profiles.push(document);
             inputs.push(digest);

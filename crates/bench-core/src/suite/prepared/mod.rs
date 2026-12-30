@@ -1,6 +1,10 @@
 //! Private inputs of a prepared environment. This document describes the
 //! approved build. It cannot authorize a launch or name a host installation.
-use super::{Refusal, Result, Sha, Tree, hash, strict, tree::valid_path};
+pub mod lock;
+mod preparation;
+
+use super::{File, Refusal, Result, Sha, Tree, hash, strict, tree::valid_path};
+pub use preparation::Preparation;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;

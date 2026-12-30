@@ -3,10 +3,10 @@
 //! results on its own.
 use modernflowbench_core::inventory::digest;
 use modernflowbench_core::suite::{
-    CallOutcome, CellRecord, Driver, End, Grader, Locked, Measure, Missing, Objects, Observation,
-    ObservedControls, Profile, Proof, ProviderCall, ProviderLimit, ProviderReport, Query, Quota,
-    Report, Request, Result, Run, Stamp, Tree,
-    fixture::{Fixture, Parcel, request, setup, subscription_request},
+    CallOutcome, CellRecord, Draft, Driver, End, Grader, Locked, Measure, Missing, Objects,
+    Observation, ObservedControls, Profile, Proof, ProviderCall, ProviderLimit, ProviderReport,
+    Query, Quota, Report, Request, Result, Run, Stamp, Tree,
+    fixture::{Fixture, Parcel, Prepared, request, setup, subscription_request},
     prepared::LIMITS,
     verification::{Probe, RustTests, Verification},
 };
@@ -19,7 +19,10 @@ fn texts(objects: &Objects) -> BTreeMap<&str, &str> {
 }
 
 fn lock(fixture: &Fixture, request: Request) -> Result<(Locked, Value)> {
-    let draft = fixture.propose(request, &mut Parcel)?;
+    confirm(fixture.propose(request, &mut Parcel)?)
+}
+
+fn confirm(draft: Draft) -> Result<(Locked, Value)> {
     let (digest, review) = (draft.digest().to_owned(), draft.review().clone());
     let objects = draft.lock(&digest)?.objects();
     // Reopening has to work from the digest and these objects alone.
@@ -219,6 +222,7 @@ fn main() -> Result<()> {
     linked.0["links"] = json!({"CLAUDE.md":"./AGENTS.md"});
     linked.component("project_rules")["paths"] = json!(["AGENTS.md", "CLAUDE.md"]);
     let (_, linked) = lock(&linked, request())?;
+    let (_, prepared) = confirm(Prepared::load().propose(request())?)?;
     let verifier = Verification::new(
         "a".repeat(64).try_into()?,
         "b".repeat(64).try_into()?,
@@ -235,7 +239,7 @@ fn main() -> Result<()> {
     let subscription_run = subscribed(&subscription_plan)?;
     println!(
         "{}",
-        json!({"portable":portable,"full":full,"run":run,"linked":linked,"subscription":subscription,
+        json!({"portable":portable,"full":full,"run":run,"linked":linked,"prepared":prepared,"subscription":subscription,
             "subscription_run":subscription_run,"pinned":explained,"verifier":verifier,"verifier_digest":verifier.digest()})
     );
     Ok(())

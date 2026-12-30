@@ -247,6 +247,7 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 | Format | Field | Meaning and units |
 | --- | --- | --- |
 | `observation-1` | `seen` | What the driver saw. `{"answers":[[check_id,text],…]}` with `null` for a missing answer, `"broken"` if the project did not build or `"lost"` if the driver failed. Equal observations share one document. |
+| `observation-2` | `seen` | Why there are no answers. Only in the evidence of a [grade](grading.md#say-why-there-are-no-answers), never in a suite or plan. `{"unresolved":name}` if the project did not build and Cargo could not get the package `name`, 1 to 64 ASCII letters, digits, hyphens and underscores, starting with a letter. It decides like `"broken"`. `"unlinked"` if the project built but the verifier cannot run a separate program with the result. It decides like `"lost"`. A reader refuses these two in `observation-1` and all others here. |
 | `health-1` | `driver_digest`, `tree_digest` | Which driver built which files. |
 | | `runs` | Digests of two observations without questions. |
 | `control-evidence-1` | `candidate_id`, `control_id`, `seed`, `driver_digest`, `tree_digest` | Which edit ran, and how. |

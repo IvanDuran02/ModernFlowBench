@@ -1,6 +1,6 @@
 //! Grading on a dedicated Linux host with the tools of an approved build.
 use crate::{
-    prepare::{Error, Installation, Result, Tools, linux},
+    prepare::{Error, Installation, Result, Tools, linux, rust},
     suite::Store,
     supervisor::{Capacity, Limits},
 };
@@ -37,14 +37,15 @@ pub fn review(
     question_timeout_seconds: u64,
 ) -> Result<Verification> {
     Record::read(&prepared.bytes(), &prepared.digest()).map_err(Error::Invalid)?;
-    if prepared.recipe.packages_digest.is_some() || prepared.recipe.services_digest.is_some() {
-        return Err(Error::Unsupported("standalone builds only"));
+    if !rust::proposed(prepared) {
+        return Err(Error::Unsupported(
+            "this version grades only Rust recipes as bench prepare creates them, without packages or services. Issue #153 is the place for more",
+        ));
     }
     if (!matches!(probe, Probe::Executable) || regression.is_some())
-        && (prepared.recipe.argv[0] != "/tools/bin/cargo"
-            || !prepared.tools.contains_key("/tools/bin/rustc"))
+        && !prepared.tools.contains_key("/tools/bin/rustc")
     {
-        return Err(Error::Unsupported("prepared Cargo project required"));
+        return Err(Error::Unsupported("a preparation without rustc"));
     }
     let script = digest(&json!([
         linux::identity(),
@@ -223,6 +224,8 @@ fn collect(
     let job = json!({"recipe":recipe,"probe":pin.probe,"inputs":inputs});
     let answers = match run(tree, job)? {
         Response::Broken => return Some(Observation::Broken),
+        Response::Unresolved(name) => return Some(Observation::Unresolved(name)),
+        Response::Unlinked => return Some(Observation::Unlinked),
         Response::Answers(rows) if rows.len() == inputs.len() => rows,
         _ => return None,
     };
@@ -295,6 +298,8 @@ enum Response {
     ManifestSyntax,
     TestTarget,
     Broken,
+    Unresolved(String),
+    Unlinked,
     Answers(Vec<Option<String>>),
     Tests(bool),
 }

@@ -15,20 +15,24 @@ pub(super) enum Told {
         /// Millionths of a dollar that count towards the allowance.
         units: Option<u64>,
     },
-    /// Paid by something else, complete or not, in millionths of a dollar.
-    Outside(u64),
+    /// Paid by something else, complete or not, in millionths of a dollar. The
+    /// field with this name says so.
+    Outside(u64, &'static str),
     /// Without its proper end, so something is missing.
     CutOff,
     /// The provider says that it failed on the way.
     Failed,
-    /// Complete, but it does not say who paid.
-    NoBill,
-    /// Complete, but not in a form that is known here.
-    Unreadable,
+    /// Complete, but it does not say who paid. This field is missing or has an
+    /// unknown form.
+    NoBill(&'static str),
+    /// Complete, but this field is missing or has an unknown form.
+    Unreadable(&'static str),
     /// It contains the key.
     Key,
 }
 
+const SOURCE: &str = "usage.opencode.billing_source";
+const COST: &str = "usage.cost";
 /// The provider's client reads thoughts under each of these names.
 const TEXTS: [&str; 5] = [
     "content",
@@ -44,13 +48,6 @@ const FAILED: [&str; 4] = [
     "aborted",
 ];
 
-/// Whether a part of the reply itself has come. In doubt it has not.
-pub(super) fn has_begun(bytes: &[u8]) -> bool {
-    let mut joined = Joined::default();
-    let text = String::from_utf8_lossy(bytes);
-    pieces(&text).any(|piece| joined.add(&piece).is_ok() && joined.begun())
-}
-
 pub(super) fn read(bytes: &[u8], key: &Key) -> Told {
     let text = String::from_utf8_lossy(bytes);
     let mut joined = Joined::default();
@@ -59,25 +56,33 @@ pub(super) fn read(bytes: &[u8], key: &Key) -> Told {
         // Go on, because a later piece can say who paid.
         bad.extend(joined.add(&piece).err());
     }
-    let bill = joined.bill();
-    if let Some(Bill::Outside(cost)) = bill {
-        return Told::Outside(cost);
-    }
+    let units = match joined.bill() {
+        Ok(Bill::Outside(cost, field)) => return Told::Outside(cost, field),
+        Ok(Bill::Included(units)) => Ok(units),
+        Err(field) => Err(field),
+    };
     if bad.contains(&Told::Failed) {
         return Told::Failed;
     }
-    if !joined.done {
+    if !joined.done && (joined.end.is_none() || units.is_err()) {
         return Told::CutOff;
     }
     // It would come in the same form again, so never call it cut off.
-    if !bad.is_empty() || matches!(text, Cow::Owned(_)) {
-        return Told::Unreadable;
+    if matches!(text, Cow::Owned(_)) {
+        bad.push(Told::Unreadable("UTF-8"));
+    }
+    if !joined.done {
+        bad.push(Told::Unreadable("[DONE]"));
+    }
+    if let Some(first) = bad.into_iter().next() {
+        return first;
     }
     let Some(end) = joined.end.take() else {
-        return Told::CutOff;
+        return Told::Unreadable("finish_reason");
     };
-    let Some(Bill::Included(units)) = bill else {
-        return Told::NoBill;
+    let units = match units {
+        Ok(units) => units,
+        Err(field) => return Told::NoBill(field),
     };
     if joined.has(key) {
         return Told::Key;
@@ -109,7 +114,7 @@ fn pieces(text: &str) -> impl Iterator<Item = String> {
 
 enum Bill {
     Included(Option<u64>),
-    Outside(u64),
+    Outside(u64, &'static str),
 }
 
 #[derive(Default)]
@@ -136,7 +141,7 @@ impl Joined {
             self.done = true;
             return Ok(());
         }
-        let mut piece: Value = serde_json::from_str(piece).map_err(|_| Told::Unreadable)?;
+        let mut piece: Value = serde_json::from_str(piece).map_err(|_| Told::Unreadable("data"))?;
         if !piece["usage"].is_null() {
             self.usage.push(piece["usage"].take());
         }
@@ -151,13 +156,13 @@ impl Joined {
             Value::Array(list) => match &list[..] {
                 [] => return Ok(()),
                 [only] => only,
-                _ => return Err(Told::Unreadable),
+                _ => return Err(Told::Unreadable("choices")),
             },
-            _ => return Err(Told::Unreadable),
+            _ => return Err(Told::Unreadable("choices")),
         };
         let delta = &choice["delta"];
         for name in TEXTS {
-            let more = text(&delta[name])?;
+            let more = text(&delta[name], name)?;
             if !more.is_empty() {
                 *self.texts.entry(name).or_default() += more;
             }
@@ -169,14 +174,14 @@ impl Joined {
                     self.call(part)?;
                 }
             }
-            _ => return Err(Told::Unreadable),
+            _ => return Err(Told::Unreadable("tool_calls")),
         }
-        let end = text(&choice["finish_reason"])?;
+        let end = text(&choice["finish_reason"], "finish_reason")?;
         if FAILED.contains(&end) {
             return Err(Told::Failed);
         }
         if !end.is_empty() && self.end.replace(end.into()).is_some_and(|old| old != end) {
-            return Err(Told::Unreadable);
+            return Err(Told::Unreadable("finish_reason"));
         }
         Ok(())
     }
@@ -185,13 +190,10 @@ impl Joined {
     /// use one index for all calls, and then a new ID begins a new call.
     fn call(&mut self, part: &Value) -> Result<(), Told> {
         let index = part["index"].as_u64();
-        let [id, name, arguments] = [
-            &part["id"],
-            &part["function"]["name"],
-            &part["function"]["arguments"],
-        ]
-        .map(text);
-        let (id, name, arguments) = (id?, name?, arguments?);
+        let function = &part["function"];
+        let id = text(&part["id"], "tool_calls.id")?;
+        let name = text(&function["name"], "tool_calls.function.name")?;
+        let arguments = text(&function["arguments"], "tool_calls.function.arguments")?;
         let ours = |call: &Call| {
             (index.is_none() || call.index == index)
                 && (id.is_empty() || call.id.is_empty() || call.id == id)
@@ -214,28 +216,26 @@ impl Joined {
         Ok(())
     }
 
-    fn begun(&self) -> bool {
-        !self.texts.is_empty() || !self.calls.is_empty()
-    }
-
-    /// One sign that something else paid is enough.
-    fn bill(&self) -> Option<Bill> {
+    /// One sign that something else paid is enough. Without any bill, the name
+    /// of what is missing.
+    fn bill(&self) -> Result<Bill, &'static str> {
         let millionths = |dollars: &Value| {
             let dollars = dollars.as_f64().filter(|d| *d >= 0.0)?;
             // At least one, unless it is exactly nothing.
             Some(((dollars * 1e6).round() as u64).max(u64::from(dollars > 0.0)))
         };
-        let mut bill = None;
+        let mut bill = Err("usage");
         for usage in &self.usage {
             let told = &usage["opencode"];
             let cost = millionths(&usage["cost"]);
             match (told["billing_source"].as_str(), cost) {
-                (_, Some(cost @ 1..)) => return Some(Bill::Outside(cost)),
+                (_, Some(cost @ 1..)) => return Ok(Bill::Outside(cost, COST)),
                 (Some("go" | "go-plus"), Some(0)) => {
-                    bill = Some(Bill::Included(millionths(&told["allowance"])));
+                    bill = Ok(Bill::Included(millionths(&told["allowance"])));
                 }
-                (None | Some("go" | "go-plus"), _) => {}
-                (Some(_), _) => return Some(Bill::Outside(0)),
+                (Some("go" | "go-plus"), None) => bill = bill.or(Err(COST)),
+                (None, _) => bill = bill.or(Err(SOURCE)),
+                (Some(_), _) => return Ok(Bill::Outside(0, SOURCE)),
             }
         }
         bill
@@ -277,10 +277,10 @@ impl Joined {
 }
 
 /// A text or nothing.
-fn text(value: &Value) -> Result<&str, Told> {
+fn text<'a>(value: &'a Value, field: &'static str) -> Result<&'a str, Told> {
     match value {
         Value::Null => Ok(""),
         Value::String(text) => Ok(text),
-        _ => Err(Told::Unreadable),
+        _ => Err(Told::Unreadable(field)),
     }
 }

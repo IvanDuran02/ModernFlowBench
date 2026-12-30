@@ -1,7 +1,4 @@
-use super::{
-    Key,
-    alive::{Alive, EVERY, answers},
-};
+use super::Key;
 use crate::{
     broker::{Id, Left},
     prepare::{Error, Installation, Tools},
@@ -31,8 +28,9 @@ pub const MAX_REPLY: usize = 512 << 10;
 /// A streamed reply repeats several hundred bytes around every few letters.
 pub const MAX_STREAM: usize = 64 << 20;
 const CONNECT: Duration = Duration::from_secs(15);
-/// Whoever says how much time is left may count in whole milliseconds.
-const ROUNDING: Duration = Duration::from_millis(5);
+/// curl stops connecting this long before the deadline, because the request
+/// leaves only a moment after that.
+const EARLY: Duration = Duration::from_millis(20);
 /// Linux never splits a write of this size to a pipe.
 const ONE_PIECE: usize = 4096;
 /// The start of the line that curl writes at the end.
@@ -58,14 +56,6 @@ pub enum Sent {
     },
     /// Proof that no part of the request left this computer.
     Unsent(Reason),
-    /// Nobody waits any more for the reply. The provider has the whole request,
-    /// and there is proof that the connection was alive after the deadline.
-    /// Never send it again.
-    ///
-    /// These are the bytes that have come so far. If they hold no part of the
-    /// reply itself, only the provider's front server has answered, which does
-    /// not say whether a model was working.
-    Late(Vec<u8>),
     /// The provider may have worked on it. Never send it again.
     Unknown(Reason),
 }
@@ -181,7 +171,6 @@ impl Sender {
         // until `connects` at most, and only then a request can still start.
         let mut handed = false;
         let mut connects = Instant::now();
-        let mut alive: Option<Alive> = None;
         loop {
             let open = reply.read() | report.read();
             if reply.over || report.over {
@@ -200,29 +189,17 @@ impl Sender {
             }
             let asked = Instant::now();
             let Some(now) = left().filter(|now| !now.reply.is_zero()) else {
-                let running = matches!(curl.0.try_wait(), Ok(None));
-                return match alive {
-                    Some(_) if self.key.is_in(&reply.bytes) => Sent::Unknown(Reason::Key),
-                    Some(alive) if running && alive.proven(Instant::now()) => {
-                        Sent::Late(reply.bytes)
-                    }
-                    _ => ended(handed, Reason::Stopped),
-                };
+                return ended(handed, Reason::Stopped);
             };
-            if now.send.is_zero() {
-                let time = Instant::now();
+            if now.send.is_zero() && handed && reply.bytes.is_empty() && Instant::now() < connects {
                 // curl's clock stands still while the computer sleeps. It would
                 // go on connecting and send the request after the deadline.
-                if handed && reply.bytes.is_empty() && time + ROUNDING < connects {
-                    return Sent::Unknown(Reason::Slept);
-                }
-                alive
-                    .get_or_insert_with(|| Alive::new(time))
-                    .look(time, || answers(curl.0.id()));
+                return Sent::Unknown(Reason::Slept);
             }
             if let Some(pipe) = &mut config {
+                let connect = now.send.saturating_sub(EARLY).min(CONNECT);
                 // curl reads a time of zero as its own default.
-                if now.send.as_millis() == 0 {
+                if connect.as_millis() == 0 {
                     return Sent::Unsent(Reason::Stopped);
                 }
                 if !head.is_empty() {
@@ -235,10 +212,10 @@ impl Sender {
                     // curl runs and has read everything before the address, so
                     // it also ends with us. The kernel passes on these few
                     // bytes in one piece or not at all.
-                    match pipe.write(self.tail(path, now).as_bytes()) {
+                    match pipe.write(self.tail(path, connect, now.reply).as_bytes()) {
                         Ok(_) => {
                             handed = true;
-                            connects = asked + now.send.min(CONNECT);
+                            connects = asked + connect;
                             config = None;
                         }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {}
@@ -269,14 +246,14 @@ impl Sender {
     }
 
     /// The last lines. Without them curl has no address and sends nothing.
-    fn tail(&self, path: &str, left: Left) -> String {
+    fn tail(&self, path: &str, connect: Duration, reply: Duration) -> String {
         let seconds = |time: Duration| format!("{}.{:03}", time.as_secs(), time.subsec_millis());
         let text = format!(
             "header = \"Authorization: Bearer {}\"\nconnect-timeout = {}\nmax-time = {}\nurl = \"{}{path}\"\n",
             self.key.text(),
-            seconds(left.send.min(CONNECT)),
+            seconds(connect),
             // Only for a curl that nobody watches any more.
-            seconds(left.reply + Duration::from_secs(1)),
+            seconds(reply + Duration::from_secs(1)),
             self.go,
         );
         assert!(text.len() <= ONE_PIECE);
@@ -340,7 +317,7 @@ tlsv1.2
 noproxy = "*"
 globoff
 no-buffer
-keepalive-time = {EVERY}
+keepalive-time = 3
 user-agent = "{AGENT}"
 header = "Expect:"
 write-out = "%{{stderr}}{REPORT}%{{http_code}} %{{size_request}} %{{time_appconnect}} %header{{retry-after}}\n"

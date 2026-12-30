@@ -1,6 +1,6 @@
 # Sending to a real provider
 
-[Sender](../crates/bench-cli/src/remote/curl.rs) · [Sign of life](../crates/bench-cli/src/remote/alive.rs) · [Reply](../crates/bench-cli/src/remote/reply.rs) · [Meaning](../crates/bench-cli/src/remote/go.rs) · [Key](../crates/bench-cli/src/remote/key.rs) · [Tests](../crates/bench-cli/src/remote/tests.rs) · [Lab](../crates/bench-cli/src/remote/lab.rs)
+[Sender](../crates/bench-cli/src/remote/curl.rs) · [Reply](../crates/bench-cli/src/remote/reply.rs) · [Meaning](../crates/bench-cli/src/remote/go.rs) · [Key](../crates/bench-cli/src/remote/key.rs) · [Tests](../crates/bench-cli/src/remote/tests.rs) · [Lab](../crates/bench-cli/src/remote/lab.rs)
 
 This part of M3.6 sends one request to OpenCode Go, says what is certain afterwards and what the answer means for the [broker](broker.md). **No command uses it yet.** So far it has only talked to a fake provider in a sandbox without a way out. The question for the key and the connection to `bench run` come next.
 
@@ -15,25 +15,17 @@ This part of M3.6 sends one request to OpenCode Go, says what is certain afterwa
 | --- | --- |
 | `Reply` | curl ended normally. The status can be an error. A reply that did not say its length can still be cut off, so whatever reads it has to look for a proper end. |
 | `Unsent` | Proof that no part of the request left. Either curl never got the address, or three signs agree: it ended with code 6, 7, 28, 35 or 60, the encrypted connection was never complete, and it sent 0 bytes. |
-| `Late` | Nobody waits any more, the reply is not complete, and there is [proof](#too-slow-or-disconnected) that the connection was alive after the deadline. Never send it again. |
-| `Unknown` | Everything else. The provider may have worked on it, so never send it again. This includes a reply that is too large, cut off or contains the key. |
+| `Unknown` | Everything else. The provider may have worked on it, so never send it again. This includes a reply that is too large, cut off, not complete in time or contains the key. |
 
 The number of bytes alone proves nothing. curl 8.24.0 also reported 0 when a complete connection was reset during the first write.
 
 Errors have our own names. The provider's text and curl's messages are never shown.
 
-## Too slow or disconnected
+## When the time runs out
 
-If the time runs out during a model call, a slow model is a loss and a dead connection is not. curl can't tell the two apart: it reports nothing about the other side, and it also keeps running after the provider has vanished. So the coordinator looks at the kernel's list of connections. It says `Late` only if all of this holds:
+curl stops connecting 20 ms before the deadline, so no request leaves after it. A reply to a request that has left can still come until nobody waits any more. Then the result is `Unknown`, because nothing shows whether the model was slow or the connection dead. [#200](https://github.com/IvanDuran02/ModernFlowBench/issues/200) will tell the two apart.
 
-- curl's one connection is open, and the provider has confirmed every byte of the request.
-- The kernel asks the other side every 3 seconds while nothing else happens, and no question is without an answer.
-- That was seen twice in a row, more than 5 seconds after the deadline and at most 5 seconds before the end. Time in which the computer sleeps does not count.
-- curl still runs. A connection that breaks is never `Late`, not even after such a proof.
-
-`Late` also returns what has come so far. If that holds no part of the reply itself, only the provider's front server has answered. That shows a living connection, not a working model.
-
-A connection without any answer for about 30 seconds ends with an error.
+While nothing else happens, the kernel asks the other side every 3 seconds whether it is still there. If the provider vanishes after it has received the whole request, curl ends with an error after about 30 seconds.
 
 **After a sleep:** curl does not count the time in which the computer sleeps, so it would go on connecting after the deadline and then send the request. If the deadline passes while curl's own time for connecting is not over, and nothing of the reply has come, the coordinator stops curl at once. The result is `Unknown`, because the request may have left before the sleep.
 
@@ -48,21 +40,21 @@ The approved request is sent with two changes: the reply comes in pieces, and th
 | 200, complete, `billing_source` is `go` or `go-plus` and `cost` is 0 | `Accepted`, with `allowance` in millionths of a dollar | goes on |
 | 200 with any other `billing_source` or a `cost` above 0, even if the reply is not complete | `Billed` | **stops** |
 | 200, complete, but it does not say who paid, has an unknown form or contains the key | `Uncertain` | **stops** |
-| 200 without `finish_reason` or `[DONE]`, or with an error in the middle | `Broken` | goes on |
+| 200 without its end, or with an error in the middle | broken | goes on |
 | 429 with `GoUsageLimitError` or `BudgetLimitError`, 402 with `CreditLimitExceeded` | `Refused`, the allowance is used up | waits for the next window |
-| Any other 429, any 5xx | `Broken`, with the time from `Retry-After` | goes on |
+| Any other 429, any 5xx | broken, with the time from `Retry-After` | goes on |
 | 400, 401, 402, 403, 404, 410, 413, 422, a redirect or anything unknown | `Uncertain` | **stops** |
-| Connection closed or reset after sending, or dead for about 30 seconds | `Broken` | goes on |
-| [`Late`](#too-slow-or-disconnected) | `Late`, and whether a part of the reply itself had come | goes on |
-| Stopped at the end of the time without such a proof | `Uncertain` | goes on |
+| Connection closed or reset after sending, or dead for about 30 seconds | broken | goes on |
+| No complete reply in time | `Uncertain` | goes on |
 | curl failed, the reply is too large | `Uncertain` | **stops** |
 | `Unsent` | `Unsent` | goes on, unless a program has changed or the request does not fit |
 
+- **Broken** means that no complete reply can come any more, although the call may have been paid. The broker has no such outcome yet, so it counts as `Uncertain` for now ([#178](https://github.com/IvanDuran02/ModernFlowBench/issues/178)).
 - **Stops** means that no other attempt starts, because the next call would most likely end in the same way or could cost money.
-- `[DONE]` alone is not the end. The bill can follow it, so curl reads until the connection ends.
+- `[DONE]` alone is not the end. The bill can follow it, so curl reads until the connection ends. If only `[DONE]` or `finish_reason` is missing, the form is unknown and the run stops. It would be the same after another try.
 - The key can be split over two pieces or written with an escape. So it is searched again in the joined reply and in the decoded arguments of each call.
 - Pieces are joined as the provider's client does it. Thoughts that come only as `reasoning_details` are left out, because a later request with them would be refused.
-- After each attempt the connection says how its calls ended, counted by our own names for each case. A connection that broke and one that stayed silent are always counted apart.
+- After each attempt the connection says how its calls ended, counted by our own names for each case. A connection that broke and a reply that took too long are always counted apart. If something helps to find the cause, it is added: the status, curl's exit code, or the name of the field that is missing or unknown. Its value and the provider's text are never shown.
 
 The [usage page](https://opencode.ai/docs/console/go/#usage) says before a launch whether one of the three limits is used up. It is not a model call. If it can't be read or says anything unknown, nothing starts.
 
@@ -91,7 +83,7 @@ The [tests](../crates/bench-cli/src/remote/tests.rs) use a script in place of cu
 cargo test --locked -p modernflowbench --lib remote::
 ```
 
-The lab runs the real curl against a fake provider. In its sandbox `opencode.ai` leads to the fake one, and the system trusts a certificate that openssl made for this test. It covers refused, silent and broken connections, a provider that vanishes without a goodbye, replies in pieces before and after the deadline, a deadline that passes in a sleep while curl connects, wrong certificates, redirects, slow, cut-off and too large replies, a crash of curl and a killed coordinator. The server counts what reaches it. Meanwhile the arguments, the environment and the open files of all processes are searched for the key, and all files afterwards.
+The lab runs the real curl against a fake provider. In its sandbox `opencode.ai` leads to the fake one, and the system trusts a certificate that openssl made for this test. It covers refused, silent and broken connections, a provider that vanishes without a goodbye, replies in pieces, a deadline that passes in a sleep while curl connects, wrong certificates, redirects, slow, cut-off and too large replies, a crash of curl and a killed coordinator. The server counts what reaches it. Meanwhile the arguments, the environment and the open files of all processes are searched for the key, and all files afterwards.
 
 It needs a trusted Linux host with Bubblewrap, unprivileged namespaces, GNU timeout, Python and `/usr/bin/openssl`. The system's certificates have to be in `/etc/ssl/certs/ca-certificates.crt`.
 

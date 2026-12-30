@@ -44,15 +44,12 @@ def stream(connection, what):
     if what == "silent":
         time.sleep(60)
     connection.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
-    if what == "silent after the start":
-        time.sleep(60)
-    pieces = {"complete": 3, "gone": 3, "cut": 3, "no end": 3, "cut after the proof": 35}
-    for _ in range(pieces.get(what, 300)):
+    for _ in range(300 if what == "endless" else 3):
         connection.sendall(b"a\r\ndata: {}\n\n\r\n")
         time.sleep(0.2)
     if what == "gone":
         vanish(connection)
-    if what.startswith("cut"):
+    if what == "cut":
         reset(connection)
     elif what == "complete":
         connection.sendall(b"0\r\n\r\n")
@@ -92,10 +89,6 @@ def serve(connection):
     head, body = head.split(b"\r\n\r\n", 1)
     first, *headers = head.decode().split("\r\n")
     headers = {name.lower(): text for name, text in (line.split(": ", 1) for line in headers)}
-    if mode == "stream":
-        body += receive(connection, 100 - len(body))
-        if b"gone in the request" in body:
-            vanish(connection)
     body += receive(connection, int(headers.get("content-length", 0)) - len(body))
     token = headers.pop("authorization", "").removeprefix("Bearer ")
     say("request", json.dumps({

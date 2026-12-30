@@ -3,7 +3,7 @@ use super::{HOUR, planted, script};
 use crate::{
     broker::{Call, Id, Outcome, Provider, Refusal, tests::Scratch},
     remote::{
-        Case, Key, OpenCodeGo, Reason, Sender, Sent, Window,
+        Case, End, Key, OpenCodeGo, Reason, Sender, Sent, Window,
         go::{judge, streamed, window},
     },
 };
@@ -24,15 +24,15 @@ fn brief(outcome: &Outcome) -> String {
         }
         Outcome::Refused(refusal) => format!("{refusal:?}"),
         Outcome::Unsent => "unsent".into(),
-        Outcome::Late { answering } => format!("late {answering}"),
+        Outcome::Late { .. } => "late".into(),
         Outcome::Uncertain { retry_at_boot_ms } => format!("uncertain {retry_at_boot_ms:?}"),
     }
 }
 
-fn judged(sent: Sent) -> (Case, String) {
+fn judged(sent: Sent) -> (Case, String, String) {
     let key = Key::new(&planted()).unwrap();
-    let (case, outcome) = judge(sent, &key, Id::of(b"operation"), NOW);
-    (case, brief(&outcome))
+    let (end, outcome) = judge(sent, &key, Id::of(b"operation"), NOW);
+    (end.case, end.detail, brief(&outcome))
 }
 
 fn answer(status: u16, retry_after: Option<u32>, body: impl ToString) -> Sent {
@@ -167,16 +167,6 @@ fn remote_answer_counts_only_with_proof() {
         (answer(413, None, ""), Case::BadRequest, nothing),
         (answer(408, None, ""), Case::Unexpected, nothing),
         (
-            Sent::Late(b": keep-alive\n\n".to_vec()),
-            Case::Silent,
-            "late false",
-        ),
-        (
-            Sent::Late(good[..good.len() - 9].into()),
-            Case::Slow,
-            "late true",
-        ),
-        (
             Sent::Unsent(Reason::Curl(Some(7))),
             Case::Unconnected,
             "unsent",
@@ -184,15 +174,11 @@ fn remote_answer_counts_only_with_proof() {
         (Sent::Unsent(Reason::Stopped), Case::Unconnected, "unsent"),
         (Sent::Unsent(Reason::Tool), Case::Program, "unsent"),
         (Sent::Unsent(Reason::Request), Case::BadRequest, "unsent"),
-        (Sent::Unknown(Reason::Stopped), Case::Unknown, nothing),
-        (Sent::Unknown(Reason::Slept), Case::Unknown, nothing),
-        (
-            Sent::Unknown(Reason::Curl(Some(28))),
-            Case::Unknown,
-            nothing,
-        ),
+        (Sent::Unknown(Reason::Stopped), Case::Slow, nothing),
+        (Sent::Unknown(Reason::Slept), Case::Slow, nothing),
+        (Sent::Unknown(Reason::Curl(Some(28))), Case::Slow, nothing),
         (Sent::Unknown(Reason::Key), Case::KeyReturned, nothing),
-        (Sent::Unknown(Reason::TooLarge), Case::Unexpected, nothing),
+        (Sent::Unknown(Reason::TooLarge), Case::TooLarge, nothing),
         (Sent::Unknown(Reason::Report), Case::Program, nothing),
         (Sent::Unknown(Reason::Curl(None)), Case::Program, nothing),
         (
@@ -202,11 +188,24 @@ fn remote_answer_counts_only_with_proof() {
         ),
     ] {
         let what = format!("{sent:?}");
-        assert_eq!(judged(sent), (case, outcome.to_owned()), "{what}");
+        // Never the provider's text, only what helps to find the cause.
+        let detail = match (&sent, case) {
+            (Sent::Reply { status: 200, .. }, Case::PaidOutside) => "usage.opencode.billing_source",
+            (Sent::Reply { status: 200, .. }, Case::NoBill) => "usage.cost",
+            (Sent::Reply { status: 200, .. }, Case::Unreadable) => "content",
+            (Sent::Reply { status: 200, .. }, _) => "",
+            (Sent::Reply { status, .. }, _) => &format!("status {status}"),
+            (Sent::Unsent(Reason::Curl(Some(code))), _)
+            | (Sent::Unknown(Reason::Curl(Some(code))), _) => &format!("curl {code}"),
+            _ => "",
+        };
+        let expected = (case, detail.to_owned(), outcome.to_owned());
+        assert_eq!(judged(sent), expected, "{what}");
     }
     for code in [16, 18, 52, 55, 56, 92] {
         let sent = Sent::Unknown(Reason::Curl(Some(code)));
-        assert_eq!(judged(sent), (Case::Closed, nothing.into()));
+        let expected = (Case::Closed, format!("curl {code}"), nothing.into());
+        assert_eq!(judged(sent), expected);
     }
 }
 
@@ -225,7 +224,11 @@ fn remote_window_is_open_only_if_the_page_says_so() {
     let ok = || limit("ok", one);
     let used = |at| limit("rate-limited", at);
     let until = |at: &str| Ok(Window::UsedUp(at.into()));
-    let unreadable = Err(Case::Unreadable);
+    let stop = |case, detail: &str| {
+        let detail = detail.into();
+        Err(End { case, detail })
+    };
+    let unreadable = |field| stop(Case::Unreadable, field);
     for (sent, expected) in [
         (page([ok(), ok(), ok()]), Ok(Window::Open)),
         (page([used(one), ok(), ok()]), until("2026-11-21 15:07")),
@@ -233,31 +236,46 @@ fn remote_window_is_open_only_if_the_page_says_so() {
             page([used(two), ok(), used(one)]),
             until("2026-11-23 00:00"),
         ),
-        (page([ok(), ok(), limit("new", one)]), unreadable.clone()),
-        (page([ok(), Value::Null, ok()]), unreadable.clone()),
-        (page([used("soon"), ok(), ok()]), unreadable.clone()),
+        (
+            page([ok(), ok(), limit("new", one)]),
+            unreadable("usage.monthly.status"),
+        ),
+        (
+            page([ok(), Value::Null, ok()]),
+            unreadable("usage.weekly.status"),
+        ),
+        (
+            page([used("soon"), ok(), ok()]),
+            unreadable("usage.rolling.resetsAt"),
+        ),
         (
             page([used("2026-11-21T15:07:00+01:00"), ok(), ok()]),
-            unreadable.clone(),
+            unreadable("usage.rolling.resetsAt"),
         ),
         (
             page([used("2026-11-21 15:07:00.000Z"), ok(), ok()]),
-            unreadable.clone(),
+            unreadable("usage.rolling.resetsAt"),
         ),
-        (page([used("Z"), ok(), ok()]), unreadable.clone()),
-        (answer(200, None, "<html>"), unreadable),
-        (answer(401, None, ""), Err(Case::KeyRefused)),
-        (answer(403, None, ""), Err(Case::NotAllowed)),
-        (answer(429, None, ""), Err(Case::Overloaded)),
-        (answer(502, None, ""), Err(Case::Overloaded)),
-        (answer(302, None, ""), Err(Case::Unexpected)),
-        (Sent::Unsent(Reason::Curl(Some(6))), Err(Case::Unconnected)),
-        (Sent::Unsent(Reason::Tool), Err(Case::Program)),
+        (
+            page([used("Z"), ok(), ok()]),
+            unreadable("usage.rolling.resetsAt"),
+        ),
+        (answer(200, None, "<html>"), unreadable("JSON")),
+        (answer(401, None, ""), stop(Case::KeyRefused, "status 401")),
+        (answer(403, None, ""), stop(Case::NotAllowed, "status 403")),
+        (answer(429, None, ""), stop(Case::Overloaded, "status 429")),
+        (answer(502, None, ""), stop(Case::Overloaded, "status 502")),
+        (answer(302, None, ""), stop(Case::Unexpected, "status 302")),
+        (
+            Sent::Unsent(Reason::Curl(Some(6))),
+            stop(Case::Unconnected, ""),
+        ),
+        (Sent::Unsent(Reason::Tool), stop(Case::Program, "")),
         (
             Sent::Unknown(Reason::Curl(Some(56))),
-            Err(Case::Unconnected),
+            stop(Case::Unconnected, ""),
         ),
-        (Sent::Unknown(Reason::Key), Err(Case::KeyReturned)),
+        (Sent::Unknown(Reason::Key), stop(Case::KeyReturned, "")),
     ] {
         let what = format!("{sent:?}");
         assert_eq!(window(sent), expected, "{what}");
@@ -294,7 +312,7 @@ fn remote_provider_counts_every_end_and_remembers_a_stop() {
         let input = json!({"answer":text,"log":log,
             "report":format!("mfb-1 {status} 300 0.001 \n")});
         let outcome = brief(&provider.send(&input.to_string(), &call));
-        (outcome, provider.stopped())
+        (outcome, provider.stopped().cloned())
     };
     let accepted = "accepted Some(2000) true".to_owned();
     assert_eq!(
@@ -304,17 +322,23 @@ fn remote_provider_counts_every_end_and_remembers_a_stop() {
     assert_eq!(send(b"one", 200, stream("go", "y")), (accepted, None));
     let nothing = "uncertain None".to_owned();
     assert_eq!(send(b"two", 503, String::new()), (nothing.clone(), None));
-    let stop = Some(Case::KeyRefused);
-    assert_eq!(send(b"two", 401, String::new()), (nothing.clone(), stop));
+    let stop = Some(End {
+        case: Case::KeyRefused,
+        detail: "status 401".into(),
+    });
+    assert_eq!(
+        send(b"two", 401, String::new()),
+        (nothing.clone(), stop.clone())
+    );
     assert_eq!(send(b"two", 404, String::new()), (nothing, stop));
 
     assert_eq!(
         provider.seen(),
         [
             "Calls: 2 answered",
-            "Calls: 1 not answered, because the provider had an error or too much load",
-            "Calls: 1 refused, because the key is not valid",
-            "Calls: 1 refused, because the provider does not have this model",
+            "Calls: 1 not answered, because the provider had an error or too much load (status 503)",
+            "Calls: 1 refused, because the key is not valid (status 401)",
+            "Calls: 1 refused, because the provider does not have this model (status 404)",
         ]
     );
     assert_eq!(provider.seen(), Vec::<String>::new());

@@ -220,7 +220,7 @@ impl<'a> Lab<'a> {
             self.replies();
             self.nothing_left();
             self.broken_connections();
-            self.deadline();
+            self.pieces();
             self.sleep();
             self.crash();
             self.killed_coordinator();
@@ -366,45 +366,34 @@ impl<'a> Lab<'a> {
         }
     }
 
-    /// The deadline passes after one second, and nobody waits after eight.
-    fn deadline(&self) {
+    /// Replies in pieces. Nobody waits after eight seconds, but one of them
+    /// waits until the kernel has noticed that the provider is gone.
+    fn pieces(&self) {
         let _server = self.serve("stream");
         let stopped = |sent: &Sent| *sent == Sent::Unknown(Reason::Stopped);
-        let broken = |sent: &Sent| matches!(sent, Sent::Unknown(Reason::Curl(Some(_))));
-        let silent = |sent: &Sent| *sent == Sent::Late(vec![]);
-        let cases: [(&str, Check); 9] = [
-            // Five pieces in a second.
-            (
-                "pieces",
-                |sent| matches!(sent, Sent::Late(body) if body.len() > 30 * 10),
-            ),
-            ("silent", silent),
-            ("silent after the start", silent),
-            ("gone", stopped),
-            ("gone in the request", stopped),
-            ("cut", broken),
-            ("cut after the proof", broken),
-            ("no end", broken),
+        let broken = |sent: &Sent| matches!(sent, Sent::Unknown(Reason::Curl(Some(18 | 56))));
+        let cases: [(&str, u64, Check); 6] = [
+            ("endless", 8, stopped),
+            ("silent", 8, stopped),
+            ("gone", 45, broken),
+            ("cut", 8, broken),
+            ("no end", 8, broken),
             (
                 "complete",
+                8,
                 |sent| matches!(sent, Sent::Reply { status: 200, body, .. } if *body == b"data: {}\n\n".repeat(3)),
             ),
         ];
         scope(|threads| {
-            for (what, expected) in cases {
+            for (what, end, expected) in cases {
                 threads.spawn(move || {
-                    let fill = if what == "gone in the request" {
-                        MAX_BODY - 100
-                    } else {
-                        100
-                    };
-                    let body = format!("{{\"do\":\"{what}\",\"x\":\"{}\"}}", "x".repeat(fill));
+                    let body = format!("{{\"do\":\"{what}\"}}");
                     let began = Instant::now();
                     let sent = sender().send(&chat(&body), &mut || {
-                        let left = |end| Duration::from_secs(end).checked_sub(began.elapsed());
-                        Some(Left {
-                            send: left(1).unwrap_or_default(),
-                            reply: left(8)?,
+                        let left = Duration::from_secs(end).checked_sub(began.elapsed());
+                        left.map(|reply| Left {
+                            reply,
+                            ..seconds(9, 9)
                         })
                     });
                     assert!(expected(&sent), "{what}: {sent:?}");

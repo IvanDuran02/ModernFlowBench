@@ -27,8 +27,8 @@ use harness::Installed;
 #[cfg(test)]
 use modernflowbench_core::suite::Tree;
 use modernflowbench_core::suite::{
-    Cell, Draft, End, Limits, Locked, MAX_BYTES, MAX_FILE, Namespace, Proof, Quota, Refusal,
-    Report, Run, Setup, Sha, Stamp, TRIAL_GRACE_SECONDS as GRACE_SECONDS, Trial, own_exit,
+    Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, Namespace, Proof, Quota, Refusal, Report, Run,
+    Setup, Sha, Stamp, Start, TRIAL_GRACE_SECONDS as GRACE_SECONDS, Trial, own_exit,
 };
 use recording::Recorder;
 use rusqlite::Connection;
@@ -270,7 +270,7 @@ impl<'p> Runner<'p> {
         };
         let computer = host.computer()?;
         let run = Run::new(plan, setup)?;
-        memory(plan.draft(), &run.setup().limits, worker)?;
+        memory(plan.draft().starts(), &run.setup().limits, worker)?;
         let mut objects = run.objects().clone();
         if program.is_none() {
             objects = objects.with_blob(worker);
@@ -556,7 +556,7 @@ impl<'p> Runner<'p> {
         )
         .ok_or(Refusal::Limit("prompt"))?;
         let setup = self.run.setup();
-        let memory = memory(self.plan.draft(), &setup.limits, &self.worker)?;
+        let memory = memory(self.plan.draft().starts(), &setup.limits, &self.worker)?;
         let mut report = Report {
             attempt: turn.attempt.clone(),
             cell: turn.cell,
@@ -994,9 +994,12 @@ impl<'p> Runner<'p> {
 /// What is left of the memory limit for each worker. The same for every arm, as
 /// if all of them had the files of the largest one. Otherwise an arm could fail
 /// because it has more files.
-fn memory(plan: &Draft, limits: &Limits, worker: &[u8]) -> Result<u64> {
-    let files = plan.starts();
-    let files = files.map(sandbox::memory).max().unwrap_or(0);
+fn memory<'a>(
+    arms: impl Iterator<Item = &'a Start>,
+    limits: &Limits,
+    worker: &[u8],
+) -> Result<u64> {
+    let files = arms.map(sandbox::memory).max().unwrap_or(0);
     let left = limits.memory_bytes.checked_sub(files);
     let least = LEAST_MEMORY + worker.len() as u64;
     // The kernel would silently round anything else.

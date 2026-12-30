@@ -31,6 +31,11 @@ const LATER: [&str; 5] = [
     "--fail-on-new-regression",
 ];
 
+/// A log or a program never gets a question, even in a terminal.
+fn asks(ci: bool, json: bool, person: bool) -> bool {
+    person && !ci && !json
+}
+
 fn profiles(list: &str) -> Option<Vec<Profile>> {
     let mut chosen = BTreeSet::new();
     for name in list.split(',') {
@@ -87,7 +92,7 @@ pub fn parse(args: &[String], ci: bool, json: bool) -> Result<Request, &'static 
             // A run also needs a minute to stop a worker within one day.
             timeout_seconds: number(*seconds, 900, 86_340)?,
         },
-        attended: !ci && !json && permission::attended(),
+        attended: asks(ci, json, permission::attended()),
         json,
     })
 }
@@ -156,6 +161,8 @@ mod tests {
         let suite = format!("suite_{}", "a".repeat(32));
         let args = ["--suite", &suite, "--agent", "a.json", "--setup", "s.json"];
         let args = args.map(str::to_owned);
+        assert!(asks(false, false, true));
+        assert!(!asks(true, false, true) && !asks(false, true, true) && !asks(false, false, false));
         let stop = Stop::Blocked(vec!["private_notes".into()]);
         for (ci, json) in [(true, false), (false, true)] {
             let mut request = parse(&args, ci, json).unwrap();

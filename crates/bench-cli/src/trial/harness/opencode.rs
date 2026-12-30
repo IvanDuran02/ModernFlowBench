@@ -2,7 +2,7 @@
 //! compares each of them with an ordinary start.
 #[cfg(test)]
 use super::Locked;
-use super::{AGENT, Draft, Installed, Policy, Refusal, Result, tools};
+use super::{AGENT, Installed, Policy, Refusal, Result, Start, tools};
 use crate::trial::Error;
 use modernflowbench_core::suite::Identity;
 use serde_json::{Value, json};
@@ -99,8 +99,8 @@ fn configures(path: &str, home: bool) -> bool {
 }
 
 /// An arm that loses such a file without a word would not be what it claims.
-pub(super) fn check_arms(plan: &Draft) -> Result<()> {
-    for start in plan.starts() {
+pub(super) fn check_arms<'a>(arms: impl Iterator<Item = &'a Start>) -> Result<()> {
+    for start in arms {
         for (tree, home) in [(&start.source, false), (&start.home, true)] {
             if tree.files().keys().any(|path| configures(path, home)) {
                 return Err(Refusal::Config("OpenCode settings or skills in an arm").into());

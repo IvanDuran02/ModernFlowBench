@@ -246,6 +246,16 @@ fn propose_with(
     run: impl FnOnce(&check::Check, (usize, u64), Attempt) -> Result<Draft, Stop>,
 ) -> Result<Proposal, Stop> {
     let inputs = Inputs::read(state, selection, install)?;
+    let request = inputs.request(selection)?;
+    // Everything that is wrong without a build is said before the first one.
+    let arms = inputs.suite.starts(&inputs.setup, &request);
+    let fits = inputs
+        .program
+        .fits(&arms.map_err(refused)?, &inputs.agent.limits());
+    fits.map_err(|error| match error {
+        trial::Error::Refused(Refusal::Config(what)) => Stop::Unfit(what),
+        _ => Stop::Unsupported,
+    })?;
     let check = check::again(state, &inputs.suite, &inputs.tried)?;
     // Without an answer at the end, the builds would be for nothing.
     if !attended {
@@ -253,15 +263,9 @@ fn propose_with(
     }
     let tasks: Vec<_> = inputs.suite.tasks().collect();
     let most = check.value.in_arms(&tasks, selection.profiles.len());
-    let request = inputs.request(selection)?;
     let draft = run(&check.value, most, &|driver| {
         let draft = inputs.suite.propose(&inputs.setup, request.clone(), driver);
         draft.map_err(refused)
-    })?;
-    let fits = inputs.program.fits(&draft, &inputs.agent.limits());
-    fits.map_err(|error| match error {
-        trial::Error::Refused(Refusal::Config(what)) => Stop::Unfit(what),
-        _ => Stop::Unsupported,
     })?;
     Ok(Proposal { inputs, draft })
 }

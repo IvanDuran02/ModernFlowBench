@@ -184,13 +184,14 @@ fn opencode_refuses_arms_that_it_would_change() {
 
     // The same before anybody locks the plan, together with the memory.
     let mut limits = setup().limits;
-    assert_eq!(agent.fits(accepted().draft(), &limits), Ok(()));
+    let arms = |plan: &Locked| plan.draft().starts().cloned().collect::<Vec<_>>();
+    assert_eq!(agent.fits(&arms(&accepted()), &limits), Ok(()));
     let refusal = Refusal::Config("OpenCode settings or skills in an arm");
-    assert_eq!(agent.fits(with_skill.draft(), &limits), Err(refusal.into()));
-    assert_eq!(other.fits(with_skill.draft(), &limits), Ok(()));
+    assert_eq!(agent.fits(&arms(&with_skill), &limits), Err(refusal.into()));
+    assert_eq!(other.fits(&arms(&with_skill), &limits), Ok(()));
     limits.memory_bytes = 16 << 20;
     let refusal = Refusal::Config("limits");
-    assert_eq!(other.fits(with_skill.draft(), &limits), Err(refusal.into()));
+    assert_eq!(other.fits(&arms(&with_skill), &limits), Err(refusal.into()));
 }
 
 #[test]

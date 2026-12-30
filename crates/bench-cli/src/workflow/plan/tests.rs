@@ -84,11 +84,13 @@ impl Desk {
             attempt(driver)
         })
     }
+    /// The refusal of a plan for which no sandbox ever opened.
     fn refused(&self) -> Stop {
-        let mut fake = self.fake();
-        let refused = self.propose(&mut fake).err().expect("a refusal");
-        assert_eq!(fake.calls, 0, "{refused:?}");
-        refused
+        let state = self.lab.state();
+        let proposal = propose_with(state, &self.selection, true, &install, |_, _, _| {
+            panic!("this can be refused before the first build")
+        });
+        proposal.err().expect("a refusal")
     }
     fn lock(&self, ask: Ask) -> Result<String, Stop> {
         let proposal = self.propose(&mut self.fake()).unwrap();
@@ -172,6 +174,32 @@ Now        Nothing was sent, and no agent has started. bench run asks again befo
     assert_eq!(route.harness_build_digest, *program.build_digest());
     assert_eq!(route.settings_digest, *program.settings_digest());
     assert_eq!(desk.lab.grants(), grants, "a lock permits nothing");
+}
+
+#[test]
+fn the_plan_keeps_the_chosen_runs_and_their_exact_time() {
+    let Some(mut desk) = Desk::new() else { return };
+    desk.selection.profiles = vec![Profile::Ordinary, Profile::Current];
+    desk.selection.repetitions = 3;
+    desk.selection.timeout_seconds = 91;
+    let mut seen = String::new();
+    let id = desk.lock(&mut |screen| {
+        seen = screen.to_owned();
+        true
+    });
+    for part in [
+        "\nRuns       12, which is 2 tasks in 2 arms, 3 times each\n",
+        "\nEach run   91 s, 40 calls,",
+        "\nAt most    960 calls to the model in 37 min, plus",
+    ] {
+        assert!(seen.contains(part), "{part}\n{seen}");
+    }
+    assert!(!seen.contains("--profiles"), "{seen}");
+    let (plan, _) = stages::launch(desk.lab.state(), &id.unwrap()).unwrap();
+    assert_eq!(plan.schedule().len(), 12);
+    let config = &plan.draft().review()["policy"]["config"];
+    assert_eq!(config["repetitions"], 3);
+    assert_eq!(config["timeout_seconds"], 91);
 }
 
 /// The person agreed to what the screen showed, and to nothing newer.
@@ -263,6 +291,17 @@ fn nothing_is_built_without_a_permission_and_a_person() {
     });
     assert!(matches!(unattended.err(), Some(Stop::Unattended)));
 
+    // Even then a person learns what is wrong with a file.
+    let mut twice = setup();
+    twice["components"][1]["component_id"] = json!("readme");
+    desk.write(&desk.agent(), &twice);
+    let refused = propose_with(state, &desk.selection, false, &install, |_, _, _| {
+        panic!("a wrong setup")
+    });
+    let refused = refused.err();
+    assert!(matches!(refused, Some(Stop::Faults(_))), "{refused:?}");
+    desk.write(&desk.agent(), &setup());
+
     // Other cases than the ones that somebody allowed.
     let record = stages::validation(state, &desk.selection.suite).unwrap().0;
     let cases = state.join(format!("stage_cases_{}.json", &*record.set));
@@ -328,6 +367,13 @@ fn a_person_learns_of_everything_wrong_before_the_first_build() {
         assert!(list.contains(text), "{list}");
     }
 
+    let mut agent = desk.agent();
+    agent["limits"]["memory_mib"] = json!(1);
+    desk.write(&agent, &setup());
+    let refused = desk.refused();
+    assert!(matches!(refused, Stop::Unfit("limits")), "{refused:?}");
+    assert_eq!(points(&refused, &[]), [("agent", "limits")]);
+
     // The name of the model reaches the agent with its task.
     let mut agent = desk.agent();
     agent["model"] = example()["cases"][0]["canary"].clone();
@@ -382,13 +428,4 @@ fn only_tasks_that_work_in_every_arm_are_compared() {
     lost.lost = Some(3);
     let refused = desk.propose(&mut lost).err();
     assert!(matches!(refused, Some(Stop::Lost(_))), "{refused:?}");
-
-    let mut agent = desk.agent();
-    agent["limits"]["memory_mib"] = json!(1);
-    desk.write(&agent, &setup());
-    let refused = desk.propose(&mut desk.fake()).err();
-    assert!(
-        matches!(refused, Some(Stop::Unfit("limits"))),
-        "{refused:?}"
-    );
 }

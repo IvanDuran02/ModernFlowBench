@@ -310,8 +310,8 @@ The same holds for a program that something else on the computer kills, such as
 a memory guard like `earlyoom`. The verifier sees only what its own limits stop.
 A killed compiler looks like an edit that does not build, and a killed program
 like one that gives no answer. It has to happen at the same place in both runs to
-change a result. Do not run `suite validate` while such a guard is stopping
-programs.
+change a result. Do not run `suite validate` or `bench plan` while such a guard
+is stopping programs.
 
 ### What the result does not show
 
@@ -403,12 +403,14 @@ does the work or what is compared. A project with a `README.md` and an
 }
 ```
 
-1. The command reads the suite and both files and lists everything that is wrong
-   with them. A file that an agent might load needs an owner in the setup.
+1. The command reads the suite and both files. It lists every wrong field of the
+   agent file together with every file that an agent might load and that has no
+   owner in the setup. Mistakes within the parts of the setup come one at a time.
 2. It builds the unchanged project and the reference edit of each task in every
    arm, in the same offline sandbox as `suite validate`. The yes to that command
    covers these builds. A task that does not work in every arm is left out of
-   all of them, with its reason.
+   all of them, with its reason. If the project needs a file such as `README.md`
+   in order to build, declare it as `essential`.
 3. The screen shows the tasks, the arms and what each keeps, the agent, the
    provider's own name for the model, the account, the limits of each run, and
    the most runs, calls and time. It also names what nobody knows, such as the
@@ -436,7 +438,7 @@ This file has no place for a key and allows no request. This version supports
 | `model` | The provider's own name for the model. Starts with a letter, at most 64 letters, digits, `.`, `_`, `-`, `/` or `:`. |
 | `effort` | A setting of the model such as `high`. |
 | `output_tokens` | The most tokens of one answer. Use what the provider allows for this model. |
-| `subscription.provider`, `subscription.account` | Names for you to recognize, 1 to 64 characters. |
+| `subscription.provider`, `subscription.account` | Your names for the provider and the account, 1 to 64 characters. **Use exactly the same names in every file for one account.** They decide which plans share its usage window. With another spelling, one plan does not notice that another has used up the allowance. |
 | `subscription.destination` | Address of the requests, with `https://` and without a user name, password, `?` or `#`. |
 | `calls_per_attempt` | The most calls to the model in one run, 1 to 10,000. |
 | `max_retries` | 0, or 1 to repeat a run once after a limit of the provider ended it. |

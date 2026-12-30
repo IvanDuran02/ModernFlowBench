@@ -169,7 +169,7 @@ pub(super) fn screen(selection: &Selection, inputs: &Inputs, draft: &Draft) -> S
     }
     lines.push(format!(
         "Each run   {}, {} calls, {} MiB memory, {} processes, {}% of a core",
-        time(selection.timeout_seconds),
+        exact(selection.timeout_seconds),
         agent.calls_per_attempt,
         limits.memory_mib,
         limits.processes,
@@ -201,6 +201,14 @@ pub(super) fn screen(selection: &Selection, inputs: &Inputs, draft: &Draft) -> S
             .into(),
     );
     lines.join("\n")
+}
+
+/// A limit that somebody agrees to is never rounded.
+fn exact(seconds: u64) -> String {
+    match seconds % 60 {
+        0 => time(seconds),
+        _ => format!("{seconds} s"),
+    }
 }
 
 fn times(count: u64) -> String {

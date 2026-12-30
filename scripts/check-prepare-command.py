@@ -391,6 +391,9 @@ fn main() {
         locked = lambda: sorted(path.name for path in home.glob("stage_*") if "plan" in path.name or "launch" in path.name)
         if installed:
             suite(plan, 2, "approval_required")
+            for flags, extra in alone:
+                code, screen, out, asked = person(keys=b"y\n", step=plan, when=LOCK, flags=flags, extra=extra)
+                assert not asked and code == 2 and b"free_tenth" not in screen + out, (flags, extra, screen)
             later = lambda: agent.write_text(json.dumps(dict(preset, model="example/Model-1-5")))
             few = [*plan, "--profiles", "ordinary,current"]
             for keys, during, text in [(b"n\n", lambda: None, b"No plan was saved, no agent has started"),

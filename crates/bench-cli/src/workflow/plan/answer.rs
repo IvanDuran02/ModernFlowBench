@@ -120,7 +120,7 @@ pub fn failed(stop: &Stop, listed: bool) -> (u8, &'static str, &'static str) {
         Stop::Nothing(_) => (
             2,
             CONFIG,
-            "No task works in every arm, so there is nothing to compare. No plan was saved. Choose fewer arms with --profiles or make a suite with other tasks.",
+            "No task works in every arm, so there is nothing to compare. No plan was saved. If the project needs a file in order to build, declare it as essential in the setup. Otherwise choose fewer arms with --profiles or a suite with other tasks.",
         ),
         Stop::Large => (
             2,
@@ -175,7 +175,13 @@ pub fn points(stop: &Stop, profiles: &[Profile]) -> Vec<Point> {
             });
             agent.chain(setup.iter().map(part)).chain(open).collect()
         }
-        Stop::Program(needs) => point(AGENT, "program", format!("The program {needs}.")),
+        Stop::Program(what) => {
+            let text = match what.starts_with("needs ") {
+                true => format!("This program cannot be used, because plan {what}."),
+                false => "Cannot read this program or /usr/bin/python3, which starts it.".into(),
+            };
+            point(AGENT, "program", text)
+        }
         Stop::Unfit("limits") => point(
             AGENT,
             "limits",
@@ -259,7 +265,7 @@ fn field(name: &str) -> &'static str {
         }
         "output_tokens" => "At least 1. Use what the provider allows for this model.",
         "provider" | "account" => {
-            "A name for you to recognize, with 1 to 64 characters in one line."
+            "1 to 64 characters in one line. Use exactly the same names in every file for this account."
         }
         "destination" => {
             "The address for requests. It starts with https:// and has no user name, password, question mark or number sign."
@@ -380,6 +386,10 @@ mod tests {
         ] {
             assert!(named(&why).starts_with("notes"), "{why:?}");
         }
+        let program = |needs| points(&Stop::Program(needs), &[])[0].text.clone();
+        let version = program("needs OpenCode 2.6.7 for Linux x86-64");
+        assert!(version.ends_with("plan needs OpenCode 2.6.7 for Linux x86-64."));
+        assert!(program("check the installed worker and Python").starts_with("Cannot read this"));
         let blocked = Stop::Blocked((0..15).map(|n| format!("part-{n}")).collect());
         let text = &points(&blocked, &[])[0].text;
         assert!(text.contains("part-11 and 3 more. Compare"), "{text}");

@@ -55,6 +55,29 @@ def rejected(check, *args):
     raise AssertionError(f"{check.__name__} accepted incomplete or failed work")
 
 
+def check_unmodified(root):
+    """A script that fails without a mistake would seem to catch every mistake."""
+    ran = []
+
+    def run(work, crate, test):
+        ran.append(test)
+        return subprocess.CompletedProcess([], int(test == "check-prepared.py"), "")
+
+    def assigned(*scripts):
+        return [case for case in cases if case[4] in scripts]
+
+    prepare = runner["prepare"]
+    with patch.dict(prepare.__globals__, {"run": run}):
+        prepare(root / "passing", assigned("check-report-command.py", "check-suite.py"))
+        assert ran.count("check-report-command.py") == ran.count("check-suite.py") == 1, "run each script once"
+        assert "check-preflight.py" not in ran, "leave out what no assigned mistake needs"
+        rejected(prepare, root / "failing", assigned("check-prepared.py"))
+
+
+with tempfile.TemporaryDirectory() as directory:
+    check_unmodified(Path(directory))
+
+
 def check_selection(root):
     # Real commits, including a base-only change to the second source. No remote.
     def git(*args):

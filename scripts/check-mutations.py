@@ -2140,6 +2140,8 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'jobs["outputs"] ' '!= expected', "False",
      "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'always + [("repo", test) ' 'for test in sorted(scripts)]', "always",
+     "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", "if caught " "!= indices:", "if False:",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if jobs != ' '{"result": "skipped", "outputs": {}}', "if False",
@@ -4613,17 +4615,21 @@ def run(work, crate, test):
     )
 
 
-def prepare(base):
-    """Copy the sources and require that every test passes without a mistake."""
+def prepare(base, assigned=()):
+    """Copy the sources and require that every test passes without a mistake.
+
+    A script that already fails here would seem to catch each of its mistakes."""
     base.mkdir()
     (base / "tmp").mkdir(mode=0o700)
     for filename in ["Cargo.toml", "Cargo.lock", "CONTRIBUTING.md", "setup"]:
         shutil.copy(ROOT / filename, base)
     for folder in ["crates", "plan", "scripts", ".github"]:
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)
-    for crate, test in [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"),
-                        ("core", "check-suite.py"), ("repo", "check-mutation-shards.py"),
-                        ("repo", "check-linux-labs.py"), ("repo", "check-scan-memory.py")]:
+    always = [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"),
+              ("core", "check-suite.py"), ("repo", "check-mutation-shards.py"),
+              ("repo", "check-linux-labs.py"), ("repo", "check-scan-memory.py")]
+    scripts = {test for *_, test in assigned if test.endswith(".py")} - {test for _, test in always}
+    for crate, test in always + [("repo", test) for test in sorted(scripts)]:
         baseline = run(base, crate, test)
         if baseline.returncode:
             raise RuntimeError(baseline.stdout)
@@ -4719,7 +4725,7 @@ def main():
     # On disk, because /tmp is often kept in memory.
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/var/tmp")) as directory:
         base = Path(directory).resolve() / "base"
-        prepare(base)
+        prepare(base, [cases[i] for i in indices])
         copies = [base.with_name(f"copy{n}") for n in range(WORKERS)]
         for copy in copies:
             shutil.copytree(base, copy, symlinks=True)

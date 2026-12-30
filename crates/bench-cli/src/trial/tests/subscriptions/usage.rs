@@ -199,6 +199,33 @@ fn a_cancelled_call_still_counts_what_the_provider_did() {
 }
 
 #[test]
+fn a_call_still_counts_if_the_approval_ends_during_the_reply() {
+    let plan = pinned(Path::new(PROGRAM));
+    for signed_out in [false, true] {
+        let fake = Fake::new(|worker, _| {
+            worker.write(ask(&worker.session, "low", 1, "text").as_bytes());
+            assert_eq!(worker.line(), None);
+        });
+        let (mut runner, _dir, broker, terms) = begin(&fake, &plan);
+        let trial = next(&mut runner, &broker, |_| {
+            match signed_out {
+                true => broker.sign_out(),
+                false => broker.withdraw_subscription(terms.plan),
+            }
+            .unwrap();
+            (accepted(1).0, reports(9, 3))
+        })
+        .unwrap();
+        assert_eq!(trial.report().end, End::Interrupted, "{:?}", trial.report());
+        let calls = &trial.provider().unwrap().calls;
+        let told: Vec<_> = calls.iter().map(|c| (c.outcome, told(c))).collect();
+        let expected = json!(["a-name", 9, 1, 3, 0]);
+        assert_eq!(told, [(CallOutcome::Accepted, expected)]);
+        assert_eq!(sums(&trial), json!([9, 1, 3, 0]));
+    }
+}
+
+#[test]
 fn a_call_paid_outside_the_subscription_is_counted_and_ends_everything() {
     use broker::{Call, Outcome};
     struct Mixed(u64, u64);

@@ -338,8 +338,9 @@ For an [installed program](#private-executable-protocol-v3) the coordinator read
 | `usage.prompt_tokens_details.cached_tokens` or `usage.prompt_cache_hit_tokens` | `cached_input_tokens`. If both are there, they have to agree |
 | `usage.completion_tokens` | `output_tokens` |
 | `usage.completion_tokens_details.reasoning_tokens` | `reasoning_tokens` |
+| `usage.total_tokens` | Nothing. It only checks the others |
 
-A field that is absent or `null` is `missing` and never 0. A number of tokens that is not a whole number below 2³² is `disputed`. If a part is larger than its total, nobody knows which of the two is wrong, so both are `disputed`. None of this ends a trial. Another protocol needs only its own parser in [usage.rs](../crates/bench-cli/src/trial/harness/usage.rs).
+A field that is absent or `null` is `missing` and never 0. A number of tokens that is not a whole number below 2³² is `disputed`. If a part is larger than its total, nobody knows which of the two is wrong, so both are `disputed`. If a reported total is not exactly input plus output, the same holds for all four numbers, for example because the provider counts reasoning outside its output. None of this ends a trial. Another protocol needs only its own parser in [usage.rs](../crates/bench-cli/src/trial/harness/usage.rs).
 
 `observed` states what the coordinator has checked itself. `harness_build_digest` and `settings_digest` are those of the installed program. They were compared with the plan before the launch, and its files were still the same after the stop. `effort` is the one in every request that the coordinator approves, once a provider has accepted such a request. Until then, and if the plan names none, it is `missing`. `model_id` and `model_release` stay `unsupported`, whatever name the provider gives. An attempt whose coordinator was lost has only its calls. A reader accepts either no observation or exactly these values for the plan.
 

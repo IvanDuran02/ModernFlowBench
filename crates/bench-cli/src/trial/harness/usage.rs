@@ -14,11 +14,26 @@ pub(in crate::trial) struct Usage {
     cached: Measure<u64>,
     output: Measure<u64>,
     reasoning: Measure<u64>,
+    /// Input and output. Only a check of the others.
+    total: Measure<u64>,
 }
 
 impl Usage {
     /// Write it into the receipt of an accepted call.
     pub(in crate::trial) fn record(mut self, call: &mut ProviderCall) {
+        // For example, a provider can count reasoning outside its output.
+        if !self.adds_up() {
+            for number in [
+                &mut self.input,
+                &mut self.cached,
+                &mut self.output,
+                &mut self.reasoning,
+            ] {
+                if number.value().is_some() {
+                    *number = disputed();
+                }
+            }
+        }
         // Nobody knows which of two contradictory numbers is wrong.
         for (part, total) in [
             (&mut self.cached, &mut self.input),
@@ -33,6 +48,17 @@ impl Usage {
         call.cached_input_tokens = self.cached;
         call.output_tokens = self.output;
         call.reasoning_tokens = self.reasoning;
+    }
+
+    /// Whether the reported total fits, as far as anybody can tell.
+    fn adds_up(&self) -> bool {
+        let parts = [self.input, self.output];
+        let sum: u64 = parts.iter().filter_map(Measure::value).sum();
+        match self.total.value() {
+            Some(&total) if parts.iter().all(|part| part.value().is_some()) => total == sum,
+            Some(&total) => total >= sum,
+            None => self.total == Measure::unknown(Missing::Missing),
+        }
     }
 }
 
@@ -90,6 +116,7 @@ fn chat(plan: &Locked, text: &str) -> Usage {
         ),
         output: count(&usage["completion_tokens"]),
         reasoning: count(&usage["completion_tokens_details"]["reasoning_tokens"]),
+        total: count(&usage["total_tokens"]),
     }
 }
 
@@ -195,6 +222,43 @@ mod tests {
             (expected[3], expected[4]) = (json!("disputed"), json!("disputed"));
             assert_eq!(usage(told), expected, "{field} {value}");
         }
+
+        // Nobody knows which number is wrong if the total does not fit.
+        let (none, wrong) = (json!("missing"), json!("disputed"));
+        let base = json!({"prompt_tokens":9,"prompt_tokens_details":{"cached_tokens":4},
+            "completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":2}});
+        for (absent, total, fits) in [
+            ("", json!(null), true),
+            ("", json!(14), true),
+            ("", json!(13), false),
+            // Reasoning or cached input is not in the numbers that it is part of.
+            ("", json!(16), false),
+            ("", json!(18), false),
+            ("", json!("14"), false),
+            ("", json!(-14), false),
+            ("prompt_tokens", json!(5), true),
+            ("prompt_tokens", json!(14), true),
+            ("prompt_tokens", json!(4), false),
+            ("completion_tokens", json!(9), true),
+            ("completion_tokens", json!(8), false),
+        ] {
+            let mut told = base.clone();
+            told["total_tokens"] = total.clone();
+            let mut expected = json!(["m", 9, 4, 5, 2]);
+            if !fits {
+                expected = json!(["m", wrong, wrong, wrong, wrong]);
+            }
+            for (i, field) in [(1, "prompt_tokens"), (3, "completion_tokens")] {
+                if absent == field {
+                    told[field] = json!(null);
+                    expected[i] = none.clone();
+                }
+            }
+            assert_eq!(usage(told), expected, "{absent} {total}");
+        }
+        let outside = json!({"prompt_tokens":10,"completion_tokens":50,"total_tokens":100,
+            "completion_tokens_details":{"reasoning_tokens":40}});
+        assert_eq!(usage(outside), json!(["m", wrong, none, wrong, wrong]));
 
         let longest = "m".repeat(128);
         let marker = format!("m{}", canary());

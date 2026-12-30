@@ -54,7 +54,7 @@ CASES = [
     ("cli", "trial/harness/relay.py", "    sys.stdin.buffer.read()\n", "",
      "installed_relay_ends_like_its_program"),
     ("cli", "trial/harness/relay.py", "with output:", "if True:",
-     "installed_relay_sends_nothing_after_the_answer"),
+     "installed_relay_sends_no_request_after_the_end"),
     ("cli", "trial/harness/relay.py", "grace if closed(request) else 0", "grace",
      "installed_relay_refuses_requests_that_it_does_not_know"),
     ("cli", "trial/harness/relay.py", "super().parse_request() or self.send_error()", "super().parse_request()",

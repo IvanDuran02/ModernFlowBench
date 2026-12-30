@@ -3,7 +3,7 @@
 use super::planted;
 use crate::remote::{
     Key,
-    reply::{Told, read},
+    reply::{Told, outside, read},
 };
 use serde_json::{Value, json};
 
@@ -117,6 +117,14 @@ fn remote_reply_is_joined_as_the_client_does_it() {
     let text = events(&[delta(json!({"content":"x"})), last, done()]);
     let both = [
         text.replace('\n', "\r\n"),
+        text.replace('\n', "\r"),
+        format!("\u{feff}{text}"),
+        // A stream may have fields of its own, and a piece the same text twice.
+        format!("other: 1\n{text}"),
+        text.replace(
+            "\"delta\":{\"content\"",
+            "\"text\":\"x\",\"delta\":{\"content\"",
+        ),
         text.trim_end().to_owned(),
         events(&[
             delta(json!({"content":"x"})),
@@ -127,7 +135,11 @@ fn remote_reply_is_joined_as_the_client_does_it() {
     ];
     for text in both {
         let told = read(text.as_bytes(), &key());
-        assert!(matches!(told, Told::Complete { .. }), "{text:?} {told:?}");
+        let whole = |reply: &str| reply.contains("\"content\":\"x\"");
+        assert!(
+            matches!(&told, Told::Complete { text, .. } if whole(text)),
+            "{text:?} {told:?}"
+        );
     }
     // Nothing but an end is a reply without text.
     let (whole, _) = complete(&[end("length"), bill(usage()), done()]);
@@ -190,8 +202,12 @@ fn remote_reply_without_its_proper_end_is_cut_off() {
 
 #[test]
 fn remote_reply_says_who_paid() {
+    let who = |pieces: &[Value]| match outside(events(pieces).as_bytes()) {
+        Some((cost, field)) => Err((cost, field)),
+        None => Ok(told(pieces)),
+    };
     let paid = |usage: Value| {
-        told(&[
+        who(&[
             delta(json!({"content":"x"})),
             end("stop"),
             bill(usage),
@@ -202,35 +218,26 @@ fn remote_reply_says_who_paid() {
     const SOURCE: &str = "usage.opencode.billing_source";
     const COST: &str = "usage.cost";
     for (usage, expected) in [
-        (
-            source(json!("balance"), json!(0.00412)),
-            Told::Outside(4120, COST),
-        ),
-        (source(json!("balance"), json!(0)), Told::Outside(0, SOURCE)),
-        (source(json!("free"), json!(0)), Told::Outside(0, SOURCE)),
-        (source(json!("byok"), Value::Null), Told::Outside(0, SOURCE)),
-        (
-            source(json!("a new one"), json!(0)),
-            Told::Outside(0, SOURCE),
-        ),
+        (source(json!("balance"), json!(0.00412)), Err((4120, COST))),
+        (source(json!("balance"), json!(0)), Err((0, SOURCE))),
+        (source(json!("free"), json!(0)), Err((0, SOURCE))),
+        (source(json!("byok"), Value::Null), Err((0, SOURCE))),
+        (source(json!("a new one"), json!(0)), Err((0, SOURCE))),
         // Whatever the source is called, this costs money.
-        (
-            source(json!("go"), json!(0.01)),
-            Told::Outside(10_000, COST),
-        ),
-        (source(json!("go"), json!(1e-9)), Told::Outside(1, COST)),
-        (source(Value::Null, json!(1e-9)), Told::Outside(1, COST)),
+        (source(json!("go"), json!(0.01)), Err((10_000, COST))),
+        (source(json!("go"), json!(1e-9)), Err((1, COST))),
+        (source(Value::Null, json!(1e-9)), Err((1, COST))),
         // Never assume that the subscription paid.
-        (source(json!("go"), Value::Null), Told::NoBill(COST)),
-        (source(json!("go"), json!("0")), Told::NoBill(COST)),
-        (source(json!("go"), json!(-1)), Told::NoBill(COST)),
-        (source(Value::Null, json!(0)), Told::NoBill(SOURCE)),
-        (source(json!(["go"]), json!(0)), Told::NoBill(SOURCE)),
+        (source(json!("go"), Value::Null), Ok(Told::NoBill(COST))),
+        (source(json!("go"), json!("0")), Ok(Told::NoBill(COST))),
+        (source(json!("go"), json!(-1)), Ok(Told::NoBill(COST))),
+        (source(Value::Null, json!(0)), Ok(Told::NoBill(SOURCE))),
+        (source(json!(["go"]), json!(0)), Ok(Told::NoBill(SOURCE))),
         (
             json!({"prompt_tokens":1,"completion_tokens":2}),
-            Told::NoBill(SOURCE),
+            Ok(Told::NoBill(SOURCE)),
         ),
-        (Value::Null, Told::NoBill("usage")),
+        (Value::Null, Ok(Told::NoBill("usage"))),
     ] {
         assert_eq!(paid(usage.clone()), expected, "{usage}");
     }
@@ -246,16 +253,38 @@ fn remote_reply_says_who_paid() {
         usage["opencode"]["billing_source"] = json!("go-plus");
         usage["opencode"]["allowance"] = allowance;
         let told = paid(usage);
-        assert!(matches!(told, Told::Complete { units: seen, .. } if seen == units));
+        assert!(matches!(told, Ok(Told::Complete { units: seen, .. }) if seen == units));
+    }
+    // Counts without a bill, before it or after it, change nothing.
+    let counts = json!({"prompt_tokens":7});
+    for pieces in [
+        [bill(counts.clone()), bill(usage())],
+        [bill(usage()), bill(json!({"completion_tokens":2}))],
+    ] {
+        let mut all = vec![delta(json!({"content":"x"})), end("stop")];
+        all.extend(pieces);
+        all.push(done());
+        let (whole, units) = complete(&all);
+        assert_eq!(
+            (units, &whole["usage"]["prompt_tokens"]),
+            (Some(4120), &json!(1200))
+        );
     }
     // It counts even if the rest is useless or the subscription is named too.
-    let outside = bill(source(json!("balance"), json!(0.5)));
+    let balance = bill(source(json!("balance"), json!(0.5)));
     for pieces in [
-        vec![outside.clone()],
-        vec![outside.clone(), json!("data: {"), end("error"), done()],
-        vec![outside, end("stop"), bill(usage()), done()],
+        vec![balance.clone()],
+        vec![balance.clone(), json!("data: {"), end("error"), done()],
+        vec![balance.clone(), end("stop"), bill(usage()), done()],
+        // Together with an error, and next to a smaller sign.
+        vec![json!({"error":"x","usage":balance["usage"]}), done()],
+        vec![
+            bill(source(json!("balance"), json!(0))),
+            balance.clone(),
+            bill(source(json!("balance"), json!(0))),
+        ],
     ] {
-        assert_eq!(told(&pieces), Told::Outside(500_000, COST));
+        assert_eq!(who(&pieces), Err((500_000, COST)));
     }
 }
 
@@ -268,10 +297,35 @@ fn remote_reply_in_an_unknown_form_is_not_passed_on() {
         (json!("data: \u{fffd}"), "data"),
         (json!({"choices":{}}), "choices"),
         (json!({"choices":[{"delta":{}},{"delta":{}}]}), "choices"),
+        // Before a piece names the model, too.
+        (json!("data: \"ping\""), "data"),
+        (json!("data: []"), "data"),
+        (json!("data: 5"), "data"),
+        (json!({"choices":[5]}), "choices"),
+        (json!({"choices":[null]}), "choices"),
+        (json!({"choices":[{"delta":"x"}]}), "delta"),
+        (json!({"choices":[{"message":{"content":"x"}}]}), "message"),
+        (json!({"choices":[{"text":"x"}]}), "text"),
+        (
+            delta(json!({"function_call":{"name":"read","arguments":"{}"}})),
+            "function_call",
+        ),
         (delta(json!({"content":["x"]})), "content"),
         (delta(json!({"tool_calls":{}})), "tool_calls"),
         (late, "tool_calls"),
         (delta(json!({"tool_calls":[{"id":1}]})), "tool_calls.id"),
+        (
+            delta(json!({"tool_calls":[{"function":{"name":"read"}}]})),
+            "tool_calls.id",
+        ),
+        (
+            delta(json!({"tool_calls":[{"id":"a","function":"x"}]})),
+            "tool_calls.function",
+        ),
+        (
+            delta(json!({"tool_calls":[{"id":"a"}]})),
+            "tool_calls.function.name",
+        ),
         (
             delta(json!({"tool_calls":[{"function":{"name":1}}]})),
             "tool_calls.function.name",
@@ -296,6 +350,42 @@ fn remote_reply_in_an_unknown_form_is_not_passed_on() {
         ];
         pieces.insert(place, piece.clone());
         assert_eq!(told(&pieces), Told::Unreadable(field), "{piece}");
+        if field == "data" {
+            pieces.swap(0, 2);
+            assert_eq!(told(&pieces), Told::Unreadable(field), "{piece}");
+        }
+    }
+    let calls = |count: usize| {
+        let call = |n| json!({"index":n,"id":format!("{n}"),"function":{"name":"read"}});
+        let calls: Vec<_> = (0..count).map(call).collect();
+        told(&[
+            delta(json!({"tool_calls":calls})),
+            end("tool_calls"),
+            bill(usage()),
+            done(),
+        ])
+    };
+    assert!(matches!(calls(256), Told::Complete { .. }));
+    assert_eq!(calls(257), Told::Unreadable("tool_calls"));
+    let part = delta(json!({"tool_calls":[5]}));
+    assert_eq!(
+        told(&[part, end("stop"), bill(usage()), done()]),
+        Told::Unreadable("tool_calls")
+    );
+
+    // No stream at all, but complete. It would come like this again.
+    let mut object = end("stop");
+    object["usage"] = usage();
+    for text in [
+        object.to_string(),
+        format!("{object}\n{object}\n"),
+        "<html>\n<p>data: x</p>".into(),
+        "[DONE]".into(),
+    ] {
+        assert_eq!(read(text.as_bytes(), &key()), Told::Unreadable("data"));
+    }
+    for text in ["", "\n", ": wait\n\n", "event: x\nid: 7\nretry: 5\nda"] {
+        assert_eq!(read(text.as_bytes(), &key()), Told::CutOff, "{text:?}");
     }
     let mut bytes = events(&[end("stop"), bill(usage()), done()]).into_bytes();
     bytes.splice(0..0, *b": \xff\n");

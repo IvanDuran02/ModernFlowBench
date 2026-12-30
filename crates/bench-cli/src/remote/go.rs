@@ -40,6 +40,7 @@ pub enum Case {
     Answered,
     UsedUp,
     Unconnected,
+    TooLate,
     RateLimit,
     Overloaded,
     Closed,
@@ -65,12 +66,13 @@ impl Case {
             Self::Answered => "answered",
             Self::UsedUp => "refused, because the allowance is used up",
             Self::Unconnected => "not sent, because there was no connection",
+            Self::TooLate => "not sent, because the wait was over first",
             Self::RateLimit => "stopped by a limit on requests in a short time",
             Self::Overloaded => "not answered, because the provider had an error or too much load",
             Self::Closed => "connection closed before the reply was complete",
             Self::CutOff => "reply ended in the middle",
             Self::Failed => "provider reported an error in the middle of the reply",
-            Self::Slow => "no complete reply in time",
+            Self::Slow => "no complete reply until the wait was over",
             Self::PaidOutside => "paid by something other than the subscription",
             Self::NoBill => "answered without saying who paid",
             Self::Unreadable => "answered in an unknown form",
@@ -175,6 +177,21 @@ pub(super) fn judge(sent: Sent, key: &Key, operation: Id, now: i64) -> (End, Out
         Reason::Curl(Some(code)) => format!("curl {code}"),
         _ => String::new(),
     };
+    let came = match &sent {
+        Sent::Reply { body, .. } | Sent::Unknown(_, body) => &body[..],
+        Sent::Unsent(_) => &[],
+    };
+    // Whatever else is wrong with the reply, this has to be known.
+    if let Some((usd_micros, field)) = reply::outside(came) {
+        let detail = field.into();
+        let outcome = Outcome::Billed {
+            provider_key,
+            usd_micros,
+            reply: String::new(),
+        };
+        let case = Case::PaidOutside;
+        return (End { case, detail }, outcome);
+    }
     let (status, retry_after, body) = match sent {
         Sent::Reply {
             status,
@@ -185,12 +202,13 @@ pub(super) fn judge(sent: Sent, key: &Key, operation: Id, now: i64) -> (End, Out
             let case = match reason {
                 Reason::Request => Case::BadRequest,
                 Reason::Tool | Reason::Start => Case::Program,
+                Reason::Stopped => Case::TooLate,
                 _ => Case::Unconnected,
             };
             let detail = code(reason);
             return (End { case, detail }, Outcome::Unsent);
         }
-        Sent::Unknown(reason) => {
+        Sent::Unknown(reason, _) => {
             let (case, outcome) = match reason {
                 Reason::Curl(Some(16 | 18 | 52 | 55 | 56 | 92)) => (Case::Closed, broken(None)),
                 Reason::Curl(Some(28)) | Reason::Stopped | Reason::Slept => {
@@ -213,14 +231,6 @@ pub(super) fn judge(sent: Sent, key: &Key, operation: Id, now: i64) -> (End, Out
                     reply: text,
                 };
                 (Case::Answered, "", outcome)
-            }
-            Told::Outside(usd_micros, field) => {
-                let outcome = Outcome::Billed {
-                    provider_key,
-                    usd_micros,
-                    reply: String::new(),
-                };
-                (Case::PaidOutside, field, outcome)
             }
             Told::CutOff => (Case::CutOff, "", broken(None)),
             Told::Failed => (Case::Failed, "", broken(None)),
@@ -273,7 +283,7 @@ pub(super) fn window(sent: Sent) -> Result<Window, End> {
     let (status, body) = match sent {
         Sent::Reply { status, body, .. } => (status, body),
         Sent::Unsent(Reason::Tool | Reason::Start) => return Err(Case::Program.into()),
-        Sent::Unknown(Reason::Key) => return Err(Case::KeyReturned.into()),
+        Sent::Unknown(Reason::Key, _) => return Err(Case::KeyReturned.into()),
         _ => return Err(Case::Unconnected.into()),
     };
     let case = match status {

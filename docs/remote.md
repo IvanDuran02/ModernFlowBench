@@ -15,7 +15,7 @@ This part of M3.6 sends one request to OpenCode Go, says what is certain afterwa
 | --- | --- |
 | `Reply` | curl ended normally. The status can be an error. A reply that did not say its length can still be cut off, so whatever reads it has to look for a proper end. |
 | `Unsent` | Proof that no part of the request left. Either curl never got the address, or three signs agree: it ended with code 6, 7, 28, 35 or 60, the encrypted connection was never complete, and it sent 0 bytes. |
-| `Unknown` | Everything else. The provider may have worked on it, so never send it again. This includes a reply that is too large, cut off, not complete in time or contains the key. |
+| `Unknown` | Everything else. The provider may have worked on it, so never send it again. This includes a reply that is too large, cut off, not complete in time or contains the key. What came of it is only used to find out who paid. |
 
 The number of bytes alone proves nothing. curl 8.24.0 also reported 0 when a complete connection was reset during the first write.
 
@@ -35,11 +35,13 @@ While nothing else happens, the kernel asks the other side every 3 seconds wheth
 
 The approved request is sent with two changes: the reply comes in pieces, and the last piece says what it cost. The worker still gets one complete reply, without the cost.
 
+The first row that fits counts:
+
 | Answer | [Outcome](broker.md) | Run |
 | --- | --- | --- |
+| Any status and any end, also a broken one, if what came names another `billing_source` or a `cost` above 0 | `Billed` | **stops** |
 | 200, complete, `billing_source` is `go` or `go-plus` and `cost` is 0 | `Accepted`, with `allowance` in millionths of a dollar | goes on |
-| 200 with any other `billing_source` or a `cost` above 0, even if the reply is not complete | `Billed` | **stops** |
-| 200, complete, but it does not say who paid, has an unknown form or contains the key | `Uncertain` | **stops** |
+| 200, but it is no stream, or it is complete and does not say who paid, has an unknown form or contains the key | `Uncertain` | **stops** |
 | 200 without its end, or with an error in the middle | broken | goes on |
 | 429 with `GoUsageLimitError` or `BudgetLimitError`, 402 with `CreditLimitExceeded` | `Refused`, the allowance is used up | waits for the next window |
 | Any other 429, any 5xx | broken, with the time from `Retry-After` | goes on |
@@ -53,6 +55,7 @@ The approved request is sent with two changes: the reply comes in pieces, and th
 - **Stops** means that no other attempt starts, because the next call would most likely end in the same way or could cost money.
 - `[DONE]` alone is not the end. The bill can follow it, so curl reads until the connection ends. If only `[DONE]` or `finish_reason` is missing, the form is unknown and the run stops. It would be the same after another try.
 - The key can be split over two pieces or written with an escape. So it is searched again in the joined reply and in the decoded arguments of each call.
+- **An unknown form is never guessed.** That includes a whole message instead of pieces, a call without ID or name, and more than 256 calls in one reply. The agent would otherwise get an empty or changed answer.
 - Pieces are joined as the provider's client does it. Thoughts that come only as `reasoning_details` are left out, because a later request with them would be refused.
 - After each attempt the connection says how its calls ended, counted by our own names for each case. A connection that broke and a reply that took too long are always counted apart. If something helps to find the cause, it is added: the status, curl's exit code, or the name of the field that is missing or unknown. Its value and the provider's text are never shown.
 

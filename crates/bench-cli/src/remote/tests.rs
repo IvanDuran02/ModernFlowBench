@@ -41,8 +41,24 @@ fn chat(body: &str) -> Ask<'_> {
     Ask::Chat { session, body }
 }
 
-fn send(todo: &Value) -> Sent {
+/// Without the bytes that came, which only matter for the bill.
+fn unknown(reason: Reason) -> Sent {
+    Sent::Unknown(reason, vec![])
+}
+
+fn bare(sent: Sent) -> Sent {
+    match sent {
+        Sent::Unknown(reason, _) => unknown(reason),
+        sent => sent,
+    }
+}
+
+fn all(todo: &Value) -> Sent {
     sender(&script()).send(&chat(&todo.to_string()), &mut || Some(HOUR))
+}
+
+fn send(todo: &Value) -> Sent {
+    bare(all(todo))
 }
 
 fn reply(sent: Sent) -> Value {
@@ -130,7 +146,7 @@ fn remote_unsent_needs_every_sign() {
             let expected = if proof {
                 Sent::Unsent(reason)
             } else {
-                Sent::Unknown(reason)
+                unknown(reason)
             };
             assert_eq!(send(&json!({"exit":code,"report":report})), expected);
         }
@@ -139,12 +155,12 @@ fn remote_unsent_needs_every_sign() {
     for code in [1, 2, 16, 18, 23, 52, 55, 56, 92] {
         assert_eq!(
             send(&json!({"exit":code,"report":report})),
-            Sent::Unknown(Reason::Curl(Some(code)))
+            unknown(Reason::Curl(Some(code)))
         );
     }
     assert_eq!(
         send(&json!({"exit":63,"report":report})),
-        Sent::Unknown(Reason::TooLarge)
+        unknown(Reason::TooLarge)
     );
     // Without a readable report nothing is certain.
     for report in [
@@ -159,16 +175,37 @@ fn remote_unsent_needs_every_sign() {
     ] {
         assert_eq!(
             send(&json!({"exit":7,"report":report})),
-            Sent::Unknown(Reason::Report),
+            unknown(Reason::Report),
             "{report:?}"
         );
     }
     for signal in [9, 11] {
-        assert_eq!(
-            send(&json!({"signal":signal})),
-            Sent::Unknown(Reason::Report)
-        );
+        assert_eq!(send(&json!({"signal":signal})), unknown(Reason::Report));
     }
+}
+
+#[test]
+fn remote_reply_that_broke_off_still_shows_what_came() {
+    let report = "mfb-1 200 300 0.001 \n";
+    for (code, reason) in [
+        (18, Reason::Curl(Some(18))),
+        (56, Reason::Curl(Some(56))),
+        (63, Reason::TooLarge),
+    ] {
+        let sent = all(&json!({"exit":code,"report":report,"answer":"data: 1"}));
+        assert_eq!(sent, Sent::Unknown(reason, b"data: 1".to_vec()));
+    }
+    let sent = all(&json!({"signal":9,"answer":"data: 1"}));
+    assert_eq!(sent, Sent::Unknown(Reason::Report, b"data: 1".to_vec()));
+    let sent = all(&json!({"echo":1}));
+    assert!(matches!(sent, Sent::Unknown(Reason::Key, body) if !body.is_empty()));
+    // Also if nobody waits for the rest.
+    let dir = Scratch::new();
+    let mark = dir.0.join("sent");
+    let body = json!({"early":"data: 1","mark":mark,"wait":20}).to_string();
+    let mut until = || (!mark.exists()).then_some(HOUR);
+    let sent = sender(&script()).send(&chat(&body), &mut until);
+    assert_eq!(sent, Sent::Unknown(Reason::Stopped, b"data: 1".to_vec()));
 }
 
 #[test]
@@ -200,7 +237,7 @@ fn remote_reply_is_complete_and_never_contains_the_key() {
         let report = format!("mfb-1 {status} 300 0.001 \n");
         assert_eq!(
             send(&json!({"report":report})),
-            Sent::Unknown(Reason::Curl(Some(0)))
+            unknown(Reason::Curl(Some(0)))
         );
     }
     let Sent::Reply { body, .. } = send(&json!({"size":MAX_STREAM})) else {
@@ -209,13 +246,13 @@ fn remote_reply_is_complete_and_never_contains_the_key() {
     assert_eq!(body.len(), MAX_STREAM);
     assert_eq!(
         send(&json!({"size":MAX_STREAM + 1})),
-        Sent::Unknown(Reason::TooLarge)
+        unknown(Reason::TooLarge)
     );
     assert_eq!(
         send(&json!({"report":"x".repeat(200_000)})),
-        Sent::Unknown(Reason::Report)
+        unknown(Reason::Report)
     );
-    assert_eq!(send(&json!({"echo":1})), Sent::Unknown(Reason::Key));
+    assert_eq!(send(&json!({"echo":1})), unknown(Reason::Key));
     // The usage page is much smaller.
     let dir = Scratch::new();
     for (size, fits) in [(MAX_REPLY, true), (MAX_REPLY + 1, false)] {
@@ -223,7 +260,7 @@ fn remote_reply_is_complete_and_never_contains_the_key() {
         symlink(script(), &curl).unwrap();
         match sender(&curl).send(&Ask::Usage, &mut || Some(HOUR)) {
             Sent::Reply { body, .. } => assert!(fits && body.len() == size),
-            sent => assert!(!fits && sent == Sent::Unknown(Reason::TooLarge)),
+            sent => assert!(!fits && bare(sent) == unknown(Reason::TooLarge)),
         }
     }
 }
@@ -277,7 +314,7 @@ fn remote_stops_when_nobody_waits() {
     let mut until = || (!mark.exists()).then_some(HOUR);
     assert_eq!(
         sender.send(&chat(&body), &mut until),
-        Sent::Unknown(Reason::Stopped)
+        unknown(Reason::Stopped)
     );
     // A reply that was already there still counts.
     let mark = dir.0.join("answered");
@@ -335,7 +372,7 @@ fn remote_never_connects_after_a_sleep() {
         });
         (sent, asked)
     };
-    let stopped = Sent::Unknown(Reason::Slept);
+    let stopped = unknown(Reason::Slept);
     assert_eq!(slept(json!({"wait":30}), 0), (stopped, 1));
     // The reply has begun, so the request had already left.
     let (sent, _) = slept(json!({"early":"{","wait":1,"size":3}), 2);

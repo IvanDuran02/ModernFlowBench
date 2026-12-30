@@ -25,6 +25,13 @@ const FOLDER: &str = "MFB_TEST_REMOTE_FOLDER";
 const GO: &str = "https://opencode.ai:8443/inference/go";
 const CURL: &str = "/usr/bin/curl";
 
+fn why(sent: &Sent) -> Option<Reason> {
+    match sent {
+        Sent::Unknown(reason, _) => Some(*reason),
+        _ => None,
+    }
+}
+
 #[test]
 #[ignore = "lab only, requires Bubblewrap, openssl and unprivileged Linux namespaces"]
 fn real_curl_against_a_fake_provider() {
@@ -305,7 +312,7 @@ impl<'a> Lab<'a> {
             let sent = self.sender.send(&Ask::Usage, &mut || Some(seconds(9, 9)));
             match (size, sent) {
                 (Some(size), Sent::Reply { body, .. }) => assert_eq!(body.len(), size),
-                (None, sent) => assert_eq!(sent, Sent::Unknown(Reason::TooLarge)),
+                (None, sent) => assert_eq!(why(&sent), Some(Reason::TooLarge)),
                 (_, sent) => panic!("{mode}: {sent:?}"),
             }
             let log = self.seen(mode);
@@ -353,9 +360,9 @@ impl<'a> Lab<'a> {
                 let mut left = || (began.elapsed() < Duration::from_secs(1)).then(|| seconds(9, 9));
                 let sent = self.sender.send(&chat(body), &mut left);
                 match reason {
-                    Some(reason) => assert_eq!(sent, Sent::Unknown(reason), "{mode}"),
+                    Some(reason) => assert_eq!(why(&sent), Some(reason), "{mode}"),
                     None => assert!(
-                        matches!(sent, Sent::Unknown(Reason::Curl(Some(_)))),
+                        matches!(why(&sent), Some(Reason::Curl(Some(_)))),
                         "{mode}: {sent:?}"
                     ),
                 }
@@ -370,8 +377,9 @@ impl<'a> Lab<'a> {
     /// waits until the kernel has noticed that the provider is gone.
     fn pieces(&self) {
         let _server = self.serve("stream");
-        let stopped = |sent: &Sent| *sent == Sent::Unknown(Reason::Stopped);
-        let broken = |sent: &Sent| matches!(sent, Sent::Unknown(Reason::Curl(Some(18 | 56))));
+        let stopped = |sent: &Sent| why(sent) == Some(Reason::Stopped);
+        // What came before it broke can say who paid.
+        let broken = |sent: &Sent| matches!(sent, Sent::Unknown(Reason::Curl(Some(18 | 56)), body) if *body == b"data: {}\n\n".repeat(3));
         let cases: [(&str, u64, Check); 6] = [
             ("endless", 8, stopped),
             ("silent", 8, stopped),
@@ -416,7 +424,7 @@ impl<'a> Lab<'a> {
                 let left = seconds(if awake { 9 } else { 0 }, 9);
                 (began.elapsed() < Duration::from_secs(8)).then_some(left)
             });
-            assert_eq!(sent, Sent::Unknown(Reason::Slept), "{mode}");
+            assert_eq!(why(&sent), Some(Reason::Slept), "{mode}");
             // Time for a request that should not exist.
             sleep(Duration::from_secs(1));
             let log = self.seen(mode);
@@ -444,7 +452,7 @@ impl<'a> Lab<'a> {
             }
             Some(seconds(9, 9))
         });
-        assert_eq!(sent, Sent::Unknown(Reason::Report));
+        assert_eq!(why(&sent), Some(Reason::Report));
         self.seen("slow");
     }
 

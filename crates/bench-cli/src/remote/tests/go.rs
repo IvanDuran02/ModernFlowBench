@@ -1,5 +1,5 @@
 //! What each answer means for the call and for the run.
-use super::{HOUR, planted, script};
+use super::{HOUR, planted, script, unknown};
 use crate::{
     broker::{Call, Id, Outcome, Provider, Refusal, tests::Scratch},
     remote::{
@@ -121,7 +121,7 @@ fn remote_answer_counts_only_with_proof() {
         // The same names with another status prove nothing.
         (
             answer(200, None, limit("GoUsageLimitError")),
-            Case::CutOff,
+            Case::Unreadable,
             nothing,
         ),
         (
@@ -171,42 +171,86 @@ fn remote_answer_counts_only_with_proof() {
             Case::Unconnected,
             "unsent",
         ),
-        (Sent::Unsent(Reason::Stopped), Case::Unconnected, "unsent"),
+        (Sent::Unsent(Reason::Stopped), Case::TooLate, "unsent"),
         (Sent::Unsent(Reason::Tool), Case::Program, "unsent"),
         (Sent::Unsent(Reason::Request), Case::BadRequest, "unsent"),
-        (Sent::Unknown(Reason::Stopped), Case::Slow, nothing),
-        (Sent::Unknown(Reason::Slept), Case::Slow, nothing),
-        (Sent::Unknown(Reason::Curl(Some(28))), Case::Slow, nothing),
-        (Sent::Unknown(Reason::Key), Case::KeyReturned, nothing),
-        (Sent::Unknown(Reason::TooLarge), Case::TooLarge, nothing),
-        (Sent::Unknown(Reason::Report), Case::Program, nothing),
-        (Sent::Unknown(Reason::Curl(None)), Case::Program, nothing),
-        (
-            Sent::Unknown(Reason::Curl(Some(35))),
-            Case::Program,
-            nothing,
-        ),
+        (unknown(Reason::Stopped), Case::Slow, nothing),
+        (unknown(Reason::Slept), Case::Slow, nothing),
+        (unknown(Reason::Curl(Some(28))), Case::Slow, nothing),
+        (unknown(Reason::Key), Case::KeyReturned, nothing),
+        (unknown(Reason::TooLarge), Case::TooLarge, nothing),
+        (unknown(Reason::Report), Case::Program, nothing),
+        (unknown(Reason::Curl(None)), Case::Program, nothing),
+        (unknown(Reason::Curl(Some(35))), Case::Program, nothing),
     ] {
         let what = format!("{sent:?}");
         // Never the provider's text, only what helps to find the cause.
         let detail = match (&sent, case) {
+            (
+                Sent::Reply {
+                    status: 200, body, ..
+                },
+                Case::Unreadable,
+            ) if !body.starts_with(b"data") => "data",
             (Sent::Reply { status: 200, .. }, Case::PaidOutside) => "usage.opencode.billing_source",
             (Sent::Reply { status: 200, .. }, Case::NoBill) => "usage.cost",
             (Sent::Reply { status: 200, .. }, Case::Unreadable) => "content",
             (Sent::Reply { status: 200, .. }, _) => "",
             (Sent::Reply { status, .. }, _) => &format!("status {status}"),
             (Sent::Unsent(Reason::Curl(Some(code))), _)
-            | (Sent::Unknown(Reason::Curl(Some(code))), _) => &format!("curl {code}"),
+            | (Sent::Unknown(Reason::Curl(Some(code)), _), _) => &format!("curl {code}"),
             _ => "",
         };
         let expected = (case, detail.to_owned(), outcome.to_owned());
         assert_eq!(judged(sent), expected, "{what}");
     }
     for code in [16, 18, 52, 55, 56, 92] {
-        let sent = Sent::Unknown(Reason::Curl(Some(code)));
+        let sent = unknown(Reason::Curl(Some(code)));
         let expected = (Case::Closed, format!("curl {code}"), nothing.into());
         assert_eq!(judged(sent), expected);
     }
+}
+
+/// Money left the balance, so no way of ending badly may hide it.
+#[test]
+fn remote_bill_from_outside_counts_whatever_happened_to_the_reply() {
+    let usage = json!({"cost":0.5,"opencode":{"billing_source":"balance"}});
+    let object = json!({"choices":[{"message":{"content":"x"}}],"usage":usage});
+    let stream = format!("data: {object}\n\ndata: [DONE]\n\n");
+    let expected = |sent: Sent| {
+        let what = format!("{sent:?}");
+        let billed = "billed 500000 \"\"".to_owned();
+        let expected = (Case::PaidOutside, "usage.cost".to_owned(), billed);
+        assert_eq!(judged(sent), expected, "{what}");
+    };
+    for reason in [
+        Reason::Curl(Some(56)),
+        Reason::Curl(Some(18)),
+        Reason::Curl(Some(28)),
+        Reason::Curl(None),
+        Reason::Stopped,
+        Reason::TooLarge,
+        Reason::Report,
+        Reason::Key,
+    ] {
+        expected(Sent::Unknown(reason, stream.clone().into()));
+    }
+    for status in [200, 201, 429, 500] {
+        for body in [
+            stream.clone(),
+            stream.replace('\n', "\r"),
+            format!("\u{feff}{stream}"),
+            object.to_string(),
+            serde_json::to_string_pretty(&object).unwrap(),
+            format!("{{\"choices\":[]}}\n{object}\n{{\"cut"),
+        ] {
+            expected(answer(status, None, body));
+        }
+    }
+    // The same without any sign of it.
+    let go = stream.replace("0.5", "0").replace("balance", "go");
+    let broken = Sent::Unknown(Reason::Curl(Some(56)), go.into());
+    assert_eq!(judged(broken).0, Case::Closed);
 }
 
 #[test]
@@ -271,11 +315,8 @@ fn remote_window_is_open_only_if_the_page_says_so() {
             stop(Case::Unconnected, ""),
         ),
         (Sent::Unsent(Reason::Tool), stop(Case::Program, "")),
-        (
-            Sent::Unknown(Reason::Curl(Some(56))),
-            stop(Case::Unconnected, ""),
-        ),
-        (Sent::Unknown(Reason::Key), stop(Case::KeyReturned, "")),
+        (unknown(Reason::Curl(Some(56))), stop(Case::Unconnected, "")),
+        (unknown(Reason::Key), stop(Case::KeyReturned, "")),
     ] {
         let what = format!("{sent:?}");
         assert_eq!(window(sent), expected, "{what}");
@@ -306,12 +347,17 @@ fn remote_provider_counts_every_end_and_remembers_a_stop() {
         Key::new(&planted()).unwrap(),
     );
     let mut provider = OpenCodeGo::new(sender.unwrap());
+    let mut keys = Vec::new();
     let mut send = |attempt: &[u8], status: u16, text: String| {
         let left = || Some(HOUR);
         let call = Call::alone(Id::of(text.as_bytes()), Id::of(attempt), &left);
         let input = json!({"answer":text,"log":log,
             "report":format!("mfb-1 {status} 300 0.001 \n")});
-        let outcome = brief(&provider.send(&input.to_string(), &call));
+        let outcome = provider.send(&input.to_string(), &call);
+        if let Outcome::Accepted { provider_key, .. } = outcome {
+            keys.push(provider_key);
+        }
+        let outcome = brief(&outcome);
         (outcome, provider.stopped().cloned())
     };
     let accepted = "accepted Some(2000) true".to_owned();
@@ -342,6 +388,10 @@ fn remote_provider_counts_every_end_and_remembers_a_stop() {
         ]
     );
     assert_eq!(provider.seen(), Vec::<String>::new());
+
+    // The ledger takes the same key twice for a second bill of one call.
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
 
     // One session for all calls of an attempt, and another one for the next.
     let log = fs::read_to_string(log).unwrap();

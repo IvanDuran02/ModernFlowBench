@@ -15,9 +15,6 @@ pub(super) enum Told {
         /// Millionths of a dollar that count towards the allowance.
         units: Option<u64>,
     },
-    /// Paid by something else, complete or not, in millionths of a dollar. The
-    /// field with this name says so.
-    Outside(u64, &'static str),
     /// Without its proper end, so something is missing.
     CutOff,
     /// The provider says that it failed on the way.
@@ -31,6 +28,8 @@ pub(super) enum Told {
     Key,
 }
 
+const DATA: &str = "data:";
+const MOST_CALLS: usize = 256;
 const SOURCE: &str = "usage.opencode.billing_source";
 const COST: &str = "usage.cost";
 /// The provider's client reads thoughts under each of these names.
@@ -48,27 +47,47 @@ const FAILED: [&str; 4] = [
     "aborted",
 ];
 
+/// Whether something else than the subscription has paid, in whatever form the
+/// reply came and wherever it ended. One sign is enough: the most millionths of
+/// a dollar that it names, and the field that says so.
+pub(super) fn outside(bytes: &[u8]) -> Option<(u64, &'static str)> {
+    let (text, _) = decoded(bytes);
+    let mut most = None;
+    let mut look = |text: &str| {
+        let value: Value = serde_json::from_str(text).unwrap_or_default();
+        if let Bill::Outside(cost, field) = bill(&value["usage"]) {
+            most = most.max(Some((cost, field)));
+        }
+    };
+    pieces(&text).for_each(|piece| look(&piece));
+    // One object, or one in each line, instead of the stream that we asked for.
+    let lines = text.lines().filter(|line| !line.starts_with(DATA));
+    lines.for_each(&mut look);
+    look(&text);
+    most
+}
+
+/// What a reply with status 200 says. Ask [`outside`] first.
 pub(super) fn read(bytes: &[u8], key: &Key) -> Told {
-    let text = String::from_utf8_lossy(bytes);
+    let (text, valid) = decoded(bytes);
     let mut joined = Joined::default();
     let mut bad = Vec::new();
     for piece in pieces(&text) {
-        // Go on, because a later piece can say who paid.
+        // Go on, because a later piece can say that the provider failed.
         bad.extend(joined.add(&piece).err());
     }
-    let units = match joined.bill() {
-        Ok(Bill::Outside(cost, field)) => return Told::Outside(cost, field),
-        Ok(Bill::Included(units)) => Ok(units),
-        Err(field) => Err(field),
-    };
+    let units = joined.bill();
     if bad.contains(&Told::Failed) {
         return Told::Failed;
+    }
+    if !is_stream(&text) {
+        return Told::Unreadable("data");
     }
     if !joined.done && (joined.end.is_none() || units.is_err()) {
         return Told::CutOff;
     }
     // It would come in the same form again, so never call it cut off.
-    if matches!(text, Cow::Owned(_)) {
+    if !valid {
         bad.push(Told::Unreadable("UTF-8"));
     }
     if !joined.done {
@@ -80,6 +99,9 @@ pub(super) fn read(bytes: &[u8], key: &Key) -> Told {
     let Some(end) = joined.end.take() else {
         return Told::Unreadable("finish_reason");
     };
+    if let Some(field) = joined.calls.iter().find_map(Call::lacks) {
+        return Told::Unreadable(field);
+    }
     let units = match units {
         Ok(units) => units,
         Err(field) => return Told::NoBill(field),
@@ -94,6 +116,25 @@ pub(super) fn read(bytes: &[u8], key: &Key) -> Told {
     Told::Complete { text, units }
 }
 
+/// The text with one kind of line end, and whether all of it was text.
+fn decoded(bytes: &[u8]) -> (String, bool) {
+    let text = String::from_utf8_lossy(bytes);
+    let valid = matches!(text, Cow::Borrowed(_));
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    (text.replace("\r\n", "\n").replace('\r', "\n"), valid)
+}
+
+/// False for a page or an object instead of a stream. The beginning of a stream
+/// is one too, even in the middle of its first word.
+fn is_stream(text: &str) -> bool {
+    let fields = [":", DATA, "event:", "id:", "retry:"];
+    let known = |line: &str| {
+        let mut fields = fields.iter();
+        line.is_empty() || fields.any(|name| line.starts_with(name) || name.starts_with(line))
+    };
+    text.lines().any(|line| line.starts_with(DATA)) || text.lines().all(known)
+}
+
 /// What each event says, without comments and signs of life.
 fn pieces(text: &str) -> impl Iterator<Item = String> {
     let mut data = Vec::new();
@@ -104,10 +145,7 @@ fn pieces(text: &str) -> impl Iterator<Item = String> {
             let silent = event.is_empty() || event.starts_with(':');
             return (!silent).then_some(event);
         }
-        data.extend(
-            line.strip_prefix("data:")
-                .map(|text| text.trim().to_owned()),
-        );
+        data.extend(line.strip_prefix(DATA).map(|text| text.trim().to_owned()));
         None
     })
 }
@@ -115,6 +153,26 @@ fn pieces(text: &str) -> impl Iterator<Item = String> {
 enum Bill {
     Included(Option<u64>),
     Outside(u64, &'static str),
+    /// This field is missing or has an unknown form.
+    Unclear(&'static str),
+}
+
+/// Who paid, if this is the usage of a reply.
+fn bill(usage: &Value) -> Bill {
+    let millionths = |dollars: &Value| {
+        let dollars = dollars.as_f64().filter(|d| *d >= 0.0)?;
+        // At least one, unless it is exactly nothing.
+        Some(((dollars * 1e6).round() as u64).max(u64::from(dollars > 0.0)))
+    };
+    let told = &usage["opencode"];
+    let cost = millionths(&usage["cost"]);
+    match (told["billing_source"].as_str(), cost) {
+        (_, Some(cost @ 1..)) => Bill::Outside(cost, COST),
+        (Some("go" | "go-plus"), Some(0)) => Bill::Included(millionths(&told["allowance"])),
+        (Some("go" | "go-plus"), None) => Bill::Unclear(COST),
+        (None, _) => Bill::Unclear(SOURCE),
+        (Some(_), _) => Bill::Outside(0, SOURCE),
+    }
 }
 
 #[derive(Default)]
@@ -123,6 +181,16 @@ struct Call {
     id: String,
     name: String,
     arguments: String,
+}
+
+impl Call {
+    fn lacks(&self) -> Option<&'static str> {
+        match self {
+            Self { id, .. } if id.is_empty() => Some("tool_calls.id"),
+            Self { name, .. } if name.is_empty() => Some("tool_calls.function.name"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -142,6 +210,8 @@ impl Joined {
             return Ok(());
         }
         let mut piece: Value = serde_json::from_str(piece).map_err(|_| Told::Unreadable("data"))?;
+        // Some servers send `null` as a sign of life.
+        object(&piece, "data")?;
         if !piece["usage"].is_null() {
             self.usage.push(piece["usage"].take());
         }
@@ -155,12 +225,20 @@ impl Joined {
             Value::Null => return Ok(()),
             Value::Array(list) => match &list[..] {
                 [] => return Ok(()),
-                [only] => only,
+                [only @ Value::Object(_)] => only,
                 _ => return Err(Told::Unreadable("choices")),
             },
             _ => return Err(Told::Unreadable("choices")),
         };
-        let delta = &choice["delta"];
+        let delta = object(&choice["delta"], "delta")?;
+        // Other forms of a reply. Without them it would look empty.
+        let whole = |name: &&str| delta.is_null() && !choice[*name].is_null();
+        if let Some(name) = ["message", "text"].into_iter().find(whole) {
+            return Err(Told::Unreadable(name));
+        }
+        if !delta["function_call"].is_null() {
+            return Err(Told::Unreadable("function_call"));
+        }
         for name in TEXTS {
             let more = text(&delta[name], name)?;
             if !more.is_empty() {
@@ -171,6 +249,9 @@ impl Joined {
             Value::Null => {}
             Value::Array(parts) if parts.is_empty() || self.end.is_none() => {
                 for part in parts {
+                    if !part.is_object() {
+                        return Err(Told::Unreadable("tool_calls"));
+                    }
                     self.call(part)?;
                 }
             }
@@ -190,7 +271,7 @@ impl Joined {
     /// use one index for all calls, and then a new ID begins a new call.
     fn call(&mut self, part: &Value) -> Result<(), Told> {
         let index = part["index"].as_u64();
-        let function = &part["function"];
+        let function = object(&part["function"], "tool_calls.function")?;
         let id = text(&part["id"], "tool_calls.id")?;
         let name = text(&function["name"], "tool_calls.function.name")?;
         let arguments = text(&function["arguments"], "tool_calls.function.arguments")?;
@@ -198,7 +279,12 @@ impl Joined {
             (index.is_none() || call.index == index)
                 && (id.is_empty() || call.id.is_empty() || call.id == id)
         };
-        let place = self.calls.iter().rposition(ours).unwrap_or_else(|| {
+        let place = self.calls.iter().rposition(ours);
+        // Each part looks through all of them.
+        if place.is_none() && self.calls.len() == MOST_CALLS {
+            return Err(Told::Unreadable("tool_calls"));
+        }
+        let place = place.unwrap_or_else(|| {
             self.calls.push(Call {
                 index,
                 ..Call::default()
@@ -216,29 +302,17 @@ impl Joined {
         Ok(())
     }
 
-    /// One sign that something else paid is enough. Without any bill, the name
-    /// of what is missing.
-    fn bill(&self) -> Result<Bill, &'static str> {
-        let millionths = |dollars: &Value| {
-            let dollars = dollars.as_f64().filter(|d| *d >= 0.0)?;
-            // At least one, unless it is exactly nothing.
-            Some(((dollars * 1e6).round() as u64).max(u64::from(dollars > 0.0)))
-        };
-        let mut bill = Err("usage");
+    /// What counts towards the allowance, or the name of what is missing.
+    fn bill(&self) -> Result<Option<u64>, &'static str> {
+        let mut told = Err("usage");
         for usage in &self.usage {
-            let told = &usage["opencode"];
-            let cost = millionths(&usage["cost"]);
-            match (told["billing_source"].as_str(), cost) {
-                (_, Some(cost @ 1..)) => return Ok(Bill::Outside(cost, COST)),
-                (Some("go" | "go-plus"), Some(0)) => {
-                    bill = Ok(Bill::Included(millionths(&told["allowance"])));
-                }
-                (Some("go" | "go-plus"), None) => bill = bill.or(Err(COST)),
-                (None, _) => bill = bill.or(Err(SOURCE)),
-                (Some(_), _) => return Ok(Bill::Outside(0, SOURCE)),
+            match bill(usage) {
+                Bill::Included(units) => told = Ok(units),
+                Bill::Unclear(field) => told = told.or(Err(field)),
+                Bill::Outside(_, field) => return Err(field),
             }
         }
-        bill
+        told
     }
 
     /// The key can be split over two pieces or written with an escape. The
@@ -273,6 +347,14 @@ impl Joined {
             reply["usage"] = usage;
         }
         reply.to_string()
+    }
+}
+
+/// An object or nothing.
+fn object<'a>(value: &'a Value, field: &'static str) -> Result<&'a Value, Told> {
+    match value {
+        Value::Null | Value::Object(_) => Ok(value),
+        _ => Err(Told::Unreadable(field)),
     }
 }
 

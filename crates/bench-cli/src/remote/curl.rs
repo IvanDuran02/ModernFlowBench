@@ -23,7 +23,8 @@ const CURL: &str = "/usr/bin/curl";
 const SETPRIV: &str = "/usr/bin/setpriv";
 /// The first release whose `max-filesize` also stops a reply of unknown length.
 const OLDEST: (u32, u32) = (8, 4);
-pub const MAX_BODY: usize = 2 << 20;
+/// A worker's request of 2 MiB at most, with room for what `go::streamed` adds.
+pub const MAX_BODY: usize = (2 << 20) + 128;
 pub const MAX_REPLY: usize = 512 << 10;
 /// A streamed reply repeats several hundred bytes around every few letters.
 pub const MAX_STREAM: usize = 64 << 20;
@@ -56,8 +57,10 @@ pub enum Sent {
     },
     /// Proof that no part of the request left this computer.
     Unsent(Reason),
-    /// The provider may have worked on it. Never send it again.
-    Unknown(Reason),
+    /// The provider may have worked on it. Never send it again. These are the
+    /// bytes that came. They can end anywhere and contain the key, so they are
+    /// only good for finding out who paid.
+    Unknown(Reason, Vec<u8>),
 }
 
 /// Our own names. The provider's text and curl's messages are never shown.
@@ -179,7 +182,7 @@ impl Sender {
                 } else {
                     Reason::Report
                 };
-                return ended(handed, reason);
+                return ended(handed, reason, reply.bytes);
             }
             if !open && let Ok(Some(status)) = curl.0.try_wait() {
                 if !handed {
@@ -189,12 +192,12 @@ impl Sender {
             }
             let asked = Instant::now();
             let Some(now) = left().filter(|now| !now.reply.is_zero()) else {
-                return ended(handed, Reason::Stopped);
+                return ended(handed, Reason::Stopped, reply.bytes);
             };
             if now.send.is_zero() && handed && reply.bytes.is_empty() && Instant::now() < connects {
                 // curl's clock stands still while the computer sleeps. It would
                 // go on connecting and send the request after the deadline.
-                return Sent::Unknown(Reason::Slept);
+                return Sent::Unknown(Reason::Slept, reply.bytes);
             }
             if let Some(pipe) = &mut config {
                 let connect = now.send.saturating_sub(EARLY).min(CONNECT);
@@ -263,10 +266,10 @@ impl Sender {
     fn judge(&self, status: ExitStatus, report: &[u8], body: Vec<u8>) -> Sent {
         let code = status.code();
         let Some(report) = Report::read(report) else {
-            return Sent::Unknown(Reason::Report);
+            return Sent::Unknown(Reason::Report, body);
         };
         match code {
-            Some(0) if self.key.is_in(&body) => Sent::Unknown(Reason::Key),
+            Some(0) if self.key.is_in(&body) => Sent::Unknown(Reason::Key, body),
             Some(0) if (200..=599).contains(&report.status) => Sent::Reply {
                 status: report.status,
                 retry_after: report.retry_after,
@@ -278,15 +281,15 @@ impl Sender {
             Some(6 | 7 | 28 | 35 | 60) if !report.secured && report.sent == 0 => {
                 Sent::Unsent(Reason::Curl(code))
             }
-            Some(63) => Sent::Unknown(Reason::TooLarge),
-            _ => Sent::Unknown(Reason::Curl(code)),
+            Some(63) => Sent::Unknown(Reason::TooLarge, body),
+            _ => Sent::Unknown(Reason::Curl(code), body),
         }
     }
 }
 
-fn ended(handed: bool, reason: Reason) -> Sent {
+fn ended(handed: bool, reason: Reason, bytes: Vec<u8>) -> Sent {
     if handed {
-        Sent::Unknown(reason)
+        Sent::Unknown(reason, bytes)
     } else {
         Sent::Unsent(reason)
     }

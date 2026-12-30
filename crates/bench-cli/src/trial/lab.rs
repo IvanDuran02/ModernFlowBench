@@ -506,7 +506,7 @@ fn a_worker_without_its_interpreter_has_not_failed() {
 #[test]
 #[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
 fn installed_program_endings_reach_the_coordinator() {
-    use tests::installed::{EXITS, ending, executable};
+    use tests::installed::{EXITS, crowded, ending, executable};
 
     let plan = hasty();
     let run = |bytes: &[u8]| {
@@ -529,6 +529,16 @@ fn installed_program_endings_reach_the_coordinator() {
     let success = run(b"#!/bin/sh\nsleep 60 &\nprintf done\n");
     assert_eq!(success.report().end, End::Collected);
     assert_eq!(success.report().answer.as_deref(), Some("done"));
+    // This ends well before the limit of one second. The relay must not use up
+    // the rest, although twelve processes never stop to connect.
+    for _ in 0..5 {
+        let done = run(crowded("os.write(1, b\"done\")").as_bytes());
+        let report = done.report();
+        assert_eq!(report.end, End::Collected, "{report:?}");
+        eprintln!("crowded: {:?} ms", report.duration_ms);
+        let failed = run(crowded("os._exit(3)").as_bytes());
+        assert_eq!(failed.report().end, End::Exited, "{:?}", failed.report());
+    }
     for &(bytes, code, end) in EXITS {
         let trial = run(bytes);
         let report = trial.report();

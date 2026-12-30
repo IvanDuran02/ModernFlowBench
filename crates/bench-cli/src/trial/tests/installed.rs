@@ -381,6 +381,22 @@ fn outlived(first: &str, then: &str) -> String {
     )
 }
 
+/// Twelve processes that it left behind never stop to connect.
+pub(in crate::trial) fn crowded(end: &str) -> String {
+    let crowd = r#"if any(os.fork() == 0 for _ in range(12)):
+    while True:
+        try:
+            peer = send(b"")
+            peer.recv(1)
+        except ConnectionRefusedError:
+            os._exit(0)
+        except OSError:
+            pass
+time.sleep(0.3)
+"#;
+    ending("none", "done", 60.).replace("os.write(1, b\"done\")", &format!("{crowd}{end}"))
+}
+
 /// Nobody waits for this text. A script would have sent it.
 #[test]
 fn installed_leftovers_are_checked_for_markers() {
@@ -544,12 +560,17 @@ fn installed_relay_sends_no_request_after_the_end() {
         assert!(line.contains(&rest.replace('"', "\\\"")), "{request}");
     }
     // More than one. None of them gets a reply.
-    let program = queued(&["head + body[:50]", "head + body"], done);
-    let mut relay = Relay::patient(&program);
-    relay.unseen();
     let both = format!("{}{whole}", &whole[..50]);
+    let two = |last: &str| queued(&["head + body[:50]", "head + body"], last);
+    let mut relay = Relay::patient(&two(done));
+    relay.unseen();
     assert_eq!(relay.message(), Some(left("done", &both)));
     relay.ends(0);
+    let whole_ones = |last: &str| queued(&["head + body", "head + body"], last);
+    let quoted = whole.repeat(2).replace('"', "\\\"");
+    let mut relay = Relay::patient(&whole_ones("os._exit(3)"));
+    relay.unseen();
+    assert!(relay.drops(3).contains(&quoted));
 
     // Nor is one missed while the relay takes it from the queue.
     let slow = [
@@ -588,12 +609,23 @@ fn installed_relay_sends_no_request_after_the_end() {
     relay.reply(1, &long_reply());
     relay.ends(0);
 
+    // It ends just when the relay has decided to pass a request on. The answer
+    // is the last line even then.
+    let ends = ending("open", "done", 60.).replace("wait(\"go\")", "wait(\"passing\")");
+    let slow = "            open('passing', 'w').close()\n            time.sleep(0.5)\n";
+    let settled = "            settled.clear()\n";
+    let mut relay = Relay::changed(&ends, settled, &format!("{slow}{settled}"));
+    relay.asks(1);
+    assert_eq!(relay.message(), Some(answer("done")));
+    relay.reply(1, &long_reply());
+    relay.ends(0);
+
     // A program that prints too much has lost, although it goes on.
     let text = wire::MAX_FRAME + (1 << 16) + 1;
     let print = format!("print(\"x\" * {text}, end=\"\", flush=True)\ntime.sleep(60)");
-    let relay = Relay::patient(&queued(&["head + body"], &print));
+    let relay = Relay::patient(&whole_ones(&print));
     relay.mark("go");
-    assert!(relay.drops(1).contains(&whole.replace('"', "\\\"")));
+    assert!(relay.drops(1).contains(&quoted));
 
     // It has closed its connection before the relay could pass the request on.
     let large = 64_000_000;
@@ -697,24 +729,43 @@ fn installed_leftovers_never_cost_the_answer() {
         assert_eq!((&*text, left.len()), ("done", rest), "{first}, {then}");
         relay.ends(0);
     }
-    // Their requests never stop. A line has no room for more than a few of them.
-    let first = r#"idle = send(b"")
-data = head.replace(b"Length: ", b"Length: 50000\r\nOld: ") + b"x" * 50000"#;
-    let then = r#"[os.fork() for _ in range(2)]
-    while True:
-        try:
-            peer = send(data)
-            open("sent", "w").close()
-            peer.recv(1)
-        except ConnectionRefusedError:
-            os._exit(0)
-        except OSError:
-            pass
-wait("sent")"#;
-    let slow = "\ngrace = 60\nHTTPServer.verify_request = lambda *_: time.sleep(0.01) or True ";
-    let mut relay = Relay::changed(&outlived(first, then), "\ngrace = 1 ", slow);
+    // Twelve of them connect again as soon as the relay lets them go. It reads
+    // slowly here, so that somebody always waits.
+    let slow = "\ngrace = 60\nHTTPServer.verify_request = lambda *_: time.sleep(0.05) or True ";
+    for (end, code) in [("os.write(1, b\"done\")", 0), ("os._exit(3)", 3)] {
+        let mut relay = Relay::changed(&crowded(end), "\ngrace = 1 ", slow);
+        if code == 0 {
+            assert_eq!(relay.message(), Some(answer("done")));
+        }
+        relay.ends(code);
+    }
+    // One sends its request in single bytes, for hours.
+    let first = "peer = send(head.replace(b'Length: ', b'Length: 9999999'))";
+    let then = "while True:\n        peer.send(b'x')\n        time.sleep(0.001)";
+    let slow = "\ngrace = 60\nread = Incoming.readinto\n\
+                Incoming.readinto = lambda *args: time.sleep(0.005) or read(*args)\n\
+                \n\nclass Handler(";
+    let mut relay = Relay::changed(&outlived(first, then), "\nclass Handler(", slow);
     assert!(matches!(relay.message(), Some(wire::Message::Answer(text, _)) if text == "done"));
     relay.ends(0);
+    // Whatever goes wrong with all of this, the answer arrives.
+    let program = queued(&["head + body"], "os.write(1, b\"done\")");
+    for (from, to) in [
+        ("def unsent():\n", "def unsent():\n    raise MemoryError\n"),
+        (
+            "def busy(self):\n",
+            "def busy(self):\n        return True\n",
+        ),
+    ] {
+        let mut relay = Relay::changed(&program, from, to);
+        relay.unseen();
+        let message = relay.message();
+        assert!(
+            matches!(&message, Some(wire::Message::Answer(text, _)) if text == "done"),
+            "{from}{message:?}"
+        );
+        relay.ends(0);
+    }
 }
 
 #[test]

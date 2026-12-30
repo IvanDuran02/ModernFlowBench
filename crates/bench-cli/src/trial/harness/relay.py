@@ -66,16 +66,21 @@ def fail(error):
 
 
 def ended(seconds=0):
-    """Whether the program is gone. From then on only its own end counts."""
-    return bool(select.select([server.program], [], [], seconds)[0])
+    """Whether the program is gone, or the relay is about to end. From then on
+    nothing is sent, and nothing that arrives is a fault."""
+    return bool(select.select([server.program, closing[0]], [], [], seconds)[0])
 
 
 def unsent():
     """The beginning of the requests that will never be passed on."""
+    # The one in progress, and as many as Linux lets wait. Whatever the program
+    # has sent is among them. Others can go on connecting for ever.
+    enough = server.done + 1 + server.request_queue_size + 1
     os.write(closing[1], b".")
-    # From here on this takes only as long as reading what is there.
+    # From here on the other thread waits for nobody. The time is only for a
+    # fault that nobody thought of.
     end = time.monotonic() + grace
-    while server.busy() and len(server.kept) < most and time.monotonic() < end:
+    while server.busy() and server.done < enough and time.monotonic() < end:
         time.sleep(0.001)
     return bytes(server.kept[:most])
 
@@ -83,8 +88,7 @@ def unsent():
 def leave(status):
     """End like the program. What it left unfinished goes to the coordinator as
     an unfinished line, which it checks for grader markers and never keeps."""
-    # Take the output first. A program that prints too much can still go on.
-    if output.acquire(timeout=0.1) and (left := unsent() + printed):
+    if (left := unsent() + printed) and output.acquire(timeout=0.1):
         data = line(dropped=left.decode(errors="surrogateescape"))
         data = data[:most - 1].rstrip(b"\n")
         try:
@@ -101,14 +105,17 @@ def finish(answer):
     """The answer counts. What was left behind goes with it for the same check,
     but never at its expense."""
     fields = dict(answer=answer.decode(errors="surrogateescape"))
-    room = settings["max_request"] - len(line(dropped="", **fields))
-    data = encode(unsent().decode(errors="replace"))[1:-1][:max(0, min(room, most))]
-    while data:
-        try:
-            fields["dropped"] = json.loads(b'"%b"' % data)
-            break
-        except ValueError:
-            data = data[:-1]  # It ends with a part of a character.
+    try:
+        room = settings["max_request"] - len(line(dropped="", **fields))
+        data = encode(unsent().decode(errors="replace"))[1:-1][:max(0, min(room, most))]
+        while data:
+            try:
+                fields["dropped"] = json.loads(b'"%b"' % data)
+                break
+            except ValueError:
+                data = data[:-1]  # It ends with a part of a character.
+    except Exception:
+        pass  # None of that is worth the answer.
     last(**fields)
     # The coordinator may still be busy with a request. It gives up on a worker
     # that does not read the reply, and then the answer would be lost.
@@ -133,6 +140,8 @@ def events(reply, number):
 
 class Incoming(io.RawIOBase):
     """What the program sends. At the end only what is there already."""
+    reads = 100  # At the end, five times what the longest field can need.
+
     def __init__(self, connection):
         self.connection = connection
 
@@ -142,7 +151,10 @@ class Incoming(io.RawIOBase):
     def readinto(self, buffer):
         # A process that the program left behind could keep this open for ever.
         ready = select.select([self.connection, closing[0]], [], [])[0]
-        return self.connection.recv_into(buffer) if self.connection in ready else 0
+        self.reads -= closing[0] in ready
+        if self.connection not in ready or self.reads < 0:
+            return 0
+        return self.connection.recv_into(buffer)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -237,6 +249,7 @@ def gone(connection):
 class Provider(HTTPServer):
     number = 0
     reading = False  # A request has begun and is not complete.
+    done = 0  # Connections that are closed again.
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -255,6 +268,10 @@ class Provider(HTTPServer):
     def finish_request(self, request, address):
         super().finish_request(request, address)
         self.reading = False
+
+    def shutdown_request(self, request):
+        super().shutdown_request(request)
+        self.done += 1
 
     def handle_error(self, request, address):
         self.reading = False

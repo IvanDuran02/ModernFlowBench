@@ -195,6 +195,69 @@ fn build_with(
     Ok(stages::save_environment(state, &environment)?)
 }
 
+/// Exit code, reason and what to do after a build that gave nothing to save.
+#[must_use]
+pub fn failed(error: &prepare::Error) -> (u8, &'static str, &'static str) {
+    use prepare::Error;
+    match error {
+        Error::Capacity(supervisor::Error::Insufficient(..)) => (
+            3,
+            "incomplete",
+            "Not enough free memory, processes or disk space for a build right now. Nothing ran. Close something or try again later.",
+        ),
+        Error::Tool(_) => (
+            2,
+            "missing_dependency",
+            "An installed tool is missing or changed during the build. Check it and try again.",
+        ),
+        Error::Build | Error::Signal(_) => (
+            2,
+            "config",
+            "The project does not build offline within these limits. Try its build command with networking turned off. If that works, try a higher --memory-mib, because half of it holds new files. Otherwise fix the project and run bench discover again.",
+        ),
+        Error::Limit("tasks") => (
+            2,
+            "config",
+            "The build started more processes and threads than allowed. No option changes this limit. Let its build scripts use fewer and run bench discover again.",
+        ),
+        Error::Limit(_) => (
+            2,
+            "config",
+            "The build reached its limit. Try again with a higher --memory-mib.",
+        ),
+        Error::Sandbox => (
+            2,
+            "config",
+            "The sandbox stopped without a result. The build may need more time or memory: try a higher --timeout-seconds or --memory-mib. If it stops at once, check Bubblewrap and the systemd user session.",
+        ),
+        Error::Service(_) => (
+            2,
+            "config",
+            "The service did not start in the sandbox. Check its migrations, seed and health route, then run bench discover again.",
+        ),
+        Error::Artifact(_) => (
+            2,
+            "config",
+            "The build finished without the expected file. Check --target and the project's build settings.",
+        ),
+        Error::Unstable => (
+            2,
+            "unsupported",
+            "Two builds of the same source gave different files. Remove times, random values and absolute paths from the build.",
+        ),
+        Error::Storage => (
+            4,
+            "internal",
+            "Cannot write the build copy. Check free space and permissions of private state.",
+        ),
+        _ => (
+            2,
+            "unsupported",
+            "This project needs something that bench prepare does not support yet.",
+        ),
+    }
+}
+
 /// Names come from the project. Quote them, and escape whatever could move the
 /// cursor, hide text or look like another line.
 pub fn shown(text: &str) -> String {

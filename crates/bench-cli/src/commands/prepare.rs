@@ -3,9 +3,9 @@ use super::Problem;
 use modernflowbench::{
     output,
     permission::{self, Ask},
-    prepare::{Error, discovery::Decision},
-    stages, supervisor,
-    workflow::prepare::{Selection, Stop, build, review, shown},
+    prepare::discovery::Decision,
+    stages,
+    workflow::prepare::{Selection, Stop, build, failed, review, shown},
 };
 use modernflowbench_core::suite::{Namespace, prepared::LIMITS};
 use serde_json::{Value, json};
@@ -172,67 +172,6 @@ fn stage(error: &stages::Error) -> Problem {
             "Cannot read or write private state. Check its permissions and free space, then try again.",
         ),
     }
-}
-
-fn failed(error: &Error) -> Problem {
-    let (code, reason, message) = match error {
-        Error::Capacity(supervisor::Error::Insufficient(..)) => (
-            3,
-            "incomplete",
-            "Not enough free memory, processes or disk space for a build right now. Nothing ran. Close something or try again later.",
-        ),
-        Error::Tool(_) => (
-            2,
-            TOOL,
-            "An installed tool is missing or changed during the build. Check it and try again.",
-        ),
-        Error::Build | Error::Signal(_) => (
-            2,
-            SETTINGS,
-            "The project does not build offline within these limits. Try its build command with networking turned off. If that works, try a higher --memory-mib, because half of it holds new files. Otherwise fix the project and run bench discover again.",
-        ),
-        Error::Limit("tasks") => (
-            2,
-            SETTINGS,
-            "The build started more processes and threads than allowed. No option changes this limit. Let its build scripts use fewer and run bench discover again.",
-        ),
-        Error::Limit(_) => (
-            2,
-            SETTINGS,
-            "The build reached its limit. Try again with a higher --memory-mib.",
-        ),
-        Error::Sandbox => (
-            2,
-            SETTINGS,
-            "The sandbox stopped without a result. The build may need more time or memory: try a higher --timeout-seconds or --memory-mib. If it stops at once, check Bubblewrap and the systemd user session.",
-        ),
-        Error::Service(_) => (
-            2,
-            SETTINGS,
-            "The service did not start in the sandbox. Check its migrations, seed and health route, then run bench discover again.",
-        ),
-        Error::Artifact(_) => (
-            2,
-            SETTINGS,
-            "The build finished without the expected file. Check --target and the project's build settings.",
-        ),
-        Error::Unstable => (
-            2,
-            "unsupported",
-            "Two builds of the same source gave different files. Remove times, random values and absolute paths from the build.",
-        ),
-        Error::Storage => (
-            4,
-            INTERNAL,
-            "Cannot write the build copy. Check free space and permissions of private state.",
-        ),
-        _ => (
-            2,
-            "unsupported",
-            "This project needs something that bench prepare does not support yet.",
-        ),
-    };
-    (code, reason, message)
 }
 
 fn problem(stop: &Stop, attended: bool, result: &mut Value) -> Problem {

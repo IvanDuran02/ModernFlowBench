@@ -24,6 +24,7 @@ After setup, run the following checks from the checkout root. For a manual setup
 ```sh
 ./scripts/check-rust.sh
 PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
+.venv/bin/python -I scripts/check-workflows.py
 .venv/bin/python -I scripts/check-types.py
 .venv/bin/python -I scripts/check-mutations.py --check-catalog
 .venv/bin/python -I scripts/check-mutation-shards.py
@@ -55,6 +56,8 @@ The demo check runs the release binary in a temporary home with an empty tool pa
 BENCH_TEST_BROWSER=google-chrome cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
 ```
 
+The workflow check keeps pull requests away from keys, from write access and from our own computers. It allows only listed events, GitHub's Ubuntu runners and rights to read, and refuses every mention of a secret. A pull request can change a workflow and this check too, so the check only makes such a change visible in the review. **The protection itself is that this repository has no secret and no runner of its own. Keep it that way.** Real model calls need a person at a terminal and never run in CI.
+
 The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. The suite check derives every record of the example suite and plans in Python and compares them. The [activity check](docs/roadmap/activity.md#private-activity-1) reconstructs the example documents and counts individual milliseconds in Python. Both implementations must match the same digests and hand calculations. The [report check](docs/report.md#independent-check) compares fifteen private exports with a Python calculation from the trial and grade journals.
 
 Run `.venv/bin/python -I scripts/check-mutations.py` to check all known mistakes locally. This offline check puts mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test or check. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once. One share with four workers peaked at about 3.8 GiB in `/var/tmp` when sampled every three seconds. Allow at least 6 GiB of free space there and more for larger builds. Set `TMPDIR` to use another disk.
@@ -81,9 +84,9 @@ New pushes to a pull request cancel its older runs. Manual CI and release checks
 
 [Linux labs](.github/workflows/labs.yml) runs daily at 04:27 UTC and on manual dispatch from `main` on a fresh Ubuntu 26.04 runner. It has read-only repository access, uses no secrets and runs separately from pull requests. Check the [latest results](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/labs.yml) or the Linux labs badge in the README.
 
-Run `bash scripts/lab/linux.sh` only in a trusted checkout on a disposable x86-64 Linux host. It runs the real sandbox, broker, supervisor build, isolated grading, scripted pilots and most [admission tests](docs/admission.md#reproduce) in release mode. They intentionally trigger memory and task limits and kill disposable processes. Each memory measurement starts a fresh test process. A failed group or a filter that matches no tests fails the run. The last lab answers `bench prepare` in a terminal and lets it build a synthetic API and a Rust library, each twice. It needs the packages of `requirements-dev.txt`, so put `.venv/bin` first in `PATH`.
+Run `bash scripts/lab/linux.sh` only in a trusted checkout on a disposable x86-64 Linux host. It runs the real sandbox, broker, [sender](docs/remote.md), supervisor build, isolated grading, scripted pilots and most [admission tests](docs/admission.md#reproduce) in release mode. They intentionally trigger memory and task limits and kill disposable processes. Each memory measurement starts a fresh test process. A failed group or a filter that matches no tests fails the run. The last lab answers `bench prepare` in a terminal and lets it build a synthetic API and a Rust library, each twice. It needs the packages of `requirements-dev.txt`, so put `.venv/bin` first in `PATH`.
 
-The labs need the [sandbox requirements](docs/trials.md#requirements), local storage in `/var/tmp`, cgroup v2 with peak counters, GCC 15 or newer, and system Python with SQLite and venv. The [preparation labs](docs/prepare.md) use the installed stable Rust toolchain for the Rust library and system Python 3.11+ for the API. The API lab sends loopback HTTP requests to a synthetic service and reads committed SQLite rows inside Bubblewrap. The standalone Rust build passed on Arch Linux and [hosted Ubuntu](https://github.com/IvanDuran02/ModernFlowBench/actions/runs/52596215922). The local package cache case has run on Arch Linux. The Ubuntu runner had GCC 15.2.0, systemd 259 and Bubblewrap 0.11.1 when this was written. Each run prints its versions.
+The labs need the [sandbox requirements](docs/trials.md#requirements), local storage in `/var/tmp`, cgroup v2 with peak counters, GCC 15 or newer, openssl, and system Python with SQLite and venv. The [preparation labs](docs/prepare.md) use the installed stable Rust toolchain for the Rust library and system Python 3.11+ for the API. The API lab sends loopback HTTP requests to a synthetic service and reads committed SQLite rows inside Bubblewrap. The standalone Rust build passed on Arch Linux and [hosted Ubuntu](https://github.com/IvanDuran02/ModernFlowBench/actions/runs/52596215922). The local package cache case has run on Arch Linux. The Ubuntu runner had GCC 15.2.0, systemd 259 and Bubblewrap 0.11.1 when this was written. Each run prints its versions.
 
 The browser test runs in ordinary CI. The admission lab starts `crash_child` from `real_crashes`.
 

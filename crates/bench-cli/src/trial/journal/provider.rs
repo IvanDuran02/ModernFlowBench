@@ -14,6 +14,8 @@ pub(in crate::trial) struct Timing {
     pub limit: Option<ProviderLimit>,
     /// The installed program was still the approved one after the stop.
     pub unchanged: bool,
+    /// The attempt ran out of time during a call that is still open.
+    pub late: bool,
 }
 
 fn ident(s: String) -> Result<Namespace> {
@@ -213,6 +215,7 @@ fn indexed(db: &Connection, trial: &Trial) -> Result<()> {
             _ => return Err(Refusal::Mismatch.into()),
         },
         unchanged: false,
+        late: false,
     };
     let again = ProviderReport {
         observed: provider.observed.clone(),

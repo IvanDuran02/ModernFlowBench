@@ -32,7 +32,7 @@ Every millisecond of an attempt belongs to exactly one group.
 | Checks | Tests, builds, type checks and linters |
 | Mixed | One command that combines a check with other work, such as an edit, a test run and a commit |
 | Other tools | Reading, searching, editing and other recognized commands |
-| Provider limit | Waiting because the provider allows no call at the moment, for example during a rate limit |
+| Provider limit | Waiting because the provider allows no call at the moment, for example during a rate limit, or because there is no connection to it |
 | Model | Waiting for the model while no recognized command runs |
 | Idle | A complete report shows no activity |
 | Unknown | The evidence is missing or no rule recognized the command |
@@ -145,7 +145,7 @@ The [Rust library](../../crates/bench-core/src/suite/activity/mod.rs) verifies t
 ### What the coordinator can observe
 
 - The [trial clock](../trials.md#time-and-pauses), watch, harness offsets and file sampler start together just before the first line goes to the worker. The journal records the launch earlier. Waiting for the pool after that record takes no time on this clock, even if the wait exceeds the worker's whole allowance. If the coordinator stops the sandbox before handoff, it knows the worker did no work. The timeline has zero duration and no intervals, and the report is missing with `not_reported`.
-- The boot clock runs through sleep. The coordinator measures a model wait from the provider taking the call until it replies, outside the broker lock. Choosing a scripted response and writing a receipt are outside that wait. Between calls runs from sending a reply to receiving the next valid request. A last reply without another request creates no gap. The synthetic broker currently refuses immediately when it has no allowance, so there are no provider waits. M3.4b can pass the two boot times around an actual wait to `Recorder::allowance_wait`.
+- The boot clock runs through sleep. The coordinator measures a model wait from the provider taking the call until it replies, outside the broker lock. Writing the records before and after it is outside that wait. Between calls runs from sending a reply to receiving the next valid request. A last reply without another request creates no gap. The synthetic broker currently refuses immediately when it has no allowance, so there are no provider waits. M3.4b can pass the two boot times around an actual wait to `Recorder::allowance_wait`.
 - Each [pause](../trials.md#time-and-pauses) takes the increase in the rounded cumulative total. Place a short sleep at the end of the observation gap. The clocks cannot locate it more precisely. Clip to the measured duration and keep the intervals disjoint.
 - Recovery before the trial transaction commits gives `coordinator_lost` after launch or `not_applicable` before launch. After commit the original evidence survives. If an observation list would exceed its bound, the timeline is missing with `limit`. Inconsistent measurements give `unavailable`. A failed counter or file sample leaves just that reading empty.
 

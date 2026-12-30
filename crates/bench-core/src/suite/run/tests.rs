@@ -1525,6 +1525,14 @@ mod subscriptions {
             (End::Refused, None, 1, "fail", "abandoned"),
         ] {
             let (mut row, mut provider) = attempted();
+            // Nobody knows what the last call used. The model was still too slow.
+            if end == End::Timeout {
+                let (id, lost) = (
+                    row.operations[0].clone(),
+                    Measure::unknown(Missing::Missing),
+                );
+                provider.calls = vec![ProviderCall::unreported(id, CallOutcome::Uncertain, lost)];
+            }
             row.end = end;
             row.duration_ms = Some(plan.timeout_seconds() * 1000);
             provider.provider_limit = limit;
@@ -1712,6 +1720,9 @@ mod subscriptions {
         let record = |outcomes: &[CallOutcome], end, limit| {
             let (mut r, mut p) = attempted();
             r.end = end;
+            r.duration_ms = Some(plan.timeout_seconds() * 1000);
+            r.exit_code = (end == End::Exited).then_some(1);
+            r.oom_kills = Some(u64::from(end == End::OutOfMemory));
             p.provider_limit = limit;
             p.calls = outcomes
                 .iter()
@@ -1737,7 +1748,19 @@ mod subscriptions {
         assert!(record(&[R, R, R, N, R, A], End::Interrupted, None).is_err());
         assert!(record(&[R, U], End::Unsettled, None).is_ok());
         assert!(record(&[R, U, A], End::Interrupted, None).is_err());
-        assert!(record(&[U], End::Refused, None).is_err());
+        for end in [
+            End::Unsettled,
+            End::Timeout,
+            End::Cancelled,
+            End::Interrupted,
+        ] {
+            assert!(record(&[A, U], end, None).is_ok(), "{end:?}");
+            assert!(record(&[U, A], end, None).is_err(), "{end:?}");
+        }
+        for end in [End::Refused, End::Protocol, End::Exited, End::OutOfMemory] {
+            assert!(record(&[A, A], end, None).is_ok(), "{end:?}");
+            assert!(record(&[A, U], end, None).is_err(), "{end:?}");
+        }
         let mut paused = vec![N; 15];
         paused.push(A);
         assert!(record(&paused, End::Interrupted, None).is_ok());

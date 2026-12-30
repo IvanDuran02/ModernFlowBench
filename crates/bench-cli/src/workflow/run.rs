@@ -17,7 +17,7 @@ use super::{
     },
 };
 use crate::{
-    broker::{self, Broker, Id, Route, Simulated, Subscription, boot_ms},
+    broker::{self, Broker, Id, Route, Subscription, boot_ms},
     permission::{self, Ask, Operation, Refused, Subject, line},
     prepare::{self, Installation, rust},
     preset::{Account, Preset},
@@ -54,10 +54,11 @@ const OLD_MS: i64 = 60 * 60 * 1000;
 /// Launches in a row that did not get to the task.
 const TRIES: usize = 3;
 
-/// Whoever answers the requests of an agent. The coordinator alone talks to it.
+/// Whoever answers the requests of an agent, and what a run needs around that.
+/// The coordinator alone talks to it.
 ///
 /// Its errors are finished sentences for a person.
-pub trait Provider {
+pub trait Provider: broker::Provider {
     /// What the approval has to say about this connection in particular, or
     /// `None` if it does not lead there.
     fn notes(&self, to: &Account) -> Option<Vec<String>>;
@@ -72,7 +73,6 @@ pub trait Provider {
     /// program. Asked after every attempt, for whoever has to find out later
     /// why one ended.
     fn seen(&mut self) -> Vec<String>;
-    fn reply(&mut self, input: &str) -> (Simulated, String);
 }
 
 /// Why nothing was started. It is known before a run exists, or before
@@ -744,7 +744,7 @@ impl Course<'_> {
             turn,
             self.broker,
             principal(),
-            &mut |input| provider.reply(input),
+            provider,
             self.cancel,
             |until| tell(Event::Pause(until)),
         );

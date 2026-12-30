@@ -192,10 +192,10 @@ impl Pooled {
 // times. All must cover the full trial.
 const CLEANUP_MS: i64 = 40_000;
 
-fn latest_start(
+/// Latest time to stop a worker that leaves enough of that for the cleanup.
+pub(super) fn latest_stop(
     pool: Option<&Pooled>,
     approval: Option<&Inference<'_>>,
-    seconds: u64,
     service_end: i64,
 ) -> Ended<i64> {
     let mut end = service_end;
@@ -216,7 +216,16 @@ fn latest_start(
         .map_err(|error| (End::Interrupted, format!("{error:?}")))?;
         end = end.min(covered);
     }
-    Ok(end - 1000 * seconds as i64 - CLEANUP_MS)
+    Ok(end - CLEANUP_MS)
+}
+
+fn latest_start(
+    pool: Option<&Pooled>,
+    approval: Option<&Inference<'_>>,
+    seconds: u64,
+    service_end: i64,
+) -> Ended<i64> {
+    Ok(latest_stop(pool, approval, service_end)? - 1000 * seconds as i64)
 }
 
 fn check(cancel: &AtomicBool, now: i64, until: i64) -> Ended<()> {
@@ -513,6 +522,8 @@ mod tests {
             session: "one",
             received: Vec::new(),
             deadline: 10,
+            last_reply: 10,
+            offline: None,
             cancel: &AtomicBool::new(false),
             watch: Watch::scripted(&[(10, 10)]),
             timing: Default::default(),
@@ -527,6 +538,52 @@ mod tests {
             worker.read(&mut [0]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn nobody_waits_for_a_reply_without_time_or_memory() {
+        use crate::broker::{CallMonitor, Left};
+        let (dir, pool) = waiting();
+        let cancel = AtomicBool::new(false);
+        let plan = modernflowbench_core::suite::fixture::locked();
+        let db = Connection::open_in_memory().unwrap();
+        let (stream, _worker) = UnixStream::pair().unwrap();
+        let now = boot_ms();
+        let left = |pool, deadline, last_reply| {
+            let talk = Talk {
+                program: None,
+                pool,
+                db: &db,
+                plan: &plan,
+                stream: &stream,
+                session: "one",
+                received: Vec::new(),
+                deadline,
+                last_reply,
+                offline: None,
+                cancel: &cancel,
+                watch: Watch::new(Reading::now()),
+                timing: Default::default(),
+                on_wait: &mut |_| {},
+                remaining: 0,
+                pending: None,
+                operations: 0,
+                recorder: None,
+            };
+            talk.left()
+        };
+        let Left { send, reply } = left(None, now + 60_000, now + 80_000).unwrap();
+        assert!((55..=60).contains(&send.as_secs()) && (75..=80).contains(&reply.as_secs()));
+        // Too late to send, but not for a reply to what was sent before.
+        let late = left(Some(&pool), now, now + 20_000).unwrap();
+        assert!(late.send.is_zero() && late.reply.as_secs() >= 15);
+        assert_eq!(left(None, now - 1, now), None);
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(left(None, now + 60_000, now + 80_000), None);
+        cancel.store(false, Ordering::Relaxed);
+        admission::tests::group(&dir.0, "memory.current", "106");
+        pool.slot.borrow_mut().as_mut().unwrap().checked = 0;
+        assert_eq!(left(Some(&pool), now + 50_000, now + 55_000), None);
     }
 
     #[test]

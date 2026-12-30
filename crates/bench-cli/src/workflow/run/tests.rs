@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    broker::{Billing, Refusal as Declined, Session},
+    broker::{Billing, Call, Outcome, Refusal as Declined, Session, Simulated},
     prepare::tests::discovery::without_sandbox,
     trial::tests::{
         OPENING_MS,
@@ -84,6 +84,27 @@ struct Model {
     seen: Vec<String>,
 }
 
+impl broker::Provider for Model {
+    fn send(&mut self, input: &str, call: &Call<'_>) -> Outcome {
+        broker::Provider::send(&mut |input: &str| self.reply(input), input, call)
+    }
+}
+
+impl Model {
+    fn reply(&mut self, input: &str) -> (Simulated, String) {
+        assert!(input.contains("example/Model-1.5"), "{input}");
+        self.calls += 1;
+        let reply = (self.reply)(self.calls);
+        if matches!(reply.0, Simulated::Refused(_)) {
+            self.seen = vec![
+                "429, no known type\n2 all fine".into(),
+                "retry after 45 s".into(),
+            ];
+        }
+        reply
+    }
+}
+
 impl Provider for Model {
     fn notes(&self, to: &Account) -> Option<Vec<String>> {
         let known = to.destination == self.address;
@@ -114,18 +135,6 @@ impl Provider for Model {
     }
     fn seen(&mut self) -> Vec<String> {
         std::mem::take(&mut self.seen)
-    }
-    fn reply(&mut self, input: &str) -> (Simulated, String) {
-        assert!(input.contains("example/Model-1.5"), "{input}");
-        self.calls += 1;
-        let reply = (self.reply)(self.calls);
-        if matches!(reply.0, Simulated::Refused(_)) {
-            self.seen = vec![
-                "429, no known type\n2 all fine".into(),
-                "retry after 45 s".into(),
-            ];
-        }
-        reply
     }
 }
 
@@ -652,6 +661,34 @@ fn an_approval_that_somebody_took_back_sends_nothing() {
     let shown = bench.go(How::First, &mut visit).unwrap();
     assert_eq!(shown.halt, Some(Halt::Withdrawn));
     assert_eq!((places(shown.progress), visit.model.calls), ((1, 1), 1));
+}
+
+#[test]
+fn a_frozen_account_is_no_question_of_the_sign_in() {
+    let Some(bench) = Bench::new() else { return };
+    let mut visit = Visit::saying(true);
+    // The second reply has the name of the first one.
+    visit.model.reply = Box::new(|n| {
+        let (_, text) = accepted(n);
+        let provider_key = Id::of(b"always the same");
+        (
+            Simulated::Demand {
+                provider_key,
+                units: 1,
+            },
+            text,
+        )
+    });
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert!(text(&shown).contains("contradict the approval"));
+    assert_eq!(visit.model.calls, 2);
+
+    // Not even a new window helps.
+    let mut visit = Visit::alone();
+    visit.model.window = 2;
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert!(text(&shown).contains("Nothing more is sent on this account."));
+    assert_eq!(visit.model.calls, 0);
 }
 
 #[test]

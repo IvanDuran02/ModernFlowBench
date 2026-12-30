@@ -2,6 +2,7 @@
 //! sandbox, the real OpenCode and the real verifier. Only the provider is a
 //! script. `scripts/check-prepare-command.py --lab` prepares the plan.
 use super::*;
+use crate::broker::{Call, Outcome, Simulated};
 use serde_json::Value;
 use std::env::var;
 
@@ -13,6 +14,39 @@ struct Script<'a> {
     answered: usize,
     /// Ctrl+C at this answer.
     stop: (usize, &'a AtomicBool),
+}
+
+impl broker::Provider for Script<'_> {
+    fn send(&mut self, input: &str, call: &Call<'_>) -> Outcome {
+        broker::Provider::send(&mut |input: &str| self.reply(input), input, call)
+    }
+}
+
+impl Script<'_> {
+    fn reply(&mut self, input: &str) -> (Simulated, String) {
+        self.answered += 1;
+        if self.answered == self.stop.0 {
+            self.stop.1.store(true, Ordering::Relaxed);
+        }
+        let request: Value = serde_json::from_str(input).unwrap();
+        let done = request["messages"].as_array().unwrap().last().unwrap()["role"] == "tool";
+        let choice = if done {
+            json!({"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"})
+        } else {
+            let command = format!("cat > src/lib.rs <<'END'\n{SOLVED}END");
+            let input = json!({ "command": command }).to_string();
+            let function = json!({"name":"shell","arguments":input});
+            let call = json!({"type":"function","id":"call_0","function":function});
+            let message = json!({"role":"assistant","content":"","tool_calls":[call]});
+            json!({"message":message,"finish_reason":"tool_calls"})
+        };
+        let key = format!("{} {:?}", self.answered, std::time::Instant::now());
+        let reply = Simulated::Demand {
+            provider_key: Id::of(key.as_bytes()),
+            units: 1,
+        };
+        (reply, json!({ "choices": [choice] }).to_string())
+    }
 }
 
 impl Provider for Script<'_> {
@@ -37,30 +71,6 @@ impl Provider for Script<'_> {
     }
     fn seen(&mut self) -> Vec<String> {
         vec![]
-    }
-    fn reply(&mut self, input: &str) -> (Simulated, String) {
-        self.answered += 1;
-        if self.answered == self.stop.0 {
-            self.stop.1.store(true, Ordering::Relaxed);
-        }
-        let request: Value = serde_json::from_str(input).unwrap();
-        let done = request["messages"].as_array().unwrap().last().unwrap()["role"] == "tool";
-        let choice = if done {
-            json!({"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"})
-        } else {
-            let command = format!("cat > src/lib.rs <<'END'\n{SOLVED}END");
-            let input = json!({ "command": command }).to_string();
-            let function = json!({"name":"shell","arguments":input});
-            let call = json!({"type":"function","id":"call_0","function":function});
-            let message = json!({"role":"assistant","content":"","tool_calls":[call]});
-            json!({"message":message,"finish_reason":"tool_calls"})
-        };
-        let key = format!("{} {:?}", self.answered, std::time::Instant::now());
-        let reply = Simulated::Demand {
-            provider_key: Id::of(key.as_bytes()),
-            units: 1,
-        };
-        (reply, json!({ "choices": [choice] }).to_string())
     }
 }
 

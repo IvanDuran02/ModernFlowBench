@@ -344,6 +344,8 @@ mod tests {
             session: "session",
             received: Vec::new(),
             deadline: i64::MAX,
+            last_reply: i64::MAX,
+            offline: None,
             cancel: &AtomicBool::new(false),
             timing: Default::default(),
             on_wait: &mut |_| {},

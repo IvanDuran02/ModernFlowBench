@@ -938,7 +938,8 @@ mod project {
         let (_, script) = case();
         let f = Fixture::load();
         let mut pin = json!(script.pin);
-        for name in ["verifier-3", "verifier-20", "other"] {
+        let longest = "v".repeat(64);
+        for name in ["verifier-3", "verifier-20", "o", &longest] {
             pin["format"] = json!(name);
             assert_eq!(
                 f.environment(&mut Offers::new(pin.clone())).err(),

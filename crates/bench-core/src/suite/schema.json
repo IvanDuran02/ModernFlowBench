@@ -403,7 +403,6 @@
     "linkedSuite": {
       "anyOf": [
         { "required": ["verifier"] },
-        { "required": ["prepared"] },
         { "properties": { "files": { "not": { "$ref": "#/$defs/suite/properties/files" } } } }
       ],
       "type": "object",

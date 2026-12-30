@@ -73,7 +73,8 @@ impl Fixture {
         }
         (records.into(), blobs)
     }
-    fn stamp(&self) -> Stamp {
+    #[must_use]
+    pub fn stamp(&self) -> Stamp {
         let stamp = json!({"namespace":self.0["namespace"],"created_ms":self.0["created_ms"]});
         serde_json::from_value(stamp).expect("stamp")
     }

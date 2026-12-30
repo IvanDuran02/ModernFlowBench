@@ -47,7 +47,7 @@ pub(in crate::suite) struct Inventory {
     pub(in crate::suite) vcs: Vcs,
     pub(in crate::suite) source: Source,
     pub(in crate::suite) stack: BTreeSet<Id>,
-    exclusions_digest: Sha,
+    pub(in crate::suite) exclusions_digest: Sha,
     pub(in crate::suite) history: History,
     context_index_digest: Sha,
 }
@@ -176,10 +176,13 @@ impl Preparation {
     }
 
     /// Everything that [`Self::load`] needs, apart from the archives.
-    pub(in crate::suite) fn documents(&self) -> [Arc<[u8]>; 4] {
-        let record = self.record.bytes().into();
-        let [a, b, c] = [&self.manifest, &self.inventory, &self.exclusions].map(Arc::clone);
-        [record, a, b, c]
+    pub(in crate::suite) fn documents(&self) -> impl Iterator<Item = Arc<[u8]>> {
+        let service = self.service.as_ref().map(|s| s.to_string().into_bytes());
+        [&self.manifest, &self.inventory, &self.exclusions]
+            .map(Arc::clone)
+            .into_iter()
+            .chain([self.record.bytes().into()])
+            .chain(service.map(Arc::from))
     }
 
     pub(in crate::suite) fn archives(&self) -> Option<&BTreeMap<String, File>> {

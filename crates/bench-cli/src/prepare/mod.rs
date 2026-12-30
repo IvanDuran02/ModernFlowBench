@@ -296,4 +296,4 @@ pub fn preparation(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

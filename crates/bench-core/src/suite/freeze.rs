@@ -131,16 +131,19 @@ impl Environment {
         let context = objects.keep(&context);
         let (exclusions, plan, origin) = match (&prepared, discovered) {
             (Some(prepared), Some(found)) => {
-                let [plan, _, _, exclusions] = prepared.documents().map(|d| objects.add(d));
-                if let Some(service) = &prepared.service {
-                    objects.keep(service);
+                for document in prepared.documents() {
+                    objects.add(document);
                 }
                 for file in prepared.packages.files().values() {
                     objects.add(file.shared());
                 }
                 let origin = [json!(found.vcs), json!(found.source), json!(found.history)];
                 stack = found.stack;
-                (exclusions, plan, origin)
+                (
+                    found.exclusions_digest.to_string(),
+                    prepared.record.digest(),
+                    origin,
+                )
             }
             _ => {
                 let [exclusions, plan] = [json!([]), json!(recipe)].map(|d| objects.keep(&d));
@@ -476,7 +479,8 @@ impl Validated {
             record_digest: prepared.record.digest().try_into().expect("sha256"),
             packages: prepared.archives().map(Stored::rows),
         });
-        let current = env.tree.has_links() || env.verifier.is_some() || prepared.is_some();
+        // A preparation always comes with a verifier.
+        let current = env.tree.has_links() || env.verifier.is_some();
         let index = env.objects.keep(&json!(Index {
             format: suite_format(current).into(),
             verifier: env.verifier.clone(),
@@ -671,7 +675,6 @@ impl Index {
         let index = fetch(field(&rejections, "index_digest"), object)?;
         let index: Self = strict::typed(&index, "suite")?;
         let current = index.verifier.is_some()
-            || index.prepared.is_some()
             || index
                 .files
                 .values()

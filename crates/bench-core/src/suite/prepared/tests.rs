@@ -153,3 +153,51 @@ fn prepared_limits_apply_before_writing_a_record() {
     large.recipe.argv.extend(vec!["\u{1}".repeat(4096); 50]);
     assert_eq!(large.check(), limit);
 }
+
+#[test]
+fn lock_requires_complete_registry_checksums() {
+    use crate::suite::fixture::{archives, cargo_lock};
+    let parse = |text: &str| lock::packages(&File::new(false, text.as_bytes()));
+    let own =
+        "\n[[package]]\nname = \"units\"\nversion = \"0.1.0\"\ndependencies = [\n \"rate\",\n]\n";
+    let text = cargo_lock(&archives()) + own;
+    let found = parse(&text).unwrap();
+    let names: Vec<_> = found.iter().map(lock::Locked::filename).collect();
+    assert_eq!(names, ["rate-1.0.0.crate", "zone-0.2.1.crate"]);
+    for row in found {
+        assert_eq!(&*row.sha256, archives()[&row.filename()].digest());
+    }
+    assert!(parse(&text.replace("version = 4", "version = 3")).is_ok());
+    assert!(parse(own).is_err());
+    assert_eq!(
+        parse(&format!("version = 4\n{own}")).map(|p| p.len()),
+        Ok(0)
+    );
+    let start = text.find("[[package]]").unwrap();
+    for changed in [
+        text.replace("version = 4", "version = 5"),
+        text.replacen("registry+", "git+", 1),
+        text.replacen("checksum = ", "unknown = ", 1),
+        text.replacen("rate", "../foreign", 1),
+        text.replace(archives()["rate-1.0.0.crate"].digest(), "bad"),
+        text.replace("name = \"rate\"", "name = \"rate\"\nsource = \"unknown\""),
+        text.replace("dependencies = [", "unknown = ["),
+        format!("{text}{}", &text[start..]),
+        format!("{text}[[patch.unused]]"),
+    ] {
+        assert!(parse(&changed).is_err(), "{changed}");
+    }
+
+    // Names up to 100 bytes, 1,024 packages and 1 MiB.
+    let name = |n| text.replacen("rate", &"r".repeat(n), 1);
+    assert!(parse(&name(100)).is_ok() && parse(&name(101)).is_err());
+    let many = |n| {
+        let file = |i| (format!("p{i}-1.0.0.crate"), File::new(false, b"data"));
+        cargo_lock(&(0..n).map(file).collect())
+    };
+    assert_eq!(parse(&many(1024)).map(|p| p.len()), Ok(1024));
+    assert!(parse(&many(1025)).is_err());
+    let long = |n| "#".repeat(n - text.len() - 1) + "\n" + &text;
+    assert!(parse(&long(1 << 20)).is_ok() && parse(&long((1 << 20) + 1)).is_err());
+    assert!(lock::packages(&File::link(&text)).is_err());
+}

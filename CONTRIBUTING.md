@@ -25,6 +25,7 @@ After setup, run the following checks from the checkout root. For a manual setup
 ./scripts/check-rust.sh
 PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
 .venv/bin/python -I scripts/check-types.py
+.venv/bin/python -I scripts/check-mutations.py --check-catalog
 .venv/bin/python -I scripts/check-mutation-shards.py
 .venv/bin/python -I scripts/check-linux-labs.py
 .venv/bin/python -I scripts/check-suite.py
@@ -55,9 +56,11 @@ The type check compiles the lifecycle examples with the public library and check
 
 Run `.venv/bin/python -I scripts/check-mutations.py` to check all known mistakes locally. This offline check puts mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test or check. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once. One share with four workers peaked at about 3.8 GiB in `/var/tmp` when sampled every three seconds. Allow at least 6 GiB of free space there and more for larger builds. Set `TMPDIR` to use another disk.
 
-The [goal](https://github.com/IvanDuran02/ModernFlowBench/issues/67) is under ten minutes from push to the final check, including the wait for runners. CI divides the full list among twelve jobs, including on release checks. To repeat one job locally, append `--shard 1` through `--shard 12`. Each job takes every twelfth entry starting at its own position and reports the indices it caught. **Detection of known mistakes** requires all twelve jobs to succeed and each to report exactly its assigned entries. Setup runs the final command with complete, incomplete and cancelled results without rebuilding the mutations.
+The [goal](https://github.com/IvanDuran02/ModernFlowBench/issues/67) is under ten minutes from push to the final check, including the wait for runners. Setup checks every target and test name. On a pull request, CI compares the tested merge with its first parent and replays new or changed entries and those whose source or test file changed. Changes to the runner, workflows, build inputs or shared fixtures, and any uncertainty about the comparison, trigger the full list.
 
-A push to a pull request cancels any older CI run for that same pull request. Runs on `main`, releases and the scheduled Linux labs keep running.
+CI aims for 64 entries per job, up to twelve jobs. **Detection of known mistakes** repeats the selection, reports why, lists the previous versions of removed or changed entries and requires each selected entry exactly once, or a skipped matrix when nothing applies. To repeat one full-list job locally, append `--shard 1` through `--shard 12`.
+
+New pushes to a pull request cancel its older runs. Every merge to `main` runs [setup](.github/workflows/setup.yml). The full list runs separately, keeping the current run and only the newest waiting merge. Manual CI and release checks each run setup and the full list on their own commit.
 
 ### Linux labs
 

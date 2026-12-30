@@ -1,6 +1,7 @@
 # ModernFlowBench
 
 [![CI](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/ci.yml/badge.svg)](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/ci.yml)
+[![Setup on main](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/setup.yml/badge.svg?branch=main)](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/setup.yml)
 [![Linux labs on main](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/labs.yml/badge.svg?branch=main)](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/labs.yml)
 [![License MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 

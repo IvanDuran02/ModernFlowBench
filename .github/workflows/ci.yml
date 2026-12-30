@@ -10,52 +10,41 @@ on:
 permissions:
   contents: read
 
+# Keep a running full check and only the newest pending one on main.
+# A release tag or manual run gets its own group.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   setup:
-    name: Rust, frozen contracts and offline demo
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    uses: ./.github/workflows/setup.yml
+
+  selection:
+    name: Select known mistakes
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.select.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.14'
-      - name: Prepare stable Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - name: Run the contributor setup
-        env:
-          RUSTUP_TOOLCHAIN: stable
-        run: ./setup
-      - name: Check bounded discovery and cancellation on 100,000 files
-        run: .venv/bin/python -I scripts/check-preflight.py --large
-      - name: Check hostile reports in headless Chrome
-        env:
-          RUSTUP_TOOLCHAIN: stable
-          BENCH_TEST_BROWSER: google-chrome
-        run: cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
-      - name: Check that piped setup refuses an existing checkout
-        working-directory: ${{ runner.temp }}
-        run: |
-          mkdir ModernFlowBench
-          if bash < "$GITHUB_WORKSPACE/setup" 2>setup-error; then
-            exit 1
-          fi
-          grep -F 'ModernFlowBench already exists' setup-error
+          fetch-depth: 2
+      - id: select
+        run: python3 -I scripts/check-mutations.py --matrix
 
   shards:
+    needs: selection
+    if: needs.selection.outputs.shards != '[]'
     name: Known mistakes, share ${{ matrix.shard }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: ${{ fromJSON(needs.selection.outputs.shards) }}
     # Each job sets only its own output, in any completion order.
     outputs:
       shard_1: ${{ steps.check.outputs.shard_1 }}
@@ -74,6 +63,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
@@ -94,7 +84,7 @@ jobs:
 
   regressions:
     name: Detection of known mistakes
-    needs: shards
+    needs: [selection, shards]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -102,7 +92,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Require all jobs to succeed and every mistake to be caught once
+          fetch-depth: 2
+      - name: Require each selected mistake exactly once
         env:
+          MUTATION_SELECTION: ${{ needs.selection.result }}
           MUTATION_JOBS: ${{ toJSON(needs.shards) }}
         run: python3 -I scripts/check-mutations.py --verify-shards

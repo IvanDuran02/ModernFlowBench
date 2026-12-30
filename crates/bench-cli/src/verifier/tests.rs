@@ -161,3 +161,5 @@ fn a_malformed_response_cannot_hide_a_late_database_failure() {
     let mut lost = Verifier::with_script(Recipe::Rewards, script).unwrap();
     assert_eq!(lost.observe(&tree, &[query], 7), Observation::Lost);
 }
+
+mod project;

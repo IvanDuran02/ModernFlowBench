@@ -262,6 +262,7 @@ impl<'p> Runner<'p> {
         clean(plan, worker)?;
         host.ready()?;
         let mut extra = Extra::new(plan)?;
+        extra.require(&tools)?;
         let sha = |hex: String| Sha::try_from(hex).map_err(Refusal::from);
         let settings = program.as_ref().map(Installed::settings_digest);
         let setup = Setup {

@@ -177,7 +177,7 @@ fn every_arm_gets_exactly_the_checked_tools() {
 fn a_run_needs_the_tools_of_its_preparation() {
     let (plan, copy) = (project(), copy());
     let fake = Fake::new(|inside, _| inside.answer());
-    assert_eq!(fake.create(&plan).err(), wrong(CC));
+    assert_eq!(fake.create(&plan).err(), wrong(CARGO));
     // Even a tool that no worker gets on its own.
     for place in [DRIVER, CC] {
         executable(&copy.file(place), b"other");
@@ -200,6 +200,45 @@ fn a_run_needs_the_tools_of_its_preparation() {
     let kept = self::copy();
     let mut runner = open(&fake, &plan, kept.tools()).unwrap();
     assert_eq!(run_next(&mut runner).unwrap().report().end, End::Collected);
+}
+
+/// The same way as a pooled run, which takes no installation.
+#[test]
+fn a_copy_of_another_run_does_not_replace_the_installation() {
+    let (plan, copy) = (project(), copy());
+    let fake = Fake::new(|_, _| {});
+    let refused = |tools| {
+        let host = Box::new(fake.clone());
+        let dir = fake.0.scratch.0.join("other");
+        let runner = create(host, &dir, &plan, WORKER, tools, setup().limits);
+        assert!(!dir.exists());
+        runner.err()
+    };
+    let without = |place: &'static str| {
+        let rest = TOOLS.into_iter().filter(|other| *other != place);
+        let files = rest.map(|other| (other, copy.file(other)));
+        crate::prepare::tests::installation(files)
+    };
+    let mut made = None;
+    for _ in 0..2 {
+        assert_eq!(refused(Installation::default()), wrong(CARGO));
+        for place in [CARGO, RUSTDOC, DRIVER] {
+            assert_eq!(refused(without(place)), wrong(place));
+        }
+        // Now a complete copy of all tools exists.
+        made.get_or_insert_with(|| start(&fake, &plan, copy.tools()).unwrap());
+    }
+    drop(made);
+    // The run itself goes on with it.
+    executable(&copy.file(DRIVER), b"new");
+    drop(open(&fake, &plan, without(DRIVER)).unwrap());
+
+    // Tools in `/usr` have only one place, so such a project needs no list.
+    let system = "/usr/bin/true".to_owned();
+    let pin = tool(&fs::read(&system).unwrap());
+    let tools = [(system.clone(), pin)].into();
+    let plan = lock_prepared(Fixture::load(), tools, vec![system], request());
+    Fake::new(|_, _| {}).create(&plan).unwrap();
 }
 
 #[test]

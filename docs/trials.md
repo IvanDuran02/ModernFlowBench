@@ -58,7 +58,9 @@ If Cargo is among them, `cargo test`, `cargo clippy` and `cargo fmt` work withou
 | `CARGO_NET_OFFLINE` | `true` | A dependency that is not in the lock fails at once with the name of the package. |
 | `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` | The compiler of the approved recipe | `/usr/bin/cc` can lead through `/etc`, which no sandbox has. |
 
-A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. Workers get [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`, even if this computer or the project has them. Projects with registry packages are refused for now, because no worker gets the archives yet. A [pooled run](admission.md) takes no installation, so a plan that needs tools from outside `/usr` gives `Tools` unless their [copy](#copies-of-tools) is complete.
+A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. Workers get [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`, even if this computer or the project has them. Projects with registry packages are refused for now, because no worker gets the archives yet.
+
+A new run needs the installation of every tool below `/tools`. Without one it gives `Tools`, even if another run has left a [copy](#copies-of-tools) of it. A [pooled run](admission.md) takes no installation, so it cannot start with such a plan.
 
 The coordinator checks the tools four times:
 
@@ -81,7 +83,7 @@ A worker can read in `/proc/self/mountinfo` where each of its files comes from. 
 | Complete | Each list of files has one folder, named by its digest. The files are hashed while they are copied to a temporary folder and once more after they were moved into place. Runs that start at once share one copy. |
 | Checked | Creating or opening a run hashes the whole copy. A missing or damaged file is made again from the installation, for example after `systemd-tmpfiles` deleted it. That service removes files in `/var/tmp` after 30 days by default, but leaves a folder alone while a run has it open. |
 | Never replaced by other bytes | An update of the toolchain does not affect a run with a complete copy. If a file is lost as well, opening gives `Tools` with its place. Install the old version, or prepare the project again and start a new run. |
-| Bounded | All copies together take at most 2 GiB, enough for three Rust toolchains, and 2 GiB of the disk stay free. The ones unused for longest go first, but never one that an open run uses. The toolchain and the installed program of one run have to fit together. If that is not enough, nothing is created or deleted, and `Space` says how many bytes are missing. |
+| Bounded | All copies together take at most 2 GiB, enough for three Rust toolchains, and 2 GiB of the disk stay free. A damaged file does not count while its replacement is made, but the disk needs space for both. The copies unused for longest go first, but never one that an open run uses. The toolchain and the installed program of one run have to fit together. If that is not enough, nothing is created or deleted, and `Space` says how many bytes are missing. |
 
 A new copy of a Rust toolchain took 1.1 seconds on [the measured host](prepare.md#what-the-lab-measured), and checking it again 0.3 seconds. It has 98 files with 646 MB.
 

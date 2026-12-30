@@ -48,6 +48,11 @@ impl Installation {
         self.0.insert(path.to_owned(), path.into());
     }
 
+    /// Whether it says where this tool is.
+    pub(crate) fn names(&self, place: &str) -> bool {
+        self.0.contains_key(place)
+    }
+
     pub(super) fn inspect(self) -> Result<Tools> {
         self.checked(None)
     }

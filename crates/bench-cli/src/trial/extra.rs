@@ -45,6 +45,16 @@ impl Extra {
         Ok(extra)
     }
 
+    /// A new run needs every mounted tool itself. A copy that another run has
+    /// left could be gone tomorrow, so it must not decide.
+    pub fn require(&self, installation: &Installation) -> Result<()> {
+        let mut places = self.tools.keys();
+        match places.find(|place| !installation.names(place)) {
+            Some(place) => Err(Error::Tools(prepare::Error::Tool(place.clone()))),
+            None => Ok(()),
+        }
+    }
+
     /// Check the tools of the project and the program, and mount them for its
     /// workers. Without a preparation there are no tools to supply.
     pub fn supply(

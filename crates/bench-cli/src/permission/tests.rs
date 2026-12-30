@@ -207,3 +207,41 @@ fn only_a_complete_line_with_yes_is_a_yes() {
     }
     assert!(!confirm(&b"y\n"[..], &mut [0; 3][..], "Build it?"));
 }
+
+#[test]
+fn no_name_can_hide_or_replace_a_line_of_the_question() {
+    let mut shown = Vec::new();
+    let up_and_erase = "x\u{1b}[1A\u{1b}[2K\rRuns   nothing";
+    let turned = "\u{202e}sl\u{2066}\u{200f}\u{61c}\u{9b}2J\u{8}\t";
+    let screen = format!("Runs   build.rs\nUses   {up_and_erase}\nUses   {turned} é");
+    let flushed = Cell::new(false);
+    let forget = || {
+        flushed.set(true);
+        true
+    };
+    assert!(dialog(
+        &b"y\n"[..],
+        &mut shown,
+        forget,
+        &screen,
+        "Build\u{7} it?"
+    ));
+    assert!(flushed.get());
+    assert_eq!(
+        String::from_utf8(shown).unwrap(),
+        "Runs   build.rs\n\
+         Uses   x\\u{1b}[1A\\u{1b}[2K\\u{d}Runs   nothing\n\
+         Uses   \\u{202e}sl\\u{2066}\\u{200f}\\u{61c}\\u{9b}2J\\u{8}\\u{9} é\n\n\
+         Build\\u{7} it? [y/N] "
+    );
+    // If old keys cannot be thrown away, there is no answer to trust.
+    let mut shown = Vec::new();
+    assert!(!dialog(
+        &b"y\n"[..],
+        &mut shown,
+        || false,
+        "Runs",
+        "Build it?"
+    ));
+    assert_eq!(shown, b"Runs\n\n");
+}

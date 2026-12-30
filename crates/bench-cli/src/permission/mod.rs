@@ -1,6 +1,9 @@
 //! What a person allowed in a terminal, for exactly one digest. Nothing else in
 //! private state gives a permission, not even an intact stage or its ID.
-use crate::stages::{self, Error, Stored, load, lock, publish};
+use crate::{
+    render::moves,
+    stages::{self, Error, Stored, load, lock, publish},
+};
 use modernflowbench_core::suite::{Namespace, Sha};
 use rustix::termios::{QueueSelector, tcflush};
 use serde::{Deserialize, Serialize};
@@ -45,8 +48,16 @@ fn user() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-/// Everything one question is about. The digest covers what will be used and
-/// the screen is all that the person sees.
+/// Everything one question is about.
+///
+/// A stored permission skips the screen. So `digest` has to cover every input
+/// that has an effect, even one that only the screen would show. What it does
+/// not cover may change later without a new question. The screen is compared
+/// as well, but only between the question and its answer.
+///
+/// `screen` can hold names from a project. [`terminal`] makes them harmless
+/// except for `\n`, which separates the lines of the screen. Escape a line
+/// break inside a name before you build the screen.
 pub struct Subject<T> {
     pub digest: Sha,
     pub screen: String,
@@ -171,13 +182,38 @@ pub fn attended() -> bool {
         && io::stderr().is_terminal()
 }
 
-/// Ask in the terminal. Keys pressed before the question was visible, or
-/// pasted with the command, are not an answer to it.
+/// Ask in the terminal. Nothing in the screen or the question can hide or
+/// replace a line. Keys pressed before the question was visible, or pasted
+/// with the command, are not an answer to it.
 pub fn terminal(screen: &str, question: &str) -> bool {
-    let (input, mut output) = (io::stdin(), io::stderr());
-    writeln!(output, "{screen}\n").is_ok()
-        && tcflush(&input, QueueSelector::IFlush).is_ok()
-        && confirm(input.lock(), output, question)
+    let input = io::stdin();
+    let forget = || tcflush(&input, QueueSelector::IFlush).is_ok();
+    dialog(input.lock(), io::stderr(), forget, screen, question)
+}
+
+fn dialog(
+    input: impl BufRead,
+    mut output: impl Write,
+    forget: impl FnOnce() -> bool,
+    screen: &str,
+    question: &str,
+) -> bool {
+    writeln!(output, "{}\n", visible(screen)).is_ok()
+        && forget()
+        && confirm(input, output, &visible(question))
+}
+
+/// Show characters that could move the cursor or turn the text as `\u{…}`.
+fn visible(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c != '\n' && moves(c) {
+            shown.extend(c.escape_unicode());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 /// Only a complete line with `y` or `yes` is a yes.

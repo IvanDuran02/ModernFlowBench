@@ -724,8 +724,7 @@
               "$ref": "#/$defs/plan/properties/request/properties/expected",
               "properties": {
                 "model_id": { "$ref": "#/$defs/id" },
-                "harness_id": { "$ref": "#/$defs/id" },
-                "effort": { "$ref": "#/$defs/id" }
+                "harness_id": { "$ref": "#/$defs/id" }
               }
             },
             "portable": { "type": "boolean" }

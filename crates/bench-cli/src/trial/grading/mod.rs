@@ -182,7 +182,7 @@ impl<'p> Grades<'p> {
             |id| journal::object(&db, id),
         )?;
         if trial.provider().is_some() {
-            journal::provider::verify(&db, &trial)?;
+            journal::provider::verify(&db, self.plan, &trial)?;
             return Ok(trial);
         }
         let report = trial.report();

@@ -974,7 +974,7 @@ fn whatever_is_missing_has_a_name() {
 fn installed_launch_binds_the_program_read_only() {
     let file = "/usr/bin/true";
     let expected = modernflowbench_core::suite::fixture::request().expected;
-    let mut agent = super::Installed::inspect(Path::new(file), &expected, None).unwrap();
+    let mut agent = super::Installed::labelled(Path::new(file), &expected, None).unwrap();
     let plan = modernflowbench_core::suite::fixture::locked();
     let mut extra = Extra::new(&plan).unwrap();
     let (copies, none) = (Copies::default(), Default::default());

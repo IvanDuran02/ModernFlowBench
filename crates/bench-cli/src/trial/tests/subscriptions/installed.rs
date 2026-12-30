@@ -8,7 +8,7 @@ fn line(session: &str, name: &str, value: Value) -> String {
     json!({"version":3,"session":session,name:value}).to_string() + "\n"
 }
 
-fn ask(session: &str, effort: &str, id: u64, text: &str) -> String {
+pub(super) fn ask(session: &str, effort: &str, id: u64, text: &str) -> String {
     let body = json!({"model":"gpt-5","reasoning_effort":effort,"max_completion_tokens":32000,
         "stream":true,"stream_options":{"include_usage":true},
         "messages":[{"role":"user","content":"text"}],"tools":[]});
@@ -16,7 +16,7 @@ fn ask(session: &str, effort: &str, id: u64, text: &str) -> String {
     line(session, "infer", json!({"id":id,"input":input}))
 }
 
-fn answer(session: &str, length: usize) -> String {
+pub(super) fn answer(session: &str, length: usize) -> String {
     let least = line(session, "answer", json!("")).len();
     line(session, "answer", json!("x".repeat(length - least)))
 }
@@ -81,7 +81,7 @@ fn queued_lines(limit: bool) {
             true => (pinned(program), "low"),
             false => (plan("gpt-5"), "high"),
         };
-        let agent = Installed::inspect(program, plan.expected(), None).unwrap();
+        let agent = Installed::labelled(program, plan.expected(), None).unwrap();
         // What no ordinary socket buffer holds.
         let queued = Arc::new(Mutex::new(String::new()));
         let lines = queued.clone();
@@ -138,7 +138,7 @@ fn an_installed_program_and_its_settings_are_part_of_every_approval() {
     let program = Path::new("/usr/bin/true");
     let plan = pinned(program);
     let fake = Fake::new(|_, _| panic!());
-    let agent = Installed::inspect(program, plan.expected(), None).unwrap();
+    let agent = Installed::labelled(program, plan.expected(), None).unwrap();
     let settings = agent.settings_digest().clone();
     let runner = start_installed(&fake, &plan, agent, quota(&plan));
     let worker = &runner.run.setup().worker_digest;

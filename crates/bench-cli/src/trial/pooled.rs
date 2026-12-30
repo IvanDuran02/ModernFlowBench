@@ -710,7 +710,7 @@ mod tests {
         let fake = Fake::new(|_, _| ());
         let path = fake.dir().with_file_name("program");
         installed::executable(&path, b"installed");
-        let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+        let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
         let mut runner = installed::start(&fake, &plan, agent, setup().limits);
         runner.crash = Some("launched");
         let turn = runner.turn().unwrap().unwrap();

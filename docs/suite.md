@@ -240,7 +240,7 @@ The folder that `Leftovers` names can hold files that are still needed. Do not d
 
 **All fields are private.** None may appear in a report, telemetry or publication. A worker may see its prompt and the files of its own arm, nothing else. Changing a field in a fixed format requires a new format name.
 
-`locked-plan-2` is fixed. `frozen-suite-2`, `prepared-environment-1` and `http-sqlite-1` are fixed since `frozen-suite-2` can hold a prepared environment. The private [subscription formats](#subscription-plans) `locked-plan-3` and `plan-policy-2` stay open for corrections until the OpenCode integration in M3.4c merges. Readers still check earlier plans under their original rules and digests. See also the [trial format](trials.md#private-formats).
+`locked-plan-2` is fixed. `frozen-suite-2`, `prepared-environment-1` and `http-sqlite-1` are fixed since `frozen-suite-2` can hold a prepared environment. So are the [subscription formats](#subscription-plans) `locked-plan-3` and `plan-policy-2` since OpenCode runs on such a plan. Readers still check earlier plans under their original rules and digests. See also the [trial format](trials.md#private-formats).
 
 Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1. Digests are lowercase SHA-256 over those bytes. For a tree without links the digest covers a map from the SHA-256 of each path to `<0 or 1 for executable> <SHA-256 of contents>`. With links the digest covers the `tree-2` object. The snapshot, exclusions and context index of the frozen inventory use the [formats of discovery](preflight.md). The frozen recipe digest covers the `recipe` map below, or the [prepared record](prepare.md#private-prepared-environment-1).
 
@@ -292,7 +292,7 @@ A subscription needs a new proposal and confirmation. Every field below is priva
 | [Plan record](../crates/bench-core/src/suite/subscription-plan.schema.json) | `schema_version`, `protocol`, `reducer` | Both version fields are `subscription-1`. The `paired-subscription-1` reducer adds both attempts’ durations for one place and excludes the gap. Pairing and scoring follow `paired-1`. |
 | | `global_usd_micros`, `max_retries`, `cell_limit` | Null dollar ceiling. Zero or one repeat for an observed provider limit. The time budget in milliseconds applies to each attempt. |
 | `locked-plan-3` | `generated_dirs`, `activity_rules_digest` | The expanded output list and the command rules are both required. |
-| | `request.expected` | The model, harness and effort are required. A missing model release or harness version remains unknown. |
+| | `request.expected` | The model and harness are required. `model_id` is the [label](opencode.md#model-and-effort) of the provider's name, which only `settings_digest` pins. A `null` effort means that none is set and the provider decides. It appears in `matched_blockers`, like a missing model release or harness version. |
 | | `request.config` | `config_version` is `subscription-1`, `max_spend_usd_micros` is null and `max_workers` is one. Each attempt gets `timeout_seconds` seconds, up to 86,340. |
 | | `request.config.subscription` | `billing` is `subscription`. `provider_digest`, `account_digest` and `destination_digest` are opaque pins. A new window for this account leaves the plan unchanged. |
 | | `harness_build_digest`, `settings_digest`, `repository` within the subscription | Pin program contents and controlled settings, including permissions, defaults and update policy. The only starting repository state is `none`. |

@@ -17,7 +17,7 @@ pub(in crate::trial) fn plan(model: &str) -> Locked {
 pub(in crate::trial) fn pinned(program: &Path) -> Locked {
     let mut r = fixture::subscription_request();
     r.expected.model_id = Some("gpt-5".to_owned().try_into().unwrap());
-    let agent = Installed::inspect(program, &r.expected, None).unwrap();
+    let agent = Installed::labelled(program, &r.expected, None).unwrap();
     let subscription = r.config.subscription.as_mut().unwrap();
     subscription.settings_digest = agent.settings_digest().clone();
     subscription.harness_build_digest = agent.build_digest().clone();
@@ -167,7 +167,7 @@ impl Relay {
     /// With another text in the relay.
     fn changed(program: &str, from: &str, to: &str) -> Self {
         Self::of(Scratch::new(), program, from, to, |path| {
-            Installed::inspect(path, plan("gpt-5").expected(), None).unwrap()
+            Installed::labelled(path, plan("gpt-5").expected(), None).unwrap()
         })
     }
     /// In a folder that can have files already.
@@ -413,7 +413,7 @@ fn installed_leftovers_are_checked_for_markers() {
             false => program.replace("wait(\"go\")", &format!("wait({go:?})")),
         };
         executable(&path, program.as_bytes());
-        let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+        let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
         let relay = local_relay(&agent, &path);
         assert!(relay.contains("\ngrace = 1 "));
         let relay = relay.replace("\ngrace = 1 ", "\ngrace = 60 ");
@@ -904,7 +904,7 @@ fn installed_relay_preserves_unsuccessful_exits_without_an_answer() {
     let path = scratch.0.join("program");
     for &(bytes, code, _) in EXITS {
         executable(&path, bytes);
-        let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+        let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
         let relay = local_relay(&agent, &path);
         let mut child = launch(&relay, &scratch.0);
         let task = wire::task(3, &"0".repeat(32), Some("gpt-5"), &"x".repeat(65536)).unwrap();
@@ -935,7 +935,7 @@ if os.fork() == 0:
 os.write(1, b"done")
 "#,
     );
-    let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+    let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
     let relay = local_relay(&agent, &path);
     let mut child = launch(&relay, &scratch.0);
     let task = wire::task(3, &"0".repeat(32), Some("gpt-5"), "print done").unwrap();
@@ -977,7 +977,7 @@ fn installed_program_is_never_a_trial_copy() {
         );
     });
     let path = fake.0.scratch.0.join("program");
-    let inspect = |cap| Installed::inspect(&path, plan.expected(), cap);
+    let inspect = |cap| Installed::labelled(&path, plan.expected(), cap);
     assert!(inspect(None).is_err());
     fs::write(&path, b"not executable").unwrap();
     assert!(inspect(None).is_err());
@@ -1054,7 +1054,7 @@ fn installed_relay_delivers_one_complete_response_per_call() {
     let scratch = Scratch::new();
     let path = scratch.0.join("standin");
     executable(&path, include_bytes!("../fixtures/standin.py"));
-    let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+    let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
     let relay = local_relay(&agent, &path);
     let fake = Fake::new(move |inside, task| {
         let mut child = launch(&relay, &inside.project);
@@ -1154,7 +1154,7 @@ fn installed_rejects_changes_before_dispatch() {
             }
             inside.write(format!("{data}\n").as_bytes());
         });
-        let agent = Installed::inspect(Path::new("/usr/bin/true"), plan.expected(), None).unwrap();
+        let agent = Installed::labelled(Path::new("/usr/bin/true"), plan.expected(), None).unwrap();
         let mut runner = start(&fake, &plan, agent, account.limits());
         let turn = runner.turn().unwrap().unwrap();
         let mut provider = |_: &str| {
@@ -1182,7 +1182,7 @@ fn installed_body_has_closed_controls_and_tools() {
     let gpt = plan("gpt-5");
     let deep = plan("deepseek-v4-flash");
     let pin = |plan: &Locked| {
-        Installed::inspect(Path::new("/usr/bin/true"), plan.expected(), Some(8192)).unwrap()
+        Installed::labelled(Path::new("/usr/bin/true"), plan.expected(), Some(8192)).unwrap()
     };
     let agent = pin(&gpt);
     assert!(agent.verify(&deep).is_err());
@@ -1268,25 +1268,135 @@ fn installed_body_has_closed_controls_and_tools() {
     );
 }
 
+/// Two models can share a label. Only the exact name is the model.
+#[test]
+fn installed_model_keeps_its_exact_name_behind_a_label() {
+    let longest = "m".repeat(64);
+    for (name, label) in [
+        ("deepseek-v4.1-flash", "deepseek-v4-1-flash"),
+        ("vendor/Name_2.1:free", "vendor-name_2-1-free"),
+        (&longest, &longest),
+    ] {
+        assert_eq!(&*harness::model_id(name).unwrap(), label);
+    }
+    let unnamed = Some(Refusal::Config("model name").into());
+    let long = longest.clone() + "m";
+    for name in [
+        "", "4o", "-m", "a name", "naïve", "a#high", "a@1", "{env:A}", &long,
+    ] {
+        assert_eq!(harness::model_id(name).err(), unnamed, "{name}");
+    }
+
+    let program = Path::new("/usr/bin/true");
+    let mut r = fixture::subscription_request();
+    r.expected.model_id = harness::model_id("deepseek-v4.1-flash").ok();
+    let agent = |name| Installed::inspect(program, &r.expected, name, None);
+    assert_eq!(agent("deepseek-v4.1").err(), unnamed);
+    let names = ["deepseek-v4.1-flash", "deepseek-v4-1-flash"];
+    let agents = names.map(|name| agent(name).unwrap());
+    let terms = r.config.subscription.as_mut().unwrap();
+    terms.harness_build_digest = agents[0].build_digest().clone();
+    terms.settings_digest = agents[0].settings_digest().clone();
+    let plan = lock_plan(r.clone());
+    assert!(agents[0].verify(&plan).is_ok());
+    assert!(agents[1].verify(&plan).is_err());
+    for (n, agent) in agents.iter().enumerate() {
+        for (m, name) in names.iter().enumerate() {
+            let body = json!({"model":name,"stream":true,"stream_options":{"include_usage":true},
+                "reasoning_effort":"low","max_tokens":32000,
+                "messages":[{"role":"user","content":"start"}],"tools":[]});
+            let sent = agent.request(&plan, &body.to_string());
+            assert_eq!(sent.is_ok(), n == m, "{name}");
+            if let Ok(sent) = sent {
+                let sent: Value = serde_json::from_str(&sent).unwrap();
+                assert_eq!(sent["model"], *name);
+            }
+        }
+    }
+
+    // A marker in the name is in the label as well.
+    let marker = Fixture::load().case("zero", "oracle")["canary"].clone();
+    r.expected.model_id = harness::model_id(&format!("m.{}", marker.as_str().unwrap())).ok();
+    let refused = Fixture::load().propose(r, &mut fixture::Parcel).err();
+    assert_eq!(refused, Some(Refusal::Leak("expected.model_id".into())));
+}
+
+#[test]
+fn installed_relay_knows_the_plan_by_its_label() {
+    let program = queued(&[], "os.write(1, b\"done\")");
+    let agent =
+        |path: &Path| Installed::inspect(path, plan("gpt-5").expected(), "GPT.5", None).unwrap();
+    let mut relay = Relay::of(Scratch::new(), &program, "", "", agent);
+    relay.unseen();
+    let answer = wire::Message::Answer("done".into(), String::new());
+    assert_eq!(relay.message(), Some(answer));
+    relay.ends(0);
+}
+
+#[test]
+fn installed_rules_for_a_family_ignore_capitals() {
+    for (name, edit, limit) in [
+        ("vendor/GPT-5.1", "patch", "max_completion_tokens"),
+        ("vendor/GPT-OSS-1", "edit", "max_completion_tokens"),
+        ("vendor/GPT-4.1", "edit", "max_completion_tokens"),
+        ("vendor/DeepSeek-V4.1", "edit", "max_tokens"),
+    ] {
+        let plan = plan(&harness::model_id(name).unwrap());
+        let program = Path::new("/usr/bin/true");
+        let agent = Installed::inspect(program, plan.expected(), name, None).unwrap();
+        for tool in ["patch", "edit"] {
+            let tool = json!({"type":"function",
+                "function":{"name":tool,"description":"d","parameters":{}}});
+            let body = json!({"model":name,"stream":true,"stream_options":{"include_usage":true},
+                "reasoning_effort":"high",limit:32000,
+                "messages":[{"role":"user","content":"start"}],"tools":[tool]});
+            let sent = agent.request(&plan, &body.to_string()).is_ok();
+            assert_eq!(sent, tool["function"]["name"] == edit, "{name}, {tool}");
+        }
+    }
+}
+
+#[test]
+fn an_unset_effort_is_never_sent() {
+    let program = Path::new("/usr/bin/true");
+    let mut r = fixture::subscription_request();
+    r.expected.effort = None;
+    let agent = Installed::labelled(program, &r.expected, None).unwrap();
+    let terms = r.config.subscription.as_mut().unwrap();
+    terms.harness_build_digest = agent.build_digest().clone();
+    terms.settings_digest = agent.settings_digest().clone();
+    let plan = lock_plan(r);
+    assert!(agent.verify(&plan).is_ok());
+    let mut body = json!({"model":"model","stream":true,"stream_options":{"include_usage":true},
+        "max_completion_tokens":32000,"messages":[{"role":"user","content":"start"}],"tools":[]});
+    let sent = agent.request(&plan, &body.to_string()).unwrap();
+    assert!(!sent.contains("effort"));
+    // Whatever level the program chooses, nobody has approved it.
+    for effort in [json!("medium"), json!(null)] {
+        body["reasoning_effort"] = effort;
+        assert!(agent.request(&plan, &body.to_string()).is_err());
+    }
+}
+
 #[test]
 fn installed_build_and_settings_must_match_the_lock() {
     let mut r = fixture::subscription_request();
     let path = Path::new("/usr/bin/true");
-    assert!(Installed::inspect(path, &r.expected, Some(0)).is_err());
-    let agent = Installed::inspect(path, &r.expected, None).unwrap();
+    assert!(Installed::labelled(path, &r.expected, Some(0)).is_err());
+    let agent = Installed::labelled(path, &r.expected, None).unwrap();
     let verify = |request| agent.verify(&lock_plan(request));
     r.config.subscription.as_mut().unwrap().settings_digest = agent.settings_digest().clone();
     assert!(verify(r.clone()).is_err());
     r.config.subscription.as_mut().unwrap().harness_build_digest = agent.build_digest().clone();
     assert!(verify(r.clone()).is_ok());
-    let changed = Installed::inspect(path, &r.expected, Some(4000)).unwrap();
+    let changed = Installed::labelled(path, &r.expected, Some(4000)).unwrap();
     r.config.subscription.as_mut().unwrap().settings_digest = changed.settings_digest().clone();
     assert!(verify(r.clone()).is_err());
     r.config.subscription.as_mut().unwrap().settings_digest = agent.settings_digest().clone();
     r.expected.effort = Some("high".to_owned().try_into().unwrap());
     assert!(verify(r.clone()).is_err());
     r.expected.model_id = None;
-    assert!(Installed::inspect(path, &r.expected, None).is_err());
+    assert!(Installed::labelled(path, &r.expected, None).is_err());
 }
 
 #[test]
@@ -1331,7 +1441,7 @@ except (OSError, http.client.HTTPException):
 print("unexpected answer")
 "#,
     );
-    let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+    let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
     let relay = local_relay(&agent, &path);
     for test in ["large", "session", "id", "version", "broken"] {
         let mut child = launch(&relay, &scratch.0);

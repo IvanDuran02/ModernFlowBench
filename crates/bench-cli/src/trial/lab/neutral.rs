@@ -169,7 +169,8 @@ fn no_worker_finds_out_who_uses_this_computer() {
     let script = worker(&format!("{search}\nanswer(RESULT)"));
     let arms: BTreeSet<_> = plan.schedule().iter().map(|cell| &cell.arm_id).collect();
     for installed in [false, true] {
-        let agent = installed.then(|| Installed::inspect(&program, plan.expected(), None).unwrap());
+        let agent =
+            installed.then(|| Installed::labelled(&program, plan.expected(), None).unwrap());
         let dir = scratch.0.join(format!("run-{installed}"));
         let host = Box::new(In(scratch.0.clone()));
         let mut runner = start_on(host, &dir, &plan, (&script, agent), supply()).unwrap();

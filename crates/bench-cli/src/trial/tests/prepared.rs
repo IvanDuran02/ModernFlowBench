@@ -322,7 +322,7 @@ fn a_lost_attempt_is_recorded_before_the_program_is_checked() {
     let path = scratch.0.join("program");
     executable(&path, b"installed");
     let plan = super::installed::pinned(&path);
-    let agent = || Installed::inspect(&path, plan.expected(), None).unwrap();
+    let agent = || Installed::labelled(&path, plan.expected(), None).unwrap();
     let fake = Fake::new(|_, _| {});
     let runner = super::installed::start(&fake, &plan, agent(), quota(&plan));
     let (mut runner, _ledger, broker, _) = signed_in(runner);
@@ -360,7 +360,7 @@ fn a_changed_program_of_an_ordinary_plan_leaves_no_attempt_open() {
             Runner::open_worker(host, &fake.dir(), &plan, program, none)
         };
         executable(&path, b"installed");
-        let agent = || Installed::inspect(&path, plan.expected(), None).unwrap();
+        let agent = || Installed::labelled(&path, plan.expected(), None).unwrap();
         let mut runner = super::installed::start(&fake, &plan, agent(), setup().limits);
         runner.crash = Some("launched");
         let lost = Some(Error::Stuck("launched".into()));
@@ -494,7 +494,7 @@ fn a_record_cannot_replace_the_installed_program() {
     let with_program = |places: &[&'static str]| {
         let (plan, copy) = (plan(places, &[CARGO]), Copy::new(places));
         let fake = Fake::new(|_, _| {});
-        let agent = Installed::inspect(Path::new("/usr/bin/true"), plan.expected(), None).unwrap();
+        let agent = Installed::labelled(Path::new("/usr/bin/true"), plan.expected(), None).unwrap();
         let runner = Runner::create_worker(
             Box::new(fake.clone()),
             &fake.dir(),

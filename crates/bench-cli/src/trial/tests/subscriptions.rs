@@ -1,6 +1,7 @@
 //! A real, private broker and run journal with a thread in place of a sandbox.
 mod installed;
 mod limits;
+mod usage;
 use super::*;
 use broker::{Error as Limit, Refusal as Declined, Subscription};
 use modernflowbench_core::suite::{CallOutcome, Measure, Missing, ProviderCall, ProviderLimit};
@@ -8,7 +9,7 @@ use modernflowbench_core::suite::{CallOutcome, Measure, Missing, ProviderCall, P
 pub(in crate::trial) fn principal() -> Id {
     Id::of(b"reviewer")
 }
-fn canary() -> String {
+pub(in crate::trial) fn canary() -> String {
     Fixture::load().case("zero", "oracle")["canary"]
         .as_str()
         .unwrap()
@@ -68,6 +69,22 @@ pub(in crate::trial) fn accepted(n: u8) -> (Simulated, String) {
         },
         "answer".into(),
     )
+}
+/// A measurement as its value, or else as the reason.
+pub(in crate::trial) fn brief(measure: &Value) -> Value {
+    let reason = &measure["reason"];
+    let known = reason.is_null();
+    if known { &measure["value"] } else { reason }.clone()
+}
+/// Model, input, cached input, output and reasoning.
+pub(in crate::trial) fn told(call: &ProviderCall) -> Value {
+    json!([
+        brief(&json!(call.model)),
+        brief(&json!(call.input_tokens)),
+        brief(&json!(call.cached_input_tokens)),
+        brief(&json!(call.output_tokens)),
+        brief(&json!(call.reasoning_tokens)),
+    ])
 }
 pub(in crate::trial) fn next(
     runner: &mut Runner<'_>,

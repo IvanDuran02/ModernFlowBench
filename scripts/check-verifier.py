@@ -325,28 +325,46 @@ def health_artifacts():
             artifact.symlink_to("other")
             Path(artifact.parent, "other").write_bytes(b"library")
             assert compile_job(build, Path(directory))[0] == 1, "health requires a real artifact"
-    for place, name, moved, expected in [
-            ("", "debug/units", musl + "debug/units", (0, b"probe-unlinked", [])),
-            (TRIPLE, "debug/units", musl + "debug/units", (0, b"probe-unlinked", [])),
-            ("", "debug/units", "debug/other", "missing"), ("", "debug/units", "release/units", "missing"),
-            # A folder can look like a target. Then the name alone is no place.
-            ("", "release-with-debug/units", "debug/units", "missing")]:
-        with TemporaryDirectory() as directory:
-            artifact = Path(directory, moved)
-            artifact.parent.mkdir(parents=True)
-            artifact.write_bytes(b"program")
-            for probe in ({}, dict(probe="executable")):
-                build = dict(recipe=dict(rust, artifact=place + name), **probe)
-                assert without_artifact(build, Path(directory)) == expected, "only a program for another target cannot answer"
+
+
+def cargo_layouts():
+    """An edit can add, change or remove build.target in any layout. Only a
+    build for another target alone cannot answer, unless the original did."""
+    musl = "x86_64-unknown-linux-musl/"
+    no_libraries = hashlib.sha256(b"").hexdigest().encode()
+    for folder in ["debug/", "release-with-debug/", "debug/examples/", "release-with-debug/examples/",
+                   "a-profile-like-a-target/examples/"]:
+        for original in ["", TRIPLE, musl]:
+            program = dict(recipe=dict(rust, artifact=original + folder + "units"))
+            library = dict(recipe=dict(rust, artifact=original + folder + "libunits.rlib"), probe={"rust_function": "cost"})
+            for target in ["", TRIPLE, musl]:
+                found = target != musl or original == musl
+                with TemporaryDirectory() as directory:
+                    path = Path(directory, target + folder + "units")
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes(b"program")
+                    for probe, answer in ({}, b"built"), (dict(probe="executable"), no_libraries + b"program"):
+                        expected = 0, answer if found else b"probe-unlinked", []
+                        assert without_artifact(dict(program, **probe), Path(directory)) == expected, "every layout"
+                    path.rename(path.with_name("other"))
+                    assert without_artifact(program, Path(directory)) == "missing", "a program with another name"
+                path = OUT + target + folder + "libunits.rlib"
+                code, marker, compiled = compile_job(library, messages=produced(path), accepts=lambda *_: False)
+                assert (code, marker) == (0, b"probe-unlinked"), "Cargo built this library"
+                assert (f"subject={path}" in compiled[0][0]) if found else not compiled, "a library in every layout"
+                other = produced(OUT + target + folder + "libother.rlib")
+                assert compile_job(library, messages=other) == (0, b"probe-unavailable", []), "a renamed library"
     with TemporaryDirectory() as directory:
-        artifact = Path(directory, TRIPLE, "debug/units")
-        artifact.parent.mkdir(parents=True)
-        artifact.write_bytes(b"program")
-        native = dict(rust, artifact="debug/units", argv=["/tools/bin/gcc"])
-        assert without_artifact(dict(recipe=native), Path(directory)) == "missing", "only Cargo has such folders"
+        Path(directory, "release").mkdir()
+        Path(directory, "release/units").write_bytes(b"program")
+        build = dict(recipe=dict(rust, artifact="debug/units"))
+        assert without_artifact(build, Path(directory)) == "missing", "another profile is not another target"
+        native = dict(recipe=dict(rust, artifact="units", argv=["/tools/bin/gcc"]))
+        assert without_artifact(native, Path(directory)) == "missing", "only Cargo has such folders"
 
 
 health_artifacts()
+cargo_layouts()
 
 
 def probes():

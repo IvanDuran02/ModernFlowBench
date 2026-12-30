@@ -167,6 +167,13 @@ fn open_project(
         recipe.argv.splice(3..4, ["--bin".into(), "units".into()]);
         recipe.artifact = "debug/units".into();
     }
+    // An example in a profile whose name looks like a target.
+    if tree.files().contains_key("examples/units.rs") {
+        let profile = "release-with-debug";
+        let options = ["--example", "units", "--profile", profile];
+        recipe.argv.splice(3..5, options.map(str::to_owned));
+        recipe.artifact = format!("{profile}/examples/units");
+    }
     // Preparation needs the exact path, so an explicit target is part of it.
     let config = tree.files().get(".cargo/config.toml");
     if config.is_some_and(|file| file.bytes() == NATIVE.as_bytes()) {
@@ -1727,6 +1734,30 @@ fn an_edit_can_remove_the_explicit_target_of_a_program() {
         ),
     ];
     seen_after(&f.tree().unwrap(), Probe::Executable, rows);
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn an_edit_can_change_the_explicit_target_in_a_named_profile() {
+    let manifest = "[package]\nname='units'\nversion='0.1.0'\nedition='2021'\n[profile.release-with-debug]\ninherits='release'\ndebug=true\n";
+    for original in [COMMENT, NATIVE] {
+        let mut f = program();
+        let main = f.0["project"].as_object_mut().unwrap();
+        let main = main.remove("src/main.rs").unwrap();
+        f.0["project"]["examples/units.rs"] = main;
+        f.0["project"][MANIFEST] = json!(manifest);
+        f.0["project"][CONFIG] = json!(original);
+        let rows = [
+            (COMMENT, "n * 7", "70"),
+            (NATIVE, "n * 7", "70"),
+            (NATIVE, "n * 8", "80"),
+        ];
+        let rows = rows.map(|(config, body, text)| {
+            let edit = vec![(CONFIG, config.to_owned()), (LIB, library(body))];
+            (body, edit, answer(Some(text)))
+        });
+        seen_after(&f.tree().unwrap(), Probe::Executable, rows.into());
+    }
 }
 
 /// Only names that Cargo reports itself. Nothing else about the build is told.

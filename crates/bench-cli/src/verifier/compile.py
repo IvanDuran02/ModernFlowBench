@@ -2,7 +2,6 @@
 import hashlib
 import json
 import os
-import re
 import stat
 import subprocess
 import sys
@@ -10,7 +9,6 @@ from pathlib import Path
 
 OUT = "/tmp/out/"
 NATIVE = "x86_64-unknown-linux-gnu/"
-TARGET = re.compile(r"^\w+-\w+-[\w-]+/(?=.+/)")
 LOADER = "/lib64/ld-linux-x86-64.so.2"
 
 
@@ -20,22 +18,26 @@ def finish(marker):
     sys.exit(0)
 
 
-def plain(recipe):
-    """The place without a build.target. This setting moves even a native
-    Cargo artifact and its deps/ directory under the target's name. An edit
-    can add, change or remove it."""
-    return TARGET.sub("", recipe["artifact"])
+def layouts(recipe):
+    """A build.target moves even a native Cargo artifact and its deps/
+    directory under the target's name. An edit can add, change or remove it.
+    The first folder of the recipe's path is a target or a profile, and any
+    name fits both. So try the path as it is, then without that folder."""
+    names = [recipe["artifact"]]
+    if names[0].count("/") > 1:
+        names.append(names[0].split("/", 1)[1])
+    return names, [place + name for name in names for place in ("", NATIVE)]
 
 
 def artifact_path(recipe):
     path = Path(OUT, recipe["artifact"])
-    if recipe["argv"][0] != "/tools/bin/cargo" or path.exists():
+    if recipe["argv"][0] != "/tools/bin/cargo":
         return path
-    name = plain(recipe)
-    for moved in (Path(OUT, name), Path(OUT, NATIVE, name)):
-        if moved.exists():
-            return moved
-    if any(Path(OUT).glob("*/" + name)):
+    names, places = layouts(recipe)
+    for place in places:
+        if Path(OUT, place).exists():
+            return Path(OUT, place)
+    if any(any(Path(OUT).glob("*/" + name)) for name in names):
         finish(b"probe-unlinked")
     return path
 
@@ -43,8 +45,8 @@ def artifact_path(recipe):
 def build_library(recipe):
     """Ask Cargo where it put everything. Project code can print such lines
     too, but they only select paths inside this sandbox."""
-    places, search = set(), {}
-    name = plain(recipe)
+    built, search = set(), {}
+    names, places = layouts(recipe)
     with subprocess.Popen([*recipe["argv"], "--message-format=json"],
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as cargo:
         while line := cargo.stdout.readline(1 << 20):
@@ -55,19 +57,19 @@ def build_library(recipe):
             except ValueError:
                 continue
             files = message.get("filenames", [])
-            places |= {file[len(OUT):-len(name)] for file in files if file.startswith(OUT) and file.endswith("/" + name)}
+            built |= {file for file in files if file.startswith(OUT) and file.endswith(tuple("/" + name for name in names))}
             for option in [f"dependency={Path(file).parent}" for file in files] + message.get("linked_paths", []):
                 if len(search) < 4096:
                     search[option] = None
     if cargo.returncode:
         sys.exit(1)
-    if not places:
+    if not built:
         finish(b"probe-unavailable")
     # Cargo can also build for another target only.
-    place = next((place for place in ("", NATIVE) if place in places), None)
-    if place is None:
+    library = next((OUT + place for place in places if OUT + place in built), None)
+    if library is None:
         finish(b"probe-unlinked")
-    return OUT + place + name, [arg for option in search for arg in ("-L", option)]
+    return library, [arg for option in search for arg in ("-L", option)]
 
 
 def compile_probe(recipe, probe):

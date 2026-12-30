@@ -85,11 +85,31 @@ const BUSY: Problem = (
 );
 const INTERNAL: &str = "internal";
 const SETTINGS: &str = "config";
+const TOOL: &str = "missing_dependency";
+
+/// The most found values per choice. A project cannot fill the screen.
+const LISTED: usize = 20;
+
+/// The part of a Rust toolchain that is missing. The sandbox shows toolchains
+/// under `/tools`, which means nothing to the user.
+fn toolchain_part(item: &Decision) -> Option<&str> {
+    let found = item.found.as_str()?;
+    found
+        .strip_prefix("/tools/")
+        .filter(|_| item.reason == TOOL)
+}
 
 /// The open choices with what was found, for the user's own terminal only.
 fn choices(list: &[Decision]) -> String {
     let mut lines = vec!["Before this project can be built:".to_owned()];
     for item in list {
+        if let Some(part) = toolchain_part(item) {
+            lines.push(
+                "  Repair the Rust toolchain or choose another one with --toolchain DIR".into(),
+            );
+            lines.push(format!("    missing {}", shown(part)));
+            continue;
+        }
         let option = match item.reason.as_str() {
             "project_root" => ". Add --entry PATH",
             // Only these can be built. Without any there is nothing to choose.
@@ -113,9 +133,12 @@ fn choices(list: &[Decision]) -> String {
             _ => item.fix.trim_end_matches('.'),
         };
         lines.push(format!("  {fix}{option}"));
-        for value in found.iter().take(20) {
+        for value in found.iter().take(LISTED) {
             let text = value.as_str().map_or_else(|| value.to_string(), shown);
             lines.push(format!("    found   {text}"));
+        }
+        if found.len() > LISTED {
+            lines.push(format!("            and {} more", found.len() - LISTED));
         }
         if found.is_empty() {
             lines.push("    found   nothing".into());
@@ -160,13 +183,13 @@ fn failed(error: &Error) -> Problem {
         ),
         Error::Tool(_) => (
             2,
-            "missing_dependency",
+            TOOL,
             "An installed tool is missing or changed during the build. Check it and try again.",
         ),
         Error::Build | Error::Signal(_) => (
             2,
             SETTINGS,
-            "The project does not build offline. Try its build command with networking turned off, fix the project and run bench discover again.",
+            "The project does not build offline within these limits. Try its build command with networking turned off. If that works, try a higher --memory-mib, because half of it holds new files. Otherwise fix the project and run bench discover again.",
         ),
         Error::Limit("tasks") => (
             2,
@@ -220,9 +243,14 @@ fn problem(stop: &Stop, attended: bool, result: &mut Value) -> Problem {
             result["open"] = json!(reasons);
             match list.as_slice() {
                 [only] if only.reason == INTERNAL => stage(&stages::Error::Storage),
-                [only] if only.reason == "missing_dependency" => (
+                [only] if toolchain_part(only).is_some() => (
                     2,
-                    "missing_dependency",
+                    TOOL,
+                    "The Rust toolchain is incomplete. Repair it or choose another one with --toolchain. In a terminal this command also names the missing part.",
+                ),
+                [only] if only.reason == TOOL => (
+                    2,
+                    TOOL,
                     "A tool that reads or builds the project is missing, such as Bubblewrap (bwrap). bench doctor lists what this computer has.",
                 ),
                 [only] if only.reason == "inventory_changed" => (
@@ -233,7 +261,7 @@ fn problem(stop: &Stop, attended: bool, result: &mut Value) -> Problem {
                 [only] if only.reason == "scope_denied" => (
                     2,
                     SETTINGS,
-                    "Cannot read the project in the folder where bench discover found it. Move it back or run bench discover for the new folder. Nothing was built.",
+                    "Cannot read the whole project in the folder where bench discover found it. If it moved, move it back or run bench discover for the new folder. Otherwise check the permissions of its files. Nothing was built.",
                 ),
                 _ if attended => (
                     2,
@@ -297,7 +325,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
         let problem = problem(&stop, *attended, result);
         result["next"] = match problem.1 {
             "approval_required" => json!(["authorize"]),
-            "missing_dependency" => json!(["review_dependencies"]),
+            TOOL => json!(["review_dependencies"]),
             "config" => json!(["check_config"]),
             _ => json!([]),
         };

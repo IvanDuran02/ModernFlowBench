@@ -168,6 +168,17 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
     both = ["--inventory", discover(copy)]
     code, screen, _, asked = person(*both, keys=b"y\n")
     assert not asked and code == 2 and b"Keep only one of these" in screen, screen
+    many = {copy / f"part{n}/app.py" for n in range(24)}
+    for entry in many:
+        entry.parent.mkdir()
+        entry.write_text("")
+    several = ["--inventory", discover(copy)]
+    code, screen, _, asked = person(*several, keys=b"y\n")
+    assert not asked and screen.count(b"    found   ") == 20 and b"            and 5 more\n" in screen, screen
+    (copy / "db/seed.sql").chmod(0)
+    if not os.access(copy / "db/seed.sql", os.R_OK):
+        data = call(*several, reason="config")
+        assert "permissions" in data["message"], data
     copy.rename(tmp / "moved")
     data = call(*both, reason="config")
     assert "new folder" in data["message"], data
@@ -191,6 +202,18 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
         assert b"--target lib:" not in screen, "advise only what can work"
         assert (b"Add one of these with --target\n    found   bin:unit\n" in screen) == program, screen
         assert (b"declare a [[bin]] program\n    found   Cargo.toml\n" in screen) != program, screen
+
+    # Only what the person can find on this computer, not where the sandbox shows it.
+    (rust / "Cargo.toml").write_text('[package]\nname = "unit"\nedition = "2024"\n')
+    (tmp / "toolchain/bin").mkdir(parents=True)
+    (tmp / "toolchain/lib/rustlib/x86_64-unknown-linux-gnu/lib").mkdir(parents=True)
+    for name in ["cargo", "rustc"]:
+        (tmp / "toolchain/bin" / name).write_text("synthetic")
+    other = ["--inventory", discover(rust), "--toolchain", str(tmp / "toolchain")]
+    data = call(*other, reason="missing_dependency")
+    assert "toolchain is incomplete" in data["message"] and "bwrap" not in data["message"], data
+    code, screen, _, asked = person(*other, keys=b"y\n")
+    assert not asked and code == 2 and b"    missing lib/rustlib/" in screen and b"/tools" not in screen, screen
 
     if asks:
         before = snapshot()
@@ -244,7 +267,18 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
 
         # A Rust library with the installed toolchain.
         toolchain = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
-        (rust / "Cargo.toml").write_text('[package]\nname = "unit"\nedition = "2024"\n')
+        # A full disk leaves no trace once the compiler has cleaned up.
+        (rust / "build.rs").write_text("""use std::io::Write;
+fn main() {
+    let path = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("large");
+    let mut file = std::fs::File::create(&path).unwrap();
+    while file.write_all(&[1; 1 << 20]).is_ok() {}
+    std::fs::remove_file(&path).unwrap();
+    panic!();
+}""")
+        other = ["--inventory", discover(rust), "--toolchain", toolchain]
+        code, screen, _, asked = person(*other, keys=b"y\n")
+        assert asked and code == 2 and b"higher --memory-mib" in screen, screen
         for threads, reason in [(1, "ok"), (200, "config")]:
             (rust / "build.rs").write_text(f"""fn main() {{
     let wait = || std::thread::sleep(std::time::Duration::from_millis(500));

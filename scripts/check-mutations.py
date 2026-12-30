@@ -1060,6 +1060,8 @@ CASES = [
      "cancelling_after_launch_consumes_the_place_without_starting_work"),
     ("cli", "trial/subscription.rs", "if self.operations >= limit", "if self.operations >= 4 * to.lease.terms().max_calls as u64",
      "a_single_call_can_survive_an_unsent_race_and_three_refusals"),
+    ("cli", "trial/grading/mod.rs", "journal::open_for(dir, plan)?", "journal::open(dir)?",
+     "allowance_reset_keeps_the_plan_both_attempts_and_one_grade"),
     ("cli", "trial/journal.rs", "max != route.max_retries", "false",
      "indexed_provider_evidence_cannot_grant_a_repeat_on_its_own"),
     ("cli", "trial/journal/provider.rs", "|| &evidence(db, report, &timing)? != provider", "",

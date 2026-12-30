@@ -702,7 +702,12 @@ fn queued_messages(stop: Stop) {
                 worker.write(canary().as_bytes());
             }
             ready.send(()).unwrap();
-            if sent != ThenExit {
+            if sent == Shut(Shutdown::Read) {
+                // Hold the other direction open until the runner stops it.
+                while worker.stream.write(&[]).is_ok() {
+                    sleep(Duration::from_millis(5));
+                }
+            } else if sent != ThenExit {
                 assert_eq!(worker.line(), None);
             }
         });

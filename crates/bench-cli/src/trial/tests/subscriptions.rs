@@ -172,6 +172,8 @@ fn allowance_reset_keeps_the_plan_both_attempts_and_one_grade() {
     drop(runner);
     drop(broker);
 
+    let existing = || grading::Grades::open_existing(&fake.dir(), &plan);
+    assert!(existing().unwrap().is_none());
     let grades = grading::Grades::open(&fake.dir(), &plan).unwrap();
     let stamp = Stamp {
         namespace: "c".repeat(32).try_into().unwrap(),
@@ -195,6 +197,19 @@ fn allowance_reset_keeps_the_plan_both_attempts_and_one_grade() {
     drop(grades);
     let reopened = grading::Grades::open(&fake.dir(), &plan).unwrap();
     assert_eq!(reopened.cells(None).unwrap()[0].digest(), cells[0].digest());
+    drop(reopened);
+    let reported = existing().unwrap().unwrap();
+    assert_eq!(reported.cells(None).unwrap()[0].digest(), cells[0].digest());
+    drop(reported);
+
+    // Neither way opens a run whose journal allows other repeats.
+    let db = journal::open(&fake.dir()).unwrap();
+    change(&db, "run_update", "UPDATE run SET max_retries=0");
+    drop(db);
+    let refused = Some(Refusal::Mismatch.into());
+    assert_eq!(existing().err(), refused);
+    let opened = grading::Grades::open(&fake.dir(), &plan);
+    assert_eq!(opened.err(), refused);
 }
 
 #[test]

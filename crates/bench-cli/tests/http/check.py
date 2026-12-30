@@ -87,6 +87,36 @@ oversized = [
     "SELECT count(*) FROM labels a LEFT JOIN labels b USING(rendered) WHERE b.v IS NULL",
     "SELECT n FROM matched",
 ]
+with closing(sqlite3.connect(DATABASE)) as db:
+    modules = {name for name, in db.execute("PRAGMA module_list")}
+    db.executescript("""
+        CREATE TABLE notes(id INTEGER PRIMARY KEY, title, body, doc AS (printf('%s %s', title, body)));
+        INSERT INTO notes(title, body) VALUES(hex(zeroblob(20000)), hex(zeroblob(20000)));
+    """)
+    if "fts4" in modules:
+        db.executescript("""
+            CREATE VIRTUAL TABLE bycolumn USING fts4(content='notes', doc);
+            INSERT INTO bycolumn(docid, doc) SELECT id, doc FROM notes;
+            CREATE VIRTUAL TABLE plain USING fts4(subject);
+            INSERT INTO plain VALUES('hello');
+        """)
+        assert db.execute("SELECT length(doc) FROM bycolumn").fetchone() == (80001,)
+assert committed("SELECT id FROM notes") == [[1]]
+if "json_each" in modules:
+    assert committed("SELECT value FROM json_each('[1, 2]')") == [[1], [2]]
+if "fts4" in modules:
+    assert committed("SELECT subject FROM plain") == [["hello"]]
+    # Check the reader's exact reason before the controller translates it.
+    expected = "query-format" if sqlite3.sqlite_version_info < (3, 53, 2) else "query-size"
+    for sql in [
+        "SELECT length(doc) FROM bycolumn",
+        "SELECT count(*) FROM bycolumn WHERE doc IS NULL",
+        "SELECT count(*) FROM bycolumn WHERE bycolumn MATCH '0*' AND doc IS NULL",
+    ]:
+        raw = subprocess.check_output([sys.executable, "-I", "-S", "-c", QUERY], input=sql.encode(), timeout=2)
+        assert json.loads(raw) == expected, (sql, raw)
+else:
+    print("Skipping external content checks because SQLite lacks FTS4", file=sys.stderr)
 short = ["SELECT value FROM label"]
 if sqlite3.sqlite_version_info >= (3, 38, 0):
     oversized.extend(["SELECT length(format('%100000s', 'x'))", "SELECT rendered FROM names"])

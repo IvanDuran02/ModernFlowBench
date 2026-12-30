@@ -467,6 +467,7 @@ with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query"
     def instructions(_):
         assert db.execute.call_args_list == [call("PRAGMA trusted_schema=OFF"), call("PRAGMA query_only=ON")], "read-only EXPLAIN"
         assert db.setlimit.call_args == call(0, 65536) and db.set_authorizer.called, "same limits for EXPLAIN"
+        assert not db.create_function.called, "load the schema before overriding formatters"
         return [(0, db.text_factory(b"Init"), 0, 1, 0, None, 0, None),
                 (1, db.text_factory(opcode), 1, 2, 3, db.text_factory(operand), 0, None)]
 
@@ -487,6 +488,28 @@ with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query"
                 assert explain.call_args_list == expected, "inspect the supplied query on older SQLite"
                 assert (call("query") in db.execute.call_args_list) != refused_format, "refuse before execution"
     explain.side_effect = None
+
+    def nested_lookup(_):
+        for args, options in db.create_function.call_args_list:
+            name, arity, callback = args
+            assert arity == -1 and options.get("deterministic"), "preserve formatter signature"
+            if name == formatter:
+                try:
+                    callback("%s", "x")
+                except ValueError:
+                    # SQLite exposes a callback exception as a generic SQL error.
+                    error = sql.OperationalError("user-defined function raised exception")
+                    error.sqlite_errorcode = sql.SQLITE_ERROR
+                    raise error
+        return [(10,)]
+
+    cursor.fetchmany.side_effect = nested_lookup
+    for version, expected in [((3, 53, 1), '"query-format"'), ((3, 53, 2), "[[10]]")]:
+        with patch.object(sql, "sqlite_version_info", version):
+            for formatter in ("printf", "format"):
+                db.reset_mock()
+                assert reader["rows"](db, "query") == expected, "nested formatter compatibility error"
+    cursor.fetchmany.side_effect = None
     for quoted in ('SELECT "order" FROM awards', "SELECT '\"'", 'SELECT 1 /* " */'):
         assert reader["query"](quoted) == '"query-quotes"', "double quote in supplied SELECT"
     assert connect.call_count == 2, "reject double quotes before database recovery"

@@ -3,12 +3,15 @@
 //! the system trusts are replaced by one made for this test.
 use super::{tests::planted, *};
 use crate::broker::{Id, tests::Scratch};
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::{
+    fs::OFlags,
+    process::{Pid, Signal, kill_process},
+};
 use std::{
     collections::BTreeSet,
     env, fs,
     io::{BufRead, BufReader, Read},
-    os::unix::fs::FileTypeExt,
+    os::unix::fs::{FileTypeExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering::SeqCst},
@@ -366,6 +369,8 @@ impl<'a> Lab<'a> {
                 let core = limits.lines().find(|line| line.contains("core file"));
                 let core: Vec<_> = core.unwrap().split_whitespace().collect();
                 assert_eq!(core[4..6], ["0", "0"]);
+                let filter = format!("/proc/{}/coredump_filter", curl[0]);
+                assert_eq!(fs::read_to_string(filter).unwrap(), "00000000\n");
                 kill_process(Pid::from_raw(curl[0]).unwrap(), Signal::SEGV).unwrap();
                 crashed = true;
             }
@@ -433,7 +438,18 @@ fn running(name: &str) -> Vec<i32> {
 
 fn holds_key(path: &Path) -> bool {
     let mut bytes = Vec::new();
-    let read = fs::File::open(path).and_then(|file| file.take(64 << 20).read_to_end(&mut bytes));
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(OFlags::NONBLOCK.bits() as i32);
+    let read = options.open(path).and_then(|file| {
+        // Look at what is really open now. Its number can belong to a pipe by
+        // then, and reading that would take its content away.
+        if !file.metadata()?.is_file() {
+            return Ok(0);
+        }
+        file.take(64 << 20).read_to_end(&mut bytes)
+    });
     let key = planted();
     read.is_ok() && bytes.windows(key.len()).any(|part| part == key.as_bytes())
 }
@@ -447,10 +463,7 @@ fn watch(done: &AtomicBool) -> (usize, BTreeSet<PathBuf>) {
             let process = PathBuf::from(format!("/proc/{pid}"));
             let mut paths = vec![process.join("cmdline"), process.join("environ")];
             let open = fs::read_dir(process.join("fd")).into_iter().flatten();
-            paths.extend(open.flatten().map(|entry| entry.path()).filter(|path| {
-                // Reading a pipe would take its content away.
-                fs::metadata(path).is_ok_and(|meta| meta.is_file())
-            }));
+            paths.extend(open.flatten().map(|entry| entry.path()));
             found.extend(paths.into_iter().filter(|path| holds_key(path)));
         }
     }

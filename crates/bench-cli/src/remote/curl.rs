@@ -49,7 +49,8 @@ pub struct Left {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Sent {
-    /// A complete reply. Its status can be an error.
+    /// A reply that ended normally. Its status can be an error. If it did not
+    /// say its length, it can still be cut off, so look at the content too.
     Reply {
         status: u16,
         retry_after: Option<u32>,
@@ -154,7 +155,8 @@ impl Sender {
     ) -> Sent {
         let mut config = curl.0.stdin.take();
         let mut reply = Stream::new(curl.0.stdout.take().expect("piped"), MAX_REPLY);
-        let mut report = Stream::new(curl.0.stderr.take().expect("piped"), 1 << 10);
+        // It repeats one line of the provider, which curl limits to 100 KiB.
+        let mut report = Stream::new(curl.0.stderr.take().expect("piped"), 128 << 10);
         let whole = config.as_ref().is_some_and(free);
         if !whole || !free(&reply.pipe) || !free(&report.pipe) {
             return Sent::Unsent(Reason::Start);
@@ -354,7 +356,7 @@ struct Report {
 
 impl Report {
     fn read(bytes: &[u8]) -> Option<Self> {
-        let line = std::str::from_utf8(bytes).ok()?;
+        let line = String::from_utf8_lossy(bytes);
         let line = line.strip_prefix(REPORT)?.strip_suffix('\n')?;
         if line.contains('\n') {
             return None;
@@ -366,7 +368,7 @@ impl Report {
             status: status.parse().ok()?,
             sent: sent.parse().ok()?,
             secured: time.parse::<f64>().ok()? != 0.0,
-            // A date or anything else counts as no time.
+            // A date or any other text counts as no time.
             retry_after: retry.parse().ok(),
         })
     }

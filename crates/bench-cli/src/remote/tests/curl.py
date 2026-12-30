@@ -46,6 +46,7 @@ reply = json.dumps({
     "arguments": sys.argv[1:],
     "environment": sorted(os.environ),
     "limits": [line.split()[4:6] for line in open("/proc/self/limits") if "core file" in line][0],
+    "memory_in_crashes": int(open("/proc/self/coredump_filter").read(), 16),
     "config": [line.replace(key, "<key>") for line in lines if not line.startswith("data-binary")],
     "body": body if len(body or "") < 1000 else len(body),
     "found": [place for place in places if key.encode() in open(place, "rb").read()],
@@ -58,5 +59,6 @@ sys.stdout.write(reply)
 sys.stdout.flush()
 if "signal" in todo:
     os.kill(os.getpid(), todo["signal"])
-sys.stderr.write(todo.get("report", "mfb-1 200 300 0.001200 \n"))
+report = todo.get("report", "mfb-1 200 300 0.001200 \n")
+sys.stderr.buffer.write(report.encode("latin-1"))
 raise SystemExit(todo.get("exit", 0))

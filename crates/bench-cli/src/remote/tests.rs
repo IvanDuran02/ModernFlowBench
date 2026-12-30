@@ -60,6 +60,7 @@ fn remote_config_is_complete_and_hides_the_key() {
     assert!(environment.iter().all(|name| name == "LC_CTYPE"));
     assert_eq!(seen["found"], json!([]));
     assert_eq!(seen["limits"], json!(["0", "0"]));
+    assert_eq!(seen["memory_in_crashes"], 0);
     assert_eq!(seen["ends_with_us"], 9);
     assert_eq!(seen["own_group"], true);
     assert_eq!(seen["body"], body);
@@ -172,6 +173,9 @@ fn remote_reply_is_complete_and_never_contains_the_key() {
         ("503 300 0.001 Wed, 30 Dec 2026 10:00:00 GMT", 503, None),
         ("307 300 0.001 -1", 307, None),
         ("599 300 0.001 1.5", 599, None),
+        // Not UTF-8, and longer than any number.
+        ("429 300 0.001 \u{ff}", 429, None),
+        (&format!("429 300 0.001 {}", "9".repeat(100_000)), 429, None),
     ] {
         let sent = send(&json!({"size":3,"report":format!("mfb-1 {line}\n")}));
         let body = b"xxx".to_vec();
@@ -200,7 +204,7 @@ fn remote_reply_is_complete_and_never_contains_the_key() {
         Sent::Unknown(Reason::TooLarge)
     );
     assert_eq!(
-        send(&json!({"report":"x".repeat(2000)})),
+        send(&json!({"report":"x".repeat(200_000)})),
         Sent::Unknown(Reason::Report)
     );
     assert_eq!(send(&json!({"echo":1})), Sent::Unknown(Reason::Key));
@@ -358,7 +362,7 @@ fn remote_curl_must_be_new_enough() {
 }
 
 #[test]
-fn remote_key_has_a_narrow_shape_and_no_core_file() {
+fn remote_key_has_a_narrow_shape_and_never_reaches_a_crash_report() {
     for typed in ["oc_sk_1a2b3c", "12345678", &"k".repeat(512), "a-b._~+/=c"] {
         assert!(Key::new(typed).is_ok(), "{typed}");
     }
@@ -379,4 +383,6 @@ fn remote_key_has_a_narrow_shape_and_no_core_file() {
     }
     let core = getrlimit(Resource::Core);
     assert_eq!((core.current, core.maximum), (Some(0), Some(0)));
+    let filter = fs::read_to_string("/proc/self/coredump_filter").unwrap();
+    assert_eq!(filter.trim(), "00000000");
 }

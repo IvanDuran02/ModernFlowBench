@@ -181,6 +181,14 @@ impl Tools {
         Ok(())
     }
 
+    /// A result only counts with the same tools before and after it.
+    pub(crate) fn during<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.check()?;
+        let result = run();
+        self.check()?;
+        result
+    }
+
     /// Read whatever was written since the last check once more. The same
     /// bytes are still the approved tool, even in a new file.
     pub(crate) fn refresh(&mut self) -> Result<()> {

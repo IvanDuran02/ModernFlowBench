@@ -61,10 +61,7 @@ impl<'a> Offline<'a> {
         capacity: Capacity,
     ) -> Result<Self> {
         Self::with(store, record, archives, capacity, |copy| {
-            tools.check()?;
-            let files = unpack(tools, record, copy, archives);
-            tools.check()?;
-            files
+            tools.during(|| unpack(tools, record, copy, archives))
         })
     }
 
@@ -220,9 +217,13 @@ pub(in crate::prepare) fn read(
     loop {
         let mut line = Vec::new();
         let mut header = output.by_ref().take(16 << 10);
-        header.read_until(b'\n', &mut line).map_err(failed)?;
-        if line.is_empty() {
+        let length = header.read_until(b'\n', &mut line).map_err(failed)?;
+        if length == 0 {
             return Ok(files);
+        }
+        if length < 16 << 10 && !line.ends_with(b"\n") {
+            // The helper stopped, which says nothing about the archive.
+            return Err(Error::Sandbox);
         }
         let (package, path, exec, bytes): (String, String, bool, usize) =
             serde_json::from_slice(&line).map_err(|_| refused())?;

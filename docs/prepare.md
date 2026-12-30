@@ -98,7 +98,7 @@ The key covers the trust scope, platform, recipe, driver, limits, tool pins and 
 | `/packages/<name>-<version>/` | The files of one archive and Cargo's list of their checksums |
 | `/.cargo/config.toml` | The settings that send Cargo there instead of to crates.io. Cargo reads them after those of the project, so a project can still set its own source. |
 
-1. A [helper](../crates/bench-cli/src/prepare/rust/vendor.py) reads the archives in a sandbox with the limits of the build, without the project. It sends every file to the controller and never writes to a folder of the host. A link, a special file, a file outside its package folder or a damaged archive stops the preparation.
+1. A [helper](../crates/bench-cli/src/prepare/rust/vendor.py) reads the archives in a sandbox with the limits of the build, without the project. It sends every file to the controller and never writes to a folder of the host. A link, a special file, a file outside its package folder or a damaged archive stops the preparation. So does every archive that Python could read differently from Cargo: extended (pax) headers, more than one compressed part, a header that Python cannot read, or a folder with contents. `cargo package` writes none of these. A file named `.cargo-ok` is left out, as Cargo does.
 2. The controller checks each file before it keeps it. The package has to be one of the approved archives. The path has to be a valid project path and may occur only once.
 3. The controller adds the checksums and settings and writes everything to a private folder of the suite store. Every sandbox mounts it read-only.
 4. Before and after each use, `Offline::check` compares the metadata of every file and folder. Any change is an error, also a new file or the same bytes in another one.

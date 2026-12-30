@@ -584,6 +584,23 @@ fn only_the_approved_archives_are_unpacked() {
         });
         assert_eq!(result.err(), Some(Error::Invalid(Refusal::Mismatch)));
     }
+    // Nothing starts with another tool than the approved one.
+    let cargo = dir.0.join("cargo");
+    program(&cargo);
+    let tools = fake(&cargo).inspect().unwrap();
+    fs::remove_file(&cargo).unwrap();
+    let result = Offline::open(&store, &tools, &approved(&one), &one, roomy());
+    let changed = || Some(Error::Tool("/tools/bin/cargo".into()));
+    assert_eq!(result.err(), changed());
+    assert_eq!(tools.during(|| -> Result<()> { panic!() }).err(), changed());
+    program(&cargo);
+    let tools = fake(&cargo).inspect().unwrap();
+    let result = tools.during(|| {
+        fs::remove_file(&cargo).unwrap();
+        Ok(())
+    });
+    assert_eq!(result.err(), changed());
+    store.tidy().unwrap();
     // Without packages nothing changes for a project, and nothing is needed.
     let mut empty = roomy();
     empty.available = supervisor::Limits::default();
@@ -774,7 +791,9 @@ fn the_host_checks_everything_that_the_helper_sends() {
     assert_eq!(cut(Some(0)), Some(Error::Sandbox));
     assert_eq!(finish(get(&two, 3), None).err(), refused);
     // The helper stopped in the middle, for example without any memory left.
-    assert_eq!(get(&one[..one.len() - 1], 4).err(), Some(Error::Sandbox));
+    for end in [1, 20, one.len() - 5, one.len() - 1] {
+        assert_eq!(get(&one[..end], 4).err(), Some(Error::Sandbox), "{end}");
+    }
     let rows = |count| -> String {
         let row = |n| format!("[\"rate-1.0.0\",\"{n}\",false,0]\n");
         (0..count).map(row).collect()
@@ -844,6 +863,8 @@ fn archives_are_unpacked_in_the_sandbox() {
         // Cut in the middle and right before the end.
         good[..good.len() / 2].to_vec(),
         good[..good.len() - 9].to_vec(),
+        // Cargo would only read the first part.
+        good.repeat(2),
     ] {
         assert_eq!(unpack(&data).err().as_ref(), Some(&refused));
     }

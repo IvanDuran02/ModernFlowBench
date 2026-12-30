@@ -254,11 +254,11 @@ with tempfile.TemporaryDirectory() as folder:
 unpack = runpy.run_path(str(helpers / "rust/vendor.py"))
 
 
-def sent(*members, data=b"unit", change=lambda raw: raw):
+def sent(*members, data=b"unit", change=lambda raw: raw, form=tarfile.GNU_FORMAT):
     """What the helper sends for one archive, or None if it refuses it."""
     with tempfile.TemporaryDirectory() as folder:
         file = Path(folder, "unit-1.crate")
-        with tarfile.open(file, "w:gz") as archive:
+        with tarfile.open(file, "w:gz", format=form) as archive:
             for name, kind, mode in members:
                 member = tarfile.TarInfo(name)
                 member.type, member.mode, member.linkname = kind, mode, "marker"
@@ -268,10 +268,10 @@ def sent(*members, data=b"unit", change=lambda raw: raw):
         output = io.BytesIO()
         try:
             unpack["send"](Path(folder), output)
-        except (ValueError, EOFError, gzip.BadGzipFile):
+        except (ValueError, zlib.error):
             return None
-        except (tarfile.TarError, KeyError) as error:
-            raise AssertionError("an invalid member was opened") from error
+        except (tarfile.TarError, KeyError, EOFError) as error:
+            raise AssertionError("an invalid member or archive was opened") from error
     return output.getvalue()
 
 
@@ -282,12 +282,46 @@ assert sent(plain, directory, program) == b"".join(rows), "valid archive"
 assert sent(("unit-1/./marker", tarfile.REGTYPE, 0o644)) == rows[0], "path with a dot"
 # The host refuses this path, so it has to see it.
 assert sent(("unit-1/../marker", tarfile.REGTYPE, 0o644)) == rows[0].replace(b"marker", b"../marker"), "hidden escape"
+marks = [(f"unit-1/{folder}.cargo-ok", tarfile.REGTYPE, 0o644) for folder in ["", "bin/"]]
+assert sent(plain, *marks, program) == b"".join(rows), "a file that Cargo leaves out"
 large = b"0123456789abcdef" * 10_000
 assert sent(plain, data=large) == b'["unit-1", "marker", false, 160000]\n' + large, "large file"
 for name in ["other/marker", "marker", "/unit-1/marker", "unit-10/marker"]:
     assert sent((name, tarfile.REGTYPE, 0o644)) is None, f"wrong package folder {name}"
 for kind in [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE]:
     assert sent(("unit-1/other", kind, 0o644)) is None, f"special member {kind}"
+
+
+def second(at, new, valid=True):
+    """Change the header of the second file."""
+    def change(raw):
+        whole = bytearray(gzip.decompress(raw))
+        whole[1024 + at:1024 + at + len(new)] = new
+        if valid:
+            whole[1172:1180] = b" " * 8
+            whole[1172:1180] = b"%06o\0 " % sum(whole[1024:1536])
+        return gzip.compress(whole)
+    return change
+
+
+# Each of these is an archive that Python and Cargo read differently.
+assert sent(plain, program, change=second(0, b"")) == b"".join(rows), "valid change"
+long = "unit-1/" + "folder/" * 30 + "marker"
+assert sent((long, tarfile.REGTYPE, 0o644)) == b'["unit-1", "%s", false, 4]\nunit' % long[7:].encode(), "long path"
+for name, change in {
+        "no number": second(108, b"junk!!!"), "wrong header checksum": second(148, b"000000", valid=False),
+        "negative size": second(124, b"\xff" * 12), "cut header": lambda raw: gzip.compress(gzip.decompress(raw)[:1100]),
+        "file like a folder": second(0, b"unit-1/bin/run/"),
+        "start of a path": second(345, b"unit-1"), "contiguous file": second(156, b"7"), "sparse file": second(156, b"S"),
+        "second part": lambda raw: raw + raw, "end in a second part": lambda raw: raw + gzip.compress(b"")}.items():
+    assert sent(plain, program, change=change) is None, f"accepted: {name}"
+# Python would read the contents of a folder as the next entry.
+hidden = tarfile.TarInfo("unit-1/hidden").tobuf(tarfile.GNU_FORMAT)
+assert sent(plain, program, data=hidden, change=second(156, b"5")) is None, "folder with contents"
+assert sent(("unit-1/\u00e4", tarfile.REGTYPE, 0o644)), "other letters"
+assert sent(("unit-1/\u00e4", tarfile.REGTYPE, 0o644), form=tarfile.PAX_FORMAT) is None, "extended header"
+
+
 # A cut or changed archive, even if its list of files still looks complete.
 def shorter(raw):
     """Valid entries, but the compressed data stops before the second one."""
@@ -305,18 +339,21 @@ with patch.dict(unpack["send"].__globals__, MAX_MEMBERS=2):
 
 # Only the exit status can say that something is wrong. Output could pass for
 # the end of a file.
-for error, status in [(None, None), (ValueError(), 3), (tarfile.ReadError(), 3), (EOFError(), 3),
-                      (gzip.BadGzipFile(), 3), (zlib.error(), 3)]:
-    with tempfile.TemporaryDirectory() as folder, patch("sys.stdout", SimpleNamespace(buffer=io.BytesIO())) as output, \
-            patch("gzip.open", side_effect=error), patch.object(Path, "iterdir", return_value=[Path("a.crate")] if error else []):
-        try:
-            runpy.run_path(str(helpers / "rust/vendor.py"), run_name="__main__")
-            found = None
-        except SystemExit as stop:
-            found = stop.code
-        except Exception:
-            found = "crash"
-        assert (found, output.buffer.getvalue()) == (status, b""), f"wrong end after {error!r}"
+# The file of this long name is missing.
+alone = tarfile.TarInfo("unit-1/" + "long" * 30).tobuf(tarfile.GNU_FORMAT)[:-512]
+for data, status in [(None, None), (b"junk", 3), (gzip.compress(alone), 3), (gzip.compress(b"")[:-1], 3)]:
+    with tempfile.TemporaryDirectory() as folder, patch("sys.stdout", SimpleNamespace(buffer=io.BytesIO())) as output:
+        archive = Path(folder, "unit-1.crate")
+        archive.write_bytes(data or b"")
+        with patch.object(Path, "iterdir", return_value=[archive] if data else []):
+            try:
+                runpy.run_path(str(helpers / "rust/vendor.py"), run_name="__main__")
+                found = None
+            except SystemExit as stop:
+                found = stop.code
+            except Exception:
+                found = "crash"
+        assert (found, output.buffer.getvalue()) == (status, b""), f"wrong end after {data!r}"
 print("Private preparation record, package archives, build limits and output checks passed.")
 
 

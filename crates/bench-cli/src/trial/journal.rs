@@ -1,5 +1,6 @@
 //! What a coordinator has to know after a crash, in the order in which it
 //! happened.
+pub(super) mod computer;
 pub(super) mod provider;
 use super::{Error, Result, recording};
 use crate::broker::storage::{self, DirectoryLock, connect};
@@ -20,6 +21,18 @@ const V3: &str = concat!(
     include_str!("v1.sql"),
     include_str!("v2.sql"),
     include_str!("v3.sql")
+);
+const V4: &str = concat!(
+    include_str!("v1.sql"),
+    include_str!("v2.sql"),
+    include_str!("v4.sql")
+);
+/// The same version for a subscription. Its tables tell the two apart.
+const V4_SUBSCRIPTION: &str = concat!(
+    include_str!("v1.sql"),
+    include_str!("v2.sql"),
+    include_str!("v3.sql"),
+    include_str!("v4.sql")
 );
 
 /// Digests of the records of one attempt.
@@ -45,6 +58,7 @@ pub(super) fn install(
     setup: &str,
     objects: &Objects,
     retries: Option<u64>,
+    computer: &computer::Computer,
 ) -> Result<DirectoryLock> {
     let lock = storage::lock(dir)?;
     let path = dir.join(NAME);
@@ -52,13 +66,18 @@ pub(super) fn install(
     let file = new.write(true).create_new(true).mode(0o600).open(&path)?;
     let mut db = connect(&path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(if retries.is_some() { V3 } else { V2 })?;
+    let schema = match retries {
+        Some(_) => V4_SUBSCRIPTION,
+        None => V4,
+    };
+    tx.execute_batch(schema)?;
     keep(&tx, objects)?;
     if let Some(max) = retries {
         tx.execute("INSERT INTO run VALUES(1,?,?)", (setup, max))?;
     } else {
         tx.execute("INSERT INTO run VALUES(1,?)", [setup])?;
     }
+    computer::insert(&tx, 0, computer)?;
     tx.commit()?;
     file.sync_all()?;
     for folder in dir.ancestors().take(2) {
@@ -75,13 +94,25 @@ pub(super) fn discard(dir: &Path) {
     let _ = fs::remove_dir(dir);
 }
 
+fn version(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+/// Whether the tables are those of a subscription. [`open`] checks all of them.
+fn subscribed(db: &Connection) -> Result<bool> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='provider_call')";
+    Ok(db.query_row(sql, [], |row| row.get(0))?)
+}
+
 pub(super) fn open(dir: &Path) -> Result<Connection> {
     let path = dir.join(NAME);
-    let version: i64 = connect(&path)?.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let schema = match version {
+    let db = connect(&path)?;
+    let schema = match version(&db)? {
         1 => V1,
         2 => V2,
         3 => V3,
+        4 if subscribed(&db)? => V4_SUBSCRIPTION,
+        4 => V4,
         _ => return Err(Error::Version),
     };
     Ok(storage::database(&path, schema)?)
@@ -89,8 +120,7 @@ pub(super) fn open(dir: &Path) -> Result<Connection> {
 
 pub(super) fn open_for(dir: &Path, plan: &super::Locked) -> Result<Connection> {
     let db = open(dir)?;
-    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if (version == 3) != plan.subscription().is_some() {
+    if subscribed(&db)? != plan.subscription().is_some() {
         return Err(Error::Version);
     }
     if let Some(route) = plan.subscription() {

@@ -95,6 +95,7 @@ The [filename rules](../crates/bench-core/src/context.rs) shared with discovery 
 - The manifest names the inventory, and the inventory names the exclusions.
 - The archives are exactly those that `Cargo.lock` lists. There is one lockfile, and no archive is missing, extra, changed, executable or a link.
 - The verifier names the digest of this record.
+- A record with Cargo also lists [rustdoc](prepare.md#which-tools-are-pinned). Without it `cargo test` would fail in every arm.
 
 The suite keeps all of it, including the archives, so it reopens without the project folder or the package cache. Its records give the real origin of the project instead of `fixture`, `resource` is `other` and `isolation` is `restricted`, because the sandbox can read the `/usr` of the host. The exact limits are in the record. `Suite::preparation` and `Locked::preparation` return the parts. **They do not permit a build.** Someone still has to approve the record and supply the installed tools.
 

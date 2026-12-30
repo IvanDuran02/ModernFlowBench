@@ -5,7 +5,7 @@
 
 mod cells;
 
-use super::{Error, Receipt, Result, journal};
+use super::{Computer, Error, Receipt, Result, journal};
 use crate::broker::storage::{self, DirectoryLock};
 use modernflowbench_core::suite::{Driver, End, Grade, Grader, Locked, Refusal, Run, Stamp, Trial};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -155,6 +155,13 @@ impl<'p> Grades<'p> {
             &self.trial(receipt)?,
             self.plan.activity_rules_digest(),
         )
+    }
+
+    /// Signs of a change on the computer of this run, each with the first
+    /// place after it. The first one is from the start. A run of an earlier
+    /// version has none. A change of any other file in `/usr` stays unseen.
+    pub fn computers(&self) -> Result<Option<Vec<(usize, Computer)>>> {
+        journal::computer::noted(&self.trials()?)
     }
 
     /// Digests of all versions, in the order in which they were appended.

@@ -230,6 +230,73 @@ fn a_stored_yes_ends_with_every_input_that_changes_the_build() {
     assert!(stored(&state).iter().all(|name| name.starts_with("grant_")));
 }
 
+/// Whoever follows the instructions of a project often needs these commands.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_missing_cargo_command_is_named_before_the_question() {
+    if !Path::new("/usr/bin/gcc").exists() || !discovery::isolated(false) {
+        return;
+    }
+    let mut case = discovered(&project());
+    let tools = case.root.with_file_name("rust");
+    discovery::toolchain(&tools);
+    case.selection.toolchain = Some(tools.clone());
+    let bin = |name: &str| tools.join("bin").join(name);
+    let copy = |name: &str| fs::copy(bin("cargo"), bin(name)).unwrap();
+    let review = || {
+        let mut seen = None;
+        let mut yes = |screen: &str| {
+            seen = Some(screen.to_owned());
+            true
+        };
+        let plan = case.review(&case.selection, Some(&mut yes)).unwrap();
+        let record = plan.value.proposal.review();
+        let own = record.tools.keys();
+        let own = own.filter_map(|place| place.strip_prefix("/tools/bin/"));
+        // A permission does not cover a tool that came later.
+        let screen = seen.expect("a question");
+        let line = screen
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix("Not available to agents: "));
+        (
+            own.map(String::from).collect::<Vec<_>>(),
+            line.map(String::from),
+        )
+    };
+    let own = ["cargo", "rustc", "rustdoc"];
+    let missing = |text: &str| Some(text.to_owned());
+    // One program of a pair is of no use.
+    copy("clippy-driver");
+    copy("cargo-fmt");
+    assert_eq!(
+        review(),
+        (
+            own.map(String::from).into(),
+            missing("cargo clippy, cargo fmt")
+        )
+    );
+    copy("cargo-clippy");
+    let (tools, line) = review();
+    assert_eq!(
+        tools,
+        ["cargo", "cargo-clippy", "clippy-driver", "rustc", "rustdoc"]
+    );
+    assert_eq!(line, missing("cargo fmt"));
+    copy("rustfmt");
+    let (tools, line) = review();
+    assert_eq!((tools.len(), line), (7, None));
+
+    fs::remove_file(bin("rustdoc")).unwrap();
+    let mut never = |_: &str| -> bool { panic!("asked about an incomplete toolchain") };
+    match case.review(&case.selection, Some(&mut never)).err() {
+        Some(Stop::Open(list)) => {
+            assert_eq!(list[0].reason, "missing_dependency");
+            assert_eq!(list[0].found, "/tools/bin/rustdoc");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The lab builds only a Python API, so this follows a Rust project.
 #[test]
 #[cfg(target_arch = "x86_64")]

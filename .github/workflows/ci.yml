@@ -55,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     # Each job sets only its own output, in any completion order.
     outputs:
       shard_1: ${{ steps.check.outputs.shard_1 }}
@@ -64,6 +64,12 @@ jobs:
       shard_4: ${{ steps.check.outputs.shard_4 }}
       shard_5: ${{ steps.check.outputs.shard_5 }}
       shard_6: ${{ steps.check.outputs.shard_6 }}
+      shard_7: ${{ steps.check.outputs.shard_7 }}
+      shard_8: ${{ steps.check.outputs.shard_8 }}
+      shard_9: ${{ steps.check.outputs.shard_9 }}
+      shard_10: ${{ steps.check.outputs.shard_10 }}
+      shard_11: ${{ steps.check.outputs.shard_11 }}
+      shard_12: ${{ steps.check.outputs.shard_12 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -15,7 +15,7 @@ use std::{
     io::{self, IsTerminal, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Component, Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use std::sync::{
@@ -282,22 +282,12 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
 /// Keep the project's path in private state, so that `prepare` finds it again.
 fn remember(inventory: &Inventory) -> Result<()> {
     let state = state_root(&inventory.root, false)?.ok_or(STATE)?;
-    let save = || {
-        let Inventory {
-            root,
-            id,
-            manifest_digest,
-        } = inventory;
-        stages::save_inventory(&state, id, root, manifest_digest)
-    };
-    // Other commands hold the lock for a moment only. Do not lose a long scan.
-    for _ in 0..100 {
-        match save() {
-            Err(stages::Error::Busy) => std::thread::sleep(Duration::from_millis(20)),
-            other => return other.map_err(|_| STATE),
-        }
-    }
-    Err(STATE)
+    let Inventory {
+        root,
+        id,
+        manifest_digest,
+    } = inventory;
+    stages::patient(|| stages::save_inventory(&state, id, root, manifest_digest)).map_err(|_| STATE)
 }
 
 /// Only for private stage storage. The public discovery result contains the ID alone.

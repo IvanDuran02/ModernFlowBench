@@ -148,6 +148,77 @@ fn a_tool_that_changes_while_the_question_is_open_is_not_approved() {
     assert!(stored(&case.state).is_empty());
 }
 
+/// Everything with an effect on the build. The screen is not shown again after
+/// a stored yes, so a change that the digest misses would go unnoticed.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_stored_yes_ends_with_every_input_that_changes_the_build() {
+    if !Path::new("/usr/bin/gcc").exists() || !discovery::isolated(false) {
+        return;
+    }
+    let mut files = std::collections::BTreeMap::new();
+    for folder in ["one", "two"] {
+        for (name, file) in project().files() {
+            files.insert(format!("{folder}/{name}"), file.clone());
+        }
+        let main = modernflowbench_core::suite::File::new(false, b"fn main() {}");
+        files.insert(format!("{folder}/src/bin/tool.rs"), main);
+    }
+    let mut case = discovered(&Tree::new(files).unwrap());
+    let state = case.state.clone();
+    let tools = case.root.with_file_name("rust");
+    discovery::toolchain(&tools);
+    case.selection.entry = Some("one/Cargo.toml".into());
+    case.selection.target = Some("lib:units".into());
+    case.selection.toolchain = Some(tools.clone());
+    assert!(review(&state, &case.selection, Some(&mut |_| true)).is_ok());
+    let allowed = |selection: &Selection| match review(&state, selection, None) {
+        Ok(_) => true,
+        Err(Stop::Unattended) => false,
+        Err(other) => panic!("{other:?}"),
+    };
+    let select = |change: &dyn Fn(&mut Selection)| {
+        let mut selection = case.selection.clone();
+        change(&mut selection);
+        allowed(&selection)
+    };
+    assert!(select(&|_| ()));
+    assert!(!select(&|s| s.entry = Some("two/Cargo.toml".into())));
+    assert!(!select(&|s| s.target = Some("bin:tool".into())));
+    assert!(!select(&|s| s.limits.memory_bytes *= 2));
+    assert!(!select(&|s| s.limits.scratch_bytes /= 2));
+    assert!(!select(&|s| s.limits.timeout_seconds += 1));
+
+    // The same tools in another folder build the same. Other tools do not.
+    let other = case.root.with_file_name("newer");
+    discovery::toolchain(&other);
+    let elsewhere = |s: &mut Selection| s.toolchain = Some(other.clone());
+    assert!(select(&elsewhere));
+    for name in ["bin/cargo", "bin/rustc"] {
+        let file = other.join(name);
+        let text = fs::read(&file).unwrap();
+        fs::write(&file, [&text, "\n# newer\n".as_bytes()].concat()).unwrap();
+        assert!(!select(&elsewhere), "{name}");
+        fs::write(&file, text).unwrap();
+        assert!(select(&elsewhere), "{name}");
+    }
+
+    // Any file of the project counts, even one of the crate that is not built.
+    let readme = case.root.join("two/README.md");
+    fs::write(readme, "Apply eight points per unit.").unwrap();
+    let list = match review(&state, &case.selection, None).err() {
+        Some(Stop::Open(list)) => list,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(list[0].reason, "inventory_changed");
+    let args = ["--repo", case.root.to_str().unwrap(), "--working-tree"].map(String::from);
+    let request = preflight::parse(false, &args, true).unwrap();
+    let (_, saved) = preflight::discover(request).unwrap();
+    stages::save_inventory(&state, &saved.id, &saved.root, &saved.manifest_digest).unwrap();
+    assert!(!select(&|s| s.inventory = saved.id.clone()));
+    assert!(stored(&state).iter().all(|name| name.starts_with("grant_")));
+}
+
 #[test]
 fn only_one_build_uses_the_work_folder_at_a_time() {
     if !discovery::isolated(false) {

@@ -1742,7 +1742,8 @@ fn a_subscription_pause_cannot_extend_to_a_late_wakeup() {
 fn a_subscription_keeps_a_message_queued_during_inference() {
     use tests::subscriptions::{accepted, limited, next};
     // The worker stays alive after this, but nobody can finish the exchange.
-    let shut = |how| format!("socket.socket(fileno=1).shutdown(socket.{how})");
+    // Python closes the handle as well once nothing refers to the object.
+    let shut = |how| format!("kept = socket.socket(fileno=1); kept.shutdown(socket.{how})");
     let (both, write, read) = (shut("SHUT_RDWR"), shut("SHUT_WR"), shut("SHUT_RD"));
     let answered = format!("send(answer='done'); {both}");
     let writing = format!("{read}\nwhile True: os.write(1, b' '); time.sleep(0.02)");

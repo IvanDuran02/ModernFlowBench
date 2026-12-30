@@ -27,16 +27,17 @@ use harness::Installed;
 #[cfg(test)]
 use modernflowbench_core::suite::Tree;
 use modernflowbench_core::suite::{
-    Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, Namespace, Proof, Quota, Refusal, Report, Run,
-    Setup, Sha, Stamp, TRIAL_GRACE_SECONDS as GRACE_SECONDS, Trial, own_exit,
+    Cell, Draft, End, Limits, Locked, MAX_BYTES, MAX_FILE, Namespace, Proof, Quota, Refusal,
+    Report, Run, Setup, Sha, Stamp, TRIAL_GRACE_SECONDS as GRACE_SECONDS, Trial, own_exit,
 };
 use recording::Recorder;
 use rusqlite::Connection;
 use sandbox::{Host, Spec, Systemd};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
     fs::{self, DirBuilder, File},
     io::{self, Read, Write},
     ops::ControlFlow,
@@ -269,7 +270,7 @@ impl<'p> Runner<'p> {
         };
         let computer = host.computer()?;
         let run = Run::new(plan, setup)?;
-        memory(plan, &run.setup().limits, worker)?;
+        memory(plan.draft(), &run.setup().limits, worker)?;
         let mut objects = run.objects().clone();
         if program.is_none() {
             objects = objects.with_blob(worker);
@@ -555,7 +556,7 @@ impl<'p> Runner<'p> {
         )
         .ok_or(Refusal::Limit("prompt"))?;
         let setup = self.run.setup();
-        let memory = memory(self.plan, &setup.limits, &self.worker)?;
+        let memory = memory(self.plan.draft(), &setup.limits, &self.worker)?;
         let mut report = Report {
             attempt: turn.attempt.clone(),
             cell: turn.cell,
@@ -993,9 +994,8 @@ impl<'p> Runner<'p> {
 /// What is left of the memory limit for each worker. The same for every arm, as
 /// if all of them had the files of the largest one. Otherwise an arm could fail
 /// because it has more files.
-fn memory(plan: &Locked, limits: &Limits, worker: &[u8]) -> Result<u64> {
-    let arms: BTreeSet<&str> = plan.schedule().iter().map(|cell| &*cell.arm_id).collect();
-    let files = arms.into_iter().filter_map(|arm| plan.start(arm));
+fn memory(plan: &Draft, limits: &Limits, worker: &[u8]) -> Result<u64> {
+    let files = plan.starts();
     let files = files.map(sandbox::memory).max().unwrap_or(0);
     let left = limits.memory_bytes.checked_sub(files);
     let least = LEAST_MEMORY + worker.len() as u64;

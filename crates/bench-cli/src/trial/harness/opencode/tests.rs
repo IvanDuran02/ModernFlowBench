@@ -6,7 +6,7 @@ use crate::{
 };
 use modernflowbench_core::suite::{
     Request,
-    fixture::{Fixture, Parcel, request},
+    fixture::{Fixture, Parcel, request, setup},
 };
 use std::fs;
 
@@ -181,6 +181,16 @@ fn opencode_refuses_arms_that_it_would_change() {
     let other = other.unwrap();
     assert!(other.verify(&with_skill).is_ok());
     assert_ne!(other.settings_digest(), agent.settings_digest());
+
+    // The same before anybody locks the plan, together with the memory.
+    let mut limits = setup().limits;
+    assert_eq!(agent.fits(accepted().draft(), &limits), Ok(()));
+    let refusal = Refusal::Config("OpenCode settings or skills in an arm");
+    assert_eq!(agent.fits(with_skill.draft(), &limits), Err(refusal.into()));
+    assert_eq!(other.fits(with_skill.draft(), &limits), Ok(()));
+    limits.memory_bytes = 16 << 20;
+    let refusal = Refusal::Config("limits");
+    assert_eq!(other.fits(with_skill.draft(), &limits), Err(refusal.into()));
 }
 
 #[test]

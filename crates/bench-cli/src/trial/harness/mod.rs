@@ -3,7 +3,9 @@
 mod opencode;
 mod request;
 
-use super::{End, Error, Limits, Locked, Refusal, Result, Runner, Sha, Stamp, Systemd, wire};
+use super::{
+    Draft, End, Error, Limits, Locked, Refusal, Result, Runner, Sha, Stamp, Systemd, memory, wire,
+};
 use crate::prepare::{Installation, Tools};
 use modernflowbench_core::{inventory::digest, suite::Identity};
 use request::Policy;
@@ -64,6 +66,15 @@ impl Installed {
         &self.tools.pins()[AGENT].sha256
     }
 
+    /// Whether this program can work in every arm within these limits. Nobody
+    /// should be asked to lock a plan that no run can start with.
+    pub fn fits(&self, plan: &Draft, limits: &Limits) -> Result<()> {
+        if self.opencode.is_some() {
+            opencode::check_arms(plan)?;
+        }
+        memory(plan, limits, &self.relay()).map(|_| ())
+    }
+
     pub(super) fn changed(&self) -> bool {
         self.tools.check().is_err()
     }
@@ -79,7 +90,7 @@ impl Installed {
             return Err(Refusal::Config("installed settings").into());
         }
         if self.opencode.is_some() {
-            opencode::check_arms(plan)?;
+            opencode::check_arms(plan.draft())?;
         }
         if self.changed() {
             return Err(Error::Sandbox(CHANGED));

@@ -643,6 +643,11 @@ impl Draft {
     pub fn excluded(&self) -> &[Exclusion] {
         &self.excluded
     }
+    /// What each arm starts with. A worker that cannot use one of them must
+    /// not get this plan.
+    pub fn starts(&self) -> impl Iterator<Item = &Start> {
+        self.starts.values()
+    }
     /// `confirmed` is the digest that a person approved.
     pub fn lock(self, confirmed: &str) -> Result<Locked> {
         let config = &self.index.request.config;

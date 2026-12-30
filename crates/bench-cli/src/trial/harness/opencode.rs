@@ -1,6 +1,8 @@
 //! OpenCode with settings that only the controller chooses. `docs/opencode.md`
 //! compares each of them with an ordinary start.
-use super::{AGENT, Installed, Locked, Policy, Refusal, Result, tools};
+#[cfg(test)]
+use super::Locked;
+use super::{AGENT, Draft, Installed, Policy, Refusal, Result, tools};
 use crate::trial::Error;
 use modernflowbench_core::suite::Identity;
 use serde_json::{Value, json};
@@ -97,12 +99,8 @@ fn configures(path: &str, home: bool) -> bool {
 }
 
 /// An arm that loses such a file without a word would not be what it claims.
-pub(super) fn check_arms(plan: &Locked) -> Result<()> {
-    for start in plan
-        .schedule()
-        .iter()
-        .filter_map(|cell| plan.start(&cell.arm_id))
-    {
+pub(super) fn check_arms(plan: &Draft) -> Result<()> {
+    for start in plan.starts() {
         for (tree, home) in [(&start.source, false), (&start.home, true)] {
             if tree.files().keys().any(|path| configures(path, home)) {
                 return Err(Refusal::Config("OpenCode settings or skills in an arm").into());

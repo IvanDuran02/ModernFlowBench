@@ -1384,7 +1384,7 @@ fn a_conflicting_service_is_never_stopped() {
             worker: &worker,
             start: runner.visible(&turn.place).unwrap().1,
             limits: &limits,
-            memory: memory(&plan, &limits, &worker).unwrap(),
+            memory: memory(plan.draft(), &limits, &worker).unwrap(),
             seconds: 30,
         })
         .unwrap();

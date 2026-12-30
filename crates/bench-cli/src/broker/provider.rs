@@ -38,8 +38,9 @@ impl Call<'_> {
 /// How much more time a call has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Left {
-    /// The request may only leave within this time. Afterwards an open
-    /// connection attempt has to end.
+    /// The time until the deadline of the attempt. The request may only leave
+    /// within it. Afterwards an open connection attempt has to end. Nothing
+    /// else makes it zero, so whatever arrives then came after the deadline.
     pub send: Duration,
     /// Somebody waits this long for the reply to a request that has left. It
     /// is longer, because a late reply still tells what the call has used.
@@ -67,7 +68,9 @@ pub enum Outcome {
     },
     /// The provider has positively confirmed that it did no work.
     Refused(Refusal),
-    /// No part of the request has left, for example without a connection.
+    /// No part of the request has left, for example without a connection. Give
+    /// up connecting after some seconds. The caller tries again, and it counts
+    /// how long there has been no connection only between two tries.
     Unsent,
     /// The whole request has left, and the connection was provably alive after
     /// the deadline, because something from the provider arrived once

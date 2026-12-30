@@ -272,6 +272,27 @@ fn a_provider_can_stop_waiting_and_is_never_asked_again() {
     }
 }
 
+/// The approval can end before the sandbox does.
+#[test]
+fn nobody_waits_for_a_late_reply_longer_than_the_approval_lasts() {
+    let plan = plan(2, 1);
+    let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+    let (mut runner, _dir, broker, _) = start(&fake, &plan);
+    // It starts this much earlier. Of the 60 seconds after the deadline 40 are
+    // for the cleanup. Without this limit 20 would be left for the reply.
+    broker::tests::set_time(&broker, boot_ms() - 10_000);
+    let mut late = None;
+    let mut provider = Counting(vec![], |call: &Call<'_>| {
+        sending_ends(call);
+        late = call.left().map(|left| left.reply);
+        unclear()
+    });
+    let trial = try_next(&mut runner, &broker, &mut provider, &never());
+    assert_eq!(trial.report().end, End::Unsettled);
+    let short = late.is_some_and(|reply| reply <= Duration::from_secs(10));
+    assert!(short, "{late:?}");
+}
+
 /// Until nothing more can be sent, as at the deadline.
 fn sending_ends(call: &Call<'_>) {
     while call.left().is_some_and(|left| !left.send.is_zero()) {
@@ -591,11 +612,9 @@ fn an_attempt_gives_up_after_a_minute_without_a_connection() {
         let mut tries = 0;
         let mut provider = Counting(vec![], |call: &Call<'_>| {
             tries += 1;
+            // Zero has to mean that the deadline has passed.
             let left = call.left().unwrap().send;
-            match tries {
-                1 => assert!(left <= Duration::from_millis(500), "{left:?}"),
-                _ => assert!(left > Duration::from_secs(50), "{left:?}"),
-            }
+            assert!(left > Duration::from_secs(1700), "{left:?}");
             match (reached, tries) {
                 (true, 1) => Outcome::Refused(Declined::Rate {
                     retry_at_boot_ms: None,

@@ -1222,9 +1222,8 @@ impl broker::CallMonitor for Talk<'_> {
         }
         let now = boot_ms();
         let left = |until: i64| Duration::from_millis((until - now).max(0) as u64);
-        let send = self.offline.map_or(i64::MAX, |since| since + OFFLINE_MS);
         let left = Left {
-            send: left(send.min(self.deadline)),
+            send: left(self.deadline),
             reply: left(self.last_reply),
         };
         (left.reply > Duration::ZERO).then_some(left)

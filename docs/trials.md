@@ -247,7 +247,7 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 
 ## Private formats
 
-**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3`, `trial-3` and run journal v3, since a trial with OpenCode records its model, tokens and calls. Earlier records keep their original bytes and digests.
+**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3`, `trial-3` and versions 3 and 4 of the run journal, since a trial with OpenCode records its model, tokens and calls. Earlier records keep their original bytes and digests.
 
 The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting. In the third the [provider's own numbers](#reported-usage) count.
 

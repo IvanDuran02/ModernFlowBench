@@ -463,6 +463,7 @@ fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
     let deadline = now + 10000;
     let (stream, _) = UnixStream::pair().unwrap();
     let mut talk = Talk {
+        program: None,
         pool: None,
         db: &Connection::open_in_memory().unwrap(),
         plan: &plan,

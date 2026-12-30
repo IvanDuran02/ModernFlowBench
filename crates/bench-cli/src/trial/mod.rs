@@ -6,6 +6,7 @@
 //! and only then reads what the worker left.
 mod files;
 pub mod grading;
+pub mod harness;
 mod journal;
 mod pooled;
 mod recording;
@@ -19,6 +20,7 @@ use crate::broker::{
     storage::{DirectoryLock, is_at, lock},
 };
 use files::Problem;
+use harness::Installed;
 #[cfg(test)]
 use modernflowbench_core::suite::Tree;
 use modernflowbench_core::suite::{
@@ -188,6 +190,7 @@ pub struct Runner<'p> {
     plan: &'p Locked,
     run: Run,
     worker: Vec<u8>,
+    program: Option<Installed>,
     host: Box<dyn Host>,
     #[cfg(test)]
     crash: Option<&'static str>,
@@ -222,6 +225,17 @@ impl<'p> Runner<'p> {
         worker: &[u8],
         limits: Limits,
     ) -> Result<Self> {
+        Self::create_worker(host, dir, plan, stamp, (worker, None), limits)
+    }
+
+    fn create_worker(
+        host: Box<dyn Host>,
+        dir: &Path,
+        plan: &'p Locked,
+        stamp: Stamp,
+        (worker, program): (&[u8], Option<Installed>),
+        limits: Limits,
+    ) -> Result<Self> {
         if worker.is_empty() || worker.len() > MAX_FILE {
             return Err(Refusal::Limit("worker").into());
         }
@@ -230,13 +244,19 @@ impl<'p> Runner<'p> {
         let sha = |hex: String| Sha::try_from(hex).map_err(Refusal::from);
         let setup = Setup {
             stamp,
-            worker_digest: sha(format!("{:x}", Sha256::digest(worker)))?,
-            sandbox_digest: sha(host.digest())?,
+            worker_digest: match &program {
+                Some(program) => program.verify(plan)?,
+                None => sha(format!("{:x}", Sha256::digest(worker)))?,
+            },
+            sandbox_digest: sha(harness::sandbox(host.digest(), program.as_ref()))?,
             limits,
         };
         let run = Run::new(plan, setup)?;
         memory(plan, &run.setup().limits, worker)?;
-        let objects = run.objects().clone().with_blob(worker);
+        let mut objects = run.objects().clone();
+        if program.is_none() {
+            objects = objects.with_blob(worker);
+        }
         // This makes a new folder or fails, so nothing in it can be older.
         let made = DirBuilder::new().mode(0o700).create(dir);
         made.map_err(|error| match error.kind() {
@@ -255,6 +275,7 @@ impl<'p> Runner<'p> {
             plan,
             run,
             worker: worker.to_vec(),
+            program,
             host,
             #[cfg(test)]
             crash: None,
@@ -262,18 +283,32 @@ impl<'p> Runner<'p> {
     }
 
     fn open_on(host: Box<dyn Host>, dir: &Path, plan: &'p Locked) -> Result<Self> {
+        Self::open_worker(host, dir, plan, None)
+    }
+
+    fn open_worker(
+        host: Box<dyn Host>,
+        dir: &Path,
+        plan: &'p Locked,
+        program: Option<Installed>,
+    ) -> Result<Self> {
         let lock = lock(dir)?;
         let db = journal::open_for(dir, plan)?;
         let object = |id: &str| journal::object(&db, id);
         let run = Run::reopen(plan, &journal::setup(&db)?, object)?;
         grading::require_open(dir, &run)?;
         // Later trials would not be comparable with the earlier ones.
-        if host.digest() != *run.setup().sandbox_digest {
+        if harness::sandbox(host.digest(), program.as_ref()) != *run.setup().sandbox_digest {
             return Err(Error::Version);
         }
         let digest = &run.setup().worker_digest;
-        let worker = object(digest).filter(|b| format!("{:x}", Sha256::digest(b)) == **digest);
+        let worker = match &program {
+            Some(agent) if agent.verify(plan)? == *digest => Some(agent.relay()),
+            Some(_) => return Err(Error::Version),
+            None => object(digest).filter(|b| format!("{:x}", Sha256::digest(b)) == **digest),
+        };
         let runner = Self {
+            program,
             worker: worker.ok_or_else(|| Refusal::Blob(digest.to_string()))?,
             dir: dir.into(),
             plan,
@@ -351,7 +386,12 @@ impl<'p> Runner<'p> {
             attempt,
             run: self.run.digest().to_owned(),
             plan: Id::bind(("plan", plan)),
-            data: Id::bind(("trial-data-1", plan, worker)),
+            data: match &self.program {
+                Some(program) => {
+                    Id::bind(("trial-data-2", plan, worker, program.settings_digest()))
+                }
+                None => Id::bind(("trial-data-1", plan, worker)),
+            },
         })
     }
     /// Everything that a worker gets to see of the plan.
@@ -435,6 +475,9 @@ impl<'p> Runner<'p> {
         self.recover()?;
         self.plan.check_controls()?;
         clean(self.plan, &self.worker)?;
+        if let Some(program) = &self.program {
+            program.verify(self.plan)?;
+        }
         let db = self.database()?;
         // A turn of another run can have the same number.
         let next = self.at(self.next(&db)?, turn.attempt.clone());
@@ -476,7 +519,13 @@ impl<'p> Runner<'p> {
         self.host.ready()?;
         let (prompt, start) = self.visible(&turn.place)?;
         let model = self.plan.draft().review()["expected"]["model_id"].as_str();
-        let task = wire::task(&turn.attempt, model, prompt).ok_or(Refusal::Limit("prompt"))?;
+        let task = wire::task(
+            harness::version(self.program.as_ref()),
+            &turn.attempt,
+            model,
+            prompt,
+        )
+        .ok_or(Refusal::Limit("prompt"))?;
         let setup = self.run.setup();
         let memory = memory(self.plan, &setup.limits, &self.worker)?;
         let mut report = Report {
@@ -513,6 +562,7 @@ impl<'p> Runner<'p> {
         let opened = self.host.open(&Spec {
             name: &name,
             worker: &self.worker,
+            program: self.program.as_ref(),
             start,
             limits: &setup.limits,
             memory,
@@ -547,6 +597,11 @@ impl<'p> Runner<'p> {
         ) {
             report.proof = room.stop(None)?.proof;
             report.detail = Some(detail);
+            return self.finish(report, None, None);
+        }
+        if self.program.as_ref().is_some_and(Installed::changed) {
+            report.proof = room.stop(None)?.proof;
+            report.detail = Some(harness::CHANGED.into());
             return self.finish(report, None, None);
         }
         // A pause during preparation leaves this place free. After launch
@@ -604,6 +659,7 @@ impl<'p> Runner<'p> {
             None
         };
         let mut talk = Talk {
+            program: self.program.as_ref(),
             pool,
             db: &db,
             plan: self.plan,
@@ -709,6 +765,8 @@ impl<'p> Runner<'p> {
                 ended = Err((End::Cancelled, "cancelled".into()));
             } else if let Some(Err(pressure)) = checked {
                 ended = Err(pressure);
+            } else if self.program.as_ref().is_some_and(Installed::changed) {
+                ended = Err((End::Interrupted, harness::CHANGED.into()));
             } else if let Some(approval) = inference
                 && let Err(reason) = approval.valid()
             {
@@ -937,6 +995,7 @@ fn again(error: &io::Error) -> bool {
 /// The conversation with one worker. It ends at the first message that is not
 /// allowed, so a refused worker cannot keep asking.
 struct Talk<'a> {
+    program: Option<&'a Installed>,
     pool: Option<&'a pooled::Pooled>,
     db: &'a Connection,
     plan: &'a Locked,
@@ -969,12 +1028,18 @@ fn overfull() -> Ended<String> {
 }
 
 /// Apply the same protocol checks to live and queued messages.
-fn decode(plan: &Locked, session: &str, number: u64, line: &[u8]) -> Ended<wire::Message> {
-    let message = wire::message(session, line);
+fn decode(
+    version: u8,
+    plan: &Locked,
+    session: &str,
+    number: u64,
+    line: &[u8],
+) -> Ended<wire::Message> {
+    let message = wire::message(version, session, line);
     // A marker in the answer is checked at grading, alongside the files.
     let request = match &message {
-        Some(wire::Message::Answer(_)) => &[],
         Some(wire::Message::Infer { input, .. }) => input.as_bytes(),
+        Some(_) => &[],
         None => line,
     };
     if plan.leaks(request) {
@@ -1005,13 +1070,16 @@ fn queued(
         if line.unwrap_or(frame).len() >= wire::MAX_FRAME {
             return Some(Err((End::Protocol, "a line is too long".into())));
         }
-        match decode(plan, session, number, line?) {
+        match decode(wire::SCRIPT, plan, session, number, line?) {
             Err(reason) => return Some(Err(reason)),
             Ok(wire::Message::Answer(answer)) => return Some(Ok(answer)),
             Ok(wire::Message::Infer { .. }) if number > cap => {
                 return Some(Err((End::Refused, "too many requests".into())));
             }
             Ok(wire::Message::Infer { .. }) => (),
+            Ok(wire::Message::TooLarge | wire::Message::BrokenExchange) => {
+                unreachable!("not in version 2")
+            }
         }
     }
     None
@@ -1052,10 +1120,13 @@ impl Talk<'_> {
                 other => other,
             })?;
         self.send(task, inference.as_deref())?;
+        let version = harness::version(self.program);
         for number in 1.. {
             let line = self.receive(inference.as_deref())?;
             let received_at = self.recorder.as_ref().map(|_| boot_ms());
-            let input = match decode(self.plan, self.session, number, &line)? {
+            let input = match decode(version, self.plan, self.session, number, &line)? {
+                wire::Message::TooLarge => return Err(harness::too_large()),
+                wire::Message::BrokenExchange => return Err(harness::broken_exchange()),
                 wire::Message::Answer(answer) => return Ok(answer),
                 wire::Message::Infer { input, .. } => input,
             };
@@ -1069,9 +1140,13 @@ impl Talk<'_> {
             if number > cap {
                 return Err((End::Refused, "too many requests".into()));
             }
+            let input = match self.program {
+                Some(agent) => agent.request(self.plan, &input)?,
+                None => input,
+            };
             self.pending = Some((number, cap));
             let text = self.infer(inference, number, &input)?;
-            let output = wire::output(self.session, number, &text);
+            let output = wire::output(version, self.session, number, &text);
             // The worker is not to blame for what a provider returns.
             let wrong = || {
                 (
@@ -1079,7 +1154,11 @@ impl Talk<'_> {
                     "the reply is empty, too long or has a NUL".into(),
                 )
             };
-            self.send(&output.ok_or_else(wrong)?, Some(inference))?;
+            let output = output.ok_or_else(wrong)?;
+            if self.program.is_some() {
+                harness::check_reply(self.plan, &text)?;
+            }
+            self.send(&output, Some(inference))?;
             self.pending = None;
             if let Some(recorder) = &mut self.recorder {
                 recorder.delivered(boot_ms());
@@ -1162,7 +1241,11 @@ impl Talk<'_> {
             self.check(inference)?;
             let end = end.map(|end| end + searched);
             let size = end.unwrap_or(self.received.len()) + 1;
-            if size > wire::MAX_FRAME {
+            if self.program.is_some() {
+                if size > wire::MAX_REQUEST {
+                    return Err(harness::too_large());
+                }
+            } else if size > wire::MAX_FRAME {
                 return Err((End::Protocol, "a line is too long".into()));
             }
             if let Some(end) = end {

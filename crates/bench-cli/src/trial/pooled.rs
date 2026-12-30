@@ -504,6 +504,7 @@ mod tests {
         let (stream, mut worker) = UnixStream::pair().unwrap();
         worker.set_nonblocking(true).unwrap();
         let mut talk = Talk {
+            program: None,
             pool: None,
             db: &Connection::open_in_memory().unwrap(),
             plan: &plan,
@@ -692,6 +693,7 @@ mod tests {
         let mut limits = super::super::tests::setup().limits;
         limits.memory_bytes = 100;
         let spec = Spec {
+            program: None,
             name: &service(&turn.attempt),
             worker: b"worker",
             start: plan.start(&turn.place.arm_id).unwrap(),

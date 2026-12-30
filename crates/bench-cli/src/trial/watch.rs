@@ -336,6 +336,7 @@ mod tests {
         start.before -= gap;
         start.after -= gap;
         let talk = Talk {
+            program: None,
             pool: None,
             db: &rusqlite::Connection::open_in_memory().unwrap(),
             plan: &modernflowbench_core::suite::fixture::locked(),

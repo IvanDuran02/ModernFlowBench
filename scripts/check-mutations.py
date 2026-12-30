@@ -23,6 +23,126 @@ SHARDS = range(1, 13)
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
 CASES = [
+    ("cli", "trial/harness/mod.rs", "if plan.leaks(value.to_string().as_bytes())", "if false",
+     "installed_bad_replies_belong_to_the_provider"),
+    ("cli", "trial/harness/mod.rs", "if !calls.is_null()", "if false",
+     "installed_bad_replies_belong_to_the_provider"),
+    ("cli", "trial/harness/mod.rs", "            tools.pins(),\n", "",
+     "installed_settings_pin_the_interpreter_separately"),
+    ("cli", "trial/harness/request.rs", "if output == 0", "if false",
+     "installed_build_and_settings_must_match_the_lock"),
+    ("cli", "trial/harness/relay.py", "lambda *_: os._exit(127)", "lambda *_: os._exit(1)",
+     "installed_relay_preserves_unsuccessful_exits_without_an_answer"),
+    ("cli", "trial/harness/relay.py", "if status != 0:", "if False:",
+     "installed_relay_preserves_unsuccessful_exits_without_an_answer"),
+    ("cli", "trial/harness/relay.py", "128 - status if status < 0 else status", "status",
+     "installed_relay_preserves_unsuccessful_exits_without_an_answer"),
+    ("cli", "trial/harness/relay.py", "if len(answer) > frame:", "if False:",
+     "installed_relay_preserves_unsuccessful_exits_without_an_answer"),
+    ("cli", "trial/harness/relay.py", "    drain()\n    last(", "    while drain():\n        pass\n    last(",
+     "installed_answer_does_not_wait_for_an_inherited_writer"),
+    ("cli", "trial/harness/relay.py", "if closed and ended.wait(1):", "if False:",
+     "installed_relay_ends_like_its_program"),
+    ("cli", "trial/harness/relay.py", "ended.wait(1)", "ended.wait()",
+     "installed_relay_ends_like_its_program"),
+    ("cli", "trial/harness/relay.py", "if closed(self.connection):", "if False:",
+     "installed_relay_ends_like_its_program"),
+    ("cli", "trial/harness/relay.py", "    output.acquire()\n", "",
+     "installed_relay_ends_like_its_program"),
+    ("cli", "trial/harness/relay.py", "    settled.wait()\n", "",
+     "installed_relay_ends_like_its_program"),
+    ("cli", "trial/harness/relay.py", "    sys.stdin.buffer.read()\n", "",
+     "installed_relay_ends_like_its_program"),
+    ("cli", "trial/harness/relay.py", "with output:", "if True:",
+     "installed_relay_sends_nothing_after_the_answer"),
+    ("cli", "trial/harness/relay.py", "broken(closed(request))", "broken(True)",
+     "installed_relay_refuses_requests_that_it_does_not_know"),
+    ("cli", "trial/harness/relay.py", "super().parse_request() or self.send_error()", "super().parse_request()",
+     "installed_relay_refuses_requests_that_it_does_not_know"),
+    ("cli", "trial/harness/relay.py", "answer.decode(errors=\"surrogateescape\")", "answer.decode()",
+     "installed_answer_is_judged_like_the_line_of_a_script"),
+    ("cli", "trial/harness/relay.py", "    sys.excepthook = threading.excepthook = lambda *_: broken(False)\n", "",
+     "installed_relay_never_reports_its_own_fault_as_an_exit"),
+    ("cli", "trial/harness/relay.py", "        finally:\n", "        except EOFError:\n            pass\n        else:\n",
+     "installed_relay_does_not_outlive_its_coordinator"),
+    ("cli", "trial/mod.rs", "return Err(harness::broken_exchange())", "return Err(harness::too_large())",
+     "installed_rejects_changes_before_dispatch"),
+    ("cli", "trial/harness/relay.py", "response[\"version\"] != 3", "False",
+     "installed_relay_bounds_escaped_lines_and_checks_replies"),
+    ("cli", "trial/harness/relay.py", "broken(closed(request))", "pass",
+     "installed_relay_bounds_escaped_lines_and_checks_replies"),
+    ("cli", "prepare/tools.rs", "agent.is_some() && !pin.executable", "false",
+     "installed_program_is_never_a_trial_copy"),
+    ("cli", "prepare/tools.rs", "kept = end.min(PREFIX.len() - 1);", "kept = 0;",
+     "installed_program_is_never_a_trial_copy"),
+    ("cli", "prepare/tools.rs", "hash.update(&block[kept..end]);", "hash.update(&block[..end]);",
+     "installed_program_is_never_a_trial_copy"),
+    ("cli", "trial/sandbox.rs", "\"--ro-bind\",\n                path.to_str()", "\"--bind\",\n                path.to_str()",
+     "installed_launch_binds_the_program_read_only"),
+    ("cli", "trial/mod.rs", "if program.is_none() {", "if true {",
+     "installed_program_is_never_a_trial_copy"),
+    ("cli", "trial/mod.rs", "if self.program.as_ref().is_some_and(Installed::changed) {\n            report.proof", "if false {\n            report.proof",
+     "installed_program_is_never_a_trial_copy"),
+    ("cli", "trial/mod.rs", "else if self.program.as_ref().is_some_and(Installed::changed) {", "else if false {",
+     "installed_program_is_never_a_trial_copy"),
+    ("cli", "trial/mod.rs", "if size > wire::MAX_REQUEST {", "if size > wire::MAX_REQUEST + 1 {",
+     "installed_rejects_changes_before_dispatch"),
+    ("cli", "trial/mod.rs", "Some(agent) => agent.request(self.plan, &input)?", "Some(_) => input",
+     "installed_rejects_changes_before_dispatch"),
+    ("cli", "trial/mod.rs", "harness::check_reply(self.plan, &text)?;", "",
+     "installed_rejects_changes_before_dispatch"),
+    ("cli", "trial/wire.rs", "if version == INSTALLED =>", "=>",
+     "installed_version_has_no_implicit_upgrade"),
+    ("cli", "trial/wire.rs", " && line.len() < MAX_FRAME", "",
+     "installed_version_has_no_implicit_upgrade"),
+    ("cli", "trial/harness/mod.rs", "s.settings_digest != self.settings || ", "",
+     "installed_build_and_settings_must_match_the_lock"),
+    ("cli", "trial/harness/mod.rs", " || &s.harness_build_digest != self.build_digest()", "",
+     "installed_build_and_settings_must_match_the_lock"),
+    ("cli", "trial/harness/mod.rs", "expected.effort.as_deref() != self.policy.effort.as_deref()", "false",
+     "installed_build_and_settings_must_match_the_lock"),
+    ("cli", "trial/harness/mod.rs", "            policy,\n            wire::INSTALLED,", "            wire::INSTALLED,",
+     "installed_build_and_settings_must_match_the_lock"),
+    ("cli", "trial/harness/mod.rs", "expected.model_id.as_deref() != Some(&self.policy.model)", "false",
+     "installed_body_has_closed_controls_and_tools"),
+    ("cli", "trial/harness/mod.rs", "!choices[0][\"message\"].is_object()", "false",
+     "installed_bad_replies_belong_to_the_provider"),
+    ("cli", "trial/harness/request.rs", "body != controls", "false",
+     "installed_body_has_closed_controls_and_tools"),
+    ("cli", "trial/harness/request.rs", "self.tools.contains(&name)", "true",
+     "installed_body_has_closed_controls_and_tools"),
+    ("cli", "trial/harness/request.rs", "f[\"strict\"] == false", "true",
+     "installed_body_has_closed_controls_and_tools"),
+    ("cli", "trial/harness/request.rs", "map.len() == keys.len() && ", "",
+     "installed_body_has_closed_controls_and_tools"),
+    ("cli", "trial/harness/request.rs", "!messages.as_array()?.iter().all(|v| self.message(v))", "false",
+     "installed_body_has_closed_controls_and_tools"),
+    ("cli", "trial/harness/request.rs", "!seen.insert(self.function(tool, true)?)", "!seen.insert(self.function(tool, true)?) && false",
+     "installed_body_has_closed_controls_and_tools"),
+    ("cli", "trial/harness/request.rs", "if plan.leaks(body.as_bytes())", "if false",
+     "installed_body_has_closed_controls_and_tools"),
+    ("cli", "trial/harness/request.rs", "if model.contains(\"gpt-\")", "if false",
+     "installed_body_has_closed_controls_and_tools"),
+    ("cli", "trial/harness/request.rs", "if model.contains(\"deepseek\")", "if false",
+     "installed_body_has_closed_controls_and_tools"),
+    ("cli", "trial/harness/request.rs", "header_timeout: false", "header_timeout: true",
+     "installed_relay_delivers_one_complete_response_per_call"),
+    ("cli", "trial/harness/request.rs", "chunk_timeout: false", "chunk_timeout: true",
+     "installed_relay_delivers_one_complete_response_per_call"),
+    ("cli", "trial/harness/request.rs", "controls[\"stream\"] = json!(false);", "",
+     "installed_relay_delivers_one_complete_response_per_call"),
+    ("cli", "trial/harness/relay.py", "choice[\"finish_reason\"]", "\"stop\"",
+     "installed_relay_delivers_one_complete_response_per_call"),
+    ("cli", "trial/harness/relay.py", "delta = choice[\"message\"]", "delta = choice[\"message\"]\n    delta.pop(\"reasoning_content\", None)",
+     "installed_relay_delivers_one_complete_response_per_call"),
+    ("cli", "trial/harness/relay.py", "call[\"index\"] = i", "call[\"index\"] = i + 1",
+     "installed_relay_delivers_one_complete_response_per_call"),
+    ("cli", "trial/harness/relay.py", "if len(request) > settings[\"max_request\"]:", "if False:",
+     "installed_relay_bounds_escaped_lines_and_checks_replies"),
+    ("cli", "trial/harness/relay.py", "response[\"session\"] != session", "False",
+     "installed_relay_bounds_escaped_lines_and_checks_replies"),
+    ("cli", "trial/harness/relay.py", "response[\"output\"][\"id\"] != number", "False",
+     "installed_relay_bounds_escaped_lines_and_checks_replies"),
     ("cli", "trial/recording/sampler.rs", "self.requests.try_send(", "self.requests.send(",
      "a_full_channel_never_holds_up_a_reply"),
     ("cli", "trial/recording/sampler.rs", "!matches!(ended.try_recv(), Err(mpsc::TryRecvError::Empty))", "false",
@@ -1811,7 +1931,7 @@ CASES = [
     ("cli", "trial/mod.rs", "runner.recover()?;", "", "a_lost_coordinator_repeats_nothing"),
     ("cli", "trial/mod.rs", "if !is_at(self.lock.folder(), &self.dir)", "if false",
      "a_run_belongs_to_one_plan_folder_and_coordinator"),
-    ("cli", "trial/mod.rs", "if host.digest() != *run.setup().sandbox_digest", "if false",
+    ("cli", "trial/mod.rs", "if harness::sandbox(host.digest(), program.as_ref()) != *run.setup().sandbox_digest", "if false",
      "a_run_belongs_to_one_plan_folder_and_coordinator"),
     ("cli", "trial/mod.rs", '.filter(|b| format!("{:x}", Sha256::digest(b)) == **digest)', "",
      "a_changed_worker_is_not_started"),
@@ -1990,7 +2110,7 @@ CASES = [
     ("cli", "trial/files.rs", "if meta.len() > MAX_FILE as u64", "if false", "a_folder_is_read_completely_or_not_at_all"),
     ("cli", "trial/files.rs", "Tree::size_limit(files.len() + 1, bytes)", "Tree::size_limit(files.len() + 1, 0)", "a_folder_is_read_completely_or_not_at_all"),
     ("cli", "trial/wire.rs", "|| frame.session != session", "", "executable_v2_is_closed"),
-    ("cli", "trial/wire.rs", "frame.version != VERSION ||", "", "executable_v2_is_closed"),
+    ("cli", "trial/wire.rs", "frame.version != version ||", "", "executable_v2_is_closed"),
     ("cli", "trial/wire.rs", "shape.is_object() &&", "", "executable_v2_is_closed"),
     ("core", "suite/run.rs", "if !quota || !sizes.iter().chain(&others).all(useful)", "if false", "a_report_has_to_be_consistent"),
     ("repo", "scripts/check-preflight.py", "/proc/{scan.pid}/status", "/proc/self/status",
@@ -2046,7 +2166,48 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'return all_indices, "merge base ' 'or selection unavailable"', 'return [], "unknown"',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'if any(shared(path, assigned) ' 'for path in paths):', 'if False:',
+    ("repo", "scripts/check-mutations.py", 'if any(shared(path) ' 'for path in paths):', 'if False:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if not all(' 'files):', 'if False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if validate' ':', 'if False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'check_catalog(ROOT, ' 'CASES, test_files(ROOT, CASES))', 'pass',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'check_compiled(' 'CASES)', 'pass', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"build.rs", ' '"requirements-dev.txt"', '"requirements-dev.txt"',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"build.rs", ' '"requirements-dev.txt"', '"build.rs"',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '".github/actions/", ' '"plan/"', '".github/actions/"',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '".cargo" in ' 'file.parts', 'False', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"tests" in ' 'file.parts', 'False', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'CLI + "broker/tests/concurrent.rs": ' '(CLI + "trial/",),', '',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", ': ' '("scripts/check-suite.py",)', ': ()', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if own ' 'else []', 'if False else []', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '(?:.*?/)' '??tests', '(?:.*/)?tests', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'for f in Path(path).parents ' 'if f in folders', 'for f in [Path(path).parent] if f in folders',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if folder is None ' 'and not test_users(path):', 'if False:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'found.add(' 'path)', 'pass', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'elif any(p.startswith(users) ' 'for p in files[i]):', 'elif False:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'elif source(*case[:2]) in near ' 'or near & files[i]:', 'elif near & files[i]:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'elif source(*case[:2]) in near ' 'or near & files[i]:', 'elif source(*case[:2]) in near:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutation-shards.py", 'assert user.startswith(users(helper)), f"Add', 'assert True, f"Add',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutation-shards.py", 'for user in (file, *users(file)) if', 'for user in (file,) if',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutation-shards.py", 'scope = module(file) + tuple(', 'scope = module(file) + () and tuple(',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutation-shards.py", 'exported = match.re.groups and match[1]', 'exported = False',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutation-shards.py", 'for path in re.findall(r"\\b(?:\\w+::)*tests\\b(?:::\\w+)?", expand(m[0]))',
+     'for path in re.findall(r"\\b(?:\\w+::)*tests\\b(?:::\\w+)?", m[0])', "check-mutation-shards.py"),
+    ("repo", "setup", "    .venv/bin/python3 -I scripts/check-mutations.py --check-catalog\n", "",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", '(previous - ' 'current).items()', '[]', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", '"helpers", ' '"shared", "test_support"', '"helpers", "shared"',
@@ -3893,17 +4054,17 @@ CASES += [
      "a_stage_selects_the_exact_source_even_with_non_utf8_names"),
     ("cli", "stages/mod.rs", 'root.as_os_str().as_bytes().to_owned()', 'root.to_string_lossy().as_bytes().to_owned()',
      "a_stage_selects_the_exact_source_even_with_non_utf8_names"),
-    ("cli", "stages/mod.rs", 'self.root.len() > 4095', 'false',
+    ("cli", "stages/mod.rs", 'path.as_os_str().len() <= 4095', 'true',
      "a_stage_never_uses_paths_as_ids_or_shares_storage_with_the_project"),
-    ("cli", "stages/mod.rs", 'self.root.contains(&0)', 'false',
+    ("cli", "stages/mod.rs", '&& !path.as_os_str().as_bytes().contains(&0)', '',
      "a_stage_never_uses_paths_as_ids_or_shares_storage_with_the_project"),
-    ("cli", "stages/mod.rs", '!root.is_absolute()', 'false',
+    ("cli", "stages/mod.rs", 'path.is_absolute()', 'true',
      "a_stage_never_uses_paths_as_ids_or_shares_storage_with_the_project"),
-    ("cli", "stages/mod.rs", 'root.components().any(|part| part == Component::ParentDir)', 'false',
+    ("cli", "stages/mod.rs", 'path.components().all(|part| part != Component::ParentDir)', 'true',
      "a_stage_never_uses_paths_as_ids_or_shares_storage_with_the_project"),
-    ("cli", "stages/mod.rs", 'root.starts_with(state)', 'false',
+    ("cli", "stages/mod.rs", '&& !root.starts_with(state)', '',
      "a_stage_never_uses_paths_as_ids_or_shares_storage_with_the_project"),
-    ("cli", "stages/mod.rs", 'state.starts_with(root)', 'false',
+    ("cli", "stages/mod.rs", '&& !state.starts_with(root)', '',
      "a_stage_never_uses_paths_as_ids_or_shares_storage_with_the_project"),
     ("cli", "stages/mod.rs", 'record.check(state, dir, id)?;', '',
      "both_commands_check_the_exact_manifest_bytes"),
@@ -3923,22 +4084,28 @@ CASES += [
      "the_inventory_binding_is_immutable_and_partial_writes_are_invisible"),
     ("cli", "stages/mod.rs", 'Mode::RUSR | Mode::WUSR', 'Mode::RUSR',
      "a_stage_selects_the_exact_source_even_with_non_utf8_names"),
-    ("cli", "stages/mod.rs", 'self.format != FORMAT', 'false',
+    ("cli", "stages/mod.rs", 'record["format"].as_str().ok_or(Error::Damaged)? != T::FORMAT', 'false',
      "changed_and_unsupported_inventory_bindings_are_refused"),
-    ("cli", "stages/mod.rs", 'entry.digest != digest(&serde_json::json!(entry.record))', 'false',
+    ("cli", "stages/mod.rs", 'entry["digest"] != digest(record)', 'false',
      "changed_and_unsupported_inventory_bindings_are_refused"),
-    ("cli", "stages/mod.rs", 'bytes.len() > LIMIT', 'false',
-     "changed_and_unsupported_inventory_bindings_are_refused"),
+    ("cli", "stages/mod.rs", 'Ok(_) => Err(Error::Conflict),', 'Ok(_) => publish(&lock, &name, &record),',
+     "the_inventory_binding_is_immutable_and_partial_writes_are_invisible"),
+    ("cli", "stages/mod.rs", 'bytes.len() > limit', 'false',
+     "a_large_record_is_only_too_new_in_another_format"),
     ("cli", "stages/mod.rs", '#[serde(deny_unknown_fields)]\nstruct Record', 'struct Record',
      "changed_and_unsupported_inventory_bindings_are_refused"),
     ("cli", "stages/mod.rs", '#[serde(deny_unknown_fields)]\nstruct Entry', 'struct Entry',
      "changed_and_unsupported_inventory_bindings_are_refused"),
     ("cli", "stages/frozen.rs", "#[serde(deny_unknown_fields)]\nstruct Binding", "struct Binding",
      "an_index_is_not_proof_of_the_stored_objects"),
-    ("cli", "stages/frozen.rs", "binding.format != FORMAT", "false",
-     "an_index_is_not_proof_of_the_stored_objects"),
-    ("cli", "stages/frozen.rs", "previous.format != FORMAT", "false",
-     "an_index_is_not_proof_of_the_stored_objects"),
+    ("cli", "stages/frozen.rs",
+     "store.save_suite(suite)?;\n        publish(&lock, &file, &binding)?;",
+     "publish(&lock, &file, &binding)?;\n        store.save_suite(suite)?;",
+     "an_id_is_published_only_after_all_its_objects_are_stored"),
+    ("cli", "stages/frozen.rs",
+     "store.save_plan(plan)?;\n        publish(&lock, &file, &binding)?;",
+     "publish(&lock, &file, &binding)?;\n        store.save_plan(plan)?;",
+     "an_id_is_published_only_after_all_its_objects_are_stored"),
     ("cli", "stages/frozen.rs", "binding.id != id", "false",
      "a_frozen_stage_cannot_rebind_an_id_or_change_its_parent"),
     ("cli", "stages/frozen.rs", 'prefix == "suite_" && binding.suite_id != id', 'false',
@@ -3977,6 +4144,124 @@ CASES += [
      "a_damaged_suite_database_calls_for_recovery"),
     ("cli", "stages/frozen.rs", "_ => Self::SuiteStorage", "_ => Self::Unknown",
      "a_damaged_suite_database_calls_for_recovery"),
+]
+
+# M3.5. Only an answered question or a stored answer allows something to run.
+CASES += [
+    ("cli", 'stages/environment.rs', 'self.id != id',
+     'false',
+     'an_environment_stays_bound_to_its_inventory_service_and_record'),
+    ("cli", 'stages/environment.rs', 'source.manifest_digest != record.manifest_digest',
+     'false',
+     'an_environment_stays_bound_to_its_inventory_service_and_record'),
+    ("cli", 'stages/environment.rs', 'self.service.as_ref().map(digest).as_deref()\n                != record.recipe.services_digest.as_deref()',
+     'false',
+     'an_environment_stays_bound_to_its_inventory_service_and_record'),
+    ("cli", "stages/environment.rs", "|| !toolchain.as_deref().is_none_or(direct)", "",
+     "an_environment_stays_bound_to_its_inventory_service_and_record"),
+    ("cli", "stages/environment.rs", '#[serde(deserialize_with = "Option::deserialize")]\n    service', "service",
+     "an_environment_stays_bound_to_its_inventory_service_and_record"),
+    ("cli", "stages/environment.rs", '#[serde(deserialize_with = "Option::deserialize")]\n    toolchain', "toolchain",
+     "an_environment_stays_bound_to_its_inventory_service_and_record"),
+    ("cli", "stages/environment.rs", "const LIMIT: usize = MOST;", "const LIMIT: usize = 24 << 10;",
+     "an_environment_can_pin_many_tools"),
+    ("cli", "stages/mod.rs", "let exact = bytes.len() == entry.to_string().len();", "let exact = true;",
+     "an_environment_stays_bound_to_its_inventory_service_and_record"),
+    ("cli", "stages/mod.rs", "|| bytes.len() > T::LIMIT", "",
+     "a_large_record_is_only_too_new_in_another_format"),
+    ("cli", "stages/mod.rs", "if bytes.len() > T::LIMIT {", "if false {",
+     "a_large_record_is_only_too_new_in_another_format"),
+    ("cli", "stages/mod.rs", "read(lock.folder(), name, MOST)?", "read(lock.folder(), name, T::LIMIT)?",
+     "a_large_record_is_only_too_new_in_another_format"),
+    ("cli", "stages/mod.rs", "if !separate(root, state) {\n        return Err(Error::Project);", "if false {\n        return Err(Error::Project);",
+     "a_stage_never_uses_paths_as_ids_or_shares_storage_with_the_project"),
+    ("cli", "stages/mod.rs", "|| !separate(root, state)", "",
+     "changed_and_unsupported_inventory_bindings_are_refused"),
+    ("cli", "stages/mod.rs", "for _ in 0..1500", "for _ in 0..100",
+     "a_permission_needs_storage_that_can_be_trusted"),
+    ("cli", 'stages/environment.rs', '#[serde(deny_unknown_fields)]\nstruct Binding',
+     'struct Binding',
+     'an_environment_stays_bound_to_its_inventory_service_and_record'),
+    ("cli", 'stages/environment.rs', 'binding().open(&lock, id)?;',
+     '',
+     'an_environment_comes_back_with_everything_that_was_prepared'),
+    ("cli", "permission/mod.rs", "    dialog(answer, io::stderr()", "    dialog(io::stdin().lock(), io::stderr()",
+     "keys_for_one_question_never_answer_the_next"),
+    ("cli", "permission/mod.rs", "tcflush(&input, QueueSelector::IFlush).is_ok()", "true",
+     "keys_for_one_question_never_answer_the_next"),
+    ("cli", "permission/mod.rs", "input.take(64)", "input.take(1 << 20)", "only_a_complete_line_with_yes_is_a_yes"),
+    ("cli", "permission/mod.rs", 'std::env::var("CI").as_deref() != Ok("true")', "true",
+     "only_a_terminal_on_both_sides_outside_ci_is_attended"),
+    ("cli", "permission/mod.rs", "&& io::stdin().is_terminal()", "",
+     "only_a_terminal_on_both_sides_outside_ci_is_attended"),
+    ("cli", "permission/mod.rs", "&& io::stderr().is_terminal()", "",
+     "only_a_terminal_on_both_sides_outside_ci_is_attended"),
+    ("cli", "permission/mod.rs", "|size| size.ws_col", "|_| 0", "keys_for_one_question_never_answer_the_next"),
+    ("cli", "permission/mod.rs", "used + width > usize::from(columns)", "false",
+     "the_rest_of_a_long_name_never_looks_like_a_line"),
+    ("cli", "permission/mod.rs", "{ part.len() } else { 2 }", "{ part.len() } else { 1 }",
+     "the_rest_of_a_long_name_never_looks_like_a_line"),
+    ("cli", "permission/mod.rs", "used = MARK.len();", "used = 0;",
+     "the_rest_of_a_long_name_never_looks_like_a_line"),
+    ("cli", "permission/mod.rs", "moves(c) || hides(c)", "moves(c)", "a_name_shows_its_invisible_characters"),
+    ("cli", "permission/mod.rs", "&& forget()", "", "no_name_can_hide_or_replace_a_line_of_the_question"),
+    ("cli", "permission/mod.rs", "visible(screen, columns)", "screen", "no_name_can_hide_or_replace_a_line_of_the_question"),
+    ("cli", "permission/mod.rs", "&visible(question, columns)", "question", "no_name_can_hide_or_replace_a_line_of_the_question"),
+    ("cli", "render.rs", "    c.is_control()\n", "    c.is_ascii_control()\n", "no_name_can_hide_or_replace_a_line_of_the_question"),
+    ("cli", "render.rs", "'\\u{202a}'..='\\u{202e}' | ", "", "no_name_can_hide_or_replace_a_line_of_the_question"),
+    ("cli", 'permission/mod.rs', 'if !ask(&screen) {',
+     'if !ask(&screen) && false {',
+     'without_a_yes_nothing_is_stored'),
+    ("cli", 'permission/mod.rs', 'let ask = ask.ok_or(Refused::Unattended)?;\n    if !ask(&screen) {',
+     'if ask.is_some_and(|ask| !ask(&screen)) {',
+     'without_a_yes_nothing_is_stored'),
+    ("cli", 'permission/mod.rs', 'now.digest != digest',
+     'false',
+     'a_change_during_the_question_is_neither_stored_nor_used'),
+    ("cli", 'permission/mod.rs', 'now.screen != screen',
+     'false',
+     'a_change_during_the_question_is_neither_stored_nor_used'),
+    ("cli", 'permission/mod.rs', 'let now = derive().map_err(Refused::Subject)?;',
+     'let now = Subject { digest: digest.clone(), screen: screen.clone(), value: derive().map_err(Refused::Subject)?.value };',
+     'a_change_during_the_question_is_neither_stored_nor_used'),
+    ("cli", 'permission/mod.rs', 'stages::patient(|| grant(state, operation, &digest)).map_err(Refused::Storage)?;',
+     '',
+     'a_question_is_asked_once_and_allows_only_its_own_digest'),
+    ("cli", 'permission/mod.rs', 'stages::patient(|| grant(state, operation, &digest))',
+     'grant(state, operation, &digest)',
+     'a_permission_needs_storage_that_can_be_trusted'),
+    ("cli", 'permission/mod.rs', 'grant.id == id',
+     'true',
+     'anything_but_an_intact_grant_of_this_user_allows_nothing'),
+    ("cli", 'permission/mod.rs', 'grant.operation == operation',
+     'true',
+     'a_question_is_asked_once_and_allows_only_its_own_digest'),
+    ("cli", 'permission/mod.rs', 'grant.subject == *subject',
+     'true',
+     'a_question_is_asked_once_and_allows_only_its_own_digest'),
+    ("cli", 'permission/mod.rs', 'grant.user == user()',
+     'true',
+     'anything_but_an_intact_grant_of_this_user_allows_nothing'),
+    ("cli", 'permission/mod.rs', 'valid && !withdrawn(&lock.path(), &id)?',
+     'valid',
+     'anything_but_an_intact_grant_of_this_user_allows_nothing'),
+    ("cli", 'permission/mod.rs', 'fs::symlink_metadata(state.join(',
+     'fs::metadata(state.join(',
+     'anything_but_an_intact_grant_of_this_user_allows_nothing'),
+    ("cli", 'permission/mod.rs', '#[serde(deny_unknown_fields)]\nstruct Grant',
+     'struct Grant',
+     'anything_but_an_intact_grant_of_this_user_allows_nothing'),
+    ("cli", 'permission/mod.rs', 'matches!(line.as_str(), "y\\n" | "yes\\n")',
+     'matches!(line.trim(), "y" | "yes")',
+     'only_a_complete_line_with_yes_is_a_yes'),
+    ("cli", 'admission/computer.rs', 'Ok(true) => parent = apps,',
+     'Ok(true) => {}',
+     'a_job_without_a_pool_gets_what_all_groups_above_it_leave'),
+    ("cli", 'admission/computer.rs', 'Ok(false) => {}\n            Err(_) => return Err(Unmeasured("app.slice"))',
+     'Ok(false) => return Err(Unmeasured("app.slice")),\n            Err(_) => return Err(Unmeasured("app.slice"))',
+     'a_job_without_a_pool_gets_what_all_groups_above_it_leave'),
+    ("cli", "admission/computer.rs", 'Err(_) => return Err(Unmeasured("app.slice"))', "Err(_) => {}",
+     "a_job_without_a_pool_gets_what_all_groups_above_it_leave"),
 ]
 
 
@@ -4036,20 +4321,61 @@ def catalog(text):
     return ast.dump(tree), entries
 
 
-def shared(path, assigned):
+CLI = "crates/bench-cli/src/"
+# Test files with helpers that other files use, and where the tests that use
+# them are. Setup compares this with every tests:: path in the Rust sources.
+TEST_USERS = {
+    CLI + "admission/tests.rs": (CLI + "admission/", CLI + "trial/"),
+    CLI + "admission/worker.rs": (CLI + "trial/",),
+    CLI + "broker/tests.rs": (CLI,),
+    CLI + "broker/tests/concurrent.rs": (CLI + "trial/",),
+    CLI + "suite/tests.rs": (CLI + "suite/", CLI + "trial/"),
+    CLI + "trial/tests": (CLI + "trial/",),  # And the files in trial/tests/.
+    "crates/bench-core/examples/lock_suite.rs": ("scripts/check-suite.py",),
+}
+
+
+def test_users(path):
+    """List where tests can use helpers from this file. Its own tests module always can."""
+    own = re.match(r"(crates/[^/]+/src/(?:.*?/)??tests)(?:\.rs|/)", path)
+    listed = [user for helper, users in TEST_USERS.items() if path.startswith(helper) for user in users]
+    return tuple(listed + ([own[1] + ".rs", own[1] + "/"] if own else []))
+
+
+def shared(path):
     file = Path(path)
     helpers = {"fixture", "fixtures", "testdata", "common", "helper", "helpers", "shared", "test_support"}
     return (
-        file.name in {"Cargo.toml", "Cargo.lock", "build.rs", "setup", "requirements-dev.txt",
+        file.name in {"Cargo.toml", "Cargo.lock", "build.rs", "requirements-dev.txt",
                       "rust-toolchain", "rust-toolchain.toml"}
         or path.startswith((".github/workflows/", ".github/actions/", "plan/"))
         or ".cargo" in file.parts or file.stem in helpers or not helpers.isdisjoint(file.parts)
-        # These files also supply shared helpers to tests in other modules.
-        or path in {"crates/bench-cli/src/broker/tests.rs", "crates/bench-cli/src/trial/tests.rs",
-                    "crates/bench-cli/src/admission/tests.rs", "crates/bench-cli/src/suite/tests.rs",
-                    "crates/bench-cli/src/admission/worker.rs"}
-        or (path not in assigned and ("tests" in file.parts or file.stem in {"tests", "test"}))
+        or (not path.startswith("crates/") and ("tests" in file.parts or file.stem in {"tests", "test"}))
     )
+
+
+def neighbors(root, paths, cases, files):
+    """Find what can depend on a changed crate file that no entry names, such as a schema.
+
+    That is every source and test in its folder, or in the closest folder above
+    that has any, and each one that includes the file. None means unknown."""
+    named = {p for p in set().union(*files, (source(*case[:2]) for case in cases)) if p.startswith("crates/")}
+    unnamed = {p for p in paths - named if p.startswith("crates/")}
+    folders = {Path(p).parent for p in named}
+    nearest = set()
+    for path in unnamed:
+        folder = next((f for f in Path(path).parents if f in folders), None)
+        if folder is None and not test_users(path):
+            return None
+        nearest.add(folder)
+    found = {p for p in named if Path(p).parent in nearest}
+    if unnamed:
+        for path in named:
+            if path.endswith(".rs"):
+                included = re.findall(r'\binclude(?:_str|_bytes)?!\(\s*"([^"]+)"', (root / path).read_text())
+                if not unnamed.isdisjoint(os.path.normpath(Path(path).parent / p) for p in included):
+                    found.add(path)
+    return found
 
 
 def affected(root, cases, files, report):
@@ -4074,14 +4400,17 @@ def affected(root, cases, files, report):
             if old != new or current != Counter(cases):
                 return all_indices, "mutation runner changed"
             added = (current - previous).keys()
-        assigned = set().union(*files)
-        if any(shared(path, assigned) for path in paths):
+        if any(shared(path) for path in paths):
             return all_indices, "shared fixture, workflow or build input changed"
         if not all(files):
             return all_indices, "could not locate every test"
+        near = neighbors(root, paths, cases, files)
+        if near is None:
+            return all_indices, "changed a crate file far from every entry"
     except (OSError, subprocess.SubprocessError, ValueError, SyntaxError, TypeError, RecursionError):
         return all_indices, "merge base or selection unavailable"
 
+    users = tuple(user for path in paths for user in test_users(path))
     matches = Counter()
     indices = []
     for i, case in enumerate(cases):
@@ -4091,10 +4420,15 @@ def affected(root, cases, files, report):
             matches["source"] += 1
         elif paths & files[i]:
             matches["test"] += 1
+        elif any(p.startswith(users) for p in files[i]):
+            matches["helper"] += 1
+        elif source(*case[:2]) in near or near & files[i]:
+            matches["nearby"] += 1
         else:
             continue
         indices.append(i)
-    return indices, f"{matches['entry']} new or changed entries, {matches['source']} source, {matches['test']} test"
+    return indices, (f"{matches['entry']} new or changed entries, {matches['source']} source, {matches['test']} test, "
+                     f"{matches['helper']} test helper, {matches['nearby']} nearby")
 
 
 def selection(event, validate, root=ROOT, cases=CASES, *, report=False):

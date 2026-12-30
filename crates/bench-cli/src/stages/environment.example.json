@@ -1,0 +1,60 @@
+{
+  "record": {
+    "format": "environment-stage-1",
+    "id": "environment_0123456789abcdef0123456789abcdef",
+    "inventory_id": "inventory_0123456789abcdef0123456789abcdef",
+    "prepared_digest": "5cd69c2cb031853cd25f55fd855df8f0985c1e0774aa90351b4f181e9235e13c",
+    "prepared": {
+      "format": "prepared-environment-1",
+      "manifest_digest": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+      "snapshot_digest": "582169beaff77fb7671c17ca80f1273ac9853050d4ed720c9dec14c024411844",
+      "lockfiles": {
+        "Cargo.lock": "083791b01c1a67ae66aca99070c9ee48082d04307473d494376e6de7cf9a654a"
+      },
+      "recipe": {
+        "root": "",
+        "argv": [
+          "/tools/bin/cargo",
+          "build",
+          "--frozen"
+        ],
+        "artifact": "debug/libunit.rlib",
+        "packages_digest": null,
+        "services_digest": null
+      },
+      "platform": "linux-x86_64",
+      "tools": {
+        "/tools/bin/cargo": {
+          "sha256": "640ef6b09874b538b43a81eace59a10d95cda91a160f7cca0d1118b630e91502",
+          "bytes": 18,
+          "executable": true
+        }
+      },
+      "unpinned": [
+        "/usr"
+      ],
+      "driver_digest": "b4def8217cadae26d4da633fd2a4e58e326cbb5d570afdc3989484da07af3579",
+      "limits": {
+        "memory_bytes": 536870912,
+        "scratch_bytes": 268435456,
+        "tasks": 48,
+        "cpu_percent": 100,
+        "timeout_seconds": 30
+      }
+    },
+    "service": null,
+    "toolchain": [
+      47,
+      111,
+      112,
+      116,
+      47,
+      114,
+      117,
+      115,
+      116
+    ],
+    "artifact_digest": "c8ca4436e2b1e01b55a9026c2b1f4185ee01af43ccc7d0501d4afad2b4334bdb"
+  },
+  "digest": "393b6a745b44245812b5453eb2aaea0d3b87512181c17db7467b79ee1d7c9e57"
+}

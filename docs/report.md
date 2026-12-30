@@ -61,9 +61,9 @@ A run of `bench run` goes through a subscription and can give a place a second a
 | --- | --- |
 | `agent` | What the plan asks for. `model` is the provider's own spelling, as in every request. `effort` is null if the plan sets none and the provider decides. `provider` and `account` are the names that you chose, and nobody has checked the account. An unknown `harness_version` is null |
 | Place `elapsed`, `tokens` | Sums over both attempts. The time between them is not included. `cached_input_tokens` is part of `input_tokens` and `reasoning_tokens` part of `output_tokens` |
-| Place `status`, `reason` | From the last attempt. `infra` means that a limit or a lost connection ended it |
+| Place `status`, `reason` | From the last attempt. `infra` means that a limit of the provider ended it, or that the time ran out after some waiting for the provider, even a short one. The model may then just have been too slow. A minute without a connection gives `uncertain` |
 | `attempts` | Up to two entries. The second exists only if a limit of the provider ended the first |
-| Attempt `provider.elapsed`, `waiting_ms` | Time of this attempt, and the part of it spent [waiting until the provider could take a request](trials.md#subscription-trials). Waiting for an ordinary answer is not part of it |
+| Attempt `provider.elapsed`, `waiting_ms` | Time of this attempt, and the part of it spent [waiting until the provider could take a request](trials.md#subscription-trials). A call whose [reply broke off](trials.md#a-reply-that-breaks-off) counts as waiting, with the pause after it. Waiting for an ordinary answer does not |
 | `provider.gap_ms` | From the end of the first attempt to the start of the second. Not applicable for the first, missing if the computer was restarted |
 | `provider.limit` | `rate` or `allowance` if that limit ended the attempt, otherwise null |
 | `calls` | Number of calls that the provider accepted or refused, that were never sent, whose [reply broke off](trials.md#a-reply-that-breaks-off), or whose end is unknown |

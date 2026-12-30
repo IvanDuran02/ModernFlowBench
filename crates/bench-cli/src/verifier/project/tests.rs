@@ -132,8 +132,8 @@ fn example() -> (Record, Tree) {
         example["digest"].as_str().unwrap(),
     )
     .unwrap();
-    let output = ["--target-dir", "/tmp/out"].map(String::from);
-    record.recipe.argv.extend(output);
+    // The example has no recipe of a real project.
+    record.recipe = rust::recipe("units", "/usr/bin/gcc");
     let files = example["source"]
         .as_object()
         .unwrap()
@@ -258,45 +258,101 @@ fn both_the_review_and_original_snapshot_are_required_before_installation() {
     assert!(review(&record, Probe::Executable, None, prepared::LIMITS, 2).is_err());
 }
 
-/// An edit could change an alias or another program that starts Cargo, and with
-/// it the profile. In another output folder the lookup misses an edit's file.
+/// With any other recipe an edit could have another program graded, or lose
+/// although it is correct, because the verifier looks for the file elsewhere.
 #[test]
-fn a_cargo_recipe_builds_into_the_output_folder() {
-    let (record, base) = example();
-    let recipe = |argv: &[&str]| {
+fn only_the_recipes_of_bench_prepare_are_graded() {
+    let (mut record, base) = example();
+    // Every installation has more programs that a recipe could start.
+    let tool = record.tools["/tools/bin/cargo"].clone();
+    for name in ["/usr/bin/env", "/usr/bin/make"] {
+        record.tools.insert(name.into(), tool.clone());
+    }
+    let named = |record: &Record| review(record, Probe::Executable, None, prepared::LIMITS, 2);
+    let changed = |change: &dyn Fn(&mut Recipe)| {
         let mut record = record.clone();
-        record.recipe.argv = argv.iter().map(|&arg| arg.into()).collect();
+        change(&mut record.recipe);
         record
     };
-    let named = |record: &Record| review(record, Probe::Executable, None, prepared::LIMITS, 2);
-    const CARGO: &str = "/tools/bin/cargo";
-    const OUT: [&str; 2] = ["--target-dir", "/tmp/out"];
-    for refused in [
-        &[CARGO][..],
-        &[CARGO, OUT[0], OUT[1]],
-        &[CARGO, "graded", OUT[0], OUT[1]],
-        &[CARGO, "b", OUT[0], OUT[1]],
-        &[CARGO, "run", "--package", "xtask", OUT[0], OUT[1]],
-        &[CARGO, "--frozen", "build", OUT[0], OUT[1]],
-        &[CARGO, "build", "--frozen"],
-        &[CARGO, "build", OUT[0]],
-        &[CARGO, "build", OUT[1], OUT[0]],
-        &[CARGO, "build", OUT[0], "--frozen", OUT[1]],
-        &[CARGO, "build", OUT[0], "/tmp/out/debug"],
-        &[CARGO, "build", "--target-dir=/tmp/out/x"],
-        &[CARGO, "build", OUT[0], OUT[1], OUT[0], OUT[1]],
-        &[CARGO, "build", OUT[0], OUT[1], OUT[0], "/tmp/out/x"],
-        &[CARGO, "build", OUT[0], OUT[1], "--target-dir=/tmp/out/x"],
-    ] {
-        let mut refused = recipe(refused);
-        // The reason is the command, also where the artifact looks like a
-        // profile with the name of a folder in its own output.
-        refused.recipe.artifact = "debug/debug/tool".into();
-        let argv = &refused.recipe.argv;
+    let program = |recipe: &mut Recipe, name: &str| {
+        recipe.argv.splice(3..4, ["--bin".into(), name.into()]);
+        recipe.artifact = format!("debug/{name}");
+    };
+    let accepted: [&dyn Fn(&mut Recipe); 4] = [
+        &|_| (),
+        &|r| r.root = "crates/units".into(),
+        &|r| program(r, "tool-x"),
+        // The controller resolves the compiler on this computer.
+        &|r| *r = rust::recipe("my-unit", "/usr/bin/x86_64-linux-gnu-gcc-15"),
+    ];
+    for (number, change) in accepted.into_iter().enumerate() {
+        assert!(named(&changed(change)).is_ok(), "{number}");
+    }
+    let add = |options: &'static [&'static str]| {
+        move |r: &mut Recipe| r.argv.extend(options.iter().map(|&option| option.into()))
+    };
+    let start = |command: &'static [&'static str]| {
+        move |r: &mut Recipe| {
+            r.argv.splice(0..2, command.iter().map(|&arg| arg.into()));
+        }
+    };
+    let artifact = |path: &'static str| move |r: &mut Recipe| r.artifact = path.into();
+    let output = |folder: &'static str, path: &'static str| {
+        move |r: &mut Recipe| {
+            *r.argv.last_mut().unwrap() = folder.into();
+            r.artifact = path.into();
+        }
+    };
+    let refused: [&dyn Fn(&mut Recipe); 26] = [
+        // An alias or another program that starts Cargo.
+        &start(&["/tools/bin/cargo", "graded"]),
+        &start(&["/tools/bin/cargo", "b"]),
+        &start(&["/tools/bin/cargo", "run", "--package", "xtask"]),
+        &start(&["/usr/bin/env", "/tools/bin/cargo", "build"]),
+        &start(&["/usr/bin/make", "build"]),
+        &|r| r.argv = vec!["/usr/bin/make".into()],
+        // Another output folder, profile or target.
+        &output("/tmp/out/x", "x/debug/libunits.rlib"),
+        &output("/tmp/out/debug", "debug/debug/libunits.rlib"),
+        &add(&["--target-dir=/tmp/out/x"]),
+        &add(&["--release"]),
+        &add(&["--features", "more"]),
+        &|r| {
+            add(&["--profile", "examples"])(r);
+            r.artifact = "examples/libunits.rlib".into();
+        },
+        &|r| {
+            add(&["--target", "x86_64-unknown-linux-gnu"])(r);
+            r.artifact = "x86_64-unknown-linux-gnu/debug/libunits.rlib".into();
+        },
+        &artifact("x86_64-unknown-linux-gnu/debug/libunits.rlib"),
+        // Another file than the one that this command builds.
+        &artifact("debug/units"),
+        &artifact("debug/libunits.so"),
+        &artifact("debug/deps/libunits.rlib"),
+        &artifact("debug/libmy-unit.rlib"),
+        &artifact("debug/liba/b.rlib"),
+        &artifact("examples/examples/tool"),
+        &|r| {
+            program(r, "tool");
+            r.artifact = "debug/other".into();
+        },
+        &|r| {
+            r.argv.splice(3..4, ["--example".into(), "tool".into()]);
+            r.artifact = "debug/examples/tool".into();
+        },
+        &|r| program(r, "examples/tool"),
+        // Less than the whole command.
+        &|r| r.argv.truncate(4),
+        &|r| drop(r.argv.remove(2)),
+        &|r| r.argv[7] = "target.x86_64-unknown-linux-gnu.linker=cc".into(),
+    ];
+    for (number, change) in refused.into_iter().enumerate() {
+        let refused = changed(change);
         let Err(Error::Unsupported(message)) = named(&refused) else {
-            panic!("accepted {argv:?}");
+            panic!("accepted {number}: {:?}", refused.recipe);
         };
-        assert!(message.contains("--target-dir /tmp/out"), "{message}");
+        assert!(message.contains("bench prepare"), "{message}");
         // Nobody can approve it with a document from elsewhere either.
         let mut pin = named(&record).unwrap();
         pin.prepared_digest = refused.digest().try_into().unwrap();
@@ -305,25 +361,6 @@ fn a_cargo_recipe_builds_into_the_output_folder() {
             Err(Error::Unsupported(message))
         );
     }
-    for accepted in [
-        &[CARGO, "build", OUT[0], OUT[1]][..],
-        &[CARGO, "build", OUT[0], OUT[1], "--release", "--bin", "tool"],
-        &[
-            CARGO,
-            "build",
-            "--config",
-            "build.target-dir='/tmp/out/x'",
-            OUT[0],
-            OUT[1],
-        ],
-    ] {
-        assert!(named(&recipe(accepted)).is_ok(), "{accepted:?}");
-    }
-    // Another build program needs none of this.
-    let mut script = recipe(&["/usr/bin/make", "all"]);
-    let tool = script.tools[CARGO].clone();
-    script.tools.insert("/usr/bin/make".into(), tool);
-    assert!(named(&script).is_ok());
 }
 
 /// Open the project with a document that names this record.
@@ -338,56 +375,6 @@ fn opened(base: &Tree, record: &Record, pin: Verification) -> Result<()> {
     };
     let (tools, approved) = (Installation::default(), pin.digest());
     Project::open(&store, base, record, tools, pin, &approved, capacity).map(|_| ())
-}
-
-/// If an edit deletes `examples/tool.rs` in the first of these projects, the
-/// lookup would find the ordinary program `tool` in the folder of the profile.
-#[test]
-fn a_profile_cannot_have_the_name_of_a_folder_in_it() {
-    let (record, base) = example();
-    let cargo = |options: &[&str], artifact: &str| {
-        let mut record = record.clone();
-        let options = options.iter().map(|&option| option.into());
-        record.recipe.argv.extend(options);
-        record.recipe.artifact = artifact.into();
-        record
-    };
-    let named = |record: &Record| review(record, Probe::Executable, None, prepared::LIMITS, 2);
-    let programs = ["--bins", "--examples", "--profile", "examples"];
-    for refused in [
-        cargo(&programs, "examples/examples/tool"),
-        cargo(&programs, "examples/examples/libtool.rlib"),
-        cargo(&["--profile", "deps"], "deps/deps/tool"),
-    ] {
-        let artifact = &refused.recipe.artifact;
-        let Err(Error::Unsupported(message)) = named(&refused) else {
-            panic!("accepted {artifact}");
-        };
-        assert!(message.contains("profile"), "{message}");
-        // Nobody can approve it with a document from elsewhere either.
-        let mut pin = named(&record).unwrap();
-        pin.prepared_digest = refused.digest().try_into().unwrap();
-        assert_eq!(
-            opened(&base, &refused, pin),
-            Err(Error::Unsupported(message))
-        );
-    }
-    for artifact in [
-        "examples/tool",
-        "examples/deps/tool",
-        "release/examples/tool",
-        "x86_64-unknown-linux-gnu/release/tool",
-        "x86_64-unknown-linux-gnu/examples/examples/tool",
-        "debug/debug",
-    ] {
-        assert!(named(&cargo(&[], artifact)).is_ok(), "{artifact}");
-    }
-    // Only Cargo has such folders, so only its files are looked up elsewhere.
-    let mut script = cargo(&[], "out/out/tool");
-    let tool = script.tools["/tools/bin/cargo"].clone();
-    script.tools.insert("/usr/bin/make".into(), tool);
-    script.recipe.argv = vec!["/usr/bin/make".into()];
-    assert!(named(&script).is_ok());
 }
 
 #[test]

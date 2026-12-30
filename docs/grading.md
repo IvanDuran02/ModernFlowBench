@@ -55,7 +55,7 @@ Completion counts the weight of each fully met requirement once, including optio
 
 ## Prepared project verifier
 
-Use this library only for approved synthetic inputs on a dedicated [Linux lab host](prepare.md#review-a-build). It never needs a worker, provider or model. The private [example](../crates/bench-cli/src/verifier/tests/project.rs) uses the `units` Rust library from preparation. This first version takes a standalone build without a package cache or services. Keep its [prepared record](prepare.md#private-prepared-environment-1) for regrading.
+Use this library only for approved synthetic inputs on a dedicated [Linux lab host](prepare.md#review-a-build). It never needs a worker, provider or model. The private [example](../crates/bench-cli/src/verifier/tests/project.rs) uses the `units` Rust library from preparation. This first version takes a standalone build without a package cache or services. `review` only accepts the two [Rust recipes of `bench prepare`](prepare.md#review-a-rust-build), one for a library and one for a program. In any other, for example with an alias or another profile, an edit could move the file to a place that the verifier does not know, or put another program there. [Issue #153](https://github.com/IvanDuran02/ModernFlowBench/issues/153) has the plan for more recipes. Keep its [prepared record](prepare.md#private-prepared-environment-1) for regrading.
 
 ### Write a hidden check
 
@@ -84,7 +84,7 @@ All external questions in this suite use one probe. If it needs a missing functi
 
 ### Link the probe
 
-The verifier compiles the probe against the library that Cargo built. Cargo itself reports [where it put every file](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages), including procedural macros for the host and the search paths of build scripts. The [explicit target](https://doc.rust-lang.org/cargo/reference/config.html#buildtarget) can change: an edit may add or remove the native one, whatever `recipe.artifact` names. To find the file then, the verifier also looks without the first folder of that path. A profile with the name of a folder in its own output, such as `examples/examples/tool`, could lead to another program there, so `review` refuses it. A recipe that starts with `/tools/bin/cargo` must also run `build` as its first argument and contain `--target-dir /tmp/out` exactly once. Otherwise an edit could change the profile through an alias or a program of the project, or the verifier would look in the wrong folder. If the probe does not link, the compiler tries once more with `-Cpanic=abort`, because an edit can force the library to abort. If that fails too, type checks without a linker decide who is responsible.
+The verifier compiles the probe against the library that Cargo built. Cargo itself reports [where it put every file](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages), including procedural macros for the host and the search paths of build scripts. An edit may add an [explicit target](https://doc.rust-lang.org/cargo/reference/config.html#buildtarget). Cargo then writes to a folder with the name of that target, so the verifier also looks in the one for the native target. If the probe does not link, the compiler tries once more with `-Cpanic=abort`, because an edit can force the library to abort. If that fails too, type checks without a linker decide who is responsible.
 
 | What happened | Result |
 | --- | --- |

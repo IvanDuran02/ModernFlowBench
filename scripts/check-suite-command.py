@@ -119,7 +119,10 @@ with tempfile.TemporaryDirectory() as folder:
         prepared = load(suite / "prepared/example.json")["record"]
         prepared.update(manifest_digest=digest(manifest), snapshot_digest=snapshot,
                         lockfiles={"Cargo.lock": digest((project / "Cargo.lock").read_bytes())})
-        prepared["recipe"].update(argv=["/tools/bin/cargo", "build", "--frozen", target])
+        prepared["recipe"].update(
+            argv=["/tools/bin/cargo", "build", "--frozen", target, "--config", "profile.dev.incremental=false", "--config",
+                  'target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc"', "--jobs", "1", "--target-dir", "/tmp/out"],
+            artifact="debug/libprices.rlib")
         prepared["tools"].update({f"/tools/bin/{tool}": prepared["tools"]["/tools/bin/cargo"]
                                   for tool in ["rustc", "rustdoc"]})
         service = change.pop("service", None)

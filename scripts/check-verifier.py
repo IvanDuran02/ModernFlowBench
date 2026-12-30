@@ -310,11 +310,10 @@ def without_artifact(build, folder):
 
 
 def health_artifacts():
-    # An edit can set build.target, change it, or remove the original one.
-    musl = "x86_64-unknown-linux-musl/"
-    for place, prefix in [("", ""), ("", TRIPLE), (TRIPLE, TRIPLE), (TRIPLE, ""), (musl, musl), (musl, ""), (musl, TRIPLE)]:
+    # An edit can set build.target.
+    for prefix in ["", TRIPLE]:
         with TemporaryDirectory() as directory:
-            build = dict(recipe=dict(rust, artifact=place + rust["artifact"]))
+            build = dict(recipe=rust)
             artifact = Path(directory, prefix, rust["artifact"])
             artifact.parent.mkdir(parents=True)
             artifact.write_bytes(b"library")
@@ -328,39 +327,36 @@ def health_artifacts():
 
 
 def cargo_layouts():
-    """An edit can add, change or remove build.target in any layout. Only a
-    build for another target alone cannot answer, unless the original did."""
-    musl = "x86_64-unknown-linux-musl/"
+    """An edit can add or change build.target. Only a build for another target
+    alone cannot answer."""
     no_libraries = hashlib.sha256(b"").hexdigest().encode()
-    for folder in ["debug/", "release-with-debug/", "debug/examples/", "release-with-debug/examples/",
-                   "a-profile-like-a-target/examples/"]:
-        for original in ["", TRIPLE, musl]:
-            program = dict(recipe=dict(rust, artifact=original + folder + "units"))
-            library = dict(recipe=dict(rust, artifact=original + folder + "libunits.rlib"), probe={"rust_function": "cost"})
-            for target in ["", TRIPLE, musl]:
-                found = target != musl or original == musl
-                with TemporaryDirectory() as directory:
-                    path = Path(directory, target + folder + "units")
-                    path.parent.mkdir(parents=True)
-                    path.write_bytes(b"program")
-                    for probe, answer in ({}, b"built"), (dict(probe="executable"), no_libraries + b"program"):
-                        expected = 0, answer if found else b"probe-unlinked", []
-                        assert without_artifact(dict(program, **probe), Path(directory)) == expected, "every layout"
-                    path.rename(path.with_name("other"))
-                    assert without_artifact(program, Path(directory)) == "missing", "a program with another name"
-                path = OUT + target + folder + "libunits.rlib"
-                code, marker, compiled = compile_job(library, messages=produced(path), accepts=lambda *_: False)
-                assert (code, marker) == (0, b"probe-unlinked"), "Cargo built this library"
-                assert (f"subject={path}" in compiled[0][0]) if found else not compiled, "a library in every layout"
-                other = produced(OUT + target + folder + "libother.rlib")
-                assert compile_job(library, messages=other) == (0, b"probe-unavailable", []), "a renamed library"
+    program, library = dict(rust, artifact="debug/units"), dict(recipe=rust, probe={"rust_function": "cost"})
+    for target, found in [("", True), (TRIPLE, True), ("x86_64-unknown-linux-musl/", False)]:
+        with TemporaryDirectory() as directory:
+            path = Path(directory, target, "debug/units")
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"program")
+            for probe, answer in ({}, b"built"), (dict(probe="executable"), no_libraries + b"program"):
+                expected = 0, answer if found else b"probe-unlinked", []
+                assert without_artifact(dict(recipe=program, **probe), Path(directory)) == expected, "every layout"
+            path.rename(path.with_name("other"))
+            assert without_artifact(dict(recipe=program), Path(directory)) == "missing", "a program with another name"
+        path = OUT + target + "debug/libunits.rlib"
+        code, marker, compiled = compile_job(library, messages=produced(path), accepts=lambda *_: False)
+        assert (code, marker) == (0, b"probe-unlinked"), "Cargo built this library"
+        assert [f"subject={path}" in args for args, _ in compiled[:1]] == [True] * found, "a library in every layout"
+        other = produced(OUT + target + "debug/libother.rlib")
+        assert compile_job(library, messages=other) == (0, b"probe-unavailable", []), "a renamed library"
+    # Another profile never counts, and the place of the recipe comes first.
     with TemporaryDirectory() as directory:
-        Path(directory, "release").mkdir()
-        Path(directory, "release/units").write_bytes(b"program")
-        build = dict(recipe=dict(rust, artifact="debug/units"))
+        for place in ["debug/units", TRIPLE + "debug/units", "release/units"]:
+            Path(directory, place).parent.mkdir(parents=True)
+            Path(directory, place).write_bytes(place.encode())
+        build = dict(recipe=program, probe="executable")
+        assert without_artifact(build, Path(directory))[1] == no_libraries + b"debug/units", "the recipe's own place first"
+        for place in ["debug/units", TRIPLE + "debug/units"]:
+            Path(directory, place).unlink()
         assert without_artifact(build, Path(directory)) == "missing", "another profile is not another target"
-        native = dict(recipe=dict(rust, artifact="units", argv=["/tools/bin/gcc"]))
-        assert without_artifact(native, Path(directory)) == "missing", "only Cargo has such folders"
 
 
 health_artifacts()
@@ -397,13 +393,6 @@ def probes():
         assert args[1:6] == ["--edition=2021", "--crate-name", "probe", "--extern", f"subject={found}"], "the host's library"
         assert args[6:16] == [*[arg for path in paths for arg in ("-L", path)], "-C", "linker=/usr/bin/cc"], "every reported folder"
         assert args[16:] == ["-o", "/tmp/probe", "-"], "keep the normal panic strategy first"
-
-    # The original has an explicit target, and the edit can remove it.
-    explicit = dict(build, recipe=dict(rust, artifact=TRIPLE + rust["artifact"]))
-    for found in (library, native):
-        result, compiled = job(produced(found), build=explicit)
-        assert result == unlinked and f"subject={found}" in compiled[0][0], "the library without a target"
-    assert job(produced(OUT + "debug/libother.rlib"), build=explicit) == (unavailable, []), "a renamed library"
 
     many = b"".join(produced(f"/tmp/out/{n}/x.rlib") for n in range(5000)) + produced(library)
     assert job(many)[1][0][0].count("-L") == 4096, "bounded compiler command"

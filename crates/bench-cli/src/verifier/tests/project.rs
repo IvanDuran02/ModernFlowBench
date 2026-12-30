@@ -167,18 +167,6 @@ fn open_project(
         recipe.argv.splice(3..4, ["--bin".into(), "units".into()]);
         recipe.artifact = "debug/units".into();
     }
-    // An example in a profile whose name looks like a target.
-    if tree.files().contains_key("examples/units.rs") {
-        let profile = "release-with-debug";
-        let options = ["--example", "units", "--profile", profile];
-        recipe.argv.splice(3..5, options.map(str::to_owned));
-        recipe.artifact = format!("{profile}/examples/units");
-    }
-    // Preparation needs the exact path, so an explicit target is part of it.
-    let config = tree.files().get(".cargo/config.toml");
-    if config.is_some_and(|file| file.bytes() == NATIVE.as_bytes()) {
-        recipe.artifact.insert_str(0, "x86_64-unknown-linux-gnu/");
-    }
     let proposal = Proposal::new(
         b"private inventory",
         tree.clone(),
@@ -1344,22 +1332,8 @@ fn an_edit_can_move_its_build_output_and_add_a_macro() {
 
 #[test]
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
-fn a_macro_in_the_original_without_an_explicit_target() {
-    grade_macros(None, NATIVE);
-}
-
-#[test]
-#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
-fn a_macro_in_the_original_with_an_explicit_target() {
-    grade_macros(Some(NATIVE), COMMENT);
-}
-
-const CONFIG: &str = ".cargo/config.toml";
-const COMMENT: &str = "# Cargo's own defaults\n";
-
-/// The original project has the macro. One solution has the other setting,
-/// and a trial can have any.
-fn grade_macros(original: Option<&str>, other: &str) {
+fn a_macro_in_the_original_with_and_without_an_explicit_target() {
+    const CONFIG: &str = ".cargo/config.toml";
     let mut f = units();
     let mut files = f.tree().unwrap().files().clone();
     with_macro(&mut files, ORIGINAL);
@@ -1367,9 +1341,6 @@ fn grade_macros(original: Option<&str>, other: &str) {
         if path.starts_with("derive_rate/") || [MANIFEST, "Cargo.lock", LIB].contains(&&**path) {
             f.0["project"][path] = json!(std::str::from_utf8(file.bytes()).unwrap());
         }
-    }
-    if let Some(config) = original {
-        f.0["project"][CONFIG] = json!(config);
     }
     let mut source = |body: &str| {
         with_macro(&mut files, body);
@@ -1385,7 +1356,7 @@ fn grade_macros(original: Option<&str>, other: &str) {
         let library = source(body);
         solutions[id] = json!({(LIB): text(std::str::from_utf8(library.bytes()).unwrap())});
         if id == "alternative" {
-            solutions[id][CONFIG] = text(other);
+            solutions[id][CONFIG] = text(NATIVE);
         }
     }
     let probe = Probe::RustFunction("cost".into());
@@ -1398,7 +1369,7 @@ fn grade_macros(original: Option<&str>, other: &str) {
         let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
         let mut wrong = vec![];
         let mut index = 0;
-        for config in [None, Some(NATIVE), Some(COMMENT)] {
+        for config in [None, Some(NATIVE)] {
             for (body, reason) in [
                 (REFERENCE, "verified"),
                 (INCOMPLETE, "requirement"),
@@ -1421,7 +1392,7 @@ fn grade_macros(original: Option<&str>, other: &str) {
                 index += 1;
             }
         }
-        assert!(wrong.is_empty(), "{original:?}: {wrong:?}");
+        assert!(wrong.is_empty(), "{wrong:?}");
     });
 }
 
@@ -1646,6 +1617,14 @@ fn a_program_without_its_libraries_is_no_answer_to_a_question() {
             vec![("src/main.rs", "fn main() { panic!() }".into())],
             answer(None),
         ),
+        (
+            "removed program",
+            vec![(
+                MANIFEST,
+                "[package]\nname='units'\nversion='0.1.0'\nedition='2021'\nautobins=false\n".into(),
+            )],
+            Observation::Broken,
+        ),
     ];
     seen_after(&program().tree().unwrap(), Probe::Executable, rows);
 }
@@ -1706,58 +1685,6 @@ fn a_program_finds_the_same_libraries_without_the_build_folder() {
         ),
     ];
     seen_after(&Tree::new(files).unwrap(), Probe::Executable, rows);
-}
-
-#[test]
-#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
-fn an_edit_can_remove_the_explicit_target_of_a_program() {
-    let mut f = program();
-    f.0["project"][".cargo/config.toml"] = json!(NATIVE);
-    let rows = vec![
-        ("unchanged target", vec![], answer(Some("70"))),
-        (
-            "removed target",
-            vec![(".cargo/config.toml", "# Cargo's own defaults\n".into())],
-            answer(Some("70")),
-        ),
-        (
-            "removed program",
-            vec![
-                (".cargo/config.toml", String::new()),
-                (
-                    MANIFEST,
-                    "[package]\nname='units'\nversion='0.1.0'\nedition='2021'\nautobins=false\n"
-                        .into(),
-                ),
-            ],
-            Observation::Broken,
-        ),
-    ];
-    seen_after(&f.tree().unwrap(), Probe::Executable, rows);
-}
-
-#[test]
-#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
-fn an_edit_can_change_the_explicit_target_in_a_named_profile() {
-    let manifest = "[package]\nname='units'\nversion='0.1.0'\nedition='2021'\n[profile.release-with-debug]\ninherits='release'\ndebug=true\n";
-    for original in [COMMENT, NATIVE] {
-        let mut f = program();
-        let main = f.0["project"].as_object_mut().unwrap();
-        let main = main.remove("src/main.rs").unwrap();
-        f.0["project"]["examples/units.rs"] = main;
-        f.0["project"][MANIFEST] = json!(manifest);
-        f.0["project"][CONFIG] = json!(original);
-        let rows = [
-            (COMMENT, "n * 7", "70"),
-            (NATIVE, "n * 7", "70"),
-            (NATIVE, "n * 8", "80"),
-        ];
-        let rows = rows.map(|(config, body, text)| {
-            let edit = vec![(CONFIG, config.to_owned()), (LIB, library(body))];
-            (body, edit, answer(Some(text)))
-        });
-        seen_after(&f.tree().unwrap(), Probe::Executable, rows.into());
-    }
 }
 
 /// Only names that Cargo reports itself. Nothing else about the build is told.

@@ -19,34 +19,24 @@ def finish(marker):
 
 
 def layouts(recipe):
-    """A build.target moves even a native Cargo artifact and its deps/
-    directory under the target's name. An edit can add, change or remove it.
-    The first folder of the recipe's path is a target or a profile, and any
-    name fits both. So try the path as it is, then without that folder."""
-    names = [recipe["artifact"]]
-    if names[0].count("/") > 1:
-        names.append(names[0].split("/", 1)[1])
-    return names, [place + name for name in names for place in ("", NATIVE)]
+    """An edit can add or change a build.target. It moves even a native
+    artifact of Cargo and its deps/ directory under the target's name."""
+    return [place + recipe["artifact"] for place in ("", NATIVE)]
 
 
 def artifact_path(recipe):
-    path = Path(OUT, recipe["artifact"])
-    if recipe["argv"][0] != "/tools/bin/cargo":
-        return path
-    names, places = layouts(recipe)
-    for place in places:
+    for place in layouts(recipe):
         if Path(OUT, place).exists():
             return Path(OUT, place)
-    if any(any(Path(OUT).glob("*/" + name)) for name in names):
+    if any(Path(OUT).glob("*/" + recipe["artifact"])):
         finish(b"probe-unlinked")
-    return path
+    return Path(OUT, recipe["artifact"])
 
 
 def build_library(recipe):
     """Ask Cargo where it put everything. Project code can print such lines
     too, but they only select paths inside this sandbox."""
     built, search = set(), {}
-    names, places = layouts(recipe)
     with subprocess.Popen([*recipe["argv"], "--message-format=json"],
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as cargo:
         while line := cargo.stdout.readline(1 << 20):
@@ -57,7 +47,7 @@ def build_library(recipe):
             except ValueError:
                 continue
             files = message.get("filenames", [])
-            built |= {file for file in files if file.startswith(OUT) and file.endswith(tuple("/" + name for name in names))}
+            built |= {file for file in files if file.startswith(OUT) and file.endswith("/" + recipe["artifact"])}
             for option in [f"dependency={Path(file).parent}" for file in files] + message.get("linked_paths", []):
                 if len(search) < 4096:
                     search[option] = None
@@ -66,7 +56,7 @@ def build_library(recipe):
     if not built:
         finish(b"probe-unavailable")
     # Cargo can also build for another target only.
-    library = next((OUT + place for place in places if OUT + place in built), None)
+    library = next((OUT + place for place in layouts(recipe) if OUT + place in built), None)
     if library is None:
         finish(b"probe-unlinked")
     return library, [arg for option in search for arg in ("-L", option)]

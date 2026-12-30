@@ -1,6 +1,6 @@
 //! Grading on a dedicated Linux host with the tools of an approved build.
 use crate::{
-    prepare::{Error, Installation, Result, Tools, linux},
+    prepare::{Error, Installation, Result, Tools, linux, rust},
     suite::Store,
     supervisor::{Capacity, Limits},
 };
@@ -40,34 +40,15 @@ pub fn review(
     if prepared.recipe.packages_digest.is_some() || prepared.recipe.services_digest.is_some() {
         return Err(Error::Unsupported("standalone builds only"));
     }
+    if !rust::proposed(&prepared.recipe) {
+        return Err(Error::Unsupported(
+            "only Rust libraries and programs with the recipe of bench prepare",
+        ));
+    }
     if (!matches!(probe, Probe::Executable) || regression.is_some())
-        && (prepared.recipe.argv[0] != "/tools/bin/cargo"
-            || !prepared.tools.contains_key("/tools/bin/rustc"))
+        && !prepared.tools.contains_key("/tools/bin/rustc")
     {
-        return Err(Error::Unsupported("prepared Cargo project required"));
-    }
-    let argv = &prepared.recipe.argv;
-    let cargo = argv[0] == "/tools/bin/cargo";
-    // An alias or another program could take the profile from the project, and
-    // the lookup of an edit's file starts at `/tmp/out`.
-    let builds = argv.get(1).is_some_and(|arg| arg == "build");
-    let mut pairs = argv.windows(2);
-    let placed = pairs.any(|pair| pair == ["--target-dir", "/tmp/out"]);
-    let outputs = argv.iter().filter(|arg| arg.starts_with("--target-dir"));
-    if cargo && !(builds && placed && outputs.count() == 1) {
-        return Err(Error::Unsupported(
-            "a Cargo recipe needs `cargo build` with `--target-dir /tmp/out` exactly once",
-        ));
-    }
-    // An edit can remove an explicit target, so the verifier also looks without
-    // the first folder. Where that is the profile, `examples/examples/tool`
-    // would lead to `examples/tool`, another program of the same build.
-    let folders: Vec<_> = prepared.recipe.artifact.splitn(3, '/').collect();
-    let repeated = matches!(folders[..], [first, second, _] if first == second);
-    if repeated && cargo {
-        return Err(Error::Unsupported(
-            "the Cargo profile has the name of a folder in its own output, such as `examples`",
-        ));
+        return Err(Error::Unsupported("a preparation without rustc"));
     }
     let script = digest(&json!([
         linux::identity(),

@@ -20,6 +20,7 @@ mod store;
 pub mod suite;
 pub mod trial;
 pub mod verifier;
+pub mod workflow;
 
 use modernflowbench_core::{
     Outcome,

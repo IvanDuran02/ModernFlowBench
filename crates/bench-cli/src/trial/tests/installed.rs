@@ -907,6 +907,7 @@ pub(super) fn start<'p>(
         plan,
         setup().stamp,
         (&agent.relay(), Some(agent)),
+        Installation::default(),
         limits,
     )
     .unwrap()
@@ -960,6 +961,7 @@ fn installed_program_is_never_a_trial_copy() {
             &fake.dir(),
             &plan,
             Some(inspect(cap).unwrap()),
+            Installation::default(),
         )
     };
     assert_eq!(open(Some(42)).err(), Some(Error::Version));

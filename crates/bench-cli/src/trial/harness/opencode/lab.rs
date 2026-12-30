@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     broker::tests::Scratch,
     trial::{
-        End, Limits, Runner, Systemd, Trial,
+        End, Installation, Limits, Runner, Systemd, Trial,
         tests::{Account, demand, setup},
     },
 };
@@ -89,9 +89,8 @@ fn run_with(
     let program = program(plan);
     let relay = change(std::str::from_utf8(&program.relay()).unwrap());
     let worker = (relay.as_bytes(), Some(program));
-    let mut runner =
-        Runner::create_worker(Box::new(Systemd), &dir, plan, setup().stamp, worker, limits)
-            .unwrap();
+    let (host, stamp, none) = (Box::new(Systemd), setup().stamp, Installation::default());
+    let mut runner = Runner::create_worker(host, &dir, plan, stamp, worker, none, limits).unwrap();
     let turn = runner.turn().unwrap().unwrap();
     let mut seen = Vec::new();
     let mut provider = |input: &str| {

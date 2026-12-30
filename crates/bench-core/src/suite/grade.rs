@@ -50,8 +50,13 @@ impl Locked {
     /// files no individual arm necessarily saw. Never send these to a worker.
     #[must_use]
     pub fn verifier_inputs(&self) -> Option<(&super::Tree, &Value)> {
-        let env = &self.draft().suite.env;
-        env.verifier.as_ref().map(|pin| (&env.tree, pin))
+        self.draft().suite.verifier_inputs()
+    }
+
+    /// The prepared environment of the suite. See [`Suite::preparation`].
+    #[must_use]
+    pub fn preparation(&self) -> Option<&super::prepared::Preparation> {
+        self.draft().suite.preparation()
     }
 
     /// Require a decidable suite before a new dispatch. Older runs can
@@ -455,7 +460,10 @@ fn derive(
     // Rechecks may use a different verifier for exploratory regrades.
     // Every original must use the one approved with the plan.
     let frozen = &plan.draft().suite.env;
-    let general = pin.filter(|p| p["format"] == "verifier-2");
+    let general = match pin {
+        Some(pin) if super::verification::inline(pin)? => Some(pin),
+        _ => None,
+    };
     if general != checked.env.verifier.as_ref()
         || (original.is_none() && frozen.verifier.is_some() && frozen.verifier.as_ref() != general)
     {

@@ -51,8 +51,8 @@ no project paths or worker output and sends nothing to a provider.
 
 ## Stage storage
 
-The stage store is a library. The existing `discover` command and its 1.0
-inventory stay unchanged. Older inventories have no saved path. Looking one
+`discover` saves a private record next to its unchanged 1.0 inventory. Older
+inventories have no saved path. Looking one
 up returns `Unknown`, even when another inventory is available. Discover the
 original project again to make a new binding. There is no automatic migration.
 
@@ -61,8 +61,8 @@ original project again to make a new binding. There is no automatic migration.
 Discovery needs the absolute project path to check the scope again. The
 inventory contains only a hash of that path. Keep the path in a separate
 private file so preparation can return to the same project from any working
-directory. The controller calls `stages::save_inventory` with the values from
-one discovery, then `stages::inventory` with the requested ID. Both check the
+directory. `discover` calls `stages::save_inventory` with its own values and
+`prepare` calls `stages::inventory` with the requested ID. Both check the
 exact manifest bytes. Preparation still has to verify the scope, snapshot
 and referenced files. A lookup grants no permission to build or send data.
 
@@ -98,19 +98,81 @@ See the [schema](../crates/bench-cli/src/stages/schema.json) and
 [independent check](../scripts/check-stages.py) uses a synthetic manifest
 fragment to test the byte calculation. It does not build a project.
 
+## Prepare a discovered project
+
+```sh
+bench discover --repo DIR --working-tree
+bench prepare --inventory inventory_0123456789abcdef0123456789abcdef
+```
+
+`discover` keeps the project's path in the private record above and prints the
+second command with its ID. `prepare` reads the same source again, shows what
+it would run and asks one question. After a yes it builds twice in the offline
+sandbox. If both results are equal, it saves an
+[environment](#prepared-environment-record) and prints its ID. The command
+needs the [sandbox tools](trials.md#requirements), the systemd user session
+and private state on a local disk.
+
+| Option | Meaning |
+| --- | --- |
+| `--entry FILE` | `Cargo.toml` or `app.py` inside the project, if there are several. |
+| `--target KIND:NAME` | `lib:NAME` or `bin:NAME` of that crate, if there are several. Also names the program to build without a library that is not supported. |
+| `--toolchain DIR` | Installed Rust toolchain outside the project, if there are several. |
+| `--memory-mib N` | Memory of each build, 64 to 65,536, default 512. Half of it can hold new files. |
+| `--timeout-seconds N` | Time of each build, 1 to 3,600, default 30. |
+
+The screen shows the project folder and commit, how much was left out, build
+scripts and Cargo settings that also take part, the tools, the exact command
+and its folder, the service settings of an API and the limits. It also says
+if the toolchain lacks `cargo clippy` or `cargo fmt`, because agents get no
+others later. All open choices are listed at once with what was found. Without
+a terminal the result names only the reasons, because the details contain
+private paths.
+
+A yes counts for the same source, entry, target, tools and limits. A repeat
+builds again, but asks nothing and also works without a terminal. A new
+discovery asks again, even for the same files, because it is a new record.
+
+| Code | Reason | What happened |
+| --- | --- | --- |
+| 0 | `ok` | The environment is saved. |
+| 2 | `approval_required` | Nobody could answer, or the answer was no. Nothing ran. |
+| 2 | `config` | A choice is open, the project changed or it does not build. |
+| 2 | `usage`, `busy`, `invalid_artifact`, `missing_dependency`, `unsupported` | The message names the next step. |
+| 3 | `incomplete` | Too little free memory, disk space or processes. Nothing ran. A yes is kept. |
+| 4 | `internal` | Private state is damaged or cannot be written. |
+
+One command builds at a time. The folder `work` in private state holds build
+copies only and can be deleted while nothing runs. Ctrl+C saves nothing. A
+build that already runs ends at its own time limit. 1 GiB of memory, 2 GiB of
+disk space, 256 processes and 10,000 files stay free for everything else.
+
+Projects with registry packages are refused for now. A Python API can be
+prepared, but this version cannot freeze tasks for one, and the result says
+so. JSON output follows the
+[result schema 2.0](../crates/bench-cli/src/commands/prepare-result.schema.json)
+([example](../crates/bench-cli/src/commands/prepare-result.example.json)).
+`open` lists the reasons of open choices. `discover` keeps its 1.0 result.
+[`check-prepare-command.py`](../scripts/check-prepare-command.py) types the
+answers in a real terminal. Without Bubblewrap it checks only the refusals.
+With `--lab` it also says yes and builds a synthetic API and a Rust library.
+
 ## Permissions
 
 Nothing in this document gives permission to run something, apart from a
 [grant](../crates/bench-cli/src/permission/mod.rs). It is written after a
 person has answered a question in a terminal with `y` or `yes`. End of input
 and any other answer are a no. Keys pressed before a question was visible, or
-left over from the answer to an earlier one, never count. There is no option
-that answers for the user. Names from the project cannot imitate the screen:
-control, direction and invisible characters appear as `\u{…}`, and a line that
-is too long goes on below after `>`.
+left over from the answer to an earlier one, never count. The question
+therefore follows its screen only after a second without any key, whether or
+not it was Enter. Keys do not appear in that time, and Ctrl+C works. If they do
+not stop within five seconds, the answer is no. If another program ends the
+command in that time, `stty sane` repairs the terminal. There is no option that
+answers for the user.
 
-This is the library behind the coming `prepare` command. No command asks a
-question or writes a grant or an environment record yet.
+Names from the project cannot imitate the screen. Control, direction and
+invisible characters appear as `\u{…}`, and a line that is too long goes on
+below after `>`.
 
 1. The command reads its inputs, shows them and asks. It holds no lock while
    it waits.

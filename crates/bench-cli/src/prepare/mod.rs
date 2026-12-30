@@ -9,6 +9,7 @@ pub mod rust;
 mod tools;
 
 use crate::{
+    preflight::Snapshot,
     suite::Store,
     supervisor::{self, Capacity},
 };
@@ -16,7 +17,7 @@ pub use cache::{Budget, Cache, Usage};
 pub use modernflowbench_core::suite::prepared::{Limits, Recipe};
 use modernflowbench_core::suite::{
     Refusal, Sha, Start, Tree,
-    prepared::{LIMITS, Record},
+    prepared::{LIMITS, Preparation, Record},
 };
 pub use packages::{Fetch, Package};
 use sha2::{Digest, Sha256};
@@ -188,7 +189,7 @@ impl Proposal {
         )
     }
 
-    fn build_with(
+    pub(crate) fn build_with(
         self,
         confirmed: &str,
         store: &Store,
@@ -272,5 +273,27 @@ impl Prepared {
     }
 }
 
+/// What a suite keeps of an approved build and the discovery behind it. The
+/// stored parts are enough, so this also works after a restart. The service is
+/// read against the project again. The suite compares everything else itself.
+pub fn preparation(
+    record: Record,
+    service: Option<serde_json::Value>,
+    packages: Tree,
+    project: &Snapshot,
+) -> Result<Preparation> {
+    if let (Some(document), Some(pin)) = (&service, &record.recipe.services_digest) {
+        python::Service::read(document, &project.tree, pin)?;
+    }
+    Ok(Preparation {
+        record,
+        manifest: project.manifest.as_slice().into(),
+        inventory: project.inventory.as_slice().into(),
+        exclusions: project.exclusions.as_slice().into(),
+        service,
+        packages,
+    })
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

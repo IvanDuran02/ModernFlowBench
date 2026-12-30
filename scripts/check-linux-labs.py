@@ -60,11 +60,11 @@ assert "permissions" not in job and "continue-on-error" not in job, "use workflo
 probe, checkout, labs = job["steps"]
 assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"]), "pin checkout"
 assert checkout["with"]["persist-credentials"] == "false", "remove checkout credentials"
-assert labs["run"] == "bash scripts/lab/linux.sh", "run the Linux labs"
+assert labs["run"].splitlines()[-1] == 'PATH="$PWD/.venv/bin:$PATH" bash scripts/lab/linux.sh', "run the Linux labs"
 assert "if" not in labs and "continue-on-error" not in labs, "propagate lab failures"
 assert 'test "$(/usr/bin/gcc -dumpversion)" -ge 15' in probe["run"], "require GCC 15 or newer"
 
-# Simulate Cargo so ordinary CI never starts the opt-in labs.
+# Simulate Cargo and Python so ordinary CI never starts the opt-in labs.
 with tempfile.TemporaryDirectory() as directory:
     cargo = Path(directory, "cargo")
     cargo.write_text("""#!/bin/sh
@@ -78,14 +78,20 @@ echo "test result: ok. $count passed; 0 failed"
 exit "$status"
 """)
     cargo.chmod(0o700)
-    for count, status in [("1", "0"), ("0", "0"), ("1", "1")]:
+    python = Path(directory, "python3")
+    python.write_text('#!/bin/sh\necho "python3 $@" >> "$CALLS"\nexit "$PYTHON"\n')
+    python.chmod(0o700)
+    for count, status, prepare in [("1", "0", "0"), ("0", "0", "0"), ("1", "1", "0"), ("1", "0", "1")]:
         calls = Path(directory, "calls")
         calls.write_text("")
         result = subprocess.run(["bash", "scripts/lab/linux.sh"], cwd=ROOT, capture_output=True,
                                 env={"PATH": directory + ":/usr/bin", "TMPDIR": directory, "CALLS": str(calls),
-                                     "COUNT": count, "STATUS": status}, timeout=15)
-        assert (result.returncode == 0) == (count == "1" and status == "0"), "empty or failed labs must fail"
-        commands = calls.read_text().splitlines()
+                                     "COUNT": count, "STATUS": status, "PYTHON": prepare}, timeout=15)
+        passed = (count, status, prepare) == ("1", "0", "0")
+        assert (result.returncode == 0) == passed, "empty or failed labs must fail"
+        *commands, build, terminal = calls.read_text().splitlines()
+        assert build == "build --locked --release -p modernflowbench --bin bench", "build the command for its lab"
+        assert terminal == "python3 -I scripts/check-prepare-command.py --lab target/release/bench", "ask in a terminal"
         required = {"--ignored", "--locked", "--release", "--test-threads=1"}
         assert all(required.issubset(cmd.split()) for cmd in commands), "run locked release labs one at a time"
         assert [cmd.split("--test-threads=1 ")[1] for cmd in commands] == LABS, "run exactly the documented labs"

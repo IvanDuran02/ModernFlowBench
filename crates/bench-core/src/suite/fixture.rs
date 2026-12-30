@@ -4,8 +4,11 @@ pub use super::plan::{legacy_plan, totals_plan};
 pub use super::run::legacy_trial;
 use super::{
     Cases, Config, Draft, Driver, Environment, File, Id, Locked, Observation, Proof, Query, Report,
-    Request, Result, Run, Setup, Suite, Tree, Trial, hash,
+    Request, Result, Run, Setup, Stamp, Suite, Tree, Trial, context, hash,
+    inventory::digest,
+    prepared::{LIMITS, Preparation, Recipe, Record, Tool},
     tree::{Content, Patch},
+    verification::{Probe, Verification},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -70,10 +73,14 @@ impl Fixture {
         }
         (records.into(), blobs)
     }
-    pub fn environment(&self, driver: &mut dyn Driver) -> Result<Environment> {
+    #[must_use]
+    pub fn stamp(&self) -> Stamp {
         let stamp = json!({"namespace":self.0["namespace"],"created_ms":self.0["created_ms"]});
+        serde_json::from_value(stamp).expect("stamp")
+    }
+    pub fn environment(&self, driver: &mut dyn Driver) -> Result<Environment> {
         Environment::synthetic(
-            serde_json::from_value(stamp).expect("stamp"),
+            self.stamp(),
             self.tree()?,
             self.get::<Vec<Id>>("stack").into_iter().collect(),
             self.get("recipe"),
@@ -142,6 +149,190 @@ impl Fixture {
             fixture.component(id)["material"] = json!(false);
         }
         fixture
+    }
+}
+
+/// The same project as discovery and preparation leave it. Tests change the
+/// parts and expect a refusal before the driver builds anything.
+#[derive(Clone)]
+pub struct Prepared {
+    pub fixture: Fixture,
+    pub parts: Preparation,
+    /// A verifier document for exactly these parts.
+    pub pin: Value,
+}
+
+/// Two synthetic archives, which nothing unpacks.
+#[must_use]
+pub fn archives() -> BTreeMap<String, File> {
+    ["rate-1.0.0", "zone-0.2.1"]
+        .map(|name| (format!("{name}.crate"), File::new(false, name.as_bytes())))
+        .into()
+}
+
+/// A generated Cargo.lock that lists exactly these archives.
+#[must_use]
+pub fn cargo_lock(archives: &BTreeMap<String, File>) -> String {
+    let row = |(path, file): (&String, &File)| {
+        let name = path.strip_suffix(".crate").expect("archive");
+        let (name, version) = name.rsplit_once('-').expect("version");
+        let source = "registry+https://github.com/rust-lang/crates.io-index";
+        let sum = file.digest();
+        format!(
+            "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = \"{source}\"\nchecksum = \"{sum}\"\n"
+        )
+    };
+    "version = 4\n".to_owned() + &archives.iter().map(row).collect::<String>()
+}
+
+impl Prepared {
+    /// A Git commit whose build needs both archives.
+    #[must_use]
+    pub fn load() -> Self {
+        let mut fixture = Fixture::load();
+        fixture.0["project"]["Cargo.lock"] = json!(cargo_lock(&archives()));
+        let origin = json!({"vcs":"git","source":"commit","history":"full"});
+        Self::of(fixture, &origin, archives(), None)
+    }
+
+    /// Every document that belongs to this project, these archives and this
+    /// service. `origin` supplies the inventory's `vcs`, `source` and `history`.
+    #[must_use]
+    pub fn of(
+        fixture: Fixture,
+        origin: &Value,
+        archives: BTreeMap<String, File>,
+        service: Option<Value>,
+    ) -> Self {
+        let tree = fixture.tree().expect("project");
+        let packages = Tree::new(archives).expect("archives");
+        let sha = |text: &str| text.to_owned().try_into().expect("sha256");
+        let paths = tree.files().keys();
+        let paths = paths.filter(|path| context::classify(path).is_some());
+        let paths: std::collections::BTreeSet<_> =
+            paths.map(|path| hash(path.as_bytes())).collect();
+        let exclusions = json!([hash(b"target")]).to_string();
+        let inventory = json!({"schema_version":"1.0","kind":"inventory",
+            "inventory_id":format!("inventory_{}", "e".repeat(32)),"stack":fixture.0["stack"],
+            "vcs":origin["vcs"],"source":origin["source"],"history":origin["history"],
+            "snapshot_digest":tree.digest(),"exclusions_digest":hash(exclusions.as_bytes()),
+            "context_index_digest":digest(&json!(paths))});
+        let mut blobs = [
+            tree.digest().to_owned(),
+            hash(exclusions.as_bytes()),
+            digest(&json!(paths)),
+            hash(b"discovery"),
+        ];
+        blobs.sort();
+        let manifest = json!({"schema_version":"1.0","kind":"manifest","producer":"preflight_3",
+            "created_ms":2,"artifact_kind":"inventory","artifact_digest":digest(&inventory),
+            "inputs":[],"blobs":blobs})
+        .to_string();
+        let lock = tree.files().contains_key("Cargo.lock");
+        let recipe = Recipe {
+            root: String::new(),
+            argv: ["/tools/bin/cargo", "build", "--frozen"]
+                .map(String::from)
+                .into(),
+            artifact: "debug/parcel".into(),
+            packages_digest: (!packages.files().is_empty()).then(|| sha(packages.digest())),
+            services_digest: service.as_ref().map(|service| sha(&digest(service))),
+        };
+        let tool = Tool {
+            sha256: sha(&hash(b"tool")),
+            bytes: 4,
+            executable: true,
+        };
+        let record = Record::new(
+            sha(&hash(manifest.as_bytes())),
+            &tree,
+            &lock
+                .then(|| "Cargo.lock".to_owned())
+                .into_iter()
+                .collect::<Vec<_>>(),
+            recipe,
+            ["cargo", "rustdoc"]
+                .map(|name| (format!("/tools/bin/{name}"), tool.clone()))
+                .into(),
+            sha(&hash(b"preparation")),
+        )
+        .expect("record");
+        let mut prepared = Self {
+            fixture,
+            pin: Value::Null,
+            parts: Preparation {
+                record,
+                manifest: manifest.as_bytes().into(),
+                inventory: inventory.to_string().as_bytes().into(),
+                exclusions: exclusions.as_bytes().into(),
+                service,
+                packages,
+            },
+        };
+        prepared.pin = prepared.verifier(2);
+        prepared
+    }
+
+    /// A verifier for these parts that waits this long for each answer.
+    #[must_use]
+    pub fn verifier(&self, seconds: u64) -> Value {
+        let record = &self.parts.record;
+        let pin = Verification::new(
+            record.digest().try_into().expect("sha256"),
+            record.snapshot_digest.clone(),
+            hash(b"verifier").try_into().expect("sha256"),
+            LIMITS,
+            seconds,
+            Probe::Executable,
+            None,
+        );
+        json!(pin.expect("verifier"))
+    }
+
+    pub fn environment(&self, driver: &mut dyn Driver) -> Result<Environment> {
+        let parts = self.parts.clone();
+        Environment::prepared(self.fixture.stamp(), self.fixture.tree()?, parts, driver)
+    }
+    pub fn suite(&self) -> Result<Suite> {
+        let mut driver = Offers::new(self.pin.clone());
+        let (manifest, blobs) = self.fixture.manifest();
+        self.environment(&mut driver)?
+            .import(manifest.to_string().as_bytes(), |id| blobs.get(id).cloned())?
+            .validate(&mut driver, SEED)?
+            .freeze()
+    }
+    pub fn propose(&self, request: Request) -> Result<Draft> {
+        let components = self.fixture.0["components"].to_string();
+        let mut driver = Offers::new(self.pin.clone());
+        self.suite()?
+            .propose(components.as_bytes(), request, &mut driver)
+    }
+}
+
+/// The in-process driver behind a verifier document of the caller.
+pub struct Offers {
+    pub pin: Value,
+    /// How often it built something.
+    pub builds: usize,
+}
+
+impl Offers {
+    #[must_use]
+    pub fn new(pin: Value) -> Self {
+        Self { pin, builds: 0 }
+    }
+}
+
+impl Driver for Offers {
+    fn identity(&self) -> String {
+        digest(&self.pin)
+    }
+    fn verifier(&self) -> Option<Value> {
+        Some(self.pin.clone())
+    }
+    fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+        self.builds += 1;
+        Parcel.observe(tree, queries, seed)
     }
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use crate::suite::{
     File, Proof, Query, Report, Tree,
-    fixture::{Fixture, Parcel, locked, request, setup},
+    fixture::{Fixture, Offers, Parcel, locked, request, setup},
 };
 use std::cell::Cell;
 
@@ -931,6 +931,35 @@ mod project {
         ));
         driver.pin.snapshot_digest = "0".repeat(64).try_into().unwrap();
         assert!(matches!(f.environment(&mut driver), Err(Refusal::Mismatch)));
+    }
+
+    #[test]
+    fn a_verifier_of_an_unknown_version_cannot_freeze_a_suite() {
+        let (_, script) = case();
+        let f = Fixture::load();
+        let mut pin = json!(script.pin);
+        let longest = "v".repeat(64);
+        for name in ["verifier-3", "verifier-20", "o", &longest] {
+            pin["format"] = json!(name);
+            assert_eq!(
+                f.environment(&mut Offers::new(pin.clone())).err(),
+                Some(Refusal::Verifier(name.into())),
+            );
+        }
+        // Without a readable name there is nothing to repeat.
+        for name in [
+            json!(null),
+            json!(3),
+            json!(""),
+            json!("v".repeat(65)),
+            json!("a\nb"),
+        ] {
+            pin["format"] = name;
+            assert_eq!(
+                f.environment(&mut Offers::new(pin.clone())).err(),
+                Some(Refusal::Format("verifier")),
+            );
+        }
     }
 
     #[test]

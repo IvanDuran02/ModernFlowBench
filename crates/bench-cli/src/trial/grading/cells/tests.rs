@@ -1,7 +1,11 @@
 use super::*;
 use crate::trial::{
     Error, Runner,
-    tests::{Fake, never},
+    tests::{
+        Fake,
+        computer::{computer, older},
+        never,
+    },
 };
 use modernflowbench_core::suite::{
     Driver,
@@ -95,7 +99,14 @@ fn study(example: Example) -> Locked {
 // calculation. No sandbox, broker, worker file or verifier installation.
 fn record(dir: &Path, plan: &Locked, count: usize, example: Example) {
     let run = Run::new(plan, setup()).unwrap();
-    let _lock = journal::install(dir, run.digest(), run.objects(), None).unwrap();
+    let _lock = journal::install(
+        dir,
+        run.digest(),
+        run.objects(),
+        None,
+        &computer("one", 1, 1),
+    )
+    .unwrap();
     let mut db = journal::open(dir).unwrap();
     for (i, place) in plan.schedule().iter().take(count).enumerate() {
         let arm = place.arm_id.as_str();
@@ -601,12 +612,88 @@ fn report_gate_and_task_weights() {
 }
 
 #[test]
+fn a_saved_report_outlives_the_tools_of_its_suite() {
+    use crate::{
+        prepare::tests::installation,
+        trial::tests::{installed::executable, prepared::start},
+    };
+    use modernflowbench_core::suite::{
+        Profile,
+        fixture::{Offers, Prepared},
+    };
+
+    let origin = json!({"vcs":"git","source":"commit","history":"full"});
+    let prepared = Prepared::of(Fixture::load(), &origin, Default::default(), None);
+    let mut settings = request();
+    settings.config.profiles = vec![Profile::Ordinary, Profile::Current];
+    let draft = prepared.propose(settings).unwrap();
+    let id = draft.digest().to_owned();
+    let state = Scratch::new();
+    let mut suites = crate::suite::Store::create(&state.0.join("suites")).unwrap();
+    suites.save_plan(&draft.lock(&id).unwrap()).unwrap();
+
+    let plan = suites.plan(&id).unwrap();
+    let host = Fake::new(|worker, _| worker.answer());
+    let tool = state.0.join("cargo");
+    executable(&tool, b"tool");
+    let places = ["/tools/bin/cargo", "/tools/bin/rustdoc"];
+    let tools = installation(places.map(|place| (place, tool.clone())));
+    let mut runner = start(&host, &plan, tools).unwrap();
+    let dir = runner.dir.clone();
+    let turn = runner.turn().unwrap().unwrap();
+    runner.run(turn, None, &never()).unwrap();
+    drop(runner);
+    fs::remove_file(tool).unwrap();
+    let store = Grades::open(&dir, &plan).unwrap();
+    let mut driver = Offers::new(prepared.pin.clone());
+    let receipt = &store.receipts().unwrap()[0];
+    let mut checked = store.check(setup().stamp, &mut driver).unwrap();
+    let grade = checked.grade(receipt).unwrap().unwrap();
+    drop(checked);
+    let text = |store: &Grades<'_>| {
+        let report = Report::read(store, None, None).unwrap();
+        serde_json::to_value(report).unwrap()
+    };
+    let before = text(&store);
+    assert_eq!(before.to_string().matches("\"attempts\":[{").count(), 1);
+    drop(store);
+    drop(plan);
+
+    // A pinned tool changed, so preparing again gives another record. That
+    // verifier cannot regrade, but nothing saved needs the old tool.
+    let mut updated = prepared;
+    let tools = &mut updated.parts.record.tools;
+    tools.get_mut("/tools/bin/cargo").unwrap().bytes += 1;
+    let mut driver = Offers::new(updated.verifier(2));
+    let plan = suites.plan(&id).unwrap();
+    let store = Grades::open(&dir, &plan).unwrap();
+    let refused = store.check(setup().stamp, &mut driver).err();
+    assert!(
+        matches!(&refused, Some(Error::Refused(Refusal::Prepared(why))) if why.contains("tool update")),
+        "{refused:?}"
+    );
+    assert_eq!(driver.builds, 0);
+    assert_eq!(
+        store.reopen(grade.digest()).unwrap().record(),
+        grade.record()
+    );
+    assert_eq!(text(&store), before);
+}
+
+#[test]
 fn a_pending_attempt_needs_recovery() {
     let dir = Scratch::new();
     let plan = locked();
     let run = Run::new(&plan, setup()).unwrap();
     {
-        let _lock = journal::install(&dir.0, run.digest(), run.objects(), None).unwrap();
+        let _lock = journal::install(
+            &dir.0,
+            run.digest(),
+            run.objects(),
+            None,
+            &computer("one", 1, 1),
+        )
+        .unwrap();
         let db = journal::open(&dir.0).unwrap();
         let id = "1".repeat(32);
         journal::lease(&db, &id, 0, "test").unwrap();
@@ -627,10 +714,16 @@ fn older_journals_keep_pause_warnings_on_both_summaries() {
     let plan = legacy_plan();
     let run = Run::new(&plan, setup()).unwrap();
     {
-        let _lock = journal::install(&dir.0, run.digest(), run.objects(), None).unwrap();
+        let _lock = journal::install(
+            &dir.0,
+            run.digest(),
+            run.objects(),
+            None,
+            &computer("one", 1, 1),
+        )
+        .unwrap();
         let mut db = journal::open(&dir.0).unwrap();
-        db.execute_batch("DROP TABLE activity; PRAGMA user_version=1;")
-            .unwrap();
+        older(&db, 1);
         for cell in 0..plan.schedule().len() {
             let report = TrialReport {
                 cell,

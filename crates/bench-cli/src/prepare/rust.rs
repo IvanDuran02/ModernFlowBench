@@ -1,7 +1,7 @@
 //! Rust defaults. Resolve a trusted installed toolchain explicitly, never
 //! rustup proxies, project configuration or the caller's PATH.
 pub(super) mod lock;
-use super::{Error, Installation, Recipe, Result};
+use super::{Error, Installation, Recipe, Record, Result};
 pub(super) use lock::packages;
 use std::{
     fs,
@@ -11,6 +11,21 @@ use std::{
 
 pub(super) const TARGET: &str = "lib/rustlib/x86_64-unknown-linux-gnu";
 const PLUGIN: &str = "liblto_plugin.so";
+/// Commands that many projects ask for, although some toolchains lack them.
+/// Each needs both of its programs.
+const OPTIONAL: [(&str, [&str; 2]); 2] = [
+    ("cargo clippy", ["cargo-clippy", "clippy-driver"]),
+    ("cargo fmt", ["cargo-fmt", "rustfmt"]),
+];
+
+/// The usual Cargo commands that no agent can use on this project.
+#[must_use]
+pub fn unavailable(record: &Record) -> Vec<&'static str> {
+    let has = |name: &str| record.tools.contains_key(&format!("/tools/bin/{name}"));
+    let missing = OPTIONAL.iter().filter(|(_, pair)| !has(pair[0]));
+    let missing = missing.map(|(command, _)| *command);
+    missing.filter(|_| has("cargo")).collect()
+}
 
 /// Resolve the installed tools and fill in an editable recipe together.
 /// The trusted controller supplies the absolute sysroot outside the checkout.
@@ -56,8 +71,14 @@ pub(super) fn with_support(
         return Err(Error::Tool("Rust sysroot".into()));
     }
     let mut tools = Installation::system()?;
-    for name in ["bin/cargo", "bin/rustc"] {
-        tools.0.insert(format!("/tools/{name}"), root.join(name));
+    let bin = |name: &str| (format!("/tools/bin/{name}"), root.join("bin").join(name));
+    // `cargo test` runs the examples in comments with rustdoc.
+    tools.0.extend(["cargo", "rustc", "rustdoc"].map(bin));
+    for (_, pair) in OPTIONAL {
+        let pair = pair.map(bin);
+        if pair.iter().all(|(_, path)| path.is_file()) {
+            tools.0.extend(pair);
+        }
     }
     for dir in [
         "lib",

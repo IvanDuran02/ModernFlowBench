@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive every object behind the example suite, four example plans and two runs without the Rust code."""
+"""Derive every object behind the example suite, five example plans and two runs without the Rust code."""
 import hashlib
 import json
 import re
@@ -117,12 +117,57 @@ class Objects(dict):
         return seen
 
 
-def derive(fixture, request):
+def prepare(project, stack):
+    """What discovery and preparation leave behind for a project with two archives,
+    and a verifier for exactly that. `project` receives the Cargo.lock."""
+    archives = {f"{name}.crate": name for name in ("rate-1.0.0", "zone-0.2.1")}
+    lock = "version = 4\n"
+    for name, version in (("rate", "1.0.0"), ("zone", "0.2.1")):
+        lock += (f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
+                 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                 f'checksum = "{sha(archives[f"{name}-{version}.crate"])}"\n')
+    project["Cargo.lock"] = lock
+    exclusions = encode([sha("target")])
+    inventory = dict(
+        schema_version="1.0", kind="inventory", inventory_id="inventory_" + "e" * 32, stack=stack, vcs="git",
+        source="commit", history="full", snapshot_digest=digest(tree(project)), exclusions_digest=sha(exclusions),
+        context_index_digest=digest(sorted(map(sha, fixture["expected"]["context"]))))
+    blobs = sorted([sha("discovery"), *(inventory[f"{part}_digest"] for part in ("snapshot", "exclusions", "context_index"))])
+    manifest = dict(schema_version="1.0", kind="manifest", producer="preflight_3", created_ms=2,
+                    artifact_kind="inventory", artifact_digest=digest(inventory), inputs=[], blobs=blobs)
+    limits = dict(memory_bytes=512 << 20, scratch_bytes=256 << 20, tasks=48, cpu_percent=100, timeout_seconds=30)
+    record = dict(
+        format="prepared-environment-1", platform="linux-x86_64", unpinned=["/usr"], limits=limits,
+        manifest_digest=digest(manifest), snapshot_digest=digest(tree(project)), driver_digest=sha("preparation"),
+        lockfiles={"Cargo.lock": sha(lock)}, tools={f"/tools/bin/{name}": dict(sha256=sha("tool"), bytes=4, executable=True) for name in ("cargo", "rustdoc")},
+        recipe=dict(root="", argv=["/tools/bin/cargo", "build", "--frozen"], artifact="debug/parcel",
+                    packages_digest=digest(tree(archives)), services_digest=None))
+    verifier = dict(format="verifier-2", isolation="bubblewrap", prepared_digest=digest(record),
+                    snapshot_digest=digest(tree(project)), script_digest=sha("verifier"), limits=limits,
+                    question_timeout_seconds=2, probe="executable", regression=None)
+    return dict(record=record, manifest=manifest, inventory=inventory, exclusions=exclusions, archives=archives,
+                verifier=verifier)
+
+
+def derive(fixture, request, prepared=None):
     """All objects, the plan digest and what a person has to review. The expected
     decisions were written by hand and are checked against the answers here."""
     objects, expected, project = Objects(), fixture["expected"], fixture["project"]
     stamp = {field: fixture[field] for field in ("namespace", "created_ms")}
     ms, driver, seed, calls = stamp["created_ms"], sha("parcel-in-process-1"), 7, []
+    # A synthetic project names itself so. A prepared one names where it came
+    # from, its exact limits and a sandbox that can read the /usr of the host.
+    origin, settings = dict(vcs="plain", source="fixture", history="none"), fixture["recipe"]
+    resource, isolation, inline = "synthetic", "synthetic", {}
+    if prepared:
+        driver, settings = digest(prepared["verifier"]), {}
+        origin = {field: prepared["inventory"][field] for field in origin}
+        resource, isolation = "other", "restricted"
+        inline = dict(verifier=prepared["verifier"], prepared=dict(
+            record_digest=digest(prepared["record"]),
+            packages={path: dict(exec=False, digest=objects.text(text)) for path, text in prepared["archives"].items()}))
+        for part in ("manifest", "inventory"):
+            objects.keep(prepared[part])
 
     def name(kind):
         return f"{kind}_{stamp['namespace']}"
@@ -134,19 +179,20 @@ def derive(fixture, request):
             stored[path] = dict(link=objects.text(text["link"]))
         else:
             stored[path] = dict(exec=False, digest=objects.text(text))
-    snapshot, exclusions = objects.keep(tree(project)), objects.keep([])
+    snapshot = objects.keep(tree(project))
+    exclusions = objects.text(prepared["exclusions"] if prepared else "[]")
     context = objects.keep(sorted(map(sha, expected["context"])))
     inventory = objects.record(
         ms, [], [snapshot, exclusions, context], kind="inventory", inventory_id=name("inventory"),
-        snapshot_digest=snapshot, vcs="plain", source="fixture", stack=fixture["stack"],
-        exclusions_digest=exclusions, history="none", context_index_digest=context)
-    recipe = objects.keep(fixture["recipe"])
+        snapshot_digest=snapshot, stack=fixture["stack"], exclusions_digest=exclusions,
+        context_index_digest=context, **origin)
+    recipe = objects.keep(prepared["record"] if prepared else settings)
     health = objects.keep(dict(format="health-1", driver_digest=driver, tree_digest=digest(tree(project)),
                                runs=[objects.observe(calls, project, [], 0) for _ in range(2)]))
     environment = objects.record(
         ms, [inventory], [recipe, health], kind="environment", environment_id=name("environment"),
-        inventory_id=name("inventory"), recipe_digest=recipe, image_digest=None, resource="synthetic",
-        isolation="synthetic", health_digest=health)
+        inventory_id=name("inventory"), recipe_digest=recipe, image_digest=None, resource=resource,
+        isolation=isolation, health_digest=health)
 
     # Five controls per case, twice each, in task order.
     cases = {case["candidate"]["task_id"]: case for case in fixture["cases"]}
@@ -188,8 +234,8 @@ def derive(fixture, request):
         else:
             entries.append(dict(row, task_id=task))
     index = objects.keep(dict(
-        format="frozen-suite-2" if any("link" in row for row in stored.values()) else "frozen-suite-1",
-        stamp=stamp, stack=fixture["stack"], recipe=fixture["recipe"], driver_digest=driver,
+        format="frozen-suite-2" if inline or any("link" in row for row in stored.values()) else "frozen-suite-1",
+        stamp=stamp, stack=fixture["stack"], recipe=settings, driver_digest=driver, **inline,
         files=stored, seed=seed, calls=calls,
         candidates=[case["candidate"] for case in cases.values()]))
     rejections = objects.keep(dict(format="rejections-1", index_digest=index, rejected=rejected))
@@ -251,7 +297,7 @@ def derive(fixture, request):
                               request=request, calls=calls, generated_dirs=generated, activity_rules_digest=rules))
     policy = dict(
         format="plan-policy-1", approvals=[], config=config, portable=portable, order="order-1", seed=request["seed"],
-        timeout="equal_deadline", holdout=None, max_retries=0, resource="synthetic", matched_blockers=unknown,
+        timeout="equal_deadline", holdout=None, max_retries=0, resource=resource, matched_blockers=unknown,
         index_digest=index)
     if declaration:
         attempts = len(kept) * len(arms) * config["repetitions"] * (1 + retries)
@@ -282,7 +328,7 @@ def derive(fixture, request):
         reducer="paired-subscription-1" if declaration else "paired-1", design="tasks", purpose="pilot", primary=primary, arms=[dict(
             arm_id=arm, profile="ablation" if arm == "portable_current" else p,
             treatment="other" if arm == "portable_current" else "none", expected=identity, profile_digest=profile,
-            workflow_digest=workflow, isolation="synthetic") for (arm, p), profile in zip(arms.items(), digests)],
+            workflow_digest=workflow, isolation=isolation) for (arm, p), profile in zip(arms.items(), digests)],
         tasks=tasks, repetitions=config["repetitions"], schedule=schedule, budget="deadline",
         cell_limit=1000 * config["timeout_seconds"], global_usd_micros=config["max_spend_usd_micros"],
         timeout_seconds=config["timeout_seconds"],
@@ -462,12 +508,12 @@ def subscription_journal(run):
     def fresh():
         db = sqlite3.connect(":memory:", isolation_level=None)
         db.executescript("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA recursive_triggers=ON;")
-        for version in range(1, 4):
+        for version in range(1, 5):
             db.executescript((ROOT / f"crates/bench-cli/src/trial/v{version}.sql").read_text())
         return db
 
     db = fresh()
-    assert db.execute("PRAGMA user_version").fetchone() == (3,)
+    assert db.execute("PRAGMA user_version").fetchone() == (4,)
 
     def store(objects):
         db.executemany("INSERT INTO object VALUES(?,?)", [(id, txt.encode()) for id, txt in objects.items()])
@@ -670,6 +716,7 @@ subscription_record = Validator(validator(SUITE / "subscription-plan.schema.json
 private = validator(SUITE / "schema.json")
 assert private.schema["$defs"]["trial3"]["properties"]["calls"]["maxItems"] == 4 * 10000 + 4096, "trial row limit"
 snapshots = validator(ROOT / "crates/bench-cli/src/preflight/schema.json")
+records = validator(SUITE / "prepared/schema.json")
 fixture = json.loads((SUITE / "fixture.json").read_text(), object_pairs_hook=unique)
 defaults = json.loads((ROOT / "plan/m0/schemas/config.schema.json").read_text())["properties"]
 defaults = {field: rule["default"] for field, rule in defaults.items() if "default" in rule}
@@ -682,8 +729,8 @@ bundles = json.loads(subprocess.check_output(
 samples = {}
 
 
-def check(bundle, fixture, request):
-    objects, plan, review = derive(fixture, request)
+def check(bundle, fixture, request, prepared=None):
+    objects, plan, review = derive(fixture, request, prepared)
     # Later documents name earlier ones, so the first difference is the cause.
     for id, text in objects.items():
         assert bundle["objects"].get(id) == text, f"Rust did not store {text}"
@@ -719,6 +766,8 @@ def validate(objects):
             validator(SUITE / "activity/schema.json").validate(value)
         elif value.get("format") == "tree-2":
             snapshots.validate(value)
+        elif value.get("format") == "prepared-environment-1":
+            records.validate(value)
         elif "format" in value:
             private.validate(value)
             samples.setdefault(value["format"], value)
@@ -750,6 +799,29 @@ linked["expected"]["context"].append("CLAUDE.md")
 linked["expected"]["source"]["current"].append("CLAUDE.md")
 linked["components"]["components"][2]["paths"].append("CLAUDE.md")
 assert check(bundles["linked"], linked, request) != portable
+
+# The same project after discovery and preparation. The suite names the approved
+# build, and neither its records nor its plan call the project synthetic.
+real = deepcopy(fixture)
+parts = prepare(real["project"], real["stack"])
+for arm in PROFILES:
+    real["expected"]["source"][arm].append("Cargo.lock")
+assert check(bundles["prepared"], real, request, parts) != portable
+frozen_with, = (json.loads(text) for text in bundles["prepared"]["objects"].values()
+                if text.startswith('{"') and json.loads(text).get("format") == "frozen-suite-2")
+for change in [
+    lambda d: d.update(format="frozen-suite-1"), lambda d: d.update(prepared=None), lambda d: d.pop("verifier"),
+    lambda d: d.update(recipe={"profile": "release"}), lambda d: d["prepared"].pop("record_digest"),
+    lambda d: d["prepared"].update(service="0" * 64), lambda d: d["prepared"].update(packages={}),
+    lambda d: d["prepared"].update(packages=None), lambda d: d["prepared"]["packages"]["rate-1.0.0.crate"].update(exec=True),
+    lambda d: d["prepared"]["packages"].update({"rate-1.0.0.crate": dict(link="0" * 64)}),
+    lambda d: d["prepared"]["packages"].update({"../rate-1.0.0.crate": dict(exec=False, digest="0" * 64)}),
+]:
+    document = deepcopy(frozen_with)
+    change(document)
+    assert not private.is_valid(document), document["prepared"]
+del frozen_with["prepared"]["packages"]
+private.validate(frozen_with)
 
 # A run of the first plan. Its setup stands for a sandbox and a worker that do not exist.
 bundle = bundles["run"]
@@ -1015,7 +1087,7 @@ for name, changes in invalid.items():
         change(document)
         assert not private.is_valid(document), f"{name} accepted change {n}"
     assert not private.is_valid({**samples[name], "extra": 1}), name
-print("Every object of the suite, four plans, two runs and the grades agrees with an independent derivation.")
+print("Every object of the suite, five plans, two runs and the grades agrees with an independent derivation.")
 
 # Exercise the installed parser separately from the independent derivation.
 parse_response = runpy.run_path(str(ROOT / "crates/bench-cli/src/verifier/services.py"))["parse_response"]

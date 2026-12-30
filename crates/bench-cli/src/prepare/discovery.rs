@@ -148,7 +148,7 @@ pub fn propose(inventory: &Inventory, choices: Choices) -> Decisions<Review> {
 }
 
 /// `place` lets a test supply its own files for the tools below `/usr`.
-pub(super) fn propose_with(
+pub(crate) fn propose_with(
     inventory: &Inventory,
     choices: Choices,
     place: &dyn Fn(Installation) -> Installation,
@@ -171,6 +171,7 @@ fn select(
         selection,
         stack,
         excluded,
+        ..
     } = snapshot;
     let entries: Vec<_> = tree
         .files()
@@ -229,12 +230,20 @@ fn select(
     let mut toolchain = None;
     let mut packages = Vec::new();
     let failed = |error: Error| {
-        vec![ask(
-            "recipe",
-            format!("{error:?}"),
-            "valid recipe",
-            "Check the indicated service input or installed tool.",
-        )]
+        vec![match error {
+            Error::Tool(path) => ask(
+                "missing_dependency",
+                path,
+                "an installed tool",
+                "Install it or choose another toolchain.",
+            ),
+            error => ask(
+                "recipe",
+                format!("{error:?}"),
+                "valid recipe",
+                "Check the indicated service input or installed tool.",
+            ),
+        }]
     };
     let (mut recipe, installation, service) = if let Some(prefix) = entry.strip_suffix("Cargo.toml")
     {

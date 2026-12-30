@@ -1,5 +1,6 @@
 //! Hostile workers in the real sandbox. None of them uses the network or any
 //! account. Ordinary tests here never start a sandbox.
+mod prepared;
 use super::{
     tests::{Account, Fake, check_end_with_detail, demand, hasty, never, setup},
     *,
@@ -309,7 +310,8 @@ fn nobody_writes_after_the_end() {
     let start = plan.start(&plan.schedule()[0].arm_id).unwrap();
     let limits = &setup().limits;
     let spec = Spec {
-        program: None,
+        extra: &Extra::default(),
+        version: wire::SCRIPT,
         name: &name,
         worker: &worker,
         start,
@@ -368,7 +370,8 @@ time.sleep(60)
         let memory = (96 << 20) - sandbox::memory(&start);
         let name = unused();
         let room = Systemd.open(&Spec {
-            program: None,
+            extra: &Extra::default(),
+            version: wire::SCRIPT,
             name: &name,
             worker: &worker(body),
             start: &start,
@@ -516,6 +519,7 @@ fn installed_program_endings_reach_the_coordinator() {
             &plan,
             setup().stamp,
             program,
+            Installation::default(),
             setup().limits,
         )
         .unwrap();
@@ -587,7 +591,8 @@ fn installed_program_ends_like_a_script_during_a_call() {
                 let path = scratch.0.join("program");
                 executable(&path, program.as_bytes());
                 let program = Installed::inspect(&path, plan.expected(), None).unwrap();
-                Runner::create_installed(&dir, &plan, stamp, program, limits)
+                let none = Installation::default();
+                Runner::create_installed(&dir, &plan, stamp, program, none, limits)
             }
             None => Runner::create(&dir, &plan, stamp, script, limits),
         }
@@ -671,7 +676,9 @@ fn a_provider_limit_ends_an_installed_program_like_a_script() {
         let plan = pinned(&path);
         let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
         let (dir, stamp) = (scratch.0.join("run"), setup().stamp);
-        let runner = Runner::create_installed(&dir, &plan, stamp, agent, quota(&plan)).unwrap();
+        let none = Installation::default();
+        let runner =
+            Runner::create_installed(&dir, &plan, stamp, agent, none, quota(&plan)).unwrap();
         let (mut runner, _ledger, broker, _) = signed_in(runner);
         // Give the relay its second to see that a program goes on.
         let wait = if end == "stay" { 2_000 } else { 600 };
@@ -1025,7 +1032,8 @@ fn a_sandbox_without_a_coordinator_ends_in_time() {
     );
     let name = unused();
     let room = Systemd.open(&Spec {
-        program: None,
+        extra: &Extra::default(),
+        version: wire::SCRIPT,
         name: &name,
         worker: &worker,
         start: plan.start(&plan.schedule()[0].arm_id).unwrap(),
@@ -1300,7 +1308,8 @@ sys.stdin.readline()
         let room = runner
             .host
             .open(&Spec {
-                program: None,
+                extra: &Extra::default(),
+                version: wire::SCRIPT,
                 name: &service(&turn.attempt),
                 worker: script,
                 start: &start,
@@ -1359,7 +1368,8 @@ fn a_conflicting_service_is_never_stopped() {
     let name = service(&turn.attempt);
     let sentinel = Systemd
         .open(&Spec {
-            program: None,
+            extra: &Extra::default(),
+            version: wire::SCRIPT,
             name: &name,
             worker: &worker,
             start: runner.visible(&turn.place).unwrap().1,

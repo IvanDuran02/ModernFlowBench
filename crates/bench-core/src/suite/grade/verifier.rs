@@ -1,7 +1,7 @@
 //! A trusted verifier reports its recipe, isolation, tools and limits. The
 //! digest is also the driver identity used by the control transcript.
 use super::*;
-use crate::inventory::digest;
+use crate::{inventory::digest, suite::verification};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,8 +18,8 @@ struct Pin {
 }
 
 pub(super) fn verify(document: &Value, identity: &str) -> Result<()> {
-    if document["format"] == "verifier-2" {
-        crate::suite::verification::Verification::read(document, identity)?;
+    if verification::inline(document)? {
+        verification::Verification::read(document, identity)?;
         return Ok(());
     }
     let pin: Pin = strict::typed(document, "verifier")?;

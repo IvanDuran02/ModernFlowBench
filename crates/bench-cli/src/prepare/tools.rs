@@ -160,6 +160,22 @@ impl Tools {
         Ok(())
     }
 
+    /// Read whatever was written since the last check once more. The same
+    /// bytes are still the approved tool, even in a new file.
+    pub(crate) fn refresh(&mut self) -> Result<()> {
+        for (name, (path, stamp)) in &mut self.files {
+            if fs::metadata(&*path).is_ok_and(|m| identity(&m) == *stamp) {
+                continue;
+            }
+            let approved = &self.pins[name];
+            match inspect(path, approved.bytes, false) {
+                Ok((new, pin)) if pin == *approved => *stamp = new,
+                _ => return Err(Error::Tool(name.clone())),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn pins(&self) -> &BTreeMap<String, Tool> {
         &self.pins
     }

@@ -8,7 +8,7 @@ const BUDGET: Budget = Budget {
     idle_seconds: 3600,
 };
 
-fn locked(data: &[u8]) -> String {
+pub(super) fn locked(data: &[u8]) -> String {
     let sha = File::new(false, data);
     format!(
         r#"version = 4
@@ -30,7 +30,7 @@ dependencies = [
     )
 }
 
-fn source(lock: &str) -> Tree {
+pub(super) fn source(lock: &str) -> Tree {
     let mut files = project().files().clone();
     for (name, body) in [
         ("Cargo.lock", lock),
@@ -125,32 +125,6 @@ with tarfile.open(mode="w|gz", fileobj=sys.stdout.buffer) as tar:
         "Cold and offline archive builds produced {}",
         &**warm.artifact()
     );
-}
-
-#[test]
-fn lock_requires_complete_registry_checksums() {
-    let dir = Scratch::new();
-    let lock = locked(b"data");
-    let parse = |text: &str| rust::packages(&fixture(&dir.0, text));
-    assert_eq!(
-        parse(&lock.replace("version = 4", "version = 3"))
-            .unwrap()
-            .len(),
-        1
-    );
-    for changed in [
-        lock.replace("version = 4", "version = 5"),
-        lock.replace("registry+", "git+"),
-        lock.replace("checksum = ", "unknown = "),
-        lock.replacen("rate", "../foreign", 1),
-        lock.replace(File::new(false, b"data").digest(), "bad"),
-        lock.replace("name = \"rate\"", "name = \"rate\"\nsource = \"unknown\""),
-        lock.replace("dependencies = [", "unknown = ["),
-        format!("{lock}{}", &lock[lock.find("[[package]]").unwrap()..]),
-        format!("{lock}[[patch.unused]]"),
-    ] {
-        assert!(parse(&changed).is_err(), "{changed}");
-    }
 }
 
 #[test]

@@ -1147,39 +1147,366 @@ fn workspace_restoration_keeps_test_data_and_leaves_other_members_alone() {
     });
 }
 
+const NATIVE: &str = "[build]\ntarget='x86_64-unknown-linux-gnu'\n";
+const ELSEWHERE: &str = "[build]\nbuild-dir='/tmp/elsewhere'\n";
+
+/// Add a local procedural macro to a library with this implementation.
+fn with_macro(files: &mut std::collections::BTreeMap<String, File>, body: &str) {
+    let manifest = std::str::from_utf8(files[MANIFEST].bytes()).unwrap();
+    for (path, text) in [
+        (
+            MANIFEST,
+            format!("{manifest}\n[dependencies]\nderive_rate={{path='derive_rate'}}"),
+        ),
+        (
+            "derive_rate/Cargo.toml",
+            "[package]\nname='derive_rate'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true".into(),
+        ),
+        (
+            "derive_rate/src/lib.rs",
+            "#[proc_macro_attribute] pub fn keep(_:proc_macro::TokenStream, item:proc_macro::TokenStream) -> proc_macro::TokenStream { item }".into(),
+        ),
+        (
+            "Cargo.lock",
+            "version=4\n[[package]]\nname='derive_rate'\nversion='0.1.0'\n[[package]]\nname='units'\nversion='0.1.0'\ndependencies=['derive_rate']\n".into(),
+        ),
+        (LIB, format!("pub use derive_rate::keep;\n#[keep]\n{}", library(body))),
+    ] {
+        files.insert(path.into(), File::new(false, text.as_bytes()));
+    }
+}
+
+/// Only the trial brings the macro and the setting, long after qualification.
 #[test]
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
-fn qualification_rejects_an_unlinkable_macro_with_explicit_target() {
-    let mut f = units();
-    let project = &mut f.0["project"];
-    let manifest = project[MANIFEST].as_str().unwrap();
-    project[MANIFEST] = json!(format!(
-        "{manifest}\n[dependencies]\nderive_rate={{path='derive_rate'}}"
-    ));
-    project["derive_rate/Cargo.toml"] = json!(
-        "[package]\nname='derive_rate'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true"
-    );
-    project["derive_rate/src/lib.rs"] = json!(
-        "#[proc_macro_attribute] pub fn keep(_:proc_macro::TokenStream, item:proc_macro::TokenStream) -> proc_macro::TokenStream { item }"
-    );
-    project["Cargo.lock"] = json!(
-        "version=4\n[[package]]\nname='derive_rate'\nversion='0.1.0'\n[[package]]\nname='units'\nversion='0.1.0'\ndependencies=['derive_rate']\n"
-    );
-    let using_macro = |body| format!("pub use derive_rate::keep;\n#[keep]\n{}", library(body));
-    project[LIB] = json!(using_macro(ORIGINAL));
-    let reference = &mut f.0["cases"][0]["solutions"]["reference"];
-    reference[LIB] = text(&using_macro(REFERENCE));
-    reference[".cargo/config.toml"] = text("[build]\ntarget='x86_64-unknown-linux-gnu'\n");
+fn an_edit_can_move_its_build_output_and_add_a_macro() {
+    let f = units();
     with_driver(
         &f.tree().unwrap(),
         Probe::RustFunction("cost".into()),
         |driver| {
-            let Err(modernflowbench_core::suite::Refusal::NoEligibleCase(rows)) = f.suite(driver)
-            else {
-                panic!("the unsupported solution must stop qualification");
-            };
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].reason, "reference_rejected");
+            let draft = f.propose(request(), driver).unwrap();
+            let id = draft.digest().to_owned();
+            let plan = draft.lock(&id).unwrap();
+            let run = Run::new(&plan, setup()).unwrap();
+            let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
+            let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+            let both = format!("{NATIVE}build-dir='/tmp/elsewhere'\n");
+            let mut wrong = vec![];
+            for (index, (macros, config, body, reason)) in [
+                (false, "", REFERENCE, "verified"),
+                (true, "", REFERENCE, "verified"),
+                (false, NATIVE, REFERENCE, "verified"),
+                (true, NATIVE, REFERENCE, "verified"),
+                (true, NATIVE, INCOMPLETE, "requirement"),
+                (true, NATIVE, REGRESSION, "regression"),
+                (true, ELSEWHERE, REFERENCE, "verified"),
+                (true, &both, REFERENCE, "verified"),
+                (true, &both, REGRESSION, "regression"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut files = start.files().clone();
+                files.insert(LIB.into(), File::new(false, library(body).as_bytes()));
+                if macros {
+                    with_macro(&mut files, body);
+                }
+                if !config.is_empty() {
+                    files.insert(
+                        ".cargo/config.toml".into(),
+                        File::new(false, config.as_bytes()),
+                    );
+                }
+                let trial = run
+                    .record(&plan, report(index), Some(&Tree::new(files).unwrap()))
+                    .unwrap();
+                let grade = grader.grade(&trial).unwrap().unwrap();
+                let found = grade.record()["outcome"]["reason"].clone();
+                if found != reason {
+                    wrong.push((index, reason, found));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:?}");
+            // The grade also says why there are no answers.
+            for (index, (path, text, reason, says)) in [
+                (
+                    MANIFEST,
+                    with_dependency("ghost='1'"),
+                    "build_break",
+                    "`ghost`",
+                ),
+                (LIB, UNDEFINED.into(), "grader", "separate program"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut files = start.files().clone();
+                files.insert(path.into(), File::new(false, text.as_bytes()));
+                let trial = run
+                    .record(&plan, report(20 + index), Some(&Tree::new(files).unwrap()))
+                    .unwrap();
+                let grade = grader.grade(&trial).unwrap().unwrap();
+                assert_eq!(grade.record()["outcome"]["reason"], reason);
+                assert!(grade.explanation().unwrap().contains(says));
+                let object = |id: &str| Some(grade.objects().get(id)?.to_vec());
+                let copy = Grade::reopen(&plan, &run, &trial, grade.digest(), object).unwrap();
+                assert_eq!(copy.explanation(), grade.explanation());
+            }
         },
     );
+}
+
+/// The original project has the macro, and its solutions set the target.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn qualification_accepts_a_macro_with_an_explicit_target() {
+    let mut f = units();
+    let mut files = f.tree().unwrap().files().clone();
+    with_macro(&mut files, ORIGINAL);
+    for (path, file) in &files {
+        if path.starts_with("derive_rate/") || [MANIFEST, "Cargo.lock", LIB].contains(&&**path) {
+            f.0["project"][path] = json!(std::str::from_utf8(file.bytes()).unwrap());
+        }
+    }
+    let solutions = f.0["cases"][0]["solutions"].as_object_mut().unwrap();
+    for (id, body) in [
+        ("partial", INCOMPLETE),
+        ("reference", REFERENCE),
+        ("alternative", ALTERNATIVE),
+        ("regression", REGRESSION),
+    ] {
+        with_macro(&mut files, body);
+        solutions[id] = json!({
+            (LIB): text(std::str::from_utf8(files[LIB].bytes()).unwrap()),
+            ".cargo/config.toml": text(NATIVE)
+        });
+    }
+    let probe = Probe::RustFunction("cost".into());
+    with_driver(&f.tree().unwrap(), probe, |driver| {
+        let suite = f.suite(driver).unwrap();
+        assert!(suite.rejected().is_empty());
+    });
+}
+
+const UNDEFINED: &str = "extern \"C\" { fn nowhere(n: usize) -> usize; }\npub fn cost(n: usize) -> usize { unsafe { nowhere(n) } }";
+
+fn with_dependency(line: &str) -> String {
+    format!("[package]\nname='units'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{line}\n")
+}
+
+/// Paths and their new contents.
+type Edit = Vec<(&'static str, String)>;
+
+/// A build script that compiles a small C library in Cargo's build folder.
+fn with_c(kind: &str, commands: &str) -> Edit {
+    vec![
+        ("rate.c", "unsigned long rate(unsigned long n) { return n * 7; }".into()),
+        (
+            LIB,
+            "extern \"C\" { fn rate(n: usize) -> usize; }\npub fn cost(n: usize) -> usize { unsafe { rate(n) } }".into(),
+        ),
+        (
+            "build.rs",
+            format!(
+                r#"fn main() {{
+                    let status = std::process::Command::new("/usr/bin/sh").args(["-ec", "{commands}"]).status();
+                    assert!(status.unwrap().success());
+                    println!("cargo:rustc-link-search=native={{}}", std::env::var("OUT_DIR").unwrap());
+                    println!("cargo:rustc-link-lib={kind}=rate");
+                }}"#
+            ),
+        ),
+    ]
+}
+
+const ARCHIVE: &str =
+    "cc -c -fPIC rate.c -o $OUT_DIR/rate.o; ar rcs $OUT_DIR/librate.a $OUT_DIR/rate.o";
+const SHARED: &str = "cc -shared -fPIC rate.c -o $OUT_DIR/librate.so";
+
+fn flags(flags: &str) -> (&'static str, String) {
+    (
+        ".cargo/config.toml",
+        format!("[build]\nrustflags=[{flags}]\n"),
+    )
+}
+
+/// Ask one question about each edit of the original project.
+fn seen_after(f: &Fixture, probe: Probe, rows: Vec<(&str, Edit, Observation)>) {
+    let tree = f.tree().unwrap();
+    let limits = ServiceLimits {
+        timeout_seconds: 8,
+        ..LIMITS
+    };
+    let query = [Query {
+        check_id: "ten",
+        input: "10",
+    }];
+    open_project(&tree, probe, None, limits, 2, |driver| {
+        let mut driver = driver.unwrap();
+        let mut wrong = vec![];
+        for (name, edit, expected) in rows {
+            let mut files = tree.files().clone();
+            for (path, text) in edit {
+                files.insert(path.into(), File::new(false, text.as_bytes()));
+            }
+            let seen = driver.observe(&Tree::new(files).unwrap(), &query, 0);
+            if seen != expected {
+                wrong.push((name, seen, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+fn answer(text: Option<&str>) -> Observation {
+    Observation::Answers(vec![("ten".into(), text.map(str::to_owned))])
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn only_a_missing_interface_counts_against_a_library_that_built() {
+    let manifest = |lib: &str| {
+        let head = "[package]\nname='units'\nversion='0.1.0'\nedition='2021'\n[lib]\n";
+        vec![(MANIFEST, format!("{head}{lib}\n"))]
+    };
+    let source = |text: &str| vec![(LIB, text.to_owned())];
+    let rows = vec![
+        (
+            "renamed function",
+            source("pub fn price(n: usize) -> usize { n }"),
+            answer(None),
+        ),
+        (
+            "other type",
+            source("pub fn cost(n: &str) -> usize { n.len() }"),
+            answer(None),
+        ),
+        ("renamed library", manifest("name='other'"), answer(None)),
+        (
+            "only a C library",
+            manifest("crate-type=['cdylib']"),
+            answer(None),
+        ),
+        ("aborts", vec![flags("'-Cpanic=abort'")], answer(Some("70"))),
+        (
+            "static C runtime",
+            vec![flags("'-Ctarget-feature=+crt-static'")],
+            answer(Some("70")),
+        ),
+        (
+            "fixed address",
+            vec![
+                flags("'-Crelocation-model=static'"),
+                (LIB, "static RATES: [usize; 2] = [7, 7];\npub fn cost(n: usize) -> usize { n * RATES[n % 2] }".into()),
+            ],
+            Observation::Unlinked,
+        ),
+        ("undefined symbol", source(UNDEFINED), Observation::Unlinked),
+        (
+            "own panic handler",
+            source(
+                "#![no_std]\n#[panic_handler] fn stop(_: &core::panic::PanicInfo) -> ! { loop {} }\npub fn cost(n: usize) -> usize { n * 7 }",
+            ),
+            Observation::Unlinked,
+        ),
+        ("C archive", with_c("static", ARCHIVE), answer(Some("70"))),
+        (
+            "separate C archive",
+            with_c("static:-bundle", ARCHIVE),
+            answer(Some("70")),
+        ),
+        (
+            "shared C library",
+            with_c("dylib", SHARED),
+            Observation::Unlinked,
+        ),
+    ];
+    seen_after(&units(), Probe::RustFunction("cost".into()), rows);
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_program_without_its_libraries_is_no_answer_to_a_question() {
+    let mut f = units();
+    f.0["project"]["src/main.rs"] = json!(
+        "fn main() { let n = std::io::read_to_string(std::io::stdin()).unwrap(); print!(\"{}\", units::cost(n.parse().unwrap())) }"
+    );
+    let rows = vec![
+        ("unchanged", vec![], answer(Some("70"))),
+        (
+            "static",
+            vec![flags("'-Ctarget-feature=+crt-static'")],
+            answer(Some("70")),
+        ),
+        (
+            "static at a fixed address",
+            vec![flags(
+                "'-Ctarget-feature=+crt-static','-Crelocation-model=static'",
+            )],
+            answer(Some("70")),
+        ),
+        (
+            "fixed address",
+            vec![flags("'-Crelocation-model=static'")],
+            answer(Some("70")),
+        ),
+        (
+            "explicit target",
+            vec![(".cargo/config.toml", NATIVE.into())],
+            answer(Some("70")),
+        ),
+        (
+            "other build folder",
+            vec![(".cargo/config.toml", "[build]\nbuild-dir='local'\n".into())],
+            answer(Some("70")),
+        ),
+        ("C archive", with_c("static", ARCHIVE), answer(Some("70"))),
+        (
+            "shared C library",
+            with_c("dylib", SHARED),
+            Observation::Unlinked,
+        ),
+        (
+            "crash",
+            vec![("src/main.rs", "fn main() { panic!() }".into())],
+            answer(None),
+        ),
+    ];
+    seen_after(&f, Probe::Executable, rows);
+}
+
+/// Only names that Cargo reports itself. Nothing else about the build is told.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_broken_build_names_only_a_package_that_cargo_cannot_get() {
+    let manifest = |line: &str| vec![(MANIFEST, with_dependency(line))];
+    let ghost = || Observation::Unresolved("ghost-2_x".into());
+    let local = |version: &str| {
+        let mut files = manifest(&format!("ghost-2_x={{path='ghost',version='{version}'}}"));
+        files.push((
+            "ghost/Cargo.toml",
+            "[package]\nname='ghost-2_x'\nversion='0.1.0'\n".into(),
+        ));
+        files.push(("ghost/src/lib.rs", String::new()));
+        files
+    };
+    let mut colors = manifest("ghost-2_x='1'");
+    colors.push((".cargo/config.toml", "[term]\ncolor='always'\n".into()));
+    let rows = vec![
+        ("registry", manifest("ghost-2_x='1'"), ghost()),
+        ("colors", colors, ghost()),
+        ("version", local("2"), ghost()),
+        ("Git", manifest("ghost-2_x={git='https://example.invalid/ghost'}"), ghost()),
+        ("folder", manifest("ghost-2_x={path='missing'}"), ghost()),
+        ("old lock file", local("0.1"), Observation::Broken),
+        ("syntax", vec![(LIB, "pub fn".into())], Observation::Broken),
+        ("manifest", vec![(MANIFEST, "[package".into())], Observation::Broken),
+        (
+            "claim",
+            vec![("build.rs", "fn main() { eprintln!(\"error: no matching package named `ghost` found\"); panic!() }".into())],
+            Observation::Broken,
+        ),
+    ];
+    seen_after(&units(), Probe::RustFunction("cost".into()), rows);
 }

@@ -234,7 +234,11 @@ impl Driver for Probe<'_> {
         self.count.set(n);
         let seen = Parcel.observe(tree, queries, seed);
         let Observation::Answers(mut answers) = seen else {
-            return seen;
+            return if self.fault.get() == "reason" {
+                Observation::Unresolved("ghost".into())
+            } else {
+                seen
+            };
         };
         match self.fault.get() {
             "lost" => return Observation::Lost,
@@ -337,6 +341,7 @@ fn malformed_or_unstable_observations_never_decide() {
         .unwrap();
     for (bad, reason) in [
         ("", "build_break"),
+        ("reason", "build_break"),
         ("broken", "grader"),
         ("base", "grader"),
         ("changed_base", "grader"),
@@ -349,8 +354,10 @@ fn malformed_or_unstable_observations_never_decide() {
         assert_eq!(grade.record()["outcome"]["reason"], reason);
         assert_eq!(
             grade.record()["build"],
-            json!((bad.is_empty()).then_some(false))
+            json!((reason == "build_break").then_some(false))
         );
+        // A scripted driver keeps its format, so a replay knows no reason.
+        assert_eq!(grade.explanation(), None);
         reopened(&plan, &run, &broken, &grade);
     }
 }
@@ -821,7 +828,7 @@ mod project {
         prepared::LIMITS,
         verification::{PROJECT_TESTS, Probe, RustTests, Verification},
     };
-    use std::rc::Rc;
+    use std::{cell::RefCell, rc::Rc};
 
     // Scripted observations to exercise the scorer and replay without a host
     // toolchain. The actual lower-assurance runner is exercised in the lab.
@@ -981,6 +988,137 @@ mod project {
         let trial = run.record(&plan, report(&plan), Some(&tree)).unwrap();
         assert_eq!(trial.edit().unwrap().managed(), ["AGENTS.md/Cargo.toml"]);
         assert_eq!(changed_manifests(&plan, &trial), ["nested/Cargo.toml"]);
+    }
+
+    /// Gives the edit these observations in turn, and the base another one.
+    struct Told<'a> {
+        script: Script,
+        edit: &'a Tree,
+        told: Rc<RefCell<(Vec<Observation>, Option<Observation>)>>,
+        pinned: bool,
+    }
+    impl Driver for Told<'_> {
+        fn identity(&self) -> String {
+            self.script.identity()
+        }
+        fn verifier(&self) -> Option<Value> {
+            self.script.verifier().filter(|_| self.pinned)
+        }
+        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+            let mut told = self.told.borrow_mut();
+            if tree == self.edit && !told.0.is_empty() {
+                return told.0.remove(0);
+            }
+            let base = told.1.clone().filter(|_| !queries.is_empty());
+            base.unwrap_or_else(|| self.script.observe(tree, queries, seed))
+        }
+    }
+
+    #[test]
+    fn a_reason_never_decides_and_has_its_own_formats() {
+        let (f, mut driver) = case();
+        let draft = f.propose(request(), &mut driver).unwrap();
+        let id = draft.digest().to_owned();
+        let plan = draft.lock(&id).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let trial = run
+            .record(&plan, report(&plan), Some(&novel_edit(&plan)))
+            .unwrap();
+        let told = Rc::default();
+        let mut driver = Told {
+            script: driver,
+            edit: trial.result().unwrap(),
+            told: Rc::clone(&told),
+            pinned: true,
+        };
+        let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+        let mut grade = |edit: [&Observation; 2], base: Option<&Observation>| {
+            *told.borrow_mut() = (edit.map(Clone::clone).into(), base.cloned());
+            let grade = grader.grade(&trial).unwrap().unwrap();
+            let copy = Grade::reopen(&plan, &run, &trial, grade.digest(), |id| {
+                Some(grade.objects().get(id)?.to_vec())
+            })
+            .unwrap();
+            assert_eq!(copy.explanation(), grade.explanation());
+            grade
+        };
+        let ghost = &Observation::Unresolved("ghost-2_x".into());
+        let other = &Observation::Unresolved("spirit".into());
+        let (broken, lost, unlinked) = (
+            &Observation::Broken,
+            &Observation::Lost,
+            &Observation::Unlinked,
+        );
+        let evidence = |grade: &Grade| {
+            let id = field(grade.record(), "adjudication_digest");
+            fetch(id, &mut |id| Some(grade.objects().get(id)?.to_vec())).unwrap()
+        };
+        let plain = |grade: &Grade| {
+            let mut record = grade.record().clone();
+            for field in ["grade_id", "adjudication_digest"] {
+                record.as_object_mut().unwrap().remove(field);
+            }
+            record
+        };
+        let (build_break, grader_fault) =
+            (grade([broken, broken], None), grade([lost, lost], None));
+        assert_eq!(build_break.record()["outcome"]["reason"], "build_break");
+        assert_eq!(grader_fault.record()["outcome"]["reason"], "grader");
+        for (seen, base, expected, says) in [
+            ([ghost, ghost], None, &build_break, Some("`ghost-2_x`")),
+            ([ghost, broken], None, &build_break, Some("`ghost-2_x`")),
+            ([broken, ghost], None, &build_break, Some("`ghost-2_x`")),
+            ([ghost, other], None, &build_break, Some("`ghost-2_x`")),
+            (
+                [unlinked, unlinked],
+                None,
+                &grader_fault,
+                Some("separate program"),
+            ),
+            (
+                [unlinked, lost],
+                None,
+                &grader_fault,
+                Some("separate program"),
+            ),
+            (
+                [broken, unlinked],
+                None,
+                &grader_fault,
+                Some("separate program"),
+            ),
+            // The package does not explain why the other run was lost.
+            ([ghost, lost], None, &grader_fault, None),
+            (
+                [ghost, unlinked],
+                None,
+                &grader_fault,
+                Some("separate program"),
+            ),
+            // The verifier cannot build the original project either.
+            ([ghost, ghost], Some(broken), &grader_fault, None),
+            ([ghost, ghost], Some(ghost), &grader_fault, None),
+        ] {
+            let grade = grade(seen, base);
+            assert_eq!(plain(&grade), plain(expected), "{seen:?} {base:?}");
+            assert_eq!(evidence(&grade)["format"], "isolated-grade-evidence-2");
+            let found = grade.explanation();
+            assert_eq!(found.is_some(), says.is_some(), "{seen:?} {base:?}");
+            assert!(
+                found.unwrap_or("").contains(says.unwrap_or("")),
+                "{found:?}"
+            );
+        }
+        // Without a reason, every byte stays the same as before.
+        for grade in [&build_break, &grader_fault] {
+            assert_eq!(evidence(grade)["format"], "isolated-grade-evidence-1");
+            assert_eq!(grade.explanation(), None);
+        }
+        for name in ["", "gh ost", "1", "-x", "über", &"g".repeat(65)] {
+            let hidden = &Observation::Unresolved(name.into());
+            let grade = grade([hidden, hidden], None);
+            assert_eq!(grade.digest(), build_break.digest(), "{name}");
+        }
     }
 
     #[test]

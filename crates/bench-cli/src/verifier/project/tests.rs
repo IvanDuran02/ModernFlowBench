@@ -368,6 +368,20 @@ fn collector_keeps_check_names_private_and_never_trusts_a_report() {
             ]))
         );
     }
+    for (reply, expected) in [
+        (json!("broken"), Observation::Broken),
+        (
+            json!({"unresolved":"ghost"}),
+            Observation::Unresolved("ghost".into()),
+        ),
+        (json!("unlinked"), Observation::Unlinked),
+    ] {
+        let mut replies = vec![serde_json::from_value(reply).unwrap()];
+        let seen = collect(&base, &record.recipe, &pin, &edited, &questions, |_, _| {
+            replies.pop()
+        });
+        assert_eq!(seen, Some(expected));
+    }
     for response in [
         None,
         Some(Response::Tests(true)),

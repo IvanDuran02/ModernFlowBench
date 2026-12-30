@@ -33,6 +33,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+/// Evidence of a pinned verifier that gave a reason at least once.
+const EXPLAINED: &str = "isolated-grade-evidence-2";
+
 /// Evidence for one grade. The rechecked suite holds the control calls.
 /// A missing transcript means the driver could not supply trustworthy bytes.
 #[derive(Deserialize, Serialize)]
@@ -168,6 +171,7 @@ pub struct Grade {
     attempt: String,
     original: Option<String>,
     changed_manifests: Vec<String>,
+    explanation: Option<String>,
     record: Value,
     objects: Objects,
 }
@@ -202,6 +206,12 @@ impl Grade {
     pub fn changed_manifests(&self) -> &[String] {
         &self.changed_manifests
     }
+    /// Why there are no answers, if the verifier knows more than the reason in
+    /// the outcome. Private like all evidence, and derived on every replay.
+    #[must_use]
+    pub fn explanation(&self) -> Option<&str> {
+        self.explanation.as_deref()
+    }
 
     #[must_use]
     pub fn original(&self) -> Option<&str> {
@@ -218,7 +228,9 @@ impl Grade {
         let evidence: Evidence = strict::typed(&fetch(id, object)?, "grade evidence")?;
         let pin = match evidence.format.as_str() {
             "grade-evidence-1" => None,
-            "isolated-grade-evidence-1" => Some(fetch(field(record, "verifier_digest"), object)?),
+            "isolated-grade-evidence-1" | EXPLAINED => {
+                Some(fetch(field(record, "verifier_digest"), object)?)
+            }
             _ => return Err(Refusal::Format("grade evidence")),
         };
         Ok((evidence, pin))
@@ -279,7 +291,10 @@ impl Grade {
         let mut replay = evidence
             .calls
             .as_deref()
-            .map(|calls| Replay::load(&checked.env.identity, calls, object))
+            .map(|calls| {
+                let explained = evidence.format == EXPLAINED;
+                Replay::load(&checked.env.identity, calls, explained, object)
+            })
             .transpose()?;
         let driver = replay.as_mut().map(|r| r as &mut dyn Driver);
         let grade = derive(
@@ -301,6 +316,7 @@ impl Grade {
 
 struct Decision {
     reason: &'static str,
+    explanation: Option<String>,
     build: Option<bool>,
     regression: &'static str,
     completion: Option<i64>,
@@ -311,6 +327,7 @@ impl Decision {
     fn adjudicate(reason: &'static str) -> Self {
         Self {
             reason,
+            explanation: None,
             build: None,
             regression: "unknown",
             completion: None,
@@ -362,6 +379,7 @@ fn score(case: &Case, seen: &Observation) -> Result<Decision> {
         .collect();
     Ok(Decision {
         reason,
+        explanation: None,
         build: Some(true),
         checks,
         completion: Some(case.completion(&failed)?),
@@ -374,8 +392,10 @@ fn observe(
     entry: &super::freeze::Entry,
     tree: &super::Tree,
     driver: &mut dyn Driver,
-) -> Result<(Decision, Vec<Call>, Objects)> {
-    let mut session = Session::new(driver, &suite.env.identity, vec![], Objects::default())?;
+    pinned: bool,
+) -> Result<(Decision, Vec<Call>, Objects, bool)> {
+    let session = Session::new(driver, &suite.env.identity, vec![], Objects::default())?;
+    let mut session = session.explaining(pinned);
     let case = &entry.case;
     let queries = case.queries();
     // Trial::result applies the unmanaged delta to the complete project.
@@ -403,24 +423,33 @@ fn observe(
         Ok(seen)
     };
     let (first, second) = (run()?, run()?);
-    let calls = session.calls;
+    let (calls, explained) = (session.calls, session.explained);
     // A repeated answer can still contradict the same request during
     // calibration. This includes an edit that changed nothing.
     let changed = entry
         .calibrated
         .get(tree.digest())
         .is_some_and(|expected| *expected != first.digest);
-    let decision =
-        if !healthy || first.what == Observation::Lost || second.what == Observation::Lost {
-            Decision::adjudicate("grader")
-        } else if first != second || changed {
-            // Two complete but different results are not evidence that the
-            // verifier failed. Retrying could select a lucky pass.
-            Decision::adjudicate("uncertain")
-        } else {
-            score(case, &first.what)?
-        };
-    Ok((decision, calls, session.objects))
+    let lost = [&first, &second]
+        .into_iter()
+        .find(|seen| seen.what == Observation::Lost);
+    let mut decision = if !healthy || lost.is_some() {
+        Decision::adjudicate("grader")
+    } else if first.digest != second.digest || changed {
+        // Two complete but different results are not evidence that the
+        // verifier failed. Retrying could select a lucky pass.
+        Decision::adjudicate("uncertain")
+    } else {
+        score(case, &first.what)?
+    };
+    // A missing package cannot explain why a control failed.
+    decision.explanation = match decision.reason {
+        _ if !pinned => None,
+        "build_break" => first.reason.or(second.reason),
+        "grader" => lost.and_then(|seen| seen.reason.clone()),
+        _ => None,
+    };
+    Ok((decision, calls, session.objects, explained))
 }
 
 // Follow the original names. A change anywhere along a chain can redirect
@@ -468,6 +497,7 @@ fn derive(
     }
     let report = trial.report();
     let mut calls = Some(vec![]);
+    let mut explained = false;
     let mut objects = Objects::default();
     let decision = match report.end {
         End::NotStarted => return Err(Refusal::Mismatch),
@@ -497,10 +527,11 @@ fn derive(
                 .find(|e| *e.case.task == **task)
                 .ok_or(Refusal::Mismatch)?;
             let tree = trial.result().ok_or(Refusal::Mismatch)?;
-            let observed = driver.map(|d| observe(checked, entry, tree, d));
+            let observed = driver.map(|d| observe(checked, entry, tree, d, pin.is_some()));
             match observed {
-                Some(Ok((decision, transcript, seen))) => {
+                Some(Ok((decision, transcript, seen, reasons))) => {
                     calls = Some(transcript);
+                    explained = reasons;
                     objects = seen;
                     decision
                 }
@@ -517,13 +548,18 @@ fn derive(
     let format = if let Some(pin) = pin {
         verifier::verify(pin, &checked.env.identity)?;
         blobs.push(objects.keep(pin));
-        "isolated-grade-evidence-1"
+        if explained {
+            EXPLAINED
+        } else {
+            "isolated-grade-evidence-1"
+        }
     } else {
         "grade-evidence-1"
     };
     let evidence = objects.keep(&json!({"format":format,"attempt_digest":trial.attempt(),
         "recheck_digest":checked.digest(),"original_digest":original,"calls":calls}));
     let outcome = decision.outcome();
+    let explanation = decision.explanation;
     let mut checks = decision.checks;
     for check in &mut checks {
         check["evidence_digest"] = json!(evidence);
@@ -563,6 +599,7 @@ fn derive(
         attempt: trial.attempt().into(),
         original: original.map(str::to_owned),
         changed_manifests: changed_manifests(plan, trial),
+        explanation,
     })
 }
 

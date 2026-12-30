@@ -78,15 +78,42 @@ For this probe, input `10 21` should give `63,133`. The trusted controller passe
 
 ### Check a new function
 
-For a task that adds `discounted(n)`, name it in `Probe::RustFunction` even if the original library only has `cost(n)`. The initial health check builds the project alone. If the project builds but the probe cannot compile against its interface, the build stays successful and each external question has no answer. A missing mandatory answer loses after the [control checks](#how-a-verdict-is-reached). Both solution controls must compile the probe and answer all questions before the suite can qualify.
+For a task that adds `discounted(n)`, name it in `Probe::RustFunction` even if the original library only has `cost(n)`. The initial health check builds the project alone. If the project builds but the [probe does not fit its interface](#link-the-probe), the build stays successful and each external question has no answer. A missing mandatory answer loses after the [control checks](#how-a-verdict-is-reached). Both solution controls must compile the probe and answer all questions before the suite can qualify.
 
 All external questions in this suite use one probe. If it needs a missing function, the original cannot answer old questions through it either. Use the project's named tests for old behavior such as `cost(3) == 21`. For independent evidence about that behavior, use an entry point that already exists and can answer both sets of questions, or grade the old interface separately. Never label an unanswered baseline check a regression.
+
+### Link the probe
+
+The verifier compiles the probe against the library that Cargo built. Cargo itself reports [where it put every file](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages), including procedural macros for the host and the search paths of build scripts. This also works with an explicit native target. If the probe does not link, the compiler tries once more with `-Cpanic=abort`, because an edit can force the library to abort. If that fails too, type checks without a linker decide who is responsible.
+
+| What happened | Result |
+| --- | --- |
+| Cargo reports no library with the expected name and type. The edit removed or renamed it, or builds only a `cdylib`. | No answers. The checks fail. |
+| A program that only loads the library does not pass a type check. | `invalid/grader` |
+| The library loads, but the probe does not pass a type check. The function is missing or has another type. | No answers. The checks fail. |
+| The probe passes the type check but does not link. | `invalid/grader` |
+| Cargo built the library only for another target. | `invalid/grader` |
+
+A correct edit that keeps the interface therefore does not lose when only the separate probe cannot link. The price is that some faulty edits give no verdict. For example, a library that calls an undefined external symbol builds without an error. Its probe cannot link, so the grade is `invalid/grader` and not a loss.
+
+Each question starts the finished program in a new sandbox without the build folder. A native program or a probe can need a shared library that only existed there. Before any question, the verifier asks the system's loader for the libraries, as `ldd` does. If one is missing or is not below `/usr`, `/work` or `/tools`, the result is also `invalid/grader`. A static program names no loader and skips this check. So does a program that names another loader.
+
+Project code can print the same messages as Cargo. They only select paths inside the build sandbox. The worst result is a loss or an invalid grade for that edit. They never supply an answer. All these steps share the limit of the build. Reaching it is a broken build.
+
+### Say why there are no answers
+
+`Grade::explanation()` returns a sentence for a person in two cases. It is `None` for every other grade.
+
+- **A missing package.** The grade is `fail/build_break`, and Cargo named a package that it could not get. Builds are offline, so an edit cannot add a package that was not prepared. After a failed build the verifier runs `cargo metadata --frozen` once and reads its error message. It accepts only a package name of at most 64 ASCII letters, digits, hyphens and underscores that starts with a letter. Any other failure is a broken build without an explanation.
+- **A probe or program that cannot run separately.** The grade is `invalid/grader` for one of the reasons above.
+
+**An explanation never decides anything.** The scorer treats these two cases exactly like `broken` and `lost`. Comparisons between observations ignore the name, and a missing package still needs two healthy builds of the unchanged project to count as a loss. When a solution fails while you import a case, `Rejection::detail` gives the same sentence with the ID of the solution. The frozen suite does not contain it.
 
 ### Add the project's tests
 
 For a Cargo integration target `tests/rates.rs`, supply `RustTests` with target `rates` and the complete set of test names, for example `small` and `zero`. In **each** case add `project_tests` to `regression_checks` and `{"check_id":"project_tests","input":"","expected":"ok"}` to the oracle. Only a regression can use this check. Omit the runner and the check together for a suite with only external questions.
 
-Hidden checks build the complete edited project with the usual restoration of managed files. For named tests, `Project::open` first checks the original package in the sandbox. The package at the recipe root must have the named integration target under its own `tests/` folder and a manifest readable by Python 3.11 or later with `tomllib`. If `cargo metadata --frozen` lists a package inside that folder, opening the verifier refuses named tests. A fixture named `Cargo.toml` outside the package graph is ordinary test data. Hidden checks can still run without named tests.
+Hidden checks build the complete edited project with the usual restoration of managed files. For named tests, `Project::open` first checks the original package in the sandbox. The package at the recipe root must have the named integration target under its own `tests/` folder and a manifest readable by Python 3.11 or later with `tomllib`. If `cargo metadata --frozen` lists a package inside that folder, opening the verifier refuses named tests. [Issue #93](https://github.com/IvanDuran02/ModernFlowBench/issues/93) tracks support for such packages. A fixture named `Cargo.toml` outside the package graph is ordinary test data. Hidden checks can still run without named tests.
 
 The regression run restores the entire original `tests/` folder of that one package, including fixtures, and removes additions there. It restores `.cargo/config` and `.cargo/config.toml` at every depth and follows original file links through their full chains. Other members' tests and `src/tests/` stay as edited.
 
@@ -100,9 +127,7 @@ Inspect `Grade::changed_manifests()` for changes to files named `Cargo.toml` and
 
 The runner uses `cargo test --frozen --package <id> --test rates` with the selected package's full ID from Cargo metadata. This distinguishes a dependency with the same name. It uses one job, the build's `--config` pairs and the standard Rust test harness with one test thread. It requires success and a complete, ordered run with the exact names, no ignored or filtered tests and no extra output. Use plain test names even for `#[should_panic]`. For Rust library probes and project tests, the controller sets the Cargo development and release profiles to unwind on panic and turns off link-time optimization for all arms. Custom harnesses and tests embedded in implementation files are outside this rule.
 
-The hidden build still reads the edited Cargo settings. When Cargo puts the native artifact under `x86_64-unknown-linux-gnu/` because of an explicit build target, the probe looks there if the prepared location is empty. The linker searches both the profile's `deps/` directory and all its `build/*/*/out/` directories for dependencies. Rust flags can force a library to abort on panic. If the normal probe cannot link, the compiler tries once with `-Cpanic=abort` within the same build deadline.
-
-A procedural macro built for the host together with an explicit native target can prevent the separate probe from linking. A reference solution with that combination failed qualification on Cargo 1.100. If only the trial introduces the combination, for example by adding its own macro crate to a project with an explicit build target, the same link failure leaves mandatory questions unanswered. The trial loses even if the implementation is correct. [Issue #93](https://github.com/IvanDuran02/ModernFlowBench/issues/93) tracks this limit and support for helper packages under `tests/`.
+The hidden build still reads the edited Cargo settings. Only the folders for output are fixed. An edit can set `build.build-dir`, even to a folder in the read-only source, and Cargo still uses the private scratch space.
 
 This evidence has **`co_resident` assurance**. The project controls code in the test process. It can alter behavior under test, redirect a target or imitate a transcript. The named tests can veto a pass and cannot earn one on their own. Cover important regressions with additional `external` questions. These still compare actual answers outside the sandbox even if project code prints a passing test report.
 
@@ -155,14 +180,14 @@ The [rewards fixture](../crates/bench-cli/src/verifier/fixture.rs) uses [a fresh
 
 All fields and observations are private. Keep them out of reports, telemetry and publication. Use the [suite encoding and limits](suite.md#private-formats). A changed field needs a new format name.
 
-| Field of either evidence document | Meaning and units |
+| Field of an evidence document | Meaning and units |
 | --- | --- |
-| `format` | `grade-evidence-1` for a scripted driver or `isolated-grade-evidence-1` for a pinned external verifier. |
+| `format` | `grade-evidence-1` for a scripted driver or `isolated-grade-evidence-1` for a pinned external verifier. `isolated-grade-evidence-2` has the same fields and at least one call with an `observation-2`. Without one, the bytes stay the same as before, so older grades still open. |
 | `attempt_digest` | SHA-256 of the attempt record. It binds the run setup, scheduled place and trial evidence. |
 | `recheck_digest` | SHA-256 of the suite with the new control evidence. Its index supplies the driver identity, seed and stamp. |
 | `original_digest` | SHA-256 of the first grade for this attempt, or `null` for that grade itself. |
-| `calls` | In order, two observations and up to two unchanged builds. Empty for an adjudication without a test. `null` if the identity changed or the answers could not be stored within the limit. |
-| `calls[].request_digest`, `calls[].seen_digest` | SHA-256 of the array of tree digest, queries and seed, and of the private `observation-1` document. |
+| `calls` | In order, two observations and up to two unchanged builds. Empty for an adjudication without a test. `null` if the identity changed or the answers could not be stored within the limit. `isolated-grade-evidence-2` always has at least two. |
+| `calls[].request_digest`, `calls[].seen_digest` | SHA-256 of the array of tree digest, queries and seed, and of the private [`observation-1` or `observation-2`](suite.md#private-formats) document. |
 
 For isolated checks the grade's `verifier_digest` must also resolve to a `verifier-1` or `verifier-2` document in the manifest. Its SHA-256 must match the identity used for the controls. The host checks the pinned files for replacement or changes before and after each observation.
 
@@ -219,7 +244,7 @@ cargo test --locked -p modernflowbench --lib trial::grading
 
 The [compiler check](../scripts/check-types.py) verifies that a caller cannot create a grader with an unchecked driver. The [independent check](../scripts/check-suite.py) derives the example records byte for byte. It rejects unknown versions, missing fields, malformed digests and impossible call counts. The journal tests lose a process during creation and append, then reopen twice. The offline test uses a run with no worker file or broker.
 
-The prepared Rust labs use the [preparation prerequisites](prepare.md#review-a-build). The library lab grades the original, an incomplete discount, two solutions, a regression and edits to tests and the manifest. The source probe lab runs twice on 20,000 entries totaling 96 MiB, with two relative links. The executable lab checks a crash after printing success, excessive output and a timeout. The library lab also checks a slow optional question and memory pressure during a build or a question. Two more labs cover Cargo profile settings and declared tests, and a task adding a new function. One lab follows 60 CPU-bound questions with a fast one under the same service quota. At the 64-task ceiling and the 100 percent CPU floor, one lab alternates busy and fast questions. Another checks that a hanging mandatory question and a hanging project test each lose with a three-second build limit and one second per question. It measures that both reach their limit and that an early exit does not. The test restoration labs cover edits to helpers and fixtures, moved targets, renamed and removed workspace members, missing development dependencies and unsupported layouts. Qualification checks cover packages inside tests, unreadable manifests and a procedural macro with an explicit target. The path dependency lab builds a library with two local dependencies and checks an edit that introduces them. A separate lab tests a correct edit and a regression when the package depends on an older version of itself. The older Cargo layout is covered by a synthetic directory test. Run the labs in release mode.
+The prepared Rust labs use the [preparation prerequisites](prepare.md#review-a-build). The library lab grades the original, an incomplete discount, two solutions, a regression and edits to tests and the manifest. The source probe lab runs twice on 20,000 entries totaling 96 MiB, with two relative links. The executable lab checks a crash after printing success, excessive output and a timeout. The library lab also checks a slow optional question and memory pressure during a build or a question. Two more labs cover Cargo profile settings and declared tests, and a task adding a new function. One lab follows 60 CPU-bound questions with a fast one under the same service quota. At the 64-task ceiling and the 100 percent CPU floor, one lab alternates busy and fast questions. Another checks that a hanging mandatory question and a hanging project test each lose with a three-second build limit and one second per question. It measures that both reach their limit and that an early exit does not. The test restoration labs cover edits to helpers and fixtures, moved targets, renamed and removed workspace members, missing development dependencies and unsupported layouts. Qualification checks cover packages inside tests, unreadable manifests and a procedural macro with an explicit target. Three more labs cover the [link rules](#link-the-probe) for libraries and programs, including static ones, and the packages that Cargo names. Another grades edits that add a macro, an explicit target and another build folder, each alone and together, with correct and incorrect code. The path dependency lab builds a library with two local dependencies and checks an edit that introduces them. A separate lab tests a correct edit and a regression when the package depends on an older version of itself. Run the labs in release mode.
 
 ```sh
 cargo test --locked --release -p modernflowbench --lib verifier::tests::project -- --ignored --test-threads=1

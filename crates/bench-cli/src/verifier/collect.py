@@ -11,6 +11,9 @@ from pathlib import Path
 
 ANSWER = 65536
 BINARY = 16 << 20
+# How Cargo names a package that it could not get. Builds are offline.
+UNRESOLVED = re.compile(rb"^error: (?:no matching package named|failed to select a version for the requirement|"
+                        rb"failed to get|failed to load source for dependency) `([A-Za-z0-9_-]{1,64})(?:`| = )", re.M)
 
 
 def checked_tests(output, expected):
@@ -97,6 +100,32 @@ def launch_target(group, args, until, command, data, bound, binary=None, manifes
         return output if code == 0 and before == after else None
 
 
+def settings(recipe):
+    argv = recipe["argv"]
+    return [arg for i, name in enumerate(argv) if name == "--config" for arg in (name, argv[i + 1])]
+
+
+def metadata(recipe, *options):
+    # Ask Cargo itself, before any build script or test. Do not invoke a
+    # project's compiler wrappers while resolving the package graph.
+    return (["--chdir", str(Path("/work") / recipe["root"]), "--setenv", "RUSTC", "/tools/bin/rustc",
+             "--setenv", "RUSTC_WRAPPER", "", "--setenv", "RUSTC_WORKSPACE_WRAPPER", ""],
+            ["/tools/bin/cargo", "metadata", "--frozen", "--format-version", "1",
+             "--manifest-path", "Cargo.toml", *settings(recipe), *options])
+
+
+def unresolved(recipe, run):
+    """After a failed build. The answer never decides, so any other failure
+    here is just the broken build, even a verifier fault."""
+    inside, cargo = metadata(recipe, "--color", "never")
+    try:
+        errors = run([*inside, "/usr/bin/sh", "-c", '"$@" 2>&1 >/dev/null || :', "sh", *cargo], b"", 65536)
+    except Exception:
+        errors = None
+    found = UNRESOLVED.search(errors or b"")
+    return {"unresolved": found[1].decode()} if found else "broken"
+
+
 def regressions(job, profile, run):
     recipe = job["recipe"]
     root = Path("/work") / recipe["root"]
@@ -114,17 +143,8 @@ def regressions(job, profile, run):
         if content:
             overlay = source["path"], content
 
-    config = []
-    for index, arg in enumerate(recipe["argv"]):
-        if arg == "--config":
-            config += [arg, recipe["argv"][index + 1]]
-    # Ask Cargo itself, before any build script or test. Do not invoke a
-    # project's compiler wrappers while resolving the package graph.
-    metadata = [*inside, "--setenv", "RUSTC", "/tools/bin/rustc",
-                "--setenv", "RUSTC_WRAPPER", "", "--setenv", "RUSTC_WORKSPACE_WRAPPER", "",
-                "/tools/bin/cargo", "metadata", "--frozen", "--format-version", "1",
-                "--manifest-path", "Cargo.toml", *config, *profile]
-    graph = run(metadata, b"", 16 << 20, manifest=overlay)
+    environment, cargo = metadata(recipe, *profile)
+    graph = run([*environment, *cargo], b"", 16 << 20, manifest=overlay)
     if graph is None:
         raise RuntimeError("cannot load the regression project")
     packages = json.loads(graph)["packages"]
@@ -141,7 +161,7 @@ def regressions(job, profile, run):
         return "ready"
 
     command = ["/tools/bin/cargo", "test", "--frozen", "--jobs", "1", "--target-dir", "/tmp/out",
-               "--package", package["id"], "--test", target, *config, *profile,
+               "--package", package["id"], "--test", target, *settings(recipe), *profile,
                "--", "--test-threads=1", "--color", "never", "--format", "pretty"]
     output = run([*inside, *command], b"", 1 << 20, manifest=overlay)
     return {"tests": output is not None and checked_tests(output.decode(errors="replace"), job["tests"]["names"])}
@@ -149,6 +169,12 @@ def regressions(job, profile, run):
 
 def collect(job, run):
     recipe = job["recipe"]
+    cargo = recipe["argv"][0] == "/tools/bin/cargo"
+    if cargo:
+        # A project can move this folder, even into its read-only source.
+        redirect = ["--config", 'build.build-dir="/tmp/out"']
+        recipe = dict(recipe, argv=recipe["argv"] + redirect)
+        job = dict(job, recipe=recipe)
     # The probe is a separate Rust consumer. Its dependency must supply
     # linkable object code and use the same panic strategy as rustc.
     profile = [arg for name in ("dev", "release")
@@ -169,8 +195,10 @@ def collect(job, run):
     binary = run(command, json.dumps(job).encode(), BINARY)
     if binary == b"probe-unavailable" and job["probe"] != "executable":
         return {"answers": [None] * len(inputs)}
+    if binary == b"probe-unlinked":
+        return "unlinked"
     if not binary or not binary.startswith(b"\x7fELF"):
-        return "broken"
+        return unresolved(recipe, run) if cargo and not binary else "broken"
     answers = []
     # No question can displace the answer to another, even when a response
     # requires escaping in JSON. Leave room for the envelope and check IDs.

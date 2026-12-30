@@ -7,6 +7,7 @@
     { "$ref": "#/$defs/solutions" },
     { "$ref": "#/$defs/components" },
     { "$ref": "#/$defs/observation" },
+    { "$ref": "#/$defs/explainedObservation" },
     { "$ref": "#/$defs/health" },
     { "$ref": "#/$defs/evidence" },
     { "$ref": "#/$defs/rejections" },
@@ -30,6 +31,7 @@
     { "$ref": "#/$defs/linkedCapture" },
     { "$ref": "#/$defs/grade" },
     { "$ref": "#/$defs/isolatedGrade" },
+    { "$ref": "#/$defs/explainedGrade" },
     { "$ref": "#/$defs/verifier" },
     { "$ref": "#/$defs/projectVerifier" }
   ],
@@ -99,6 +101,25 @@
         }
       }
     },
+    "explainedObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "seen"],
+      "properties": {
+        "format": { "const": "observation-2" },
+        "seen": {
+          "oneOf": [
+            { "const": "unlinked" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["unresolved"],
+              "properties": { "unresolved": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$" } }
+            }
+          ]
+        }
+      }
+    },
     "runs": { "type": "array", "items": { "$ref": "#/$defs/sha" }, "minItems": 2, "maxItems": 2 },
     "calls": {
       "type": "array",
@@ -143,6 +164,18 @@
             { "$ref": "#/$defs/calls", "minItems": 2, "maxItems": 4 }
           ]
         }
+      }
+    },
+    "explainedGrade": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "attempt_digest", "recheck_digest", "original_digest", "calls"],
+      "properties": {
+        "format": { "const": "isolated-grade-evidence-2" },
+        "attempt_digest": { "$ref": "#/$defs/sha" },
+        "recheck_digest": { "$ref": "#/$defs/sha" },
+        "original_digest": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/sha" }] },
+        "calls": { "$ref": "#/$defs/calls", "minItems": 2, "maxItems": 4 }
       }
     },
     "verifier": {

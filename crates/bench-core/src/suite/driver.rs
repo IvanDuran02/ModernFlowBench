@@ -9,6 +9,7 @@ use super::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     io, slice,
 };
@@ -35,6 +36,45 @@ pub enum Observation {
     Broken,
     /// The driver failed. This never counts for or against an edit.
     Lost,
+    /// Decides like [`Self::Broken`]. Cargo named this package because it could
+    /// not get it.
+    Unresolved(String),
+    /// Decides like [`Self::Lost`]. The project built, but the driver cannot
+    /// run a separate program with the result.
+    Unlinked,
+}
+
+impl Observation {
+    /// Why an edit has no answers, for a person to read. It never decides.
+    fn reason(&self) -> Option<String> {
+        match self {
+            Self::Unresolved(name) => Some(format!(
+                "Cargo could not get the package `{name}`. Builds are offline and have only the prepared packages."
+            )),
+            Self::Unlinked => Some(
+                "The project built, but the verifier cannot run a separate program with the result. This says nothing about the edit."
+                    .into(),
+            ),
+            Self::Answers(_) | Self::Broken | Self::Lost => None,
+        }
+    }
+    fn plain(self) -> Self {
+        match self {
+            Self::Unresolved(_) => Self::Broken,
+            Self::Unlinked => Self::Lost,
+            plain => plain,
+        }
+    }
+    /// The name of a package. Other text is never repeated.
+    fn named(&self) -> bool {
+        let Self::Unresolved(name) = self else {
+            return true;
+        };
+        let known = |c: u8| c.is_ascii_alphanumeric() || b"-_".contains(&c);
+        name.len() <= 64
+            && name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && name.bytes().all(known)
+    }
 }
 
 /// Supplied by the trusted runner. Each call builds a private copy of the tree
@@ -51,12 +91,32 @@ pub trait Driver {
     fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation;
 }
 
-/// `observation-1`. Equal observations share one document.
+/// `observation-1`, or `observation-2` for a case with a reason. Equal
+/// observations share one document.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+struct Document<'a> {
     format: String,
-    seen: Observation,
+    seen: Cow<'a, Observation>,
+}
+
+fn format(explained: bool) -> &'static str {
+    if explained {
+        "observation-2"
+    } else {
+        "observation-1"
+    }
+}
+
+/// The digest and the bytes, unless they exceed the limit of one document.
+fn write(seen: &Observation) -> Result<(String, Vec<u8>)> {
+    let document = Document {
+        format: format(seen.reason().is_some()).into(),
+        seen: Cow::Borrowed(seen),
+    };
+    let mut bytes = Bounded(Vec::new());
+    serde_json::to_writer(&mut bytes, &document).map_err(|_| Refusal::Limit("answers"))?;
+    Ok((hash(&bytes.0), bytes.0))
 }
 
 /// One driver call. Reopening replays these instead of running anything.
@@ -67,11 +127,12 @@ pub(super) struct Call {
     pub(super) seen_digest: String,
 }
 
-/// An observation and the digest of its document.
-#[derive(Clone, PartialEq, Eq)]
+/// What decides, and the digest of its `observation-1`. All comparisons use
+/// these two, so that a reason found only once cannot change a result.
 pub(super) struct Seen {
     pub(super) digest: String,
     pub(super) what: Observation,
+    pub(super) reason: Option<String>,
 }
 
 fn request(tree: &Tree, queries: &[Query<'_>], seed: u64) -> String {
@@ -104,6 +165,9 @@ pub(super) struct Session<'a> {
     /// Observations so far, and their bytes together.
     seen: BTreeSet<String>,
     size: usize,
+    /// Only grades store reasons. Suites and plans keep `observation-1`.
+    explains: bool,
+    pub(super) explained: bool,
 }
 
 impl<'a> Session<'a> {
@@ -124,9 +188,16 @@ impl<'a> Session<'a> {
             seen,
             calls,
             objects,
+            explains: false,
+            explained: false,
         };
         session.same_driver()?;
         Ok(session)
+    }
+
+    pub(super) fn explaining(mut self, explains: bool) -> Self {
+        self.explains = explains;
+        self
     }
 
     fn same_driver(&self) -> Result<()> {
@@ -138,23 +209,29 @@ impl<'a> Session<'a> {
     }
 
     /// The project decides how much it prints. Stop before that can fill the
-    /// memory, instead of finding out when everything is written down.
-    fn keep(&mut self, seen: Observation) -> Result<Seen> {
-        let format = "observation-1".into();
-        let document = Document { format, seen };
-        let mut bytes = Bounded(Vec::new());
-        let full = |_| Refusal::Limit("answers");
-        serde_json::to_writer(&mut bytes, &document).map_err(full)?;
-        let digest = hash(&bytes.0);
-        if self.seen.insert(digest.clone()) {
-            self.size += bytes.0.len();
+    /// memory, instead of finding out when everything is written down. Returns
+    /// the digest of the stored document too, which includes a reason.
+    fn keep(&mut self, seen: Observation) -> Result<(Seen, String)> {
+        let reason = seen.reason();
+        let explained = reason.as_ref().filter(|_| self.explains);
+        let explained = explained.map(|_| write(&seen)).transpose()?;
+        self.explained |= explained.is_some();
+        let what = seen.plain();
+        let (digest, bytes) = write(&what)?;
+        let (stored, bytes) = explained.unwrap_or_else(|| (digest.clone(), bytes));
+        if self.seen.insert(stored.clone()) {
+            self.size += bytes.len();
             if self.size > MAX_JSON {
                 return Err(Refusal::Limit("answers"));
             }
-            self.objects.add(bytes.0.into());
+            self.objects.add(bytes.into());
         }
-        let what = document.seen;
-        Ok(Seen { digest, what })
+        let seen = Seen {
+            digest,
+            what,
+            reason,
+        };
+        Ok((seen, stored))
     }
 
     pub(super) fn call(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Result<Seen> {
@@ -170,10 +247,13 @@ impl<'a> Session<'a> {
                 what = Observation::Lost;
             }
         }
-        let seen = self.keep(what)?;
+        if !what.named() {
+            what = what.plain();
+        }
+        let (seen, seen_digest) = self.keep(what)?;
         self.calls.push(Call {
             request_digest: request(tree, queries, seed),
-            seen_digest: seen.digest.clone(),
+            seen_digest,
         });
         Ok(seen)
     }
@@ -193,7 +273,7 @@ impl<'a> Session<'a> {
         }
         let alive = |seen: Seen| matches!(seen.what, Observation::Answers(_));
         if tree == base || !alive(self.call(base, queries, seed)?) {
-            return self.keep(Observation::Lost);
+            return Ok(self.keep(Observation::Lost)?.0);
         }
         Ok(seen)
     }
@@ -208,20 +288,29 @@ pub(super) struct Replay<'a> {
 }
 
 impl<'a> Replay<'a> {
+    /// `explained` evidence has a reason at least once. Suites never have one.
     pub(super) fn load(
         identity: &'a str,
         calls: &'a [Call],
+        explained: bool,
         object: &mut impl FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<Self> {
         let mut seen = BTreeMap::new();
+        let mut reasons = false;
         for id in calls.iter().map(|call| call.seen_digest.as_str()) {
             if !seen.contains_key(id) {
                 let document: Document = strict::typed(&fetch(id, object)?, "observation")?;
-                if document.format != "observation-1" {
+                let what = document.seen.into_owned();
+                let reason = what.reason().is_some();
+                if document.format != format(reason) || !what.named() {
                     return Err(Refusal::Format("observation"));
                 }
-                seen.insert(id, document.seen);
+                reasons |= reason;
+                seen.insert(id, what);
             }
+        }
+        if reasons != explained {
+            return Err(Refusal::Format("observation"));
         }
         Ok(Self {
             identity,

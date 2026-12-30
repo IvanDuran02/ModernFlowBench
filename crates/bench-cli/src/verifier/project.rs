@@ -196,6 +196,8 @@ fn collect(
     let job = json!({"recipe":recipe,"probe":pin.probe,"inputs":inputs});
     let answers = match run(tree, job)? {
         Response::Broken => return Some(Observation::Broken),
+        Response::Unresolved(name) => return Some(Observation::Unresolved(name)),
+        Response::Unlinked => return Some(Observation::Unlinked),
         Response::Answers(rows) if rows.len() == inputs.len() => rows,
         _ => return None,
     };
@@ -264,6 +266,8 @@ enum Response {
     ManifestSyntax,
     TestTarget,
     Broken,
+    Unresolved(String),
+    Unlinked,
     Answers(Vec<Option<String>>),
     Tests(bool),
 }

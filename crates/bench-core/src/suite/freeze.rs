@@ -203,6 +203,10 @@ pub struct Rejection {
     pub candidate_id: String,
     pub validation_id: String,
     pub reason: &'static str,
+    /// The solution without answers and why, right after its controls ran. It
+    /// is not part of any record, so a reopened suite does not have it.
+    #[serde(skip)]
+    pub detail: Option<String>,
 }
 
 /// An eligible case and what its controls showed on the unmodified project.
@@ -262,6 +266,7 @@ impl Cases {
                     candidate_id: case.id.into(),
                     validation_id,
                     reason,
+                    detail: proof.detail,
                 }),
                 None => entries.push(Entry {
                     case,
@@ -439,7 +444,7 @@ impl Suite {
     /// objects are not, and neither is any conclusion recorded in them.
     pub fn reopen(digest: &str, mut object: impl FnMut(&str) -> Option<Vec<u8>>) -> Result<Self> {
         let index = Index::find(digest, &mut object)?;
-        let mut replay = Replay::load(&index.driver_digest, &index.calls, &mut object)?;
+        let mut replay = Replay::load(&index.driver_digest, &index.calls, false, &mut object)?;
         replay.verifier = index.verifier.clone();
         let suite = index.build(&mut object, &mut replay)?;
         if suite.digest != digest {
@@ -467,7 +472,7 @@ impl Suite {
         object: &mut impl FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<Self> {
         let index = Index::find(id, object)?;
-        let mut replay = Replay::load(&index.driver_digest, &index.calls, object)?;
+        let mut replay = Replay::load(&index.driver_digest, &index.calls, false, object)?;
         replay.verifier = index.verifier;
         let checked = self.recheck(index.stamp, &mut replay)?;
         if checked.digest() != id {

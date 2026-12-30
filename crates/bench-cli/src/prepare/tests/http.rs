@@ -418,12 +418,29 @@ with open('/tmp/log', 'wb') as log:
             "{path}"
         );
     }
-    transcript(&store);
+    transcript(
+        &store,
+        "CREATE INDEX award_amount ON awards(amount)",
+        include_str!("../../../tests/http/check.py"),
+    );
+    // Older SQLite versions refuse the project's own queries because of this
+    // comment. Preparation and HTTP checks must not depend on that.
+    let comment = "CREATE TABLE days(day TEXT /* date format (ISO) */)";
+    let mut files = project().files().clone();
+    let mut migration = files["db/migrate.sql"].bytes().to_vec();
+    migration.extend(comment.bytes().chain(*b";"));
+    files.insert("db/migrate.sql".into(), File::new(false, &migration));
+    build(Tree::new(files).unwrap()).unwrap();
+    transcript(
+        &store,
+        comment,
+        include_str!("../../../tests/http/comment.py"),
+    );
 }
 
 // Run the verifier-facing calls inside the same sandbox, replacing only
 // the final trusted build script. No project file is a host argument.
-fn transcript(store: &Store) {
+fn transcript(store: &Store, migration: &str, checks: &str) {
     use std::{io::Write, process::Command};
     let mut files = project().files().clone();
     let initial = files.remove("db/migrate.sql").unwrap();
@@ -432,7 +449,7 @@ fn transcript(store: &Store) {
         "db/migrations/02.sql".into(),
         File::new(
             false,
-            b"BEGIN IMMEDIATE; CREATE INDEX award_amount ON awards(amount); COMMIT;",
+            format!("BEGIN IMMEDIATE; {migration}; COMMIT;").as_bytes(),
         ),
     );
     let tree = Tree::new(files).unwrap();
@@ -459,7 +476,7 @@ fn transcript(store: &Store) {
         std::process::id().into(),
         &LIMITS,
     );
-    let (mut command, script) = lab_command(&launch, &document);
+    let (mut command, script) = lab_command(&launch, &document, checks);
     let mut child = command
         .env(
             "XDG_RUNTIME_DIR",
@@ -485,6 +502,7 @@ fn transcript(store: &Store) {
 fn lab_command(
     launch: &std::process::Command,
     document: &Value,
+    checks: &str,
 ) -> (std::process::Command, String) {
     use std::process::{Command, Stdio};
     let mut args: Vec<_> = launch.get_args().collect();
@@ -495,11 +513,7 @@ fn lab_command(
         .unwrap()
         .strip_suffix(include_str!("../build.py"))
         .unwrap();
-    let script = format!(
-        "{helper}\ndocument = {}\n{}",
-        document,
-        include_str!("../../../tests/http/check.py")
-    );
+    let script = format!("{helper}\ndocument = {document}\n{checks}");
     assert_eq!(args.pop().unwrap(), "-c");
     let mut command = Command::new(linux::TIMEOUT);
     command
@@ -517,7 +531,7 @@ fn lab_command(
 fn lab_checks_are_not_command_arguments() {
     let mut launch = std::process::Command::new(linux::TIMEOUT);
     launch.args(["python3", "-c", include_str!("../build.py")]);
-    let (command, script) = lab_command(&launch, &json!({"input":"sample"}));
+    let (command, script) = lab_command(&launch, &json!({"input":"sample"}), "SELECT count(*)");
     assert_eq!(command.get_args().collect::<Vec<_>>(), ["python3", "-"]);
     assert!(script.contains("sample") && script.contains("SELECT count(*)"));
 }

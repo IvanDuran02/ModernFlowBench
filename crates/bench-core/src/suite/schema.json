@@ -408,9 +408,32 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["format", "stamp", "stack", "recipe", "files", "driver_digest", "candidates", "seed", "calls"],
+      "dependentSchemas": {
+        "prepared": { "required": ["verifier"], "properties": { "recipe": { "const": {} } } }
+      },
       "properties": {
         "format": { "const": "frozen-suite-2" },
         "verifier": { "$ref": "#/$defs/projectVerifier" },
+        "prepared": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["record_digest"],
+          "properties": {
+            "record_digest": { "$ref": "#/$defs/sha" },
+            "packages": {
+              "type": "object",
+              "minProperties": 1,
+              "maxProperties": 1024,
+              "propertyNames": { "pattern": "^[A-Za-z0-9._+-]+\\.crate$", "maxLength": 207 },
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["exec", "digest"],
+                "properties": { "exec": { "const": false }, "digest": { "$ref": "#/$defs/sha" } }
+              }
+            }
+          }
+        },
         "stamp": { "$ref": "#/$defs/stamp" },
         "stack": { "$ref": "#/$defs/suite/properties/stack" },
         "recipe": { "$ref": "#/$defs/suite/properties/recipe" },
@@ -558,7 +581,7 @@
         "timeout": { "const": "equal_deadline" },
         "holdout": { "const": null },
         "max_retries": { "const": 0 },
-        "resource": { "const": "synthetic" },
+        "resource": { "enum": ["synthetic", "other"] },
         "matched_blockers": {
           "type": "array",
           "uniqueItems": true,
@@ -678,7 +701,7 @@
         "max_retries": { "enum": [0, 1] },
         "max_attempts": { "type": "integer", "minimum": 1, "maximum": 100000 },
         "max_calls": { "type": "integer", "minimum": 1, "maximum": 1000000000 },
-        "resource": { "const": "synthetic" },
+        "resource": { "enum": ["synthetic", "other"] },
         "matched_blockers": { "$ref": "#/$defs/policy/properties/matched_blockers" },
         "index_digest": { "$ref": "#/$defs/sha" }
       }

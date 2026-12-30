@@ -1,6 +1,7 @@
 pub(crate) mod discovery;
 pub(crate) mod http;
 mod packages;
+mod suite;
 use super::*;
 use crate::broker::tests::Scratch;
 use modernflowbench_core::suite::File;

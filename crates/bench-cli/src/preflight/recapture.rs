@@ -7,8 +7,11 @@ const CHANGED: Problem = Problem(
     "Restore the original inventory, source and policy or run discovery again.",
 );
 
+/// The recaptured project with the exact private documents of its discovery.
 pub struct Snapshot {
     pub manifest: Vec<u8>,
+    pub inventory: Vec<u8>,
+    pub exclusions: Vec<u8>,
     pub tree: Tree,
     pub selection: Value,
     pub stack: Value,
@@ -64,6 +67,7 @@ impl Inventory {
         let (mut inv, blobs, _) = scan.finish(&meta, root.exists(".git")?)?;
         inv["inventory_id"] = json!(self.id);
         let mut hashes = Vec::new();
+        let mut exclusions = Vec::new();
         for (name, text) in blobs {
             let same = if name == "discovery.json" {
                 text.as_bytes() == detail
@@ -74,10 +78,14 @@ impl Inventory {
                 return Err(CHANGED);
             }
             hashes.push(hash(text.as_bytes()));
+            if name == "exclusions.json" {
+                exclusions = text.into_bytes();
+            }
         }
+        let inventory = inv.to_string().into_bytes();
         let created = record["created_ms"].as_u64().ok_or(CHANGED)?;
         if manifest(producer, created.into(), &inv, hashes).as_bytes() != bytes
-            || saved.read("inventory.json", 65536)? != inv.to_string().as_bytes()
+            || saved.read("inventory.json", 65536)? != inventory
         {
             return Err(CHANGED);
         }
@@ -108,6 +116,8 @@ impl Inventory {
         Ok(Snapshot {
             tree,
             manifest: bytes,
+            inventory,
+            exclusions,
             selection: meta,
             stack: inv["stack"].take(),
             excluded,

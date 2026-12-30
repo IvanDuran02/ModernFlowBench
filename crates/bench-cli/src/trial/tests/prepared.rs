@@ -387,6 +387,53 @@ fn a_changed_program_of_an_ordinary_plan_leaves_no_attempt_open() {
     }
 }
 
+/// Files of a worker are stored next to scripts, under their own digests.
+#[test]
+fn a_copy_of_the_program_in_a_project_is_no_script() {
+    let plan = super::installed::plan("gpt-5");
+    for version in [5, 4] {
+        let fake = Fake::new(|inside, _| {
+            executable(&inside.project.join("program"), b"installed");
+            let answer = json!({"version":3,"session":inside.session,"answer":"done"});
+            inside.write(format!("{answer}\n").as_bytes());
+        });
+        let path = fake.0.scratch.0.join("program");
+        executable(&path, b"installed");
+        let agent = || Installed::labelled(&path, plan.expected(), None).unwrap();
+        let open = |program| {
+            let (host, none) = (Box::new(fake.clone()), Installation::default());
+            Runner::open_worker(host, &fake.dir(), &plan, program, none)
+        };
+        let mut runner = super::installed::start(&fake, &plan, agent(), setup().limits);
+        if version == 4 {
+            super::computer::older(&runner.database().unwrap(), version);
+        }
+        let trial = run_next(&mut runner).unwrap();
+        assert!(trial.edit().is_some(), "{:?}", trial.report());
+        let digest = &*runner.run.setup().worker_digest;
+        let copy = journal::object(&runner.database().unwrap(), digest);
+        assert_eq!(copy.as_deref(), Some(b"installed".as_slice()));
+        runner.crash = Some("launched");
+        assert!(run_next(&mut runner).is_err());
+        drop(runner);
+        fake.events();
+        // Without the program it is still no script that anybody may run.
+        executable(&path, b"new version");
+        for program in [None, Some(agent())] {
+            assert_eq!(open(program).err(), Some(Error::Version));
+        }
+        // The older format cannot tell, so it still needs the old program.
+        let recorded = usize::from(version == 5);
+        assert_eq!(fake.events().len(), recorded);
+        let store = grading::Grades::open(&fake.dir(), &plan).unwrap();
+        assert_eq!(store.receipts().unwrap().len(), 1 + recorded);
+        drop(store);
+        executable(&path, b"installed");
+        let runner = open(Some(agent())).unwrap();
+        assert_eq!(runner.receipts().unwrap().len(), 2);
+    }
+}
+
 /// Another sandbox or pool might not find what the lost coordinator started.
 #[test]
 fn only_the_same_sandbox_ends_a_lost_script() {

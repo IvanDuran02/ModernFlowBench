@@ -508,12 +508,13 @@ def subscription_journal(run):
     def fresh():
         db = sqlite3.connect(":memory:", isolation_level=None)
         db.executescript("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA recursive_triggers=ON;")
-        for version in range(1, 5):
+        # Version 4 is another way to go on after version 3.
+        for version in (1, 2, 3, 5):
             db.executescript((ROOT / f"crates/bench-cli/src/trial/v{version}.sql").read_text())
         return db
 
     db = fresh()
-    assert db.execute("PRAGMA user_version").fetchone() == (4,)
+    assert db.execute("PRAGMA user_version").fetchone() == (5,)
 
     def store(objects):
         db.executemany("INSERT INTO object VALUES(?,?)", [(id, txt.encode()) for id, txt in objects.items()])
@@ -529,7 +530,7 @@ def subscription_journal(run):
         raise AssertionError(f"journal accepted {statement}")
 
     store(run["objects"])
-    db.execute("INSERT INTO run VALUES(1,?,1)", [run["digest"]])
+    db.execute("INSERT INTO run VALUES(1,?,1,0)", [run["digest"]])
     lease = "INSERT INTO lease VALUES(?,?,?,?,?)"
     launch = "INSERT INTO launch VALUES(?,?)"
     result = "INSERT INTO result VALUES(?,?,?,?,?,?)"
@@ -619,7 +620,7 @@ def subscription_journal(run):
     db = fresh()
     store(run["objects"])
     store(run["trials"][0]["objects"])
-    db.execute("INSERT INTO run VALUES(1,?,0)", [run["digest"]])
+    db.execute("INSERT INTO run VALUES(1,?,0,0)", [run["digest"]])
     db.execute(lease, ["1" * 32, 0, "boot", "7" * 64, None])
     db.execute(launch, [0, "1" * 32])
     db.execute(result, ["1" * 32, run["trials"][0]["attempt"], None, 1, 2000, "rate"])

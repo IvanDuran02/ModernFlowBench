@@ -269,7 +269,7 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 
 ## Private formats
 
-**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3`, `trial-3` and versions 3 and 4 of the run journal, since a trial with OpenCode records its model, tokens and calls. Earlier records keep their original bytes and digests.
+**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3`, `trial-3` and versions 3 to 5 of the run journal, since a trial with OpenCode records its model, tokens and calls. Earlier records keep their original bytes and digests.
 
 The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting. In the third the [provider's own numbers](#reported-usage) count.
 
@@ -371,15 +371,21 @@ Earlier trials could list the same change under both `managed` and `protected`. 
 
 Version 2 of the run journal adds one append-only table. Its `activity.record` names the frozen attempt digest and `activity.digest` names the private activity object. These rows are committed with the result. Version 1 journals reopen without migration. The receipt and trial fields do not change.
 
-New runs of either kind use [version 4](../crates/bench-cli/src/trial/v4.sql). It adds the append-only table `computer` to the tables of version 2, or of version 3 for a subscription. The first row is from the start of the run. Another one follows before a launch if anything differs from the last row. It never stops a run. Read the rows with `Grades::computers`. Versions 1 to 3 continue without migration and have no such rows.
+New runs of either kind use [version 5](../crates/bench-cli/src/trial/v5.sql). It adds the append-only table `computer` to the tables of version 2, or of version 3 for a subscription. The first row is from the start of the run. The coordinator looks again before each launch and after each attempt that was launched, before it records the result. If anything differs from the last row, it adds another one. This never stops a run. Read the rows with `Grades::computers`.
 
 | Field | Meaning |
 | --- | --- |
-| `cell` | Zero-based place in the schedule whose launch came next. |
+| `cell` | Zero-based place in the schedule. Without an `attempt` it is the one whose launch came next. |
+| `attempt` | The attempt that had been launched when somebody noticed the change. Its worker may have seen both states. For an attempt whose coordinator was lost, the change can also have come later, until the run was opened again. |
 | `kernel` | Release of the running kernel, as in `uname -r`. |
 | `bin_ns`, `lib_ns` | When `/usr/bin` and `/usr/lib` last changed (`ctime`), in nanoseconds since 1970. |
+| `lib64_ns`, `multiarch_ns` | The same for `/usr/lib64` and `/usr/lib/x86_64-linux-gnu`, where Fedora and Debian have most libraries. Empty if there is no such folder. |
 
-A new row is a sign and no proof. Most system updates replace files in these two folders, but so does the installation of an unrelated program. A file rewritten in place or changed in a subfolder leaves no sign.
+A new row is a sign and no proof. Most system updates replace files in these folders, but so does the installation of an unrelated program. A file rewritten in place or changed in another subfolder leaves no sign.
+
+`run.installed` is 1 for a run with an [installed program](#private-executable-protocol-v3) and 0 for a script. After an update of the program, a lost attempt is recorded first even if a worker has left a copy of the program in its project.
+
+Earlier runs continue without migration. [Version 4](../crates/bench-cli/src/trial/v4.sql) looks only before a launch and only at the kernel, `/usr/bin` and `/usr/lib`, so its rows have no attempt and no other folders. Versions 1 to 3 have no such rows. None of them says which kind of worker a run has. If a worker has left an exact copy of the installed program, open such a run with the old program first.
 
 A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
 

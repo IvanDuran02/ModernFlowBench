@@ -333,7 +333,8 @@ fn main() {
 
         code, screen, out, _ = person("--inventory", discover(rust), "--toolchain", toolchain, keys=b"y\n")
         assert code == 0, screen
-        code, screen, out, asked = person(keys=b"", step=[*follow(out)[:-1], str(file)])
+        build = follow(out)[:-1]
+        code, screen, out, asked = person(keys=b"", step=[*build, str(file)])
         assert code == 0 and not asked, screen
         check = follow(out)
         assert check[:2] == ["suite", "validate"] and len(check) == 8, check
@@ -360,6 +361,27 @@ fn main() {
         frozen = suite(freeze)
         assert frozen == suite(freeze), "the same suite again"
         assert (home / f"stage_{frozen['refs']['suite_id']}.json").is_file(), frozen
+
+        # An edit that a limit stops shows nothing. Without that rule the hanging
+        # one would count as incomplete, and the case as eligible.
+        slow = dict(cases["cases"][1], task_id="slow_cap", canary="mfb-canary-" + "2" * 32)
+        body = "    if n == 5000 { loop {} }\n    if n == 101 { 700 } else { n * 7 }\n"
+        text = "pub fn cost(n: usize) -> usize {\n" + body + "}\n"
+        slow["partial"] = {"src/lib.rs": dict(exec=False, encoding="utf8", data=text)}
+        file.write_text(json.dumps(dict(cases, cases=[cases["cases"][0], slow])))
+        code, screen, out, _ = person(keys=b"", step=[*build, str(file)])
+        assert code == 0, screen
+        check = follow(out)
+        before = sorted(home.iterdir())
+        code, screen, out, asked = person(keys=b"y\n", step=check, when=CHECK)
+        assert asked and code == 3 and not out, screen
+        assert b"unverified   slow_cap\n" in screen and screen.count(b"Rejected") == 1, screen
+        data = suite(check, 3, "incomplete")
+        assert [row["reason"] for row in data["rejected"]] == ["unverified"] and not data["refs"], data
+        log = subprocess.run([bench, *check], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        assert log.returncode == 3 and b"unverified\n" in log.stderr and b"_cap" not in log.stderr + log.stdout, log
+        saved = [path.name for path in sorted(home.iterdir()) if path not in before]
+        assert all(name.startswith("grant_") for name in saved), f"only the yes is new: {saved}"
         print("Two offline builds each of an API and a Rust library, and a frozen suite from its cases.")
 print("The prepare command asks once, stores nothing without a yes and keeps paths private.")
 if not asks:

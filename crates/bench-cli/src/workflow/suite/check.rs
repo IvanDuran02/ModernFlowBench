@@ -263,7 +263,7 @@ fn start<'a>(
     let claim = claim(&check.pin, &check.tree);
     room(free).admit(claim).map_err(|_| Stop::Room)?;
     let (_, installed) = rust::library(&check.toolchain, "any")?;
-    Ok(Project::open(
+    let project = Project::open(
         store,
         &check.tree,
         &check.parts.record,
@@ -271,7 +271,9 @@ fn start<'a>(
         check.pin.clone(),
         &check.pin.digest(),
         room(free),
-    )?)
+    )?;
+    // Otherwise a busy computer could turn a right answer into a missing one.
+    Ok(project.strict())
 }
 
 fn validate_with(

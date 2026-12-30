@@ -72,7 +72,7 @@ pub fn failed(stop: &Stop) -> Option<(u8, &'static str, &'static str)> {
         Stop::Lost(_) => (
             3,
             INCOMPLETE,
-            "The verifier did not answer for every case. Nothing was saved, because a busy computer must not decide which cases a suite has. Try again. If that does not help, raise memory_mib or timeout_seconds in the cases file and run bench suite build again.",
+            "Not every case has a usable result. Nothing was saved, because a limit that stops a build or an answer must not decide which cases a suite has. Try again when the computer is less busy. If the same case has no result again, change its edits, raise question_timeout_seconds, timeout_seconds or memory_mib in the cases file and run bench suite build again, or leave the case out.",
         ),
         Stop::NoneEligible(_) => (
             2,
@@ -92,7 +92,7 @@ pub fn failed(stop: &Stop) -> Option<(u8, &'static str, &'static str)> {
         Stop::Stale => (
             2,
             CONFIG,
-            "The cases, the tools or this version of ModernFlowBench are not the ones of the validation. Run bench suite validate again.",
+            "The cases, the tools or the grading code of ModernFlowBench are not the ones of the validation. Run bench suite validate again.",
         ),
         Stop::Stage(_)
         | Stop::Source(_)
@@ -130,7 +130,9 @@ fn advice(reason: &str) -> &'static str {
         "regression_missed" => {
             "The regression edit has to meet every requirement and fail nothing but regression checks."
         }
-        _ => "The verifier gave no usable answer.",
+        _ => {
+            "A limit on time, memory or processes stopped a build or an answer, or the verifier failed. That says nothing about the edits. With project_tests, no example edit can add a Cargo package below tests/."
+        }
     }
 }
 

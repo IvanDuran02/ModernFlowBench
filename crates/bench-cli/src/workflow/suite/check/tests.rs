@@ -126,6 +126,8 @@ struct Fake {
     lost: Option<usize>,
     /// Any tool changes after this call.
     changed: Option<usize>,
+    /// Every answer is almost as long as one can be.
+    long: bool,
 }
 
 fn cost(source: &str, n: usize) -> Option<usize> {
@@ -182,7 +184,10 @@ impl Driver for Fake {
         }
         let answer = |query: &Query| cost(source, query.input.parse().unwrap());
         let row = |query: &Query| {
-            let answer = answer(query).map(|n| n.to_string());
+            let mut answer = answer(query).map(|n| n.to_string());
+            if self.long {
+                answer = answer.map(|text| "0".repeat(60_000) + &text);
+            }
             (query.check_id.to_owned(), answer)
         };
         Observation::Answers(queries.iter().map(row).collect())
@@ -448,6 +453,49 @@ fn only_what_the_verifier_showed_gets_into_a_suite() {
 }
 
 #[test]
+fn a_finished_check_waits_for_another_command_and_refuses_too_long_answers() {
+    let Some(lab) = Lab::new() else { return };
+    let selection = lab.save(&example(), &[1]);
+    let check = lab.allowed(&selection);
+    let mut driver = Fake {
+        pin: Some(check.value.pin.clone()),
+        ..Fake::default()
+    };
+    let driver = Cell::new(Some(&mut driver));
+    let shown = validate_with(lab.state(), check, |_, _, attempt| {
+        let suite = attempt(driver.take().unwrap());
+        let other = stages::lock(lab.state()).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(other);
+        });
+        suite
+    });
+    assert!(shown.is_ok(), "{:?}", shown.err());
+
+    let mut many = example();
+    let checks = many["cases"][0]["checks"].as_array_mut().unwrap();
+    let ids: Vec<_> = (0..600).map(|n| format!("more_{n}")).collect();
+    for (n, id) in ids.iter().enumerate() {
+        let input = (1000 + n).to_string();
+        checks.push(json!({"check_id":id,"input":input,"expected":"0"}));
+    }
+    many["cases"][0]["requirements"][0]["checks"]
+        .as_array_mut()
+        .unwrap()
+        .extend(ids.into_iter().map(Value::from));
+    let selection = lab.save(&many, &[1]);
+    let before = lab.saved();
+    let mut driver = Fake {
+        long: true,
+        ..Fake::default()
+    };
+    let refused = lab.validate(&selection, &mut driver).err();
+    assert!(matches!(refused, Some(Stop::Large)), "{refused:?}");
+    assert_eq!(lab.saved(), before);
+}
+
+#[test]
 fn a_suite_needs_all_eligible_cases_of_one_unchanged_validation() {
     let Some(lab) = Lab::new() else { return };
     let selection = lab.save(&example(), &[1, 2]);
@@ -636,7 +684,12 @@ fn a_check_starts_only_alone_and_with_enough_room() {
         scratch_bytes: (256 << 20) + (2 << 30),
         files: 4 + 10_000,
     };
-    assert!(start(&check, &store, enough, &place).is_ok());
+    let project = start(&check, &store, enough, &place);
+    let Ok(project) = project else {
+        panic!("{:?}", project.err());
+    };
+    assert!(project.strict, "a limit is no evidence about an edit");
+    drop(project);
     for less in [
         |free: &mut Limits| free.ram_bytes -= 1,
         |free: &mut Limits| free.processes -= 1,

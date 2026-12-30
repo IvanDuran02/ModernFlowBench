@@ -267,9 +267,9 @@ Because this runs code of the project, the command first shows what it will do
 and asks one question. The screen lists the project, the cases, the tools, the
 build command, how the checks reach the project, the limits, what is kept, and
 the most builds and the longest time. There is no option that answers for you.
-A yes counts for the same source, tools, `verifier` settings, cases and version
-of ModernFlowBench. A yes to `prepare` is not enough. After the yes everything
-is read again, and any difference stops the command.
+A yes counts for the same source, tools, `verifier` settings, cases and grading
+code of ModernFlowBench. A yes to `prepare` is not enough. After the yes
+everything is read again, and any difference stops the command.
 
 | Reason of a rejected case | What to change |
 | --- | --- |
@@ -281,9 +281,24 @@ is read again, and any difference stops the command.
 | `partial_unchanged` | The incomplete edit does not build or changes no answer. |
 | `regression_missed` | The harmful edit fails no regression check, or something else. |
 
-If the verifier gives no usable answer for a case (`unverified`), nothing is
-saved and the exit code is 3. A busy computer must not decide which cases a
-suite has. The yes is kept, so a repeat asks nothing.
+A case without a usable result is `unverified`. Then nothing is saved, not even
+for the other cases, and the exit code is 3. The yes is kept, so a repeat asks
+nothing. There are three causes:
+
+- **A limit on time, memory or processes** stopped a build or an answer. That can
+  happen because the computer is busy, so it never counts for or against an
+  edit. Try again. An edit that needs more every time cannot be tried: make it
+  faster, raise `question_timeout_seconds`, `timeout_seconds` or `memory_mib`,
+  or leave the case out.
+- **An example edit adds a Cargo package below `tests/`** and the file has
+  `project_tests`. The verifier restores that folder, so the edit cannot load.
+  Trying again does not help. Put the package elsewhere or leave the case out.
+- **The verifier itself failed.** Try again.
+
+An answer that depends on time in another way, for example because the program
+gives up early by itself, can still change on a busy computer. If both runs of an
+edit differ, the case is `unstable`. If both change in the same way, nothing
+notices it, so keep time out of what the checks read.
 
 ### What the result does not show
 
@@ -304,7 +319,7 @@ in the JSON result says who looks for broken old behavior:
 | 2 | `config` | No case is eligible, a selected case needs another one, or the project or the saved cases changed. |
 | 2 | `missing_dependency` | A tool is missing or not the one of the preparation. |
 | 2 | `usage`, `busy`, `invalid_artifact`, `unsupported` | The message names the next step. |
-| 3 | `incomplete` | Too little free memory, disk space or processes, or no usable answer from the verifier. Try again. |
+| 3 | `incomplete` | Too little free memory, disk space or processes, or a case without a usable result. |
 | 4 | `internal` | Private state is damaged or cannot be written. |
 
 The rejected cases of a run without an eligible one are in `rejected` as well.
@@ -323,9 +338,9 @@ bench suite freeze --validation validation1_0123456789abcdef0123456789abcdef
 The command runs nothing of the project and asks nothing. It takes exactly the
 eligible cases of one validation, reads the stored evidence again and derives
 every result from it. It also reads the project, the tools and the cases again.
-If one of them is not the one that was tried, or another version of
-ModernFlowBench tried them, it refuses. There is no option to go on: restore the
-old state or run `suite validate` again.
+If one of them is not the one that was tried, or a version of ModernFlowBench
+with other grading code tried them, it refuses. There is no option to go on:
+restore the old state or run `suite validate` again.
 
 To leave out an eligible case, validate the others alone. With only a part of
 the validation IDs the command stops and `refs.validation_ids` names all of

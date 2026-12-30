@@ -100,6 +100,7 @@ pub struct Project<'a> {
     pin: Verification,
     identity: String,
     capacity: Capacity,
+    pub(crate) strict: bool,
 }
 
 impl<'a> Project<'a> {
@@ -135,14 +136,24 @@ impl<'a> Project<'a> {
             pin,
             identity,
             capacity,
+            strict: false,
         };
         qualify(project.pin.regression.as_ref(), |target| {
             let job = json!({"recipe":project.recipe,"qualify":target});
             project.run(base, |path| {
-                service(&project.tools, path, &project.pin, job)
+                service(&project.tools, path, &project.pin, true, job)
             })
         })?;
         Ok(project)
+    }
+
+    /// For edits that show what the checks can do. A limit on time, memory or
+    /// processes that stops one of them says nothing about it, so the whole
+    /// observation is lost. In a grade it is a missing answer.
+    #[must_use]
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
     }
 
     fn run(&self, tree: &Tree, launch: impl FnOnce(&Path) -> Option<Response>) -> Option<Response> {
@@ -266,7 +277,11 @@ impl Driver for Project<'_> {
             &self.pin,
             tree,
             queries,
-            |source, job| self.run(source, |path| service(&self.tools, path, &self.pin, job)),
+            |source, job| {
+                self.run(source, |path| {
+                    service(&self.tools, path, &self.pin, self.strict, job)
+                })
+            },
         )
         .unwrap_or(Observation::Lost)
     }
@@ -312,7 +327,13 @@ fn command(
     run
 }
 
-fn service(tools: &Tools, source: &Path, pin: &Verification, mut job: Value) -> Option<Response> {
+fn service(
+    tools: &Tools,
+    source: &Path,
+    pin: &Verification,
+    strict: bool,
+    mut job: Value,
+) -> Option<Response> {
     let mut random = [0; 16];
     File::open("/dev/urandom")
         .ok()?
@@ -321,6 +342,7 @@ fn service(tools: &Tools, source: &Path, pin: &Verification, mut job: Value) -> 
     let questions = job["inputs"].as_array().map_or(0, Vec::len);
     job["stage_seconds"] = json!(pin.limits.timeout_seconds);
     job["question_seconds"] = json!(pin.question_timeout_seconds);
+    job["strict"] = json!(strict);
     let mut child = command(tools, source, pin, questions, u128::from_be_bytes(random))
         .env("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")?)
         .spawn()

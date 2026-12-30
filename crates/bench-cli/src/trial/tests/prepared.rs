@@ -347,6 +347,64 @@ fn a_lost_attempt_is_recorded_before_the_program_is_checked() {
     assert_eq!(trial.report().end, End::Interrupted);
 }
 
+/// Only a subscription pins the program in its plan.
+#[test]
+fn a_changed_program_of_an_ordinary_plan_leaves_no_attempt_open() {
+    let plan = super::installed::plan("gpt-5");
+    // Somebody can also forget the program.
+    for forgotten in [false, true] {
+        let fake = Fake::new(|_, _| ());
+        let path = fake.0.scratch.0.join("program");
+        let open = |program| {
+            let (host, none) = (Box::new(fake.clone()), Installation::default());
+            Runner::open_worker(host, &fake.dir(), &plan, program, none)
+        };
+        executable(&path, b"installed");
+        let agent = || Installed::inspect(&path, plan.expected(), None).unwrap();
+        let mut runner = super::installed::start(&fake, &plan, agent(), setup().limits);
+        runner.crash = Some("launched");
+        let lost = Some(Error::Stuck("launched".into()));
+        assert_eq!(run_next(&mut runner).err(), lost);
+        drop(runner);
+        fake.events();
+        executable(&path, b"new version");
+        let other = || (!forgotten).then(agent);
+        assert_eq!(open(other()).err(), Some(Error::Version));
+        assert_eq!(fake.events(), ["clear [1, 1, 0]"]);
+        let store = grading::Grades::open(&fake.dir(), &plan).unwrap();
+        let ungraded = Error::Refused(Refusal::Config("not graded yet"));
+        let report = crate::report::Report::read(&store, None, None);
+        assert_eq!(report.err(), Some(ungraded));
+        drop(store);
+        // Once is enough, and nothing else has started.
+        let before = journal(&fake);
+        assert_eq!(open(other()).err(), Some(Error::Version));
+        assert_eq!((journal(&fake), fake.events()), (before, Vec::new()));
+        executable(&path, b"installed");
+        let runner = open(Some(agent())).unwrap();
+        assert_eq!(runner.receipts().unwrap().len(), 1);
+        assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+    }
+}
+
+/// Another sandbox or pool might not find what the lost coordinator started.
+#[test]
+fn only_the_same_sandbox_ends_a_lost_script() {
+    let plan = locked();
+    let fake = Fake::new(|_, _| ());
+    let mut runner = fake.create(&plan).unwrap();
+    runner.crash = Some("launched");
+    assert!(run_next(&mut runner).is_err());
+    drop(runner);
+    fake.events();
+    let before = journal(&fake);
+    let other = Fake(fake.0.clone(), "fake-2");
+    assert_eq!(other.open(&plan).err(), Some(Error::Version));
+    assert_eq!((journal(&fake), fake.events()), (before, Vec::new()));
+    fake.open(&plan).unwrap();
+    assert_eq!(fake.events(), ["clear [1, 1, 0]"]);
+}
+
 #[test]
 fn tools_are_read_again_before_a_launch_if_somebody_wrote_them() {
     let (plan, copy) = (project(), copy());

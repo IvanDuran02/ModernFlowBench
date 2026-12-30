@@ -144,10 +144,24 @@ IFS=: read -r _ _ group </proc/self/cgroup && exec /usr/bin/cat \"/sys/fs/cgroup
 /// The worker takes the place of this shell when the first line arrives.
 const WAIT: &str = "echo ready && read -r _ && exec \"$@\"";
 
-/// The drivers in this folder print the real name of the computer and those of
-/// its devices, such as a headset. Without sound it does not exist, and then
-/// Bubblewrap cannot put anything there.
-const SOUND: &str = "/proc/asound";
+/// Text that can name the disk or the computer, or say whose keys, swap file
+/// and kernel these are.
+const FILES: [&str; 5] = [
+    "/proc/bootconfig",
+    "/proc/cmdline",
+    "/proc/keys",
+    "/proc/swaps",
+    "/proc/version",
+];
+/// Drivers print the names of devices, disks and servers here. Many devices
+/// have the name of their owner.
+const FOLDERS: [&str; 5] = [
+    "/proc/asound",
+    "/proc/bus",
+    "/proc/driver",
+    "/proc/fs",
+    "/proc/scsi",
+];
 
 /// The kernel only gives out memory in these.
 pub(super) fn page() -> u64 {
@@ -200,7 +214,7 @@ fn arguments(
     limits: &Limits,
     seconds: u64,
     (extra, version): (&Extra, u8),
-    sound: bool,
+    exists: fn(&str) -> bool,
 ) -> Vec<String> {
     let [env, files] = extra.arguments();
     let text = |rows: &[&str]| rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>();
@@ -257,13 +271,13 @@ fn arguments(
         args.extend(text(&["--symlink", target, link]));
     }
     args.extend(text(&["--proc", "/proc"]));
-    // Names of keys and of the disk that this computer started from.
-    for private in ["/proc/keys", "/proc/cmdline"] {
+    // Some depend on the kernel. Bubblewrap cannot put anything where nothing is.
+    for private in FILES.into_iter().filter(|path| exists(path)) {
         args.extend(text(&["--ro-bind", "/dev/null", private]));
     }
-    if sound {
-        args.extend(text(&["--perms", "0555", "--tmpfs", SOUND]));
-        args.extend(text(&["--remount-ro", SOUND]));
+    for private in FOLDERS.into_iter().filter(|path| exists(path)) {
+        args.extend(text(&["--perms", "0555", "--tmpfs", private]));
+        args.extend(text(&["--remount-ro", private]));
     }
     args.extend(text(&["--dev", "/dev"]));
     for (size, place) in [
@@ -340,9 +354,9 @@ impl Host for Systemd {
             inference: None,
         };
         // Neither do they contain what only some runs supply. A computer can
-        // load its sound drivers later, and no worker notices them.
+        // load a driver later, and no worker notices it.
         let none = (&Extra::default(), wire::SCRIPT);
-        let arguments = arguments("", "", &limits, 0, none, true);
+        let arguments = arguments("", "", &limits, 0, none, |_| true);
         digest(&json!(["sandbox-1", arguments]))
     }
 
@@ -409,8 +423,9 @@ impl Systemd {
             socket.set_write_timeout(Some(TICK))?;
         }
         let kind = (spec.extra, spec.version);
-        let sound = Path::new(SOUND).exists();
-        let mut args = arguments(spec.name, &handle, &limits, spec.seconds, kind, sound);
+        // If nobody can tell, Bubblewrap fails rather than show it.
+        let exists = |path: &str| Path::new(path).try_exists().unwrap_or(true);
+        let mut args = arguments(spec.name, &handle, &limits, spec.seconds, kind, exists);
         let stdin = match &pin {
             Some((file, _)) => {
                 let start = args
@@ -880,14 +895,14 @@ fn installed_launch_binds_the_program_read_only() {
         .unwrap();
     let limits = super::tests::setup().limits;
     let installed = (&extra, wire::INSTALLED);
-    let args = arguments("unit", "worker", &limits, 1, installed, true);
+    let args = arguments("unit", "worker", &limits, 1, installed, |_| true);
     assert!(
         args.windows(3)
             .any(|w| w == ["--ro-bind", file, "/tools/agent"])
     );
     assert!(args.ends_with(&["/adapter".to_owned(), "--mfb-v3".to_owned()]));
     let none = (&Extra::default(), wire::SCRIPT);
-    let args = arguments("unit", "worker", &limits, 1, none, true);
+    let args = arguments("unit", "worker", &limits, 1, none, |_| true);
     assert!(!args.iter().any(|s| s == file));
     assert_eq!(args.last().unwrap(), "--mfb-v2");
 }
@@ -895,19 +910,24 @@ fn installed_launch_binds_the_program_read_only() {
 #[test]
 fn names_of_this_computer_are_hidden_after_proc_is_there() {
     let limits = super::tests::setup().limits;
-    let hidden = |sound| {
+    let args = |exists| {
         let none = (&Extra::default(), wire::SCRIPT);
-        let args = arguments("unit", "worker", &limits, 1, none, sound);
-        let at = |rows: &[&str]| args.windows(rows.len()).position(|args| args == rows);
-        let proc = at(&["--proc", "/proc"]).unwrap();
-        let after = |rows: &[&str]| at(rows).is_some_and(|place| place > proc);
-        assert!(after(&["--ro-bind", "/dev/null", "/proc/keys"]));
-        assert!(after(&["--ro-bind", "/dev/null", "/proc/cmdline"]));
-        let empty = after(&["--perms", "0555", "--tmpfs", SOUND]);
-        assert_eq!(empty, after(&["--remount-ro", SOUND]));
-        empty
+        arguments("unit", "worker", &limits, 1, none, exists)
     };
-    assert!(hidden(true));
-    // Bubblewrap would fail without this folder.
-    assert!(!hidden(false));
+    let all = args(|_| true);
+    let at = |rows: &[&str]| all.windows(rows.len()).position(|args| args == rows);
+    let proc = at(&["--proc", "/proc"]).unwrap();
+    let hidden = |rows: &[&str]| assert!(at(rows).is_some_and(|n| n > proc), "{rows:?}");
+    for file in ["bootconfig", "cmdline", "keys", "swaps", "version"] {
+        hidden(&["--ro-bind", "/dev/null", &format!("/proc/{file}")]);
+    }
+    for folder in ["asound", "bus", "driver", "fs", "scsi"] {
+        let folder = &*format!("/proc/{folder}");
+        hidden(&["--perms", "0555", "--tmpfs", folder, "--remount-ro", folder]);
+    }
+    // Bubblewrap would fail without one of these places.
+    let some = args(|path| path != "/proc/asound" && path != "/proc/swaps");
+    let left: Vec<_> = all.iter().filter(|arg| !some.contains(arg)).collect();
+    assert_eq!(left, ["/proc/swaps", "/proc/asound", "/proc/asound"]);
+    assert_eq!(all.len() - some.len(), 3 + 6);
 }

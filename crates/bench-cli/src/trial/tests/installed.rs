@@ -413,7 +413,7 @@ os.write(1, b"done")
     assert_eq!(message["answer"], "done");
 }
 
-pub(super) fn start<'p>(
+pub(in crate::trial) fn start<'p>(
     fake: &Fake,
     plan: &'p Locked,
     agent: Installed,

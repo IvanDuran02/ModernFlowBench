@@ -77,14 +77,39 @@ users = [open(f"/proc/{process}/uid_map").read().split() for process in ("1", "s
 RESULT = {"found": found, "mounts": mounts, "users": users}
 "#;
 
+/// A file on this computer, or nothing.
+fn read(path: impl AsRef<Path>) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    text.trim().to_owned()
+}
+
+/// Names of input devices, sticks and disks, and numbers that only they have.
+fn devices() -> Vec<String> {
+    let inputs = read("/proc/bus/input/devices");
+    let lines = inputs.lines().filter_map(|line| {
+        let name = line.strip_prefix("N: Name=");
+        name.or(line.strip_prefix("U: Uniq="))
+    });
+    let mut names: Vec<_> = lines
+        .map(|name| name.trim_matches('"').to_owned())
+        .collect();
+    for (folder, files) in [
+        ("/sys/bus/usb/devices", ["product", "serial"]),
+        ("/sys/block", ["device/model", "device/serial"]),
+    ] {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            // `usb1` is a part of the computer and has the name of its driver.
+            if !entry.file_name().to_string_lossy().starts_with("usb") {
+                names.extend(files.map(|file| read(entry.path().join(file))));
+            }
+        }
+    }
+    names.retain(|name| name.len() > 3);
+    names
+}
+
 /// Names of this computer that no other text should contain.
 fn private() -> Vec<String> {
-    let read = |path: &str| {
-        fs::read_to_string(path)
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
-    };
     let user = Command::new("/usr/bin/id").arg("-un").output().unwrap();
     let names = [
         String::from_utf8(user.stdout).unwrap().trim().to_owned(),
@@ -92,10 +117,8 @@ fn private() -> Vec<String> {
         read("/proc/sys/kernel/hostname"),
         read("/etc/machine-id"),
     ];
-    // Everybody with this kernel can read these.
-    let common = [read("/proc/version"), "root".into(), "/".into()].join(" ");
-    let private = names.into_iter().filter(|name| !common.contains(&**name));
-    private.collect()
+    let private = names.into_iter().chain(devices());
+    private.filter(|name| !"root /".contains(&**name)).collect()
 }
 
 #[test]

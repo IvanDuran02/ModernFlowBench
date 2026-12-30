@@ -148,7 +148,7 @@ impl Fake {
         };
         Self(Arc::new(shared), "fake-1")
     }
-    fn dir(&self) -> PathBuf {
+    pub(super) fn dir(&self) -> PathBuf {
         self.0.scratch.0.join("run")
     }
     pub(super) fn create<'p>(&self, plan: &'p Locked) -> Result<Runner<'p>> {
@@ -169,7 +169,7 @@ impl Fake {
     fn open<'p>(&self, plan: &'p Locked) -> Result<Runner<'p>> {
         Runner::open_on(Box::new(self.clone()), &self.dir(), plan)
     }
-    fn events(&self) -> Vec<String> {
+    pub(super) fn events(&self) -> Vec<String> {
         std::mem::take(&mut self.0.events.lock().unwrap())
     }
 }

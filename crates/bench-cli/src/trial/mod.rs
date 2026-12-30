@@ -323,24 +323,25 @@ impl<'p> Runner<'p> {
         let run = Run::reopen(plan, &journal::setup(&db)?, object)?;
         grading::require_open(dir, &run)?;
         let extra = Extra::new(plan)?;
+        let digest = run.setup().worker_digest.clone();
+        let script = object(&digest).filter(|b| format!("{:x}", Sha256::digest(b)) == *digest);
         // Later trials would not be comparable with the earlier ones.
         let settings = program.as_ref().map(|agent| match plan.subscription() {
             Some(route) => &route.settings_digest,
             None => agent.settings_digest(),
         });
-        if extra.sandbox(&*host, settings) != *run.setup().sandbox_digest {
+        let same = extra.sandbox(&*host, settings) == *run.setup().sandbox_digest;
+        // An ordinary plan does not pin its installed program, so an update of
+        // that looks like another sandbox. The journal has only scripts, and
+        // only they run in a pool, which stops a sandbox in its own way.
+        if !same && (script.is_some() || host.pool().is_some()) {
             return Err(Error::Version);
         }
-        let digest = run.setup().worker_digest.clone();
-        let worker = match &program {
-            Some(agent) => Some(agent.relay()),
-            None => object(&digest).filter(|b| format!("{:x}", Sha256::digest(b)) == *digest),
-        };
         let mut runner = Self {
             program: None,
             tools: RefCell::default(),
             extra,
-            worker: worker.ok_or_else(|| Refusal::Blob(digest.to_string()))?,
+            worker: Vec::new(),
             dir: dir.into(),
             plan,
             run,
@@ -352,6 +353,11 @@ impl<'p> Runner<'p> {
         // What an earlier coordinator left has to end and be recorded, even if
         // no other worker can start with the files of today.
         runner.recover()?;
+        if !same {
+            return Err(Error::Version);
+        }
+        let worker = program.as_ref().map(Installed::relay).or(script);
+        runner.worker = worker.ok_or_else(|| Refusal::Blob(digest.to_string()))?;
         if let Some(agent) = &program
             && agent.verify(plan)? != digest
         {

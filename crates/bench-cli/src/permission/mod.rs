@@ -7,12 +7,16 @@ use crate::{
 use modernflowbench_core::suite::{Namespace, Sha};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    termios::{QueueSelector, tcflush, tcgetwinsize},
+    process::{Signal, kill_current_process_group},
+    termios::{
+        LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush, tcgetattr,
+        tcgetwinsize, tcsetattr,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, BufRead, BufReader, IsTerminal, Write},
+    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     os::fd::AsFd,
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -187,15 +191,24 @@ pub fn attended() -> bool {
 }
 
 /// Ask in the terminal. Nothing in the screen or the question can hide or
-/// replace a line. Keys pressed before the question was visible, pasted with
-/// the command or left over from an earlier answer are not an answer to it.
+/// replace a line. The question itself follows only after a second without any
+/// key. What was typed or pasted before is not an answer to it.
 pub fn terminal(screen: &str, question: &str) -> bool {
     let Ok(input) = io::stdin().as_fd().try_clone_to_owned() else {
         return false;
     };
     let input = File::from(input);
-    let clear = || tcflush(&input, QueueSelector::IFlush).is_ok();
-    let forget = || quiet(clear, || arrives(&input));
+    let Ok(held) = Held::new(&input) else {
+        return false;
+    };
+    let forget = move || {
+        let keys = quiet(|| held.next());
+        let released = held.release();
+        if keys == Keys::Stop {
+            let _ = kill_current_process_group(Signal::INT);
+        }
+        released && keys == Keys::None
+    };
     // The shared reader of `stdin` would keep the rest of a long line for the
     // next question. This one ends with its own question.
     let answer = BufReader::new(&input);
@@ -203,35 +216,81 @@ pub fn terminal(screen: &str, question: &str) -> bool {
     dialog(answer, io::stderr(), forget, columns, screen, question)
 }
 
-/// The terminal program sends a long paste in parts, whenever there is room.
-/// Throw keys away until no more arrive. If they never stop, nobody is asked.
-fn quiet(mut clear: impl FnMut() -> bool, mut more: impl FnMut() -> Option<bool>) -> bool {
-    let end = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < end {
-        if !clear() {
-            return false;
-        }
-        match more() {
-            Some(true) => {}
-            // The last part may have no line end yet. The system does not
-            // report it, and an Enter would complete it.
-            Some(false) => return clear(),
-            None => return false,
-        }
-    }
-    false
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keys {
+    None,
+    Some,
+    /// Ctrl+C.
+    Stop,
+    /// The terminal is gone.
+    Lost,
 }
 
-/// Whether a line arrives within the next moment. A slow connection can leave
-/// gaps in a paste. A person does not notice this pause before the question.
-fn arrives(input: &File) -> Option<bool> {
-    let moment = Timespec {
-        tv_sec: 0,
-        tv_nsec: 200_000_000,
-    };
-    let mut wait = [PollFd::new(input, PollFlags::IN)];
-    let count = poll(&mut wait, Some(&moment)).ok()?;
-    (count == 0 || wait[0].revents().contains(PollFlags::IN)).then_some(count > 0)
+/// A terminal that reports each key at once and shows none. In its usual mode
+/// it says nothing before Enter, so half a word would look like silence.
+struct Held<'a> {
+    input: &'a File,
+    before: Termios,
+}
+
+impl<'a> Held<'a> {
+    fn new(input: &'a File) -> io::Result<Self> {
+        let before = tcgetattr(input)?;
+        let mut mode = before.clone();
+        // Ctrl+C becomes a key as well, so that it cannot end the command
+        // before `release`.
+        mode.local_modes -= LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG;
+        mode.special_codes[SpecialCodeIndex::VMIN] = 0;
+        mode.special_codes[SpecialCodeIndex::VTIME] = 0;
+        tcsetattr(input, OptionalActions::Now, &mode)?;
+        Ok(Self { input, before })
+    }
+
+    /// Throw away what arrives within the next second. People and slow
+    /// connections leave shorter gaps in one word or paste.
+    fn next(&self) -> Keys {
+        let moment = Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        let mut wait = [PollFd::new(self.input, PollFlags::IN)];
+        match poll(&mut wait, Some(&moment)) {
+            Ok(0) => return Keys::None,
+            Ok(_) if wait[0].revents().contains(PollFlags::IN) => {}
+            _ => return Keys::Lost,
+        }
+        let mut keys = [0; 4096];
+        let mut input = self.input;
+        match input.read(&mut keys) {
+            Ok(size @ 1..) if self.stops(&keys[..size]) => Keys::Stop,
+            Ok(1..) => Keys::Some,
+            _ => Keys::Lost,
+        }
+    }
+
+    /// Whether Ctrl+C is among the keys. Zero means that no key does that.
+    fn stops(&self, keys: &[u8]) -> bool {
+        let stop = self.before.special_codes[SpecialCodeIndex::VINTR];
+        self.before.local_modes.contains(LocalModes::ISIG) && stop != 0 && keys.contains(&stop)
+    }
+
+    /// The change back turns a key from the last instant into a line. Clear
+    /// the input once more afterwards.
+    fn release(&self) -> bool {
+        tcsetattr(self.input, OptionalActions::Flush, &self.before).is_ok()
+            && tcflush(self.input, QueueSelector::IFlush).is_ok()
+    }
+}
+
+/// Wait until no key arrives. If they never stop, nobody is asked.
+fn quiet(mut next: impl FnMut() -> Keys) -> Keys {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        match next() {
+            Keys::Some if Instant::now() < end => {}
+            last => return last,
+        }
+    }
 }
 
 fn dialog(

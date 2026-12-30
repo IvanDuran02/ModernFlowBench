@@ -161,9 +161,12 @@ Nothing in this document gives permission to run something, apart from a
 [grant](../crates/bench-cli/src/permission/mod.rs). It is written after a
 person has answered a question in a terminal with `y` or `yes`. End of input
 and any other answer are a no. Keys pressed before a question was visible, or
-left over from the answer to an earlier one, never count. A question therefore
-appears only after 0.2 seconds without input. If input does not stop within
-three seconds, the answer is no. There is no option that answers for the user.
+left over from the answer to an earlier one, never count. The question
+therefore follows its screen only after a second without any key, whether or
+not it was Enter. Keys do not appear in that time, and Ctrl+C works. If they do
+not stop within five seconds, the answer is no. If another program ends the
+command in that time, `stty sane` repairs the terminal. There is no option that
+answers for the user.
 
 Names from the project cannot imitate the screen. Control, direction and
 invisible characters appear as `\u{…}`, and a line that is too long goes on

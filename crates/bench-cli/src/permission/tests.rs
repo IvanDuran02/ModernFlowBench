@@ -9,8 +9,13 @@ use std::{
     cell::Cell,
     fs::File,
     io::Read,
-    os::unix::fs::symlink,
-    process::{Command, Stdio},
+    os::unix::{
+        fs::symlink,
+        process::{CommandExt, ExitStatusExt},
+    },
+    process::{Command, Output, Stdio},
+    sync::{Arc, Mutex},
+    thread::sleep,
 };
 
 const SUBJECT: &str = "5cd69c2cb031853cd25f55fd855df8f0985c1e0774aa90351b4f181e9235e13c";
@@ -308,13 +313,23 @@ fn pseudo_terminal() -> (File, File) {
 
 const ASKS: &str = "MFB_TEST_ASKS";
 
+/// Ctrl+C ends a group of processes, so this gets its own. A test that runs in
+/// the background would pass on that Ctrl+C is ignored. A question that nobody
+/// answers ends after a minute, so a fault cannot hang the test.
 fn asking(questions: &str) -> Command {
-    let mut child = Command::new(std::env::current_exe().unwrap());
+    let start = "import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.alarm(60)
+os.execv(sys.argv[1], sys.argv[1:])";
+    let mut child = Command::new("/usr/bin/python3");
     let name = "permission::tests::keys_for_one_question_never_answer_the_next";
     child
+        .args(["-I", "-S", "-c", start])
+        .arg(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
         .env(ASKS, questions)
-        .env_remove("CI");
+        .env_remove("CI")
+        .process_group(0);
     child
 }
 
@@ -331,21 +346,21 @@ fn paste(person: &File, keys: impl Iterator<Item = String> + Send + 'static) {
     });
 }
 
-/// The answers to two questions that were both asked.
-fn answered(raw: bool, typed: [&str; 2]) -> [bool; 2] {
-    let typed = typed.map(|keys| std::iter::once(keys.to_owned()));
-    let (asked, answers) = conversation(raw, std::iter::empty(), typed);
-    assert_eq!(asked, 2);
-    answers
+struct Talk {
+    seen: String,
+    /// When each awaited text was visible.
+    visible: Vec<Instant>,
+    output: Output,
 }
 
-/// Type each answer once its question is visible. Returns how many questions
-/// were visible and both answers. A question that is never asked is also a no.
-fn conversation<T: Iterator<Item = String> + Send + 'static>(
+/// Type the keys after each awaited text. Ends with the command, even if it
+/// never shows one of them. The terminal must be as it was before.
+fn talk<T: Iterator<Item = String> + Send + 'static>(
     raw: bool,
+    questions: &str,
     early: impl Iterator<Item = String> + Send + 'static,
-    typed: [T; 2],
-) -> (usize, [bool; 2]) {
+    typed: impl IntoIterator<Item = (&'static str, T)>,
+) -> Talk {
     let (mut person, command) = pseudo_terminal();
     let size = Winsize {
         ws_row: 24,
@@ -359,34 +374,66 @@ fn conversation<T: Iterator<Item = String> + Send + 'static>(
         mode.make_raw();
         tcsetattr(&command, OptionalActions::Now, &mode).unwrap();
     }
+    let terminal = person.try_clone().unwrap();
+    let mode = || format!("{:?}", tcgetattr(&terminal).unwrap());
+    let before = mode();
     paste(&person, early);
-    let child = asking("both")
+    let child = asking(questions)
         .stdin(command.try_clone().unwrap())
         .stderr(command)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut seen = String::new();
-    for (before, keys) in typed.into_iter().enumerate() {
-        while seen.matches("[y/N]").count() <= before {
+    let (mut seen, mut from, mut visible) = (String::new(), 0, Vec::new());
+    for (text, keys) in typed {
+        while !seen[from..].contains(text) {
             let mut some = [0; 4096];
-            // Reading ends with the command, even if it did not ask.
             let Ok(size) = person.read(&mut some) else {
                 break;
             };
             seen.push_str(std::str::from_utf8(&some[..size]).unwrap());
         }
-        paste(&person, keys);
+        if let Some(found) = seen[from..].find(text) {
+            from += found + text.len();
+            visible.push(Instant::now());
+            paste(&person, keys);
+        }
     }
-    assert!(seen.contains("\n  > x"), "{seen}");
     let output = child.wait_with_output().unwrap();
-    let output = String::from_utf8(output.stdout).unwrap();
-    let answers = ["first", "second"].map(|name| {
-        let answer = |yes| output.lines().any(|line| line == format!("{name} {yes}"));
-        assert_ne!(answer(true), answer(false), "{output}");
-        answer(true)
-    });
-    (seen.matches("[y/N]").count(), answers)
+    assert_eq!(mode(), before);
+    Talk {
+        seen: seen.replace('\r', ""),
+        visible,
+        output,
+    }
+}
+
+const QUESTION: &str = "[y/N] ";
+
+/// The answers to two questions that were both asked.
+fn answered(raw: bool, typed: [&str; 2]) -> [bool; 2] {
+    let typed = typed.map(|keys| std::iter::once(keys.to_owned()));
+    conversation(raw, std::iter::empty(), typed)
+}
+
+/// Each question follows directly below its screen, whatever was typed.
+fn conversation<T: Iterator<Item = String> + Send + 'static>(
+    raw: bool,
+    early: impl Iterator<Item = String> + Send + 'static,
+    typed: [T; 2],
+) -> [bool; 2] {
+    let talk = talk(raw, "two", early, typed.map(|keys| (QUESTION, keys)));
+    for part in ["\n  > x\n\nBuild it? [y/N] ", "Second\n\nRun it? [y/N] "] {
+        assert!(talk.seen.contains(part), "{part}\n{}", talk.seen);
+    }
+    ["first", "second"].map(|name| answer(&talk.output, name))
+}
+
+fn answer(output: &Output, name: &str) -> bool {
+    let shown = String::from_utf8_lossy(&output.stdout);
+    let answer = |yes| shown.lines().any(|line| line == format!("{name} {yes}"));
+    assert_ne!(answer(true), answer(false), "{shown}");
+    answer(true)
 }
 
 #[test]
@@ -397,7 +444,9 @@ fn keys_for_one_question_never_answer_the_next() {
             return;
         }
         println!("first {}", terminal(&"x".repeat(41), "Build it?"));
-        println!("second {}", terminal("Second", "Run it?"));
+        if questions == "two" {
+            println!("second {}", terminal("Second", "Run it?"));
+        }
         return;
     }
     let long = format!("{}y\n", "n".repeat(64));
@@ -415,27 +464,26 @@ fn keys_for_one_question_never_answer_the_next() {
 }
 
 #[test]
-fn keys_count_only_after_a_quiet_moment() {
-    let steps = |more: &[Option<bool>], refused: usize| {
-        let (left, cleared) = (Cell::new(more), Cell::new(0));
-        let clear = || {
-            cleared.set(cleared.get() + 1);
-            cleared.get() != refused
-        };
-        let more = || {
-            let (first, rest) = left.get().split_first().unwrap();
-            left.set(rest);
-            *first
-        };
-        (quiet(clear, more), cleared.get())
-    };
-    // Once more at the end, for a last part without a line end.
-    assert_eq!(steps(&[Some(false)], 0), (true, 2));
-    assert_eq!(steps(&[Some(true), Some(true), Some(false)], 0), (true, 4));
-    assert_eq!(steps(&[Some(true), None], 0), (false, 2));
-    for refused in [1, 2] {
-        assert_eq!(steps(&[Some(false)], refused), (false, refused));
+fn a_question_waits_for_a_second_without_any_key() {
+    for last in [Keys::None, Keys::Stop, Keys::Lost] {
+        let mut keys = [Keys::Some, Keys::Some, last, Keys::Some].into_iter();
+        assert_eq!(quiet(|| keys.next().unwrap()), last);
+        assert_eq!(keys.len(), 1);
     }
+    // A word without Enter. In its usual mode the terminal does not report it.
+    let last = Arc::new(Mutex::new(Instant::now()));
+    let typing = last.clone();
+    let word = (0..30).map(move |_| {
+        sleep(Duration::from_millis(50));
+        *typing.lock().unwrap() = Instant::now();
+        "y".to_owned()
+    });
+    let enter = std::iter::once("\n".to_owned());
+    let talk = talk(false, "one", word, [(QUESTION, enter)]);
+    let silence = talk.visible[0] - *last.lock().unwrap();
+    assert!(silence >= Duration::from_secs(1), "{silence:?}");
+    assert!(talk.seen.contains("\n  > x\n\nBuild it?"), "{}", talk.seen);
+    assert!(!answer(&talk.output, "first"));
 }
 
 #[test]
@@ -444,19 +492,63 @@ fn a_paste_larger_than_the_terminal_holds_answers_nothing() {
     let enter = || once("\n".into());
     let long = "y\n".repeat(50 << 10);
     let early = conversation(false, once(long.clone()), [enter(), enter()]);
-    assert_eq!(early, (2, [false, false]), "before the first question");
+    assert_eq!(early, [false, false], "before the first question");
     for end in ["", "y"] {
         let keys = once(format!("nop\n{long}{end}"));
         let late = conversation(false, std::iter::empty(), [keys, enter()]);
-        assert_eq!(late, (2, [false, false]), "after an answer, {end:?}");
+        assert_eq!(late, [false, false], "after an answer, {end:?}");
     }
-    // Whoever never stops typing is not asked at all.
-    let start = std::time::Instant::now();
-    let endless = std::iter::repeat_with(|| "y\n".repeat(1 << 10));
-    let nobody: [std::iter::Empty<String>; 2] = Default::default();
-    let never = conversation(false, endless, nobody);
-    assert_eq!(never, (0, [false, false]));
-    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}
+
+#[test]
+fn whoever_never_stops_typing_is_not_asked() {
+    let start = Instant::now();
+    let keys = |text: String, pause| {
+        std::iter::repeat_with(move || {
+            sleep(Duration::from_millis(pause));
+            text.clone()
+        })
+    };
+    std::thread::scope(|scope| {
+        for endless in [keys("y\n".repeat(1 << 10), 0), keys("y".into(), 20)] {
+            scope.spawn(move || {
+                let enter = std::iter::once("\n".to_owned());
+                let talk = talk(false, "one", endless, [(QUESTION, enter)]);
+                assert!(talk.visible.is_empty() && !answer(&talk.output, "first"));
+            });
+        }
+    });
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
+/// It would be a key like any other in the second before the question.
+#[test]
+fn ctrl_c_works_before_the_question_and_leaves_the_terminal_as_it_was() {
+    let stop = || std::iter::once("\u{3}".to_owned());
+    let enter = || std::iter::once("\n".to_owned());
+    let nothing = std::iter::empty;
+    let ended = talk(
+        false,
+        "one",
+        nothing(),
+        [("  > x", stop()), (QUESTION, enter())],
+    );
+    assert_eq!(ended.visible.len(), 1, "{}", ended.seen);
+    assert_eq!(ended.output.status.signal(), Some(2));
+    // Another program has turned Ctrl+C off, so here it means nothing.
+    let raw = talk(
+        true,
+        "one",
+        nothing(),
+        [("  > x", stop()), (QUESTION, enter())],
+    );
+    assert_eq!(raw.visible.len(), 2, "{}", raw.seen);
+
+    let (_person, command) = pseudo_terminal();
+    let mut held = Held::new(&command).unwrap();
+    assert!(held.stops(b"a\x03") && !held.stops(b"a"));
+    held.before.special_codes[SpecialCodeIndex::VINTR] = 0;
+    assert!(!held.stops(b"\0"));
 }
 
 #[test]

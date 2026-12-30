@@ -99,6 +99,8 @@ pub(crate) fn service(
         "SystemCallFilter=~@keyring".into(),
         "SystemCallErrorNumber=EPERM".into(),
         "SystemCallArchitectures=native".into(),
+        // Others can lead out of an empty network, such as `AF_VSOCK`.
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK".into(),
     ] {
         run.arg("-p").arg(property);
     }

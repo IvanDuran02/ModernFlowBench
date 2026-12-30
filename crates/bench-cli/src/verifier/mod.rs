@@ -19,7 +19,7 @@ use std::{
 
 pub(crate) const SANDBOX: &str = include_str!("sandbox.py");
 const SERVICES: &str = include_str!("services.py");
-const LIMITS: [&str; 8] = [
+const LIMITS: [&str; 13] = [
     "MemoryMax=256M",
     "MemorySwapMax=0",
     "OOMPolicy=continue",
@@ -28,6 +28,13 @@ const LIMITS: [&str; 8] = [
     "TimeoutStopSec=1",
     "KillMode=control-group",
     "CPUQuota=100%",
+    // Keys of the user belong to the kernel and not to any file.
+    "KeyringMode=private",
+    "SystemCallFilter=~@keyring",
+    "SystemCallErrorNumber=EPERM",
+    "SystemCallArchitectures=native",
+    // Others can lead out of an empty network, such as `AF_VSOCK`.
+    "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
 ];
 
 /// Fixed entry points. Never taken from a project file or a worker message.

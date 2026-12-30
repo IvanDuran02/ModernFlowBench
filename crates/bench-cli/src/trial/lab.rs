@@ -208,6 +208,12 @@ def connect(family, address):
         client.settimeout(1)
         client.connect(address)
 
+def missing(family):
+    try:
+        socket.socket(family, socket.SOCK_DGRAM).close()
+    except OSError as error:
+        return error.errno == 97  # EAFNOSUPPORT
+
 with open("/proc/net/unix") as file:
     names = [line.split()[7] for line in file.readlines()[1:] if len(line.split()) > 7]
 answer({
@@ -222,6 +228,7 @@ answer({
     "capabilities": [l.split()[1] for l in open("/proc/self/status") if l.startswith("CapEff")],
     "links": [name for _, name in socket.if_nameindex()],
     "sockets": names,
+    "families": [n for n in range(64) if n != socket.AF_INET6 and not missing(n)],
     "internet": errno(lambda: connect(socket.AF_INET, ("192.0.2.1", 443))),
     "manager": errno(lambda: connect(socket.AF_UNIX, "/run/user/1000/bus")),
     "usr": errno(lambda: open("/usr/new", "w")),
@@ -267,6 +274,8 @@ answer({
         "capabilities": ["0000000000000000"],
         "links": ["lo"],
         "sockets": [],
+        // Only local sockets, IPv4, and questions about the empty network.
+        "families": [1, 2, 16],
         "internet": "Network is unreachable",
         "manager": "No such file or directory",
         "usr": "Read-only file system",

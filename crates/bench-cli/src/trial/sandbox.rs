@@ -323,6 +323,9 @@ fn arguments(
         "SystemCallFilter=~@keyring syslog perf_event_open",
         "SystemCallErrorNumber=EPERM",
         "SystemCallArchitectures=native",
+        // Others can lead out of an empty network, such as `AF_VSOCK` to the
+        // host of a virtual machine.
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
     ] {
         args.extend(text(&["-p", property]));
     }
@@ -395,6 +398,24 @@ fn arguments(
     args
 }
 
+/// Everything that a worker could notice, except for limits.
+fn identity(hidden: &[(String, bool)], known: &[(&str, &[&str])]) -> String {
+    // The setup of a run lists the limits on their own.
+    let limits = Limits {
+        memory_bytes: 0,
+        project_bytes: 0,
+        home_bytes: 0,
+        scratch_bytes: 0,
+        cpu_percent: 0,
+        tasks: 0,
+        inference: None,
+    };
+    // Neither do they contain what only some runs supply.
+    let none = (&Extra::default(), wire::SCRIPT);
+    let arguments = arguments("", "", &limits, 0, none, hidden);
+    digest(&json!(["sandbox-1", arguments, known]))
+}
+
 pub(super) struct Systemd;
 
 impl Systemd {
@@ -430,23 +451,9 @@ impl Host for Systemd {
     }
 
     fn digest(&self) -> String {
-        // The setup of a run lists the limits on their own.
-        let limits = Limits {
-            memory_bytes: 0,
-            project_bytes: 0,
-            home_bytes: 0,
-            scratch_bytes: 0,
-            cpu_percent: 0,
-            tasks: 0,
-            inference: None,
-        };
-        // Neither do they contain what only some runs supply.
-        let none = (&Extra::default(), wire::SCRIPT);
         // A computer can load a driver later, and no worker notices it. So the
         // rule counts, and not what it hides today.
-        let hidden = [(String::new(), false), (String::new(), true)];
-        let arguments = arguments("", "", &limits, 0, none, &hidden);
-        digest(&json!(["sandbox-1", arguments, KNOWN]))
+        identity(&[(String::new(), false), (String::new(), true)], &KNOWN)
     }
 
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
@@ -1059,7 +1066,23 @@ fn only_known_places_in_proc_stay_visible() {
         let found = at(if folder { &empty } else { &closed });
         assert!(found.is_some_and(|n| n > proc), "{path}");
     }
-    // The same names without any file.
-    let calls = "SystemCallFilter=~@keyring syslog perf_event_open";
-    assert!(at(&["-p", calls]).is_some());
+    // The same names without any file, and the ways out without a network.
+    let calls = "-p SystemCallFilter=~@keyring syslog perf_event_open \
+                 -p SystemCallErrorNumber=EPERM -p SystemCallArchitectures=native \
+                 -p RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK /usr";
+    assert!(args.join(" ").contains(calls));
+}
+
+#[test]
+fn another_way_to_hide_places_is_another_sandbox() {
+    let both = [false, true].map(|folder| (String::new(), folder));
+    let now = Systemd.digest();
+    assert_eq!(now, identity(&both, &KNOWN));
+    // A run must not continue if one of these was different when it started.
+    for hidden in [&both[..0], &both[..1], &both[1..]] {
+        assert_ne!(now, identity(hidden, &KNOWN));
+    }
+    let mut known = KNOWN;
+    known[0].1 = &known[0].1[1..];
+    assert_ne!(now, identity(&both, &known));
 }

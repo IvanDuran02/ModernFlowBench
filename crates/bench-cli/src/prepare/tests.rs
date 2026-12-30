@@ -555,6 +555,19 @@ fn rust_library() {
             "import signal\nsignal.raise_signal(signal.SIGTERM)",
             Error::Signal(15),
         ),
+        // The signal says that only these four kinds of sockets exist.
+        (
+            r#"import errno, signal, socket
+def missing(family):
+    try:
+        socket.socket(family, socket.SOCK_DGRAM).close()
+    except OSError as error:
+        return error.errno == errno.EAFNOSUPPORT
+if {n for n in range(64) if not missing(n)} - {10} == {1, 2, 16}:
+    signal.raise_signal(signal.SIGUSR1)
+"#,
+            Error::Signal(10),
+        ),
         (
             "import os\nos.symlink('/usr/bin', '/tmp/out')",
             Error::Artifact("env".into()),
@@ -732,6 +745,7 @@ fn launch_only_uses_the_confined_helper() {
             "-p", "TimeoutStopSec=1", "-p", "KillMode=control-group",
             "-p", "KeyringMode=private", "-p", "SystemCallFilter=~@keyring",
             "-p", "SystemCallErrorNumber=EPERM", "-p", "SystemCallArchitectures=native",
+            "-p", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
             "/usr/bin/env", "-i", "/usr/bin/python3", "-I", "-S", "-c",
             include_str!("limits.py"), &limits,
             "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user",

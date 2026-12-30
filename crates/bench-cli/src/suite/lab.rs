@@ -81,12 +81,14 @@ const HOSTILE: &str = r#"
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 extern char **environ;
 
@@ -113,8 +115,16 @@ int main(void) {
         inet_pton(AF_INET, "1.1.1.1", &to.sin_addr);
         int s = socket(AF_INET, SOCK_DGRAM, 0);
         found = s >= 0 && !connect(s, (struct sockaddr *)&to, sizeof to);
+        // Every other kind of socket.
+        for (int n = 0; n < 64; n++) {
+            if (n == AF_UNIX || n == AF_INET || n == AF_INET6 || n == AF_NETLINK) continue;
+            found |= socket(n, SOCK_DGRAM, 0) >= 0 || errno != EAFNOSUPPORT;
+        }
         break;
     }
+    case 'q': // Keys of the user, which belong to no file.
+        found = syscall(SYS_keyctl, 6, -4, 0, 0) >= 0 || errno != EPERM;
+        break;
     case 'm': // Leave a mark for the next question, or find one.
         found = readable("/work/mark");
         close(open("/work/mark", O_CREAT | O_WRONLY, 0600));
@@ -144,6 +154,7 @@ fn a_hostile_program_only_affects_its_own_answers() {
         ("environment", "e\n", nothing.clone()),
         ("handles", "h\n", nothing.clone()),
         ("network", "n\n", nothing.clone()),
+        ("keys", "q\n", nothing.clone()),
         ("mark", "m\n", nothing.clone()),
         ("mark_again", "m\n", nothing.clone()),
         ("crash", "c\n", None),

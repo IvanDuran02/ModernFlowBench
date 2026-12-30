@@ -48,6 +48,20 @@ fn questions_are_bounded_and_only_inputs_leave_the_controller() {
         );
     }
 }
+
+#[test]
+fn a_program_gets_no_keys_and_only_four_kinds_of_sockets() {
+    for limit in [
+        "KeyringMode=private",
+        "SystemCallFilter=~@keyring",
+        "SystemCallErrorNumber=EPERM",
+        "SystemCallArchitectures=native",
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+    ] {
+        assert!(LIMITS.contains(&limit), "{limit}");
+    }
+}
+
 fn request_job(tree: &Tree, queries: &[Query<'_>]) -> Option<Value> {
     super::request(Recipe::Rewards, tree, queries, 7)
 }

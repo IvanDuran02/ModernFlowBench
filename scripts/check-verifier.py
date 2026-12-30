@@ -344,6 +344,22 @@ def strict_limits():
 strict_limits()
 
 
+def the_job_decides():
+    """The service reads the deadlines and the mode from the job."""
+    for strict in [False, True]:
+        seen = []
+        sent = dict(stage_seconds=7, question_seconds=2, strict=strict, inputs=[])
+        with patch.dict(observer["main"].__globals__, enforced=lambda *_: True, observe=lambda *args: seen.append(args)), \
+                patch.object(Path, "read_text", return_value="0::/unit"), patch("signal.signal"), \
+                patch("sys.argv", ["", "{}", "launcher"]), patch("sys.stdin", io.StringIO(json.dumps(sent))), \
+                patch("sys.stdout", io.StringIO()):
+            observer["main"]()
+        assert seen == [(Path("/sys/fs/cgroup/unit"), ["launcher"], dict(inputs=[]), 7, 2, strict)], seen
+
+
+the_job_decides()
+
+
 def regression_timeout():
     observe = observer["observe"]
     clock = 20

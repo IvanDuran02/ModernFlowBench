@@ -283,22 +283,35 @@ everything is read again, and any difference stops the command.
 
 A case without a usable result is `unverified`. Then nothing is saved, not even
 for the other cases, and the exit code is 3. The yes is kept, so a repeat asks
-nothing. There are three causes:
+nothing. These are the causes:
 
 - **A limit on time, memory or processes** stopped a build or an answer. That can
   happen because the computer is busy, so it never counts for or against an
   edit. Try again. An edit that needs more every time cannot be tried: make it
   faster, raise `question_timeout_seconds`, `timeout_seconds` or `memory_mib`,
   or leave the case out.
-- **An example edit adds a Cargo package below `tests/`** and the file has
-  `project_tests`. The verifier restores that folder, so the edit cannot load.
-  Trying again does not help. Put the package elsewhere or leave the case out.
+- **The unchanged project hangs or runs out of memory on a check.** It hits the
+  same limit each time, so a repair of this cannot be a case. Ask something that
+  the unchanged project answers wrongly within the limits.
+- **An example edit cannot load with the original tests.** Only with
+  `project_tests`, because the verifier restores the folder `tests/`. Examples
+  are a new Cargo package below `tests/`, a helper program moved out of it and a
+  `Cargo.toml` that Python's `tomllib` cannot read. Trying again does not help.
+  [Grading](grading.md#add-the-projects-tests) describes what is restored. Change
+  the edit or leave the case out.
 - **The verifier itself failed.** Try again.
 
 An answer that depends on time in another way, for example because the program
 gives up early by itself, can still change on a busy computer. If both runs of an
 edit differ, the case is `unstable`. If both change in the same way, nothing
 notices it, so keep time out of what the checks read.
+
+The same holds for a program that something else on the computer kills, such as
+a memory guard like `earlyoom`. The verifier sees only what its own limits stop.
+A killed compiler looks like an edit that does not build, and a killed program
+like one that gives no answer. It has to happen at the same place in both runs to
+change a result. Do not run `suite validate` while such a guard is stopping
+programs.
 
 ### What the result does not show
 

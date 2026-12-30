@@ -58,7 +58,8 @@ struct Hints {
 }
 
 // The isolated parser receives paths and selected file contents only. A hard
-// limit applies before copying input, even if every entry is a manifest.
+// limit applies before copying input, even if every entry is a manifest. A
+// link or invalid UTF-8 becomes null and matters only if the parser needs it.
 fn hints(tree: &Tree, entry: &str, choices: &Choices) -> Option<Hints> {
     let mut budget = 4usize << 20;
     let mut files = BTreeMap::new();
@@ -75,12 +76,11 @@ fn hints(tree: &Tree, entry: &str, choices: &Choices) -> Option<Hints> {
                     | "pyproject.toml"
             ) {
             budget = budget.checked_sub(file.bytes().len())?;
-            if file.target().is_some() {
-                return None;
-            }
-            std::str::from_utf8(file.bytes()).ok()?
+            std::str::from_utf8(file.bytes())
+                .ok()
+                .filter(|_| file.target().is_none())
         } else {
-            ""
+            Some("")
         };
         files.insert(path, content);
     }

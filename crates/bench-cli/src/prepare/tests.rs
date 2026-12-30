@@ -217,6 +217,46 @@ fn rust_pins_include_a_linker_without_system_alternatives() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
+fn a_system_compiler_must_have_its_driver_pinned() {
+    let dir = Scratch::new();
+    let usr = dir.0.canonicalize().unwrap().join("usr");
+    let std = "lib/rustlib/x86_64-unknown-linux-gnu/lib";
+    for folder in ["bin", std] {
+        fs::create_dir_all(usr.join(folder)).unwrap();
+    }
+    program(&usr.join("bin/cc"));
+    for file in ["librustc_driver-1.so", "libunrelated.so"] {
+        program(&usr.join("lib").join(file));
+    }
+    program(&usr.join(std).join("libstd.rlib"));
+    let resolve = |system: &Path| {
+        rust::with_support(&usr, "units", system, |_, name| {
+            Ok(format!("/usr/lib/gcc/{name}"))
+        })
+        .map(|(_, tools)| tools.0)
+    };
+    let tools = resolve(&usr).unwrap();
+    assert!(tools.contains_key("/tools/lib/librustc_driver-1.so"));
+    assert!(tools.contains_key(&format!("/tools/{std}/libstd.rlib")));
+    assert!(!tools.contains_key("/tools/lib/libunrelated.so"));
+    // An installation of its own needs every folder and all its libraries.
+    assert!(resolve(Path::new("/usr")).is_err());
+    for folder in ["bin", "bin/gcc-ld"] {
+        fs::create_dir_all(usr.join(rust::TARGET).join(folder)).unwrap();
+    }
+    if Path::new("/usr/bin/cc").exists() {
+        let tools = resolve(Path::new("/usr")).unwrap();
+        assert!(tools.contains_key("/tools/lib/libunrelated.so"));
+    }
+    fs::remove_file(usr.join("lib/librustc_driver-1.so")).unwrap();
+    assert_eq!(
+        resolve(&usr).err(),
+        Some(Error::Tool("/tools/lib/librustc_driver".into()))
+    );
+}
+
+#[test]
 fn relocation_requires_identical_tools() {
     let dir = Scratch::new();
     let first = dir.0.join("first");

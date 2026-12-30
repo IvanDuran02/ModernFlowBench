@@ -98,6 +98,19 @@ fn inventory_must_reproduce_every_file() {
         assert_eq!(inventory(&root, true).recapture().err().unwrap().0, reason);
         fs::remove_file(root.join(name)).unwrap();
     }
+    // Only content, names and the executable bit count, not timestamps.
+    let current = inventory(&root, true);
+    let readme = root.join("README.md");
+    fs::write(&readme, "changed").unwrap();
+    assert!(current.recapture().is_ok());
+    let mode = |bits| fs::set_permissions(&readme, fs::Permissions::from_mode(bits)).unwrap();
+    mode(0o755);
+    assert_eq!(current.recapture().err().unwrap().0, "inventory_changed");
+    mode(0o644);
+    fs::write(root.join("added"), "").unwrap();
+    assert_eq!(current.recapture().err().unwrap().0, "inventory_changed");
+    fs::remove_file(root.join("added")).unwrap();
+    assert!(current.recapture().is_ok());
     symlink("README.md", root.join("help")).unwrap();
     assert!(inventory(&root, true).recapture().unwrap().tree.has_links());
     let link = dir.0.join("link");
@@ -214,4 +227,147 @@ fn decisions_are_specific_and_collected() {
     assert_eq!(reasons(), ["dependency_source"]);
     fs::remove_file(root.join("rust-toolchain")).unwrap();
     assert_eq!(reasons(), ["dependency_source", "toolchain"]);
+}
+
+fn toolchain(path: &Path) {
+    for dir in ["lib", "bin", "bin/gcc-ld"] {
+        fs::create_dir_all(path.join(rust::TARGET).join(dir)).unwrap();
+    }
+    fs::create_dir_all(path.join("bin")).unwrap();
+    program(&path.join("bin/cargo"));
+    program(&path.join("bin/rustc"));
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_complete_project_becomes_one_proposal() {
+    if !Path::new("/usr/bin/gcc").exists() || !isolated(false) {
+        return;
+    }
+    let dir = Scratch::new();
+    let root = dir.0.join("source");
+    let crate_dir = root.join("crate");
+    fs::create_dir_all(crate_dir.join("src/bin")).unwrap();
+    let put = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
+    put(
+        "crate/Cargo.toml",
+        "[package]\nname='my-unit'\nedition='2021'",
+    );
+    put("crate/src/lib.rs", "");
+    put("crate/src/bin/tool-x.rs", "fn main() {}");
+    put("rust-toolchain", "fixture");
+    let dependency = format!(
+        "version = 4\n[[package]]\nname = \"dep\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{}\"\n",
+        "a".repeat(64)
+    );
+    put("crate/Cargo.lock", &dependency);
+    let tools = std::path::PathBuf::from(env::var_os("RUSTUP_HOME").unwrap()).join("toolchains");
+    for name in ["fixture", "other"] {
+        toolchain(&tools.join(name));
+    }
+    let ask = |choices: Choices| {
+        propose(&inventory(&root, true), choices).map_err(|list| {
+            list.into_iter()
+                .map(|d| (d.reason, d.found))
+                .collect::<Vec<_>>()
+        })
+    };
+    let target = |name: &str| Choices {
+        target: Some(name.into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        ask(Choices::default()).err().unwrap(),
+        [(
+            "rust_target".to_owned(),
+            serde_json::json!(["lib:my-unit", "bin:tool-x"])
+        )]
+    );
+    let review = ask(target("bin:tool-x")).unwrap_or_else(|e| panic!("{e:?}"));
+    let recipe = &review.proposal.review().recipe;
+    assert_eq!(recipe.argv[2..5], ["--frozen", "--bin", "tool-x"]);
+    assert_eq!(
+        (&*recipe.root, &*recipe.artifact),
+        ("crate", "debug/tool-x")
+    );
+    assert_eq!(review.toolchain, Some(tools.join("fixture")));
+    let pinned: Vec<_> = review.proposal.review().lockfiles.keys().collect();
+    assert_eq!(pinned, ["crate/Cargo.lock"]);
+    // Registry packages need their own approval before this build.
+    assert_eq!(review.packages[0].filename(), "dep-1.0.0.crate");
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let digest = review.proposal.review().digest();
+    let built = review.proposal.build(&digest, &store, capacity());
+    assert_eq!(built.err(), Some(Error::PackageSource));
+
+    put("crate/Cargo.lock", "version = 4\n");
+    let review = ask(target("lib:my-unit")).unwrap_or_else(|e| panic!("{e:?}"));
+    let recipe = &review.proposal.review().recipe;
+    assert_eq!(recipe.argv[2..4], ["--frozen", "--lib"]);
+    assert_eq!(recipe.artifact, "debug/libmy_unit.rlib");
+    assert!(review.packages.is_empty() && !review.proposal.needs_packages);
+
+    // The project's pin also binds a toolchain that the user names, and
+    // nothing inside the project can supply its own compiler.
+    let inside = root.join("tools/fixture");
+    toolchain(&inside);
+    for (path, accepted) in [
+        (tools.join("fixture"), true),
+        (tools.join("other"), false),
+        (tools.join("absent"), false),
+        ("fixture".into(), false),
+        (inside, false),
+    ] {
+        let mut choices = target("lib:my-unit");
+        choices.toolchain = Some(path.clone());
+        let answer = ask(choices).map(|_| ()).map_err(|list| list[0].0.clone());
+        assert_eq!(answer.is_ok(), accepted, "{path:?}");
+        assert!(accepted || answer == Err("toolchain".into()));
+    }
+    let mut choices = target("lib:my-unit");
+    choices.service = Some(python::Service::default());
+    choices.limits = Some(Limits { tasks: 7, ..LIMITS });
+    let reasons: Vec<_> = ask(choices)
+        .err()
+        .unwrap()
+        .into_iter()
+        .map(|d| d.0)
+        .collect();
+    assert_eq!(reasons, ["limits", "service"]);
+
+    // A link never passes its target's name off as a channel. Links and
+    // broken files that the selection does not need are no obstacle.
+    fs::rename(root.join("rust-toolchain"), root.join("pin")).unwrap();
+    put("fixture", "other");
+    symlink("fixture", root.join("rust-toolchain")).unwrap();
+    let reason = ask(target("lib:my-unit")).err().unwrap();
+    assert_eq!(reason[0].0, "metadata");
+    fs::remove_file(root.join("rust-toolchain")).unwrap();
+    fs::rename(root.join("pin"), root.join("rust-toolchain")).unwrap();
+    symlink("fixture", root.join("requirements.txt")).unwrap();
+    fs::write(root.join("pyproject.toml"), b"\xff").unwrap();
+    assert!(ask(target("lib:my-unit")).is_ok());
+
+    // The same source with an API needs one choice, then no more questions.
+    fs::create_dir_all(root.join("db/migrations")).unwrap();
+    fs::remove_file(root.join("requirements.txt")).unwrap();
+    fs::remove_file(root.join("pyproject.toml")).unwrap();
+    put("app.py", "import sqlite3\n");
+    put("db/migrations/1.sql", "CREATE TABLE t (x);");
+    put("db/seed.sql", "INSERT INTO t VALUES (1);");
+    assert_eq!(ask(Choices::default()).err().unwrap()[0].0, "project_root");
+    let api = |target: Option<&str>| {
+        ask(Choices {
+            entry: Some("app.py".into()),
+            target: target.map(Into::into),
+            ..Default::default()
+        })
+    };
+    let review = api(None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(review.proposal.review().recipe.root, "");
+    let service = &review.proposal.service().unwrap()["service"];
+    assert_eq!(service["migration"], "db/migrations");
+    assert_eq!(service["seed"], "db/seed.sql");
+    assert!(review.toolchain.is_none() && review.packages.is_empty());
+    assert_eq!(api(Some("lib:my-unit")).err().unwrap()[0].0, "rust_options");
 }

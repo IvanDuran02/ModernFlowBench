@@ -87,6 +87,12 @@ pub(super) fn with_support(
             tools.0.insert(format!("/tools/{dir}/{name}"), file.path());
         }
     }
+    // rustc is only a small launcher. Some distributions keep the compiler
+    // itself elsewhere, where an update would go unnoticed.
+    let driver = "/tools/lib/librustc_driver";
+    if root == usr && !tools.0.keys().any(|path| path.starts_with(driver)) {
+        return Err(Error::Tool(driver.into()));
+    }
     // cc may go through /etc/alternatives. Resolve the whole chain on
     // the host, then use the real file under the sandbox's read-only /usr.
     // Moving GCC to another prefix can hide its support files.

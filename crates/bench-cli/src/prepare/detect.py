@@ -16,28 +16,57 @@ parents = [root, *root.parents]
 issues = []
 settings = []
 result = dict(issues=issues, settings=settings)
+FAULTS = (AttributeError, KeyError, RecursionError, SyntaxError, TypeError, ValueError)
 
 
 def ask(reason, found, missing, fix):
     issues.append(dict(reason=reason, found=found, missing=missing, fix=fix))
 
 
+def option(table, key):
+    # Cargo still reads these keys with an underscore in older editions.
+    return table.get(key, table.get(key.replace("-", "_")))
+
+
+def programs(manifest, package):
+    """Follow Cargo's rules for finding src/main.rs and src/bin programs."""
+    declared = {b["name"]: str(root / b.get("path", "")) for b in manifest.get("bin", [])}
+    if not package.get("autobins", not declared or package.get("edition", "2015") != "2015"):
+        return declared
+    found = {package.get("name"): str(root / "src/main.rs")}
+    for path in map(Path, files):
+        if path.parent == root / "src/bin" and path.suffix == ".rs":
+            found[path.stem] = str(path)
+        if path.parent.parent == root / "src/bin" and path.name == "main.rs":
+            found[path.parent.name] = str(path)
+    return set(declared) | {n for n, p in found.items() if p in files and p not in declared.values()}
+
+
 def rust():
     manifest = tomllib.loads(files[entry])
     package = manifest.get("package", {})
     name = package.get("name")
-    if "workspace" in package or any("workspace" in tomllib.loads(files.get(str(d / "Cargo.toml"), "")) for d in root.parents):
-        ask("workspace", entry, "unambiguous lock", "Choose a standalone crate or the workspace root package.")
+    # A crate with its own [workspace] table is a root wherever it lies.
+    if "workspace" in package or "workspace" not in manifest and any(
+            "workspace" in tomllib.loads(files.get(str(d / "Cargo.toml"), "")) for d in root.parents):
+        ask("workspace", entry, "unambiguous lock", "Choose the workspace root package or a crate outside the workspace.")
+    review = set()
     for path, text in files.items():
         if path.split("/")[-1] in ("rust-toolchain.toml", "rust-toolchain", "build.rs") or path.endswith((".cargo/config", ".cargo/config.toml")):
-            settings.append(path)
-        if Path(path).name == "Cargo.toml":
+            review.add(path)
+        if Path(path).name != "Cargo.toml":
+            continue
+        # Other manifests only add hints. A broken test fixture is no obstacle.
+        try:
             data = tomllib.loads(text)
-            if data.get("lib", {}).get("proc-macro"):
-                settings.append(f"{path} (proc macro)")
+            if option(data.get("lib", {}), "proc-macro"):
+                review.add(f"{path} (proc macro)")
             build = data.get("package", {}).get("build")
             if isinstance(build, str):
-                settings.append(str(Path(path).parent / build))
+                review.add(str(Path(path).parent / build))
+        except FAULTS:
+            review.add(f"{path} (unreadable)")
+    settings.extend(sorted(review))
     for parent in parents:
         pins = [str(parent / p) for p in ("rust-toolchain", "rust-toolchain.toml") if str(parent / p) in files]
         if pins:
@@ -54,12 +83,9 @@ def rust():
     targets = []
     lib = manifest.get("lib", {})
     if ("lib" in manifest or package.get("autolib", True)) and str(root / lib.get("path", "src/lib.rs")) in files:
-        if not lib.get("proc-macro") and set(lib.get("crate-type", ["lib"])) & {"lib", "rlib"}:
+        if not option(lib, "proc-macro") and set(option(lib, "crate-type") or ["lib"]) & {"lib", "rlib"}:
             targets.append("lib:" + lib.get("name", name))
-    bins = {b["name"] for b in manifest.get("bin", [])}
-    if package.get("autobins", True) and str(root / "src/main.rs") in files:
-        bins.add(name)
-    targets += ["bin:" + b for b in sorted(bins)]
+    targets += ["bin:" + b for b in sorted(programs(manifest, package))]
     if not targets:
         ask("rust_target", entry, "a build target", "Select a library or declare a [[bin]] program.")
     elif target not in targets and (target is not None or len(targets) > 1):
@@ -78,7 +104,8 @@ def python():
             imports.update(alias.name.split(".")[0] for alias in node.names)
         if isinstance(node, ast.ImportFrom) and node.module and not node.level:
             imports.add(node.module.split(".")[0])
-    local = {Path(p).stem for p in files if p.endswith(".py")}
+    # Any part of a module's path can be the name of a local package.
+    local = {part for p in files if p.endswith(".py") for part in Path(p).with_suffix("").parts}
     packages = imports - sys.stdlib_module_names - local
     for parent in parents:
         for line in files.get(str(parent / "requirements.txt"), "").splitlines():
@@ -110,6 +137,6 @@ def python():
 try:
     rust() if entry.endswith("Cargo.toml") else python()
     print(json.dumps(result))
-except (AttributeError, KeyError, SyntaxError, TypeError, ValueError):
+except FAULTS:
     ask("metadata", entry, "supported project metadata", "Check the manifest, channel and entry point syntax.")
     print(json.dumps(result))

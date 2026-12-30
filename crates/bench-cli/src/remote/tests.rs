@@ -361,7 +361,7 @@ fn remote_never_connects_after_a_sleep() {
     let stopped = Sent::Unknown(Reason::Slept);
     assert_eq!(slept(json!({"wait":30}), 0), (stopped, 1));
     // The reply has begun, so the request had already left.
-    let (sent, _) = slept(json!({"early":"{","wait":0.5,"size":3}), 20);
+    let (sent, _) = slept(json!({"early":"{","wait":1,"size":3}), 2);
     assert!(matches!(sent, Sent::Reply { body, .. } if body == b"{xxx"));
     // Until then it asks more often, to be faster than an answer.
     let (_, asked) = slept(json!({"wait":2}), 1_000_000);

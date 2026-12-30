@@ -2,12 +2,30 @@
 import errno
 import json
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import stat
 from tempfile import TemporaryDirectory
 import sys
 from contextlib import closing
+
+
+# Either name, bare or quoted. SQLite ignores letter case.
+FORMATTER = re.compile(rb"(?<![\w$])(?:printf|format)[]\"`]?", re.IGNORECASE)
+# Whitespace, a byte order mark or a comment can stand before the bracket.
+GAP = re.compile(rb"[\s\xef\xbb\xbf]+|--[^\n]*|/\*.*?\*/", re.DOTALL)
+
+
+def formats(text):
+    """Whether SQL could call a formatter. Matches in text and comments count too."""
+    for name in FORMATTER.finditer(text):
+        end = name.end()
+        while gap := GAP.match(text, end):
+            end = gap.end()
+        if text[end:end + 1] == b"(":
+            return True
+    return False
 
 
 def authorize(action, *_):
@@ -21,26 +39,14 @@ def rows(db, sql):
     db.execute("PRAGMA query_only=ON")
     db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
     db.set_authorizer(authorize)
-    blocked_format = False
-
-    def reject_format(*_):
-        nonlocal blocked_format
-        blocked_format = True
-        raise ValueError("query-format")
-
     try:
         if sqlite3.sqlite_version_info < (3, 53, 2):
-            # Either formatter can silently return NULL on overflow. The
-            # authorizer misses generated columns used by implicit joins.
+            # Either formatter can silently return NULL on overflow. Views,
+            # generated columns and FTS4 content all come from the schema.
             db.text_factory = bytes
-            for step in db.cursor().execute("EXPLAIN " + sql):
-                opcode, operand = step[1], step[5]
-                if opcode in (b"Function", b"PureFunc") and operand.lower().startswith((b"printf(", b"format(")):
-                    return json.dumps("query-format")
-            # FTS4 can run separate SQL to fetch external content. Register
-            # after EXPLAIN has loaded the schema with the original functions.
-            for name in ("printf", "format"):
-                db.create_function(name, -1, reject_format, deterministic=True)
+            stored = db.execute("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")
+            if formats(sql.encode()) or any(formats(row[0]) for row in stored):
+                return json.dumps("query-format")
         # Decode TEXT explicitly so invalid UTF-8 is distinct from a reader fault.
         db.text_factory = bytes.decode
         cursor = db.execute(sql)
@@ -50,8 +56,6 @@ def rows(db, sql):
     except UnicodeDecodeError:
         return json.dumps("query-value")
     except sqlite3.Error as error:
-        if blocked_format:
-            return json.dumps("query-format")
         # Only the supplied SELECT can fail on a missing table or column.
         if getattr(error, "sqlite_errorcode", 0) & 255 == sqlite3.SQLITE_ERROR:
             return json.dumps("query")

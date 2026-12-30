@@ -212,7 +212,8 @@ def committed(sql):
     if answer == "query-format":
         raise ValueError(
             "SQLite before 3.53.2 can lose oversized printf() and format() results. "
-            "Avoid these functions or use a newer SQLite."
+            "Remove them from the query and the database schema or use a newer SQLite. "
+            "A name directly before an opening bracket counts, even in text or a comment."
         )
     if answer == "query-quotes":
         raise ValueError(

@@ -19,6 +19,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
 SHARDS = range(1, 13)
+# Seconds for one mistake: a small build and one test. More means that it hangs.
+REPLAY = 180
+# The first run builds everything and then runs all tests of a crate.
+UNCHANGED = 600
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
@@ -2929,8 +2933,13 @@ CASES = [
     ("repo", "scripts/check-mutations.py", "for name in " "failures.split())",
      'for name in ' 'failures.split()) and " ... FAILED" in output',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'stderr=subprocess.PIPE, ' 'text=True, timeout=180',
-     'stderr=subprocess.STDOUT, text=True, timeout=180', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'stderr=subprocess.PIPE, ' 'text=True, timeout=limit',
+     'stderr=subprocess.STDOUT, text=True, timeout=limit', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'timeout=' 'limit,\n    )', 'timeout=None,\n    )', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'limit=' 'REPLAY', 'limit=UNCHANGED', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'test, ' 'UNCHANGED)', 'test)', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'except subprocess.' 'TimeoutExpired as error:',
+     'except ZeroDivisionError as error:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'AssertionError: " in ' 'result.stderr', 'AssertionError: " in result.stdout + result.stderr',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", '{old}\\n{result.stdout}' '\\n{result.stderr}', '{old}\\n{result.stdout}',
@@ -3048,9 +3057,13 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "${{ github.event_name == 'pull_request' }}", "true",
      "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "&& github.ref == 'refs/heads/main' &&", "&&", "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "if: github.event_name != 'push' || github.ref != 'refs/heads/main'",
-     "if: github.event_name != 'push'", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "17 10,22 * * *", "17 10 * * *", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "  pull_request:\n", "  pull_request:\n  push:\n    branches: [main]\n",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "if: github.event_name != 'schedule'", "if: github.event_name == 'pull_request'",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "if: github.ref == 'refs/heads/main'", "if: github.event_name == 'schedule'",
+     "check-mutation-shards.py"),
     ("repo", ".github/workflows/setup.yml", "branches: [main]", "branches: [other]", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "shard: ${{ fromJSON(needs.selection.outputs.shards) }}",
      "shard: [1]", "check-mutation-shards.py"),
@@ -3072,7 +3085,13 @@ CASES = [
     ("repo", ".github/workflows/ci.yml", "toJSON(needs.shards)", "toJSON(needs)", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py --verify-shards",
      "continue-on-error: true\n        run: python3 -I scripts/check-mutations.py --verify-shards", "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", '&event=push' '&status=success', '&event=push', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '&event={event}' '&status=success', '&event={event}', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'for event in ("schedule", ' '"workflow_dispatch"):',
+     'for event in ("schedule",):', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'for event in ("schedule", ' '"workflow_dispatch"):',
+     'for event in ("workflow_dispatch",):', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'max(runs, ' 'key=lambda run: run["created_at"])', 'runs[0]',
+     "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'annotate("error", ' '"Known mistakes"', 'annotate("notice", "Known mistakes"',
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "continue-on-error: true", "continue-on-error: false", "check-mutation-shards.py"),
@@ -6313,7 +6332,7 @@ def check_compiled(cases):
             raise RuntimeError(f"Missing tests in {crate} {binary}: {sorted(required - names)}")
 
 
-def run(work, crate, test):
+def run(work, crate, test, limit=REPLAY):
     return subprocess.run(
         command(crate, test), cwd=work,
         # Copies stay small without debug information. A test that fails can
@@ -6322,7 +6341,7 @@ def run(work, crate, test):
              "TMPDIR": str(work / "tmp")},
         # Children of a test inherit stderr and can write into the middle of a
         # line. Libtest reports on stdout, so keep the two apart.
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=limit,
     )
 
 
@@ -6341,7 +6360,10 @@ def prepare(base, assigned=()):
               ("repo", "check-linux-labs.py"), ("repo", "check-scan-memory.py")]
     scripts = {test for *_, test in assigned if test.endswith(".py")} - {test for _, test in always}
     for crate, test in always + [("repo", test) for test in sorted(scripts)]:
-        baseline = run(base, crate, test)
+        try:
+            baseline = run(base, crate, test, UNCHANGED)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"{test or crate} needs over {UNCHANGED} seconds without a mistake") from error
         if baseline.returncode:
             raise RuntimeError(f"{test or crate} fails without a mistake\n{baseline.stdout}\n{baseline.stderr}")
 
@@ -6406,8 +6428,12 @@ def merges(repository, head):
     def read(path):
         return json.loads(subprocess.check_output(["gh", "api", f"repos/{repository}/{path}"], timeout=60))
 
-    query = "branch=main&event=push&status=success&per_page=1"
-    passed = read(f"actions/workflows/ci.yml/runs?{query}")["workflow_runs"][0]["head_sha"]
+    runs = []
+    # A run of a pull request can have a branch of this name too, but not the full list.
+    for event in ("schedule", "workflow_dispatch"):
+        query = f"branch=main&event={event}&status=success&per_page=1"
+        runs += read(f"actions/workflows/ci.yml/runs?{query}")["workflow_runs"]
+    passed = max(runs, key=lambda run: run["created_at"])["head_sha"]
     commits = read(f"compare/{passed}...{head}")["commits"]
     return passed, [commit["commit"]["message"].partition("\n")[0] for commit in commits]
 

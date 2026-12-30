@@ -121,7 +121,9 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
 
     inventory = discover()
     use = ["--inventory", inventory]
-    binding = json.loads((home / f"stage_{inventory}.json").read_text())["record"]
+    record = home / f"stage_{inventory}.json"
+    assert record.is_file(), "discovery keeps the project's path for the next command"
+    binding = json.loads(record.read_text())["record"]
     assert bytes(binding["root"]) == bytes(project), "prepare finds the project by its ID"
 
     for wrong in [[], ["--inventory"], ["--inventory", "inventory_1"], use * 2, [*use, "--memory-mib", "63"],

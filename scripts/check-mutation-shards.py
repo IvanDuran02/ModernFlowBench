@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -77,7 +78,7 @@ def check_selection(root):
         return "core", f"{name}.rs", name, "wrong", f"tests_{name}"
 
     a, b, c = map(entry, "abc")
-    script = ("repo", "setup-helper", "sample", "bad", "example.py")
+    script = ("repo", "setup", "sample", "bad", "example.py")
     integration = ("core", "d.rs", "literal", "miss", "memory.rs")
     rows = [a, b, script, integration]
     source = "crates/bench-core/src/"
@@ -103,7 +104,7 @@ def check_selection(root):
 
     git("init", "-q")
     write(path, program(rows))
-    write("setup-helper", "sample")
+    write("setup", "sample")
     write("scripts/example.py", "assert True")
     write("crates/bench-core/tests/memory.rs", "#[test] fn measures() {}")
     write(source + "d.rs", "literal")
@@ -117,15 +118,18 @@ def check_selection(root):
     all_rows = list(range(len(rows)))
     expect(all_rows)  # No merge base.
     change("README.md", "docs", [])
+    change("setup", "sample!", [2])
     for event in ("push", "workflow_dispatch"):
         assert runner["selection"](event, False, root, rows)[0] == all_rows, "main, tags and manual need all"
     change(source + "a.rs", "a!", [0])
     change(source + "check_b.rs", "#[test] fn tests_b() { check(); }", [1])
+    change(source + "check_b.rs", "fn tests_b() {}", all_rows)  # The test is gone.
     change("scripts/example.py", "assert 1", [2])
     change("crates/bench-core/tests/memory.rs", "#[test] fn measures() { changed(); }", [3])
-    for shared in ("Cargo.toml", "crates/bench-core/Cargo.toml", "Cargo.lock", "setup",
-                   ".github/workflows/ci.yml", "rust-toolchain.toml", "fixtures/shared.txt",
-                   source + "test_support.rs", "crates/bench-cli/src/broker/tests.rs"):
+    for shared in ("Cargo.toml", "crates/bench-core/Cargo.toml", "Cargo.lock", "build.rs",
+                   "requirements-dev.txt", ".cargo/config.toml", "rust-toolchain.toml",
+                   ".github/workflows/ci.yml", ".github/actions/build/action.yml", "plan/m0/answer.json",
+                   "fixtures/shared.txt", "tests/check.sh", source + "test_support.rs", source + "suite/fixture.rs"):
         change(shared, "global", all_rows)
     change(path, program(rows) + "def replay(): pass\n", all_rows)
     change(path, program(rows).replace("CASES += GRADING", "CASES += []"), all_rows)
@@ -192,7 +196,19 @@ def check_selection(root):
     validate = runner["check_catalog"]
     files = runner["test_files"](root, rows)
     validate(root, rows, files)
-    write(source + "a.rs", "aa")
+    main = runner["main"]
+    with patch.object(sys, "argv", [path, "--check-catalog"]), patch.dict(main.__globals__, ROOT=root, CASES=[a]):
+        def listed(output):
+            return patch.object(subprocess, "check_output", side_effect=[output, ""])
+
+        with listed("tests_a: test\n"), patch("builtins.print"):
+            main()
+        with listed("tests_other: test\n"):
+            rejected(main)
+        write(source + "a.rs", "aa")
+        with listed("tests_a: test\n"):
+            rejected(main)
+    rejected(runner["selection"], "pull_request", True, root, rows)
     rejected(validate, root, rows, files)
     write(source + "a.rs", "z")
     rejected(validate, root, rows, files)
@@ -206,8 +222,180 @@ def check_selection(root):
     rejected(validate, root, rows, missing)
 
 
+def check_related(root):
+    """Pick exactly the entries that depend on a file which none of them names."""
+    cli, core = "crates/bench-cli/src/", "crates/bench-core/src/"
+    entries = []
+    for crate, source, test, name in [
+        ("cli", "broker/mod.rs", "broker/tests.rs", "receipts"),
+        ("cli", "broker/storage.rs", "broker/tests/concurrent.rs", "replies"),
+        ("cli", "trial/mod.rs", "trial/tests.rs", "pauses"),
+        ("cli", "report/mod.rs", "report/mod.rs", "totals"),
+        ("core", "suite/activity/mod.rs", "suite/activity/tests.rs", "labels"),
+        ("core", "suite/plan.rs", "suite/plan.rs", "plans"),
+        ("core", "suite/plan.rs", None, "check-suite.py"),
+        ("core", "suite/plan.rs", "../tests/memory.rs", "memory.rs"),
+    ]:
+        entries.append((crate, source, "old", "new", name))
+        if test:
+            path = root / f"crates/bench-{crate}/src" / test
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#[test]\nfn {name.removesuffix('.rs')}() {{}}\n")
+    for path in (cli + "broker/mod.rs", cli + "broker/storage.rs", cli + "trial/mod.rs", core + "suite/activity/mod.rs"):
+        (root / path).touch()
+    with (root / cli / "report/mod.rs").open("a") as file:
+        file.write('const _: &str = include_str!(\n    "../../../bench-core/src/suite/activity/examples.json"\n);\n')
+
+    everything = list(range(len(entries)))
+    for path, want in [
+        (cli + "broker/tests.rs", [0, 1, 2, 3]),
+        (cli + "broker/tests/concurrent.rs", [0, 1, 2]),
+        (cli + "broker/tests/adapters.rs", [0, 1]),  # Tests in the same module.
+        (cli + "broker/tests/wire/tests.rs", [0, 1]),
+        (cli + "trial/tests.rs", [2]),
+        (cli + "trial/tests/limits.rs", [2]),
+        (cli + "admission/tests.rs", [2]),
+        (cli + "admission/worker.rs", [2]),
+        (cli + "suite/tests.rs", [2]),
+        (cli + "trial/lab.py", [2]),
+        (cli + "trial/pilot/data/worker.py", [2]),  # The closest folder above.
+        (core + "suite/activity/rules.json", [4]),
+        (core + "suite/activity/examples.json", [3, 4]),  # The report includes it.
+        (core + "suite/schema.json", [5, 6, 7]),
+        ("crates/bench-core/tests/data/rules.json", [7]),
+        ("crates/bench-core/examples/lock_suite.rs", [6]),
+        ("crates/bench-core/examples/other.rs", everything),
+        ("crates/bench-cli/tests/http/api/app.py", everything),
+        ("crates/bench-environment/src/lib.rs", everything),
+        ("scripts/lab/storage.py", []),
+    ]:
+        with patch.object(subprocess, "check_output", side_effect=[b"", path.encode() + b"\0"]):
+            got, why = runner["selection"]("pull_request", False, root, entries)
+        assert got == want, (path, got, want, why)
+
+
+def test_paths(root, src):
+    """Follow every path through a Rust tests module to the files that define it."""
+    texts = {str(file.relative_to(root)): file.read_text() for file in sorted((root / src).rglob("*.rs"))}
+
+    def module(file):
+        *parents, name = file.removeprefix(src + "/").removesuffix(".rs").split("/")
+        return (*parents,) if name in {"mod", "lib", "main"} else (*parents, name)
+
+    def expand(imports):
+        # Write a::{b, c::{d}} as a::b, a::c::d, starting with the inner braces.
+        while True:
+            imports, count = re.subn(
+                r"\b([\w:]+)::\{([^{}]*)\}",
+                lambda m: ", ".join(f"{m[1]}::{name.strip()}" for name in m[2].split(",") if name.strip()), imports)
+            if not count:
+                return imports
+
+    homes = {module(file): file for file in texts}
+    for file, text in texts.items():
+        if re.search(r"^(?:pub.* )?mod tests \{$", text, re.M):
+            homes.setdefault((*module(file), "tests"), file)
+    for file, text in texts.items():
+        # Inline modules change the meaning of super. Rustfmt aligns their braces.
+        inline = [(m.start(), text.index(f"\n{m[1]}}}\n", m.start()), m[2])
+                  for m in re.finditer(r"^( *)(?:pub.* )?mod (\w+) \{$", text, re.M)]
+        statements = list(re.finditer(r"^ *(pub(?:\([^)]*\))? )?use\s[^;]+;", text, re.M))
+        found = [(m, path) for m in statements for path in re.findall(r"\b(?:\w+::)*tests\b(?:::\w+)?", expand(m[0]))]
+        found += [(m, m[0]) for m in re.finditer(r"\b(?:\w+::)*tests::\w+", text)
+                  if not any(s.start() < m.start() < s.end() for s in statements)]
+        for match, path in found:
+            line = 1 + text.count("\n", 0, match.start())
+            exported = match.re.groups and match[1]
+            assert not exported, f"Do not re-export test helpers. Setup cannot follow them: {file}:{line}"
+            scope = module(file) + tuple(name for start, end, name in inline if start < match.start() < end)
+            names = path.split("::")
+            end = names.index("tests") + 1
+            names, member = names[:end], names[end:]
+            if names[0] in {"crate", "self", "super"}:
+                scope = () if names[0] == "crate" else scope
+                while names[0] in {"crate", "self", "super"}:
+                    scope = scope[:-1] if names.pop(0) == "super" else scope
+                scopes = [scope]
+            else:  # An imported or a local name. Take the closest match.
+                scopes = [scope[:n] for n in range(len(scope), -1, -1)]
+            target = next(((*s, *names) for s in scopes if (*s, *names) in homes), None)
+            assert target, f"Cannot find {path}, used in {file}:{line}"
+            yield file, line, homes[target]
+            if member and (*target, *member) in homes:
+                yield file, line, homes[(*target, *member)]
+
+
+def check_test_users(root, src):
+    users = runner["test_users"]
+    for file, line, helper in test_paths(root, src):
+        # Whoever uses this file's own helpers also depends on the one it uses.
+        for user in (file, *users(file)) if file != helper else ():
+            assert user.startswith(users(helper)), f"Add {user} to TEST_USERS for {helper}, used in {file}:{line}"
+
+
+def check_references(root):
+    src = "crates/bench-cli/src"
+
+    def write(path, text):
+        path = root / src / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    for path in ("lib.rs", "suite/mod.rs", "suite/tests.rs", "trial/mod.rs", "trial/tests.rs", "trial/grading/mod.rs",
+                 "trial/grading/tests.rs", "broker/mod.rs", "broker/tests.rs", "broker/tests/concurrent.rs"):
+        write(path, "")
+    write("prepare/tools.rs", "mod tests {\n    pub(crate) fn tool() {}\n}\n")
+    write("trial/pooled.rs", "use crate::{\n    suite::{Suite, tests::ran},\n};\nmod tests {\n"
+                             "    use super::super::tests::Fake;\n}\nfn wait() { crate::broker::tests::concurrent::reply() }\n")
+    write("suite/lab.rs", '// Runs "suite::tests::child".\nuse super::tests::ran;\nuse crate::broker::tests;\n')
+    write("verifier/tests.rs", "")
+    write("verifier/tests/project.rs", "use super::super::tests::scratch;")  # One module needs no entry.
+    write("verifier/mod.rs", "// Hidden checks can use projects\nfn qualify(tests: bool) {\n    let _ = tests;\n}\n")
+    write("stages/store.rs", "mod tests {\n}\n")
+    check_test_users(root, src)
+    for path, text, helper in [
+        ("report/mod.rs", "fn new() { crate::suite::tests::ran() }", "suite/tests.rs"),
+        ("report/mod.rs", "use crate::{\n    suite::{Suite, tests::{ran, other}},\n};", "suite/tests.rs"),
+        ("report/mod.rs", "use crate::suite;\nfn new() { suite::tests::ran() }", "suite/tests.rs"),
+        ("report/mod.rs", "use crate::broker::tests::concurrent::reply;", "broker/tests/concurrent.rs"),
+        ("report/mod.rs", "use crate::trial::tests;", "trial/tests.rs"),
+        # A use in the same top folder counts as well, with and without inline modules.
+        ("trial/files.rs", "use super::grading::tests::store;", "trial/grading/tests.rs"),
+        ("trial/grading/cells.rs", "mod tests {\n    use super::super::tests::store;\n}\n", "trial/grading/tests.rs"),
+        ("trial/files.rs", "use crate::prepare::tools::tests::tool;", "prepare/tools.rs"),
+        # The stages may use their store's helpers, but the report uses the stages.
+        ("stages/tests.rs", "use super::store::tests::open;", "stages/store.rs"),
+        ("trial/new.rs", "pub(crate) use super::tests::Fake;", "Do not re-export"),
+        ("trial/new.rs", "use super::missing::tests::Fake;", "Cannot find super::missing::tests"),
+    ]:
+        file = root / src / path
+        saved = file.read_text() if file.exists() else ""
+        write(path, text)
+        want = helper if " " in helper else f"to TEST_USERS for {src}/{helper}, used in {src}/{path}:"
+        result = "accepted"
+        try:
+            check_test_users(root, src)
+        except AssertionError as error:
+            result = str(error)
+        assert want in result, (path, text, want, result)
+        write(path, saved)
+
+
 with tempfile.TemporaryDirectory() as directory:
     check_selection(Path(directory))
+with tempfile.TemporaryDirectory() as directory:
+    check_related(Path(directory))
+with tempfile.TemporaryDirectory() as directory:
+    source = "crates/bench-cli/src/"
+    with patch.dict(runner["TEST_USERS"], {source + "stages/tests.rs": (source + "report/",),
+                                           source + "stages/store.rs": (source + "stages/",)}):
+        check_references(Path(directory))
+for crate in sorted((ROOT / "crates").iterdir()):
+    check_test_users(ROOT, f"crates/{crate.name}/src")
+for script in sorted((ROOT / "scripts").glob("*.py")):
+    if script.name not in {"check-mutations.py", "check-mutation-shards.py"} and "lock_suite" in script.read_text():
+        users = runner["test_users"]("crates/bench-core/examples/lock_suite.rs")
+        assert f"scripts/{script.name}" in users, f"Add {script.name} to TEST_USERS for lock_suite.rs"
 
 _, actual = runner["catalog"]((ROOT / runner["RUNNER"]).read_text())
 assert actual == Counter(cases), "read the full list, including grading, as data"
@@ -230,7 +418,8 @@ assert jobs["setup"] == {
 setup = yaml.load((ROOT / ".github/workflows/setup.yml").read_text(), Loader=yaml.BaseLoader)
 assert setup["on"] == {"push": {"branches": ["main"]}, "workflow_call": ""}, "run setup on every merge"
 assert "concurrency" not in setup and "concurrency" not in setup["jobs"]["setup"], "never coalesce setup"
-assert "scripts/check-mutations.py --check-catalog" in (ROOT / "setup").read_text(), "validate all entries"
+for check in ("check-mutations.py --check-catalog", "check-mutation-shards.py"):
+    assert f"scripts/{check}\n" in (ROOT / "setup").read_text(), f"setup must run {check}"
 for job in ("selection", "shards", "regressions"):
     checkout = jobs[job]["steps"][0]
     assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 2}, "fetch the merge parents"

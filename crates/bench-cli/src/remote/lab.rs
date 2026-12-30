@@ -155,6 +155,8 @@ fn park(folder: &Path, mut wait: impl FnMut() -> bool) {
     });
 }
 
+type Check = fn(&Sent) -> bool;
+
 struct Server(Child);
 impl Drop for Server {
     fn drop(&mut self) {
@@ -218,6 +220,7 @@ impl<'a> Lab<'a> {
             self.replies();
             self.nothing_left();
             self.broken_connections();
+            self.deadline();
             self.crash();
             self.killed_coordinator();
             drop(end);
@@ -257,7 +260,6 @@ impl<'a> Lab<'a> {
             ("417", small, 417, None, 0),
             ("417", &large, 417, None, 0),
             ("429", small, 429, Some(120), 38),
-            ("largest", small, 200, None, MAX_REPLY),
         ] {
             let _server = self.serve(mode);
             let sent = self.sender.send(&chat(body), &mut || Some(seconds(9, 9)));
@@ -282,7 +284,7 @@ impl<'a> Lab<'a> {
                     "headers": {
                         "host": "opencode.ai:8443",
                         "user-agent": concat!("modernflowbench/", env!("CARGO_PKG_VERSION")),
-                        "accept": "application/json",
+                        "accept": "*/*",
                         "content-type": "application/json",
                         "x-opencode-session": format!("ses_{session}"),
                         "content-length": body.len().to_string(),
@@ -292,14 +294,22 @@ impl<'a> Lab<'a> {
                 })
             );
         }
-        let _server = self.serve("good");
-        let usage = self.sender.send(&Ask::Usage, &mut || Some(seconds(9, 9)));
-        assert!(matches!(usage, Sent::Reply { status: 200, .. }));
-        let log = self.seen("good");
-        assert!(
-            log[2].contains("GET /inference/go/v1/usage HTTP/1.1"),
-            "{log:?}"
-        );
+        for (mode, size) in [
+            ("good", Some(15)),
+            ("largest", Some(MAX_REPLY)),
+            ("too-large", None),
+            ("endless", None),
+        ] {
+            let _server = self.serve(mode);
+            let sent = self.sender.send(&Ask::Usage, &mut || Some(seconds(9, 9)));
+            match (size, sent) {
+                (Some(size), Sent::Reply { body, .. }) => assert_eq!(body.len(), size),
+                (None, sent) => assert_eq!(sent, Sent::Unknown(Reason::TooLarge)),
+                (_, sent) => panic!("{mode}: {sent:?}"),
+            }
+            let log = self.seen(mode);
+            assert!(log[2].contains("GET /inference/go/v1/usage HTTP/1.1"));
+        }
     }
 
     fn nothing_left(&mut self) {
@@ -334,8 +344,6 @@ impl<'a> Lab<'a> {
             ("never-reads", &large, Some(Reason::Stopped)),
             ("slow", "{}", Some(Reason::Stopped)),
             ("drips", "{}", Some(Reason::Stopped)),
-            ("too-large", "{}", Some(Reason::TooLarge)),
-            ("endless", "{}", Some(Reason::TooLarge)),
             ("echo", "{}", Some(Reason::Key)),
         ] {
             let _server = self.serve(mode);
@@ -355,6 +363,56 @@ impl<'a> Lab<'a> {
                 assert_eq!(connections.count(), 1, "{mode}: {log:?}");
             }
         }
+    }
+
+    /// The deadline passes after one second, and nobody waits after eight.
+    fn deadline(&self) {
+        let _server = self.serve("stream");
+        let stopped = |sent: &Sent| *sent == Sent::Unknown(Reason::Stopped);
+        let broken = |sent: &Sent| matches!(sent, Sent::Unknown(Reason::Curl(Some(_))));
+        let silent = |sent: &Sent| *sent == Sent::Late(vec![]);
+        let cases: [(&str, Check); 9] = [
+            // Five pieces in a second.
+            (
+                "pieces",
+                |sent| matches!(sent, Sent::Late(body) if body.len() > 30 * 10),
+            ),
+            ("silent", silent),
+            ("silent after the start", silent),
+            ("gone", stopped),
+            ("gone in the request", stopped),
+            ("cut", broken),
+            ("cut after the proof", broken),
+            ("no end", broken),
+            (
+                "complete",
+                |sent| matches!(sent, Sent::Reply { status: 200, body, .. } if *body == b"data: {}\n\n".repeat(3)),
+            ),
+        ];
+        scope(|threads| {
+            for (what, expected) in cases {
+                threads.spawn(move || {
+                    let fill = if what == "gone in the request" {
+                        MAX_BODY - 100
+                    } else {
+                        100
+                    };
+                    let body = format!("{{\"do\":\"{what}\",\"x\":\"{}\"}}", "x".repeat(fill));
+                    let began = Instant::now();
+                    let sent = sender().send(&chat(&body), &mut || {
+                        let left = |end| Duration::from_secs(end).checked_sub(began.elapsed());
+                        Some(Left {
+                            send: left(1).unwrap_or_default(),
+                            reply: left(8)?,
+                        })
+                    });
+                    assert!(expected(&sent), "{what}: {sent:?}");
+                });
+            }
+        });
+        let log = self.seen("stream");
+        let connections = log.iter().filter(|line| *line == "connection");
+        assert_eq!(connections.count(), cases.len());
     }
 
     fn crash(&mut self) {

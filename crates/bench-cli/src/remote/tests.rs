@@ -6,6 +6,7 @@ use rustix::process::{Resource, getrlimit};
 use serde_json::{Value, json};
 use std::{
     fs,
+    net::TcpListener,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -73,13 +74,14 @@ http1.1
 tlsv1.2
 noproxy = "*"
 globoff
-max-filesize = 524288
+no-buffer
+keepalive-time = 3
 user-agent = "modernflowbench/{version}"
-header = "Accept: application/json"
 header = "Expect:"
 write-out = "%{{stderr}}mfb-1 %{{http_code}} %{{size_request}} %{{time_appconnect}} %header{{retry-after}}\n"
 header = "Content-Type: application/json"
 header = "x-opencode-session: ses_{session}"
+max-filesize = 67108864
 header = "Authorization: Bearer <key>"
 connect-timeout = 14.250
 max-time = 301.500
@@ -98,6 +100,7 @@ url = "https://opencode.ai/inference/go/openai/v1/chat/completions"
             .iter()
             .any(|line| line.as_str().unwrap().contains("ses_"))
     );
+    assert_eq!(config[config.len() - 5], "max-filesize = 524288\n");
     assert_eq!(config[config.len() - 3], "connect-timeout = 15.000\n");
     assert_eq!(
         config[config.len() - 1],
@@ -195,12 +198,12 @@ fn remote_reply_is_complete_and_never_contains_the_key() {
             Sent::Unknown(Reason::Curl(Some(0)))
         );
     }
-    let Sent::Reply { body, .. } = send(&json!({"size":MAX_REPLY})) else {
+    let Sent::Reply { body, .. } = send(&json!({"size":MAX_STREAM})) else {
         panic!("largest reply")
     };
-    assert_eq!(body.len(), MAX_REPLY);
+    assert_eq!(body.len(), MAX_STREAM);
     assert_eq!(
-        send(&json!({"size":MAX_REPLY + 1,"wait":0})),
+        send(&json!({"size":MAX_STREAM + 1})),
         Sent::Unknown(Reason::TooLarge)
     );
     assert_eq!(
@@ -288,6 +291,169 @@ fn remote_stops_when_nobody_waits() {
         Sent::Reply { status: 200, .. }
     ));
     assert!(began.elapsed() < Duration::from_secs(15));
+}
+
+/// One call, with the seconds from its start to the deadline and until nobody
+/// waits any more.
+fn past_the_deadline(todo: &Value, deadline: f64, end: f64) -> Sent {
+    let dir = Scratch::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mark = dir.0.join("connected");
+    let mut todo = todo.clone();
+    todo["mark"] = json!(mark);
+    if todo["port"] == json!(true) {
+        todo["port"] = json!(listener.local_addr().unwrap().port());
+    }
+    let mut began = None;
+    sender(&script()).send(&chat(&todo.to_string()), &mut || {
+        if !mark.exists() {
+            return Some(HOUR);
+        }
+        let waited = began.get_or_insert_with(Instant::now).elapsed();
+        let left = |end| Duration::from_secs_f64(end).checked_sub(waited);
+        if left(end).is_none() {
+            // Whatever ends now ends before the last look.
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Some(Left {
+            send: left(deadline).unwrap_or_default(),
+            reply: left(end)?,
+        })
+    })
+}
+
+#[test]
+fn remote_late_needs_an_answer_after_the_deadline() {
+    let stopped = || Sent::Unknown(Reason::Stopped);
+    let broken = Sent::Unknown(Reason::Curl(Some(56)));
+    let late = |text: &str| Sent::Late(text.into());
+    let still = ": still here\n\n";
+    let complete = Sent::Reply {
+        status: 200,
+        retry_after: None,
+        body: vec![],
+    };
+    let cases = [
+        // Silent, but it confirms every question of the kernel.
+        (json!({"port":true,"wait":30}), 0.0, 6.5, late("")),
+        (
+            json!({"port":true,"early":"{","wait":30}),
+            0.0,
+            6.5,
+            late("{"),
+        ),
+        (
+            json!({"port":true,"pieces":30,"wait":30}),
+            0.0,
+            6.5,
+            late(&still.repeat(30)),
+        ),
+        (
+            json!({"port":true,"early":"<key>","wait":30}),
+            0.0,
+            6.5,
+            Sent::Unknown(Reason::Key),
+        ),
+        // Alive for just as long, but not after the deadline.
+        (json!({"port":true,"wait":30}), 3.0, 6.5, stopped()),
+        // curl still runs in all of these.
+        (json!({"port":true,"deaf":1,"wait":30}), 0.0, 6.5, stopped()),
+        (
+            json!({"port":true,"deaf":1,"unconfirmed":1,"wait":30}),
+            0.0,
+            6.5,
+            stopped(),
+        ),
+        (
+            json!({"port":true,"second":1,"wait":30}),
+            0.0,
+            6.5,
+            stopped(),
+        ),
+        (json!({"wait":30}), 0.0, 6.5, stopped()),
+        // It broke, after the proof as well.
+        (json!({"port":true,"wait":6.5,"exit":56}), 0.0, 9.0, broken),
+        (
+            json!({"port":true,"wait":6.6,"exit":56}),
+            0.0,
+            6.5,
+            stopped(),
+        ),
+        // A complete reply is always better.
+        (json!({"port":true,"wait":6.0,"size":0}), 0.0, 9.0, complete),
+    ];
+    std::thread::scope(|threads| {
+        for (todo, deadline, end, expected) in &cases {
+            threads.spawn(move || {
+                assert_eq!(
+                    &past_the_deadline(todo, *deadline, *end),
+                    expected,
+                    "{todo}"
+                );
+            });
+        }
+    });
+}
+
+#[test]
+fn remote_proof_is_repeated_and_fresh() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let proven = |looks: &[(u64, bool)], end| {
+        let mut alive = alive::Alive::new(start);
+        for (ms, good) in looks {
+            alive.look(at(*ms), || *good);
+        }
+        alive.proven(at(end))
+    };
+    let twice = [(5_000, true), (5_100, true)];
+    assert!(proven(&twice, 5_100));
+    assert!(proven(&twice, 10_099));
+    assert!(!proven(&twice, 10_100));
+    assert!(!proven(&[(4_900, true), (5_000, true)], 5_100));
+    assert!(!proven(&[(5_100, true)], 5_200));
+    // The second look comes too soon and doesn't happen.
+    assert!(!proven(&[(5_100, true), (5_199, true)], 5_200));
+    assert!(!proven(
+        &[(5_100, true), (5_200, false), (5_300, true)],
+        5_300
+    ));
+    // An unanswered question at the end takes nothing back at once.
+    assert!(proven(
+        &[(5_100, true), (5_200, true), (5_300, false)],
+        5_300
+    ));
+    assert!(!proven(&[], 60_000));
+}
+
+/// Lines of a real list, with short addresses.
+#[test]
+fn remote_connection_is_alive_only_with_every_sign() {
+    let ours = ["77".to_owned()];
+    let line = |state, sent, timer, unanswered, socket| {
+        format!(
+            "  4: 0100:C350 0100:20FB {state} {sent}:00000000 {timer} 00000000  1000        {unanswered} {socket} 2 000 22 4 1 10 -1\n"
+        )
+    };
+    let good = line("01", "00000000", "02:0000003A", 0, 77);
+    let other = line("0A", "00000000", "00:00000000", 0, 5);
+    let title = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+    assert!(alive::healthy(&format!("{title}{other}{good}"), &ours));
+    for bad in [
+        String::new(),
+        title.into(),
+        other.clone(),
+        line("08", "00000000", "02:0000003A", 0, 77),
+        line("01", "001A48A6", "02:0000003A", 0, 77),
+        line("01", "00000001", "01:00000026", 0, 77),
+        line("01", "00000000", "00:00000000", 0, 77),
+        line("01", "00000000", "02:0000003A", 1, 77),
+        line("01", "00000000", "02:0000003A", 0, 777),
+        format!("{good}{good}"),
+    ] {
+        assert!(!alive::healthy(&bad, &ours), "{bad}");
+    }
+    assert!(!alive::healthy(&good, &[]));
 }
 
 #[test]

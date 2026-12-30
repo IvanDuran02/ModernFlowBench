@@ -1,4 +1,7 @@
-use super::Key;
+use super::{
+    Key,
+    alive::{Alive, EVERY, answers},
+};
 use crate::{
     broker::Id,
     prepare::{Error, Installation, Tools},
@@ -13,7 +16,7 @@ use std::{
     os::{fd::AsFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) const GO: &str = "https://opencode.ai/inference/go";
@@ -25,6 +28,8 @@ const SETPRIV: &str = "/usr/bin/setpriv";
 const OLDEST: (u32, u32) = (8, 4);
 pub const MAX_BODY: usize = 2 << 20;
 pub const MAX_REPLY: usize = 512 << 10;
+/// A streamed reply repeats several hundred bytes around every few letters.
+pub const MAX_STREAM: usize = 64 << 20;
 const CONNECT: Duration = Duration::from_secs(15);
 /// Linux never splits a write of this size to a pipe.
 const ONE_PIECE: usize = 4096;
@@ -33,7 +38,8 @@ const REPORT: &str = "mfb-1 ";
 
 /// Everything that can be sent.
 pub enum Ask<'a> {
-    /// One model call. `body` is the approved JSON object.
+    /// One model call. `body` is the approved JSON object. The reply may come
+    /// in pieces.
     Chat { session: Id, body: &'a str },
     /// How much of the allowance is used. Not a model call.
     Usage,
@@ -41,7 +47,7 @@ pub enum Ask<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Left {
-    /// The request may leave within this time.
+    /// The request may leave within this time. It ends at the deadline.
     pub send: Duration,
     /// Somebody waits this long for the reply.
     pub reply: Duration,
@@ -58,6 +64,14 @@ pub enum Sent {
     },
     /// Proof that no part of the request left this computer.
     Unsent(Reason),
+    /// Nobody waits any more for the reply. The provider has the whole request,
+    /// and there is proof that the connection was alive after the deadline.
+    /// Never send it again.
+    ///
+    /// These are the bytes that have come so far. If they hold no part of the
+    /// reply itself, only the provider's front server has answered, which does
+    /// not say whether a model was working.
+    Late(Vec<u8>),
     /// The provider may have worked on it. Never send it again.
     Unknown(Reason),
 }
@@ -128,7 +142,7 @@ impl Sender {
     /// Try once, with one request at most. `left` is asked several times a
     /// second. `None` ends the call at once.
     pub fn send(&mut self, ask: &Ask<'_>, left: &mut dyn FnMut() -> Option<Left>) -> Sent {
-        let Some((head, path)) = request(ask) else {
+        let Some((head, path, most)) = request(ask) else {
             return Sent::Unsent(Reason::Request);
         };
         if self.tools.refresh().is_err() {
@@ -143,7 +157,7 @@ impl Sender {
         let Ok(child) = started else {
             return Sent::Unsent(Reason::Start);
         };
-        self.exchange(Running(child), &head, path, left)
+        self.exchange(Running(child), &head, path, most, left)
     }
 
     fn exchange(
@@ -151,10 +165,11 @@ impl Sender {
         mut curl: Running,
         mut head: &[u8],
         path: &str,
+        most: usize,
         left: &mut dyn FnMut() -> Option<Left>,
     ) -> Sent {
         let mut config = curl.0.stdin.take();
-        let mut reply = Stream::new(curl.0.stdout.take().expect("piped"), MAX_REPLY);
+        let mut reply = Stream::new(curl.0.stdout.take().expect("piped"), most);
         // It repeats one line of the provider, which curl limits to 100 KiB.
         let mut report = Stream::new(curl.0.stderr.take().expect("piped"), 128 << 10);
         let whole = config.as_ref().is_some_and(free);
@@ -163,6 +178,7 @@ impl Sender {
         }
         // True as soon as curl can have the address.
         let mut handed = false;
+        let mut alive: Option<Alive> = None;
         loop {
             let open = reply.read() | report.read();
             if reply.over || report.over {
@@ -180,8 +196,21 @@ impl Sender {
                 return self.judge(status, &report.bytes, reply.bytes);
             }
             let Some(now) = left().filter(|now| !now.reply.is_zero()) else {
-                return ended(handed, Reason::Stopped);
+                let running = matches!(curl.0.try_wait(), Ok(None));
+                return match alive {
+                    Some(_) if self.key.is_in(&reply.bytes) => Sent::Unknown(Reason::Key),
+                    Some(alive) if running && alive.proven(Instant::now()) => {
+                        Sent::Late(reply.bytes)
+                    }
+                    _ => ended(handed, Reason::Stopped),
+                };
             };
+            if now.send.is_zero() {
+                let time = Instant::now();
+                alive
+                    .get_or_insert_with(|| Alive::new(time))
+                    .look(time, || answers(curl.0.id()));
+            }
             if let Some(pipe) = &mut config {
                 // curl reads a time of zero as its own default.
                 if now.send.as_millis() == 0 {
@@ -284,8 +313,9 @@ fn command(curl: &Path) -> Command {
     command
 }
 
-/// Everything but the key, the times and the address, then the path.
-fn request(ask: &Ask<'_>) -> Option<(Vec<u8>, &'static str)> {
+/// Everything but the key, the times and the address, then the path and the
+/// largest reply.
+fn request(ask: &Ask<'_>) -> Option<(Vec<u8>, &'static str, usize)> {
     let mut head = format!(
         r#"silent
 proto = "=https"
@@ -293,15 +323,15 @@ http1.1
 tlsv1.2
 noproxy = "*"
 globoff
-max-filesize = {MAX_REPLY}
+no-buffer
+keepalive-time = {EVERY}
 user-agent = "{AGENT}"
-header = "Accept: application/json"
 header = "Expect:"
 write-out = "%{{stderr}}{REPORT}%{{http_code}} %{{size_request}} %{{time_appconnect}} %header{{retry-after}}\n"
 "#
     )
     .into_bytes();
-    let path = match ask {
+    let (path, most) = match ask {
         Ask::Chat { session, body } => {
             // curl would read a body that starts with @ from a file.
             if !body.starts_with('{') || body.len() > MAX_BODY || body.contains('\0') {
@@ -323,11 +353,12 @@ write-out = "%{{stderr}}{REPORT}%{{http_code}} %{{size_request}} %{{time_appconn
                 }
             }
             head.extend(b"\"\n");
-            "/openai/v1/chat/completions"
+            ("/openai/v1/chat/completions", MAX_STREAM)
         }
-        Ask::Usage => "/v1/usage",
+        Ask::Usage => ("/v1/usage", MAX_REPLY),
     };
-    Some((head, path))
+    head.extend(format!("max-filesize = {most}\n").bytes());
+    Some((head, path, most))
 }
 
 /// `curl 8.24.0 (…)`, and the protocols two lines below.

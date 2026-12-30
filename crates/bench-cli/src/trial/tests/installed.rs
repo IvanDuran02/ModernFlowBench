@@ -104,6 +104,21 @@ pub(in crate::trial) struct Relay {
     scratch: Scratch,
 }
 
+/// Returns when each thread has stopped. The signal alone does not wait for that.
+fn stop(process: Pid) {
+    kill_process(process, Signal::STOP).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    let running = |thread: io::Result<fs::DirEntry>| {
+        let stat = fs::read_to_string(thread.unwrap().path().join("stat"));
+        !stat.unwrap().contains(") T ")
+    };
+    let threads = format!("/proc/{}/task", process.as_raw_nonzero());
+    while fs::read_dir(&threads).unwrap().any(running) {
+        assert!(Instant::now() < end);
+        sleep(Duration::from_millis(1));
+    }
+}
+
 /// Lets a program end while its relay is stopped. It has written its number to
 /// `ready` and waits for `go`.
 fn unseen(relay: Pid, dir: &Path) {
@@ -116,7 +131,7 @@ fn unseen(relay: Pid, dir: &Path) {
     };
     until(&|| dir.join("ready").exists());
     let program = fs::read_to_string(dir.join("ready")).unwrap();
-    kill_process(relay, Signal::STOP).unwrap();
+    stop(relay);
     fs::write(dir.join("go"), "").unwrap();
     until(&|| {
         let stat = fs::read_to_string(format!("/proc/{program}/stat"));
@@ -235,7 +250,7 @@ impl Relay {
     /// The relay sees all of this at once.
     fn paused(&mut self, act: impl FnOnce(&mut Self)) {
         let relay = Pid::from_child(&self.child);
-        kill_process(relay, Signal::STOP).unwrap();
+        stop(relay);
         act(self);
         kill_process(relay, Signal::CONT).unwrap();
     }
@@ -581,14 +596,48 @@ fn installed_relay_sends_no_request_after_the_end() {
     assert!(relay.drops(1).contains(&whole.replace('"', "\\\"")));
 
     // It has closed its connection before the relay could pass the request on.
-    let goes_on = "peer0.close()\nidle.close()\nopen(\"closed\", \"w\").close()\nwait(\"never\")";
-    let mut relay = Relay::start(&queued(&["head + body"], goes_on));
-    relay.wait_for("ready");
-    relay.paused(|relay| {
-        relay.mark("go");
-        relay.wait_for("closed");
-    });
-    assert_eq!(relay.message(), Some(wire::Message::BrokenExchange));
+    let large = 64_000_000;
+    let length = format!("head.replace(b'Length: ', b'Length: {large}\\r\\nOld: ')");
+    for (first, last, error, rest) in [
+        (
+            "head + body[:-1]",
+            "body[-1:]",
+            wire::Message::BrokenExchange,
+            &*whole,
+        ),
+        (
+            &format!("{length} + b'x' * {}", large - 1),
+            "b'x'",
+            wire::Message::TooLarge,
+            &"x".repeat(wire::MAX_REQUEST / 2),
+        ),
+    ] {
+        let close = "peer.close()\nopen(\"closed\", \"w\").close()\nwait(\"leave\")";
+        let program = format!("peer = send({first})\n{READY}peer.sendall({last})\n{close}\n{done}");
+        let program = ending("none", "done", 60.).replace(done, &program);
+        let closes = |relay: &mut Relay| {
+            relay.wait_for("ready");
+            relay.paused(|relay| {
+                relay.mark("go");
+                relay.wait_for("closed");
+            });
+        };
+        let mut relay = Relay::start(&program);
+        closes(&mut relay);
+        assert_eq!(relay.message(), Some(error), "{last}");
+        // It does not keep all of a request that is too large.
+        let status = fs::read_to_string(format!("/proc/{}/status", relay.child.id())).unwrap();
+        let most = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+        let most = most.unwrap().trim().strip_suffix(" kB").unwrap();
+        assert!(most.parse::<usize>().unwrap() * 1024 < large, "{most} kB");
+        // A program that ends does the same, just before it is gone.
+        let mut relay = Relay::patient(&program);
+        closes(&mut relay);
+        relay.stays();
+        relay.mark("leave");
+        assert!(relay.message() == Some(left("done", rest)), "{last}");
+        relay.ends(0);
+    }
 }
 
 #[test]

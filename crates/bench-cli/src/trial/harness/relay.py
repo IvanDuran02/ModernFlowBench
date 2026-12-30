@@ -161,7 +161,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def check(self, size):
         if size > settings["max_request"]:
-            if not ended():
+            if not gone(self.connection):
                 fail("request_too_large")
             raise ValueError("request too large")
 
@@ -171,14 +171,17 @@ class Handler(BaseHTTPRequestHandler):
                 or "Transfer-Encoding" in self.headers or not lengths[0].isdigit()):
             self.send_error()
         size = int(lengths[0])
-        self.check(size)
-        kept, start = self.server.kept, len(self.server.kept)
-        while len(kept) < start + size:
-            data = self.rfile.read1(start + size - len(kept))
+        kept, start, rest = self.server.kept, len(self.server.kept), size
+        while rest:
+            data = self.rfile.read1(min(rest, 1 << 16))
             if not data:
                 raise ConnectionError("request cut off")
-            kept += data
+            rest -= len(data)
+            # One that is too large is read as well. Only behind it can the relay
+            # see whether the program has closed the connection.
+            kept += data[:max(0, start + settings["max_request"] - len(kept))]
         self.server.reading = False
+        self.check(size)
         self.server.number += 1
         number = self.server.number
         request = line(infer=dict(id=number, input=kept[start:].decode()))
@@ -225,6 +228,12 @@ def closed(connection):
         return True
 
 
+def gone(connection):
+    """Whether the program is gone, or about to be. It closes its connections
+    just before that."""
+    return ended(grace if closed(connection) else 0)
+
+
 class Provider(HTTPServer):
     number = 0
     reading = False  # A request has begun and is not complete.
@@ -249,8 +258,7 @@ class Provider(HTTPServer):
 
     def handle_error(self, request, address):
         self.reading = False
-        # A program that ends takes its connection with it, so wait for that.
-        if not ended(grace if closed(request) else 0):
+        if not gone(request):
             fail("broken_exchange")
 
 

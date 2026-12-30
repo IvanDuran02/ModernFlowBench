@@ -140,18 +140,19 @@ def check_selection(root):
     path = runner["RUNNER"]
 
     def program(entries):
-        return f"CASES = {entries[:1]!r}\nCASES += {entries[1:-1]!r}\nGRADING = {entries[-1:]!r}\nCASES += GRADING\n"
+        return (f"CASES = {entries[:1]!r}\nCASES += {entries[1:-1]!r}\nGRADING = {entries[-1:]!r}\nCASES += GRADING\n"
+                "TEST_USERS = {'helper': ('user',)}\n")
 
-    def expect(want):
+    def expect(want, reason=""):
         got, why = runner["selection"]("pull_request", False, root, rows)
-        assert got == want, (got, want, why)
+        assert got == want and reason in why, (got, want, reason, why)
 
-    def change(filename, text, want):
+    def change(filename, text, want, reason=""):
         path = root / filename
         saved = path.read_text() if path.exists() else None
         write(filename, text)
         commit(base, head)
-        expect(want)
+        expect(want, reason)
         if saved is None:
             path.unlink()
         else:
@@ -171,23 +172,32 @@ def check_selection(root):
     write(source + "b.rs", "b!")
     base = commit(head)
     all_rows = list(range(len(rows)))
-    expect(all_rows)  # No merge base.
+    expect(all_rows, "merge base or selection unavailable")
     change("README.md", "docs", [])
     change("setup", "sample!", [2])
     for event in ("push", "workflow_dispatch"):
         assert runner["selection"](event, False, root, rows)[0] == all_rows, "main, tags and manual need all"
     change(source + "a.rs", "a!", [0])
     change(source + "check_b.rs", "#[test] fn tests_b() { check(); }", [1])
-    change(source + "check_b.rs", "fn tests_b() {}", all_rows)  # The test is gone.
+    change(source + "check_b.rs", "fn tests_b() {}", all_rows, "could not locate every test")
     change("scripts/example.py", "assert 1", [2])
     change("crates/bench-core/tests/memory.rs", "#[test] fn measures() { changed(); }", [3])
+    # The sample reaches the only entry of each test file here.
     for shared in ("Cargo.toml", "crates/bench-core/Cargo.toml", "Cargo.lock", "build.rs",
-                   "requirements-dev.txt", ".cargo/config.toml", "rust-toolchain.toml",
-                   ".github/workflows/ci.yml", ".github/actions/build/action.yml", "plan/m0/answer.json",
-                   "fixtures/shared.txt", "tests/check.sh", source + "test_support.rs", source + "suite/fixture.rs"):
-        change(shared, "global", all_rows)
-    change(path, program(rows) + "def replay(): pass\n", all_rows)
-    change(path, program(rows).replace("CASES += GRADING", "CASES += []"), all_rows)
+                   "requirements-dev.txt", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml",
+                   ".github/workflows/labs.yml", ".github/actions/build/action.yml", "plan/m0/answer.json",
+                   "fixtures/shared.txt", "tests/check.sh"):
+        change(shared, "global", all_rows, "0 nearby, 4 sample")
+    for shared in ("test_support.rs", "suite/fixture.rs"):
+        change(source + shared, "global", all_rows, "3 nearby, 1 sample")
+    # Only a change to the check itself needs the full list.
+    for check in (".github/workflows/ci.yml", "scripts/check-mutation-shards.py"):
+        change(check, "changed", all_rows, "check of the mutation runner changed")
+    code = "mutation runner changed"
+    change(path, program(rows) + "def replay(): pass\n", all_rows, code)
+    change(path, program(rows).replace("CASES += GRADING", "CASES += []"), all_rows, code)
+    change(path, program(rows).replace("('user',)", "('user', 'src/' + 'other')"), all_rows, "0 nearby, 4 sample")
+    change(path, program(rows).replace("('user',)", "tuple('user')"), all_rows, code)
     (root / "fixtures/shared.txt").rename(root / "moved.txt")
     commit(base, head)
     expect(all_rows)
@@ -290,6 +300,7 @@ def check_related(root):
         ("core", "suite/plan.rs", "suite/plan.rs", "plans"),
         ("core", "suite/plan.rs", None, "check-suite.py"),
         ("core", "suite/plan.rs", "../tests/memory.rs", "memory.rs"),
+        *[("core", "suite/plan.rs", None, "plans")] * 4,
     ]:
         entries.append((crate, source, "old", "new", name))
         if test:
@@ -300,8 +311,10 @@ def check_related(root):
         (root / path).touch()
     with (root / cli / "report/mod.rs").open("a") as file:
         file.write('const _: &str = include_str!(\n    "../../../bench-core/src/suite/activity/examples.json"\n);\n')
+        file.write('const _: &[u8] = include_bytes!("../../../bench-core/src/suite/activity/examples.bin");\n')
 
-    everything = list(range(len(entries)))
+    plans = [5, 6, 7, 8, 9, 10, 11]
+    sample = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10]  # Three of the five entries that plan.rs tests.
     for path, want in [
         (cli + "broker/tests.rs", [0, 1, 2, 3]),
         (cli + "broker/tests/concurrent.rs", [0, 1, 2]),
@@ -316,17 +329,31 @@ def check_related(root):
         (cli + "trial/pilot/data/worker.py", [2]),  # The closest folder above.
         (core + "suite/activity/rules.json", [4]),
         (core + "suite/activity/examples.json", [3, 4]),  # The report includes it.
-        (core + "suite/schema.json", [5, 6, 7]),
+        (core + "suite/activity/examples.bin", [3, 4]),
+        (core + "suite/schema.json", plans),
+        (core + "suite/fixture.rs", list(range(12))),  # Its folder and the sample.
         ("crates/bench-core/tests/data/rules.json", [7]),
         ("crates/bench-core/examples/lock_suite.rs", [6]),
-        ("crates/bench-core/examples/other.rs", everything),
-        ("crates/bench-cli/tests/http/api/app.py", everything),
-        ("crates/bench-environment/src/lib.rs", everything),
+        # Nothing in the list is known to depend on these.
+        ("crates/bench-core/examples/other.rs", sample),
+        ("crates/bench-cli/tests/http/api/app.py", sample),
+        ("crates/bench-environment/src/lib.rs", sample),
+        ("crates/bench-environment/src/tests.rs", sample),
+        ("crates/bench-cli/Cargo.toml", sample),
         ("scripts/lab/storage.py", []),
     ]:
         with patch.object(subprocess, "check_output", side_effect=[b"", path.encode() + b"\0"]):
             got, why = runner["selection"]("pull_request", False, root, entries)
         assert got == want, (path, got, want, why)
+
+
+def check_sample():
+    # One area per test file, however long. A test name can exist in two files.
+    files = [{"a"}] * 7 + [{"b"}] + [{"c"}] * 2 + [{"c", "d"}]
+    assert runner["sampled"](files) == {0, 2, 4, 7, 8, 9, 10}, "three evenly spaced entries of each test file"
+    files = runner["test_files"](ROOT, cases)
+    sample = runner["sampled"](files)
+    assert set().union(*(files[i] for i in sample)) == set().union(*files), "reach every test file"
 
 
 def test_paths(root, src):
@@ -440,6 +467,7 @@ with tempfile.TemporaryDirectory() as directory:
     check_selection(Path(directory))
 with tempfile.TemporaryDirectory() as directory:
     check_related(Path(directory))
+check_sample()
 with tempfile.TemporaryDirectory() as directory:
     source = "crates/bench-cli/src/"
     with patch.dict(runner["TEST_USERS"], {source + "stages/tests.rs": (source + "report/",),
@@ -452,7 +480,7 @@ for script in sorted((ROOT / "scripts").glob("*.py")):
         users = runner["test_users"]("crates/bench-core/examples/lock_suite.rs")
         assert f"scripts/{script.name}" in users, f"Add {script.name} to TEST_USERS for lock_suite.rs"
 
-_, actual = runner["catalog"]((ROOT / runner["RUNNER"]).read_text())
+_, actual, _ = runner["catalog"]((ROOT / runner["RUNNER"]).read_text())
 assert actual == Counter(cases), "read the full list, including grading, as data"
 
 for listed, ignored in [("tests_a: test\n", "tests_a: test\n"), ("tests_other: test\n", "")]:

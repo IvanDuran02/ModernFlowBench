@@ -8,8 +8,9 @@ use modernflowbench_core::suite::{Namespace, Sha};
 use rustix::termios::{QueueSelector, tcflush};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::{self, BufRead, IsTerminal, Write},
+    fs::{self, File},
+    io::{self, BufRead, BufReader, IsTerminal, Write},
+    os::fd::AsFd,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -183,12 +184,18 @@ pub fn attended() -> bool {
 }
 
 /// Ask in the terminal. Nothing in the screen or the question can hide or
-/// replace a line. Keys pressed before the question was visible, or pasted
-/// with the command, are not an answer to it.
+/// replace a line. Keys pressed before the question was visible, pasted with
+/// the command or left over from an earlier answer are not an answer to it.
 pub fn terminal(screen: &str, question: &str) -> bool {
-    let input = io::stdin();
+    let Ok(input) = io::stdin().as_fd().try_clone_to_owned() else {
+        return false;
+    };
+    let input = File::from(input);
     let forget = || tcflush(&input, QueueSelector::IFlush).is_ok();
-    dialog(input.lock(), io::stderr(), forget, screen, question)
+    // The shared reader of `stdin` would keep the rest of a long line for the
+    // next question. This one ends with its own question.
+    let answer = BufReader::new(&input);
+    dialog(answer, io::stderr(), forget, screen, question)
 }
 
 fn dialog(

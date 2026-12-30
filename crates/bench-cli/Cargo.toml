@@ -30,3 +30,5 @@ path = "src/main.rs"
 
 [dev-dependencies]
 modernflowbench-core = { path = "../bench-core", features = ["fixture-tests"] }
+# Tests ask questions in a real pseudo terminal.
+rustix = { version = "1", features = ["pty"] }

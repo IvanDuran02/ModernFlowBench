@@ -101,9 +101,10 @@ fragment to test the byte calculation. It does not build a project.
 
 Nothing in this document gives permission to run something, apart from a
 [grant](../crates/bench-cli/src/permission/mod.rs). It is written after a
-person has answered a question in a terminal with `y` or `yes`. End of input,
-any other answer and keys pressed before the question was visible are a no.
-There is no option that answers for the user.
+person has answered a question in a terminal with `y` or `yes`. End of input
+and any other answer are a no. Keys pressed before a question was visible, or
+left over from the answer to an earlier one, never count. There is no option
+that answers for the user.
 
 This is the library behind the coming `prepare` command. No command asks a
 question or writes a grant or an environment record yet.

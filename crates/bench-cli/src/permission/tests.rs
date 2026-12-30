@@ -1,7 +1,17 @@
 use super::*;
 use crate::broker::tests::Scratch;
+use rustix::{
+    pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt},
+    termios::{OptionalActions, tcgetattr, tcsetattr},
+};
 use serde_json::{Value, json};
-use std::{cell::Cell, os::unix::fs::symlink};
+use std::{
+    cell::Cell,
+    fs::File,
+    io::Read,
+    os::unix::fs::symlink,
+    process::{Command, Stdio},
+};
 
 const SUBJECT: &str = "5cd69c2cb031853cd25f55fd855df8f0985c1e0774aa90351b4f181e9235e13c";
 
@@ -206,6 +216,10 @@ fn only_a_complete_line_with_yes_is_a_yes() {
         assert_eq!(shown, b"Build it? [y/N] ");
     }
     assert!(!confirm(&b"y\n"[..], &mut [0; 3][..], "Build it?"));
+    // A line without an end is not collected for ever.
+    let mut endless = &[b'n'; 200][..];
+    assert!(!confirm(&mut endless, io::sink(), "Build it?"));
+    assert_eq!(endless.len(), 136);
 }
 
 #[test]
@@ -244,4 +258,105 @@ fn no_name_can_hide_or_replace_a_line_of_the_question() {
         "Build it?"
     ));
     assert_eq!(shown, b"Runs\n\n");
+}
+
+/// A real terminal: the side of the person and the side of the command.
+fn pseudo_terminal() -> (File, File) {
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let person = openpt(flags).unwrap();
+    unlockpt(&person).unwrap();
+    let command = ioctl_tiocgptpeer(&person, flags).unwrap();
+    (person.into(), command.into())
+}
+
+const ASKS: &str = "MFB_TEST_ASKS";
+
+fn asking(questions: &str) -> Command {
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    let name = "permission::tests::keys_for_one_question_never_answer_the_next";
+    child
+        .args(["--exact", name, "--nocapture"])
+        .env(ASKS, questions)
+        .env_remove("CI");
+    child
+}
+
+/// Type each answer once its question is visible. Returns both answers.
+fn answered(raw: bool, typed: [&str; 2]) -> [bool; 2] {
+    let (mut person, command) = pseudo_terminal();
+    if raw {
+        let mut mode = tcgetattr(&command).unwrap();
+        mode.make_raw();
+        tcsetattr(&command, OptionalActions::Now, &mode).unwrap();
+    }
+    let child = asking("both")
+        .stdin(command.try_clone().unwrap())
+        .stderr(command)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut seen = String::new();
+    for (before, keys) in typed.into_iter().enumerate() {
+        while seen.matches("[y/N]").count() <= before {
+            let mut some = [0; 256];
+            // This fails instead of waiting once the command has ended.
+            let size = person.read(&mut some).unwrap();
+            seen.push_str(std::str::from_utf8(&some[..size]).unwrap());
+        }
+        // After a wrong answer nobody may be left to read this.
+        let _ = person.write_all(keys.as_bytes());
+    }
+    let output = child.wait_with_output().unwrap();
+    let output = String::from_utf8(output.stdout).unwrap();
+    ["first", "second"].map(|name| {
+        let answer = |yes| output.lines().any(|line| line == format!("{name} {yes}"));
+        assert_ne!(answer(true), answer(false), "{output}");
+        answer(true)
+    })
+}
+
+#[test]
+fn keys_for_one_question_never_answer_the_next() {
+    if let Ok(questions) = std::env::var(ASKS) {
+        println!("\nattended {}", attended());
+        if questions == "none" {
+            return;
+        }
+        println!("first {}", terminal("First", "Build it?"));
+        println!("second {}", terminal("Second", "Run it?"));
+        return;
+    }
+    let long = format!("{}y\n", "n".repeat(64));
+    let reads = "no, first I want to read build.rs and look at the new lock file!yes\n";
+    for (raw, keys) in [
+        (false, long.as_str()),
+        (false, reads),
+        (false, "no\ny\n"),
+        (true, "no\ny\n"),
+        (true, reads),
+    ] {
+        assert_eq!(answered(raw, [keys, "\n"]), [false, false], "{raw} {keys}");
+    }
+    assert_eq!(answered(false, ["y\n", "yes\n"]), [true, true]);
+}
+
+#[test]
+fn only_a_terminal_on_both_sides_outside_ci_is_attended() {
+    let (_person, command) = pseudo_terminal();
+    let terminal = || Stdio::from(command.try_clone().unwrap());
+    for (input, output, ci, expected) in [
+        (terminal(), terminal(), "", true),
+        (terminal(), terminal(), "false", true),
+        (terminal(), terminal(), "true", false),
+        (Stdio::null(), terminal(), "", false),
+        (terminal(), Stdio::null(), "", false),
+    ] {
+        let mut child = asking("none");
+        let child = child.env("CI", ci).stdin(input).stderr(output);
+        let shown = String::from_utf8(child.output().unwrap().stdout).unwrap();
+        assert!(
+            shown.contains(&format!("\nattended {expected}\n")),
+            "{shown}"
+        );
+    }
 }

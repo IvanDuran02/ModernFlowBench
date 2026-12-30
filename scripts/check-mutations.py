@@ -2391,6 +2391,12 @@ CASES = [
     ("repo", "scripts/check-mutations.py", "for name in " "failures.split())",
      'for name in ' 'failures.split()) and " ... FAILED" in output',
      "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'stderr=subprocess.PIPE, ' 'text=True, timeout=180',
+     'stderr=subprocess.STDOUT, text=True, timeout=180', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'AssertionError: " in ' 'result.stderr', 'AssertionError: " in result.stdout + result.stderr',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '{old}\\n{result.stdout}' '\\n{result.stderr}', '{old}\\n{result.stdout}',
+     "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", "indices[shard - 1" "::len(parts)]", "indices[shard::len(parts)]",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'jobs["result"] ' '!= "success"', "False",
@@ -4992,7 +4998,9 @@ def run(work, crate, test):
         # leave files behind, so its temporary folder is deleted with the copy.
         env={**os.environ, "CARGO_TARGET_DIR": str(work / "target"), "CARGO_PROFILE_DEV_DEBUG": "0",
              "TMPDIR": str(work / "tmp")},
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
+        # Children of a test inherit stderr and can write into the middle of a
+        # line. Libtest reports on stdout, so keep the two apart.
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180,
     )
 
 
@@ -5013,14 +5021,14 @@ def prepare(base, assigned=()):
     for crate, test in always + [("repo", test) for test in sorted(scripts)]:
         baseline = run(base, crate, test)
         if baseline.returncode:
-            raise RuntimeError(baseline.stdout)
+            raise RuntimeError(f"{test or crate} fails without a mistake\n{baseline.stdout}\n{baseline.stderr}")
 
 
 def caught_failure(result, test):
     if result.returncode == 0:
         return False
     if test.endswith(".py"):
-        return "\nAssertionError: " in result.stdout
+        return "\nAssertionError: " in result.stderr
 
     # A child can write between a test's name and its status. Use libtest's
     # final list instead, after the parent has waited for its children.
@@ -5049,7 +5057,7 @@ def replay(work, cases, indices):
             path.write_text(original.replace(old, new))
             result = run(work, crate, test)
             if not caught_failure(result, test):
-                raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}")
+                raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}\n{result.stderr}")
             print(f"{test} caught the regression in {filename}", flush=True)
             caught.append(i)
         finally:

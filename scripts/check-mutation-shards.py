@@ -26,8 +26,8 @@ verify = runner["verify_shards"]
 
 
 def check_failures():
-    def caught(output, code=101, test="parent"):
-        return runner["caught_failure"](subprocess.CompletedProcess([], code, output), test)
+    def caught(output, errors="", code=101, test="parent"):
+        return runner["caught_failure"](subprocess.CompletedProcess([], code, output, errors), test)
 
     status = "test admission::tests::parent ... FAILED\n"
     split = "test admission::tests::parent ... thread 'child' panicked\nFAILED\n"
@@ -35,13 +35,15 @@ def check_failures():
     assert caught(status + failures), "ordinary Rust failure"
     assert caught(split + failures), "child output can split the status line"
     assert not caught(status + failures, code=0), "require a nonzero exit"
-    assert not caught("error: could not compile"), "build failure"
+    assert not caught("", "error: could not compile"), "build failure"
     assert not caught("running 0 tests\n\ntest result: ok. 0 passed"), "no matching tests"
     assert not caught("test tests::parent ... FAILED\n\ntest result: FAILED."), "no final failure list"
     assert not caught(status + failures + "\ntest result: ok. 1 passed"), "child failure only"
     assert not caught(status + failures + failures.replace("parent", "parent_child")), "wrong parent"
     assert caught(failures, test="memory.rs"), "integration test binary"
-    assert caught("\nAssertionError: incorrect result", test="check.py"), "Python failure"
+    assert not caught("", status + failures), "a child's report on stderr"
+    assert caught("", "\nAssertionError: incorrect result", test="check.py"), "Python failure"
+    assert not caught("\nAssertionError: incorrect result", test="check.py"), "a child's error on stdout"
 
 
 check_failures()
@@ -50,9 +52,38 @@ check_failures()
 def rejected(check, *args):
     try:
         check(*args)
-    except RuntimeError:
-        return
+    except RuntimeError as error:
+        return str(error)
     raise AssertionError(f"{check.__name__} accepted incomplete or failed work")
+
+
+def check_streams(work):
+    """The children of a test share its stderr and can write into libtest's last line."""
+    # From a full run on main, shortened. The test had failed as it should.
+    script = r"""
+import os
+os.write(1, b"running 1 test\ntest tests::parent ... FAILED\n\nfailures:\n\nfailures:\n    tests::parent\n\ntest result: FAILED")
+os.write(2, b"error: io error when listing tests: Os { code: 32, kind: BrokenPipe }\n")
+os.write(1, b". 0 passed; 1 failed; 0 ignored\n")
+raise SystemExit(101)
+"""
+    (work / "sample").write_text("right")
+    run, replay = runner["run"], runner["replay"]
+    names = replay.__globals__
+    case = ("repo", "sample", "right", "wrong", "parent")
+    with patch.dict(names, {"command": lambda *_: [sys.executable, "-I", "-c", script]}):
+        result = run(work, "core", "parent")
+    assert runner["caught_failure"](result, "parent"), "child output inside the summary"
+    assert not runner["caught_failure"](result, "other"), "a failure of a different test"
+    passed = subprocess.CompletedProcess([], 0, "from libtest", "from a child")
+    with patch.dict(names, {"run": lambda *_: passed}):
+        error = rejected(replay, work, [case], [0])
+    assert "from libtest" in error and "from a child" in error, "show both when a mistake escapes"
+    assert (work / "sample").read_text() == "right", "take each mistake out again"
+
+
+with tempfile.TemporaryDirectory() as directory:
+    check_streams(Path(directory))
 
 
 def check_unmodified(root):
@@ -61,7 +92,7 @@ def check_unmodified(root):
 
     def run(work, crate, test):
         ran.append(test)
-        return subprocess.CompletedProcess([], int(test == "check-prepared.py"), "")
+        return subprocess.CompletedProcess([], int(test == "check-prepared.py"), "output", "reason")
 
     def assigned(*scripts):
         return [case for case in cases if case[4] in scripts]
@@ -71,7 +102,8 @@ def check_unmodified(root):
         prepare(root / "passing", assigned("check-report-command.py", "check-suite.py"))
         assert ran.count("check-report-command.py") == ran.count("check-suite.py") == 1, "run each script once"
         assert "check-preflight.py" not in ran, "leave out what no assigned mistake needs"
-        rejected(prepare, root / "failing", assigned("check-prepared.py"))
+        error = rejected(prepare, root / "failing", assigned("check-prepared.py"))
+        assert error == "check-prepared.py fails without a mistake\noutput\nreason", error
 
 
 with tempfile.TemporaryDirectory() as directory:

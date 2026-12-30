@@ -141,11 +141,13 @@ fn remote_reply_is_joined_as_the_client_does_it() {
             "{text:?} {told:?}"
         );
     }
-    // Empty fields and other words for the end change nothing.
+    // Empty fields, thoughts in another form and other words for the end change
+    // nothing.
     let mut last = end("stop");
     last["choices"][0]["native_finish_reason"] = json!("STOP");
     last["choices"][0]["message"] = Value::Null;
-    let empty = json!({"content":"x","function_call":null,"annotations":[],"audio":{},"name":""});
+    let empty = json!({"content":"x","function_call":null,"annotations":[],"audio":{},"name":"",
+        "reasoning_details":[{"type":"reasoning.text","text":"y"}]});
     let (whole, _) = complete(&[delta(empty), last, bill(usage()), done()]);
     let message = json!({"role":"assistant","content":"x"});
     assert_eq!(whole["choices"][0]["message"], message);
@@ -342,6 +344,15 @@ fn remote_reply_in_an_unknown_form_is_not_passed_on() {
         (json!({"choices":[{"text":"x"}]}), "choices.text"),
         (delta(json!({"text":"x"})), "delta.text"),
         (delta(json!({"audio":{"id":"x"}})), "delta.audio"),
+        (delta(json!({"annotations":[1]})), "delta.annotations"),
+        (
+            json!({"choices":[{"index":1,"delta":{"content":"x"}}]}),
+            "choices.index",
+        ),
+        (
+            json!({"choices":[{"index":"0","delta":{"content":"x"}}]}),
+            "choices.index",
+        ),
         (delta(json!({"count":0})), "delta.count"),
         // It could be anything.
         (delta(json!({"<b>":"x"})), "delta.?"),
@@ -457,6 +468,10 @@ fn remote_reply_in_an_unknown_form_is_not_passed_on() {
         (format!("{good}data: {{\"cho"), Told::CutOff),
         (format!("{good}data: {{\"cho\n"), Told::CutOff),
         (format!("{good}data: {{\"cho\n\n"), unreadable("data")),
+        // The empty line counts, whatever begins after it.
+        (format!("{good}data: {{\"cho\n\ndat"), unreadable("data")),
+        (format!("{good}data: {{\"cho\n\n: x"), unreadable("data")),
+        (format!("{good}data: {{\"cho\n\n\n"), unreadable("data")),
         (format!("{good}{}", other.trim_end()), Told::CutOff),
         (format!("{good}{other}"), unreadable("delta.text")),
         (format!("{other}{good}"), unreadable("delta.text")),

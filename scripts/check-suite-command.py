@@ -420,11 +420,11 @@ with tempfile.TemporaryDirectory() as folder:
     for more in [[], ["--profiles", "current,ordinary", "--repetitions", "100", "--timeout-seconds", "86340"]]:
         message = call(*plan, *more, step="plan", reason="invalid_artifact")["message"]
         assert "bench suite freeze" in message, message
-    # Without a connection to a provider they read nothing, so any ID will do.
+    # An unknown plan or run is refused before any question.
     for step, kind in [("run", "plan"), ("resume", "run")]:
         given = [f"--{kind}", f"{kind}_" + "c" * 32]
-        message = call(*given, step=step, reason="unsupported")["message"]
-        assert "no connection to a provider" in message, message
+        message = call(*given, step=step, reason="invalid_artifact")["message"]
+        assert "no plan or no run with this ID" in message, message
         for wrong in [[], given[:1], [*given, *given], ["--plan", "run_" + "c" * 32], ["--run", "plan_" + "c" * 32], [given[0], given[1][:-1]],
                       [given[0], given[1].upper()], ["--yes", *given]]:
             call(*wrong, step=step, reason="usage")

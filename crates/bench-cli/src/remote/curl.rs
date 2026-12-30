@@ -18,7 +18,7 @@ use std::{
 
 pub(super) const GO: &str = "https://opencode.ai/inference/go";
 /// The provider asks every client for a name of its own.
-const AGENT: &str = concat!("modernflowbench/", env!("CARGO_PKG_VERSION"));
+pub(super) const AGENT: &str = concat!("modernflowbench/", env!("CARGO_PKG_VERSION"));
 const CURL: &str = "/usr/bin/curl";
 const SETPRIV: &str = "/usr/bin/setpriv";
 /// The first release whose `max-filesize` also stops a reply of unknown length.

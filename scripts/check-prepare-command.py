@@ -376,6 +376,7 @@ fn main() {
         plan = [*printed[:4], str(agent), "--setup", str(setup)]
         preset = json.loads((sources / "src/preset.example.json").read_text())
         preset["program"] = os.environ.get("BENCH_TEST_OPENCODE", "/usr/bin/opencode")
+        preset["subscription"]["destination"] = "https://opencode.ai/inference/go"
         agent.write_text(json.dumps(dict(preset, max_retries=2)))
         part = lambda name, kind, path: dict(component_id=name, kind=kind, state="available", material=True, paths=[path], files={})
         parts = [part("readme", "documentation", "README.md"), part("rules", "instructions", "AGENTS.md")]
@@ -408,8 +409,9 @@ fn main() {
                          b"Nothing was sent, and no agent has started."]:
                 assert text in screen, screen
             name = out.split()[1].decode()
+            assert follow(out) == ["run", "--plan", name], out
             last = "a locked plan for its frozen suite with a graded run"
-            # The command cannot connect to a provider yet. A test runs the plan with a script instead.
+            # The command itself would ask for a key and call a real model. A test runs the plan with scripts instead.
             print("Running the locked plan ...", flush=True)
             test = "workflow::run::lab::a_locked_plan_runs_stops_and_resumes_in_the_real_sandbox"
             # It reads the agent and the toolchain again before each step, which takes minutes without optimization.

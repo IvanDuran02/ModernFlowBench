@@ -579,3 +579,53 @@ fn only_a_terminal_on_both_sides_outside_ci_is_attended() {
         );
     }
 }
+
+/// One hidden question. The keys follow as soon as it is visible.
+fn hidden_answer(keys: &'static [u8], stop: &AtomicBool) -> (Option<String>, String) {
+    let (person, command) = pseudo_terminal();
+    let mode = || format!("{:?}", tcgetattr(&command).unwrap());
+    let before = mode();
+    (&person).write_all(b"typed too early\n").unwrap();
+    let mut screen = person.try_clone().unwrap();
+    let watcher = std::thread::spawn(move || {
+        let (mut seen, mut answered) = (String::new(), false);
+        while !seen.ends_with("\n") {
+            let mut some = [0; 4096];
+            let size = screen.read(&mut some).unwrap();
+            seen.push_str(std::str::from_utf8(&some[..size]).unwrap());
+            if seen.ends_with("Key: ") && !answered {
+                // Only from now on nothing is shown any more.
+                seen.clear();
+                screen.write_all(keys).unwrap();
+                answered = true;
+            }
+        }
+        seen
+    });
+    let output = command.try_clone().unwrap();
+    let answer = hidden(&command, output, "Key:", stop);
+    assert_eq!(mode(), before);
+    (answer, watcher.join().unwrap())
+}
+
+#[test]
+fn a_hidden_answer_is_never_shown() {
+    let go = AtomicBool::new(false);
+    for (keys, expected) in [
+        (&b"oc_sk_12345\n"[..], Some("oc_sk_12345")),
+        (b"oc_sk_12345\r", Some("oc_sk_12345")),
+        (b"wrong\x15oc_x\x7f\x081\n", Some("oc1")),
+        (b"\n", Some("")),
+        (b"k\xffy\n", Some("k\u{fffd}y")),
+        // Ctrl+C and Ctrl+D end the question and nothing else.
+        (b"oc_sk\x03\n", None),
+        (b"\x04", None),
+    ] {
+        let (answer, seen) = hidden_answer(keys, &go);
+        assert_eq!(answer.as_deref(), expected);
+        assert_eq!(seen.trim_end_matches(['\r', '\n']), "", "{keys:?}");
+    }
+    // Something else ends the command meanwhile.
+    let (answer, _) = hidden_answer(b"oc_sk", &AtomicBool::new(true));
+    assert_eq!(answer, None);
+}

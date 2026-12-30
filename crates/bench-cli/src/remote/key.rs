@@ -15,7 +15,7 @@ pub enum NoKey {
 
 impl Key {
     pub fn new(typed: &str) -> Result<Self, NoKey> {
-        no_memory_in_crashes(Path::new("/proc/self/coredump_filter"))?;
+        protect()?;
         // The characters of a bearer token in RFC 6750. None of them ends a
         // quoted line of curl's configuration.
         let fits = |b: u8| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b);
@@ -34,6 +34,11 @@ impl Key {
             .windows(self.0.len())
             .any(|part| part == self.0.as_bytes())
     }
+}
+
+/// Before anybody types a key, too.
+pub(super) fn protect() -> Result<(), NoKey> {
+    no_memory_in_crashes(Path::new("/proc/self/coredump_filter"))
 }
 
 /// Neither this process nor curl may leave its memory in a file after a crash.

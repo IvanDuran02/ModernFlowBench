@@ -517,6 +517,73 @@ fn an_account_stop_precedes_launch_but_preserves_an_accepted_answer() {
     assert_eq!(b.calls(), Ok(1));
 }
 
+/// Windows have no names, so they are counted from what the ledger knows.
+#[test]
+fn a_new_window_opens_only_after_a_known_end() {
+    let p = plan();
+    let dir = Scratch::new();
+    let b = Broker::create(&dir.0, id(0)).unwrap();
+    let time = |now| at(&b, now);
+    let sign_in = |open: Id| {
+        let _ = b.sign_out();
+        let session = window(p, 10);
+        b.sign_in(Session {
+            window: open,
+            ..session
+        })
+        .unwrap();
+    };
+    time(100);
+    let first = b.open_window(p.route).unwrap();
+    sign_in(first);
+    assert_eq!(b.open_window(p.route), Ok(first));
+
+    // The provider named a time. Before that, its other pages prove nothing.
+    b.end_window(p.route, first, Some(5_000)).unwrap();
+    time(4_999);
+    let until = Err(Error::Allowance(Some(5_000)));
+    assert_eq!(b.open_window(p.route), until);
+    time(5_000);
+    let second = b.open_window(p.route).unwrap();
+    assert_ne!(first, second);
+
+    // Without a time, whoever asks knows that the allowance is open again.
+    sign_in(second);
+    b.end_window(p.route, second, None).unwrap();
+    let third = b.open_window(p.route).unwrap();
+    assert!(third != first && third != second);
+
+    // Another account has windows of its own.
+    let other = Route {
+        account: id(77),
+        ..p.route
+    };
+    assert_eq!(b.open_window(other), Ok(first));
+
+    // A pause ends with its time, but not if the computer was started again.
+    sign_in(third);
+    b.approve_subscription(p, true, true, true).unwrap();
+    let lease = b.reserve_subscription(p, id(11)).unwrap();
+    let paused = b.infer(&lease, call(&lease, 1), rate(None));
+    assert_eq!(paused, Err(Error::Throttled(6_000)));
+    assert_eq!(b.open_window(p.route), Ok(third));
+    // Nor can anybody compare the first reset with the new clock.
+    b.state().unwrap().store.boot = "next".into();
+    time(100);
+    let fourth = b.open_window(p.route).unwrap();
+    assert_ne!(third, fourth);
+
+    // Nothing opens the account again after a call that something else paid.
+    sign_in(fourth);
+    let lease = b.reserve_subscription(p, id(12)).unwrap();
+    let request = call(&lease, 2);
+    assert_eq!(b.infer(&lease, request, LOST), Err(Error::Uncertain));
+    assert_eq!(b.open_window(p.route), Ok(fourth));
+    let billed = b.reconcile(evidence(request, 55, Charge::Billed(20)));
+    assert_eq!(billed, Err(Error::Quarantined));
+    assert_eq!(b.open_window(p.route), Err(Error::Quarantined));
+}
+
 #[test]
 fn an_unknown_result_holds_its_claim_across_a_reset_and_a_dispute_stops_the_plan() {
     let p = Subscription {

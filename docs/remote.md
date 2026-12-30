@@ -1,8 +1,28 @@
 # Sending to a real provider
 
-[Sender](../crates/bench-cli/src/remote/curl.rs) · [Reply](../crates/bench-cli/src/remote/reply.rs) · [Meaning](../crates/bench-cli/src/remote/go.rs) · [Key](../crates/bench-cli/src/remote/key.rs) · [Tests](../crates/bench-cli/src/remote/tests.rs) · [Lab](../crates/bench-cli/src/remote/lab.rs)
+[Sender](../crates/bench-cli/src/remote/curl.rs) · [Reply](../crates/bench-cli/src/remote/reply.rs) · [Meaning](../crates/bench-cli/src/remote/go.rs) · [Key](../crates/bench-cli/src/remote/key.rs) · [Connection](../crates/bench-cli/src/remote/connection.rs) · [Tests](../crates/bench-cli/src/remote/tests.rs) · [Lab](../crates/bench-cli/src/remote/lab.rs)
 
-This part of M3.6 sends one request to OpenCode Go, says what is certain afterwards and what the answer means for the [broker](broker.md). **No command uses it yet.** So far it has only talked to a fake provider in a sandbox without a way out. The question for the key and the connection to `bench run` come next.
+`bench run` and `bench resume` send the requests of an agent to OpenCode Go with your key. Each request goes out once. Afterwards this part says what is certain and what the answer means for the [broker](broker.md). **So far it has only talked to a fake provider** in a sandbox without a way out.
+
+## With bench run
+
+The [agent file](commands.md#the-agent-file-agent-preset-1) needs exactly this address and the provider's own name for the model:
+
+```json
+"model": "deepseek-v4.1-flash",
+"subscription": {
+  "provider": "OpenCode Go",
+  "account": "personal",
+  "destination": "https://opencode.ai/inference/go"
+}
+```
+
+1. The question before the first run also says that a key will be asked for, that the usage page is read, and that a call can cost extra if **Use balance** is on. Turn it off on the page of OpenCode Go before you start.
+2. After your yes you type the key. It is not shown.
+3. The usage page is read then and again before each agent starts. If a limit is used up, or the page can't be read within a minute, no agent starts.
+4. Agents run one after another. If a call is paid outside the subscription, nothing more is sent for this account, also not by `bench resume`.
+
+**Allowances have no names**, so the [record of the calls](broker.md#declared-subscriptions) counts them. One ends when the provider refuses a call because it is used up. The next one begins once the time that the provider named has passed and the usage page shows that calls are possible.
 
 ## One call
 
@@ -39,7 +59,7 @@ The first row that fits counts:
 
 | Answer | [Outcome](broker.md) | Run |
 | --- | --- | --- |
-| Any status and any end, also a broken one, if what came names another `billing_source` or a `cost` above 0 | `Billed` | **stops** |
+| Any status and any end, also a broken one, if the `usage` of a reply names another `billing_source` or a `cost` above 0 | `Billed` | **stops** |
 | The run would go on after it, but what came contains a `billing_source` or `cost` that can't be read, for example because the connection broke in the middle | `Uncertain` | **stops** |
 | 200, complete, `billing_source` is `go` or `go-plus` and `cost` is 0 | `Accepted`, with `allowance` in millionths of a dollar | goes on |
 | 200, but it is no stream, or it is complete and does not say who paid, has an unknown form or contains the key | `Uncertain` | **stops** |
@@ -56,7 +76,7 @@ The first row that fits counts:
 - **Stops** means that no other attempt starts, because the next call would most likely end in the same way or could cost money. The connection itself sends nothing any more either.
 - `[DONE]` alone is not the end. The bill can follow it, so curl reads until the connection ends. If only `[DONE]` or `finish_reason` is missing, the form is unknown and the run stops. It would be the same after another try.
 - The key can be split over two pieces or written with an escape. So it is searched again in the joined reply and in the decoded arguments of each call.
-- **Only the documented form counts.** Each event is one line with one JSON object, `null` or `[DONE]`. Only the last one may be cut off, and only if no empty line follows it. Any other field that says something in a choice, a piece or a call stops the run, and so do a call without ID or name and more than 256 calls in one reply. Otherwise something would be lost without a word, and the agent would get an empty or changed answer.
+- **Only the documented form counts.** Each event is one line with one JSON object, `null` or `[DONE]`. Only the last one may be cut off, and only if no empty line follows it. Other fields beside `choices`, `usage` and `error` are ignored, because they only describe the reply, for example with its ID. Any other field that says something in a choice, a piece of text or a call stops the run, and so do a second choice, a call without ID or name and more than 256 calls in one reply. Otherwise something would be lost without a word, and the agent would get an empty or changed answer.
 - Pieces are joined as the provider's client does it. Thoughts that come only as `reasoning_details` are left out, because a later request with them would be refused.
 - After each attempt the connection says how its calls ended, counted by our own names for each case. A connection that broke and a reply that took too long are always counted apart. If something helps to find the cause, it is added: the status, curl's exit code, or the name of the field that is missing or unknown. A name that is not made of small letters and `_` is shown as `?`. The value of a field and the provider's text are never shown.
 

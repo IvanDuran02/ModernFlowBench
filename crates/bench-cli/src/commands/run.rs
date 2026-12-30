@@ -3,9 +3,11 @@
 use super::Problem;
 use modernflowbench::{
     broker::boot_ms,
-    output, permission, stages,
+    output, permission,
+    remote::Connection,
+    stages,
     workflow::run::{
-        Event, Halt, Hands, How, Provider, Shown, Stop,
+        Event, Halt, Hands, How, Shown, Stop,
         answer::{answer, detail, event, reason, refused},
         run,
     },
@@ -59,23 +61,7 @@ pub fn parse(how: How, args: &[String], ci: bool, json: bool) -> Result<Request,
     })
 }
 
-/// How to reach the provider of a plan. No version has a connection yet, so
-/// nothing is read, asked or started without one.
-fn connection() -> Option<Box<dyn Provider>> {
-    None
-}
-
 pub fn execute(request: &Request, result: &mut Value) -> (Option<String>, Problem) {
-    let Some(mut provider) = connection() else {
-        return (
-            None,
-            (
-                2,
-                "unsupported",
-                "This version has no connection to a provider yet, so it cannot run a plan. Nothing was read, asked or sent.",
-            ),
-        );
-    };
     let [cancel, asking] = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
     // Ctrl+C ends an open question and the command with it. After that it ends
     // the agent, keeps what is on record, and the command stops by itself.
@@ -86,6 +72,7 @@ pub fn execute(request: &Request, result: &mut Value) -> (Option<String>, Proble
     if !watched {
         return say(request, Err(stages::Error::Storage.into()), result);
     }
+    let mut provider = Connection::new(request.attended, cancel.clone());
     let mut ask = |screen: &str| {
         asking.store(true, Ordering::SeqCst);
         let question = "Start these runs and send this to the provider?";
@@ -102,7 +89,7 @@ pub fn execute(request: &Request, result: &mut Value) -> (Option<String>, Proble
         .and_then(|state| {
             let hands = Hands {
                 ask: request.attended.then_some(&mut ask),
-                provider: &mut *provider,
+                provider: &mut provider,
                 cancel: &cancel,
                 tell: &mut tell,
             };

@@ -79,9 +79,8 @@ pub(super) fn trace(bytes: &[u8]) -> Trace {
         match bill(&value["usage"]) {
             Bill::Outside(cost, field) => most = most.max(Some((cost, field))),
             Bill::Unclear(_) => {
-                // In a text of the model, a quote always has an escape.
                 let names = [(SOURCE, "\"billing_source\""), (COST, "\"cost\"")];
-                let named = names.iter().find(|(_, name)| text.contains(name));
+                let named = names.iter().find(|(_, name)| has_field(text, name));
                 unclear = unclear.or(named.map(|(field, _)| *field));
             }
             Bill::Included(_) => {}
@@ -102,6 +101,13 @@ pub(super) fn trace(bytes: &[u8]) -> Trace {
     }
 }
 
+/// Whether this name with its quotes is there, even at the very end. A quote in
+/// a text of the model has an escape, unless the whole text is this word.
+fn has_field(text: &str, name: &str) -> bool {
+    let mut places = text.match_indices(name);
+    places.any(|(at, _)| !text[..at].trim_end().ends_with("\":"))
+}
+
 /// What a reply with status 200 says. Look for a [`trace`] first. Only the form
 /// that is documented counts. Whatever else came would be lost without a word,
 /// and the agent would get an empty or changed answer.
@@ -118,7 +124,8 @@ pub(super) fn read(bytes: &[u8], key: &Key) -> Told {
         }
     }
     // Only the last event can be the beginning of one, if no empty line ends it.
-    if text.ends_with("\n\n") {
+    let rest = text.rsplit("\n\n").next().unwrap_or_default();
+    if !rest.lines().any(|line| line.starts_with(DATA)) {
         odd = odd.or(last.take());
     }
     if !is_stream(&text) {
@@ -295,6 +302,10 @@ impl Joined {
             _ => return Err("choices".into()),
         };
         known(choice, "choices", &CHOICE)?;
+        // Nobody asks for a second answer, and it is no part of the first one.
+        if !matches!(choice["index"].as_u64(), Some(0)) && !choice["index"].is_null() {
+            return Err("choices.index".into());
+        }
         let delta = &choice["delta"];
         known(delta, "delta", &[&TEXTS[..], &DELTA[..]].concat())?;
         for name in TEXTS {

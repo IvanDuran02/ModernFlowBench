@@ -18,6 +18,8 @@ use std::{
     sync::Arc,
 };
 
+mod go;
+
 const MUCH: u64 = 1 << 40;
 const LITTLE: u64 = 1 << 30;
 const SOLVED: &str = "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    (n - n / 10) * 7\n}\n";
@@ -292,7 +294,12 @@ impl Bench {
         Self::with(solve)
     }
     fn with(work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static) -> Option<Self> {
-        let desk = Desk::new()?;
+        Self::at(Desk::new()?, work)
+    }
+    fn at(
+        desk: Desk,
+        work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static,
+    ) -> Option<Self> {
         let id = desk.lock(&mut |_| true).unwrap();
         let id = id["plan_".len()..].to_owned().try_into().unwrap();
         Some(Self {
@@ -320,6 +327,15 @@ impl Bench {
         self.free.replace(looks.to_vec());
     }
     fn go(&self, how: How, visit: &mut Visit) -> Result<Shown, Stop> {
+        self.through(None, how, visit)
+    }
+    /// Another provider can stand in for the model of the visit.
+    fn through(
+        &self,
+        provider: Option<&mut dyn Provider>,
+        how: How,
+        visit: &mut Visit,
+    ) -> Result<Shown, Stop> {
         let Visit {
             answer,
             model,
@@ -340,7 +356,7 @@ impl Bench {
             how,
             Hands {
                 ask: person.then_some(&mut ask as Ask),
-                provider: model,
+                provider: provider.unwrap_or(model),
                 cancel,
                 tell: &mut tell,
             },

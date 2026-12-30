@@ -391,6 +391,56 @@ fn path_dependencies_in_the_original_library_and_the_edit() {
     }
 }
 
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn named_tests_select_the_root_when_a_dependency_has_the_same_name() {
+    let f = units();
+    with_driver(
+        &f.tree().unwrap(),
+        Probe::RustFunction("cost".into()),
+        |driver| {
+            let draft = f.propose(request(), driver).unwrap();
+            let id = draft.digest().to_owned();
+            let plan = draft.lock(&id).unwrap();
+            let run = Run::new(&plan, setup()).unwrap();
+            let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
+            let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+            let mut files = start.files().clone();
+            files.insert("compat/old/Cargo.toml".into(), files[MANIFEST].clone());
+            for (path, source) in [
+                ("compat/old/src/lib.rs", "pub const RATE: usize = 7;"),
+                (
+                    MANIFEST,
+                    "[package]\nname='units'\nversion='0.2.0'\nedition='2021'\n[dependencies]\nold={package='units', path='compat/old'}",
+                ),
+                (
+                    "Cargo.lock",
+                    "version=4\n[[package]]\nname='units'\nversion='0.1.0'\n[[package]]\nname='units'\nversion='0.2.0'\ndependencies=['units 0.1.0']\n",
+                ),
+            ] {
+                files.insert(path.into(), File::new(false, source.as_bytes()));
+            }
+            for (i, (body, status, reason)) in [
+                (REFERENCE, "pass", "verified"),
+                (REGRESSION, "fail", "regression"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let implementation = library(&body.replace('7', "old::RATE"));
+                files.insert(LIB.into(), File::new(false, implementation.as_bytes()));
+                let trial = run
+                    .record(&plan, report(i), Some(&Tree::new(files.clone()).unwrap()))
+                    .unwrap();
+                let grade = grader.grade(&trial).unwrap().unwrap();
+                let outcome = &grade.record()["outcome"];
+                assert_eq!(outcome["reason"], reason);
+                assert_eq!(outcome["status"], status);
+            }
+        },
+    );
+}
+
 const SUPPORT: &str = "tests/common/mod.rs";
 const DEPENDENCY: &str = "[dev-dependencies]\nsupport = {path='tests/support'}";
 const HELPERS: [(&str, &str); 3] = [

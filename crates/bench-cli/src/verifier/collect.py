@@ -141,7 +141,7 @@ def regressions(job, profile, run):
         return "ready"
 
     command = ["/tools/bin/cargo", "test", "--frozen", "--jobs", "1", "--target-dir", "/tmp/out",
-               "--package", package["name"], "--test", target, *config, *profile,
+               "--package", package["id"], "--test", target, *config, *profile,
                "--", "--test-threads=1", "--color", "never", "--format", "pretty"]
     output = run([*inside, *command], b"", 1 << 20, manifest=overlay)
     return {"tests": output is not None and checked_tests(output.decode(errors="replace"), job["tests"]["names"])}

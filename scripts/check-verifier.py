@@ -54,6 +54,7 @@ def manifests():
     edited = deepcopy(original)
     edited["package"].update(version="2.0.0", metadata={"a.b": [True, 2, "α\n\"β\""]})
     edited["bin"].insert(0, dict(name="server", path="src/tests/server.rs"))
+    edited["bin"].insert(1, dict(name="tools", path="tests_tools/main.rs"))
     expected = deepcopy(edited)
     assert effective(original, edited) == b"", "no overlay for unrelated edits"
     del edited["package"]["autotests"]
@@ -72,6 +73,18 @@ def manifests():
         edited = {}
         assert effective(original, edited) and edited == original, "reinstate removed helper"
 
+    # Inspect the text passed to the parser, including on Python 3.10.
+    with TemporaryDirectory() as directory:
+        manifest = Path(directory) / "Cargo.toml"
+        manifest.write_bytes("[package]".encode("utf-8-sig"))
+        original = io.BytesIO("[project]".encode("utf-8-sig"))
+        parsed = []
+        parser = SimpleNamespace(loads=lambda text: parsed.append(text) or {})
+        with patch.dict(sys.modules, tomllib=parser), patch("pathlib.Path", return_value=manifest), \
+                patch("sys.stdin", SimpleNamespace(buffer=original)), patch("sys.stdout", SimpleNamespace(buffer=io.BytesIO())):
+            runpy.run_path(str(helpers / "manifest.py"), run_name="__main__")
+        assert parsed == ["[package]", "[project]"], "strip the byte-order mark on each manifest"
+
 
 manifests()
 source = dict(original="old", path="/work/edited")
@@ -80,10 +93,11 @@ metadata = ["--chdir", "/work/sub", "--setenv", "RUSTC", "/tools/bin/rustc",
             "--setenv", "RUSTC_WRAPPER", "", "--setenv", "RUSTC_WORKSPACE_WRAPPER", "",
             "/tools/bin/cargo", "metadata", "--frozen", "--format-version", "1",
             "--manifest-path", "Cargo.toml", "--config", "setting", *profile]
+package_id = "path+file:///work/sub#units@0.2.0"
 runner = ["--chdir", "/work/sub", "/tools/bin/cargo", "test", "--frozen", "--jobs", "1",
-          "--target-dir", "/tmp/out", "--package", "units", "--test", "rates", "--config", "setting", *profile,
+          "--target-dir", "/tmp/out", "--package", package_id, "--test", "rates", "--config", "setting", *profile,
           "--", "--test-threads=1", "--color", "never", "--format", "pretty"]
-package = dict(name="units", manifest_path="/work/sub/Cargo.toml",
+package = dict(id=package_id, name="units", manifest_path="/work/sub/Cargo.toml",
                targets=[dict(name="rates", kind=["test"], src_path="/work/sub/tests/rates.rs")])
 member = dict(name="other", manifest_path="/work/member/tests/kit/Cargo.toml", targets=[])
 graph = json.dumps(dict(packages=[member, package])).encode()

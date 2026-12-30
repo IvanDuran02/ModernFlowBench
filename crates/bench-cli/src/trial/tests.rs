@@ -1,6 +1,6 @@
 //! The coordinator against a sandbox in this process. Its workers are threads,
 //! and every event is noted together with what the journal says at that time.
-mod installed;
+pub(super) mod installed;
 use super::{
     sandbox::{Room, Stopped},
     *,

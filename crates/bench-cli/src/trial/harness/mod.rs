@@ -29,6 +29,10 @@ impl Installed {
         let policy = Policy::new(identity, output)?;
         let tools = Installation::programs(AGENT, [(AGENT, path), (PYTHON, Path::new(PYTHON))])
             .map_err(|_| Error::Sandbox("check the installed worker and Python"))?;
+        Ok(Self::pinned(tools, policy))
+    }
+
+    fn pinned(tools: Tools, policy: Policy) -> Self {
         let settings = digest(&json!([
             "installed-1",
             tools.pins(),
@@ -40,11 +44,11 @@ impl Installed {
         ]))
         .try_into()
         .expect("digest");
-        Ok(Self {
+        Self {
             tools,
             policy,
             settings,
-        })
+        }
     }
 
     #[must_use]
@@ -84,6 +88,18 @@ impl Installed {
             .replace("SETTINGS_JSON", &json!(settings.to_string()).to_string())
             .into_bytes()
     }
+}
+
+#[test]
+fn installed_settings_pin_the_interpreter_separately() {
+    let expected = modernflowbench_core::suite::fixture::request().expected;
+    let path = Path::new("/usr/bin/true");
+    let original = Installed::inspect(path, &expected, None).unwrap();
+    // Substitute only the interpreter bytes. Neither executable is run.
+    let tools = Installation::programs(AGENT, [(AGENT, path), (PYTHON, path)]).unwrap();
+    let changed = Installed::pinned(tools, Policy::new(&expected, None).unwrap());
+    assert_eq!(original.build_digest(), changed.build_digest());
+    assert_ne!(original.settings_digest(), changed.settings_digest());
 }
 
 pub(super) fn sandbox(host: String, program: Option<&Installed>) -> String {

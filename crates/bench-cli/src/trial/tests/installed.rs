@@ -11,9 +11,94 @@ fn plan(model: &str) -> Locked {
     lock_plan(r)
 }
 
-fn executable(path: &Path, bytes: &[u8]) {
+pub(in crate::trial) fn executable(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+// Exercise the same cases on the ordinary test host and in the Linux lab.
+pub(in crate::trial) const EXITS: &[(&[u8], i32, End)] = &[
+    (b"#!/usr/bin/not-installed\n", 127, End::Interrupted),
+    (b"\x7fELF", 127, End::Interrupted),
+    (
+        b"#!/bin/sh\nprintf partial\nkill -KILL $$\n",
+        137,
+        End::Interrupted,
+    ),
+    (b"#!/bin/sh\nexit 127\n", 127, End::Interrupted),
+    (b"#!/bin/sh\nprintf partial\nexit 3\n", 3, End::Exited),
+    (
+        b"#!/usr/bin/python3 -IS\nprint('x' * 524288)\n",
+        1,
+        End::Exited,
+    ),
+];
+
+fn local_relay(agent: &Installed, path: &Path) -> String {
+    // Replace just the bind destination. Only these tiny fixtures run in CI.
+    String::from_utf8(agent.relay())
+        .unwrap()
+        .replace("/tools/agent", path.to_str().unwrap())
+}
+
+fn launch(relay: &str, dir: &Path) -> std::process::Child {
+    Command::new("/usr/bin/python3")
+        .env_clear()
+        .current_dir(dir)
+        .args(["-IS", "-c", relay, "--mfb-v3"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn installed_relay_preserves_unsuccessful_exits_without_an_answer() {
+    let plan = plan("gpt-5");
+    let scratch = Scratch::new();
+    let path = scratch.0.join("program");
+    for &(bytes, code, _) in EXITS {
+        executable(&path, bytes);
+        let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+        let relay = local_relay(&agent, &path);
+        let mut child = launch(&relay, &scratch.0);
+        let task = wire::task(3, &"0".repeat(32), Some("gpt-5"), &"x".repeat(65536)).unwrap();
+        child.stdin.as_mut().unwrap().write_all(&task).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(code), "{bytes:?}");
+        assert!(result.stdout.is_empty());
+    }
+}
+
+#[test]
+fn installed_answer_does_not_wait_for_an_inherited_writer() {
+    let plan = plan("gpt-5");
+    let scratch = Scratch::new();
+    let path = scratch.0.join("program");
+    // If the relay waits for EOF the descendant will add unwanted text.
+    // Normally it sees the reader close and exits immediately.
+    executable(
+        &path,
+        br#"#!/usr/bin/python3 -IS
+import os, select
+if os.fork() == 0:
+    watch = select.poll()
+    watch.register(1, 0)
+    if not watch.poll(5000):
+        os.write(1, b"late")
+    os._exit(0)
+os.write(1, b"done")
+"#,
+    );
+    let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+    let relay = local_relay(&agent, &path);
+    let mut child = launch(&relay, &scratch.0);
+    let task = wire::task(3, &"0".repeat(32), Some("gpt-5"), "print done").unwrap();
+    child.stdin.as_mut().unwrap().write_all(&task).unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let message: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(message["answer"], "done");
 }
 
 fn start<'p>(fake: &Fake, plan: &'p Locked, agent: Installed, limits: Limits) -> Runner<'p> {
@@ -108,19 +193,9 @@ fn installed_relay_delivers_one_complete_response_per_call() {
     let path = scratch.0.join("standin");
     executable(&path, include_bytes!("../fixtures/standin.py"));
     let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
-    // Replace just the bind destination. Only this tiny fixture runs in CI.
-    let relay = String::from_utf8(agent.relay())
-        .unwrap()
-        .replace("/tools/agent", path.to_str().unwrap());
+    let relay = local_relay(&agent, &path);
     let fake = Fake::new(move |inside, task| {
-        let mut child = Command::new("/usr/bin/python3")
-            .env_clear()
-            .current_dir(&inside.project)
-            .args(["-IS", "-c", &relay, "--mfb-v3"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = launch(&relay, &inside.project);
         let mut input = child.stdin.take().unwrap();
         writeln!(input, "{task}").unwrap();
         // Read the child's own pipe so an early exit produces EOF, even
@@ -317,6 +392,7 @@ fn installed_body_has_closed_controls_and_tools() {
 fn installed_build_and_settings_must_match_the_lock() {
     let mut r = fixture::subscription_request();
     let path = Path::new("/usr/bin/true");
+    assert!(Installed::inspect(path, &r.expected, Some(0)).is_err());
     let agent = Installed::inspect(path, &r.expected, None).unwrap();
     let verify = |request| agent.verify(&lock_plan(request));
     r.config.subscription.as_mut().unwrap().settings_digest = agent.settings_digest().clone();
@@ -368,23 +444,17 @@ client = http.client.HTTPConnection(url.hostname, url.port, timeout=10)
 test = sys.stdin.read()
 body = b'"' * 1100000 if test == "large" else b'{}'
 client.request("POST", "/v1/chat/completions", body)
-client.getresponse().read()
+try:
+    client.getresponse().read()
+except (OSError, http.client.HTTPException):
+    pass
 print("unexpected answer")
 "#,
     );
     let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
-    let relay = String::from_utf8(agent.relay())
-        .unwrap()
-        .replace("/tools/agent", path.to_str().unwrap());
-    for test in ["large", "session", "id"] {
-        let mut child = Command::new("/usr/bin/python3")
-            .env_clear()
-            .current_dir(&scratch.0)
-            .args(["-IS", "-c", &relay, "--mfb-v3"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+    let relay = local_relay(&agent, &path);
+    for test in ["large", "session", "id", "version", "broken"] {
+        let mut child = launch(&relay, &scratch.0);
         let input = child.stdin.as_mut().unwrap();
         let session = "0".repeat(32);
         input
@@ -393,9 +463,13 @@ print("unexpected answer")
         let text = r#"{"choices":[{"message":{},"finish_reason":"stop"}]}"#;
         let id = if test == "id" { 2 } else { 1 };
         let reply = if test == "session" { "other" } else { &session };
-        input
-            .write_all(&wire::output(3, reply, id, text).unwrap())
-            .unwrap();
+        let version = if test == "version" { 2 } else { 3 };
+        let response = if test == "broken" {
+            b"{}\n".to_vec()
+        } else {
+            wire::output(version, reply, id, text).unwrap()
+        };
+        input.write_all(&response).unwrap();
         let result = child.wait_with_output().unwrap();
         assert!(!result.status.success());
         let message: Value = serde_json::from_slice(&result.stdout).unwrap();

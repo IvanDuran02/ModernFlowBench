@@ -500,6 +500,40 @@ fn a_worker_without_its_interpreter_has_not_failed() {
     assert_eq!(report.detail.as_deref(), Some("may not have started"));
 }
 
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn installed_program_endings_reach_the_coordinator() {
+    use tests::installed::{EXITS, executable};
+
+    let plan = hasty();
+    let run = |bytes: &[u8]| {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("program");
+        executable(&path, bytes);
+        let program = Installed::inspect(&path, plan.expected(), None).unwrap();
+        let mut runner = Runner::create_installed(
+            &scratch.0.join("run"),
+            &plan,
+            setup().stamp,
+            program,
+            setup().limits,
+        )
+        .unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        runner.run(turn, None, &NEVER).unwrap()
+    };
+    let success = run(b"#!/bin/sh\nsleep 60 &\nprintf done\n");
+    assert_eq!(success.report().end, End::Collected);
+    assert_eq!(success.report().answer.as_deref(), Some("done"));
+    for &(bytes, code, end) in EXITS {
+        let trial = run(bytes);
+        let report = trial.report();
+        assert_eq!(report.end, end, "{report:?}");
+        assert_eq!(report.exit_code, Some(code as u64));
+        assert!(report.answer.is_none() && trial.edit().is_none());
+    }
+}
+
 /// Give a worker its task, wait for its answer, and return its folder.
 fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
     let (db, cancel) = (rusqlite::Connection::open_in_memory().unwrap(), never());

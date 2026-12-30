@@ -2,6 +2,7 @@
 """Untrusted loopback bridge. Only the coordinator can authorize a call."""
 import json
 import os
+import select
 import subprocess
 import sys
 import threading
@@ -90,17 +91,65 @@ class Provider(HTTPServer):
         os._exit(1)
 
 
+def exchange(child):
+    # A descendant may inherit either pipe. Observe the installed process
+    # itself and drain queued output on exit without waiting for another writer.
+    pending = memoryview(task["prompt"].encode())
+    answer = bytearray()
+    source, sink = child.stdout.fileno(), child.stdin.fileno()
+    os.set_blocking(source, False)
+    os.set_blocking(sink, False)
+    watch = select.poll()
+    watch.register(source, select.POLLIN)
+    watch.register(sink, select.POLLOUT)
+    process = os.pidfd_open(child.pid)
+    try:
+        watch.register(process, select.POLLIN)
+        reading = True
+        while reading or pending:
+            ready = dict(watch.poll())
+            if reading and (source in ready or process in ready):
+                while True:
+                    try:
+                        data = os.read(source, frame + 1 - len(answer))
+                    except BlockingIOError:
+                        break
+                    if not data:
+                        reading = False
+                        watch.unregister(source)
+                        break
+                    answer.extend(data)
+                    if len(answer) > frame:
+                        os._exit(1)
+            if process in ready:
+                break
+            if sink in ready:
+                try:
+                    pending = pending[os.write(sink, pending):]
+                except BrokenPipeError:
+                    pending = b""
+                if not pending:
+                    watch.unregister(sink)
+                    child.stdin.close()
+    finally:
+        os.close(process)
+    return answer
+
+
 def run(url):
     args = [settings["agent"], url, encode(policy)]
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as child:
-        child.stdin.write(task["prompt"].encode())
-        child.stdin.close()
-        answer = child.stdout.read(frame + 1)
-        if len(answer) > frame:
-            os._exit(1)
-        if child.wait() != 0:
-            sys.exit(1)
+    try:
+        child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
+    except OSError:
+        # The coordinator treats a program that may not have started as uncertain.
+        sys.exit(127)
+    with child:
+        answer = exchange(child)
+        status = child.wait()
+        if status != 0:
+            # Popen returns negative signal numbers. Use the shell convention.
+            sys.exit(128 - status if status < 0 else status)
         return answer.decode()
 
 

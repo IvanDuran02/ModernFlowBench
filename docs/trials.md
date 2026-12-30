@@ -28,7 +28,7 @@ The current runner and its database use each place once and in order. The [subsc
 
 | | |
 | --- | --- |
-| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, read-only. No other folder takes files. |
+| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer and, for an installed worker, `/tools/agent` are read-only. No other folder takes files. |
 | Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, and no variable except `HOME`, `LANG`, `PATH` and what a shell adds. |
 | Rights | No capabilities, no new user namespaces, and no access to processes outside. |
 | Limits | Memory including all files, free space in each folder, processor time, processes and time. The same for all trials of a run and for every arm. The files of the largest arm are taken off the memory of all of them, so that no arm has less for its work because it starts with more. This stays so even if a worker deletes them. |
@@ -124,9 +124,15 @@ Everything from the worker is untrusted, and so is every file that it leaves. Al
 
 Use `Installed::inspect` on a trusted executable before each `Runner::create_installed` or `Runner::open_installed`. The program and Python together may be up to 2 GiB. Inspection hashes the program without keeping a copy and refuses even a grader marker prefix. The launch binds it read-only at `/tools/agent`. The kernel can share its file pages. Only the small relay is copied per trial. Neither the host path nor the installed file goes in the journal. Keep the installation available to resume.
 
+Use an installation path without private information, such as a system package under `/usr/bin`. The worker can see the source path of a bind mount in `/proc/self/mountinfo` and could include it in a model request or its answer.
+
 The controller checks device, inode, byte length and change time before launch and after stopping. A change detected before launch leaves the turn free. A change during a trial invalidates its result. This assumes a trusted installation and does not defend against a hostile host. The worker digest is the SHA-256 of the installed program. The settings digest binds the installed files, relay, model, effort, tools, output limit in tokens, disabled header and chunk timeouts and both line limits. It enters the sandbox digest and the approval scope. Opening with changed settings or the other protocol fails. Existing scripts and stored runs keep v2 unchanged. There is no automatic conversion.
 
 The [relay](../crates/bench-cli/src/trial/harness/relay.py) starts as `/adapter --mfb-v3`. It gives the program a loopback URL and JSON settings as arguments and writes the prompt to standard input. The stand-in posts one request at a time to `/v1/chat/completions` and writes the answer to standard output. Only the coordinator may dispatch. No HTTP headers, destination or authority cross this interface. A broken exchange ends the relay. The coordinator owns the deadline and cancellation.
+
+Only exit 0 permits an answer. A program that prints partial text and exits 3 leaves no answer and counts as `exited`. The relay preserves the child's status, reports 127 if the program could not start and uses 128 plus the signal number for a killed child. The [usual rules](#how-a-trial-ends) then apply, including the check for an out-of-memory kill.
+
+The relay [watches the program itself](https://man7.org/linux/man-pages/man2/pidfd_open.2.html) and drains queued output when it exits. A background process holding the pipe open cannot delay the answer. The same byte limit applies while draining. Finish requests before exiting. The relay serves one connection at a time, so an idle connection can hold it until the deadline. Leaving a call open can lose the answer. The current tool list also applies to calls in the history, so an unknown tool name there ends the trial as `refused`. These cases are tracked in [#101](https://github.com/IvanDuran02/ModernFlowBench/issues/101).
 
 The v2 dictionary and privacy rules apply with these changes. Request bodies and replies stay in memory. Both journals retain operation identifiers based on digests. The worker's final answer and edits remain private evidence and may themselves repeat input.
 

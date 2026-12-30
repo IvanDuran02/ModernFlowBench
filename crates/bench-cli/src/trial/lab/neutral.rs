@@ -44,7 +44,7 @@ const DRIVER: &str = "/tools/lib/driver.so";
 
 /// Look for NAMES in everything but the programs of this computer.
 const SEARCH: &str = r#"
-import os, re, socket
+import ctypes, errno, os, re, socket, struct
 found = []
 # A computer can be called `Arch`, and `Architecture` does not name it.
 WORDS = [re.compile(rb"(?<![A-Za-z0-9])%b(?![A-Za-z0-9])" % re.escape(n.encode())) for n in NAMES]
@@ -81,7 +81,13 @@ def visible(path):
 known = {folder: [name for name in os.listdir(folder) if not name.isdigit() and visible(folder + name)]
          for folder in ("/proc/", "/proc/sys/", "/proc/sys/fs/", "/proc/sys/kernel/")}
 users = [open(f"/proc/{process}/uid_map").read().split() for process in ("1", "self")]
-RESULT = {"found": found, "mounts": mounts, "users": users, "proc": known}
+# The log of the kernel, and the files that all programs on one processor run.
+libc = ctypes.CDLL(None, use_errno=True)
+def refused(call, *args):
+    return call(*args) < 0 and errno.errorcode[ctypes.get_errno()]
+event = ctypes.create_string_buffer(struct.pack("IIQ24xQ", 1, 128, 9, 0b101100001), 128)
+calls = [refused(libc.klogctl, 10, None, 0), refused(libc.syscall, 298, event, -1, 0, -1, 0)]
+RESULT = {"found": found, "mounts": mounts, "users": users, "proc": known, "calls": calls}
 "#;
 
 /// A file on this computer, or nothing.
@@ -196,6 +202,9 @@ fn no_worker_finds_out_who_uses_this_computer() {
                 names.retain(|name| !known.contains(name));
                 assert_eq!(names, Vec::<&str>::new(), "{folder}");
             }
+            // Not even where a setting of the computer allows it. The kernel
+            // itself refuses the second one with another error.
+            assert_eq!(answer["calls"], json!(["EPERM", "EPERM"]));
             // Not the number that this user has outside.
             assert_eq!(
                 answer["users"],

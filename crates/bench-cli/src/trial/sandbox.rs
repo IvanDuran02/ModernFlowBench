@@ -157,6 +157,9 @@ pub(super) const KNOWN: [(&str, &[&str]); 4] = [
         &[
             "cgroups",
             "cpuinfo",
+            // Leads to `/sys`, which a worker does not have. Bubblewrap cannot
+            // cover a link.
+            "device-tree",
             "devices",
             "filesystems",
             "loadavg",
@@ -315,7 +318,9 @@ fn arguments(
         "LimitCORE=0",
         // Keys of the user belong to the kernel and not to any file.
         "KeyringMode=private",
-        "SystemCallFilter=~@keyring",
+        // Some computers let everybody read the log of the kernel, which names
+        // devices, or see which files all other programs run.
+        "SystemCallFilter=~@keyring syslog perf_event_open",
         "SystemCallErrorNumber=EPERM",
         "SystemCallArchitectures=native",
     ] {
@@ -1012,7 +1017,9 @@ fn only_known_places_in_proc_stay_visible() {
     ] {
         fs::write(scratch.0.join("sys").join(file), "/home/ann").unwrap();
     }
-    std::os::unix::fs::symlink("42", scratch.0.join("self")).unwrap();
+    for (target, link) in [("42", "self"), ("/sys/firmware", "device-tree")] {
+        std::os::unix::fs::symlink(target, scratch.0.join(link)).unwrap();
+    }
     // A service can get a folder with nothing but processes. The worker would
     // see everything else, and nobody would know what to hide.
     let incomplete = Error::Sandbox("needs all of /proc, not only processes");
@@ -1052,4 +1059,7 @@ fn only_known_places_in_proc_stay_visible() {
         let found = at(if folder { &empty } else { &closed });
         assert!(found.is_some_and(|n| n > proc), "{path}");
     }
+    // The same names without any file.
+    let calls = "SystemCallFilter=~@keyring syslog perf_event_open";
+    assert!(at(&["-p", calls]).is_some());
 }

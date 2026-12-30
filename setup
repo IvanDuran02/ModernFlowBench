@@ -73,6 +73,7 @@ main() {
     prepare_python
     ./scripts/check-rust.sh
     PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
+    .venv/bin/python3 -I scripts/check-workflows.py
     .venv/bin/python3 -I scripts/check-types.py
     .venv/bin/python3 -I scripts/check-mutations.py --check-catalog
     .venv/bin/python3 -I scripts/check-mutation-shards.py

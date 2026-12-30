@@ -84,13 +84,14 @@ file with mode 0600, links it under the final name without replacing any
 existing file and syncs the directory. The Linux filesystem must support
 `O_TMPFILE` and hard links. A crash before publication leaves no file
 to block a retry. A reader refuses symbolic links, shared files, duplicate
-fields, extra fields and damaged data.
+fields, extra fields, added white space and damaged data.
 
 Every discovery gets an ID of its own. Saving the same ID a second time is
 refused as already in use, even with the same values. An intact record in
 another format asks for the version that saved it, even if it has fields that
-this version does not know. Repeating a command does not repair a damaged
-record. Restore it from a trusted backup or repeat the stage that made it.
+this version does not know or is larger, up to 3 MiB. Repeating a command does
+not repair a damaged record. Restore it from a trusted backup or repeat the
+stage that made it.
 
 See the [schema](../crates/bench-cli/src/stages/schema.json) and
 [example](../crates/bench-cli/src/stages/example.json). The
@@ -115,7 +116,9 @@ question or writes a grant or an environment record yet.
    it waits.
 2. After a yes it reads all inputs again. If the digest or anything on the
    screen is different, it stops. Nothing is stored or run.
-3. It stores the grant and goes on with the inputs from step 2.
+3. It stores the grant and goes on with the inputs from step 2. If another
+   command uses private state, it waits up to 30 seconds. After that the
+   answer is lost and has to be given again.
 
 Later the same operation with the same digest needs no question. Without a
 terminal, with `--ci`, `--format json` or `CI=true`, only a stored grant

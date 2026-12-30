@@ -179,11 +179,11 @@ fn a_permission_needs_storage_that_can_be_trusted() {
     drop(held);
     assert!(files(&state.0).is_empty());
 
-    // An answer is not lost because another command saves something just then.
+    // An answer is not lost because another command verifies a suite just then.
     let mut ask = |_: &str| {
         let held = lock(&state.0).unwrap();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(60));
+            std::thread::sleep(std::time::Duration::from_millis(2500));
             drop(held);
         });
         true

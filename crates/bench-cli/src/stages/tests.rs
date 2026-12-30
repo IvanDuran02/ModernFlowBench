@@ -84,8 +84,10 @@ fn a_stage_never_uses_paths_as_ids_or_shares_storage_with_the_project() {
         &state.0.join("project"),
         state.0.parent().unwrap(),
     ] {
-        assert_eq!(save_inventory(&state.0, ID, path, SHA), Err(Error::Damaged));
+        assert_eq!(save_inventory(&state.0, ID, path, SHA), Err(Error::Project));
     }
+    // Nothing was saved, so there is nothing to restore.
+    assert!(!Error::Project.to_string().contains("backup"));
     assert!(!state.0.join(name(ID, "inventory_").unwrap()).exists());
 }
 
@@ -202,10 +204,67 @@ fn changed_and_unsupported_inventory_bindings_are_refused() {
     );
     fs::write(&path, duplicate).unwrap();
     assert_eq!(inventory(&state.0, ID).err(), Some(Error::Damaged));
+    for root in [
+        &b"work"[..],
+        b"/work/../dir",
+        state.0.as_os_str().as_bytes(),
+    ] {
+        let mut entry: Value = serde_json::from_slice(&original).unwrap();
+        entry["record"]["root"] = json!(root);
+        entry["digest"] = json!(digest(&entry["record"]));
+        write(&entry);
+        assert_eq!(inventory(&state.0, ID).err(), Some(Error::Damaged));
+    }
     let mut padded = original;
-    padded.resize(Record::LIMIT + 1, b' ');
+    padded.push(b' ');
     fs::write(path, padded).unwrap();
     assert_eq!(inventory(&state.0, ID).err(), Some(Error::Damaged));
+}
+
+#[test]
+fn a_large_record_is_only_too_new_in_another_format() {
+    let (state, path) = stored();
+    let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let reopen = |format: &str, size: usize| {
+        let mut entry = original.clone();
+        entry["record"]["format"] = json!(format);
+        entry["record"]["more"] = json!("");
+        entry["digest"] = json!(digest(&entry["record"]));
+        let more = "x".repeat(size - entry.to_string().len());
+        entry["record"]["more"] = json!(more);
+        entry["digest"] = json!(digest(&entry["record"]));
+        assert_eq!(entry.to_string().len(), size);
+        fs::write(&path, entry.to_string()).unwrap();
+        inventory(&state.0, ID).err()
+    };
+    let newer = "inventory-stage-2";
+    assert_eq!(reopen(newer, Record::LIMIT + 1), Some(Error::Version));
+    assert_eq!(reopen(newer, MOST), Some(Error::Version));
+    assert_eq!(reopen(newer, MOST + 1), Some(Error::Damaged));
+
+    // This version neither writes nor reads more than its own limit. A path of
+    // this length could not be saved, but publishing does not know that.
+    let lock = lock(&state.0).unwrap();
+    let mut record = Record {
+        format: Record::FORMAT.into(),
+        inventory_id: ID.into(),
+        root: vec![b'a'; 100],
+        manifest_digest: SHA.to_owned().try_into().unwrap(),
+    };
+    let size = |record: &Record| json!({"record": record, "digest": SHA}).to_string().len();
+    // Each byte takes two digits and a comma.
+    let fits = 100 + (Record::LIMIT - size(&record)) / 3;
+    record.root = vec![b'a'; fits];
+    assert!((Record::LIMIT - 2..=Record::LIMIT).contains(&size(&record)));
+    publish(&lock, "fits", &record).unwrap();
+    assert!(load::<Record>(&lock, "fits").is_ok());
+    record.root.push(b'a');
+    assert_eq!(publish(&lock, "large", &record), Err(Error::Storage));
+    assert!(!state.0.join("large").exists());
+    let entry = json!({"record": record, "digest": digest(&json!(record))});
+    fs::write(&path, entry.to_string()).unwrap();
+    let file = path.file_name().unwrap().to_str().unwrap();
+    assert_eq!(load::<Record>(&lock, file).err(), Some(Error::Damaged));
 }
 
 const SUITE: &str = "suite_0000000000000000000000000000000a";
@@ -537,6 +596,12 @@ fn an_environment_comes_back_with_everything_that_was_prepared() {
     before.service = None;
     before.toolchain = Some("opt/rust".into());
     assert_eq!(save_environment(dir, &before), Err(Error::Damaged));
+    before.toolchain = Some("/opt/\0rust".into());
+    assert_eq!(save_environment(dir, &before), Err(Error::Damaged));
+    for (length, expected) in [(4095, None), (4096, Some(Error::Damaged))] {
+        before.toolchain = Some(format!("/{}", "x".repeat(length - 1)).into());
+        assert_eq!(save_environment(dir, &before).err(), expected);
+    }
     before.toolchain = None;
     before.inventory_id = OTHER.into();
     assert_eq!(save_environment(dir, &before), Err(Error::Unknown));
@@ -563,16 +628,50 @@ fn an_environment_stays_bound_to_its_inventory_service_and_record() {
         &|r: &mut Value| r["service"] = json!({"port_env": "PORT"}),
         &|r: &mut Value| r["toolchain"] = json!(b"opt"),
         &|r: &mut Value| r["toolchain"] = json!(b"/opt/../rust"),
+        &|r: &mut Value| r["toolchain"] = json!(b"/opt/\0rust"),
+        &|r: &mut Value| drop(r.as_object_mut().unwrap().remove("toolchain")),
+        &|r: &mut Value| drop(r.as_object_mut().unwrap().remove("service")),
         &|r: &mut Value| r["approved"] = json!(true),
         &|r: &mut Value| {
             r["prepared"]["manifest_digest"] = json!("a".repeat(64));
             r["prepared_digest"] = json!(digest(&r["prepared"]));
         },
-    ] as [&dyn Fn(&mut Value); 7]
+    ] as [&dyn Fn(&mut Value); 10]
     {
         assert_eq!(reopen(change), Some(Error::Damaged));
     }
     let newer = reopen(&|r| r["format"] = json!("environment-stage-2"));
     assert_eq!(newer, Some(Error::Version));
+    // The digest covers only the last of two equal keys.
+    let repeated = original
+        .to_string()
+        .replacen("\"limits\":", "\"limits\":{},\"limits\":", 1);
+    assert_eq!(serde_json::from_str::<Value>(&repeated).unwrap(), original);
+    fs::write(&path, repeated).unwrap();
+    assert_eq!(environment(dir, ENVIRONMENT).err(), Some(Error::Damaged));
     assert_eq!(environment(dir, ID).err(), Some(Error::InvalidId));
+}
+
+#[test]
+fn an_environment_can_pin_many_tools() {
+    let (state, mut environment) = prepared();
+    let mut record = json!(environment.prepared);
+    let pin = record["tools"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    let pin = pin.clone();
+    for number in 0..300 {
+        record["tools"][format!("/usr/lib/synthetic/{number}")] = pin.clone();
+    }
+    let bytes = record.to_string();
+    assert!(bytes.len() > Record::LIMIT);
+    environment.prepared =
+        modernflowbench_core::suite::prepared::Record::read(bytes.as_bytes(), &digest(&record))
+            .unwrap();
+    let id = save_environment(&state.0, &environment).unwrap();
+    let again = super::environment(&state.0, &id).unwrap();
+    assert_eq!(again.prepared, environment.prepared);
 }

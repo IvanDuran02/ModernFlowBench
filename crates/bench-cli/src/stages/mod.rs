@@ -26,6 +26,10 @@ use std::{
     time::Duration,
 };
 
+/// The most that is ever read. A newer format may need more than the limit of
+/// this version, and still has to be told apart from a damaged record.
+const MOST: usize = 3 << 20;
+
 /// A private record in a file of its own, written once under its final name.
 pub(crate) trait Stored: Serialize + serde::de::DeserializeOwned {
     const FORMAT: &'static str;
@@ -41,6 +45,8 @@ pub enum Error {
     Version,
     /// The bytes are readable and private but cannot be right.
     Damaged,
+    /// This project folder can never be saved.
+    Project,
     Storage,
     SuiteStorage,
     SuiteVersion,
@@ -56,6 +62,7 @@ impl std::fmt::Display for Error {
             Self::Busy => "Another command is using the store. Try again when it finishes.",
             Self::Version => "This stage needs a different version of ModernFlowBench. Use the version that saved it.",
             Self::Damaged => "The saved data for this ID are damaged or do not belong together. Repeating this command cannot help. Restore them from a trusted backup, or repeat the stage that made them to get a fresh ID.",
+            Self::Project => "This project folder cannot be used. Its path has to be absolute, without `..` and at most 4,095 bytes long. The folder must not contain ModernFlowBench's private state or lie inside it.",
             Self::Storage => "Cannot save or verify the stage. Check private storage permissions and free space, then repeat the stage.",
             Self::SuiteStorage => "Cannot open or verify the saved suite database. Check permissions and free space. Restore the complete store from backup or freeze a new suite.",
             Self::SuiteVersion => "The saved suite database has an unexpected format. Use the version that saved it or restore the complete store from backup.",
@@ -115,10 +122,10 @@ pub(crate) fn lock(state: &Path) -> Result<storage::DirectoryLock> {
     })
 }
 
-/// Other commands hold this lock for a moment only. Wait for them instead of
-/// losing a long scan or an answer.
+/// Another command can hold this lock while it verifies a whole suite. Wait up
+/// to 30 seconds for it instead of losing a long scan or an answer.
 pub(crate) fn patient<T>(mut save: impl FnMut() -> Result<T>) -> Result<T> {
-    for _ in 0..100 {
+    for _ in 0..1500 {
         match save() {
             Err(Error::Busy) => std::thread::sleep(Duration::from_millis(20)),
             other => return other,
@@ -143,17 +150,23 @@ fn read(dir: &File, name: &str, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// An absolute path that Linux can open as it is.
+fn direct(path: &Path) -> bool {
+    path.is_absolute()
+        && path.as_os_str().len() <= 4095
+        && !path.as_os_str().as_bytes().contains(&0)
+        && path.components().all(|part| part != Component::ParentDir)
+}
+
+/// A project never shares a folder with private state.
+fn separate(root: &Path, state: &Path) -> bool {
+    direct(root) && !root.starts_with(state) && !state.starts_with(root)
+}
+
 impl Record {
     fn check(&self, state: &Path, dir: &File, id: &str) -> Result<()> {
         let root = Path::new(std::ffi::OsStr::from_bytes(&self.root));
-        if self.inventory_id != id
-            || self.root.len() > 4095
-            || self.root.contains(&0)
-            || !root.is_absolute()
-            || root.components().any(|part| part == Component::ParentDir)
-            || root.starts_with(state)
-            || state.starts_with(root)
-        {
+        if self.inventory_id != id || !separate(root, state) {
             return Err(Error::Damaged);
         }
         let manifest = read(dir, &format!("{id}/manifest.json"), Self::LIMIT)?;
@@ -169,6 +182,9 @@ impl Record {
 /// of its own, so a second save is a conflict even with the same values.
 pub fn save_inventory(state: &Path, id: &str, root: &Path, manifest_digest: &str) -> Result<()> {
     let name = name(id, "inventory_")?;
+    if !separate(root, state) {
+        return Err(Error::Project);
+    }
     let lock = lock(state)?;
     let dir = lock.folder();
     let record = Record {
@@ -230,7 +246,7 @@ pub(crate) fn load<T: Stored>(lock: &storage::DirectoryLock, name: &str) -> Resu
     {
         return Err(Error::Unknown);
     }
-    let bytes = read(lock.folder(), name, T::LIMIT)?;
+    let bytes = read(lock.folder(), name, MOST)?;
     let entry: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Error::Damaged)?;
     let record = &entry["record"];
     if entry["digest"] != digest(record) {
@@ -239,7 +255,13 @@ pub(crate) fn load<T: Stored>(lock: &storage::DirectoryLock, name: &str) -> Resu
     if record["format"].as_str().ok_or(Error::Damaged)? != T::FORMAT {
         return Err(Error::Version);
     }
-    // Read the bytes again. The first pass accepts repeated and extra fields.
+    // The first pass keeps one of two repeated keys and drops padding, so its
+    // own text would be shorter. The order of the keys makes no difference.
+    let exact = bytes.len() == entry.to_string().len();
+    if !exact || bytes.len() > T::LIMIT {
+        return Err(Error::Damaged);
+    }
+    // Read the bytes again to refuse extra fields.
     let entry: Entry<T> = serde_json::from_slice(&bytes).map_err(|_| Error::Damaged)?;
     Ok(entry.record)
 }

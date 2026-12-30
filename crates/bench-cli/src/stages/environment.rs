@@ -1,6 +1,6 @@
 //! What a finished preparation leaves for the next commands. It keeps no copy
 //! of the source. Reopening it starts nothing and allows nothing.
-use super::{Error, Record, Result, Stored, load, lock, name, publish, random};
+use super::{Error, MOST, Record, Result, Stored, direct, load, lock, name, publish, random};
 use crate::broker::storage::DirectoryLock;
 use modernflowbench_core::{
     inventory::digest,
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     ffi::OsString,
     os::unix::ffi::{OsStrExt, OsStringExt},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 /// The toolchain path is private, like the project path in the inventory stage.
@@ -31,7 +31,10 @@ struct Binding {
     inventory_id: String,
     prepared_digest: Sha,
     prepared: Value,
+    // Without this, serde would read a missing field as null.
+    #[serde(deserialize_with = "Option::deserialize")]
     service: Option<Value>,
+    #[serde(deserialize_with = "Option::deserialize")]
     toolchain: Option<Vec<u8>>,
     artifact_digest: Sha,
 }
@@ -39,7 +42,7 @@ struct Binding {
 impl Stored for Binding {
     const FORMAT: &'static str = "environment-stage-1";
     /// The prepared record alone may take 1 MiB.
-    const LIMIT: usize = 3 << 20;
+    const LIMIT: usize = MOST;
 }
 
 impl Binding {
@@ -57,11 +60,7 @@ impl Binding {
             || source.manifest_digest != record.manifest_digest
             || self.service.as_ref().map(digest).as_deref()
                 != record.recipe.services_digest.as_deref()
-            || toolchain.as_deref().is_some_and(|path| {
-                !path.is_absolute()
-                    || path.as_os_str().len() > 4095
-                    || path.components().any(|part| part == Component::ParentDir)
-            })
+            || !toolchain.as_deref().is_none_or(direct)
         {
             return Err(Error::Damaged);
         }

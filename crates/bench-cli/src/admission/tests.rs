@@ -305,6 +305,11 @@ fn a_job_without_a_pool_gets_what_all_groups_above_it_leave() {
             assert_eq!((free.ram_bytes, free.scratch_bytes), (expected, 1000));
         }
     }
+    // A group that cannot be looked at may have a lower limit.
+    let group = dir.0.join(group);
+    fs::rename(&group, group.with_extension("old")).unwrap();
+    std::os::unix::fs::symlink(&group, &group).unwrap();
+    assert_eq!(machine.free(&folder), Err(Unmeasured("app.slice")));
 }
 
 #[test]

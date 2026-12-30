@@ -297,7 +297,8 @@ fn command(
         source,
         None,
         nonce,
-        Some((&script, &service_limits)),
+        &service_limits,
+        Some(&script),
     );
     run
 }

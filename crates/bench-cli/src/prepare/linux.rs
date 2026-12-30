@@ -46,8 +46,9 @@ pub(super) fn configure(
     source: &Path,
     packages: Option<&Path>,
     nonce: u128,
+    limits: &Limits,
 ) {
-    service(run, tools, source, packages, nonce, None);
+    service(run, tools, source, packages, nonce, limits, None);
     run.args([
         "/usr/bin/python3",
         "-I",
@@ -65,11 +66,12 @@ pub(crate) fn service(
     source: &Path,
     packages: Option<&Path>,
     nonce: u128,
-    verifier: Option<(&str, &modernflowbench_core::suite::prepared::Limits)>,
+    limits: &Limits,
+    verifier: Option<&str>,
 ) {
-    let (name, observer, limits, oom) = match verifier {
-        None => ("prepare", CHECK, &LIMITS, "OOMPolicy=kill"),
-        Some((script, limits)) => ("verify", script, limits, "OOMPolicy=continue"),
+    let (name, observer, oom) = match verifier {
+        None => ("prepare", CHECK, "OOMPolicy=kill"),
+        Some(script) => ("verify", script, "OOMPolicy=continue"),
     };
     let timeout = (limits.timeout_seconds + 5).to_string();
     run.args(["--kill-after=2", &timeout, "/usr/bin/systemd-run"])
@@ -173,6 +175,7 @@ pub(super) fn build(
     packages: &Path,
     recipe: &Recipe,
     service: Option<&serde_json::Value>,
+    limits: &Limits,
 ) -> Result<Sha> {
     let mut random = [0; 16];
     let failed = |_| Error::Sandbox;
@@ -187,6 +190,7 @@ pub(super) fn build(
         source,
         recipe.packages_digest.as_ref().map(|_| packages),
         u128::from_be_bytes(random),
+        limits,
     );
     let mut child = run
         .env("XDG_RUNTIME_DIR", runtime)

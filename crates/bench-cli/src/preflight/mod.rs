@@ -270,24 +270,43 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
         }
         return Ok(report);
     }
-    if !has_git && !req.working {
-        return Err(Problem(
-            "approval_required",
-            "Plain directory. Use discover --repo DIR --working-tree to include local files.",
-        ));
+    let (text, inventory) = publish(req, root, has_git)?;
+    result["refs"] = json!({"inventory_id":inventory.id});
+    Ok(text)
+}
+
+/// Only for private stage storage. The public discovery result contains the ID alone.
+pub struct Inventory {
+    pub root: PathBuf,
+    pub id: String,
+    pub manifest_digest: String,
+}
+
+pub fn discover(req: Request) -> Result<(String, Inventory)> {
+    if req.doctor {
+        return Err(USAGE);
     }
-    if !req.working {
-        git::dependencies()?;
-    }
-    let state = state_root(&root.path, true)?.ok_or(STATE)?;
-    let policy = policy::Policy::load(Some(&state))?;
+    let root = source::Root::open(&req.root)?;
+    let has_git = root.exists(".git")?;
+    publish(req, root, has_git)
+}
+
+fn capture(
+    req: &Request,
+    root: &source::Root,
+    state: &Path,
+    keep: bool,
+) -> Result<(String, Stage, scan::Scan, Value)> {
+    let policy = policy::Policy::load(Some(state))?;
     let repo = if req.working {
         None
     } else {
-        Some(git::Repository::locate(&root, &req, &state)?)
+        Some(git::Repository::locate(root, req, state)?)
     };
     SHOW_PATHS.store(req.interactive, Ordering::Relaxed);
-    watch_signals()?;
+    if !keep {
+        watch_signals()?;
+    }
     let mut random = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
     let id = format!("inventory_{:032x}", u128::from_be_bytes(random));
@@ -297,7 +316,6 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
         .create(&tmp)
         .map_err(|_| STATE)?;
     let stage = Stage(tmp);
-    let dir = &stage.0;
     let scope = digest(&json!([
         root.identity()?,
         hash(root.path.as_os_str().as_encoded_bytes()),
@@ -308,14 +326,35 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
         }
     ]));
     let mut scan = scan::Scan::new(policy, scope);
+    scan.retained = keep.then(Default::default);
     let capture = if let Some(repo) = repo {
-        git::capture(repo, &root, &req, &mut scan, dir)
+        git::capture(repo, root, req, &mut scan, &stage.0)
     } else {
-        scan.working(&root)
+        scan.working(root)
             .map(|()| json!({"history":"none","source":"working_tree"}))
     };
-    let meta = capture.inspect_err(|cause| scan.report_stop(cause))?;
+    let meta = capture.inspect_err(|cause| {
+        if !keep {
+            scan.report_stop(cause);
+        }
+    })?;
     root.check()?;
+    Ok((id, stage, scan, meta))
+}
+
+fn publish(req: Request, root: source::Root, has_git: bool) -> Result<(String, Inventory)> {
+    if !has_git && !req.working {
+        return Err(Problem(
+            "approval_required",
+            "Plain directory. Use discover --repo DIR --working-tree to include local files.",
+        ));
+    }
+    if !req.working {
+        git::dependencies()?;
+    }
+    let state = state_root(&root.path, true)?.ok_or(STATE)?;
+    let (id, stage, scan, meta) = capture(&req, &root, &state, false)?;
+    let dir = &stage.0;
     let producer = scan.producer();
     let (mut inv, blobs, summary) = scan.finish(&meta, has_git)?;
     inv["inventory_id"] = json!(id);
@@ -324,19 +363,36 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
         hashes.push(hash(bytes.as_bytes()));
         output::export(dir, name, &bytes).map_err(|_| STATE)?;
     }
-    hashes.sort();
-    hashes.dedup();
-    let manifest = json!({"schema_version":"1.0","kind":"manifest","producer":producer,
-        "created_ms":SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|STATE)?.as_millis(),
-        "artifact_kind":"inventory","artifact_digest":digest(&inv),"inputs":[],"blobs":hashes});
-    for (name, value) in [("inventory.json", inv), ("manifest.json", manifest)] {
-        output::export(dir, name, &value.to_string()).map_err(|_| STATE)?;
-    }
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| STATE)?
+        .as_millis();
+    let bytes = manifest(producer, created, &inv, hashes);
+    output::export(dir, "inventory.json", &inv.to_string()).map_err(|_| STATE)?;
+    output::export(dir, "manifest.json", &bytes).map_err(|_| STATE)?;
     checkpoint()?;
     fs::rename(dir, state.join(&id)).map_err(|_| STATE)?;
     File::open(&state)
         .and_then(|f| f.sync_all())
         .map_err(|_| STATE)?;
-    result["refs"] = json!({"inventory_id":id});
-    Ok(format!("{summary}\nInventory   {id}   Local only"))
+    Ok((
+        format!("{summary}\nInventory   {id}   Local only"),
+        Inventory {
+            root: root.path,
+            id,
+            manifest_digest: hash(bytes.as_bytes()),
+        },
+    ))
 }
+
+fn manifest(producer: &str, created: u128, inv: &Value, mut hashes: Vec<String>) -> String {
+    hashes.sort();
+    hashes.dedup();
+    json!({"schema_version":"1.0","kind":"manifest","producer":producer,
+        "created_ms":created, "artifact_kind":"inventory","artifact_digest":digest(inv),
+        "inputs":[],"blobs":hashes})
+    .to_string()
+}
+
+mod recapture;
+pub use recapture::Snapshot;

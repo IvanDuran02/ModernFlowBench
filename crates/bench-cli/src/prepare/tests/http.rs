@@ -37,6 +37,22 @@ fn service_pins_inputs_startup_and_settings() {
     assert_eq!(example["digest"], json!(pin));
     assert_eq!(Service::read(&doc, &tree, &pin), Ok(settings.clone()));
     let mut edited = settings.clone();
+    for (attempt_ms, total_ms) in [(1, 1), (9000, 9000), (0, 1), (2000, 1000), (1, 9001)] {
+        edited.readiness = python::Readiness {
+            attempt_ms,
+            total_ms,
+        };
+        if attempt_ms == total_ms {
+            let next = edited.document(&tree).unwrap();
+            assert_eq!(next["startup"][2][1], total_ms);
+            let sha = edited.digest(&tree).unwrap();
+            assert_ne!(sha, pin);
+            assert_eq!(Service::read(&next, &tree, &sha), Ok(edited.clone()));
+        } else {
+            assert!(edited.document(&tree).is_err());
+        }
+    }
+    edited = settings.clone();
     edited.port_env = "MY_PORT".into();
     assert_ne!(edited.digest(&tree).unwrap(), pin);
     assert!(Service::read(&edited.document(&tree).unwrap(), &tree, &pin).is_err());
@@ -270,6 +286,9 @@ fn service_requires_matching_recipe_and_tools() {
 #[test]
 #[ignore = "dedicated Linux host with system Python 3.11+, SQLite, Bubblewrap and user systemd"]
 fn python_api() {
+    if !discovery::isolated(true) {
+        return;
+    }
     let dir = Scratch::new();
     let store = Store::create(&dir.0.join("store")).unwrap();
     let build = |tree: Tree| {
@@ -278,7 +297,20 @@ fn python_api() {
         let approved = proposal.review().digest();
         proposal.build(&approved, &store, capacity())
     };
-    let prepared = build(project()).unwrap();
+    let saved = discovery::save(&project(), &dir.0.join("source"));
+    let choices = crate::prepare::discovery::Choices {
+        limits: Some(Limits {
+            tasks: 40,
+            ..LIMITS
+        }),
+        ..Default::default()
+    };
+    let proposal = crate::prepare::discovery::propose(&saved, choices)
+        .unwrap()
+        .proposal;
+    let grant = proposal.review().digest();
+    let prepared = proposal.build(&grant, &store, capacity()).unwrap();
+    assert_eq!(prepared.record().limits.tasks, 40);
     assert_eq!(
         prepared.service(),
         Some(&Service::default().document(&project()).unwrap())
@@ -386,12 +418,29 @@ with open('/tmp/log', 'wb') as log:
             "{path}"
         );
     }
-    transcript(&store);
+    transcript(
+        &store,
+        "CREATE INDEX award_amount ON awards(amount)",
+        include_str!("../../../tests/http/check.py"),
+    );
+    // Older SQLite versions refuse the project's own queries because of this
+    // comment. Preparation and HTTP checks must not depend on that.
+    let comment = "CREATE TABLE days(day TEXT /* date format (ISO) */)";
+    let mut files = project().files().clone();
+    let mut migration = files["db/migrate.sql"].bytes().to_vec();
+    migration.extend(comment.bytes().chain(*b";"));
+    files.insert("db/migrate.sql".into(), File::new(false, &migration));
+    build(Tree::new(files).unwrap()).unwrap();
+    transcript(
+        &store,
+        comment,
+        include_str!("../../../tests/http/comment.py"),
+    );
 }
 
 // Run the verifier-facing calls inside the same sandbox, replacing only
 // the final trusted build script. No project file is a host argument.
-fn transcript(store: &Store) {
+fn transcript(store: &Store, migration: &str, checks: &str) {
     use std::{io::Write, process::Command};
     let mut files = project().files().clone();
     let initial = files.remove("db/migrate.sql").unwrap();
@@ -400,7 +449,7 @@ fn transcript(store: &Store) {
         "db/migrations/02.sql".into(),
         File::new(
             false,
-            b"BEGIN IMMEDIATE; CREATE INDEX award_amount ON awards(amount); COMMIT;",
+            format!("BEGIN IMMEDIATE; {migration}; COMMIT;").as_bytes(),
         ),
     );
     let tree = Tree::new(files).unwrap();
@@ -425,8 +474,9 @@ fn transcript(store: &Store) {
         &copy.source().canonicalize().unwrap(),
         None,
         std::process::id().into(),
+        &LIMITS,
     );
-    let (mut command, script) = lab_command(&launch, &document);
+    let (mut command, script) = lab_command(&launch, &document, checks);
     let mut child = command
         .env(
             "XDG_RUNTIME_DIR",
@@ -452,6 +502,7 @@ fn transcript(store: &Store) {
 fn lab_command(
     launch: &std::process::Command,
     document: &Value,
+    checks: &str,
 ) -> (std::process::Command, String) {
     use std::process::{Command, Stdio};
     let mut args: Vec<_> = launch.get_args().collect();
@@ -462,11 +513,7 @@ fn lab_command(
         .unwrap()
         .strip_suffix(include_str!("../build.py"))
         .unwrap();
-    let script = format!(
-        "{helper}\ndocument = {}\n{}",
-        document,
-        include_str!("../../../tests/http/check.py")
-    );
+    let script = format!("{helper}\ndocument = {document}\n{checks}");
     assert_eq!(args.pop().unwrap(), "-c");
     let mut command = Command::new(linux::TIMEOUT);
     command
@@ -484,7 +531,7 @@ fn lab_command(
 fn lab_checks_are_not_command_arguments() {
     let mut launch = std::process::Command::new(linux::TIMEOUT);
     launch.args(["python3", "-c", include_str!("../build.py")]);
-    let (command, script) = lab_command(&launch, &json!({"input":"sample"}));
+    let (command, script) = lab_command(&launch, &json!({"input":"sample"}), "SELECT count(*)");
     assert_eq!(command.get_args().collect::<Vec<_>>(), ["python3", "-"]);
     assert!(script.contains("sample") && script.contains("SELECT count(*)"));
 }

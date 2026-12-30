@@ -12,7 +12,31 @@ const COMPILE: &str = "import py_compile; py_compile.compile('app.py', cfile='/t
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Readiness {
+    pub attempt_ms: u32,
+    pub total_ms: u32,
+}
+
+impl Default for Readiness {
+    fn default() -> Self {
+        Self {
+            attempt_ms: 2000,
+            total_ms: 4000,
+        }
+    }
+}
+
+impl Readiness {
+    fn standard(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Service {
+    #[serde(default, skip_serializing_if = "Readiness::standard")]
+    pub readiness: Readiness,
     pub start: Vec<String>,
     pub port_env: String,
     pub database_env: String,
@@ -34,11 +58,12 @@ impl Default for Service {
             seed: "db/seed.sql".into(),
             ready_path: "/health".into(),
             ready_status: 200,
+            readiness: Readiness::default(),
         }
     }
 }
 
-fn startup() -> Value {
+fn startup(total_ms: u32) -> Value {
     let nodes = [
         Node {
             id: 0,
@@ -55,7 +80,7 @@ fn startup() -> Value {
         Node {
             id: 2,
             role: Role::Service,
-            timeout_ms: 4000,
+            timeout_ms: total_ms,
             requires: &[(1, Condition::Completed)],
         },
     ];
@@ -95,6 +120,13 @@ impl Service {
             || self.port_env == self.database_env
         {
             return Err(Error::Unsupported("distinct port and database variables"));
+        }
+        if !(1..=9000).contains(&self.readiness.total_ms)
+            || !(1..=self.readiness.total_ms).contains(&self.readiness.attempt_ms)
+        {
+            return Err(Error::Unsupported(
+                "1 <= readiness attempt <= total <= 9000 ms",
+            ));
         }
         if !self.ready_path.starts_with('/')
             || self.ready_path.len() > 1024
@@ -145,7 +177,7 @@ impl Service {
             }
         }
         Ok(json!({
-            "format": "http-sqlite-1", "service": self, "startup": startup(),
+            "format": "http-sqlite-1", "service": self, "startup": startup(self.readiness.total_ms),
             "migration_digests": migrations, "seed_digest": sql(&self.seed)?,
         }))
     }

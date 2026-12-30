@@ -268,6 +268,9 @@ def check(base):
     def git(*argv, data=None):
         return subprocess.check_output(["/usr/bin/git", *argv], cwd=repo, text=True, input=data,
                                        env={"HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1",
+                                            # A commit must not leave maintenance running behind it.
+                                            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "maintenance.auto",
+                                            "GIT_CONFIG_VALUE_0": "false",
                                             "PATH": "/usr/bin:/bin"}).strip()
 
     git("init", "-q", "-b", "main")

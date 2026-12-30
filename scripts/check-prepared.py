@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Derive the private preparation example without the Rust library."""
+from contextlib import redirect_stdout
 from copy import deepcopy
 from hashlib import sha256
 import errno
@@ -58,8 +59,128 @@ for name, value in [("argv", []), ("root", ".."), ("artifact", "/tmp/file"), ("s
     bad["recipe"][name] = value
     assert not validator.is_valid(bad), f"invalid recipe {name}"
 
+for key, value in [("tasks", 7), ("cpu_percent", 6401), ("timeout_seconds", 3601),
+                   ("memory_bytes", 1 << 25), ("scratch_bytes", 1048577)]:
+    assert not validator.is_valid({**expected, "limits": {**expected["limits"], key: value}}), f"invalid {key}"
+
 # Check the trusted helpers with plain files. No sandbox or project process.
 helpers = root.parents[3] / "bench-cli/src/prepare"
+
+
+def expect(wanted, files, entry, target=None, service=False, key=None):
+    """Compare the open questions as (reason, found), or one field of the selection."""
+    output = io.StringIO()
+    with patch("sys.stdin", io.StringIO(json.dumps([files, entry, target, service]))), \
+            patch("resource.setrlimit"), redirect_stdout(output):
+        try:
+            runpy.run_path(str(helpers / "detect.py"))
+            answer = json.loads(output.getvalue())
+        except Exception as error:
+            answer = dict(issues=[dict(reason="crash", found=type(error).__name__)])
+    answer = [(i["reason"], i["found"]) for i in answer["issues"]] or answer.get(key)
+    assert answer == wanted, f"detected {answer} instead of {wanted} for {files}"
+
+
+# The expected programs and libraries come from `cargo metadata` 1.100.0.
+unit = "[package]\nname = 'my-unit'\nversion = '1.0.0'\n"
+new = unit + "edition = '2021'\n"
+lib, main, extra = "src/lib.rs", "src/main.rs", "src/bin/extra.rs"
+named = "[[bin]]\nname = 'extra'\n"
+for text, sources, targets in [
+    (new, [lib], ["lib:my-unit"]),
+    (new + "[lib]\nname = 'other'\n", [lib], ["lib:other"]),
+    (new + "[lib]\npath = 'code.rs'\n", ["code.rs"], ["lib:my-unit"]),
+    (new + "autolib = false\n", [lib, main], ["bin:my-unit"]),
+    (new + "[lib]\ncrate-type = ['cdylib', 'rlib']\n", [lib], ["lib:my-unit"]),
+    (new + "[lib]\ncrate-type = ['cdylib']\n", [lib], []),
+    (new + "[lib]\ncrate_type = ['cdylib']\n", [lib], []),
+    (new + "[lib]\nproc_macro = true\n", [lib], []),
+    (new, [main], ["bin:my-unit"]),
+    (new, [extra], ["bin:extra"]),
+    (new, ["src/bin/many/main.rs", "src/bin/many/util.rs"], ["bin:many"]),
+    (new, [lib, "src/bin/many/util.rs", "bin/other.rs"], ["lib:my-unit"]),
+    # A library beside a program is a choice for the user, wherever it lies.
+    (new, [lib, main], ["lib:my-unit", "bin:my-unit"]),
+    (new, [lib, extra], ["lib:my-unit", "bin:extra"]),
+    (new + "autobins = false\n", [lib, main, extra], ["lib:my-unit"]),
+    # A declared program replaces the one that Cargo would find by its file.
+    (new + "[[bin]]\nname = 'tool'\npath = 'src/main.rs'\n", [main], ["bin:tool"]),
+    (new + named, [main, extra], ["bin:extra", "bin:my-unit"]),
+    # Edition 2015 stops searching once a program is declared.
+    (unit + named, [main, extra], ["bin:extra"]),
+    (unit + "autobins = true\n" + named, [main, extra], ["bin:extra", "bin:my-unit"]),
+    (unit, [main], ["bin:my-unit"]),
+    (new, ["examples/demo.rs"], []),
+]:
+    inputs = {"Cargo.toml": text, **dict.fromkeys(sources, "")}
+    question = [("rust_target", targets or "Cargo.toml")]
+    expect(targets[0] if len(targets) == 1 else question, inputs, "Cargo.toml", key="target")
+    expect(question, inputs, "Cargo.toml", "bin:absent")
+    # The same choices hold for a crate in a subfolder.
+    nested = {f"crate/{name}": data for name, data in inputs.items()}
+    for name in targets:
+        expect(name, inputs, "Cargo.toml", name, key="target")
+        expect(name, nested, "crate/Cargo.toml", name, key="target")
+
+# Never leave out a library without asking. The user can still name a program.
+for text, source in [(new + "[lib]\nproc-macro = true\n", lib), (new + "[lib]\ncrate-type = ['cdylib']\n", lib),
+                     (new + "[lib]\npath = 'src/../src/lib.rs'\n", lib), (unit + "[lib]\n", "src/my-unit.rs")]:
+    inputs = {"Cargo.toml": text, source: "", main: ""}
+    expect([("rust_target", ["bin:my-unit"])], inputs, "Cargo.toml", key="target")
+    expect("bin:my-unit", inputs, "Cargo.toml", "bin:my-unit", key="target")
+
+entry = "crate/Cargo.toml"
+crate = {entry: new, "crate/src/lib.rs": ""}
+workspace = {**crate, "Cargo.toml": "[workspace]\n"}
+expect([("workspace", entry)], workspace, entry)
+expect([("workspace", entry)], {**crate, entry: new + "workspace = '../other'\n"}, entry)
+expect("lib:my-unit", {**crate, "Cargo.toml": new}, entry, key="target")
+expect("lib:my-unit", {**workspace, entry: new + "[workspace]\n"}, entry, key="target")
+# Only the selected manifest and those above it can block. Others are hints.
+for broken in ["[package\n", "a = " + "[" * 5000, None, "lib = 3\n"]:
+    other = "crate/tests/bad/Cargo.toml"
+    expect([f"{other} (unreadable)"], {**crate, other: broken}, entry, key="settings")
+    expect([("metadata", entry)], {**crate, entry: broken}, entry)
+settings = {**crate, entry: new + "build = 'gen.rs'\n", "macro/Cargo.toml": "[lib]\nproc-macro = true\n",
+            "macro/build.rs": "", ".cargo/config.toml": ""}
+expect([".cargo/config.toml", "crate/gen.rs", "macro/Cargo.toml (proc macro)", "macro/build.rs"],
+       settings, entry, key="settings")
+pin = "[toolchain]\nchannel = '1.100.0'\n"
+for found, channel in [({"rust-toolchain.toml": pin}, "1.100.0"), ({"rust-toolchain": "stable\n"}, "stable"),
+                       ({"rust-toolchain": pin}, "1.100.0"),
+                       ({"crate/rust-toolchain": "beta", "rust-toolchain": "stable"}, "beta")]:
+    expect(channel, {**crate, **found}, entry, key="channel")
+both = {"rust-toolchain.toml": pin, "rust-toolchain": "stable"}
+expect([("toolchain_pin", ["rust-toolchain", "rust-toolchain.toml"])], {**crate, **both}, entry)
+for found in [{"rust-toolchain.toml": "[toolchain]\npath = '/opt/rust'\n"}, {"rust-toolchain": "../rust"}]:
+    expect([("metadata", entry)], {**crate, **found}, entry)
+
+sql = {"db/migrate.sql": "x", "db/seed.sql": "x"}
+code = "import os.path, sqlite3\nfrom http.server import HTTPServer\n"
+for found in [{"api/app.py": code}, {"api/app.py": code + "from rates import X\n", "shared/rates.py": ""},
+              {"api/app.py": code + "from shared.rates import X\n", "shared/rates.py": ""},
+              {"api/app.py": code + "from . import rates\n"},
+              {"api/app.py": code, "requirements.txt": "# none\n\n"},
+              {"api/app.py": code, "pyproject.toml": "[project]\noptional-dependencies = {dev = ['flask']}\n"}]:
+    expect("db/migrate.sql", {**found, **sql}, "api/app.py", key="migration")
+    expect("db/seed.sql", {**found, **sql}, "api/app.py", key="seed")
+for found, question in [
+    ({"app.py": code + "import flask.views\n"}, ("python_packages", ["flask"])),
+    ({"app.py": code + "import flask, psycopg\n"}, ("database", ["psycopg"])),
+    ({"app.py": code, "requirements.txt": "flask>=3\n"}, ("python_packages", ["flask"])),
+    ({"app.py": code, "pyproject.toml": "[project]\ndependencies = ['flask>=3']\n"}, ("python_packages", ["flask"])),
+    ({"app.py": "def"}, ("metadata", "app.py")),
+    ({"app.py": code, "db/migrations/1.sql": "x"}, ("migration", ["db/migrate.sql", "db/migrations"])),
+]:
+    expect([question], {**found, **sql}, "app.py")
+two = {"api/app.py": code, "api/db/seed.sql": "x", **sql}
+expect([("seed", ["api/db/seed.sql", "db/seed.sql"])], two, "api/app.py")
+# Supplied service settings replace the search for SQL files.
+expect(None, two, "api/app.py", service=True, key="seed")
+folder = {"app.py": code, "db/seed.sql": "x", "db/migrations/README.md": "x"}
+expect([("migration", [])], folder, "app.py")
+expect("db/migrations", {**folder, "db/migrations/1.sql": "x"}, "app.py", key="migration")
+
 launch = runpy.run_path(str(helpers / "limits.py"))["launch"]
 outcome = runpy.run_path(str(helpers / "build.py"))["outcome"]
 with tempfile.TemporaryDirectory() as folder:
@@ -277,13 +398,22 @@ with patch.object(Path, "touch") as touch, patch.dict(scope, QUERY="reader"), \
                 assert len(attempts) <= 2, "readiness continued after the total deadline"
                 advance(attempts[-1])
                 if len(attempts) == 2:
-                    advance(0.001)  # The final alarm arrives just after the deadline.
+                    advance(overrun)
                 raise controller["Expired"]
 
             hooks.request.side_effect = silent
             sleep.side_effect = advance
-            refused(failure, "readiness", run_api, "api", document, [])
-            assert attempts == [2, 1.975] and clock.return_value == 4.001, "clip retries to the readiness deadline"
+            for seconds, overrun in [(2, 0.001), (2, 0), (1, 0)]:
+                current = deepcopy(document)
+                if seconds == 1:
+                    current["service"]["readiness"] = dict(attempt_ms=1000, total_ms=2000)
+                    current["startup"][2][1] = 2000
+                    validator.validate(current)
+                attempts.clear()
+                clock.return_value = 0
+                refused(failure, "readiness", run_api, "api", current, [])
+                assert attempts == [seconds, 2 * seconds - (seconds + 0.025)], "clip retries to the readiness deadline"
+                assert clock.return_value == seconds * 2 + overrun, "stop at the exact deadline"
             sleep.side_effect = None
         app.poll.return_value = 1
         refused(failure, "exited", run_api, "api", document, [])
@@ -390,7 +520,7 @@ with patch.dict(scope, QUERY="reader", children=MagicMock(return_value=False)), 
     scope["children"].return_value = True
     refused(RuntimeError, "query before teardown", controller["committed"], "query")
     scope["children"].return_value = False
-    assert child.call_args.args[0][1:] == ["-I", "-S", "-c", "reader"], "separate query process"
+    assert child.call_args.args[0][1:] == ["-I", "-S", "-c", "reader", controller["COUNT"]], "separate query process"
     assert child.call_args.kwargs["input"] == b"query" and child.call_args.kwargs["check"], "checked query"
     assert child.call_args.kwargs.get("timeout") == 2, "reader deadline"
     for reason in ["scratch", "sqlite-full"]:
@@ -419,6 +549,7 @@ with patch.dict(scope, QUERY="reader", children=MagicMock(return_value=False)), 
 
 with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query")), patch("sys.stdout", io.StringIO()), \
         patch("sqlite3.SQLITE_LIMIT_LENGTH", 0, create=True), patch.object(Path, "lstat") as info, \
+        patch("sqlite3.sqlite_version_info", (3, 53, 2)), \
         patch("tempfile.TemporaryDirectory") as folder, patch("shutil.copyfile") as copy:
     folder.return_value.__enter__.return_value = "/tmp/reader"
     target = "/tmp/reader/copy.sqlite3"
@@ -462,57 +593,76 @@ with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query"
     for action in [sql.SQLITE_ATTACH, sql.SQLITE_DELETE, sql.SQLITE_PRAGMA, sql.SQLITE_RECURSIVE]:
         assert authorize(action) == sql.SQLITE_DENY, "unsafe query"
     assert cursor.fetchmany.call_args == call(17), "bounded row count"
-    explain = db.cursor.return_value.execute
+    # Every call that SQLite accepts has to be found. Other matches only refuse.
+    for text, found in [
+        ("SELECT printf('%s', 1)", True),
+        ("SELECT 1,FoRmAt\t\n('%s', 1)", True),
+        ("SELECT [printf](1)", True),
+        ('CREATE VIEW v AS SELECT "format" (1)', True),
+        ("SELECT `printf`(1)", True),
+        ("SELECT printf -- first (\n -- second\n (1)", True),
+        ("SELECT [format]\n/*\n*/ (1) /* b */", True),
+        ("SELECT\ufeffformat\n\ufeff(1)", True),
+        ("SELECT format, printf(1)", True),
+        ("SELECT 'format(-1)'", True),
+        ("CREATE TABLE format (id)", True),
+        ("SELECT format /* kind */ FROM labels", True),
+        ("SELECT format, [printf] FROM labels WHERE (1)", False),
+        ("SELECT information(1), [format] - 1, format / 2 FROM labels", False),
+        ("SELECT sprintf(1), my_format(1), $printf(1), format_date(1)", False),
+        ("SELECT count(*) FROM awards", False),
+    ]:
+        assert reader["formats"](text.encode()) == found, "formatter call in " + ascii(text)
+    # A virtual table can name a function without calling it.
+    for text, found in [
+        ("CREATE VIRTUAL TABLE t USING fts4(body, uncompress=printf)", True),
+        ("create/**/Virtual\ntable t using fts4(body, uncompress='FORMAT')", True),
+        ("CREATE VIRTUAL TABLE t USING fts4(body, uncompress=[printf])", True),
+        ("CREATE VIRTUAL TABLE t USING fts4(format)", True),
+        ("CREATE VIRTUAL TABLE t USING fts4(information, format_date, sprintf)", False),
+        ("CREATE TABLE t(format, body)", False),
+    ]:
+        assert reader["formats"](text.encode(), True) == found, "formatter option in " + ascii(text)
+    schema = "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL"
+    table, view = b"CREATE TABLE labels(format)", b"CREATE VIEW label AS SELECT printf('%s', 'ok')"
+    for version, old in [((3, 53, 1), True), ((3, 53, 2), False)]:
+        for text, stored, risky in [
+            ("query", [table], False),
+            ("query", [table, view], True),
+            ("query", [table, b"CREATE VIRTUAL TABLE t USING fts4(body, uncompress=printf)"], True),
+            ("SELECT format('%s', 'ok')", [table], True),
+        ]:
+            db.reset_mock()
+            db.text_factory = None
 
-    def instructions(_):
-        assert db.execute.call_args_list == [call("PRAGMA trusted_schema=OFF"), call("PRAGMA query_only=ON")], "read-only EXPLAIN"
-        assert db.setlimit.call_args == call(0, 65536) and db.set_authorizer.called, "same limits for EXPLAIN"
-        assert not db.create_function.called, "load the schema before overriding formatters"
-        return [(0, db.text_factory(b"Init"), 0, 1, 0, None, 0, None),
-                (1, db.text_factory(opcode), 1, 2, 3, db.text_factory(operand), 0, None)]
+            def execute(statement):
+                if statement != schema:
+                    return cursor
+                assert db.text_factory is bytes, "read the schema without decoding it"
+                assert db.setlimit.called and db.set_authorizer.called, "same limits for the schema"
+                return [(row,) for row in stored]
 
-    explain.side_effect = instructions
-    for version, allowed in [((3, 53, 1), False), ((3, 53, 2), True)]:
-        with patch.object(sql, "sqlite_version_info", version):
-            for opcode, operand, blocked in [
-                (b"Function", b"PrInTf(-1)", True),
-                (b"PureFunc", b"format(-1)", True),
-                (b"Function", b"length(1)", False),
-                (b"String8", b"printf(-1)", False),
-            ]:
-                db.reset_mock()
-                refused_format = blocked and not allowed
-                answer = '"query-format"' if refused_format else "[[10]]"
-                assert reader["rows"](db, "query") == answer, "SQLite formatter limit"
-                expected = [] if allowed else [call("EXPLAIN query")]
-                assert explain.call_args_list == expected, "inspect the supplied query on older SQLite"
-                assert (call("query") in db.execute.call_args_list) != refused_format, "refuse before execution"
-    explain.side_effect = None
-
-    def nested_lookup(_):
-        for args, options in db.create_function.call_args_list:
-            name, arity, callback = args
-            assert arity == -1 and options.get("deterministic"), "preserve formatter signature"
-            if name == formatter:
-                try:
-                    callback("%s", "x")
-                except ValueError:
-                    # SQLite exposes a callback exception as a generic SQL error.
-                    error = sql.OperationalError("user-defined function raised exception")
-                    error.sqlite_errorcode = sql.SQLITE_ERROR
-                    raise error
-        return [(10,)]
-
-    cursor.fetchmany.side_effect = nested_lookup
-    for version, expected in [((3, 53, 1), '"query-format"'), ((3, 53, 2), "[[10]]")]:
-        with patch.object(sql, "sqlite_version_info", version):
-            for formatter in ("printf", "format"):
-                db.reset_mock()
-                assert reader["rows"](db, "query") == expected, "nested formatter compatibility error"
-    cursor.fetchmany.side_effect = None
+            db.execute.side_effect = execute
+            with patch.object(sql, "sqlite_version_info", version):
+                answer = reader["rows"](db, text)
+            blocked = old and risky
+            assert answer == ('"query-format"' if blocked else "[[10]]"), "SQLite formatter limit"
+            assert (call(schema) in db.execute.call_args_list) == old, "inspect the schema on older SQLite"
+            assert (call(text) in db.execute.call_args_list) != blocked, "refuse before execution"
+    # Preparation's own query is exempt, but only byte for byte.
+    count, stored = controller["COUNT"], [view]
+    with patch.object(sql, "sqlite_version_info", (3, 53, 1)):
+        for text in [count, count + " ", count.lower(), count[:-1]]:
+            with patch("sys.stdin", io.StringIO(text)), patch("sys.stdout", io.StringIO()) as answer, \
+                    patch("sys.argv", ["reader", count]):
+                runpy.run_path(str(api / "query.py"), run_name="__main__")
+            assert answer.getvalue() == ("[[10]]" if text == count else '"query-format"'), "exempt query"
+        assert reader["query"](count) == '"query-format"', "no exemption without the controller"
+    connect.reset_mock()
+    db.execute.side_effect = None
     for quoted in ('SELECT "order" FROM awards', "SELECT '\"'", 'SELECT 1 /* " */'):
         assert reader["query"](quoted) == '"query-quotes"', "double quote in supplied SELECT"
-    assert connect.call_count == 2, "reject double quotes before database recovery"
+    assert not connect.called, "reject double quotes before database recovery"
     assert reader["query"]("SELECT [order] FROM awards") == "[[10]]", "bracketed identifiers"
     cursor.description = ["field"] * 17
     assert reader["rows"](db, "query") == '"query-columns"', "column limit"

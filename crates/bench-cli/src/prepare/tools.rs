@@ -45,14 +45,36 @@ impl Installation {
     }
 
     pub(super) fn inspect(self) -> Result<Tools> {
+        self.checked(None)
+    }
+
+    /// The trial controller supplies the complete list of executable files.
+    pub(crate) fn programs<'a>(
+        agent: &str,
+        paths: impl IntoIterator<Item = (&'a str, &'a Path)>,
+    ) -> Result<Tools> {
+        let mut installation = Self::default();
+        for (name, path) in paths {
+            if !path.is_absolute() || path.to_str().is_none() {
+                return Err(Error::Tool(name.into()));
+            }
+            installation.0.insert(name.into(), path.into());
+        }
+        installation.checked(Some(agent))
+    }
+
+    fn checked(self, agent: Option<&str>) -> Result<Tools> {
         let mut tools = Tools {
             files: BTreeMap::new(),
             pins: BTreeMap::new(),
         };
         let mut remaining = 2 << 30;
         for (destination, path) in self.0 {
-            let (stamp, pin) =
-                inspect(&path, remaining).map_err(|_| Error::Tool(destination.clone()))?;
+            let (stamp, pin) = inspect(&path, remaining, agent == Some(&destination))
+                .map_err(|_| Error::Tool(destination.clone()))?;
+            if agent.is_some() && !pin.executable {
+                return Err(Error::Tool(destination));
+            }
             remaining -= pin.bytes;
             tools.files.insert(destination.clone(), (path, stamp));
             tools.pins.insert(destination, pin);
@@ -75,7 +97,7 @@ impl Installation {
     }
 }
 
-fn inspect(path: &Path, remaining: u64) -> io::Result<(Identity, Tool)> {
+fn inspect(path: &Path, remaining: u64, agent: bool) -> io::Result<(Identity, Tool)> {
     // Inspect first. Never open a pipe or device as an installed tool.
     let handle = File::from(openat2(
         CWD,
@@ -91,7 +113,29 @@ fn inspect(path: &Path, remaining: u64) -> io::Result<(Identity, Tool)> {
     }
     let file = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
     let mut hash = Sha256::new();
-    let bytes = io::copy(&mut (&file).take(before.bytes + 1), &mut hash)?;
+    let mut input = (&file).take(before.bytes + 1);
+    let bytes = if agent {
+        // Refuse even a marker prefix, including one across two reads.
+        const PREFIX: &[u8] = b"mfb-canary-";
+        let mut block = vec![0; 64 << 10];
+        let (mut kept, mut total) = (0, 0);
+        loop {
+            let n = input.read(&mut block[kept..])?;
+            if n == 0 {
+                break total;
+            }
+            let end = kept + n;
+            if block[..end].windows(PREFIX.len()).any(|w| w == PREFIX) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            hash.update(&block[kept..end]);
+            total += n as u64;
+            kept = end.min(PREFIX.len() - 1);
+            block.copy_within(end - kept..end, 0);
+        }
+    } else {
+        io::copy(&mut input, &mut hash)?
+    };
     if bytes != before.bytes || identity(&file.metadata()?) != before {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -116,7 +160,11 @@ impl Tools {
         Ok(())
     }
 
-    pub(super) fn mounts(&self) -> impl Iterator<Item = (&str, &Path)> {
+    pub(crate) fn pins(&self) -> &BTreeMap<String, Tool> {
+        &self.pins
+    }
+
+    pub(crate) fn mounts(&self) -> impl Iterator<Item = (&str, &Path)> {
         self.files
             .iter()
             .filter(|(name, _)| name.starts_with("/tools/"))
@@ -129,8 +177,8 @@ fn tool_must_fit_in_the_remaining_budget() {
     let dir = crate::broker::tests::Scratch::new();
     let file = dir.0.join("tool");
     fs::write(&file, b"fixture").unwrap();
-    assert!(inspect(&file, 7).is_ok());
-    assert!(inspect(&file, 6).is_err());
+    assert!(inspect(&file, 7, false).is_ok());
+    assert!(inspect(&file, 6, false).is_err());
     fs::write(&file, b"").unwrap();
-    assert!(inspect(&file, 7).is_err());
+    assert!(inspect(&file, 7, false).is_err());
 }

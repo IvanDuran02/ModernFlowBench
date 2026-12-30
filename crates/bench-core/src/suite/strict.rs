@@ -98,7 +98,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Value> {
 }
 
 /// Read a document from someone else.
-pub(super) fn import(bytes: &[u8]) -> Result<Value> {
+pub fn import(bytes: &[u8]) -> Result<Value> {
     read(bytes, MAX_VALUES)
 }
 

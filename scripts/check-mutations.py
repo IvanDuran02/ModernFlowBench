@@ -2493,7 +2493,7 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "--matrix", "--help", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "needs.selection.result", "needs.shards.result", "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "timeout-minutes: 20", "timeout-minutes: 30",
+    ("repo", ".github/workflows/ci.yml", "timeout-minutes: 40", "timeout-minutes: 50",
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "--shard ${{ matrix.shard }}", "--shard 1",
      "check-mutation-shards.py"),

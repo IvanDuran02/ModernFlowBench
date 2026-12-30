@@ -146,6 +146,7 @@ with tempfile.TemporaryDirectory() as folder:
             prepared["recipe"]["packages_digest"] = "c" * 64
         for tool in change.pop("without", []):
             del prepared["tools"][f"/tools/bin/{tool}"]
+        prepared["recipe"].update(change.pop("recipe", {}))
         prepared.update(change)
         name = "environment_" + format(number, "032x")
         store(name, dict(format="environment-stage-1", id=name, inventory_id=inventory, prepared_digest=digest(prepared),
@@ -346,6 +347,8 @@ with tempfile.TemporaryDirectory() as folder:
         (5, dict(packages=True), "unsupported", "without registry packages"),
         (6, dict(without=["rustdoc"]), "config", "prepared without rustdoc"),
         (7, dict(lockfiles={"Cargo.lock": "b" * 64}), "config", "Prepare it again."),
+        # The probe does not fit this build either. Changing it would not help.
+        (9, dict(recipe=dict(argv=["/tools/bin/rustc", "src/lib.rs"])), "config", "Run bench prepare for the project again"),
     ]:
         other = ["--environment", prepare(number, **options), *use[2:]]
         data = call(*other, reason=reason)

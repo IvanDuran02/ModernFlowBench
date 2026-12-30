@@ -24,7 +24,7 @@ use crate::{
     stages,
     supervisor::{Error as Short, Limits, Pool},
     trial::{
-        self, Runner,
+        self, Runner, Visible,
         grading::{Grades, Progress},
         harness::Installed,
     },
@@ -91,7 +91,7 @@ pub enum Stop {
     /// No connection leads to the provider of the plan.
     Unreachable,
     /// Nobody can tell which names of this computer an agent sees.
-    Disks,
+    Names,
     /// The ledger of the provider calls is missing or damaged.
     Ledger,
     Busy,
@@ -115,6 +115,8 @@ pub enum Halt {
     Ended,
     /// The sign-in belongs to something else than this plan.
     Account,
+    /// An agent would see other names of this computer than the approved ones.
+    Names,
     Agent,
     Tool(Option<String>),
     /// The verifier no longer agrees with the examples of the suite.
@@ -224,8 +226,8 @@ trait Machine {
     fn install(&self, agent: &Preset) -> trial::Result<Installed> {
         agent.install()
     }
-    fn disks(&self) -> trial::Result<Vec<String>> {
-        trial::disks()
+    fn visible(&self) -> trial::Result<Visible> {
+        trial::visible()
     }
     fn tools(&self, toolchain: &Path) -> prepare::Result<Installation> {
         rust::library(toolchain, "any").map(|(_, tools)| tools)
@@ -276,7 +278,7 @@ struct Job {
     /// Where the project of the suite came from.
     project: PathBuf,
     grading: Grading,
-    disks: Vec<String>,
+    visible: Visible,
 }
 
 impl Job {
@@ -315,7 +317,7 @@ impl Job {
             agent: launch.agent,
             project,
             grading,
-            disks: machine.disks().map_err(|_| Stop::Disks)?,
+            visible: machine.visible().map_err(|_| Stop::Names)?,
             plan,
         };
         // Later both of these wait instead.
@@ -334,8 +336,9 @@ impl Job {
         claim(&self.grading.pin, &self.grading.tree)
     }
 
-    /// The text covers every name that can leave this computer. The plan
-    /// covers the program, its settings, the files and the limits.
+    /// The text covers every name of this computer that the sandbox cannot
+    /// hide. The plan covers the program, its settings, the files and the
+    /// limits.
     fn subject(self, id: &Namespace, notes: &[String]) -> Subject<Self> {
         let screen = screen::screen(id, &self, notes);
         let digest = digest(&json!(["run-1", self.plan.draft().digest(), screen]));
@@ -724,6 +727,10 @@ impl Course<'_> {
         let Some(turn) = runner.turn()? else {
             return Ok(false);
         };
+        // This agent would send a name that nobody has agreed to.
+        if !matches!(self.machine.visible(), Ok(now) if now == self.job.visible) {
+            return Err(Halt::Names);
+        }
         self.provider.ready(self.broker).map_err(Halt::Provider)?;
         let place = turn.position();
         (self.tell)(Event::Launch {

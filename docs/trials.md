@@ -93,7 +93,7 @@ At the top of `/proc`, a worker can only read [a short list](../crates/bench-cli
 
 The number of the user stays visible in the options of mounts, for example `uid=1000`. So do the NIS domain of a computer that has one, the name of its kernel, which somebody who builds one can choose, and the labels and UUIDs of the file systems with `/usr` and the copies. The lab does not search the installed program itself, which can contain the path where somebody built it.
 
-**The name of the disk stays visible.** Bubblewrap shows where `/usr` and the copies are stored, for example `/dev/mapper/ann--laptop-root`. `trial::disks` returns these names. [Before a run with a real provider](https://github.com/IvanDuran02/ModernFlowBench/issues/145) the user has to see and approve them, because an agent can send them.
+**Some names stay visible, and an agent can send them.** Bubblewrap shows where `/usr` and the copies are stored, for example `/dev/mapper/ann--laptop-root`. Any program can ask the kernel for its release, the NIS domain and the labels of these file systems. `trial::visible` returns all of these. [The user sees and approves them](commands.md#run-the-comparison) before a run, and any change asks again. The approval also says that the UUIDs of these file systems are visible, because they identify the computer across runs.
 
 ## How a trial ends
 

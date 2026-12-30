@@ -41,7 +41,7 @@ pub fn refused(stop: &Stop) -> Answer {
         Stop::Changed => (
             2,
             "config",
-            "A disk or something else on the screen changed while the question was open. Nothing was sent and no agent has started. Run the command again.",
+            "Something on the screen changed while the question was open. Nothing was sent and no agent has started. Run the command again.",
         ),
         Stop::Program(_) => (
             2,
@@ -63,10 +63,10 @@ pub fn refused(stop: &Stop) -> Answer {
             "unsupported",
             "This version has no connection to the provider and the address of this plan. Nothing was sent and no agent has started.",
         ),
-        Stop::Disks => (
+        Stop::Names => (
             2,
             "unsupported",
-            "Cannot tell which names of disks an agent would see, so nobody can agree to them. Nothing was sent.",
+            "Cannot tell which names of this computer an agent would see, so nobody can agree to them. Nothing was sent.",
         ),
         Stop::Ledger => (
             4,
@@ -140,6 +140,11 @@ pub fn halted(halt: &Halt) -> Answer {
             3,
             APPROVAL,
             "Somebody took back the approval of this plan. Nothing more is sent for it. To go on, lock a new plan with bench plan.",
+        ),
+        Halt::Names => (
+            3,
+            APPROVAL,
+            "A name of this computer that an agent can read has changed, for example that of a disk. Nobody has agreed to send it, so no other agent has started. Go on with bench resume, which shows it.",
         ),
         Halt::Agent => (
             3,
@@ -278,6 +283,7 @@ mod tests {
             Halt::Withdrawn,
             Halt::Ended,
             Halt::Account,
+            Halt::Names,
             Halt::Agent,
             Halt::Tool(None),
             Halt::Controls,

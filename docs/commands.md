@@ -486,10 +486,13 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
    with the plan. It then asks **once** and shows everything together: provider,
    account and address, the provider's own name for the model, the effort, the
    most calls and time, what is sent, what can cost extra, and the names of
-   disks on this computer that an agent can see and pass on.
+   this computer that [an agent can see](trials.md#what-a-worker-learns-about-the-computer)
+   and pass on: disks and folders, labels of disks, the kernel and the NIS
+   domain.
 2. After a yes it reads all of this again. If anything differs, nothing starts.
-   The yes is kept for this plan and this text. A new name of a disk asks again,
-   and without a terminal the command then stops.
+   The yes is kept for this plan and this text. A new name of a disk or another
+   part asks again, and without a terminal the command then stops. These names
+   are compared before each launch as well.
 3. The connection asks for what it needs, such as a key. ModernFlowBench does
    not store or print a key.
 4. The verifier has to agree with the examples of the suite again. This happens

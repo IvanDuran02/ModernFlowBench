@@ -25,6 +25,7 @@ const SOLVED: &str = "/// The price of an order in cents.\npub fn cost(n: usize)
 type Opened = Box<dyn FnMut(usize)>;
 type Change = fn(&mut Session);
 type Ready = Box<dyn FnMut(usize, &Broker)>;
+type Rename = fn(&mut Visible);
 
 /// A locked plan of two tasks in three arms, and everything around a run that
 /// would need a sandbox, an agent or an account.
@@ -33,7 +34,7 @@ struct Bench {
     id: Namespace,
     agents: Agents,
     verifier: RefCell<Fake>,
-    disks: RefCell<Vec<String>>,
+    visible: RefCell<Visible>,
     /// Free memory, one value per look, and then always enough.
     free: RefCell<Vec<u64>>,
     waits: Cell<usize>,
@@ -199,8 +200,8 @@ impl Machine for Bench {
     fn install(&self, agent: &Preset) -> trial::Result<Installed> {
         install(agent)
     }
-    fn disks(&self) -> trial::Result<Vec<String>> {
-        Ok(self.disks.borrow().clone())
+    fn visible(&self) -> trial::Result<Visible> {
+        Ok(self.visible.borrow().clone())
     }
     fn tools(&self, toolchain: &Path) -> prepare::Result<Installation> {
         let (_, tools) = rust::library(toolchain, "any")?;
@@ -255,6 +256,28 @@ impl Machine for Bench {
     }
 }
 
+/// Those of a computer without a label or an NIS domain.
+fn names() -> Visible {
+    Visible {
+        disks: vec!["ann--laptop-root".into()],
+        labels: vec![],
+        kernel: "6.12.0".into(),
+        domain: None,
+    }
+}
+
+/// Somebody gives another name to each part of the computer.
+const RENAMES: [(&str, Rename); 4] = [
+    ("disk or folder  bens-usb", |v| {
+        v.disks.push("bens-usb".into())
+    }),
+    ("disk label      ben", |v| v.labels.push("ben".into())),
+    ("kernel          6.12.0-ben", |v| v.kernel += "-ben"),
+    ("NIS domain      ben.example", |v| {
+        v.domain = Some("ben.example".into())
+    }),
+];
+
 impl Bench {
     fn new() -> Option<Self> {
         Self::with(solve)
@@ -266,7 +289,7 @@ impl Bench {
         Some(Self {
             verifier: desk.fake().into(),
             agents: Agents::new(work),
-            disks: vec!["ann--laptop-root".to_owned()].into(),
+            visible: names().into(),
             free: RefCell::default(),
             waits: Cell::default(),
             pace: Cell::new(1000),
@@ -402,34 +425,37 @@ fn a_change_while_the_question_is_open_starts_nothing() {
     let toolchain = bench.desk.lab.case.root.with_file_name("rust");
     let cargo = toolchain.join("bin/cargo");
     let tool = fs::read(&cargo).unwrap();
-    for change in ["disk", "agent", "tool", "plan"] {
+    for change in ["0", "1", "2", "3", "agent", "tool", "plan"] {
         let (inside, path, file) = (bench.clone(), program.clone(), cargo.clone());
         let mut visit = Visit::doing(move || {
             match change {
-                "disk" => inside.disks.borrow_mut().push("bens-usb-stick".into()),
                 "agent" => fs::write(&path, "another program").unwrap(),
                 "tool" => fs::write(&file, "another tool").unwrap(),
-                _ => {
+                "plan" => {
                     let name = format!("stage_launch_{}.json", &*inside.id);
                     fs::remove_file(inside.state().join(name)).unwrap();
+                }
+                name => {
+                    let (_, rename) = RENAMES[name.parse::<usize>().unwrap()];
+                    rename(&mut inside.visible.borrow_mut());
                 }
             }
             true
         });
         let stop = bench.go(How::First, &mut visit).err().unwrap();
         let expected = match change {
-            "disk" => matches!(stop, Stop::Changed),
             "agent" => matches!(stop, Stop::Agent),
             "tool" => {
                 matches!(&stop, Stop::Suite(suite::Stop::Tool(Some(name))) if name.ends_with("cargo"))
             }
-            _ => matches!(stop, Stop::Unknown),
+            "plan" => matches!(stop, Stop::Unknown),
+            _ => matches!(stop, Stop::Changed),
         };
         assert!(expected, "{change}: {stop:?}");
         assert_eq!(visit.asked.len(), 1);
         assert_eq!(traces(&bench), before, "{change}");
         assert!(visit.model.connected == 0 && visit.log.is_empty());
-        bench.disks.borrow_mut().truncate(1);
+        bench.visible.replace(names());
         fs::write(&program, &approved).unwrap();
         fs::write(&cargo, &tool).unwrap();
     }
@@ -689,18 +715,44 @@ fn two_first_runs_share_one_ledger() {
 }
 
 #[test]
-fn a_new_name_of_a_disk_asks_again() {
+fn a_new_name_of_this_computer_asks_again() {
     let Some(bench) = begun() else { return };
-    bench.disks.borrow_mut().push("bens-usb".into());
-    let mut visit = Visit::alone();
-    let stop = bench.go(How::Again, &mut visit).err();
-    assert!(matches!(stop, Some(Stop::Unattended)), "{stop:?}");
-    assert_eq!((visit.model.connected, visit.log.len()), (0, 0));
+    for (_, rename) in RENAMES {
+        bench.visible.replace(names());
+        rename(&mut bench.visible.borrow_mut());
+        let mut visit = Visit::alone();
+        let stop = bench.go(How::Again, &mut visit).err();
+        assert!(matches!(stop, Some(Stop::Unattended)), "{stop:?}");
+        assert_eq!((visit.model.connected, visit.log.len()), (0, 0));
+    }
 
     let mut visit = Visit::saying(true);
     let shown = bench.go(How::Again, &mut visit).unwrap();
     assert_eq!((shown.code, visit.asked.len()), (Some(0), 1));
-    assert_eq!(visit.asked[0].matches("bens-usb").count(), 1);
+    assert_eq!(visit.asked[0].matches("ben.example").count(), 1);
+}
+
+#[test]
+fn a_new_name_during_a_run_stops_before_the_next_agent() {
+    let Some(bench) = Bench::new() else { return };
+    let bench = std::rc::Rc::new(bench);
+    let inside = bench.clone();
+    let mut visit = Visit::saying(true);
+    visit.model.reply = Box::new(move |n| {
+        if n == 2 {
+            inside.visible.borrow_mut().disks.push("bens-usb".into());
+        }
+        accepted(n)
+    });
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, visit.model.calls), (Some(Halt::Names), 2));
+    assert_eq!(places(shown.progress), (2, 2));
+
+    let stop = bench.go(How::Again, &mut Visit::alone()).err();
+    assert!(matches!(stop, Some(Stop::Unattended)), "{stop:?}");
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.code, visit.asked.len()), (Some(0), 1));
 }
 
 #[test]
@@ -861,7 +913,9 @@ fn a_provider_that_lets_an_agent_wait_for_long_makes_the_controls_old() {
 #[test]
 fn the_screen_names_everything_that_a_yes_allows() {
     let Some(bench) = Bench::new() else { return };
-    bench.disks.borrow_mut().push("bens-usb".into());
+    for (_, rename) in RENAMES {
+        rename(&mut bench.visible.borrow_mut());
+    }
     let mut visit = Visit::saying(false);
     let stop = bench.go(How::First, &mut visit).err();
     assert!(matches!(stop, Some(Stop::Declined)), "{stop:?}");
@@ -879,9 +933,14 @@ Address    https://models.example.com/v1
 Sends      The text of each task, and whatever the agent reads or a command shows it.
            This can be any part of the project that its arm has. The provider
            handles it under its own rules.
-Also seen  Names of disks and folders of this computer. An agent can read and send them:
-             ann--laptop-root
-             bens-usb
+Also seen  Names of this computer. An agent can read and send them:
+             disk or folder  ann--laptop-root
+             disk or folder  bens-usb
+             disk label      ben
+             kernel          6.12.0-ben
+             NIS domain      ben.example
+           It can also read the UUIDs of these file systems. They have no name in them,
+           but they identify this computer across runs.
 Runs       6, each for up to 15 min and 40 calls to the model
            and up to 6 more if a limit of the provider ends one
 At most    480 calls in 3 h, plus the checks
@@ -900,7 +959,8 @@ Keeps      Edits, answers and grades in private state, and this permission.",
     let mut job = Job::read(&bench, bench.state(), &bench.id).unwrap();
     job.agent.effort = None;
     job.agent.max_retries = 0;
-    job.disks.clear();
+    job.visible = names();
+    job.visible.disks.clear();
     let screen = screen::screen(&bench.id, &job, &[]);
     for line in [
         "Model      example/Model-1.5, effort not set, the provider decides",
@@ -908,7 +968,13 @@ Keeps      Edits, answers and grades in private state, and this permission.",
     ] {
         assert!(screen.lines().any(|shown| shown == line), "{screen}");
     }
-    for word in ["Also seen", "more if a limit", "Connection"] {
+    for word in [
+        "disk or folder",
+        "disk label",
+        "NIS",
+        "more if a limit",
+        "Connection",
+    ] {
         assert!(!screen.contains(word), "{word}");
     }
 }

@@ -1,5 +1,6 @@
 //! What a person reads before an agent starts and anything is sent. The stored
-//! permission belongs to this text, so another name of a disk asks again.
+//! permission belongs to this text, so another name of this computer asks
+//! again.
 use super::Job;
 use crate::{
     permission::line,
@@ -44,15 +45,21 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
             "handles it under its own rules.",
         ],
     );
-    if !job.disks.is_empty() {
-        // Each of them counts, so none is left out.
-        let disks = job.disks.iter().map(|name| format!("  {name}"));
-        let disks: Vec<_> = disks.collect();
-        let mut text =
-            vec!["Names of disks and folders of this computer. An agent can read and send them:"];
-        text.extend(disks.iter().map(String::as_str));
-        entry("Also seen", &text);
-    }
+    // Each of them counts, so none is left out.
+    let seen = &job.visible;
+    let disks = seen.disks.iter().map(|name| ("disk or folder", name));
+    let names = disks
+        .chain(seen.labels.iter().map(|name| ("disk label", name)))
+        .chain([("kernel", &seen.kernel)])
+        .chain(seen.domain.iter().map(|name| ("NIS domain", name)));
+    let names: Vec<_> = names
+        .map(|(kind, name)| format!("  {kind:<15} {name}"))
+        .collect();
+    let mut text = vec!["Names of this computer. An agent can read and send them:"];
+    text.extend(names.iter().map(String::as_str));
+    text.push("It can also read the UUIDs of these file systems. They have no name in them,");
+    text.push("but they identify this computer across runs.");
+    entry("Also seen", &text);
     let runs = exact(seconds);
     let runs = format!("{places}, each for up to {runs} and {calls} calls to the model");
     let more = attempts - places;

@@ -48,7 +48,7 @@ use std::{
 };
 use watch::{Reading, Watch};
 
-pub use disks::disks;
+pub use disks::{Visible, visible};
 pub use journal::{Receipt, computer::Computer};
 pub(crate) use pooled::demand;
 

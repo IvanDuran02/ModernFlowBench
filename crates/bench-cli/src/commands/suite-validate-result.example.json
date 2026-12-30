@@ -1,0 +1,31 @@
+{
+  "kind": "cli_result",
+  "schema_version": "2.0",
+  "command": "suite validate",
+  "exit_code": 0,
+  "reason": "ok",
+  "message": "Cases tried. They told the example edits apart, which does not show that they notice every mistake. No worker has run.",
+  "refs": {
+    "environment_id": "environment_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "validation_ids": [
+      "validation1_dddddddddddddddddddddddddddddddd"
+    ]
+  },
+  "cases": [
+    {
+      "candidate_id": "candidate1_cccccccccccccccccccccccccccccccc",
+      "validation_id": "validation1_dddddddddddddddddddddddddddddddd",
+      "regression": "external"
+    }
+  ],
+  "rejected": [
+    {
+      "candidate_id": "candidate2_cccccccccccccccccccccccccccccccc",
+      "reason": "regression_missed"
+    }
+  ],
+  "files": [],
+  "next": [
+    "freeze_suite"
+  ]
+}

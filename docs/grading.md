@@ -116,6 +116,8 @@ The build and each question get independent deadlines. The service budgets the b
 
 The sandbox has a higher out-of-memory kill priority than the outside observer. If a confirmed launch loses its exit report, a new kill recorded by the memory controller counts as a missing answer. Without that evidence, the missing report is a verifier fault. A timeout, crash, denied task, excessive output or missing test result during a check gives no answer. Two matching observations and a healthy contemporaneous control are required for a loss under [C07](../plan/m0/02-laws.md). A confirmed broken build gives `fail/build_break`. Different observations give `invalid/uncertain`. Lost service evidence, a changed tool or a failed health check cannot count against the agent.
 
+`Project::strict` is for the example edits of a suite, as in [`bench suite validate`](commands.md#try-the-cases). There a timeout, a kill for memory or a denied task loses the whole observation, because it says nothing about what the checks can do.
+
 ## One grade per scheduled place
 
 The subscription runner keeps [each attempt](trials.md#subscription-trials) in the run journal. The private subscription formats and `paired-subscription-1` stay open for corrections until the OpenCode integration in M3.4c merges.

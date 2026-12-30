@@ -11,20 +11,22 @@ use crate::{
     verifier::project::{Project, review},
 };
 use modernflowbench_core::suite::{
-    Environment, Locked, MAX_BYTES, MAX_FILES, Refusal,
+    Environment, Locked, MAX_BYTES, MAX_FILES, Outside, Refusal,
     fixture::{Fixture, text},
     prepared::{LIMITS, Limits as ServiceLimits, Record},
     verification::{PROJECT_TESTS, Probe, RustTests},
 };
-use std::{fs, path::Path};
+use std::{
+    cell::{Cell, RefCell},
+    fs,
+    path::Path,
+};
 
 const ORIGINAL: &str = "n * 7";
 const INCOMPLETE: &str = "if n == 10 { 63 } else { n * 7 }";
 const REFERENCE: &str = "(n - n / 10) * 7";
 const ALTERNATIVE: &str = "7 * n - 7 * (n / 10)";
 const REGRESSION: &str = "if n == 0 { 1 } else { (n - n / 10) * 7 }";
-const SLOW: &str =
-    "if n == 1000 { std::thread::sleep(std::time::Duration::from_secs(60)); } (n - n / 10) * 7";
 // A bounded allocation just above the 512 MiB test service limit. Page
 // cache pressure used to kill the observer instead of the sandbox.
 const PRESSURE: &str = r#"
@@ -436,6 +438,184 @@ fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
     });
 }
 
+/// A program that answers each question on its own.
+fn executable() -> Fixture {
+    let mut f = units();
+    f.0["project"]["src/main.rs"] = json!(
+        r#"
+fn main() {
+    let question = std::io::read_to_string(std::io::stdin()).unwrap();
+    std::fs::File::create_new("/tmp/question").unwrap();
+    match question.as_str() {
+        "hang" => loop { std::thread::park() },
+        "crash" => { println!("PASS"); std::process::exit(2); }
+        "large" => print!("{}", "x".repeat(65537)),
+        "local" => print!("{}", std::net::TcpListener::bind("localhost:0").is_ok()),
+        _ => print!("{}", units::cost(question.parse().unwrap())),
+    }
+}"#
+    );
+    f
+}
+
+fn answers(driver: &mut Project<'_>, tree: &Tree, inputs: &[&'static str]) -> Vec<Option<String>> {
+    let query = |input: &&'static str| Query {
+        check_id: input,
+        input,
+    };
+    let queries: Vec<_> = inputs.iter().map(query).collect();
+    let Observation::Answers(rows) = driver.observe(tree, &queries, 7) else {
+        panic!("no program observation")
+    };
+    assert!(rows.iter().map(|(id, _)| id).eq(inputs));
+    rows.into_iter().map(|(_, answer)| answer).collect()
+}
+
+/// Every CPU is busy with another service of the same user as long as this
+/// exists. A higher weight takes more of them from the verifier.
+struct Load(std::process::Child, String);
+
+impl Load {
+    fn start() -> Self {
+        let cpus = std::thread::available_parallelism().unwrap();
+        let unit = format!("mfb-lab-load-{}", std::process::id());
+        let spin = "import os, sys\nfor _ in range(int(sys.argv[1]) - 1):\n    if not os.fork(): break\nwhile True: pass";
+        let child = std::process::Command::new("/usr/bin/systemd-run")
+            .args(["--user", "--wait", "--collect", "--quiet"])
+            .args(["-p", "CPUWeight=1000", "-p", "RuntimeMaxSec=120"])
+            .arg(format!("--unit={unit}"))
+            .args(["/usr/bin/python3", "-I", "-S", "-c", spin])
+            .arg(cpus.to_string())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        Self(child, unit)
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        let stop = ["--user", "stop", &self.1];
+        let mut systemctl = std::process::Command::new("/usr/bin/systemctl");
+        let _ = systemctl.args(stop).status();
+        let _ = self.0.wait();
+    }
+}
+
+/// Load for every observation of the edit that has this source file. It is gone
+/// again before each control.
+struct Loaded<'a, 'b> {
+    driver: &'a mut Project<'b>,
+    edit: &'a RefCell<Vec<u8>>,
+    times: &'a Cell<usize>,
+}
+
+impl Driver for Loaded<'_, '_> {
+    fn identity(&self) -> String {
+        self.driver.identity()
+    }
+    fn verifier(&self) -> Option<serde_json::Value> {
+        self.driver.verifier()
+    }
+    fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+        let load = (tree.files()[LIB].bytes() == *self.edit.borrow()).then(Load::start);
+        self.times
+            .set(self.times.get() + usize::from(load.is_some()));
+        self.driver.observe(tree, queries, seed)
+    }
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn load_from_outside_is_no_fault_of_a_solution() {
+    let f = units();
+    let tree = f.tree().unwrap();
+    let probe = Probe::RustFunction("cost".into());
+    let limits = ServiceLimits {
+        timeout_seconds: 60,
+        ..LIMITS
+    };
+    // The first number is the time that the thread had a CPU.
+    let slow = r#"
+        let used = || std::fs::read_to_string("/proc/self/schedstat").unwrap()
+            .split(' ').next().unwrap().parse::<u64>().unwrap();
+        while n == 10 && used() < 1_000_000_000 {}
+    "#;
+    let hang = "while n == 10 { std::thread::park() }";
+    let optional = "while n == 1000 { std::thread::park() }";
+    // The kernel works for this program, partly outside its service. That must
+    // not look like load from others.
+    let kernel = r#"
+        if n == 10 {
+            for i in 0..20 {
+                std::thread::spawn(move || loop {
+                    std::process::Command::new("/usr/bin/true").status().unwrap();
+                    let name = format!("/tmp/{i}");
+                    std::fs::write(&name, vec![0; 1 << 20]).unwrap();
+                    std::fs::remove_file(name).unwrap();
+                });
+            }
+            loop { std::thread::park() }
+        }
+    "#;
+    with_limits(&tree, probe, limits, 2, |driver| {
+        let draft = f.propose(request(), driver).unwrap();
+        let id = draft.digest().to_owned();
+        let plan = draft.lock(&id).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+        let (edit, times) = (RefCell::default(), Cell::new(0));
+        let mut driver = Loaded {
+            driver,
+            edit: &edit,
+            times: &times,
+        };
+        let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+        for (i, (body, load, reason)) in [
+            (slow, false, "verified"),
+            (slow, true, "grader"),
+            (hang, false, "requirement"),
+            (hang, true, "grader"),
+            (optional, false, "verified"),
+            (kernel, false, "requirement"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = library(&format!("{body}\n{REFERENCE}")).into_bytes();
+            let mut files = start.files().clone();
+            files.insert(LIB.into(), File::new(false, &source));
+            let edited = Tree::new(files).unwrap();
+            let trial = run.record(&plan, report(i), Some(&edited)).unwrap();
+            edit.replace(if load { source } else { vec![] });
+            times.set(0);
+            let grade = grader.grade(&trial).unwrap().unwrap();
+            let outcome = &grade.record()["outcome"];
+            println!("{body}\nload {load}: {outcome}, {:?}", grade.outside());
+            assert_eq!(times.get(), if load { 2 } else { 0 });
+            assert_eq!(outcome["reason"], reason);
+            if body == optional {
+                assert_eq!(grade.record()["completion_ppm"], 500_000);
+            }
+            let share = match grade.outside() {
+                Some(Outside::Processors(share)) => share,
+                other => {
+                    assert_eq!(other, None);
+                    0
+                }
+            };
+            assert_eq!(share > 10, load, "{share}%");
+            assert_eq!(grade.explanation().is_some(), load);
+        }
+    });
+    // On a quiet computer, a question that hangs is the only one that is lost.
+    let tree = executable().tree().unwrap();
+    with_driver(&tree, Probe::Executable, |driver| {
+        let seen = answers(driver, &tree, &["hang", "3"]);
+        assert_eq!(seen, [None, Some("21".into())]);
+    });
+}
+
 fn stamp() -> Stamp {
     Stamp {
         namespace: "c".repeat(32).try_into().unwrap(),
@@ -621,7 +801,6 @@ fn rust_library_grades_twice_against_private_inputs_and_restored_tests() {
                 (INCOMPLETE, None, "requirement"),
                 (REFERENCE, None, "verified"),
                 (ALTERNATIVE, None, "verified"),
-                (SLOW, None, "verified"),
                 (pressure.as_str(), None, "requirement"),
                 (REFERENCE, Some(("build.rs", build.as_str())), "build_break"),
                 (REGRESSION, None, "regression"),
@@ -672,10 +851,6 @@ fn rust_library_grades_twice_against_private_inputs_and_restored_tests() {
                 let grade = grader.grade(&trial).unwrap().unwrap();
                 let record = grade.record();
                 assert_eq!(record["outcome"]["reason"], reason, "row {index}");
-                if body == SLOW {
-                    assert_eq!(record["completion_ppm"], 500_000);
-                    assert_eq!(record["checks"][0]["result"], "fail");
-                }
                 if reason != "build_break" {
                     assert_eq!(record["checks"][0]["assurance"], "external");
                     assert_eq!(record["checks"][1]["assurance"], "co_resident");
@@ -1297,39 +1472,12 @@ fn rust_source_probe_at_both_project_limits() {
 
 #[test]
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
-fn executable_reports_values_and_loses_timed_out_or_failed_answers() {
-    let mut f = units();
-    f.0["project"]["src/main.rs"] = json!(
-        r#"
-fn main() {
-    let question = std::io::read_to_string(std::io::stdin()).unwrap();
-    std::fs::File::create_new("/tmp/question").unwrap();
-    match question.as_str() {
-        "slow" => std::thread::sleep(std::time::Duration::from_secs(60)),
-        "crash" => { println!("PASS"); std::process::exit(2); }
-        "large" => print!("{}", "x".repeat(65537)),
-        "local" => print!("{}", std::net::TcpListener::bind("localhost:0").is_ok()),
-        _ => print!("{}", units::cost(question.parse().unwrap())),
-    }
-}"#
-    );
-    let tree = f.tree().unwrap();
+fn executable_reports_values_and_loses_failed_answers() {
+    let tree = executable().tree().unwrap();
     with_driver(&tree, Probe::Executable, |driver| {
-        let inputs = ["slow", "crash", "3", "large", "local"];
-        let queries = inputs.map(|input| Query {
-            check_id: input,
-            input,
-        });
-        let seen = driver.observe(&tree, &queries, 7);
-        let Observation::Answers(rows) = seen else {
-            panic!("no program observation")
-        };
-        assert_eq!(rows.len(), 5);
-        let answers = [None, None, Some("21"), None, Some("true")];
-        for (i, (id, text)) in rows.iter().enumerate() {
-            assert_eq!(id, inputs[i]);
-            assert_eq!(text.as_deref(), answers[i]);
-        }
+        let inputs = ["crash", "3", "large", "local"];
+        let seen = answers(driver, &tree, &inputs);
+        assert_eq!(seen, [None, Some("21".into()), None, Some("true".into())]);
     });
 }
 

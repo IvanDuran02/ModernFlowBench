@@ -23,8 +23,8 @@
 mod verifier;
 
 use super::{
-    CellRecord, Driver, End, Locked, Objects, Observation, Refusal, Result, Run, Sha, Stamp, Suite,
-    Trial,
+    CellRecord, Driver, End, Locked, Objects, Observation, Outside, Refusal, Result, Run, Sha,
+    Stamp, Suite, Trial,
     case::Case,
     driver::{Call, Replay, Session},
     records::{fetch, field},
@@ -220,6 +220,7 @@ pub struct Grade {
     original: Option<String>,
     changed_manifests: Vec<String>,
     explanation: Option<String>,
+    outside: Option<Outside>,
     record: Value,
     objects: Objects,
 }
@@ -259,6 +260,13 @@ impl Grade {
     #[must_use]
     pub fn explanation(&self) -> Option<&str> {
         self.explanation.as_deref()
+    }
+    /// Other programs on the computer can be the reason that this grade is
+    /// invalid. The same trial can get another one later. Known before the grade
+    /// is saved, and derived on every replay.
+    #[must_use]
+    pub fn outside(&self) -> Option<Outside> {
+        self.outside
     }
 
     #[must_use]
@@ -365,6 +373,7 @@ impl Grade {
 struct Decision {
     reason: &'static str,
     explanation: Option<String>,
+    outside: Option<Outside>,
     build: Option<bool>,
     regression: &'static str,
     completion: Option<i64>,
@@ -376,6 +385,7 @@ impl Decision {
         Self {
             reason,
             explanation: None,
+            outside: None,
             build: None,
             regression: "unknown",
             completion: None,
@@ -428,6 +438,7 @@ fn score(case: &Case, seen: &Observation) -> Result<Decision> {
     Ok(Decision {
         reason,
         explanation: None,
+        outside: None,
         build: Some(true),
         checks,
         completion: Some(case.completion(&failed)?),
@@ -450,17 +461,23 @@ fn observe(
     // Missing output and a broken build both need a contemporaneous
     // control whose answers reproduce the rechecked suite.
     let mut healthy = true;
+    let mut disturbed = None;
     let mut run = || -> Result<_> {
         let seen = session.observe(&suite.env.tree, tree, &queries, suite.seed)?;
         let missing = matches!(&seen.what, Observation::Answers(rows) if rows.iter().any(|(_, answer)| answer.is_none()));
-        if missing && entry.missing {
+        if missing {
             // An incomplete baseline cannot demonstrate collection on
             // every input. The reference must answer all of them.
-            let reference = case.reference().apply(&suite.env.tree)?;
-            healthy &= session.call(&reference, &queries, suite.seed)?.digest == entry.reference;
-        } else if missing {
-            let base = session.call(&suite.env.tree, &queries, suite.seed)?;
-            healthy &= base.digest == entry.noop;
+            let reference;
+            let (tree, expected) = if entry.missing {
+                reference = case.reference().apply(&suite.env.tree)?;
+                (&reference, &entry.reference)
+            } else {
+                (&suite.env.tree, &entry.noop)
+            };
+            let control = session.call(tree, &queries, suite.seed)?;
+            healthy &= control.digest == *expected;
+            disturbed = disturbed.take().or(control.outside.map(|_| control));
         }
         if seen.what == Observation::Broken {
             healthy &= session
@@ -478,9 +495,13 @@ fn observe(
         .calibrated
         .get(tree.digest())
         .is_some_and(|expected| *expected != first.digest);
-    let lost = [&first, &second]
+    // Only these reasons go away by themselves, so they come first.
+    let both = [&first, &second];
+    let lost = both
         .into_iter()
-        .find(|seen| seen.what == Observation::Lost);
+        .chain(&disturbed)
+        .find(|seen| seen.outside.is_some())
+        .or(both.into_iter().find(|seen| seen.what == Observation::Lost));
     let mut decision = if !healthy || lost.is_some() {
         Decision::adjudicate("grader")
     } else if first.digest != second.digest || changed {
@@ -493,10 +514,11 @@ fn observe(
     // A missing package cannot explain why a control failed.
     decision.explanation = match decision.reason {
         _ if !pinned => None,
-        "build_break" => first.reason.or(second.reason),
+        "build_break" => both.iter().find_map(|seen| seen.reason.clone()),
         "grader" => lost.and_then(|seen| seen.reason.clone()),
         _ => None,
     };
+    decision.outside = lost.and_then(|seen| seen.outside).filter(|_| pinned);
     Ok((decision, calls, session.objects, explained))
 }
 
@@ -609,7 +631,7 @@ fn derive(
     if !trial.other_models(plan).is_empty() {
         outcome["drift"] = json!("mismatch");
     }
-    let explanation = decision.explanation;
+    let (explanation, outside) = (decision.explanation, decision.outside);
     let mut checks = decision.checks;
     for check in &mut checks {
         check["evidence_digest"] = json!(evidence);
@@ -650,6 +672,7 @@ fn derive(
         original: original.map(str::to_owned),
         changed_manifests: changed_manifests(plan, trial),
         explanation,
+        outside,
     })
 }
 

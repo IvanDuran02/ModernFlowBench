@@ -930,7 +930,8 @@ private.validate(samples["trial-1"])
 private.validate(dict(samples["verifier-1"], recipe="rewards"))
 private.validate(dict(samples["isolated-grade-evidence-1"], calls=None))
 private.validate(dict(samples["isolated-grade-evidence-1"], calls=[]))
-private.validate(dict(format="observation-2", seen="unlinked"))
+for seen in ["unlinked", dict(outside="memory"), *(dict(outside=dict(processors=share)) for share in [0, 100])]:
+    private.validate(dict(format="observation-2", seen=seen))
 pin = dict(format="verifier-2", question_timeout_seconds=2, prepared_digest="a" * 64, snapshot_digest="b" * 64,
            script_digest="c" * 64, isolation="bubblewrap", probe={"rust_function": "cost"},
            regression={"target": "rates", "names": ["small", "zero"]},
@@ -974,11 +975,14 @@ invalid = {
     "observation-1": [
         lambda d: d.update(seen="fine"), lambda d: d.update(seen={"answers": [["a"]]}),
         lambda d: d.update(seen="unlinked"), lambda d: d.update(seen={"unresolved": "ghost"}),
+        lambda d: d.update(seen={"outside": "memory"}),
         lambda d: d.update(seen={"answers": [["a", 1]]}), lambda d: d.update(seen={"answers": [["a", "", ""]]})],
     "observation-2": [
         lambda d: d.update(format="observation-1"), lambda d: d.update(format="observation-3"),
         *(lambda d, seen=seen: d.update(seen=seen) for seen in [
             "broken", "lost", "unresolved", dict(answers=[]), dict(unlinked="ghost"), dict(unresolved=None),
+            "outside", dict(outside="disk"), dict(outside=dict(memory=1)),
+            *(dict(outside=dict(processors=share)) for share in [-1, 101, 0.5, "42", None]),
             *(dict(unresolved=name) for name in ["", "gh ost", "2x", "-x", "g" * 65])])],
     "workflow-1": [lambda d: d.update(workflow="factory")],
     "health-1": [lambda d: d.update(runs=["broken", "broken"])],

@@ -310,7 +310,9 @@ edit differ, the case is `unstable`. If both change in the same way, nothing
 notices it, so keep time out of what the checks read.
 
 The same holds for a program that something else on the computer kills, such as
-a memory guard like `earlyoom`. The verifier sees only what its own limits stop.
+a memory guard like `earlyoom`. The verifier notices when its own limits stop a
+program or when the [kernel](grading.md#when-other-programs-get-in-the-way) kills
+it, but not when another program does.
 A killed compiler looks like an edit that does not build, and a killed program
 like one that gives no answer. It has to happen at the same place in both runs to
 change a result. Do not run `suite validate` or `bench plan` while such a guard

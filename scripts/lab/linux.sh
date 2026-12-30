@@ -28,6 +28,7 @@ lab --exact prepare::tests::packages::archives_are_unpacked_in_the_sandbox
 lab --exact prepare::tests::http::python_api
 lab trial::lab::
 lab verifier::tests::
+lab --exact verifier::project::tests::only_the_own_memory_limit_counts_against_a_program
 lab trial::grading::
 lab suite::lab:: --skip suite::lab::a_mounted_folder_is_never_emptied
 lab trial::pilot::

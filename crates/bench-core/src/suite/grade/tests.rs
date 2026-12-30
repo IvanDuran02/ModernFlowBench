@@ -242,6 +242,7 @@ impl Driver for Probe<'_> {
         };
         match self.fault.get() {
             "lost" => return Observation::Lost,
+            "outside" => return Observation::Outside(Outside::Memory),
             "miss_limit" => answers
                 .iter_mut()
                 .filter(|(id, _)| id == "heavy_limit")
@@ -306,6 +307,7 @@ fn malformed_or_unstable_observations_never_decide() {
         .unwrap();
     for bad in [
         "lost",
+        "outside",
         "no_output",
         "identity",
         "unstable",
@@ -332,6 +334,8 @@ fn malformed_or_unstable_observations_never_decide() {
         } else if bad != "print" {
             assert_eq!(outcome["reason"], "grader");
         }
+        // A scripted driver keeps its format, so a replay knows no reason.
+        assert_eq!((grade.explanation(), grade.outside()), (None, None));
         reopened(&plan, &run, &trial, &grade);
     }
     let mut files = left(&plan, "noop").files().clone();
@@ -356,7 +360,6 @@ fn malformed_or_unstable_observations_never_decide() {
             grade.record()["build"],
             json!((reason == "build_break").then_some(false))
         );
-        // A scripted driver keeps its format, so a replay knows no reason.
         assert_eq!(grade.explanation(), None);
         reopened(&plan, &run, &broken, &grade);
     }
@@ -1129,6 +1132,7 @@ mod project {
             })
             .unwrap();
             assert_eq!(copy.explanation(), grade.explanation());
+            assert_eq!(copy.outside(), grade.outside());
             grade
         };
         let ghost = &Observation::Unresolved("ghost-2_x".into());
@@ -1138,6 +1142,13 @@ mod project {
             &Observation::Lost,
             &Observation::Unlinked,
         );
+        let busy = &Observation::Outside(Outside::Processors(42));
+        let full = &Observation::Outside(Outside::Memory);
+        let load = Some("42% of the processors");
+        let memory = Some("no memory left");
+        let queries = plan.draft().suite.entries[0].case.queries();
+        let rows = queries.iter().map(|q| (q.check_id.to_owned(), None));
+        let silent = &Observation::Answers(rows.collect());
         let evidence = |grade: &Grade| {
             let id = field(grade.record(), "adjudication_digest");
             fetch(id, &mut |id| Some(grade.objects().get(id)?.to_vec())).unwrap()
@@ -1187,10 +1198,31 @@ mod project {
             // The verifier cannot build the original project either.
             ([ghost, ghost], Some(broken), &grader_fault, None),
             ([ghost, ghost], Some(ghost), &grader_fault, None),
+            // These two go away by themselves, so nothing else hides them.
+            ([busy, busy], None, &grader_fault, load),
+            ([busy, lost], None, &grader_fault, load),
+            ([lost, busy], None, &grader_fault, load),
+            ([unlinked, busy], None, &grader_fault, load),
+            ([broken, busy], None, &grader_fault, load),
+            ([silent, busy], None, &grader_fault, load),
+            ([full, full], None, &grader_fault, memory),
+            ([silent, full], None, &grader_fault, memory),
+            ([full, busy], None, &grader_fault, memory),
+            // They can also stop only the control.
+            ([broken, broken], Some(full), &grader_fault, memory),
+            ([broken, broken], Some(busy), &grader_fault, load),
+            ([silent, silent], Some(busy), &grader_fault, load),
+            ([silent, unlinked], Some(busy), &grader_fault, load),
         ] {
             let grade = grade(seen, base);
             assert_eq!(plain(&grade), plain(expected), "{seen:?} {base:?}");
             assert_eq!(evidence(&grade)["format"], "isolated-grade-evidence-2");
+            let outside = match says {
+                _ if says == load => Some(Outside::Processors(42)),
+                _ if says == memory => Some(Outside::Memory),
+                _ => None,
+            };
+            assert_eq!(grade.outside(), outside, "{seen:?} {base:?}");
             let found = grade.explanation();
             assert_eq!(found.is_some(), says.is_some(), "{seen:?} {base:?}");
             assert!(
@@ -1202,7 +1234,13 @@ mod project {
         for grade in [&build_break, &grader_fault] {
             assert_eq!(evidence(grade)["format"], "isolated-grade-evidence-1");
             assert_eq!(grade.explanation(), None);
+            assert_eq!(grade.outside(), None);
         }
+        let hidden = &Observation::Outside(Outside::Processors(101));
+        assert_eq!(
+            grade([hidden, hidden], None).digest(),
+            grader_fault.digest()
+        );
         for name in ["", "gh ost", "1", "-x", "über", &"g".repeat(65)] {
             let hidden = &Observation::Unresolved(name.into());
             let grade = grade([hidden, hidden], None);

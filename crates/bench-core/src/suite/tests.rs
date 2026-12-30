@@ -352,6 +352,16 @@ fn a_reason_is_told_but_never_frozen() {
     for (what, plain, says) in [
         (unlinked, lost, "separate program"),
         (ghost, broken, "`ghost`"),
+        (
+            &Observation::Outside(Outside::Processors(42)),
+            lost,
+            "42% of the processors",
+        ),
+        (
+            &Observation::Outside(Outside::Memory),
+            lost,
+            "no memory left",
+        ),
     ] {
         let (told, plain) = (suite(7, what), suite(7, plain));
         assert_eq!(told.digest(), plain.digest());
@@ -404,6 +414,15 @@ fn an_observation_with_a_reason_needs_its_own_format_and_evidence() {
         (json!({"unresolved":"gh ost"}), false),
         (json!("unresolved"), false),
         (json!({"unlinked":"ghost"}), false),
+        (json!({"outside":"memory"}), true),
+        (json!({"outside":{"processors":0}}), true),
+        (json!({"outside":{"processors":100}}), true),
+        (json!({"outside":{"processors":101}}), false),
+        (json!({"outside":{"processors":-1}}), false),
+        (json!({"outside":{"processors":"42"}}), false),
+        (json!({"outside":{"memory":42}}), false),
+        (json!({"outside":"disk"}), false),
+        (json!("outside"), false),
     ] {
         assert_eq!(load(&[two(seen.clone())], true), valid, "{seen}");
         assert!(!load(&[two(seen.clone())], false), "{seen}");

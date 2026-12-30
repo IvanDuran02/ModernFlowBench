@@ -1,6 +1,6 @@
 use super::*;
 use crate::suite::{
-    Driver, Locked, Observation, Query, Suite,
+    Driver, Locked, Observation, Outside, Query, Suite,
     fixture::{Fixture, Offers, Prepared, SEED, archives, cargo_lock, request, setup},
     inventory,
 };
@@ -134,6 +134,10 @@ fn a_reason_never_enters_a_prepared_suite_or_its_plan() {
     // solution. The next one is about a correct solution.
     for (what, plain) in [
         (&Observation::Unlinked, &Observation::Lost),
+        (
+            &Observation::Outside(Outside::Processors(42)),
+            &Observation::Lost,
+        ),
         (missing, &Observation::Broken),
     ] {
         let (told, plain) = (suite(&[7], what).unwrap(), suite(&[7], plain).unwrap());

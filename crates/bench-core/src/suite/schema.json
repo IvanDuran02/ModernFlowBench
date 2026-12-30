@@ -115,6 +115,24 @@
               "additionalProperties": false,
               "required": ["unresolved"],
               "properties": { "unresolved": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$" } }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["outside"],
+              "properties": {
+                "outside": {
+                  "oneOf": [
+                    { "const": "memory" },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["processors"],
+                      "properties": { "processors": { "type": "integer", "minimum": 0, "maximum": 100 } }
+                    }
+                  ]
+                }
+              }
             }
           ]
         }

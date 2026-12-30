@@ -104,6 +104,34 @@ pub(in crate::trial) struct Relay {
     scratch: Scratch,
 }
 
+/// Lets a program end while its relay is stopped. It has written its number to
+/// `ready` and waits for `go`.
+fn unseen(relay: Pid, dir: &Path) {
+    let end = Instant::now() + Duration::from_secs(30);
+    let until = |done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(Instant::now() < end);
+            sleep(Duration::from_millis(5));
+        }
+    };
+    until(&|| dir.join("ready").exists());
+    let program = fs::read_to_string(dir.join("ready")).unwrap();
+    kill_process(relay, Signal::STOP).unwrap();
+    fs::write(dir.join("go"), "").unwrap();
+    until(&|| {
+        let stat = fs::read_to_string(format!("/proc/{program}/stat"));
+        stat.unwrap().contains(") Z ")
+    });
+    kill_process(relay, Signal::CONT).unwrap();
+}
+
+/// Waits for that, in a program.
+const READY: &str = r#"with open("new", "w") as file:
+    file.write(str(os.getpid()))
+os.rename("new", "ready")
+wait("go")
+"#;
+
 const SESSION: &str = "00000000000000000000000000000001";
 
 fn answer(text: &str) -> wire::Message {
@@ -200,6 +228,10 @@ impl Relay {
         sleep(Duration::from_millis(200));
         assert_eq!(self.child.try_wait().unwrap(), None);
     }
+    /// The program ends, and only then does the relay see anything of it.
+    fn unseen(&mut self) {
+        unseen(Pid::from_child(&self.child), &self.scratch.0);
+    }
     /// The relay sees all of this at once.
     fn paused(&mut self, act: impl FnOnce(&mut Self)) {
         let relay = Pid::from_child(&self.child);
@@ -293,33 +325,15 @@ fn installed_relay_ends_like_its_program() {
 
 #[test]
 fn installed_relay_can_be_late() {
-    let mut relay = Relay::start(
-        r#"#!/usr/bin/python3 -IS
-import os, time
-with open("new", "w") as file:
-    file.write(str(os.getpid()))
-os.rename("new", "ready")
-while not os.path.exists("go"):
-    time.sleep(0.01)
-os.write(1, b"done")
-"#,
-    );
-    relay.wait_for("ready");
-    let program = fs::read_to_string(relay.scratch.0.join("ready")).unwrap();
-    relay.paused(|relay| {
-        relay.mark("go");
-        let end = Instant::now() + Duration::from_secs(10);
-        let gone = || {
-            let stat = fs::read_to_string(format!("/proc/{program}/stat"));
-            stat.unwrap().contains(") Z ")
-        };
-        while !gone() {
-            assert!(Instant::now() < end);
-            sleep(Duration::from_millis(5));
-        }
-    });
+    // Its last output is still in the pipe.
+    let mut relay = Relay::start(&queued(&[], "os.write(1, b\"done\")"));
+    relay.unseen();
     assert_eq!(relay.message(), Some(answer("done")));
     relay.ends(0);
+    let fails = "os.write(1, b\"partial\")\nos._exit(3)";
+    let mut relay = Relay::start(&queued(&[], fails));
+    relay.unseen();
+    assert!(relay.drops(3).contains("partial"));
 
     // The program has closed its connection before the reply came.
     let mut relay = Relay::start(&ending("open", "stay", 60.));
@@ -334,22 +348,21 @@ os.write(1, b"done")
     assert_eq!(relay.message(), Some(wire::Message::BrokenExchange));
 }
 
-/// Holds a connection and hands it to a process that outlives the program. That
-/// one goes on when the program is gone.
-fn outlived(first: &str, then: &str, last: &str) -> String {
+/// Ends with these requests in the queue, so the relay reads them only after the
+/// end. The first connection stays empty and is in their way until then.
+fn queued(requests: &[&str], last: &str) -> String {
+    let sends: String = (requests.iter().enumerate())
+        .map(|(n, request)| format!("peer{n} = send({request})\n"))
+        .collect();
+    let last = format!("idle = send(b'')\n{sends}{READY}{last}");
+    ending("none", "done", 60.).replace("os.write(1, b\"done\")", &last)
+}
+
+/// Ends while a process that it left behind still does this.
+fn outlived(first: &str, then: &str) -> String {
     ending("none", "done", 60.).replace(
         "os.write(1, b\"done\")",
-        &format!(
-            r#"program = os.getpid()
-peer = send({first})
-if os.fork() == 0:
-    while os.getppid() == program:
-        time.sleep(0.005)
-    peer.sendall({then})
-    peer.recv(1)
-    os._exit(0)
-{last}"#
-        ),
+        &format!("{first}\nif os.fork() == 0:\n    {then}\nos.write(1, b\"done\")"),
     )
 }
 
@@ -359,15 +372,20 @@ fn installed_leftovers_are_checked_for_markers() {
     let plan = plan("gpt-5");
     let marker = Fixture::load().case("zero", "oracle")["canary"].clone();
     let marker = marker.as_str().unwrap();
-    let run = |program: &str, code: u64, calls: u64| {
+    let run = |program: &str, code: u64, calls: u64, late: bool| {
         let scratch = Scratch::new();
         let path = scratch.0.join("program");
         // It ends only after its request has arrived. Otherwise nobody sends it.
         let go = scratch.0.join("go");
-        let program = program.replace("wait(\"go\")", &format!("wait({go:?})"));
+        let program = match late {
+            true => program.to_owned(),
+            false => program.replace("wait(\"go\")", &format!("wait({go:?})")),
+        };
         executable(&path, program.as_bytes());
         let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
-        let relay = local_relay(&agent, &path).replace("\ngrace = 1 ", "\ngrace = 60 ");
+        let relay = local_relay(&agent, &path);
+        assert!(relay.contains("\ngrace = 1 "));
+        let relay = relay.replace("\ngrace = 1 ", "\ngrace = 60 ");
         let gone = Arc::new(AtomicBool::new(false));
         let left = gone.clone();
         let fake = Fake::new(move |inside, task| {
@@ -378,6 +396,9 @@ fn installed_leftovers_are_checked_for_markers() {
             // Waiting would close it, like a coordinator that goes away.
             let mut input = child.stdin.take().unwrap();
             writeln!(input, "{task}").unwrap();
+            if late {
+                unseen(Pid::from_child(&child), &inside.project);
+            }
             assert_eq!(child.wait().unwrap().code(), Some(code as i32));
             left.store(true, Ordering::Relaxed);
         });
@@ -434,7 +455,7 @@ fn installed_leftovers_are_checked_for_markers() {
             };
             // Too much output is a failure of the program.
             let code = if extra > wire::MAX_FRAME { 1 } else { 3 };
-            run(&program, code, u64::from(state == "open"))
+            run(&program, code, u64::from(state == "open"), false)
         };
         assert_eq!(run(marker), found, "{state}, {fill}, {extra}");
         assert_eq!(
@@ -450,7 +471,7 @@ fn installed_leftovers_are_checked_for_markers() {
         let head = "head.replace(b'Length: ', b'Length: 1900')";
         let sent = format!("{head} + b'x' * {before} + {}", bytes(text));
         let program = ending("body", "done", 0.);
-        run(&program.replace("head + body[:50]", &sent), 0, 0)
+        run(&program.replace("head + body[:50]", &sent), 0, 0, false)
     };
     assert_eq!(half(0, marker), found);
     assert_eq!(half(0, &marker.replace("mfb", r"\u006dfb")), found);
@@ -459,22 +480,22 @@ fn installed_leftovers_are_checked_for_markers() {
     assert_eq!(half(limit, marker), found);
     assert_eq!(half(limit + 1, marker), good);
 
-    // A request that is complete only after the end is not sent.
+    // A request that the relay reads only after the end is not sent.
     let late = |text: &str, last: &str, code: u64| {
-        let rest = format!("body[50:].replace(b'text', {})", bytes(text));
-        run(&outlived("head + body[:50]", &rest, last), code, 0)
+        let program = queued(&["head + body"], last);
+        let content = format!("content={}.decode()", bytes(text));
+        run(
+            &program.replace("content=\"text\"", &content),
+            code,
+            0,
+            true,
+        )
     };
     let (done, exit) = ("os.write(1, b'done')", "os._exit(3)");
-    assert_eq!(late("text", done, 0), good);
-    assert_eq!(late("text", exit, 3).0, End::Exited);
-    // The length has to stay the same, so take the place of some other text.
-    let hidden = |last: &str, code: u64| {
-        let first = "head.replace(b'Length: ', b'Length: 1') + body[:50]";
-        let rest = format!("{} + b' ' * 5000", bytes(marker));
-        run(&outlived(first, &rest, last), code, 0)
-    };
-    assert_eq!(hidden(done, 0), found);
-    assert_eq!(hidden(exit, 3), found);
+    assert_eq!(late("private text", done, 0), good);
+    assert_eq!(late("private text", exit, 3).0, End::Exited);
+    assert_eq!(late(marker, done, 0), found);
+    assert_eq!(late(marker, exit, 3), found);
 }
 
 #[test]
@@ -490,32 +511,36 @@ fn installed_relay_sends_no_request_after_the_end() {
             other => panic!("{other:?}"),
         }
     };
-    for (first, then, rest) in [
-        ("head + body[:50]", "body[50:]", &*whole),
+    for (request, rest) in [
+        ("head + body", &*whole),
         // Nothing is wrong with the program, so none of this may cost anything.
-        (
-            "head[:-4]",
-            "b'\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n'",
-            "",
-        ),
-        ("head[:-4]", "b'0000000\\r\\n\\r\\n'", ""),
-        ("b''", "b'nonsense\\r\\n\\r\\n'", ""),
+        ("head.replace(b'Host', b'Transfer-Encoding') + body", ""),
+        ("head.replace(b'Length: ', b'Length: 9999999')", ""),
+        ("b'nonsense\\r\\n\\r\\n'", ""),
     ] {
-        let mut relay = Relay::patient(&outlived(first, then, done));
-        assert_eq!(relay.message(), Some(left("done", rest)), "{first}");
+        let mut relay = Relay::patient(&queued(&[request], done));
+        relay.unseen();
+        assert_eq!(relay.message(), Some(left("done", rest)), "{request}");
         relay.ends(0);
-        let relay = Relay::patient(&outlived(first, then, "os._exit(3)"));
+        let mut relay = Relay::patient(&queued(&[request], "os._exit(3)"));
+        relay.unseen();
         let line = relay.drops(3);
-        assert_eq!(line.is_empty(), rest.is_empty(), "{first}");
-        assert!(line.contains(&rest.replace('"', "\\\"")), "{first}");
+        assert_eq!(line.is_empty(), rest.is_empty(), "{request}");
+        assert!(line.contains(&rest.replace('"', "\\\"")), "{request}");
     }
-
-    // One behind the other. None of them gets a reply.
-    let program = ending("body", "done", 0.);
-    let program = program.replace(done, &format!("send(head + body)\n{done}"));
+    // More than one. None of them gets a reply.
+    let program = queued(&["head + body[:50]", "head + body"], done);
     let mut relay = Relay::patient(&program);
+    relay.unseen();
     let both = format!("{}{whole}", &whole[..50]);
     assert_eq!(relay.message(), Some(left("done", &both)));
+    relay.ends(0);
+
+    // A process that it left behind still has the connection.
+    let leaves = format!("if os.fork() == 0:\n    time.sleep(20)\n    os._exit(0)\n{done}");
+    let mut relay = Relay::patient(&queued(&["head + body"], &leaves));
+    relay.unseen();
+    assert_eq!(relay.message(), Some(left("done", &whole)));
     relay.ends(0);
 
     // Behind an open call nobody would read it, so waiting is no use.
@@ -530,13 +555,20 @@ fn installed_relay_sends_no_request_after_the_end() {
 
     // A program that prints too much has lost, although it goes on.
     let text = wire::MAX_FRAME + (1 << 16) + 1;
-    let print = format!("wait(\"go\")\nprint(\"x\" * {text}, end=\"\", flush=True)");
-    let program = ending("body", "done", 0.2).replace(
-        done,
-        &format!("{print}\ntime.sleep(0.1)\npeer.sendall(body[50:])\npeer.recv(1)"),
-    );
-    let line = Relay::patient(&program).drops(1);
-    assert!(line.contains(&whole[50..].replace('"', "\\\"")));
+    let print = format!("print(\"x\" * {text}, end=\"\", flush=True)\ntime.sleep(60)");
+    let relay = Relay::patient(&queued(&["head + body"], &print));
+    relay.mark("go");
+    assert!(relay.drops(1).contains(&whole.replace('"', "\\\"")));
+
+    // It has closed its connection before the relay could pass the request on.
+    let goes_on = "peer0.close()\nidle.close()\nopen(\"closed\", \"w\").close()\nwait(\"never\")";
+    let mut relay = Relay::start(&queued(&["head + body"], goes_on));
+    relay.wait_for("ready");
+    relay.paused(|relay| {
+        relay.mark("go");
+        relay.wait_for("closed");
+    });
+    assert_eq!(relay.message(), Some(wire::Message::BrokenExchange));
 }
 
 #[test]
@@ -576,15 +608,26 @@ fn installed_leftovers_never_cost_the_answer() {
         assert_eq!(some, answer < wire::MAX_REQUEST);
         relay.ends(0);
     }
-    // Enough is enough. The rest of this request never comes.
-    let first = "head.replace(b'Length: ', b'Length: 1900') + body[:50]";
-    let program = outlived(first, "b'x' * 1_200_000", "os.write(1, b'done')");
-    let mut relay = Relay::patient(&program);
-    let Some(wire::Message::Answer(text, left)) = relay.message() else {
-        panic!("no answer")
-    };
-    assert_eq!((&*text, left.len()), ("done", most - 9));
-    relay.ends(0);
+    // Nobody waits for a process that the program has left behind. The relay
+    // has a minute here, and this test does not.
+    for (first, then, rest) in [
+        ("peer = send(b'')", "time.sleep(20)", 0),
+        ("peer = send(head[:-20])", "time.sleep(20)", 0),
+        ("peer = send(head + body[:50])", "time.sleep(20)", 50),
+        // Several of them never stop to connect, until nobody is there.
+        (
+            "peers = []",
+            "[os.fork() for _ in range(4)]\n    while True: peers.append(send(b''))",
+            0,
+        ),
+    ] {
+        let mut relay = Relay::patient(&outlived(first, then));
+        let Some(wire::Message::Answer(text, left)) = relay.message() else {
+            panic!("{then}")
+        };
+        assert_eq!((&*text, left.len()), ("done", rest), "{first}, {then}");
+        relay.ends(0);
+    }
 }
 
 #[test]
@@ -690,12 +733,18 @@ fn installed_relay_waits_for_an_idle_connection() {
     assert_eq!(relay.message(), Some(answer("done")));
     relay.ends(0);
 
-    // The program can end and leave this connection to another process.
-    let mut relay = Relay::start(&program().replace(
+    // The program can end and leave this connection to another process. That is
+    // no longer in the way of the request behind it.
+    let mut relay = Relay::patient(&program().replace(
         "wait(\"go\")",
         "peer.close()\n        if os.fork() == 0:\n            time.sleep(5)\n            os._exit(0)",
     ));
-    assert_eq!(relay.message(), Some(answer("done")));
+    let Some(wire::Message::Answer(text, left)) = relay.message() else {
+        panic!("no answer")
+    };
+    assert_eq!(text, "done");
+    let left: Value = serde_json::from_str(&left).unwrap();
+    assert_eq!(left["messages"][0]["content"], "text");
     relay.ends(0);
 }
 

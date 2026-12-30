@@ -12,7 +12,7 @@ OpenCode runs once per trial as `opencode run --standalone --format json --title
 
 | Setting | Here | Ordinary start | Can it change a result? |
 | --- | --- | --- | --- |
-| Instructions | `AGENTS.md` of the project, otherwise its `CLAUDE.md`. Also those in subfolders and in the home folder | The same files | No. The first requests were identical |
+| Instructions | `AGENTS.md` of the project, otherwise its `CLAUDE.md`. Also those in subfolders and in the home folder | The same files | No. The first requests were identical, except that a linked `AGENTS.md` is named by its target |
 | Project settings, agents, commands, plugins, skills | Off, and refused in an arm | [Loaded](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/config.mdx) | Yes, so nothing is left out silently |
 | Compaction | Off | [On](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/compaction.mdx) | **Yes, in long tasks.** Where a session would be summarized and go on, a trial fails at the limit of the model or of a request ([#102](https://github.com/IvanDuran02/ModernFlowBench/issues/102)) |
 | Tools | `read`, `glob`, `grep`, `shell` and `edit` with `write`, or `patch` for GPT-5 | [Also](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/tools.mdx) web, questions, subagents, skills and MCP | Yes. The sandbox has no network and nobody can answer |
@@ -34,6 +34,8 @@ The answer is the text of the last step, after all work in the background. OpenC
 | --- | --- |
 | Calls `bash` | Runs it as `shell` and says so. The history keeps `bash` |
 | Calls another unknown tool, or sends arguments that are no JSON | Reports the mistake to the model, which can go on |
+| Calls a tool with a name over 64 characters, or without a name | Repeats a long name, which the coordinator refuses (`refused`). Without a name it exits with 1 (`exited`) |
+| Stops with `tool_calls`, but calls nothing | Exits with 0. Its last step did not end normally, so the trial is `interrupted` |
 | Replies with nothing, stops at the token limit or gives an unknown reason for stopping | Asks again. After three replies without an answer or without an end it exits with 1 |
 | Starts a command that takes longer than its limit | Moves it to the background, waits for it before it exits and tells the model the result |
 | Leaves a process behind | Does not wait for it, even if the process holds the output open |
@@ -56,4 +58,4 @@ The ordinary tests use a stand-in that prints the events of OpenCode. The lab ne
 cargo test --locked --release -p modernflowbench --lib -- --ignored --test-threads=4 harness::opencode::lab
 ```
 
-Set `BENCH_TEST_OPENCODE` if the program is not `/usr/bin/opencode`. The lab edits with both kinds of tools, runs a failing command and answers. It also covers unknown tools, processes left behind, an idle connection, a deadline, a cancellation, three signals during an open call, replies that OpenCode cannot use, and an end while the call for a title is open, late or only half sent.
+Set `BENCH_TEST_OPENCODE` if the program is not `/usr/bin/opencode`. The lab edits with both kinds of tools, runs a failing command and answers. It also covers unknown tools, processes left behind, idle connections, also after the end, a deadline, a cancellation, three signals during an open call, replies that OpenCode cannot use, and an end while the call for a title is open, late or only half sent.

@@ -7,6 +7,7 @@ import sys
 # that it could not start.
 sys.excepthook = lambda *_: os._exit(127)
 
+import io
 import json
 import select
 import socket
@@ -28,6 +29,7 @@ most = settings["max_request"] // 2  # Bytes of what else a last line may carry.
 output = threading.Lock()  # Held for each line, and for good after the last one.
 settled = threading.Event()  # No request waits for its reply.
 settled.set()
+closing = os.pipe()  # Readable as soon as the relay is about to end.
 printed = bytearray()  # The latest output, for a program that fails.
 
 
@@ -70,10 +72,11 @@ def ended(seconds=0):
 
 def unsent():
     """The beginning of the requests that will never be passed on."""
-    # A program that is gone sends nothing more, so its last bytes arrive soon.
+    os.write(closing[1], b".")
+    # From here on this takes only as long as reading what is there.
     end = time.monotonic() + grace
     while server.busy() and len(server.kept) < most and time.monotonic() < end:
-        time.sleep(0.005)
+        time.sleep(0.001)
     return bytes(server.kept[:most])
 
 
@@ -128,7 +131,25 @@ def events(reply, number):
     yield encode(dict(common, choices=[last]))
 
 
+class Incoming(io.RawIOBase):
+    """What the program sends. At the end only what is there already."""
+    def __init__(self, connection):
+        self.connection = connection
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        # A process that the program left behind could keep this open for ever.
+        ready = select.select([self.connection, closing[0]], [], [])[0]
+        return self.connection.recv_into(buffer) if self.connection in ready else 0
+
+
 class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.rfile = io.BufferedReader(Incoming(self.connection))
+
     def log_message(self, *args):
         pass
 
@@ -163,9 +184,10 @@ class Handler(BaseHTTPRequestHandler):
         request = line(infer=dict(id=number, input=kept[start:].decode()))
         self.check(len(request))
         with output:
-            # Nobody waits for the reply, so it must not cost anything.
-            if ended():
-                return
+            # A call must not cost anything if nobody waits for the reply. A
+            # program closes its connections just before it is gone.
+            if ended() or closed(self.connection):
+                raise ConnectionError("nobody waits for the reply")
             kept.clear()
             settled.clear()
             write(request)

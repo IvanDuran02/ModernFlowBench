@@ -265,6 +265,34 @@ fn opencode_leaves_background_work_behind() {
 
 #[test]
 #[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_answers_although_a_process_stays_connected() {
+    // It connects during the last call and never sends anything. OpenCode ends
+    // a process together with its shell, unless that is on its own.
+    let hold = IDLE
+        .replace("python3", "setsid python3")
+        .replace("for line", "time.sleep(1)\nfor line")
+        .replace("sleep(2)' &", "sleep(50)' >/dev/null 2>&1 &");
+    let mut replied = Instant::now();
+    let plan = plan("deepseek-v4-flash", 60);
+    let (trial, seen) = run(&plan, &NEVER, &mut |n| {
+        if n == 0 {
+            return shell(&hold);
+        }
+        sleep(Duration::from_secs(3));
+        replied = Instant::now();
+        says("done")
+    });
+    let after = replied.elapsed();
+    let report = trial.report();
+    // The relay's own second would already be too long.
+    assert!(after < Duration::from_secs(1), "{after:?}");
+    assert_eq!(report.end, End::Collected, "{report:?}");
+    assert_eq!(report.answer.as_deref(), Some("done"));
+    assert_eq!(seen.len(), 2);
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
 fn opencode_ends_during_an_open_call() {
     let plan = plan("deepseek-v4-flash", 60);
     for (signal, code) in [("KILL", 137), ("TERM", 143), ("INT", 130)] {

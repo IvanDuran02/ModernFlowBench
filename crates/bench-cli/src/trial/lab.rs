@@ -635,6 +635,84 @@ fn installed_program_ends_like_a_script_during_a_call() {
     });
 }
 
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_provider_limit_ends_an_installed_program_like_a_script() {
+    use tests::installed::{ending, executable, pinned};
+    use tests::subscriptions::{limited, next, quota, signed_in};
+
+    let waiting = "Subscription allowance used up";
+    let large = r#"content="x" * (2 << 20)"#;
+    // The program ends before the refusal, or waits longer than that. After an
+    // error the relay waits until it is stopped.
+    let check = |(state, end, patience), content, (expected, code), detail: &str| {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("program");
+        let program = ending(state, end, patience).replace(r#"content="text""#, content);
+        executable(&path, program.as_bytes());
+        let plan = pinned(&path);
+        let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+        let (dir, stamp) = (scratch.0.join("run"), setup().stamp);
+        let runner = Runner::create_installed(&dir, &plan, stamp, agent, quota(&plan)).unwrap();
+        let (mut runner, _ledger, broker, _) = signed_in(runner);
+        let trial = next(&mut runner, &broker, |_| {
+            sleep(Duration::from_millis(600));
+            limited()
+        })
+        .unwrap();
+        let report = trial.report();
+        let case = format!("{state}, {end}, {patience}: {report:?}");
+        // The coordinator can stop it before it is gone.
+        let status = report.exit_code.filter(|code| *code != 0);
+        assert_eq!((report.end, status), (expected, code), "{case}");
+        let found = report.detail.as_deref().unwrap_or_default();
+        assert!(found.contains(detail), "{case}");
+        let repeat = detail == waiting;
+        let asked = state == "open" && content != large;
+        assert_eq!(broker.calls(), Ok(u64::from(asked)), "{case}");
+        let limit = trial.provider().unwrap().provider_limit;
+        assert_eq!(limit.is_some(), repeat, "{case}");
+        let turn = runner.turn().unwrap().unwrap();
+        assert_eq!(turn.cell, usize::from(!repeat), "{case}");
+        assert_eq!(turn.retry_of.is_some(), repeat, "{case}");
+    };
+    let text = r#"content="text""#;
+    let (broken, too_large) = (harness::broken_exchange().1, harness::too_large().1);
+    let check = &check;
+    std::thread::scope(|scope| {
+        for (program, content, end, detail) in [
+            (
+                ("open", "done", 60.),
+                text,
+                (End::Interrupted, None),
+                waiting,
+            ),
+            (("open", "done", 0.3), text, (End::Collected, None), ""),
+            (("open", "exit", 0.3), text, (End::Exited, Some(3)), ""),
+            (
+                ("open", "kill", 0.3),
+                text,
+                (End::Interrupted, Some(137)),
+                "signal",
+            ),
+            (
+                ("open", "done", 60.),
+                large,
+                (End::Refused, None),
+                &*too_large,
+            ),
+            (
+                ("body", "stay", 0.3),
+                text,
+                (End::Interrupted, None),
+                &*broken,
+            ),
+        ] {
+            scope.spawn(move || check(program, content, end, detail));
+        }
+    });
+}
+
 /// Give a worker its task, wait for its answer, and return its folder.
 fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
     let (db, cancel) = (rusqlite::Connection::open_in_memory().unwrap(), never());

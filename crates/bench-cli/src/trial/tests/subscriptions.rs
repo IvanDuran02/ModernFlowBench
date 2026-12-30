@@ -1,4 +1,5 @@
 //! A real, private broker and run journal with a thread in place of a sandbox.
+mod installed;
 mod limits;
 use super::*;
 use broker::{Error as Limit, Refusal as Declined, Subscription};
@@ -6,6 +7,12 @@ use modernflowbench_core::suite::{CallOutcome, Measure, Missing, ProviderCall, P
 
 pub(in crate::trial) fn principal() -> Id {
     Id::of(b"reviewer")
+}
+fn canary() -> String {
+    Fixture::load().case("zero", "oracle")["canary"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 pub(in crate::trial) fn login(plan: Subscription, window: &[u8]) -> Session {
     Session {
@@ -20,9 +27,16 @@ fn start<'p>(fake: &Fake, plan: &'p Locked) -> (Runner<'p>, Scratch, Broker, Sub
     // A worker blocked on inference normally has to be stopped. Only a
     // worker that ends on its own supplies an exit status to the sandbox.
     *fake.0.exit.lock().unwrap() = (None, Some(0));
+    signed_in(fake.create_with(plan, WORKER, quota(plan)).unwrap())
+}
+pub(in crate::trial) fn quota(plan: &Locked) -> Limits {
     let mut limits = setup().limits;
     limits.inference = Some(Quota::calls(plan.subscription().unwrap().calls_per_attempt));
-    let runner = fake.create_with(plan, WORKER, limits).unwrap();
+    limits
+}
+pub(in crate::trial) fn signed_in(
+    runner: Runner<'_>,
+) -> (Runner<'_>, Scratch, Broker, Subscription) {
     let terms = runner.subscription(principal()).unwrap();
     let dir = Scratch::new();
     let broker = Broker::create(&dir.0, Id::of(b"runner")).unwrap();

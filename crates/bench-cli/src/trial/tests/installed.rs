@@ -12,6 +12,17 @@ pub(in crate::trial) fn plan(model: &str) -> Locked {
     lock_plan(r)
 }
 
+/// A subscription plan for just this program.
+pub(in crate::trial) fn pinned(program: &Path) -> Locked {
+    let mut r = fixture::subscription_request();
+    r.expected.model_id = Some("gpt-5".to_owned().try_into().unwrap());
+    let agent = Installed::inspect(program, &r.expected, None).unwrap();
+    let subscription = r.config.subscription.as_mut().unwrap();
+    subscription.settings_digest = agent.settings_digest().clone();
+    subscription.harness_build_digest = agent.build_digest().clone();
+    lock_plan(r)
+}
+
 pub(in crate::trial) fn executable(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -384,7 +395,12 @@ os.write(1, b"done")
     assert_eq!(message["answer"], "done");
 }
 
-fn start<'p>(fake: &Fake, plan: &'p Locked, agent: Installed, limits: Limits) -> Runner<'p> {
+pub(super) fn start<'p>(
+    fake: &Fake,
+    plan: &'p Locked,
+    agent: Installed,
+    limits: Limits,
+) -> Runner<'p> {
     Runner::create_worker(
         Box::new(fake.clone()),
         &fake.dir(),

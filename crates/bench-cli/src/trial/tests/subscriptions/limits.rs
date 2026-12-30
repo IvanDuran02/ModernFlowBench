@@ -1,13 +1,6 @@
 //! What ended the attempt when a provider limit races another event?
 use super::*;
 
-fn canary() -> String {
-    Fixture::load().case("zero", "oracle")["canary"]
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
-
 #[test]
 fn a_late_coordinator_cannot_extend_a_short_provider_wait() {
     let mut request = fixture::subscription_request();
@@ -588,7 +581,6 @@ fn queued_messages(stop: Stop) {
         LateExtra,
         Memory,
         LongAnswer,
-        CutOff,
         Shut(Shutdown),
         ShutAnswer,
         ShutEnded,
@@ -617,7 +609,6 @@ fn queued_messages(stop: Stop) {
         (LateExtra, Interrupted, "uncertain"),
         (Memory, End::OutOfMemory, "uncertain"),
         (LongAnswer, Collected, "requirement"),
-        (CutOff, Interrupted, "uncertain"),
         // Even a reply could not have led to an answer.
         (Shut(Shutdown::Both), Protocol, "abandoned"),
         (Shut(Shutdown::Write), Protocol, "abandoned"),
@@ -668,7 +659,7 @@ fn queued_messages(stop: Stop) {
                     }
                     worker.stream.shutdown(Shutdown::Both).unwrap();
                 }
-                LongAnswer | CutOff => {
+                LongAnswer => {
                     let line = |body: Value| {
                         let mut line = body.to_string().into_bytes();
                         line.resize(wire::MAX_FRAME - 1, b' ');
@@ -682,9 +673,6 @@ fn queued_messages(stop: Stop) {
                     };
                     let mut lines = lines.lock().unwrap();
                     lines.extend(ask(2));
-                    if sent == CutOff {
-                        lines.extend(ask(3));
-                    }
                     lines.extend(line(json!({"version":2,"session":session,"answer":"done"})));
                 }
                 Marker => worker.write(&canary().as_bytes()[..4]),
@@ -724,7 +712,7 @@ fn queued_messages(stop: Stop) {
             LateAnswer | LateBad | LateExtra => stopped.at = start + 1000 * seconds as i64,
             ThenExit => stopped.exit_code = Some(0),
             Memory => stopped.oom_kills = Some(1),
-            LongAnswer | CutOff => {
+            LongAnswer => {
                 let long = long.lock().unwrap();
                 (stopped.unread, stopped.more) = sandbox::unread(&long[..]);
             }
@@ -823,7 +811,7 @@ fn a_slow_writer_cannot_delay_the_stop_after_shutting_its_connection() {
 fn queued_lines_keep_the_frame_bound_and_request_order() {
     let plan = fixture::subscription_plan();
     let session = "c".repeat(32);
-    let read = |bytes: &[u8]| queued(&plan, &session, 2, 3, bytes);
+    let read = |bytes: &[u8]| queued(None, &plan, &session, (2, 3), bytes);
     let answer = json!({"version":2,"session":session,"answer":"done"});
     let request = |id| json!({"version":2,"session":session,"infer":{"id":id,"input":"question"}});
     let done = Some(Ok("done".to_string()));

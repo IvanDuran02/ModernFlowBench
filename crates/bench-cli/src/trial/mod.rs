@@ -35,6 +35,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, DirBuilder, File},
     io::{self, Read, Write},
+    ops::ControlFlow,
     os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -377,22 +378,25 @@ impl<'p> Runner<'p> {
     }
 
     fn at(&self, (cell, retry_of): (usize, Option<Namespace>), attempt: Namespace) -> Option<Turn> {
-        let plan = self.plan.draft().digest();
-        let worker = &self.run.setup().worker_digest;
         Some(Turn {
             cell,
             place: self.plan.schedule().get(cell)?.clone(),
             retry_of,
             attempt,
             run: self.run.digest().to_owned(),
-            plan: Id::bind(("plan", plan)),
-            data: match &self.program {
-                Some(program) => {
-                    Id::bind(("trial-data-2", plan, worker, program.settings_digest()))
-                }
-                None => Id::bind(("trial-data-1", plan, worker)),
-            },
+            plan: Id::bind(("plan", self.plan.draft().digest())),
+            data: self.data(),
         })
+    }
+    /// What leaves the computer: everything in the plan, and the program that
+    /// reads it. The settings of an installed one decide what it sends.
+    fn data(&self) -> Id {
+        let plan = self.plan.draft().digest();
+        let worker = &self.run.setup().worker_digest;
+        match &self.program {
+            Some(program) => Id::bind(("trial-data-2", plan, worker, program.settings_digest())),
+            None => Id::bind(("trial-data-1", plan, worker)),
+        }
     }
     /// Everything that a worker gets to see of the plan.
     fn visible(&self, place: &Cell) -> Result<(&'p str, &'p modernflowbench_core::suite::Start)> {
@@ -706,8 +710,13 @@ impl<'p> Runner<'p> {
             received.extend(sandbox::unread(room.stream()).0);
         }
         let settled = |bytes: &[u8]| {
-            let (number, cap) = pending?;
-            queued(self.plan, &turn.attempt, number, cap, bytes)
+            queued(
+                self.program.as_ref(),
+                self.plan,
+                &turn.attempt,
+                pending?,
+                bytes,
+            )
         };
         // A worker can close the conversation and go on. If its answer is
         // here already, nobody has to wait and see.
@@ -1027,15 +1036,16 @@ fn overfull() -> Ended<String> {
     Err((End::Interrupted, detail.into()))
 }
 
-/// Apply the same protocol checks to live and queued messages.
+/// Apply the same protocol checks to live and queued messages. Continue with
+/// the input of a request, or break with the answer.
 fn decode(
-    version: u8,
+    program: Option<&Installed>,
     plan: &Locked,
     session: &str,
     number: u64,
     line: &[u8],
-) -> Ended<wire::Message> {
-    let message = wire::message(version, session, line);
+) -> Ended<ControlFlow<String, String>> {
+    let message = wire::message(harness::version(program), session, line);
     // A marker in the answer is checked at grading, alongside the files.
     let request = match &message {
         Some(wire::Message::Infer { input, .. }) => input.as_bytes(),
@@ -1046,39 +1056,40 @@ fn decode(
         return Err(marked("request"));
     }
     let wrong = || (End::Protocol, format!("message {number}"));
-    let message = message.ok_or_else(wrong)?;
-    if let wire::Message::Infer { id, .. } = message
-        && id != number
-    {
-        return Err(wrong());
+    match message.ok_or_else(wrong)? {
+        wire::Message::Answer(answer) => Ok(ControlFlow::Break(answer)),
+        wire::Message::TooLarge => Err(harness::too_large()),
+        wire::Message::BrokenExchange => Err(harness::broken_exchange()),
+        wire::Message::Infer { id, .. } if id != number => Err(wrong()),
+        wire::Message::Infer { input, .. } => Ok(ControlFlow::Continue(input)),
     }
-    Ok(message)
 }
 
 /// After stopping the sandbox, keep the first conclusive message if
 /// there is one. No more requests may be dispatched.
 fn queued(
+    program: Option<&Installed>,
     plan: &Locked,
     session: &str,
-    pending: u64,
-    cap: u64,
+    (pending, cap): (u64, u64),
     bytes: &[u8],
 ) -> Option<Ended<String>> {
     for (number, frame) in (pending + 1..).zip(bytes.split_inclusive(|&b| b == b'\n')) {
         let line = frame.strip_suffix(b"\n");
         // An unfinished line must still have room for its line feed.
-        if line.unwrap_or(frame).len() >= wire::MAX_FRAME {
-            return Some(Err((End::Protocol, "a line is too long".into())));
+        if let Some(reason) = harness::oversized(program, line.unwrap_or(frame).len() + 1) {
+            return Some(Err(reason));
         }
-        match decode(wire::SCRIPT, plan, session, number, line?) {
+        match decode(program, plan, session, number, line?) {
             Err(reason) => return Some(Err(reason)),
-            Ok(wire::Message::Answer(answer)) => return Some(Ok(answer)),
-            Ok(wire::Message::Infer { .. }) if number > cap => {
+            Ok(ControlFlow::Break(answer)) => return Some(Ok(answer)),
+            Ok(ControlFlow::Continue(_)) if number > cap => {
                 return Some(Err((End::Refused, "too many requests".into())));
             }
-            Ok(wire::Message::Infer { .. }) => (),
-            Ok(wire::Message::TooLarge | wire::Message::BrokenExchange) => {
-                unreachable!("not in version 2")
+            Ok(ControlFlow::Continue(input)) => {
+                if let Err(reason) = harness::approved(program, plan, input) {
+                    return Some(Err(reason));
+                }
             }
         }
     }
@@ -1124,11 +1135,9 @@ impl Talk<'_> {
         for number in 1.. {
             let line = self.receive(inference.as_deref())?;
             let received_at = self.recorder.as_ref().map(|_| boot_ms());
-            let input = match decode(version, self.plan, self.session, number, &line)? {
-                wire::Message::TooLarge => return Err(harness::too_large()),
-                wire::Message::BrokenExchange => return Err(harness::broken_exchange()),
-                wire::Message::Answer(answer) => return Ok(answer),
-                wire::Message::Infer { input, .. } => input,
+            let input = match decode(self.program, self.plan, self.session, number, &line)? {
+                ControlFlow::Break(answer) => return Ok(answer),
+                ControlFlow::Continue(input) => input,
             };
             if let (Some(recorder), Some(received_at)) = (&mut self.recorder, received_at) {
                 recorder.request(received_at);
@@ -1140,10 +1149,7 @@ impl Talk<'_> {
             if number > cap {
                 return Err((End::Refused, "too many requests".into()));
             }
-            let input = match self.program {
-                Some(agent) => agent.request(self.plan, &input)?,
-                None => input,
-            };
+            let input = harness::approved(self.program, self.plan, input)?;
             self.pending = Some((number, cap));
             let text = self.infer(inference, number, &input)?;
             let output = wire::output(version, self.session, number, &text);
@@ -1241,12 +1247,8 @@ impl Talk<'_> {
             self.check(inference)?;
             let end = end.map(|end| end + searched);
             let size = end.unwrap_or(self.received.len()) + 1;
-            if self.program.is_some() {
-                if size > wire::MAX_REQUEST {
-                    return Err(harness::too_large());
-                }
-            } else if size > wire::MAX_FRAME {
-                return Err((End::Protocol, "a line is too long".into()));
+            if let Some(reason) = harness::oversized(self.program, size) {
+                return Err(reason);
             }
             if let Some(end) = end {
                 let rest = self.received.split_off(end + 1);

@@ -47,7 +47,7 @@ impl Runner<'_> {
         Ok(Subscription {
             principal,
             plan: Id::bind(("plan", digest)),
-            data: Id::bind(("trial-data-1", digest, &self.run.setup().worker_digest)),
+            data: self.data(),
             purpose: Purpose::Pilot,
             route: Route {
                 provider: pin(&settings.provider_digest),

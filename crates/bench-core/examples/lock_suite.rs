@@ -3,9 +3,9 @@
 //! results on its own.
 use modernflowbench_core::suite::{
     CallOutcome, CellRecord, Driver, End, Grader, Locked, Measure, Missing, Objects, Observation,
-    ObservedControls, Profile, Proof, ProviderCall, ProviderLimit, ProviderReport, Query, Report,
-    Request, Result, Run, Stamp, Tree,
-    fixture::{Fixture, Parcel, request, setup, subscription_request, subscription_run},
+    ObservedControls, Profile, Proof, ProviderCall, ProviderLimit, ProviderReport, Query, Quota,
+    Report, Request, Result, Run, Stamp, Tree,
+    fixture::{Fixture, Parcel, request, setup, subscription_request},
     prepared::LIMITS,
     verification::{Probe, RustTests, Verification},
 };
@@ -33,7 +33,9 @@ fn cell(row: &CellRecord) -> Value {
 }
 
 fn subscribed(plan: &Locked) -> Result<Value> {
-    let run = subscription_run(plan)?;
+    let mut settings = setup();
+    settings.limits.inference = Some(Quota::calls(3));
+    let run = Run::new(plan, settings)?;
     let mut trials = Vec::new();
     let stamp = Stamp {
         namespace: "c".repeat(32).try_into()?,

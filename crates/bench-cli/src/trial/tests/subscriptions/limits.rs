@@ -1,0 +1,847 @@
+//! What ended the attempt when a provider limit races another event?
+use super::*;
+
+#[test]
+fn a_late_coordinator_cannot_extend_a_short_provider_wait() {
+    let mut request = fixture::subscription_request();
+    request.config.timeout_seconds = 2;
+    let plan = lock_plan(request);
+    let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+    let (mut runner, _dir, broker, _) = start(&fake, &plan);
+    let turn = runner.turn().unwrap().unwrap();
+    let trial = runner
+        .run_subscription(
+            turn,
+            &broker,
+            principal(),
+            &mut |_| pause(),
+            &never(),
+            |_| {
+                // Skip the one-second retry time and the attempt deadline.
+                sleep(Duration::from_millis(2200));
+            },
+        )
+        .unwrap();
+    assert_eq!(trial.report().end, End::Interrupted);
+    assert_eq!(
+        trial.report().detail.as_deref(),
+        Some("nobody listened for a while")
+    );
+    assert!(trial.report().paused_ms.unwrap() >= 2000);
+    let provider = trial.provider().unwrap();
+    assert_eq!(provider.provider_limit, None);
+    let wait = *provider.allowance_wait_ms.value().unwrap();
+    assert!((1..=1000).contains(&wait));
+    let receipt = runner.receipts().unwrap().remove(0);
+    let activity = runner.activity(&receipt).unwrap().unwrap();
+    let spans = &activity.observed().get().unwrap().provider_limit;
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0][1] - spans[0][0], wait);
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+    assert_eq!(broker.calls(), Ok(1));
+    check_grade(runner, &fake, &plan, "uncertain");
+}
+
+#[test]
+fn a_worker_exit_during_a_wait_precedes_the_window_stop() {
+    let plan = fixture::subscription_plan();
+    let (go, waiting) = mpsc::channel();
+    let waiting = Mutex::new(waiting);
+    let (done, exited) = mpsc::channel();
+    let fake = Fake::new(move |worker, _| {
+        worker.send("infer", &json!({"id":1,"input":"question"}));
+        waiting
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        worker.stream.shutdown(std::net::Shutdown::Both).unwrap();
+        done.send(()).unwrap();
+    });
+    let (mut runner, _dir, broker, terms) = start(&fake, &plan);
+    let turn = runner.turn().unwrap().unwrap();
+    let trial = runner
+        .run_subscription(
+            turn,
+            &broker,
+            principal(),
+            &mut |_| pause(),
+            &never(),
+            |_| {
+                go.send(()).unwrap();
+                exited.recv_timeout(Duration::from_secs(5)).unwrap();
+                *fake.0.exit.lock().unwrap() = (Some(1), Some(0));
+                sleep(Duration::from_millis(5));
+                broker
+                    .end_window(terms.route, Id::of(b"one"), None)
+                    .unwrap();
+            },
+        )
+        .unwrap();
+    assert_eq!(trial.report().end, End::Exited);
+    assert_eq!(trial.report().exit_code, Some(1));
+    assert_eq!(broker.calls(), Ok(1));
+    assert_no_repeat(runner, trial, &fake, &plan, "abandoned");
+}
+
+fn assert_no_repeat(runner: Runner<'_>, trial: Trial, fake: &Fake, plan: &Locked, grade: &str) {
+    let provider = trial.provider().unwrap();
+    assert_eq!(provider.provider_limit, None);
+    assert!(
+        provider
+            .calls
+            .iter()
+            .all(|c| c.outcome == CallOutcome::Refused)
+    );
+    let wait = *provider.allowance_wait_ms.value().unwrap();
+    assert!(wait > 0);
+    let receipts = runner.receipts().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(
+        runner.trial(&receipts[0]).unwrap().provider(),
+        Some(provider)
+    );
+    let activity = runner.activity(&receipts[0]).unwrap().unwrap();
+    let spans = &activity.observed().get().unwrap().provider_limit;
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0][1] - spans[0][0], wait);
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+    check_grade(runner, fake, plan, grade);
+}
+
+#[test]
+fn the_final_stop_can_reveal_an_exit_or_memory_kill_after_a_refusal() {
+    let plan = fixture::subscription_plan();
+    for (status, end, grade) in [
+        ((Some(1), Some(0)), End::Exited, "abandoned"),
+        ((Some(0), Some(0)), End::Exited, "abandoned"),
+        ((None, Some(1)), End::OutOfMemory, "uncertain"),
+        ((None, None), End::Interrupted, "uncertain"),
+        ((Some(137), Some(0)), End::Interrupted, "uncertain"),
+    ] {
+        let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        let turn = runner.turn().unwrap().unwrap();
+        let state = Arc::downgrade(&fake.0);
+        *fake.0.stopping.lock().unwrap() = Some(Box::new(move || {
+            // The refusal already returned. The worker then ended before
+            // the coordinator could finish stopping its room.
+            *state.upgrade().unwrap().exit.lock().unwrap() = status;
+        }));
+        let mut replies = [pause(), limited()].into_iter();
+        let trial = runner
+            .run_subscription(
+                turn,
+                &broker,
+                principal(),
+                &mut |_| replies.next().unwrap(),
+                &never(),
+                |at| {
+                    sleep(Duration::from_millis(5));
+                    broker::tests::set_time(&broker, at);
+                },
+            )
+            .unwrap();
+        assert_eq!(trial.report().end, end, "{status:?}");
+        assert_eq!((trial.report().exit_code, trial.report().oom_kills), status);
+        assert_eq!(broker.calls(), Ok(2));
+        assert_no_repeat(runner, trial, &fake, &plan, grade);
+    }
+}
+
+#[test]
+fn a_marker_queued_during_a_refused_call_prevents_a_repeat() {
+    let plan = fixture::subscription_plan();
+    let (go, waiting) = mpsc::channel();
+    let waiting = Mutex::new(waiting);
+    let (done, wrote) = mpsc::channel();
+    let marker = canary();
+    let fake = Fake::new(move |worker, _| {
+        worker.send("infer", &json!({"id":1,"input":"question"}));
+        waiting
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        worker.write(marker.as_bytes());
+        done.send(()).unwrap();
+        assert_eq!(worker.line(), None);
+    });
+    let (mut runner, _dir, broker, _) = start(&fake, &plan);
+    broker::tests::concurrent::before_reply(&broker, move || {
+        go.send(()).unwrap();
+        wrote.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    let trial = next(&mut runner, &broker, |_| limited()).unwrap();
+    assert_eq!(trial.report().end, End::Interrupted);
+    assert_eq!(
+        trial.report().detail.as_deref(),
+        Some("the request has a grader marker")
+    );
+    assert_eq!(trial.provider().unwrap().provider_limit, None);
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+    check_grade(runner, &fake, &plan, "uncertain");
+}
+
+#[test]
+fn a_marked_provider_reply_never_reaches_a_subscribed_worker() {
+    let plan = fixture::subscription_plan();
+    let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+    let (mut runner, _dir, broker, _) = start(&fake, &plan);
+    let trial = next(&mut runner, &broker, |_| (accepted(2).0, canary())).unwrap();
+    assert_eq!(trial.report().end, End::Interrupted);
+    assert_eq!(
+        trial.report().detail.as_deref(),
+        Some("the reply has a grader marker")
+    );
+    assert_eq!(
+        trial.provider().unwrap().calls[0].outcome,
+        CallOutcome::Accepted
+    );
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+}
+
+#[test]
+fn the_run_journal_has_the_open_operation_before_the_provider_replies() {
+    let plan = fixture::subscription_plan();
+    let fake = Fake::new(|worker, _| {
+        assert!(worker.ask(1).is_some());
+        worker.answer();
+    });
+    let (mut runner, _dir, broker, _) = start(&fake, &plan);
+    let turn = runner.turn().unwrap().unwrap();
+    let attempt = turn.attempt.clone();
+    let dir = fake.dir();
+    let (found, read) = mpsc::channel();
+    broker::tests::concurrent::before_reply(&broker, move || {
+        let db = journal::open(&dir).unwrap();
+        let rows = journal::operations(&db, &attempt).unwrap();
+        let receipts: u64 = db
+            .query_row("SELECT count(*) FROM provider_call", [], |r| r.get(0))
+            .unwrap();
+        found.send((rows, receipts)).unwrap();
+    });
+    let trial = runner
+        .run_subscription(
+            turn,
+            &broker,
+            principal(),
+            &mut |_| accepted(1),
+            &never(),
+            |_| panic!(),
+        )
+        .unwrap();
+    let (rows, receipts) = read.recv().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows, trial.report().operations);
+    assert_eq!(receipts, 0);
+}
+
+#[test]
+fn setup_does_not_shorten_a_subscribed_attempt() {
+    let mut request = fixture::subscription_request();
+    request.config.timeout_seconds = 3;
+    let plan = lock_plan(request);
+    let fake = Fake::new(|worker, _| {
+        assert!(worker.ask(1).is_some());
+        worker.answer();
+    });
+    let (mut runner, _dir, broker, _) = start(&fake, &plan);
+    // Reserve four seconds before handoff. The lease has ample setup grace.
+    broker::tests::set_time(&broker, boot_ms() - 4000);
+    let trial = next(&mut runner, &broker, |_| {
+        broker::tests::set_time(&broker, boot_ms());
+        accepted(1)
+    })
+    .unwrap();
+    assert_eq!(trial.report().end, End::Collected);
+    assert_eq!(broker.calls(), Ok(1));
+}
+
+#[test]
+fn a_retry_too_late_for_this_attempt_allows_a_repeat_in_the_same_window() {
+    let mut request = fixture::subscription_request();
+    request.config.timeout_seconds = 10;
+    let plan = lock_plan(request);
+    let fake = Fake::new(|worker, _| {
+        if worker.ask(1).is_some() {
+            worker.answer();
+        }
+    });
+    let (mut runner, _dir, broker, _) = start(&fake, &plan);
+    // The retry is just beyond this attempt's deadline. By the time
+    // the refusal arrives, the remaining wait fits in a fresh attempt.
+    broker::tests::concurrent::before_reply(&broker, || sleep(Duration::from_millis(250)));
+    let mut retry = 0;
+    let first = next(&mut runner, &broker, |_| {
+        retry = boot_ms() + 10_100;
+        (
+            Simulated::Refused(Declined::Rate {
+                retry_at_boot_ms: Some(retry),
+            }),
+            String::new(),
+        )
+    })
+    .unwrap();
+    assert_eq!(first.report().end, End::Interrupted);
+    assert!(
+        first
+            .report()
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("attempt's deadline")
+    );
+    assert_eq!(
+        first.provider().unwrap().provider_limit,
+        Some(ProviderLimit::Rate)
+    );
+    assert_eq!(
+        first.provider().unwrap().allowance_wait_ms,
+        Measure::known(0)
+    );
+    let turn = runner.turn().unwrap().unwrap();
+    assert_eq!(turn.retry_of.as_ref(), Some(&first.report().attempt));
+    let mut notices = Vec::new();
+    let second = runner
+        .run_subscription(
+            turn,
+            &broker,
+            principal(),
+            &mut |_| accepted(1),
+            &never(),
+            |at| {
+                assert_eq!(at, retry);
+                notices.push(at);
+                broker::tests::set_time(&broker, at);
+            },
+        )
+        .unwrap();
+    assert_eq!(notices, [retry]);
+    assert_eq!(second.report().end, End::Collected);
+    assert_eq!(
+        first.provider().unwrap().window_digest,
+        second.provider().unwrap().window_digest
+    );
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+    assert_eq!(broker.calls(), Ok(2));
+}
+
+#[test]
+fn a_cancelled_wait_for_a_lease_keeps_the_turn_free() {
+    let plan = fixture::subscription_plan();
+    let fake = Fake::new(|worker, _| worker.answer());
+    let (mut runner, _dir, broker, terms) = start(&fake, &plan);
+    broker::tests::set_time(&broker, boot_ms());
+    peer_pause(&broker, terms);
+    let turn = runner.turn().unwrap().unwrap();
+    let cancel = never();
+    let result = runner.run_subscription(
+        turn,
+        &broker,
+        principal(),
+        &mut |_| panic!(),
+        &cancel,
+        |at| {
+            cancel.store(true, Ordering::Relaxed);
+            broker::tests::set_time(&broker, at);
+        },
+    );
+    assert_eq!(result.err(), Some(Error::Cancelled));
+    assert!(fake.events().is_empty());
+    assert!(runner.receipts().unwrap().is_empty());
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 0);
+    assert_eq!(broker.calls(), Ok(1));
+}
+
+#[test]
+fn asking_for_a_turn_recovers_a_lost_launch_without_reopening() {
+    let plan = fixture::subscription_plan();
+    let fake = Fake::new(|worker, _| worker.answer());
+    let (mut runner, _dir, broker, _) = start(&fake, &plan);
+    runner.crash = Some("launched");
+    assert_eq!(
+        next(&mut runner, &broker, |_| panic!()).err(),
+        Some(Error::Stuck("launched".into()))
+    );
+    runner.crash = None;
+    let turn = runner.turn().unwrap().unwrap();
+    assert_eq!(turn.cell, 1);
+    assert_eq!(turn.retry_of, None);
+    let first = runner.trial(&runner.receipts().unwrap()[0]).unwrap();
+    assert_eq!(first.report().end, End::Interrupted);
+    assert_eq!(first.provider().unwrap().provider_limit, None);
+    assert_eq!(
+        runner
+            .run_subscription(
+                turn,
+                &broker,
+                principal(),
+                &mut |_| panic!(),
+                &never(),
+                |_| panic!()
+            )
+            .unwrap()
+            .report()
+            .end,
+        End::Collected
+    );
+    assert_eq!(broker.calls(), Ok(0));
+}
+
+#[test]
+fn cancellation_or_revocation_at_stop_cannot_earn_a_repeat() {
+    let plan = fixture::subscription_plan();
+    for withdraw in [false, true] {
+        let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+        let (mut runner, _dir, broker, terms) = start(&fake, &plan);
+        let broker = Arc::new(broker);
+        let owner = broker.clone();
+        let cancel = Arc::new(never());
+        let signal = cancel.clone();
+        *fake.0.stopping.lock().unwrap() = Some(Box::new(move || {
+            if withdraw {
+                owner.withdraw_subscription(terms.plan).unwrap();
+            } else {
+                signal.store(true, Ordering::Relaxed);
+            }
+        }));
+        let turn = runner.turn().unwrap().unwrap();
+        let trial = runner
+            .run_subscription(
+                turn,
+                &broker,
+                principal(),
+                &mut |_| limited(),
+                &cancel,
+                |_| panic!(),
+            )
+            .unwrap();
+        assert_eq!(
+            trial.report().end,
+            if withdraw {
+                End::Interrupted
+            } else {
+                End::Cancelled
+            }
+        );
+        assert_eq!(trial.provider().unwrap().provider_limit, None);
+        assert_eq!(
+            trial.provider().unwrap().calls[0].outcome,
+            CallOutcome::Refused
+        );
+        assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+    }
+}
+
+#[test]
+fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
+    // Check the decision before the final stop also rules out a repeat
+    // because of the long gap between coordinator observations.
+    let plan = fixture::subscription_plan();
+    let fake = Fake::new(|_, _| panic!());
+    let (_runner, _dir, broker, terms) = start(&fake, &plan);
+    let lease = broker
+        .reserve_subscription(terms, Id::of(b"attempt"))
+        .unwrap();
+    let now = boot_ms();
+    broker::tests::set_time(&broker, now + 2000);
+    peer_pause(&broker, terms);
+    let mut to = Inference {
+        broker: &broker,
+        lease,
+        request_cap: 1,
+        script: &mut |_| panic!(),
+    };
+    let deadline = now + 10000;
+    let (stream, _) = UnixStream::pair().unwrap();
+    let mut talk = Talk {
+        program: None,
+        pool: None,
+        db: &Connection::open_in_memory().unwrap(),
+        plan: &plan,
+        stream: &stream,
+        session: "one",
+        received: Vec::new(),
+        deadline,
+        cancel: &never(),
+        watch: Watch::scripted(&[(now, now), (deadline, deadline)]),
+        timing: Default::default(),
+        on_wait: &mut |_| {},
+        remaining: 1,
+        pending: None,
+        operations: 0,
+        recorder: None,
+    };
+    assert_eq!(
+        talk.subscribed(&mut to, 1, "question").unwrap_err().0,
+        End::Timeout
+    );
+    assert_eq!(talk.timing.limit, None);
+    assert_eq!(talk.operations, 0);
+}
+
+#[test]
+fn a_new_limit_after_a_long_absence_does_not_earn_a_repeat() {
+    let plan = fixture::subscription_plan();
+    let fake = Fake::new(|worker, _| {
+        worker.send("infer", &json!({"id":1,"input":"question"}));
+        worker.answer();
+        assert_eq!(worker.line(), None);
+    });
+    let (mut runner, _dir, broker, terms) = start(&fake, &plan);
+    let turn = runner.turn().unwrap().unwrap();
+    let trial = runner
+        .run_subscription(
+            turn,
+            &broker,
+            principal(),
+            &mut |_| pause(),
+            &never(),
+            |_| {
+                sleep(Duration::from_millis(1100));
+                broker
+                    .end_window(terms.route, Id::of(b"one"), None)
+                    .unwrap();
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        trial.report().detail.as_deref(),
+        Some("nobody listened for a while")
+    );
+    assert_no_repeat(runner, trial, &fake, &plan, "uncertain");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    Allowance,
+    Rate,
+    Deadline,
+}
+
+impl Stop {
+    fn reply(self, broker: &Broker, seconds: u64) -> (Simulated, String) {
+        let now = boot_ms();
+        let timeout = 1000 * seconds as i64;
+        let retry = match self {
+            Self::Allowance => return limited(),
+            Self::Rate => now + timeout + 1000,
+            Self::Deadline => {
+                // Fits a fresh attempt but misses this deadline.
+                broker::tests::set_time(broker, now + 1000);
+                now + timeout
+            }
+        };
+        (
+            Simulated::Refused(Declined::Rate {
+                retry_at_boot_ms: Some(retry),
+            }),
+            String::new(),
+        )
+    }
+}
+
+#[test]
+fn queued_messages_decide_the_result_before_a_provider_repeat() {
+    queued_messages(Stop::Allowance);
+}
+
+#[test]
+fn queued_messages_decide_the_result_before_a_rate_stop() {
+    queued_messages(Stop::Rate);
+}
+
+#[test]
+fn queued_messages_decide_the_result_before_a_pause_beyond_the_deadline() {
+    queued_messages(Stop::Deadline);
+}
+
+/// What a worker did while the provider was busy, then this refusal.
+fn queued_messages(stop: Stop) {
+    use End::{Collected, Interrupted, Protocol, Refused};
+    use std::net::Shutdown;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Sent {
+        Nothing,
+        Partial,
+        Request,
+        Pass,
+        Fail,
+        ThenExit,
+        AfterRequests,
+        Bad,
+        WrongId,
+        OverBudget,
+        TooLong,
+        Marker,
+        Secret,
+        LateAnswer,
+        LateBad,
+        LateExtra,
+        Memory,
+        LongAnswer,
+        Shut(Shutdown),
+        ShutAnswer,
+        ShutEnded,
+    }
+    use Sent::*;
+    let plan = fixture::subscription_plan();
+    let solution = Fixture::load().case(&plan.schedule()[0].task_id, "solutions")
+        ["reference"]["src/rates.def"]["data"].as_str().unwrap().to_owned();
+    let seconds = plan.timeout_seconds();
+    for (sent, end, grade) in [
+        (Nothing, Interrupted, "infra"),
+        (Partial, Interrupted, "infra"),
+        (Request, Interrupted, "infra"),
+        (Pass, Collected, "verified"),
+        (Fail, Collected, "requirement"),
+        (ThenExit, Collected, "requirement"),
+        (AfterRequests, Collected, "requirement"),
+        (Bad, Protocol, "abandoned"),
+        (WrongId, Protocol, "abandoned"),
+        (OverBudget, Refused, "abandoned"),
+        (TooLong, Protocol, "abandoned"),
+        (Marker, Interrupted, "uncertain"),
+        (Secret, Interrupted, "uncertain"),
+        (LateAnswer, Interrupted, "uncertain"),
+        (LateBad, Interrupted, "uncertain"),
+        (LateExtra, Interrupted, "uncertain"),
+        (Memory, End::OutOfMemory, "uncertain"),
+        (LongAnswer, Collected, "requirement"),
+        // Even a reply could not have led to an answer.
+        (Shut(Shutdown::Both), Protocol, "abandoned"),
+        (Shut(Shutdown::Write), Protocol, "abandoned"),
+        (Shut(Shutdown::Read), Protocol, "abandoned"),
+        (ShutAnswer, Collected, "requirement"),
+        (ShutEnded, Interrupted, "uncertain"),
+    ] {
+        let solution = solution.clone();
+        // The longest lines, which no ordinary socket buffer holds.
+        let long = Arc::new(Mutex::new(Vec::new()));
+        let lines = long.clone();
+        let (ready, queued) = mpsc::channel();
+        let (taken, asked) = mpsc::channel();
+        let asked = Mutex::new(asked);
+        let fake = Fake::new(move |worker, _| {
+            if sent == Pass {
+                fs::write(worker.project.join("src/rates.def"), &solution).unwrap();
+            }
+            let request = |worker: &mut Inside, id| {
+                worker.send("infer", &json!({"id":id,"input":"question"}))
+            };
+            request(worker, 1);
+            match sent {
+                Nothing | TooLong => (),
+                Partial => worker.write(b"{"),
+                Request => request(worker, 2),
+                Pass | Fail | ThenExit | LateAnswer | Memory => worker.answer(),
+                AfterRequests | OverBudget | LateExtra => {
+                    request(worker, 2);
+                    request(worker, 3);
+                    if sent != AfterRequests {
+                        request(worker, 4);
+                    }
+                    worker.answer();
+                }
+                Bad | LateBad => {
+                    worker.write(b"nonsense\n");
+                    worker.answer();
+                }
+                WrongId => request(worker, 3),
+                Shut(how) => worker.stream.shutdown(how).unwrap(),
+                ShutAnswer | ShutEnded => {
+                    if sent == ShutAnswer {
+                        // Stay in the socket, not behind the request.
+                        let asked = asked.lock().unwrap();
+                        asked.recv_timeout(Duration::from_secs(5)).unwrap();
+                        worker.answer();
+                    }
+                    worker.stream.shutdown(Shutdown::Both).unwrap();
+                }
+                LongAnswer => {
+                    let line = |body: Value| {
+                        let mut line = body.to_string().into_bytes();
+                        line.resize(wire::MAX_FRAME - 1, b' ');
+                        [line, b"\n".to_vec()].concat()
+                    };
+                    let session = &worker.session;
+                    let ask = |id| {
+                        line(
+                            json!({"version":2,"session":session,"infer":{"id":id,"input":"question"}}),
+                        )
+                    };
+                    let mut lines = lines.lock().unwrap();
+                    lines.extend(ask(2));
+                    lines.extend(line(json!({"version":2,"session":session,"answer":"done"})));
+                }
+                Marker => worker.write(&canary().as_bytes()[..4]),
+                Secret => {
+                    // The marker is visible only after JSON decoding.
+                    let escaped = canary()
+                        .bytes()
+                        .map(|c| format!("\\u{c:04x}"))
+                        .collect::<String>();
+                    let msg = json!({"version":2,"session":worker.session,"infer":{"id":2,"input":"here"}});
+                    worker.write(format!("{msg}\n").replace("here", &escaped).as_bytes());
+                }
+            }
+            if sent == Pass {
+                // Nothing after the answer is interpreted.
+                worker.write(canary().as_bytes());
+            }
+            ready.send(()).unwrap();
+            if sent == Shut(Shutdown::Read) {
+                // Hold the other direction open until the runner stops it.
+                while worker.stream.write(&[]).is_ok() {
+                    sleep(Duration::from_millis(5));
+                }
+            } else if sent != ThenExit {
+                assert_eq!(worker.line(), None);
+            }
+        });
+        fake.0.lasting.store(sent != ShutEnded, Ordering::Relaxed);
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        broker::tests::concurrent::before_reply(&broker, move || {
+            taken.send(()).unwrap();
+            queued.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        STOPPED.set(Some(Box::new(move |stopped, start| match sent {
+            TooLong => stopped.unread.resize(wire::MAX_FRAME, b' '),
+            Marker => stopped.unread.extend(&canary().as_bytes()[4..]),
+            LateAnswer | LateBad | LateExtra => stopped.at = start + 1000 * seconds as i64,
+            ThenExit => stopped.exit_code = Some(0),
+            Memory => stopped.oom_kills = Some(1),
+            LongAnswer => {
+                let long = long.lock().unwrap();
+                (stopped.unread, stopped.more) = sandbox::unread(&long[..]);
+            }
+            _ => (),
+        })));
+        let trial = next(&mut runner, &broker, |_| stop.reply(&broker, seconds)).unwrap();
+        let p = trial.provider().unwrap();
+        assert_eq!(trial.report().end, end, "{stop:?} {sent:?}");
+        // An answer that is here already need not wait for the worker.
+        let waited = matches!(sent, Shut(_) | ShutEnded);
+        assert_eq!(LINGERED.take(), u32::from(waited), "{stop:?} {sent:?}");
+        assert_eq!(p.calls.len(), 1);
+        assert_eq!(p.calls[0].outcome, CallOutcome::Refused);
+        assert_eq!(broker.calls(), Ok(1));
+        let repeat = grade == "infra";
+        let limit = match stop {
+            Stop::Allowance => ProviderLimit::Allowance,
+            _ => ProviderLimit::Rate,
+        };
+        assert_eq!(
+            p.provider_limit,
+            repeat.then_some(limit),
+            "{stop:?} {sent:?}"
+        );
+        let turn = runner.turn().unwrap().unwrap();
+        assert_eq!(turn.cell, usize::from(!repeat), "{stop:?} {sent:?}");
+        assert_eq!(turn.retry_of.is_some(), repeat);
+        // Grading depends on this end and evidence, not which kind
+        // of refusal arrived. Check each verdict on the first pass.
+        if matches!(stop, Stop::Allowance) || matches!(sent, Pass | Fail) {
+            check_grade(runner, &fake, &plan, grade);
+        }
+    }
+}
+
+/// The conversation is over once a reply cannot be delivered. A worker that
+/// goes on writing cannot hold up the stop or a cancellation.
+#[test]
+fn a_slow_writer_cannot_delay_the_stop_after_shutting_its_connection() {
+    for (declared, cancelled) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut request = match declared {
+            true => fixture::subscription_request(),
+            false => fixture::request(),
+        };
+        request.config.timeout_seconds = 10;
+        let plan = lock_plan(request);
+        let (ready, shut) = mpsc::channel();
+        let fake = Fake::new(move |worker, _| {
+            worker.send("infer", &json!({"id":1,"input":"question"}));
+            worker.stream.shutdown(std::net::Shutdown::Read).unwrap();
+            ready.send(()).unwrap();
+            // More often than a read of the runner gives up.
+            for _ in 0..300 {
+                if worker.stream.write(b" ").is_err() {
+                    break;
+                }
+                sleep(Duration::from_millis(20));
+            }
+        });
+        fake.0.lasting.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(never());
+        if cancelled {
+            let cancel = cancel.clone();
+            ON_LINGER.set(Some(Box::new(move || {
+                cancel.store(true, Ordering::Relaxed)
+            })));
+        }
+        let wait = move || shut.recv_timeout(Duration::from_secs(5)).unwrap();
+        let trial = if declared {
+            let (mut runner, _dir, broker, _) = start(&fake, &plan);
+            broker::tests::concurrent::before_reply(&broker, wait);
+            let turn = runner.turn().unwrap().unwrap();
+            let script = &mut |_: &str| limited();
+            runner.run_subscription(turn, &broker, principal(), script, &cancel, |_| {})
+        } else {
+            let account = Account::new(1, 1);
+            let mut runner = fake.create_for(&plan, &account).unwrap();
+            broker::tests::concurrent::before_reply(&account.broker, wait);
+            let turn = runner.turn().unwrap().unwrap();
+            let mut script = |_: &str| (demand(), "text".to_owned());
+            let inference = account.inference(&turn, &mut script).unwrap();
+            runner.run(turn, Some(inference), &cancel)
+        };
+        let trial = trial.unwrap();
+        let end = [End::Protocol, End::Cancelled][usize::from(cancelled)];
+        assert_eq!(trial.report().end, end, "{declared} {cancelled}");
+        let ms = trial.report().duration_ms.unwrap();
+        assert!(ms < 3_000, "{declared} {cancelled}: {ms} ms");
+        if declared {
+            assert_eq!(trial.provider().unwrap().provider_limit, None);
+        }
+    }
+}
+
+#[test]
+fn queued_lines_keep_the_frame_bound_and_request_order() {
+    let plan = fixture::subscription_plan();
+    let session = "c".repeat(32);
+    let read = |bytes: &[u8]| queued(None, &plan, &session, (2, 3), bytes);
+    let answer = json!({"version":2,"session":session,"answer":"done"});
+    let request = |id| json!({"version":2,"session":session,"infer":{"id":id,"input":"question"}});
+    let done = Some(Ok("done".to_string()));
+    assert_eq!(read(format!("{}\n{answer}\n", request(3)).as_bytes()), done);
+    let too_many = format!("{}\n{}\n{answer}\n", request(3), request(4));
+    assert_eq!(
+        read(too_many.as_bytes()).unwrap().unwrap_err().0,
+        End::Refused
+    );
+    for wrong in [request(2).to_string(), request(4).to_string(), "bad".into()] {
+        let lines = format!("{wrong}\n{answer}\n");
+        assert_eq!(
+            read(lines.as_bytes()).unwrap().unwrap_err().0,
+            End::Protocol
+        );
+    }
+
+    let mut bytes = answer.to_string().into_bytes();
+    bytes.resize(wire::MAX_FRAME - 1, b' ');
+    assert_eq!(read(&bytes), None);
+    bytes.push(b'\n');
+    assert_eq!(read(&bytes), done);
+    bytes.pop();
+    bytes.push(b' ');
+    assert_eq!(read(&bytes).unwrap().unwrap_err().0, End::Protocol);
+    bytes.push(b'\n');
+    assert_eq!(read(&bytes).unwrap().unwrap_err().0, End::Protocol);
+
+    for (size, more) in [(wire::MAX_QUEUED, false), (wire::MAX_QUEUED + 1, true)] {
+        let (kept, cut) = sandbox::unread(&vec![b' '; size][..]);
+        assert_eq!((kept.len(), cut), (size, more));
+    }
+}

@@ -13,6 +13,8 @@ use std::{
 };
 
 const SOURCE: &str = "The project is not the one that was prepared. Prepare it again.";
+const RUSTDOC: &str =
+    "The project was prepared without rustdoc, so cargo test cannot succeed. Prepare it again.";
 const DISCOVERY: &str = "The manifest, inventory, exclusions and project do not belong together. Restore the discovery behind this preparation or repeat both.";
 const SERVICE: &str = "The service settings are not the ones that were prepared. Supply the settings from the preparation.";
 const PACKAGES: &str = "The package archives are not the ones that were prepared. Import the packages of Cargo.lock and prepare the project again.";
@@ -99,6 +101,11 @@ impl Preparation {
         };
         if *record.snapshot_digest != *tree.digest() || record.lockfiles.iter().any(changed) {
             return Err(Refusal::Prepared(SOURCE));
+        }
+        // Records of the first version did not list it.
+        let has = |name: &str| record.tools.contains_key(&format!("/tools/bin/{name}"));
+        if has("cargo") && !has("rustdoc") {
+            return Err(Refusal::Prepared(RUSTDOC));
         }
 
         let manifest = strict::import(&self.manifest)?;

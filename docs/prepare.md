@@ -35,7 +35,7 @@ By default the user service manager stops the whole group after 30 seconds. The 
 1. [Review a verifier](grading.md#prepared-project-verifier) for the same record.
 2. Give the project, the parts and the verifier to `Environment::prepared`. It [compares all of them](suite.md#use-a-prepared-project) before the first build.
 
-Nothing in this step approves or runs a build. A suite for a Python API is refused for now.
+Nothing in this step approves or runs a build. A suite for a Python API is refused for now. So is a record that lists Cargo without rustdoc, as earlier builds made it. Prepare such a project again.
 
 ## Python API with SQLite
 
@@ -91,7 +91,9 @@ The key covers the trust scope, platform, recipe, driver, limits, tool pins and 
 
 ## Which tools are pinned
 
-The [Rust description](../crates/bench-cli/src/prepare/rust.rs) selects Cargo and rustc, compiler libraries, host target libraries, linker helpers, the system linker, GCC and selected support files. The controller resolves the full `/usr/bin/cc` link chain on the host. The final file must be under `/usr`. The recipe passes that same pinned file to Cargo, so GCC can find its plugin without exposing the system's `/etc/alternatives` directory.
+The [Rust description](../crates/bench-cli/src/prepare/rust.rs) selects Cargo, rustc and rustdoc, compiler libraries, host target libraries, linker helpers, the system linker, GCC and selected support files. The controller resolves the full `/usr/bin/cc` link chain on the host. The final file must be under `/usr`. The recipe passes that same pinned file to Cargo, so GCC can find its plugin without exposing the system's `/etc/alternatives` directory.
+
+Agents later work with exactly these files. `cargo test` runs the examples in comments with rustdoc, so a toolchain without it is refused before the question. `cargo clippy` needs both `cargo-clippy` and `clippy-driver`, and `cargo fmt` needs both `cargo-fmt` and `rustfmt`. The controller takes each pair only if it is complete. Otherwise the approval screen has the line `Not available to agents: cargo clippy`, and `rust::unavailable` gives the same answer for any record. Other Cargo tools are never part of a preparation.
 
 The controller looks for `liblto_plugin.so` in the program directories listed by the selected GCC's `-print-search-dirs`. A copy only in the library search path cannot supply the linker plugin. The plugin only needs to be readable. An ordinary test checks all six support files when `/usr/bin/gcc` is installed.
 
@@ -99,11 +101,11 @@ For Python the isolated system interpreter reports the locations of its SQLite e
 
 The [launcher](../crates/bench-cli/src/prepare/linux.rs) also uses pinned system tools, the loader and selected runtime libraries. See `tools` for the exact list. All other files under `/usr` remain visible and unpinned, including additional programs, Python modules and shared libraries. The kernel and service manager are trusted.
 
-Preparation streams at most 2 GiB of tools through SHA-256. `Installation::verify` checks the full list again from a supplied installation. A different host directory works if the same sandbox paths have the same contents and executable status. Within a session `Tools::check` checks device, inode, length and change time before and after each build. A missing or changed file stops preparation. The trusted installation must remain stable during use. The current trial runner has yet to call these checks.
+Preparation streams at most 2 GiB of tools through SHA-256. `Installation::verify` checks the full list again from a supplied installation. A different host directory works if the same sandbox paths have the same contents and executable status. Within a session `Tools::check` checks device, inode, length and change time before and after each build. A missing or changed file stops preparation. The trusted installation must remain stable during use. The trial runner [repeats these checks](trials.md#tools-of-a-prepared-project) around every launch.
 
 ## What the lab measured
 
-On one Arch Linux x86-64 host with Rust 1.100.0, the release controller took 621 ms to resolve and hash 93 files (608,714,031 bytes) and construct the proposal. Checking their metadata took 67 µs on average over 100 calls in the same process. This was one run with no attempt to clear the filesystem cache.
+On one Arch Linux x86-64 host with Rust 1.100.0, the release controller took 621 ms to resolve and hash 93 files (608,714,031 bytes) and construct the proposal. Checking their metadata took 67 µs on average over 100 calls in the same process. This was one run with no attempt to clear the filesystem cache. With rustdoc, Clippy and rustfmt it was 98 files (646,233,143 bytes) in 478 ms, and 77 µs per check.
 
 With the default development profile the same source gave different Rust archives in two clean builds. The template disables incremental compilation. Both fresh builds then produced the same archive. The synthetic build script checked the read-only work tree and created a marker that must be absent at the start of each build. Removing the required README caused a build failure. That standalone case also passed on [hosted Ubuntu](https://github.com/IvanDuran02/ModernFlowBench/actions/runs/52596215922).
 
@@ -128,7 +130,7 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 | `recipe.argv` | 1 to 128 UTF-8 strings of at most 4,096 bytes each, without NUL. The first names a pinned executable. |
 | `recipe.artifact` | Path below `/tmp/out`. The build must produce a regular file of 1 byte to 16 MiB. The helper refuses links from `out` through the final component. |
 | `recipe.packages_digest`, `recipe.services_digest` | The package pin is null or the [tree digest](suite.md#private-formats) of the verified archive filenames and bytes as ordinary files. The service pin is null or the SHA-256 of the [service document](#private-http-sqlite-1). The controller supports one of these inputs at a time. |
-| `tools` | Up to 4,096 absolute paths under `/usr` or `/tools`. Each names `sha256` of the exact contents, positive file size `bytes` and Boolean `executable`. |
+| `tools` | Up to 4,096 absolute paths under `/usr` or `/tools`. Each names `sha256` of the exact contents, positive file size `bytes` and Boolean `executable`. A Rust toolchain takes about 100 of them and 20 KB of the record. |
 | `unpinned` | `["/usr"]`. The paths in `tools` are exceptions. |
 | `driver_digest` | SHA-256 of the launch and preparation code, helpers and limits. |
 | `limits` | `memory_bytes` 64 MiB to 64 GiB (default 512 MiB) including `scratch_bytes` 1 MiB to RAM (default 256 MiB). Both use multiples of 4,096 bytes. No swap. `tasks` 8–128 processes and threads (48), `cpu_percent` 100–6,400 (100 for one core), `timeout_seconds` 1–3,600 (30 per build). |

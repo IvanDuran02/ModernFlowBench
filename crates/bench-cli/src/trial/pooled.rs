@@ -693,7 +693,8 @@ mod tests {
         let mut limits = super::super::tests::setup().limits;
         limits.memory_bytes = 100;
         let spec = Spec {
-            program: None,
+            extra: &Extra::default(),
+            version: wire::SCRIPT,
             name: &service(&turn.attempt),
             worker: b"worker",
             start: plan.start(&turn.place.arm_id).unwrap(),

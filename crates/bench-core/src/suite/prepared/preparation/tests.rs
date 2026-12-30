@@ -199,6 +199,28 @@ fn records_and_plans_name_the_real_project_instead_of_a_synthetic_one() {
 }
 
 #[test]
+fn a_cargo_project_needs_rustdoc_for_its_own_tests() {
+    let without = |names: &[&str]| {
+        let mut prepared = of(|_| (), &commit(), BTreeMap::new());
+        let record = &mut prepared.parts.record;
+        let tool = record.tools["/tools/bin/cargo"].clone();
+        for name in names {
+            record.tools.remove(&format!("/tools/bin/{name}"));
+        }
+        // Another build tool has nothing to do with it.
+        if names.contains(&"cargo") {
+            record.recipe.argv = vec!["/usr/bin/cc".into()];
+            record.tools.insert("/usr/bin/cc".into(), tool);
+        }
+        prepared.pin = prepared.verifier(2);
+        prepared
+    };
+    assert_eq!(refusal(&without(&[])), None);
+    assert_eq!(reason(&without(&["rustdoc"])), RUSTDOC);
+    assert_eq!(refusal(&without(&["rustdoc", "cargo"])), None);
+}
+
+#[test]
 fn another_source_is_refused_before_the_first_build() {
     let prepared = Prepared::load();
     assert_eq!(refusal(&prepared), None);

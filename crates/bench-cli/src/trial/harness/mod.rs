@@ -154,11 +154,14 @@ pub(super) fn broken_exchange() -> (End, String) {
 }
 
 impl<'p> Runner<'p> {
+    /// Start a run with a real program. `tools` leads to exactly the files that
+    /// the preparation of the project lists, and is empty without one.
     pub fn create_installed(
         dir: &Path,
         plan: &'p Locked,
         stamp: Stamp,
         program: Installed,
+        tools: Installation,
         limits: Limits,
     ) -> Result<Self> {
         Self::create_worker(
@@ -167,12 +170,18 @@ impl<'p> Runner<'p> {
             plan,
             stamp,
             (&program.relay(), Some(program)),
+            tools,
             limits,
         )
     }
 
-    pub fn open_installed(dir: &Path, plan: &'p Locked, program: Installed) -> Result<Self> {
-        Self::open_worker(Box::new(Systemd), dir, plan, Some(program))
+    pub fn open_installed(
+        dir: &Path,
+        plan: &'p Locked,
+        program: Installed,
+        tools: Installation,
+    ) -> Result<Self> {
+        Self::open_worker(Box::new(Systemd), dir, plan, Some(program), tools)
     }
 }
 

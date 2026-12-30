@@ -417,6 +417,13 @@ fn ledger(state: &Path) -> Result<Broker, Stop> {
     })
 }
 
+/// The very first run makes the ledger, before the folder of the runs. Without
+/// a ledger, that folder says that one was lost, and with it which calls were
+/// made for the same account.
+fn unused(state: &Path) -> bool {
+    missing(&state.join(LEDGER)) && missing(&state.join(RUNS))
+}
+
 /// What is known about a run without going on with it.
 fn status(run_id: String, dir: &Path, plan: &Locked) -> Shown {
     let read = || {
@@ -476,10 +483,11 @@ fn run_with(
         }
     }
     // The lock of the ledger keeps every other run away until this command
-    // ends. Nobody answers a question first and learns that afterwards. The
-    // very first run makes the ledger, but only after a yes.
-    let open = !missing(&state.join(LEDGER)) || how == How::Again;
-    let held = open.then(|| ledger(state)).transpose()?;
+    // ends. Nobody answers a question first and learns that afterwards.
+    let held = match unused(state) {
+        true => None,
+        false => Some(ledger(state)?),
+    };
     let derive = || {
         let job = Job::read(machine, state, id)?;
         let notes = provider.notes(&job.agent.subscription);
@@ -489,12 +497,17 @@ fn run_with(
     let broker = match held {
         Some(broker) => broker,
         None => {
-            whole(state, LEDGER, |new| {
-                let made = DirBuilder::new().mode(0o700).create(new);
-                made.map_err(|_| Stop::Ledger)?;
-                let made = Broker::create(new, coordinator());
-                made.map(drop).map_err(|_| Stop::Ledger)
-            })?;
+            // Another first run can have got its yes in the meantime.
+            let turn = stages::patient(|| stages::lock(state))?;
+            if unused(state) {
+                whole(state, LEDGER, |new| {
+                    let made = DirBuilder::new().mode(0o700).create(new);
+                    made.map_err(|_| Stop::Ledger)?;
+                    let made = Broker::create(new, coordinator());
+                    made.map(drop).map_err(|_| Stop::Ledger)
+                })?;
+            }
+            drop(turn);
             ledger(state)?
         }
     };

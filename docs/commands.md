@@ -515,8 +515,11 @@ goes on. It never repeats a finished run.
 
 **Only one run at a time** uses a provider. The [record of all calls](broker.md)
 in `$XDG_STATE_HOME/modernflowbench/broker` keeps a lock for it. If this record
-is missing or damaged, an open run does not go on, because nobody could tell
-which calls were made.
+is missing or damaged, no run goes on and no other one starts, because nobody
+could tell which calls were made for the same account. Restore it from a copy.
+Without one, a new record starts only after you have moved both `broker` and
+`runs` away. That gives up all open runs, and the new record does not know what
+was used before.
 
 If the allowance is used up, the command stops with what the provider said.
 `resume` goes on once the connection reports that calls are possible again. An

@@ -628,8 +628,42 @@ fn the_ledger_serves_one_run_and_is_never_replaced() {
     let stop = bench.go(How::Again, &mut Visit::saying(true)).err();
     assert!(matches!(stop, Some(Stop::Ledger)), "{stop:?}");
     assert!(missing(&place));
+
+    // The first run of another plan does not make a new one either. Then the
+    // calls of the open run would be forgotten.
+    let (run, aside) = (bench.dir(), bench.state().join(RUNS).join("run_other"));
+    fs::rename(&run, &aside).unwrap();
+    let mut visit = Visit::saying(true);
+    let stop = bench.go(How::First, &mut visit).err();
+    assert!(matches!(stop, Some(Stop::Ledger)), "{stop:?}");
+    assert!(visit.asked.is_empty() && missing(&place) && missing(&run));
+    fs::rename(&aside, &run).unwrap();
+
     fs::rename(&gone, &place).unwrap();
     let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
+    assert_eq!(shown.code, Some(0));
+}
+
+#[test]
+fn two_first_runs_share_one_ledger() {
+    let Some(bench) = Bench::new() else { return };
+    let bench = std::rc::Rc::new(bench);
+    let place = bench.state().join(LEDGER);
+    let held = std::rc::Rc::new(RefCell::new(None));
+    // While this one waits for its answer, another one gets its yes.
+    let (inside, other) = (place.clone(), held.clone());
+    let mut visit = Visit::doing(move || {
+        DirBuilder::new().mode(0o700).create(&inside).unwrap();
+        other.replace(Some(Broker::create(&inside, coordinator()).unwrap()));
+        true
+    });
+    let stop = bench.go(How::First, &mut visit).err();
+    assert!(matches!(stop, Some(Stop::Busy)), "{stop:?}");
+    assert!(visit.model.connected == 0 && missing(&bench.dir()));
+    assert!(missing(&place.with_file_name("new_broker")));
+
+    held.take();
+    let shown = bench.go(How::First, &mut Visit::alone()).unwrap();
     assert_eq!(shown.code, Some(0));
 }
 
@@ -692,6 +726,9 @@ fn what_an_interrupted_start_left_is_replaced() {
     let Some(bench) = Bench::new() else { return };
     let runs = bench.state().join(RUNS);
     let left = runs.join(format!("new_run_{}", &*bench.id));
+    let ledger = bench.state().join(LEDGER);
+    DirBuilder::new().mode(0o700).create(&ledger).unwrap();
+    drop(Broker::create(&ledger, coordinator()).unwrap());
     DirBuilder::new().mode(0o700).create(&runs).unwrap();
     DirBuilder::new().mode(0o700).create(&left).unwrap();
     fs::write(left.join("half"), "").unwrap();

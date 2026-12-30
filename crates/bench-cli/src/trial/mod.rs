@@ -1281,6 +1281,8 @@ impl Talk<'_> {
             let input = harness::approved(self.program, self.plan, input)?;
             self.pending = Some((number, cap));
             let text = self.infer(inference, number, &input)?;
+            // After the deadline no reply can help the worker, whatever it says.
+            self.valid()?;
             let output = wire::output(version, self.session, number, &text);
             // The worker is not to blame for what a provider returns.
             let wrong = || {

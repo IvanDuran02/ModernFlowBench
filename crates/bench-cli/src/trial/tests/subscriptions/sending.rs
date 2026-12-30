@@ -2,6 +2,7 @@
 //! once, whatever happens then.
 use super::*;
 use broker::{Call, Outcome};
+use tests::installed::{pinned_for, start as start_installed};
 
 /// Notes every request that reaches it.
 struct Counting<F>(Vec<String>, F);
@@ -276,6 +277,62 @@ fn sending_ends(call: &Call<'_>) {
     while call.left().is_some_and(|left| !left.send.is_zero()) {
         sleep(Duration::from_millis(5));
     }
+}
+
+/// The worker cannot use a late reply, so it does not matter what it says.
+#[test]
+fn a_late_reply_is_a_timeout_even_if_nobody_could_use_it() {
+    let program = Path::new("/usr/bin/true");
+    let case = |late: bool, installed: bool, text: &str| {
+        let seconds = if late { 2 } else { 1800 };
+        let plan = match installed {
+            true => pinned_for(program, seconds),
+            false => plan(seconds, 1),
+        };
+        let fake = Fake::new(move |worker, _| {
+            let line = match installed {
+                true => installed::ask(&worker.session, "low", 1, "first"),
+                false => {
+                    let ask = json!({"id":1,"input":"text"});
+                    json!({"version":2,"session":worker.session,"infer":ask}).to_string() + "\n"
+                }
+            };
+            worker.write(line.as_bytes());
+            assert_eq!(worker.line(), None);
+        });
+        *fake.0.exit.lock().unwrap() = (None, Some(0));
+        let runner = if installed {
+            let agent = Installed::labelled(program, plan.expected(), None).unwrap();
+            start_installed(&fake, &plan, agent, quota(&plan))
+        } else {
+            fake.create_with(&plan, WORKER, quota(&plan)).unwrap()
+        };
+        let (mut runner, _dir, broker, _) = signed_in(runner);
+        let mut provider = Counting(vec![], |call: &Call<'_>| {
+            if late {
+                sending_ends(call);
+            }
+            Outcome::Accepted {
+                provider_key: Id::of(b"reply"),
+                units: None,
+                reply: text.into(),
+            }
+        });
+        let trial = try_next(&mut runner, &broker, &mut provider, &never());
+        let ended = (trial.report().end, outcomes(&trial));
+        let end = if late { End::Timeout } else { End::Interrupted };
+        assert_eq!(ended, (end, vec![CallOutcome::Accepted]), "{text:?}");
+        let reason = if late { "task_timeout" } else { "uncertain" };
+        check_grade(runner, &fake, &plan, reason);
+    };
+    std::thread::scope(|scope| {
+        for late in [true, false] {
+            for (installed, text) in [(false, ""), (false, "a\0b"), (true, "{"), (true, "{}")] {
+                let case = &case;
+                scope.spawn(move || case(late, installed, text));
+            }
+        }
+    });
 }
 
 /// Whether the call was paid is one question. Who lost is another.

@@ -1502,6 +1502,8 @@ CASES = [
      "an_attempt_gives_up_after_a_minute_without_a_connection"),
     ("cli", "trial/subscription.rs", "self.offline = None;", "",
      "an_attempt_gives_up_after_a_minute_without_a_connection"),
+    ("cli", "trial/mod.rs", "            // After the deadline no reply can help the worker, whatever it says.\n            self.valid()?;\n", "",
+     "a_late_reply_is_a_timeout_even_if_nobody_could_use_it"),
     # Only a proof of a busy model at the deadline makes an open call a loss.
     ("cli", "trial/mod.rs", "let over = matches!(self.valid(), Err((End::Timeout, _)));", "let over = true;",
      "only_a_model_that_was_provably_busy_makes_an_open_call_a_loss"),

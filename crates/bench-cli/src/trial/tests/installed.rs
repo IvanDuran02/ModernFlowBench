@@ -15,7 +15,11 @@ pub(in crate::trial) fn plan(model: &str) -> Locked {
 
 /// A subscription plan for just this program.
 pub(in crate::trial) fn pinned(program: &Path) -> Locked {
+    pinned_for(program, 1800)
+}
+pub(in crate::trial) fn pinned_for(program: &Path, seconds: u64) -> Locked {
     let mut r = fixture::subscription_request();
+    r.config.timeout_seconds = seconds;
     r.expected.model_id = Some("gpt-5".to_owned().try_into().unwrap());
     let agent = Installed::labelled(program, &r.expected, None).unwrap();
     let subscription = r.config.subscription.as_mut().unwrap();

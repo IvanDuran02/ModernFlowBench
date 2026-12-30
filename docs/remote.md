@@ -39,7 +39,7 @@ A connection without any answer for about 30 seconds ends with an error.
 
 A key has 8 to 512 letters, digits or `-._~+/=`. It is kept in memory and goes to curl through the pipe. It is never in an argument, an environment variable or a file.
 
-**After a crash** the kernel writes no core file of this process or of anything it starts. Some systems hand every crash to a collector, which may store it in spite of that. So before a key is accepted, the kernel is also told to leave all memory out of what it hands over. If either setting fails, no key is accepted. The registers of the processor stay in such a report and can hold a few bytes.
+**After a crash** the kernel writes no core file of this process or of anything it starts. Some systems hand every crash to a collector, which may store it in spite of that. So before a key is accepted, the kernel is also told to leave all memory out of what it hands over. If either setting fails, no key is accepted. The registers of the processor stay in such a report. Right after curl has received the key, they can briefly hold all of it.
 
 This does not protect the key from other programs of the same user that read the memory of running processes, or from swap space that is not encrypted.
 

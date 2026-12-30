@@ -551,4 +551,7 @@ fn remote_key_has_a_narrow_shape_and_never_reaches_a_crash_report() {
     assert_eq!((core.current, core.maximum), (Some(0), Some(0)));
     let filter = fs::read_to_string("/proc/self/coredump_filter").unwrap();
     assert_eq!(filter.trim(), "00000000");
+    // The kernel refuses it.
+    let missing = Path::new("/proc/self/missing/coredump_filter");
+    assert_eq!(key::no_memory_in_crashes(missing), Err(NoKey::Memory));
 }

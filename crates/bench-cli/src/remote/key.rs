@@ -1,5 +1,5 @@
 use rustix::process::{Resource, Rlimit, setrlimit};
-use std::fs;
+use std::{fs, path::Path};
 
 /// The key that a person typed. It lives only in memory, so it can be neither
 /// printed, copied nor stored. Only [`super::Sender`] reads it.
@@ -15,7 +15,7 @@ pub enum NoKey {
 
 impl Key {
     pub fn new(typed: &str) -> Result<Self, NoKey> {
-        no_memory_in_crashes()?;
+        no_memory_in_crashes(Path::new("/proc/self/coredump_filter"))?;
         // The characters of a bearer token in RFC 6750. None of them ends a
         // quoted line of curl's configuration.
         let fits = |b: u8| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b);
@@ -40,8 +40,8 @@ impl Key {
 /// The limit alone is not enough: the kernel then still hands the crash to the
 /// system's collector, and Ubuntu's stores it. So the kernel also leaves all
 /// memory out of what it hands over. curl inherits both.
-fn no_memory_in_crashes() -> Result<(), NoKey> {
-    fs::write("/proc/self/coredump_filter", "0").map_err(|_| NoKey::Memory)?;
+pub(super) fn no_memory_in_crashes(filter: &Path) -> Result<(), NoKey> {
+    fs::write(filter, "0").map_err(|_| NoKey::Memory)?;
     let none = Rlimit {
         current: Some(0),
         maximum: Some(0),

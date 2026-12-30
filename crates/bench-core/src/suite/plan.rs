@@ -440,6 +440,29 @@ impl Suite {
         )
     }
 
+    /// What each arm would start with. This refuses everything that a proposal
+    /// can refuse without a driver, so that nobody waits for builds first.
+    pub fn starts(&self, components: &[u8], request: &Request) -> Result<Vec<Start>> {
+        let (_, arms) = self.arms(components, request)?;
+        Ok(arms.into_iter().map(|arm| arm.start).collect())
+    }
+
+    fn arms(&self, components: &[u8], request: &Request) -> Result<(Components, Vec<Arm>)> {
+        let profiles = request.check()?;
+        let components = Components::decode(components, &self.env.tree)?;
+        // The worker gets the name of the model along with its task.
+        let model = request.expected.model_id.as_deref().unwrap_or_default();
+        let model = [("expected.model_id", model.as_bytes())].into_iter();
+        if let Some(path) = leak(&self.markers, components.home().chain(model)) {
+            return Err(Refusal::Leak(path));
+        }
+        let arms = select(&components, &self.env.tree, &profiles, request.portable)?;
+        if (self.entries.len() * arms.len()) as u64 * request.config.repetitions > MAX_CELLS {
+            return Err(Refusal::Limit("cells"));
+        }
+        Ok((components, arms))
+    }
+
     fn propose_as(
         &self,
         components: &[u8],
@@ -451,26 +474,15 @@ impl Suite {
     ) -> Result<Draft> {
         let identity = &self.env.identity;
         let mut session = Session::new(driver, identity, vec![], Objects::default())?;
-        let profiles = request.check()?;
         let route = request.config.subscription.as_ref();
         if matches!(format, Format::Subscription) != route.is_some()
             || route.is_some() && (!detailed || pin.is_none())
         {
             return Err(Refusal::Format("plan"));
         }
-        let components = Components::decode(components, &self.env.tree)?;
-        // The worker gets the name of the model along with its task.
-        let model = request.expected.model_id.as_deref().unwrap_or_default();
-        let model = [("expected.model_id", model.as_bytes())].into_iter();
-        if let Some(path) = leak(&self.markers, components.home().chain(model)) {
-            return Err(Refusal::Leak(path));
-        }
-        let arms = select(&components, &self.env.tree, &profiles, request.portable)?;
+        let (components, arms) = self.arms(components, &request)?;
         let (config, repetitions) = (&request.config, request.config.repetitions);
-        if (self.entries.len() * arms.len()) as u64 * repetitions > MAX_CELLS {
-            return Err(Refusal::Limit("cells"));
-        }
-
+        let profiles = config.profiles.iter().copied().collect();
         let managed = components.managed(&profiles);
         let lacking = |path: &str| managed.iter().any(|rule| covers(rule, path));
         let mut excluded = Vec::new();
@@ -640,6 +652,11 @@ impl Draft {
     #[must_use]
     pub fn excluded(&self) -> &[Exclusion] {
         &self.excluded
+    }
+    /// What each arm starts with. A worker that cannot use one of them must
+    /// not get this plan.
+    pub fn starts(&self) -> impl Iterator<Item = &Start> {
+        self.starts.values()
     }
     /// `confirmed` is the digest that a person approved.
     pub fn lock(self, confirmed: &str) -> Result<Locked> {

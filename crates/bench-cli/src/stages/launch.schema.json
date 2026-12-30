@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Private launch stage, version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "record",
+    "digest"
+  ],
+  "properties": {
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "id",
+        "environment_id",
+        "plan_digest",
+        "agent"
+      ],
+      "properties": {
+        "format": {
+          "const": "launch-stage-1"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^launch_[0-9a-f]{32}$",
+          "maxLength": 39
+        },
+        "environment_id": {
+          "type": "string",
+          "pattern": "^environment_[0-9a-f]{32}$",
+          "maxLength": 44
+        },
+        "plan_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64
+        },
+        "agent": {
+          "$ref": "../preset.schema.json"
+        }
+      }
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    }
+  }
+}

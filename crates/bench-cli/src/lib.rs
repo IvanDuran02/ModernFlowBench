@@ -7,6 +7,7 @@ pub mod output;
 pub mod permission;
 pub mod preflight;
 pub mod prepare;
+pub mod preset;
 pub mod report;
 pub mod supervisor;
 use ids::Namespace;

@@ -846,6 +846,20 @@ fn component_documents_cannot_hide_or_smuggle_files() {
         };
         assert_eq!(refused(&forget), Some(Refusal::Unreviewed(path.into())));
     }
+    // A person gets all of them at once. A folder can own several files.
+    let mut fixture = Fixture::load();
+    let left = |fixture: &Fixture| {
+        let tree = fixture.tree().unwrap();
+        unreviewed(fixture.0["components"].to_string().as_bytes(), &tree).unwrap()
+    };
+    assert_eq!(left(&fixture), Vec::<String>::new());
+    let rows = &mut fixture.0["components"]["components"];
+    let rows = rows.as_array_mut().unwrap();
+    rows.retain(|row| row["component_id"] != "readme" && row["component_id"] != "rates_skill");
+    assert_eq!(
+        left(&fixture),
+        [".agents/skills/rates/SKILL.md", "README.md"]
+    );
     type Row<'a> = (&'a str, &'a str, Value);
     let home = |path: &str, data: &str| json!({"files":{path:text(data)}});
     let table: [Row; 32] = [

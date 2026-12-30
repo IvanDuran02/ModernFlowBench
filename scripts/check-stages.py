@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from jsonschema import Draft202012Validator as Validator
+from referencing import Registry, Resource
 
 if not __debug__:
     raise SystemExit("Run without -O so assertions are checked.")
@@ -65,11 +66,11 @@ for (stage, key), sample in zip(objects, examples, strict=True):
         assert not validator.is_valid(dict(entry, record=changed)), f"invalid {field}"
 
 
-def check(schema_file, example_file, record, invalid):
+def check(schema_file, example_file, record, invalid, registry=Registry()):
     """Compare an example with values computed here, then break every field."""
     schema = json.loads(schema_file.read_text())
     Validator.check_schema(schema)
-    validator = Validator(schema)
+    validator = Validator(schema, registry=registry)
     encoded = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
     entry = dict(record=record, digest=sha256(encoded).hexdigest())
     assert entry == json.loads(example_file.read_text()), f"wrong {example_file.name}"
@@ -113,6 +114,33 @@ check(folder / "validation.schema.json", folder / "validation.example.json", dic
     ("cases_id", "candidate1_" + digits), ("positions", []), ("positions", [0]), ("positions", [1, 1]),
     ("positions", "1"), ("subject", None), ("object_digest", "a" * 63), ("suite_id", suite_id),
 ])
+# The file that a person writes, and the record that keeps it for a plan.
+agent = json.loads((folder.parent / "preset.example.json").read_text())
+schema = json.loads((folder.parent / "preset.schema.json").read_text())
+Validator.check_schema(schema)
+validator = Validator(schema)
+validator.validate(agent)
+validator.validate(dict(agent, effort=None, model="vendor/a.b:c"))
+for part, name in [(agent, name) for name in agent] + [(agent[part], name) for part in ["subscription", "limits"] for name in agent[part]]:
+    kept = part.pop(name)
+    assert not validator.is_valid(agent), f"missing {name}"
+    part[name] = kept
+for field, value in [
+    ("format", "agent-preset-2"), ("harness", "codex"), ("program", "opencode"), ("model", "two words"), ("model", ".5"),
+    ("model", "name#high"),
+    ("effort", ""), ("output_tokens", 0), ("calls_per_attempt", 10_001), ("max_retries", 2), ("api_key", "secret"),
+    *[("subscription", dict(agent["subscription"], destination=place)) for place in [
+        "http://example.com", "https://", "https:///v1", "https://key@example.com", "https://example.com/?key=1"]],
+    ("subscription", dict(agent["subscription"], account=" ")), ("limits", dict(agent["limits"], memory_mib=0)),
+]:
+    assert not validator.is_valid({**agent, field: value}), f"accepts {field}: {value}"
+check(folder / "launch.schema.json", folder / "launch.example.json", dict(
+    format="launch-stage-1", id="launch_" + digits, environment_id="environment_" + digits,
+    plan_digest=sha256(b"synthetic plan").hexdigest(), agent=agent,
+), [
+    ("format", "launch-stage-2"), ("id", "plan_" + digits), ("environment_id", "../environment"),
+    ("plan_digest", "a" * 63), ("agent", dict(agent, api_key="secret")), ("allowed", True),
+], Registry().with_resource("../preset.schema.json", Resource.from_contents(schema)))
 grants = folder.parent / "permission"
 check(grants / "schema.json", grants / "example.json", dict(
     format="grant-1", id="grant_" + digits, operation="build", subject=pinned,
@@ -121,4 +149,4 @@ check(grants / "schema.json", grants / "example.json", dict(
     ("format", "grant-2"), ("id", "stage_" + digits), ("operation", "send"), ("subject", "*"),
     ("user", -1), ("granted_ms", 1.5), ("until", "forever"),
 ])
-print("Private discovery, environment, cases, validation, suite, plan and permission records match their independent examples.")
+print("Private discovery, environment, cases, validation, suite, plan, launch and permission records match their independent examples.")

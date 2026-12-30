@@ -165,15 +165,12 @@ fn the_observer_needs_its_own_time_and_survives_an_oom_kill() {
     }
 }
 
-#[test]
-fn every_service_needs_capacity_for_its_actual_source_tree() {
-    let (record, base) = example();
-    let pin = review(&record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
-    let dir = crate::broker::tests::Scratch::new();
-    let store = Store::create(&dir.0.join("store")).unwrap();
-    let mut driver = Project {
-        store: &store,
-        base: &base,
+/// A project whose tools are never started.
+fn idle<'a>(store: &'a Store, base: &'a Tree, record: &'a Record) -> Project<'a> {
+    let pin = review(record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
+    Project {
+        store,
+        base,
         recipe: &record.recipe,
         tools: Installation::default().verify(&Default::default()).unwrap(),
         identity: pin.digest(),
@@ -191,7 +188,36 @@ fn every_service_needs_capacity_for_its_actual_source_tree() {
             enforced: true,
         },
         strict: false,
-    };
+    }
+}
+
+#[test]
+fn only_a_grade_counts_a_limit_as_a_missing_answer() {
+    let (record, base) = example();
+    let dir = crate::broker::tests::Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let grade = idle(&store, &base, &record);
+    let ask = json!({"recipe":record.recipe,"inputs":["1"]});
+    let mut sent = ask.clone();
+    sent["stage_seconds"] = json!(30);
+    sent["question_seconds"] = json!(2);
+    sent["strict"] = json!(false);
+    assert_eq!(grade.job(ask.clone()), sent);
+    let qualify = json!({"recipe":record.recipe,"qualify":"rates"});
+    assert_eq!(grade.job(qualify)["strict"], true, "no grade yet");
+    assert_eq!(
+        grade.strict().job(ask)["strict"],
+        true,
+        "the author's edits"
+    );
+}
+
+#[test]
+fn every_service_needs_capacity_for_its_actual_source_tree() {
+    let (record, base) = example();
+    let dir = crate::broker::tests::Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let mut driver = idle(&store, &base, &record);
     let mut files = base.files().clone();
     files.insert("extra".into(), File::new(false, b"x"));
     let bigger = Tree::new(files).unwrap();

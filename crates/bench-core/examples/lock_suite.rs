@@ -236,10 +236,14 @@ fn main() -> Result<()> {
         }),
     )?;
     let (subscription_plan, subscription) = lock(&fixture, subscription_request())?;
+    let mut unset = subscription_request();
+    unset.expected.effort = None;
+    let (_, unset_effort) = lock(&fixture, unset)?;
     let subscription_run = subscribed(&subscription_plan)?;
     println!(
         "{}",
         json!({"portable":portable,"full":full,"run":run,"linked":linked,"prepared":prepared,"subscription":subscription,
+            "unset_effort":unset_effort,
             "subscription_run":subscription_run,"pinned":explained,"verifier":verifier,"verifier_digest":verifier.digest()})
     );
     Ok(())

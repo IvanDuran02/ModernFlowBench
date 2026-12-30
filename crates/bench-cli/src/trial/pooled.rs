@@ -681,6 +681,56 @@ mod tests {
         }
     }
 
+    /// Everything of the fake sandbox, but in a pool.
+    struct Mixed(super::super::tests::Fake, Pooled);
+
+    impl Host for Mixed {
+        fn pool(&self) -> Option<&Pooled> {
+            Some(&self.1)
+        }
+        fn ready(&self) -> Result<()> {
+            self.0.ready()
+        }
+        fn digest(&self) -> String {
+            self.1.digest()
+        }
+        fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
+            self.0.open(spec)
+        }
+        fn clear(&self, name: &str) -> Result<Proof> {
+            self.0.clear(name)
+        }
+    }
+
+    /// Such a program never ran in one, so its sandbox is not there.
+    #[test]
+    fn a_pool_does_not_end_an_installed_program() {
+        use super::super::tests::{Fake, installed, never, setup};
+        let plan = installed::plan("gpt-5");
+        let fake = Fake::new(|_, _| ());
+        let path = fake.dir().with_file_name("program");
+        installed::executable(&path, b"installed");
+        let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
+        let mut runner = installed::start(&fake, &plan, agent, setup().limits);
+        runner.crash = Some("launched");
+        let turn = runner.turn().unwrap().unwrap();
+        assert!(runner.run(turn, None, &never()).is_err());
+        drop(runner);
+        fake.events();
+        let (dir, _owner, identity) = admission::tests::waiting_trial();
+        let pool = Pooled {
+            dir: fake.dir(),
+            pool: dir.0.clone(),
+            identity,
+            slot: RefCell::default(),
+            machine: None,
+        };
+        let host = Box::new(Mixed(fake.clone(), pool));
+        let opened = Runner::open_on(host, &fake.dir(), &plan);
+        assert_eq!(opened.err(), Some(Error::Version));
+        assert!(fake.events().is_empty());
+    }
+
     #[test]
     fn pooled_start_frees_the_worker_copy_and_respects_the_group_limit() {
         use rustix::fs::{MemfdFlags, memfd_create};

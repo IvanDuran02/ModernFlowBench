@@ -149,7 +149,7 @@ The sandbox has a higher out-of-memory kill priority than the outside observer. 
 
 ## One grade per scheduled place
 
-The subscription runner keeps [each attempt](trials.md#subscription-trials) in the run journal. The private subscription formats and `paired-subscription-1` stay open for corrections until the OpenCode integration in M3.4c merges.
+The subscription runner keeps [each attempt](trials.md#subscription-trials) in the run journal. The subscription formats and `paired-subscription-1` are fixed.
 
 A subscription run allows one repeat of a place when the plan permits it and a provider limit observed by the coordinator ended the original attempt. Both launches need grades. Each keeps its own trial, window, usage and activity. If the allowance ran out, the repeat must belong to a new window of the same account. Closing before a repeat leaves the original `invalid/infra` result. A later place cannot take the repeat's turn.
 

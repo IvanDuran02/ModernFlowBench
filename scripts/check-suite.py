@@ -789,6 +789,11 @@ subscription_request = dict(request, expected=dict(request["expected"], effort="
                             config=dict(request["config"], config_version="subscription-1",
                                         max_spend_usd_micros=None, subscription=declaration))
 assert check(bundles["subscription"], fixture, subscription_request) == portable
+# A model without levels of effort. The provider decides, so nothing may claim a match.
+unset = dict(subscription_request, expected=dict(subscription_request["expected"], effort=None))
+assert check(bundles["unset_effort"], fixture, unset) == portable
+assert "expected.effort" in bundles["unset_effort"]["review"]["policy"]["matched_blockers"]
+assert "expected.effort" not in bundles["subscription"]["review"]["policy"]["matched_blockers"]
 # The same project after its owner decided that nothing blocked matters.
 settled = deepcopy(fixture)
 for row in settled["components"]["components"]:
@@ -991,7 +996,8 @@ invalid = {
         lambda d: d["request"]["config"].pop("subscription"),
         lambda d: d["request"]["config"]["subscription"].pop("settings_digest"),
         lambda d: d["request"]["config"]["subscription"].update(account_digest="account"),
-        lambda d: d["request"]["expected"].update(effort=None)],
+        lambda d: d["request"]["expected"].update(model_id=None),
+        lambda d: d["request"]["expected"].update(effort="")],
     "locked-plan-1": [
         lambda d: d["request"].pop("portable"), lambda d: d.update(suite_digest="0"),
         lambda d: d.update(generated_dirs={})],

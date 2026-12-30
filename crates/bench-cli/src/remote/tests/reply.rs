@@ -183,6 +183,8 @@ fn remote_reply_without_its_proper_end_is_cut_off() {
             pieces.insert(place, piece.clone());
             assert_eq!(told(&pieces), Told::Failed, "{piece} {place}");
         }
+        // Mostly nothing comes after it.
+        assert_eq!(told(&[good[0].clone(), piece]), Told::Failed);
     }
 }
 

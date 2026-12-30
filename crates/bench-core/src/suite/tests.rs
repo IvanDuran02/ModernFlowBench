@@ -332,6 +332,86 @@ fn equal_observations_are_stored_once() {
     assert_eq!(observations(&suite(20)), 1 + 4);
 }
 
+/// The author of a rejected case learns why, but the suite keeps the same
+/// bytes as without a reason.
+#[test]
+fn a_reason_is_told_but_never_frozen() {
+    let suite = |at: usize, what: &Observation| {
+        let what = what.clone();
+        let mut driver = Faulty(0, move |n, seen| if n == at { what.clone() } else { seen });
+        Fixture::load().suite(&mut driver).unwrap()
+    };
+    let ghost = &Observation::Unresolved("ghost".into());
+    let (broken, lost, unlinked) = (
+        &Observation::Broken,
+        &Observation::Lost,
+        &Observation::Unlinked,
+    );
+    // Two calls check the project, two run the original project as a control
+    // and two the partial solution. The next one is the correct solution.
+    for (what, plain, says) in [
+        (unlinked, lost, "separate program"),
+        (ghost, broken, "`ghost`"),
+    ] {
+        let (told, plain) = (suite(7, what), suite(7, plain));
+        assert_eq!(told.digest(), plain.digest());
+        assert!(told.objects() == plain.objects());
+        let details = |suite: &Suite| -> Vec<_> {
+            let rows = suite.rejected().iter();
+            rows.filter_map(|r| r.detail.clone()).collect()
+        };
+        let [detail] = &details(&told)[..] else {
+            panic!("one rejected case has a reason")
+        };
+        assert!(
+            detail.starts_with("reference: ") && detail.contains(says),
+            "{detail}"
+        );
+        assert!(details(&plain).is_empty());
+        let objects = told.objects().clone();
+        let copy = Suite::reopen(told.digest(), |id| Some(objects.get(id)?.to_vec())).unwrap();
+        assert!(details(&copy).is_empty());
+    }
+}
+
+#[test]
+fn an_observation_with_a_reason_needs_its_own_format_and_evidence() {
+    let load = |documents: &[Value], explained| {
+        let mut objects = Objects::default();
+        let row = |document| json!({"request_digest":"0".repeat(64),"seen_digest":objects.keep(document)});
+        let calls: Vec<_> = documents.iter().map(row).collect();
+        let calls: Vec<driver::Call> = serde_json::from_value(json!(calls)).unwrap();
+        let object = &mut |id: &str| Some(objects.get(id)?.to_vec());
+        driver::Replay::load("driver", &calls, explained, object).is_ok()
+    };
+    let one = |seen: Value| json!({"format":"observation-1","seen":seen});
+    let two = |seen: Value| json!({"format":"observation-2","seen":seen});
+    let answers = json!({"answers":[["a", null]]});
+    for plain in [json!("broken"), json!("lost"), answers] {
+        assert!(load(&[one(plain.clone())], false));
+        assert!(!load(&[one(plain.clone())], true));
+        assert!(!load(&[two(plain.clone())], false));
+        assert!(!load(&[two(plain.clone())], true));
+        assert!(load(&[one(plain), two(json!("unlinked"))], true));
+    }
+    for (seen, valid) in [
+        (json!("unlinked"), true),
+        (json!({"unresolved":"ghost-2_x"}), true),
+        (json!({"unresolved":"g".repeat(64)}), true),
+        (json!({"unresolved":"g".repeat(65)}), false),
+        (json!({"unresolved":""}), false),
+        (json!({"unresolved":"2x"}), false),
+        (json!({"unresolved":"gh ost"}), false),
+        (json!("unresolved"), false),
+        (json!({"unlinked":"ghost"}), false),
+    ] {
+        assert_eq!(load(&[two(seen.clone())], true), valid, "{seen}");
+        assert!(!load(&[two(seen.clone())], false), "{seen}");
+        assert!(!load(&[one(seen.clone())], true), "{seen}");
+        assert!(!load(&[one(seen.clone())], false), "{seen}");
+    }
+}
+
 #[test]
 fn evidence_from_another_driver_is_refused() {
     struct Other;
@@ -766,6 +846,20 @@ fn component_documents_cannot_hide_or_smuggle_files() {
         };
         assert_eq!(refused(&forget), Some(Refusal::Unreviewed(path.into())));
     }
+    // A person gets all of them at once. A folder can own several files.
+    let mut fixture = Fixture::load();
+    let left = |fixture: &Fixture| {
+        let tree = fixture.tree().unwrap();
+        unreviewed(fixture.0["components"].to_string().as_bytes(), &tree).unwrap()
+    };
+    assert_eq!(left(&fixture), Vec::<String>::new());
+    let rows = &mut fixture.0["components"]["components"];
+    let rows = rows.as_array_mut().unwrap();
+    rows.retain(|row| row["component_id"] != "readme" && row["component_id"] != "rates_skill");
+    assert_eq!(
+        left(&fixture),
+        [".agents/skills/rates/SKILL.md", "README.md"]
+    );
     type Row<'a> = (&'a str, &'a str, Value);
     let home = |path: &str, data: &str| json!({"files":{path:text(data)}});
     let table: [Row; 32] = [

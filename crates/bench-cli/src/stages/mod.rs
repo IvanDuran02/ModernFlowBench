@@ -2,11 +2,13 @@
 mod cases;
 mod environment;
 mod frozen;
+mod launch;
 mod validation;
 use crate::{broker, broker::storage, suite};
 pub use cases::{Cases, cases, save_cases};
 pub use environment::{Environment, environment, save_environment};
 pub use frozen::{plan, save_plan, save_suite, suite};
+pub use launch::{Launch, launch, save_launch};
 use modernflowbench_core::{
     inventory::digest,
     suite::{Namespace, Sha},

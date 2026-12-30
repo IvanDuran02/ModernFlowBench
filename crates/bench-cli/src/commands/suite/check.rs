@@ -203,7 +203,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
             Ok((
                 "Suite frozen. Its cases told the example edits apart, which does not show that they notice every mistake. No worker has run.",
                 format!(
-                    "{text}\nSuite       {id}   Local only\nNext        nothing yet. This version cannot plan a comparison"
+                    "{text}\nSuite       {id}   Local only\nNext        bench plan --suite {id} --agent FILE --setup FILE"
                 ),
             ))
         }

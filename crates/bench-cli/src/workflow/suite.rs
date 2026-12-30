@@ -150,7 +150,8 @@ pub fn build(state: &Path, selection: &Selection) -> Result<Vec<Candidate>, Stop
     Ok(authored.tasks().map(saved).collect())
 }
 
-fn read(path: &Path, project: &Path) -> Result<Vec<u8>, Stop> {
+/// A file that a person wrote, from outside of the project.
+pub(super) fn read(path: &Path, project: &Path) -> Result<Vec<u8>, Stop> {
     // Never wait for a pipe. Nothing else than a file has a stable content.
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = openat(CWD, path, flags, Mode::empty()).map_err(|_| Stop::Unreadable)?;
@@ -176,9 +177,22 @@ pub fn marker() -> Option<String> {
     Some(format!("mfb-canary-{}", stages::random().ok()?))
 }
 
+/// No edit of the cases file helps with this build.
+const RECIPE: &str = "This version cannot grade the build of this environment. Another version may have prepared it. Run bench prepare for the project again and use the new ID.";
+
 /// The verifier that this file asks for. A person approves it before it runs.
 fn pin(authored: &Authored, record: &Record) -> Result<Verification, Refusal> {
     let own = authored.verifier();
+    let review = project::review(
+        record,
+        own.probe.clone(),
+        own.project_tests.clone(),
+        own.limits(&record.limits)?,
+        own.question_timeout_seconds,
+    );
+    if matches!(review, Err(Error::Unsupported(_))) {
+        return Err(Refusal::Prepared(RECIPE));
+    }
     // Only a library can be linked to a probe, and only a program has input.
     let library = record.recipe.argv.iter().any(|arg| arg == "--lib");
     match (&own.probe, library) {
@@ -188,13 +202,6 @@ fn pin(authored: &Authored, record: &Record) -> Result<Verification, Refusal> {
         }
         _ => {}
     }
-    let review = project::review(
-        record,
-        own.probe.clone(),
-        own.project_tests.clone(),
-        own.limits(&record.limits)?,
-        own.question_timeout_seconds,
-    );
     review.map_err(|error| match error {
         Error::Invalid(why) => why,
         _ => Refusal::Config("verifier"),

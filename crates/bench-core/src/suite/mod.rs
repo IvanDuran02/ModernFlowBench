@@ -72,7 +72,7 @@ pub use plan::{
     Billing, Cell, Config, Draft, Exclusion, GeneratedDirs, Identity, Locked, MAX_LEASE_SECONDS,
     Repository, Request, Subscription, TRIAL_GRACE_SECONDS,
 };
-pub use profile::{Profile, Start};
+pub use profile::{Profile, Start, unreviewed};
 pub use records::{Id, Namespace, Objects, Sha, Stamp};
 pub use run::{
     CallOutcome, Edit, End, Limits, MAX_OPERATIONS, Measure, Missing, ObservedControls, Omitted,

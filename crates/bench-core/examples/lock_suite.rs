@@ -1,6 +1,7 @@
 //! Lock plans for the synthetic parcel project, record two runs, and
 //! print every object behind them. `scripts/check-suite.py` derives the same
 //! results on its own.
+use modernflowbench_core::inventory::digest;
 use modernflowbench_core::suite::{
     CallOutcome, CellRecord, Draft, Driver, End, Grade, Grader, Locked, Measure, Missing, Objects,
     Observation, ObservedControls, Profile, Proof, ProviderCall, ProviderLimit, ProviderReport,
@@ -178,6 +179,24 @@ impl Driver for &Drift {
     }
 }
 
+// The same answers from a pinned verifier that names a package it could not
+// get for every project that does not build.
+struct Pinned(Value);
+impl Driver for Pinned {
+    fn identity(&self) -> String {
+        digest(&self.0)
+    }
+    fn verifier(&self) -> Option<Value> {
+        Some(self.0.clone())
+    }
+    fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+        match Parcel.observe(tree, queries, seed) {
+            Observation::Broken => Observation::Unresolved("spare-part".into()),
+            seen => seen,
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let fixture = Fixture::load();
     let mut three = request();
@@ -191,8 +210,20 @@ fn main() -> Result<()> {
     };
     let mut parcel = Parcel;
     let mut grader = Grader::check(&plan, &run, stamp.clone(), &mut parcel)?;
+    let pin = json!({"format":"verifier-1","recipe":"parcel","script_digest":"a".repeat(64),
+        "toolchain_digest":"b".repeat(64),"isolation":"bubblewrap","memory_bytes":256<<20,
+        "tasks":32,"timeout_seconds":60,"cpu_percent":100});
+    let mut pinned = Pinned(pin);
+    let mut other = Grader::check(&plan, &run, stamp.clone(), &mut pinned)?;
+    let mut explained = Vec::new();
     let mut trials = Vec::new();
     for trial in fixture.trials(&plan, &run)? {
+        if let Some(grade) = other.grade(&trial)? {
+            explained.push(
+                json!({"digest":grade.digest(),"objects":texts(grade.objects()),
+                "cell":cell(grade.cell()),"explanation":grade.explanation()}),
+            );
+        }
         let result = trial.result().map(|tree| tree.digest());
         let mut grades = Vec::new();
         if let Some(first) = grader.grade(&trial)? {
@@ -254,7 +285,7 @@ fn main() -> Result<()> {
         "{}",
         json!({"portable":portable,"full":full,"run":run,"linked":linked,"prepared":prepared,"subscription":subscription,
             "unset_effort":unset_effort,
-            "subscription_run":subscription_run,"verifier":verifier,"verifier_digest":verifier.digest()})
+            "subscription_run":subscription_run,"pinned":explained,"verifier":verifier,"verifier_digest":verifier.digest()})
     );
     Ok(())
 }

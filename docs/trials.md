@@ -255,7 +255,7 @@ A provider hears of a cancellation at once and can stop waiting. After the deadl
 If the reply is still not complete by then, there are two questions with separate answers:
 
 - **What did the call use?** Nobody knows. It stays `uncertain` and is never sent again. What the attempt has reserved stays used up.
-- **Does the attempt count?** On a declared subscription the [provider's evidence](broker.md#sending-a-request) decides. If the connection was alive after the deadline, the model was too slow and the trial is a `timeout`. If it broke, or nobody can show that it was alive, the trial is `unsettled`.
+- **Does the attempt count?** On a declared subscription the [provider's evidence](broker.md#sending-a-request) decides. If the connection was alive after the deadline, the model was too slow and the trial is a `timeout`. Its `detail` says “the model was still answering” or “no part of the reply had come”. Both count the same. If it broke, or nobody can show that it was alive, the trial is `unsettled`.
 
 If both cases were `unsettled`, the arm with the slower model would lose too few attempts, and nobody would see it. An answer to a keepalive only shows that the line to the provider was up. A provider that accepts a request and then does nothing therefore counts as slow.
 
@@ -282,7 +282,7 @@ If both cases were `unsettled`, the arm with the slower model would lose too few
 
 ## Private formats
 
-**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3` and versions 3 and 4 of the run journal, since a trial with OpenCode records its model, tokens and calls. `trial-3` becomes fixed with the first real run in M3.6. Until then nobody has data in it, and it was changed once, to allow a `timeout` whose last call is `uncertain`. Earlier records keep their original bytes and digests.
+**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3` and versions 3 and 4 of the run journal, since a trial with OpenCode records its model, tokens and calls. `trial-3` becomes fixed with the first comparison in M3.7. The real calls in M3.6 are tests, and nobody has to be able to read their records later. The format was changed once, to allow a `timeout` whose last call is `uncertain`. Earlier records keep their original bytes and digests.
 
 The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting. In the third the [provider's own numbers](#reported-usage) count.
 

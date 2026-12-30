@@ -74,7 +74,11 @@ pub enum Outcome {
     /// `Left::send` was zero. It never broke. Only the complete reply is
     /// missing, so the model was too slow. What the call has used is as open
     /// as below. Report it when nobody waits any more, and never in doubt.
-    Late,
+    Late {
+        /// A part of the reply itself had come, not only a header or a
+        /// keepalive. It changes nothing but the explanation.
+        answering: bool,
+    },
     /// Everything else. With a time, nobody uses this account window before.
     Uncertain { retry_at_boot_ms: Option<i64> },
 }

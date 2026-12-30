@@ -1118,8 +1118,9 @@ struct Exchange {
     text: String,
     /// Why the broker does not know how much of the allowance it used.
     unknown: Option<Missing>,
-    /// The model was provably still busy after the deadline.
-    late: bool,
+    /// The model was provably still busy after the deadline, and whether a part
+    /// of its reply had come.
+    late: Option<bool>,
 }
 
 fn marked(what: &str) -> (End, String) {
@@ -1337,7 +1338,7 @@ impl Talk<'_> {
     /// lost in between or during the call, its successor knows the request, and
     /// nobody sends it again.
     fn dispatch(&self, to: &mut Inference<'_>, request: Request, input: &str) -> Ended<Exchange> {
-        let (mut text, mut unknown, mut late) = (String::new(), None, false);
+        let (mut text, mut unknown, mut late) = (String::new(), None, None);
         let provider = &mut *to.provider;
         let send = |call: &broker::Call<'_>| {
             let mut outcome = provider.send(input, call);
@@ -1352,8 +1353,11 @@ impl Talk<'_> {
                     text = std::mem::take(reply);
                     unknown = Some(Missing::Disputed);
                 }
-                // Earlier it would prove nothing about the deadline.
-                Outcome::Late => late = matches!(self.valid(), Err((End::Timeout, _))),
+                Outcome::Late { answering } => {
+                    // Earlier it would prove nothing about the deadline.
+                    let over = matches!(self.valid(), Err((End::Timeout, _)));
+                    late = over.then_some(*answering);
+                }
                 _ => (),
             }
             outcome

@@ -285,38 +285,50 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
         name: &'static str,
         /// The provider returns only after the deadline.
         after: bool,
-        /// It says that the model was still busy.
-        proof: bool,
+        /// It says that the model was still busy, and whether a part of the
+        /// reply had come.
+        proof: Option<bool>,
         cancelled: bool,
         waited: bool,
         killed: bool,
         end: End,
+        detail: &'static str,
         reason: &'static str,
     }
     let usual = |name| Case {
         name,
         after: true,
-        proof: true,
+        proof: Some(true),
         cancelled: false,
         waited: false,
         killed: false,
         end: End::Unsettled,
+        detail: "Provider outcome unknown.",
         reason: "uncertain",
     };
     let cases = [
         Case {
             end: End::Timeout,
+            detail: "At the deadline the model was still answering.",
             reason: "task_timeout",
             ..usual("a busy model")
         },
         Case {
+            proof: Some(false),
+            end: End::Timeout,
+            detail: "At the deadline no part of the reply had come.",
+            reason: "task_timeout",
+            ..usual("a model that has not begun to answer")
+        },
+        Case {
             waited: true,
             end: End::Timeout,
+            detail: "At the deadline the model was still answering.",
             reason: "infra",
             ..usual("a busy model after a pause of the provider")
         },
         Case {
-            proof: false,
+            proof: None,
             ..usual("a broken connection, or no proof")
         },
         Case {
@@ -326,17 +338,20 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
         Case {
             cancelled: true,
             end: End::Cancelled,
+            detail: "",
             ..usual("a busy model and a cancellation")
         },
         Case {
-            proof: false,
+            proof: None,
             after: false,
             cancelled: true,
             end: End::Cancelled,
+            detail: "",
             ..usual("a cancellation")
         },
         Case {
             killed: true,
+            detail: "At the deadline the model was still answering.",
             ..usual("a busy model and a worker without memory")
         },
     ];
@@ -362,7 +377,8 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
                 sending_ends(call);
             }
             cancel.store(case.cancelled, Ordering::Relaxed);
-            if case.proof { Outcome::Late } else { unclear() }
+            case.proof
+                .map_or_else(unclear, |answering| Outcome::Late { answering })
         });
         let turn = runner.turn().unwrap().unwrap();
         let trial = runner
@@ -370,6 +386,8 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
             .unwrap();
         let sent = 1 + usize::from(case.waited);
         assert_eq!(trial.report().end, case.end, "{}", case.name);
+        let detail = trial.report().detail.as_deref().unwrap_or_default();
+        assert!(detail.starts_with(case.detail), "{}: {detail}", case.name);
         assert_eq!(provider.0.len(), sent, "{}", case.name);
         // The account does not know what it paid for in any of them.
         let last = trial.provider().unwrap().calls.last().unwrap();
@@ -405,7 +423,7 @@ fn a_run_goes_on_after_a_call_that_stays_open() {
             match (calls, end) {
                 (1, End::Timeout) => {
                     sending_ends(call);
-                    Outcome::Late
+                    Outcome::Late { answering: false }
                 }
                 (1, _) => unclear(),
                 _ => reply(calls),
@@ -551,7 +569,11 @@ fn an_older_plan_takes_no_missing_connection_for_a_loss() {
     for (outcome, end, detail) in [
         (Outcome::Unsent, End::Interrupted, "No connection"),
         (unclear(), End::Unsettled, "Uncertain"),
-        (Outcome::Late, End::Unsettled, "Uncertain"),
+        (
+            Outcome::Late { answering: true },
+            End::Unsettled,
+            "Uncertain",
+        ),
         (reply(1), End::Unsettled, "Uncertain"),
     ] {
         let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));

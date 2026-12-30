@@ -600,7 +600,7 @@ impl Broker {
             // Without a contract for it, nobody knows what this cost.
             Outcome::Accepted { .. }
             | Outcome::Refused(_)
-            | Outcome::Late
+            | Outcome::Late { .. }
             | Outcome::Uncertain { .. } => Err(Error::Uncertain),
         }
     }

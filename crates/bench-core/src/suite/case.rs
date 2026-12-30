@@ -15,6 +15,14 @@ const MAX_CHECKS: usize = 1_000;
 const CANARY: &str = "mfb-canary-";
 const CANARY_LEN: usize = CANARY.len() + 32;
 
+/// The markers that stand literally in these bytes, valid or not.
+pub(super) fn literal(bytes: &[u8]) -> BTreeSet<&[u8]> {
+    let places = bytes.windows(CANARY_LEN);
+    places
+        .filter(|w| w.starts_with(CANARY.as_bytes()))
+        .collect()
+}
+
 /// Grader files carry a unique marker, so an exact copy is easy to find in
 /// anything a worker could read. Encoded or paraphrased copies are not found.
 pub(super) fn leak<'a>(

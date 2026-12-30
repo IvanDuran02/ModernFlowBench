@@ -2,7 +2,7 @@
 //! example edits. Every ID, digest and frozen record is derived from it.
 use super::{
     Refusal, Result,
-    case::{Check, Files, Requirement, Task},
+    case::{Check, Files, Requirement, Task, leak, literal},
     driver::{Driver, Observation, Query},
     freeze::{Cases, Environment},
     hash,
@@ -18,7 +18,7 @@ use serde::{
     de::{DeserializeOwned, IgnoredAny},
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const FORMAT: &str = "authored-cases-1";
 
@@ -101,6 +101,10 @@ impl Fault {
             ..Self::file(Refusal::Format("cases"))
         }
     }
+    fn case(position: usize, case: &Case, reason: &'static str) -> Self {
+        let id = candidate(&unsaved(), position);
+        Self::file(Refusal::Case(id, reason)).of(position, &case.task_id)
+    }
     fn of(mut self, case: usize, task: &str) -> Self {
         self.case = Some(case);
         self.task = task.into();
@@ -121,8 +125,13 @@ pub struct Authored {
     document: Value,
     verifier: Verifier,
     cases: Vec<(usize, Case)>,
-    /// Cases with another shape, which `cases` lacks.
+    /// Cases that could not be read, which `cases` lacks.
     faults: Vec<Fault>,
+}
+
+/// The set of a file that nobody has saved yet.
+fn unsaved() -> Namespace {
+    Namespace::try_from("0".repeat(32)).expect("namespace")
 }
 
 impl Authored {
@@ -139,7 +148,24 @@ impl Authored {
             }
             vec![fault]
         })?;
-        Self::parse(document)
+        let mut file = Self::parse(document)?;
+        // An escaped marker would hide an exact copy of this file from `leak`.
+        let literal = literal(bytes);
+        let found = |(_, case): &(usize, Case)| {
+            let marker = case.canary.as_deref();
+            marker.is_none_or(|marker| literal.contains(marker.as_bytes()))
+        };
+        let (cases, hidden) = file.cases.into_iter().partition(found);
+        file.cases = cases;
+        for (n, case) in hidden {
+            let mut fault = Fault::case(n, &case, "canary");
+            fault.detail =
+                "the marker is not mfb-canary- and 32 digits, or it is written with JSON escapes"
+                    .into();
+            file.faults.push(fault);
+        }
+        file.faults.sort_by_key(|fault| fault.case);
+        Ok(file)
     }
 
     pub fn parse(document: Value) -> std::result::Result<Self, Vec<Fault>> {
@@ -156,7 +182,12 @@ impl Authored {
             return Err(whole(format!("this version reads {FORMAT} only")));
         }
         let mut faults = Vec::new();
-        let verifier = shape(&file.verifier).map_err(|text| format!("verifier: {text}"));
+        // The tests have no order, but the type sorts them.
+        let mut verifier = file.verifier;
+        if let Some(Value::Array(names)) = verifier.pointer_mut("/project_tests/names") {
+            names.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        }
+        let verifier = shape(&verifier).map_err(|text| format!("verifier: {text}"));
         let mut cases = Vec::new();
         for (n, case) in (1..).zip(&file.cases) {
             match read_case(case) {
@@ -190,7 +221,7 @@ impl Authored {
     pub fn document(&self) -> &Value {
         &self.document
     }
-    /// Cases with another shape than documented.
+    /// Cases with another shape than documented, or with an escaped marker.
     #[must_use]
     pub fn faults(&self) -> &[Fault] {
         &self.faults
@@ -200,15 +231,17 @@ impl Authored {
         self.cases.iter().map(|(n, case)| (*n, &*case.task_id))
     }
 
-    /// Everything that can be wrong before something runs, for all cases at
-    /// once. Nothing is built, so a success only means that they can be tried.
+    /// Everything that can be wrong before something runs, with the first
+    /// fault of every case. Each case has to be fine alone before it is
+    /// compared with the others. Nothing is built, so a success only means
+    /// that the cases can be tried.
     pub fn examine(
         &self,
         tree: Tree,
         preparation: Preparation,
         pin: &Verification,
     ) -> std::result::Result<(), Vec<Fault>> {
-        let set = Namespace::try_from("0".repeat(32)).expect("namespace");
+        let set = unsaved();
         let stamp = Stamp {
             namespace: set.clone(),
             created_ms: 0,
@@ -222,28 +255,44 @@ impl Authored {
                     return Err(faults);
                 }
             };
-        if let Err(whole) = import(&self.cases, environment.clone(), &set) {
-            // The first problem is not enough. Look at each case alone, where
-            // the marker of a probe can belong to another one.
-            let before = faults.len();
+        let whole = import(&self.cases, environment.clone(), &set).err();
+        if let Some(why @ Refusal::Limit("cases")) = whole {
+            faults.push(Fault::file(why));
+        } else if whole.is_some() {
+            // The first problem is not enough. Look at each case alone, then
+            // compare those that are fine.
+            let markers = self
+                .cases
+                .iter()
+                .filter_map(|(_, case)| case.canary.clone());
+            let markers: BTreeSet<_> = markers.collect();
+            let mut fine = Vec::new();
             for (n, case) in &self.cases {
+                if leak(&markers, [("", case.prompt.as_bytes())].into_iter()).is_some() {
+                    faults.push(Fault::case(*n, case, "leak"));
+                    continue;
+                }
                 let alone = [(*n, case.clone())];
                 match import(&alone, environment.clone(), &set).err() {
-                    None | Some(Refusal::Config("probe marker")) => {}
+                    // The marker of a probe can belong to another case.
+                    None | Some(Refusal::Config("probe marker")) => fine.push((*n, case.clone())),
                     Some(why) => faults.push(Fault::file(why).of(*n, &case.task_id)),
                 }
             }
-            // With an unreadable case, this can be its fault.
-            if faults.len() == before && self.faults.is_empty() {
-                let owner = self.cases.iter().find(|(n, _)| {
+            let known = faults.len();
+            if let Some(why) = import(&fine, environment, &set).err() {
+                let owner = fine.iter().find(|(n, _)| {
                     let id = candidate(&set, *n);
-                    matches!(&whole, Refusal::Case(named, _) if *named == id)
+                    matches!(&why, Refusal::Case(named, _) if *named == id)
                 });
-                let fault = Fault::file(whole.clone());
-                faults.push(match owner {
-                    Some((n, case)) => fault.of(*n, &case.task_id),
-                    None => fault,
-                });
+                // This can be the fault of a case that was left out.
+                let probe = why == Refusal::Config("probe marker");
+                let fault = Fault::file(why);
+                match owner {
+                    Some((n, case)) => faults.push(fault.of(*n, &case.task_id)),
+                    None if known > 0 && (probe || fine.is_empty()) => {}
+                    None => faults.push(fault),
+                }
             }
         }
         faults.sort_by_key(|fault| fault.case);
@@ -326,7 +375,7 @@ fn shape<T: Serialize + DeserializeOwned>(value: &Value) -> std::result::Result<
     })?;
     match serde_json::to_value(&typed) {
         Ok(again) if again == *value => Ok(typed),
-        _ => Err("an object is written as a list, a name as a number, or a field that can be left out is null".into()),
+        _ => Err("an object is written as a list, a name as a number or twice, or a field that can be left out is null".into()),
     }
 }
 

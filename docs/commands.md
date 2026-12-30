@@ -187,7 +187,7 @@ editors. IDs and digests of the frozen records are derived from the file.
 | `verifier.probe` | How the checks reach the project. `"executable"` for a program that reads standard input. For a library `{"rust_function": "cost"}` or a small program in `{"rust_source": "…"}`, which has to repeat the marker of one case. See [probes](grading.md#prepared-project-verifier). |
 | `verifier.question_timeout_seconds` | Time for one answer, 1 to 3,600. |
 | `verifier.memory_mib`, `verifier.timeout_seconds` | Limits of each grading build, 64 to 65,536 and 1 to 3,600. Left out, they are those of the preparation. Half of the memory can hold new files. |
-| `verifier.project_tests` | Optional. `target` names a file in `tests/` without `.rs`, `names` lists its tests to run. Every case then needs the check `project_tests`. |
+| `verifier.project_tests` | Optional. `target` names a file in `tests/` without `.rs`, `names` lists its tests to run in any order. Every case then needs the check `project_tests`. |
 | `cases[]` | 1 to 1,000 cases. |
 
 Each case has these fields. [Write a case](suite.md#write-a-case) explains
@@ -197,7 +197,7 @@ checks and edits.
 | --- | --- |
 | `task_id` | A name of its own, 1 to 64 characters from `a-z`, `0-9`, `_` and `-`, starting with a letter. |
 | `task` | `family_id`, `stratum`, `weight` and `category`. |
-| `canary` | A marker of its own, `mfb-canary-` and 32 lowercase hexadecimal digits. Without one, the command shows a new one to paste. It never adds one itself, because then nobody could recognize a copy of the original file. |
+| `canary` | A marker of its own, `mfb-canary-` and 32 lowercase hexadecimal digits. Without one, the command shows a new one to paste. It never adds one itself, because then nobody could recognize a copy of the original file. Write it literally, without JSON escapes such as `\u002d`. |
 | `prompt` | The task for the agent, up to 64 KiB. |
 | `requirements` | Each with `requirement_id`, `weight`, `mandatory` and its `checks`. |
 | `regression_checks` | Checks for behavior that has to stay. Can be empty. |
@@ -207,19 +207,24 @@ checks and edits.
 
 ### When cases are refused
 
-All faults are listed at once. In your own terminal the list names the case
-and says what to change, and it can quote the file. Without a terminal, in CI
-and in JSON the result only has `faults` with the position of the case and a
-reason, because the file is private. Nothing is saved until every case is
-accepted.
+The command lists the first fault of every case at once. Cases that are fine
+alone are then compared with each other, for example for a repeated marker.
+Other faults of the same case, and faults that depend on a wrong case, show up
+once those are corrected. Wrong `verifier` settings come first.
+
+In your own terminal the list names the case and says what to change, and it
+can quote the file. Everywhere else the file is private: a log without a
+terminal or with `--ci` and the `faults` of the JSON result only have the
+position of a case and a reason. The names of saved tasks also appear only in
+your own terminal. Nothing is saved until every case is accepted.
 
 | Reason | What to change |
 | --- | --- |
 | `format` | A field is missing, unknown or of another type. The terminal names the place. |
 | `limit` | The file, a case or the edited project is too large, or there are no cases. |
 | `path` | A path leaves the project, or is both a file and a folder. |
-| `leak` | The project or another prompt contains the marker of the case. |
-| `canary` | The marker is missing or has another form. |
+| `leak` | The project contains the marker of the case, or its prompt contains any marker. |
+| `canary` | The marker is missing, has another form or is written with JSON escapes, which would hide a copy of the file. |
 | `prompt`, `requirements`, `checks` | A value is empty, too long, repeated or not linked as described above. |
 | `duplicate` | Two cases share a `task_id` or a marker. |
 | `project_tests` | The check and the verifier setting do not belong together, or the setting has no usable names. |

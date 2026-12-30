@@ -13,10 +13,12 @@ use std::path::PathBuf;
 
 pub struct Request {
     selection: Selection,
+    /// The author reads the answer in a terminal of their own.
     attended: bool,
+    json: bool,
 }
 
-pub fn parse(args: &[String], unattended: bool) -> Result<Request, &'static str> {
+pub fn parse(args: &[String], ci: bool, json: bool) -> Result<Request, &'static str> {
     let (mut environment, mut cases) = (None, None);
     if args.iter().any(|arg| arg == "--history") {
         return Err("unsupported");
@@ -42,7 +44,8 @@ pub fn parse(args: &[String], unattended: bool) -> Result<Request, &'static str>
             environment,
             cases: PathBuf::from(cases.ok_or("usage")?),
         },
-        attended: !unattended && permission::attended(),
+        attended: !ci && !json && permission::attended(),
+        json,
     })
 }
 
@@ -71,9 +74,6 @@ fn advice(why: &Refusal) -> (&'static str, String) {
             return ("path", text);
         }
         Refusal::Link(path, reason) => return ("path", format!("{}: {reason}", shown(path))),
-        Refusal::Leak(place) if place == "prompt" => {
-            ("leak", "The prompt contains the marker of another case.")
-        }
         Refusal::Leak(place) => {
             let text = format!(
                 "{} in the project contains this marker, so a worker could read the answers. Remove that copy and start again with bench discover.",
@@ -95,6 +95,9 @@ fn advice(why: &Refusal) -> (&'static str, String) {
         Refusal::Case(_, reason) => (
             *reason,
             match *reason {
+                "leak" => {
+                    "The prompt contains the marker of a case. Remove it, because the agent reads the prompt."
+                }
                 "prompt" => "The prompt is empty, longer than 64 KiB or contains NUL.",
                 "duplicate" => "Another case has the same task_id or the same marker.",
                 "requirements" => {
@@ -150,20 +153,30 @@ fn advice(why: &Refusal) -> (&'static str, String) {
     (reason, text.into())
 }
 
-/// For the author's own terminal only. It can quote the file and the project.
-fn list(faults: &[Fault]) -> String {
+/// What is wrong with each case. Only `private` text can quote the file and the
+/// project. The other one can go to a log.
+fn list(faults: &[Fault], private: bool) -> String {
     const LISTED: usize = 20;
     let mut lines = vec!["Before these cases can be used:".to_owned()];
     for fault in faults.iter().take(LISTED) {
-        lines.push(match fault.case {
-            None => "  The file".into(),
-            Some(n) if fault.task.is_empty() => format!("  Case {n}"),
-            Some(n) => format!("  Case {n}, {}", permission::line(&fault.task, 64)),
+        let place = match fault.case {
+            None => "The file".into(),
+            Some(n) => format!("Case {n}"),
+        };
+        let (reason, text) = advice(&fault.why);
+        if !private {
+            lines.push(format!("  {place}: {reason}"));
+            continue;
+        }
+        lines.push(if fault.task.is_empty() {
+            format!("  {place}")
+        } else {
+            format!("  {place}, {}", permission::line(&fault.task, 64))
         });
         if !fault.detail.is_empty() {
             lines.push(format!("    {}", permission::line(&fault.detail, 300)));
         }
-        lines.push(format!("    {}", advice(&fault.why).1));
+        lines.push(format!("    {text}"));
     }
     if faults.len() > LISTED {
         lines.push(format!("  and {} more", faults.len() - LISTED));
@@ -238,20 +251,17 @@ fn problem(stop: &Stop, attended: bool) -> Problem {
             "unsupported",
             "This version can only grade Rust projects without a service and without registry packages.",
         ),
-        Stop::Faults(faults) => match faults.first().map(|fault| &fault.why) {
-            // It says what to do about the environment, and nothing private.
-            Some(Refusal::Prepared(text)) => (2, CONFIG, text),
-            _ if attended => (
-                2,
-                CONFIG,
-                "Change the points above and run the command again. Nothing was saved.",
-            ),
-            _ => (
-                2,
-                CONFIG,
-                "The cases file needs changes. Run the command in a terminal to see them. Nothing was saved.",
-            ),
-        },
+        Stop::Environment(text) => (2, CONFIG, text),
+        Stop::Faults(_) if attended => (
+            2,
+            CONFIG,
+            "Change the points above and run the command again. Nothing was saved.",
+        ),
+        Stop::Faults(_) => (
+            2,
+            CONFIG,
+            "The cases file needs changes. Run the command in a terminal to see them. Nothing was saved.",
+        ),
     }
 }
 
@@ -260,6 +270,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
     let Request {
         selection,
         attended,
+        json,
     } = request;
     let state = output::state_root().map_err(|_| stage(&stages::Error::Storage))?;
     let candidates = build(&state, selection).map_err(|stop| {
@@ -272,8 +283,8 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
                 None => json!({"reason":advice(&fault.why).0}),
             };
             result["faults"] = faults.iter().map(row).collect();
-            if *attended {
-                eprintln!("{}\n", list(faults));
+            if !json {
+                eprintln!("{}\n", list(faults, *attended));
             }
         }
         let problem = problem(&stop, *attended);
@@ -291,8 +302,13 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
         "Cases       {} saved. Nothing has run, so nothing shows yet that they work.",
         candidates.len()
     )];
-    let saved = candidates.iter();
-    lines.extend(saved.map(|saved| format!("Candidate   {}   {}", saved.id, saved.task)));
+    lines.extend(candidates.iter().map(|saved| {
+        // The name of a task can tell what an agent has to do.
+        let task = if *attended { &*saved.task } else { "" };
+        format!("Candidate   {}   {task}", saved.id)
+            .trim_end()
+            .into()
+    }));
     lines.push("Next        nothing yet. This version cannot check the cases".into());
     Ok((
         "Cases saved. Nothing has run, so nothing shows yet that they work.",

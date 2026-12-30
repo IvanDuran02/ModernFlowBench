@@ -146,7 +146,7 @@ fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Actio
         return commands::prepare::parse(args, ci || format == Some("json")).map(Action::Prepare);
     }
     if command == "suite build" {
-        return commands::suite::parse(args, ci || format == Some("json")).map(Action::SuiteBuild);
+        return commands::suite::parse(args, ci, format == Some("json")).map(Action::SuiteBuild);
     }
     if first != "demo" {
         return Err("unsupported");

@@ -36,6 +36,8 @@ pub enum Stop {
     Inside,
     /// Nothing can grade this environment yet.
     Ungradable,
+    /// The preparation does not fit, and what to do about it. Not private.
+    Environment(&'static str),
     Faults(Vec<Fault>),
 }
 
@@ -51,6 +53,14 @@ pub struct Candidate {
     pub task: String,
 }
 
+/// Without a usable environment, the faults of the cases don't matter yet.
+fn stop(faults: Vec<Fault>) -> Stop {
+    match faults.first().map(|fault| &fault.why) {
+        Some(Refusal::Prepared(text)) => Stop::Environment(text),
+        _ => Stop::Faults(faults),
+    }
+}
+
 /// Check the file against the prepared project and save it.
 pub fn build(state: &Path, selection: &Selection) -> Result<Vec<Candidate>, Stop> {
     let environment = stages::environment(state, &selection.environment)?;
@@ -64,7 +74,7 @@ pub fn build(state: &Path, selection: &Selection) -> Result<Vec<Candidate>, Stop
     let pin = pin(&authored, record).map_err(|why| {
         let mut faults = vec![Fault::file(why)];
         faults.extend_from_slice(authored.faults());
-        Stop::Faults(faults)
+        stop(faults)
     })?;
     let inventory = preflight::Inventory {
         root: source.root,
@@ -76,9 +86,7 @@ pub fn build(state: &Path, selection: &Selection) -> Result<Vec<Candidate>, Stop
         .map_err(|problem| Stop::Source(problem.0))?;
     let parts = prepare::preparation(record.clone(), None, Tree::default(), &project);
     let parts = parts.map_err(|_| Stop::Ungradable)?;
-    authored
-        .examine(project.tree, parts, &pin)
-        .map_err(Stop::Faults)?;
+    authored.examine(project.tree, parts, &pin).map_err(stop)?;
     let save = || stages::save_cases(state, &selection.environment, &authored);
     let set = stages::patient(save)?;
     let saved = |(position, task): (usize, &str)| Candidate {

@@ -105,22 +105,69 @@ fn all_faults_are_listed_with_their_case() {
     let refused = file.import(environment.unwrap(), &set()).err();
     assert_eq!(refused, Some(Refusal::Format("cases")));
 
-    // Each of these cases is fine alone.
-    for field in ["task_id", "canary"] {
+    // Each of these cases is fine alone, also next to a wrong one.
+    for (field, wrong) in [("task_id", false), ("canary", false), ("canary", true)] {
         let mut twice = good.clone();
         twice["cases"][4][field] = twice["cases"][1][field].clone();
-        let found = faults(&prepared, &twice);
+        if wrong {
+            twice["cases"][0]["prompt"] = json!("");
+        }
+        let mut found = faults(&prepared, &twice);
+        if wrong {
+            assert_eq!(found.remove(0), case(1, "prompt"));
+        }
         let [(Some(position), why)] = found.as_slice() else {
             panic!("{found:?}");
         };
         assert_eq!(*why, case(*position, "duplicate").1);
         assert!([2, 5].contains(position));
     }
-    let mut leak = good.clone();
-    let marker = good["cases"][3]["canary"].as_str().unwrap();
-    leak["cases"][0]["prompt"] = json!(format!("Solve {marker}"));
-    let place = Refusal::Leak("prompt".into());
-    assert_eq!(faults(&prepared, &leak), [(None, place)]);
+    for owner in [0, 3] {
+        let mut leak = good.clone();
+        let marker = &good["cases"][owner]["canary"].as_str().unwrap();
+        leak["cases"][0]["prompt"] = json!(format!("Solve {marker}"));
+        leak["cases"][1]["prompt"] = json!("");
+        assert_eq!(
+            faults(&prepared, &leak),
+            [case(1, "leak"), case(2, "prompt")]
+        );
+    }
+    // Nothing is left to compare, which is no fault of its own.
+    let mut all = good.clone();
+    for case in all["cases"].as_array_mut().unwrap() {
+        case["prompt"] = json!("");
+    }
+    let expected: Vec<_> = (1..=5).map(|n| case(n, "prompt")).collect();
+    assert_eq!(faults(&prepared, &all), expected);
+    let mut many = good.clone();
+    many["cases"] = json!(vec![&good["cases"][0]; 1001]);
+    let limit = Refusal::Limit("cases");
+    assert_eq!(faults(&prepared, &many), [(None, limit.clone())]);
+    many["cases"] = json!([]);
+    assert_eq!(faults(&prepared, &many), [(None, limit)]);
+}
+
+#[test]
+fn an_escaped_marker_cannot_hide_a_copy_of_the_file() {
+    let prepared = Prepared::load();
+    let good = document(&prepared);
+    let marker = good["cases"][2]["canary"].as_str().unwrap();
+    let escaped = marker.replacen('-', "\\u002d", 1);
+    let text = good.to_string();
+    let read = |text: &str| {
+        let file = Authored::read(text.as_bytes()).unwrap();
+        let tree = prepared.fixture.tree().unwrap();
+        assert_eq!(file.document(), &good);
+        let found = file.examine(tree, prepared.parts.clone(), &pin(&prepared));
+        found.err().unwrap_or_default()
+    };
+    assert_eq!(read(&text), []);
+    let found = read(&text.replace(marker, &escaped));
+    let [fault] = found.as_slice() else {
+        panic!("{found:?}");
+    };
+    assert_eq!((fault.case, fault.why.clone()), case(3, "canary"));
+    assert!(fault.detail.contains("JSON escapes") && fault.task == good["cases"][2]["task_id"]);
 }
 
 #[test]
@@ -129,11 +176,12 @@ fn a_copy_of_the_file_in_the_project_is_found() {
     let written = document(&prepared);
     let mut copy = written.clone();
     copy["cases"][3]["prompt"] = json!("changed later");
-    prepared.fixture.0["project"]["notes/cases.json"] = json!(copy.to_string());
+    // Named like a part of a case, but it is a file.
+    prepared.fixture.0["project"]["prompt"] = json!(copy.to_string());
     let origin = json!({"vcs":"git","source":"commit","history":"full"});
     let archives = crate::suite::fixture::archives();
     let prepared = Prepared::of(prepared.fixture, &origin, archives, None);
-    let place = Refusal::Leak("notes/cases.json".into());
+    let place = Refusal::Leak("prompt".into());
     let expected = (1..=5).map(|n| (Some(n), place.clone()));
     assert_eq!(faults(&prepared, &written), expected.collect::<Vec<_>>());
 }
@@ -215,6 +263,17 @@ fn a_fault_in_the_shape_names_its_place() {
     );
     assert!(row(&|case| case["task_id"] = json!("Zero")).starts_with("an identifier has 1 to 64"));
     assert!(row(&|case| case["regression"] = Value::Null).ends_with("can be left out is null"));
+    // Tests have no order, but one name twice is a mistake.
+    let mut named = good.clone();
+    let tests = |names| json!({"target":"rates","names":names});
+    named["verifier"]["project_tests"] = tests(["small", "large"]);
+    let file = Authored::parse(named.clone()).ok().unwrap();
+    assert_eq!(file.document(), &named);
+    let sorted: Vec<_> = file.verifier().project_tests.iter().collect();
+    assert_eq!(json!(sorted), json!([tests(["large", "small"])]));
+    let (position, text) =
+        read(&|file| file["verifier"]["project_tests"] = tests(["small", "small"]));
+    assert!(position.is_none() && text.contains("twice"), "{text}");
     // A list in place of an object would have no names to check.
     assert!(row(&|case| case["task"] = json!(["prices", "fixes", 1, "bug"])).contains("a list"));
 

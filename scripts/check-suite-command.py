@@ -125,6 +125,10 @@ with tempfile.TemporaryDirectory() as folder:
         service = change.pop("service", None)
         if service:
             prepared["recipe"]["services_digest"] = digest(service)
+        if change.pop("packages", False):
+            prepared["recipe"]["packages_digest"] = "c" * 64
+        for tool in change.pop("without", []):
+            del prepared["tools"][f"/tools/bin/{tool}"]
         prepared.update(change)
         name = "environment_" + format(number, "032x")
         store(name, dict(format="environment-stage-1", id=name, inventory_id=inventory, prepared_digest=digest(prepared),
@@ -133,6 +137,17 @@ with tempfile.TemporaryDirectory() as folder:
 
     def snapshot():
         return {path.name: path.read_bytes() for path in home.rglob("*") if path.is_file()}
+
+    def public(output):
+        """Neither the project's path nor anything that the author wrote."""
+        for private in [folder, "src/lib.rs", "tenth unit", "mfb-canary-", "free_tenth"]:
+            assert private.encode() not in output, f"{private} is in a log"
+
+    def log(*args):
+        out = subprocess.run([bench, "--ci", "suite", "build", *args], env=env, cwd=tmp, stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=30)
+        public(out.stdout + out.stderr)
+        return out
 
     def call(*args, code=2, reason):
         before = snapshot()
@@ -145,17 +160,19 @@ with tempfile.TemporaryDirectory() as folder:
         data = json.loads(out.stdout)
         validator.validate(data)
         assert (data["exit_code"], data["reason"]) == (code, reason), data
-        # Neither the project's path nor anything that the author wrote.
-        for private in [folder, "src/lib.rs", "tenth unit", "mfb-canary-", "free_tenth"]:
-            assert private.encode() not in out.stdout + out.stderr, f"{private} is in a log"
+        public(out.stdout + out.stderr)
         if code:
             assert snapshot() == before, "a refused command wrote something"
         return data
 
-    def refused(data, *faults):
-        cases.write_text(json.dumps(data))
+    def refused(data, *faults, text=None):
+        cases.write_text(text or json.dumps(data))
         found = call(*use, reason="config")["faults"]
         assert found == [dict(case=n, reason=why) if n else dict(reason=why) for n, why in faults], found
+        # The same without JSON, as in a log of CI.
+        out = log(*use)
+        expected = [f"  Case {n}: {why}" if n else f"  The file: {why}" for n, why in faults[:20]]
+        assert out.returncode == 2 and out.stderr.decode().splitlines()[1:len(expected) + 1] == expected, out
 
     def person(*args, options=()):
         """What the author sees in a terminal of their own."""
@@ -199,27 +216,38 @@ with tempfile.TemporaryDirectory() as folder:
     assert re.search(r"^Candidate   candidate2_[0-9a-f]{32}   price_cap$", out, re.M), out
     assert "nothing shows yet that they work" in out and ids[0] not in out, "each import is a new set"
 
-    # Every fault is listed, and only the author sees what the file says.
+    out = log(*use)
+    assert out.returncode == 0 and re.search(rb"^Candidate   candidate1_[0-9a-f]{32}$", out.stdout, re.M), out
+
+    # Every case has its fault, and only the author sees what the file says.
     bad = changed(*CASE, "prompt", value="")
     del bad["cases"][1]["canary"]
     refused(bad, (1, "prompt"), (2, "canary"))
     code, screen, _ = person(*use)
     assert code == 2 and "Case 1, free_tenth\n" in screen and "Change the points above" in screen, screen
     code, screen, _ = person(*use, options=["--ci"])
-    assert code == 2 and "free_tenth" not in screen, "a log of a terminal shows the file"
+    assert code == 2 and "Case 1: prompt" in screen, screen
+    public(screen.encode())
     found = [re.findall(r'"canary": "(mfb-canary-[0-9a-f]{32})"', person(*use)[1]) for _ in range(2)]
     assert [len(markers) for markers in found] == [1, 1], found
     first, second = (markers[0] for markers in found)
     assert first != second, "each marker is new"
     bad = changed(*CASE, "canary", value=first)
     bad["cases"][0]["prompt"] = f"Look for {example['cases'][1]['canary']}"
-    refused(bad, (0, "leak"))
+    refused(bad, (1, "leak"))
+    # A copy of a file with an escaped marker could not be found in the project.
+    marker = example["cases"][1]["canary"]
+    refused(None, (2, "canary"), text=json.dumps(example).replace(marker, marker.replace("-", "\\u002d")))
+    assert "Case 2, price_cap\n    the marker is not" in person(*use)[1], "name the escape"
     refused(changed(*CASE, "checks", 0, "expected", drop=True), (1, "format"))
     code, screen, _ = person(*use)
     assert "checks, number 1: missing field `expected`" in screen, screen
     refused(changed(*CASE, "promt\x1b[2J", value=1), (1, "format"))
     code, screen, _ = person(*use)
     assert "promt\\u{1b}[2J" in screen and "\x1b" not in screen, "the file cannot control the terminal"
+    refused(changed(*CASE, "task_id", value="name\x1b[2J"), (1, "format"))
+    code, screen, _ = person(*use)
+    assert "Case 1, name\\u{1b}[2J\n" in screen and "\x1b" not in screen, "a name cannot control the terminal"
     for path, value, *faults in [
         (("format",), "authored-cases-2", (0, "format")),
         (("cases",), [], (0, "limit")),
@@ -239,7 +267,9 @@ with tempfile.TemporaryDirectory() as folder:
         refused(changed(*path, value=value), *faults)
     bad = changed("verifier", "probe", value="executable")
     del bad["cases"][1]["prompt"]
-    refused(bad, (0, "probe"), (2, "format"))
+    first = example["cases"][0]["canary"]
+    escaped = json.dumps(bad).replace(first, first.replace("-", "\\u002d"))
+    refused(None, (0, "probe"), (1, "canary"), (2, "format"), text=escaped)
     many = changed("cases", value=[dict(example["cases"][0], prompt="")] * 25)
     refused(many, *((n, "prompt") for n in range(1, 26)))
     screen = person(*use)[1]
@@ -277,10 +307,15 @@ with tempfile.TemporaryDirectory() as folder:
     for number, options, reason, text in [
         (3, dict(target="--bin"), "config", "The cases file needs changes"),
         (4, dict(service={"format": "http-sqlite-1"}), "unsupported", "only grade Rust projects"),
-        (5, dict(lockfiles={"Cargo.lock": "b" * 64}), "config", "Prepare it again."),
+        (5, dict(packages=True), "unsupported", "without registry packages"),
+        (6, dict(without=["rustdoc"]), "config", "prepared without rustdoc"),
+        (7, dict(lockfiles={"Cargo.lock": "b" * 64}), "config", "Prepare it again."),
     ]:
-        data = call("--environment", prepare(number, **options), *use[2:], reason=reason)
+        other = ["--environment", prepare(number, **options), *use[2:]]
+        data = call(*other, reason=reason)
         assert text in data["message"], data
+        if number > 3:
+            assert "faults" not in data and "The file" not in person(*other)[1], "the cases are not at fault"
     project.rename(tmp / "moved")
     assert "Move it back" in call(*use, reason="config")["message"], "name the folder"
-print("The suite build command lists every fault, keeps answers private and runs nothing.")
+print("The suite build command names the fault of every case, keeps answers private and runs nothing.")

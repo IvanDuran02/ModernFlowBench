@@ -8,6 +8,7 @@ use crate::{
         tests::{Account, demand, setup},
     },
 };
+use modernflowbench_core::suite::fixture::subscription_request;
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     thread::sleep,
@@ -32,10 +33,21 @@ fn plan(model: &str, seconds: u64) -> Locked {
     plans.find(ruled).unwrap()
 }
 
-fn program(plan: &Locked) -> Installed {
+fn program(expected: &Identity) -> Installed {
     let path = std::env::var_os("BENCH_TEST_OPENCODE");
     let path = path.unwrap_or_else(|| "/usr/bin/opencode".into());
-    Installed::opencode(Path::new(&path), plan.expected(), None).unwrap()
+    Installed::opencode(Path::new(&path), expected, None).unwrap()
+}
+
+/// Room for OpenCode, but not for a compiler.
+fn room(limits: Limits) -> Limits {
+    Limits {
+        memory_bytes: 512 << 20,
+        home_bytes: 64 << 20,
+        scratch_bytes: 64 << 20,
+        tasks: 96,
+        ..limits
+    }
 }
 
 fn says(text: &str) -> Value {
@@ -78,15 +90,9 @@ fn run_with(
 ) -> (Trial, Vec<Value>) {
     let scratch = Scratch::new();
     let account = Account::new(20, 20);
-    let limits = Limits {
-        memory_bytes: 512 << 20,
-        home_bytes: 64 << 20,
-        scratch_bytes: 64 << 20,
-        tasks: 96,
-        ..account.limits()
-    };
+    let limits = room(account.limits());
     let dir = scratch.0.join("run");
-    let program = program(plan);
+    let program = program(plan.expected());
     let relay = change(std::str::from_utf8(&program.relay()).unwrap());
     let worker = (relay.as_bytes(), Some(program));
     let (host, stamp, none) = (Box::new(Systemd), setup().stamp, Installation::default());
@@ -508,4 +514,100 @@ fn opencode_ends_after_a_reply_without_the_call_it_stopped_for() {
             assert_eq!(edit.paths().collect::<Vec<_>>(), ["src/rates.def"]);
         }
     }
+}
+
+/// The rehearsal of a trial with a live model. Another coordinator reads what
+/// the provider reported, and nothing else, from the stored run.
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_leaves_a_record_of_its_model_tokens_and_calls() {
+    use crate::trial::tests::subscriptions::{accepted, next, pause, quota, signed_in, told};
+    let plan = tests::plan("deepseek-v4-flash", |fixture, request| {
+        tests::portable(fixture);
+        let expected = request.expected.clone();
+        *request = subscription_request();
+        request.config.timeout_seconds = 60;
+        let agent = program(&expected);
+        let terms = request.config.subscription.as_mut().unwrap();
+        terms.settings_digest = agent.settings_digest().clone();
+        terms.harness_build_digest = agent.build_digest().clone();
+        request.expected = expected;
+    });
+    // Input, cached input, output and reasoning of each reply. The provider
+    // has another name for its model, and refuses one call.
+    let edit = "echo 'UPTO(30, \"15\")' >> src/rates.def";
+    let script = [
+        Some((shell(edit), [5210, 0, 84, 31])),
+        None,
+        Some((shell("tail -1 src/rates.def"), [5380, 5120, 40, 12])),
+        Some((says("Parcels up to 30 kg cost 15."), [5460, 5376, 9, 0])),
+    ];
+    let reply = |choice: &Value, [input, cached, output, reasoning]: [u64; 4]| {
+        json!({"id":"1","object":"chat.completion","created":1,"model":"deepseek-flash",
+            "choices":[choice],
+            "usage":{"prompt_tokens":input,"prompt_tokens_details":{"cached_tokens":cached},
+                "prompt_cache_hit_tokens":cached,"prompt_cache_miss_tokens":input - cached,
+                "completion_tokens":output,"total_tokens":input + output,
+                "completion_tokens_details":{"reasoning_tokens":reasoning}}})
+    };
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("run");
+    let (stamp, none) = (setup().stamp, Installation::default());
+    let agent = program(plan.expected());
+    let limits = room(quota(&plan));
+    let runner = Runner::create_installed(&dir, &plan, stamp, agent, none, limits).unwrap();
+    let (mut runner, _ledger, broker, _) = signed_in(runner);
+    let mut seen = Vec::new();
+    let trial = next(&mut runner, &broker, |input| {
+        seen.push(input.to_owned());
+        match &script[seen.len() - 1] {
+            Some((choice, tokens)) => {
+                let (demand, _) = accepted(u8::try_from(seen.len()).unwrap());
+                (demand, reply(choice, *tokens).to_string())
+            }
+            None => pause(),
+        }
+    });
+    let report = trial.unwrap().report().clone();
+    assert_eq!(report.end, End::Collected, "{report:?}");
+    assert_eq!(seen.len(), script.len());
+    assert_eq!(seen[1], seen[2], "OpenCode never hears of a refusal");
+    drop(runner);
+
+    let (agent, none) = (program(plan.expected()), Installation::default());
+    let runner = Runner::open_installed(&dir, &plan, agent, none).unwrap();
+    let receipts = runner.receipts().unwrap();
+    assert_eq!(receipts.len(), 1);
+    let trial = runner.trial(&receipts[0]).unwrap();
+    assert_eq!(trial.report(), &report);
+    let answer = report.answer.as_deref();
+    assert_eq!(answer, Some("Parcels up to 30 kg cost 15."));
+    let edit = trial.edit().unwrap().patch();
+    assert_eq!(edit.paths().collect::<Vec<_>>(), ["src/rates.def"]);
+
+    let provider = trial.provider().unwrap();
+    let calls: Vec<_> = provider.calls.iter().map(told).collect();
+    let refused = json!(vec!["not_applicable"; 5]);
+    let expected = script.iter().map(|step| match step {
+        Some((_, [a, b, c, d])) => json!(["deepseek-flash", a, b, c, d]),
+        None => refused.clone(),
+    });
+    assert_eq!(calls, expected.collect::<Vec<_>>());
+    let record = trial.objects().get(trial.attempt()).unwrap();
+    let record: Value = serde_json::from_slice(record).unwrap();
+    let total = |n: usize| script.iter().flatten().map(|(_, t)| t[n]).sum::<u64>();
+    for (n, key) in ["input", "cached_input", "output", "reasoning"]
+        .iter()
+        .enumerate()
+    {
+        let sum = json!({"value":total(n),"reason":null});
+        assert_eq!(record["usage"][format!("{key}_tokens")], sum, "{key}");
+    }
+    assert_eq!(record["observed"]["effort"], "high");
+    assert!(record["observed"]["model_id"].is_null());
+    let terms = plan.subscription().unwrap();
+    let digest = &*terms.settings_digest;
+    assert_eq!(record["observed_controls_digest"], digest);
+    let build = provider.observed.harness_build_digest.value();
+    assert_eq!(build, Some(&terms.harness_build_digest));
 }

@@ -2,7 +2,7 @@
 //! headers, credentials or provider options come from the worker.
 use super::{Installed, Refusal, Result, wire};
 use crate::trial::{End, Ended, Locked, marked};
-use modernflowbench_core::suite::{Identity, import_json};
+use modernflowbench_core::suite::{Id, Identity, import_json};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 #[derive(Serialize)]
 pub(super) struct Policy {
     pub model: String,
-    pub effort: Option<String>,
+    pub effort: Option<Id>,
     pub output: u32,
     pub max_tokens_field: &'static str,
     tools: Vec<&'static str>,
@@ -36,7 +36,7 @@ impl Policy {
         }
         Ok(Self {
             model: model.into(),
-            effort: identity.effort.as_deref().map(str::to_owned),
+            effort: identity.effort.clone(),
             output,
             max_tokens_field: if model.contains("deepseek") {
                 "max_tokens"

@@ -8,7 +8,7 @@ fn line(session: &str, name: &str, value: Value) -> String {
     json!({"version":3,"session":session,name:value}).to_string() + "\n"
 }
 
-fn ask(session: &str, effort: &str, id: u64, text: &str) -> String {
+pub(super) fn ask(session: &str, effort: &str, id: u64, text: &str) -> String {
     let body = json!({"model":"gpt-5","reasoning_effort":effort,"max_completion_tokens":32000,
         "stream":true,"stream_options":{"include_usage":true},
         "messages":[{"role":"user","content":"text"}],"tools":[]});
@@ -16,7 +16,7 @@ fn ask(session: &str, effort: &str, id: u64, text: &str) -> String {
     line(session, "infer", json!({"id":id,"input":input}))
 }
 
-fn answer(session: &str, length: usize) -> String {
+pub(super) fn answer(session: &str, length: usize) -> String {
     let least = line(session, "answer", json!("")).len();
     line(session, "answer", json!("x".repeat(length - least)))
 }

@@ -387,7 +387,7 @@ impl<'p> Runner<'p> {
             let trial = self
                 .run
                 .trial(self.plan, &prior, None, |id| journal::object(db, id))?;
-            journal::provider::verify(db, &trial)?;
+            journal::provider::verify(db, self.plan, &trial)?;
             if trial.report().cell != cell
                 || &trial.report().attempt != id
                 || trial
@@ -450,7 +450,7 @@ impl<'p> Runner<'p> {
         let object = |id: &str| journal::object(&db, id);
         let (attempt, capture) = (&receipt.attempt, receipt.capture.as_deref());
         let trial = self.run.trial(self.plan, attempt, capture, object)?;
-        journal::provider::verify(&db, &trial)?;
+        journal::provider::verify(&db, self.plan, &trial)?;
         Ok(trial)
     }
 
@@ -820,6 +820,7 @@ impl<'p> Runner<'p> {
                 timing.limit = limit;
             }
         }
+        timing.unchanged = self.program.as_ref().is_some_and(|agent| !agent.changed());
         report.operations = journal::operations(&db, &turn.attempt)?;
         report.proof = stopped.proof;
         report.duration_ms = u64::try_from(stopped.at - began).ok();
@@ -893,7 +894,13 @@ impl<'p> Runner<'p> {
     ) -> Result<Trial> {
         let record = |report: Report, files| {
             if self.plan.subscription().is_some() {
-                let provider = journal::provider::evidence(&self.database()?, &report, &timing)?;
+                let mut provider =
+                    journal::provider::evidence(&self.database()?, &report, &timing)?;
+                if timing.unchanged
+                    && let Some(agent) = &self.program
+                {
+                    provider.observed = agent.observed(&provider.calls);
+                }
                 Ok(self
                     .run
                     .record_subscription(self.plan, report, files, provider)?)

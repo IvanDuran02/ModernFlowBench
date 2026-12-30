@@ -247,9 +247,9 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 
 ## Private formats
 
-**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. The private subscription formats `run-setup-3`, `trial-3` and run journal v3 stay open for corrections until the OpenCode integration in M3.4c merges. Earlier records keep their original bytes and digests.
+**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3`, `trial-3` and run journal v3, since a trial with OpenCode records its model, tokens and calls. Earlier records keep their original bytes and digests.
 
-The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting.
+The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting. In the third the [provider's own numbers](#reported-usage) count.
 
 | Format | Field | Meaning and units |
 | --- | --- | --- |
@@ -294,12 +294,30 @@ A measurement has a `value` and a `reason`. Exactly one is null. A missing value
 | `gap_ms` | Milliseconds from the end of the first attempt to handoff of its repeat on Linux `CLOCK_BOOTTIME`. Use `missing` across a reboot or when the clock readings are unavailable and `not_applicable` on the first attempt. |
 | `allowance_wait_ms` | Milliseconds spent waiting for the broker's provider pause during this attempt, already inside `duration_ms`. Use `missing` for lost timing and `not_applicable` before launch. |
 | `provider_limit` | `rate` or `allowance` only if the coordinator saw that limit end the attempt. Requires `exit_code` null and `oom_kills` zero. Otherwise null, including a timeout after a completed wait. |
-| `observed` | Separate measurements of `harness_build_digest`, `settings_digest`, `model_id`, `model_release` and `effort`. Never substitute the requested values. A reported model name alone leaves provenance unknown. |
+| `observed` | Separate measurements of `harness_build_digest`, `settings_digest`, `model_id`, `model_release` and `effort`. [What is known](#reported-usage) about an installed program, otherwise `unsupported`. Never substitute the requested model. A reported model name alone leaves provenance unknown. |
 | `calls` | One row per journalled operation in order. `operation` is its unique digest. The broker supplies the `outcome` of `accepted`, `refused`, `unsent` or `uncertain`. Nothing follows an uncertain send. |
 | `calls[].model` | Model name reported for that call, measured separately from the identity of the agent. |
 | `calls[].input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`, `quota_units` | Per-call measurements. Cached input is part of input, reasoning is part of output. The cost in dollars is unsupported. |
 
 Sum each token field over accepted and uncertain calls. Refused and unsent calls contribute zero. An attempt with no calls used zero tokens. If just some values are known, the total is unknown with reason `partial`. If none are known, use the shared reason, or `missing` when the reasons differ. Keep the individual reasons on the calls.
+
+#### Reported usage
+
+For an [installed program](#private-executable-protocol-v3) the coordinator reads model and tokens from the complete reply that it got from the provider. Nothing comes from the program or the relay. An accepted call counts even if its reply is refused later or never reaches the program, because the provider has done the work. The reply of a script is not read, so its numbers are `unsupported`.
+
+| In the reply | Recorded as |
+| --- | --- |
+| `model` | `model`. It has 1 to 128 visible ASCII characters, otherwise it is `disputed`. With a grader marker it is `redacted` |
+| `usage.prompt_tokens` | `input_tokens` |
+| `usage.prompt_tokens_details.cached_tokens` or `usage.prompt_cache_hit_tokens` | `cached_input_tokens`. If both are there, they have to agree |
+| `usage.completion_tokens` | `output_tokens` |
+| `usage.completion_tokens_details.reasoning_tokens` | `reasoning_tokens` |
+
+A field that is absent or `null` is `missing` and never 0. A number of tokens that is not a whole number below 2³² is `disputed`. If a part is larger than its total, nobody knows which of the two is wrong, so both are `disputed`. None of this ends a trial. Another protocol needs only its own parser in [usage.rs](../crates/bench-cli/src/trial/harness/usage.rs).
+
+`observed` states what the coordinator has checked itself. `harness_build_digest` and `settings_digest` are those of the installed program. They were compared with the plan before the launch, and its files were still the same after the stop. `effort` is the one in every request that the coordinator approves, once a provider has accepted such a request. Until then, and if the plan names none, it is `missing`. `model_id` and `model_release` stay `unsupported`, whatever name the provider gives. An attempt whose coordinator was lost has only its calls. A reader accepts either no observation or exactly these values for the plan.
+
+#### Limits of a record
 
 The journal has room for four sends per allowed call plus 4,096 extra rows per attempt, at most 44,096 rows. A peer can pause the broker after the coordinator writes an operation and before it sends anything. These unsent operations take rows without consuming calls or resetting the refusal count. For example, a one-call attempt can record an unsent operation, three refusals and an accepted call. Before writing another operation, check `Subscription::operation_limit()`. If the record is full, stop with `interrupted`, preserve the rows and leave `provider_limit` null. The grade is `invalid/uncertain` with no repeat.
 

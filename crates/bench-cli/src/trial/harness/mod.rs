@@ -2,6 +2,7 @@
 //! model. A relay inside the sandbox has the same authority as any script.
 mod opencode;
 mod request;
+mod usage;
 
 use super::{End, Error, Limits, Locked, Refusal, Result, Runner, Sha, Stamp, Systemd, wire};
 use crate::prepare::{Installation, Tools};
@@ -9,6 +10,8 @@ use modernflowbench_core::{inventory::digest, suite::Identity};
 use request::Policy;
 use serde_json::{Value, json};
 use std::path::Path;
+
+pub(super) use usage::observed;
 
 pub(super) const CHANGED: &str = "installed program changed";
 const AGENT: &str = "/tools/agent";

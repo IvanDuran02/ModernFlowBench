@@ -1,0 +1,353 @@
+//! What an answer of OpenCode Go means for a call and for the whole run. The
+//! statuses and names come from its public documentation and client. In doubt
+//! a call counts as used and nothing more is sent.
+use super::{
+    Ask, Key, Reason, Sender, Sent,
+    reply::{self, Told, Trace},
+};
+use crate::broker::{self, Call, Id, Left, Outcome, Refusal, boot_ms};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fmt};
+
+/// How a call ended, in our own words. Nobody ever sees the provider's text.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct End {
+    pub case: Case,
+    /// What helps to find the cause: the status, curl's exit code, or the name
+    /// of a field that is missing or unknown. Often empty.
+    pub detail: String,
+}
+
+impl From<Case> for End {
+    fn from(case: Case) -> Self {
+        let detail = String::new();
+        Self { case, detail }
+    }
+}
+
+impl fmt::Display for End {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.case.text())?;
+        match &self.detail[..] {
+            "" => Ok(()),
+            detail => write!(f, " ({detail})"),
+        }
+    }
+}
+
+/// The order counts. The first four are certain. After those up to `Slow` the
+/// run goes on, although the call may have been paid. The rest stops it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Case {
+    Answered,
+    UsedUp,
+    Unconnected,
+    TooLate,
+    RateLimit,
+    Overloaded,
+    Closed,
+    CutOff,
+    Failed,
+    Slow,
+    PaidOutside,
+    NoBill,
+    Unreadable,
+    KeyRefused,
+    NotAllowed,
+    NoModel,
+    BadRequest,
+    KeyReturned,
+    TooLarge,
+    Unexpected,
+    Program,
+}
+
+impl Case {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Answered => "answered",
+            Self::UsedUp => "refused, because the allowance is used up",
+            Self::Unconnected => "not sent, because there was no connection",
+            Self::TooLate => "not sent, because the wait was over first",
+            Self::RateLimit => "stopped by a limit on requests in a short time",
+            Self::Overloaded => "not answered, because the provider had an error or too much load",
+            Self::Closed => "connection closed before the reply was complete",
+            Self::CutOff => "reply ended in the middle",
+            Self::Failed => "provider reported an error in the middle of the reply",
+            Self::Slow => "no complete reply until the wait was over",
+            Self::PaidOutside => "paid by something other than the subscription",
+            Self::NoBill => "reply did not say clearly who paid",
+            Self::Unreadable => "answered in an unknown form",
+            Self::KeyRefused => "refused, because the key is not valid",
+            Self::NotAllowed => {
+                "refused, because the subscription does not cover this key, model or region"
+            }
+            Self::NoModel => "refused, because the provider does not have this model",
+            Self::BadRequest => "refused, because the provider does not accept the request",
+            Self::KeyReturned => "reply contained the key and was dropped",
+            Self::TooLarge => "reply was too large and was dropped",
+            Self::Unexpected => "answered with something unexpected",
+            Self::Program => "curl or setpriv failed or has changed",
+        }
+    }
+
+    /// Whether the next call would most likely end in the same way, or could
+    /// cost money.
+    fn stops(self) -> bool {
+        self >= Self::PaidOutside
+    }
+}
+
+/// The connection to OpenCode Go with one key.
+pub struct OpenCodeGo {
+    sender: Sender,
+    seen: BTreeMap<End, u32>,
+    stop: Option<End>,
+}
+
+impl broker::Provider for OpenCodeGo {
+    fn send(&mut self, input: &str, call: &Call<'_>) -> Outcome {
+        if self.stop.is_some() {
+            return Outcome::Unsent;
+        }
+        let Some(body) = streamed(input) else {
+            return self.end(Case::BadRequest.into(), Outcome::Unsent);
+        };
+        let session = Id::bind(("opencode-go-session-1", call.attempt()));
+        let ask = Ask::Chat {
+            session,
+            body: &body,
+        };
+        let sent = self.sender.send(&ask, &mut || call.left());
+        let (end, outcome) = judge(sent, self.sender.key(), call.operation(), boot_ms());
+        self.end(end, outcome)
+    }
+}
+
+impl OpenCodeGo {
+    #[must_use]
+    pub fn new(sender: Sender) -> Self {
+        Self {
+            sender,
+            seen: BTreeMap::new(),
+            stop: None,
+        }
+    }
+
+    fn end(&mut self, end: End, outcome: Outcome) -> Outcome {
+        if end.case.stops() {
+            self.stop = Some(end.clone());
+        }
+        *self.seen.entry(end).or_default() += 1;
+        outcome
+    }
+
+    /// Whether the allowance is used up. This is not a model call.
+    pub fn window(&mut self, left: &mut dyn FnMut() -> Option<Left>) -> Result<Window, End> {
+        window(self.sender.send(&Ask::Usage, left))
+    }
+
+    /// Why nothing more may be sent on this connection.
+    #[must_use]
+    pub fn stopped(&self) -> Option<&End> {
+        self.stop.as_ref()
+    }
+
+    /// How the calls since the last question ended.
+    pub fn seen(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.seen)
+            .into_iter()
+            .map(|(end, count)| format!("Calls: {count} {end}"))
+            .collect()
+    }
+}
+
+/// The approved request, but with the reply in pieces. A connection that stays
+/// silent for minutes may be closed on the way. The bill comes with the last
+/// piece.
+pub(super) fn streamed(input: &str) -> Option<String> {
+    let mut body: Value = serde_json::from_str(input).ok()?;
+    let fields = body.as_object_mut()?;
+    fields.insert("stream".into(), json!(true));
+    fields.insert("stream_options".into(), json!({"include_usage":true}));
+    Some(body.to_string())
+}
+
+pub(super) fn judge(sent: Sent, key: &Key, operation: Id, now: i64) -> (End, Outcome) {
+    let provider_key = Id::bind(("opencode-go-1", operation));
+    let came = match &sent {
+        Sent::Reply { body, .. } | Sent::Unknown(_, body) => &body[..],
+        Sent::Unsent(_) => &[],
+    };
+    let trace = reply::trace(came);
+    // Whatever else is wrong with the reply, this has to be known.
+    if let Trace::Outside(usd_micros, field) = trace {
+        let detail = field.into();
+        let outcome = Outcome::Billed {
+            provider_key,
+            usd_micros,
+            reply: String::new(),
+        };
+        let case = Case::PaidOutside;
+        return (End { case, detail }, outcome);
+    }
+    let (end, outcome) = meaning(sent, key, provider_key, now);
+    match trace {
+        // Never go on past a bill that nobody can read.
+        Trace::Unclear(field) if (Case::RateLimit..=Case::Slow).contains(&end.case) => {
+            let (case, detail) = (Case::NoBill, field.into());
+            (End { case, detail }, uncertain())
+        }
+        _ => (end, outcome),
+    }
+}
+
+/// The same without a look at who paid, except for a complete reply.
+fn meaning(sent: Sent, key: &Key, provider_key: Id, now: i64) -> (End, Outcome) {
+    let code = |reason| match reason {
+        Reason::Curl(Some(code)) => format!("curl {code}"),
+        _ => String::new(),
+    };
+    let (status, retry_after, body) = match sent {
+        Sent::Reply {
+            status,
+            retry_after,
+            body,
+        } => (status, retry_after, body),
+        Sent::Unsent(reason) => {
+            let case = match reason {
+                Reason::Request => Case::BadRequest,
+                Reason::Tool | Reason::Start => Case::Program,
+                Reason::Stopped => Case::TooLate,
+                _ => Case::Unconnected,
+            };
+            let detail = code(reason);
+            return (End { case, detail }, Outcome::Unsent);
+        }
+        Sent::Unknown(reason, _) => {
+            let (case, outcome) = match reason {
+                Reason::Curl(Some(16 | 18 | 52 | 55 | 56 | 92)) => (Case::Closed, broken(None)),
+                Reason::Curl(Some(28)) | Reason::Stopped | Reason::Slept => {
+                    (Case::Slow, uncertain())
+                }
+                Reason::Key => (Case::KeyReturned, uncertain()),
+                Reason::TooLarge => (Case::TooLarge, uncertain()),
+                _ => (Case::Program, uncertain()),
+            };
+            let detail = code(reason);
+            return (End { case, detail }, outcome);
+        }
+    };
+    if status == 200 {
+        let (case, detail, outcome) = match reply::read(&body, key) {
+            Told::Complete { text, units } => {
+                let outcome = Outcome::Accepted {
+                    provider_key,
+                    units,
+                    reply: text,
+                };
+                (Case::Answered, String::new(), outcome)
+            }
+            Told::CutOff => (Case::CutOff, String::new(), broken(None)),
+            Told::Failed => (Case::Failed, String::new(), broken(None)),
+            Told::NoBill(field) => (Case::NoBill, field.into(), uncertain()),
+            Told::Unreadable(field) => (Case::Unreadable, field, uncertain()),
+            Told::Key => (Case::KeyReturned, String::new(), uncertain()),
+        };
+        return (End { case, detail }, outcome);
+    }
+    let later = retry_after.map(|seconds| now.saturating_add(i64::from(seconds) * 1000));
+    let error: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let (case, outcome) = match (status, error["error"]["type"].as_str()) {
+        // Only these say that a limit declined the call before any work.
+        (429, Some("GoUsageLimitError" | "BudgetLimitError"))
+        | (402, Some("CreditLimitExceeded")) => {
+            let refusal = Refusal::Allowance {
+                reset_boot_ms: later,
+            };
+            (Case::UsedUp, Outcome::Refused(refusal))
+        }
+        (429, _) => (Case::RateLimit, broken(later)),
+        (500..=599, _) => (Case::Overloaded, broken(later)),
+        (401, _) => (Case::KeyRefused, uncertain()),
+        (402 | 403, _) => (Case::NotAllowed, uncertain()),
+        (404 | 410, _) => (Case::NoModel, uncertain()),
+        (400 | 413 | 422, _) => (Case::BadRequest, uncertain()),
+        _ => (Case::Unexpected, uncertain()),
+    };
+    let detail = format!("status {status}");
+    (End { case, detail }, outcome)
+}
+
+fn uncertain() -> Outcome {
+    Outcome::Uncertain {
+        retry_at_boot_ms: None,
+    }
+}
+
+/// No complete reply can come any more, but the call may have been paid.
+fn broken(retry_at_boot_ms: Option<i64>) -> Outcome {
+    Outcome::Uncertain { retry_at_boot_ms }
+}
+
+/// One of the three limits of a subscription.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Window {
+    /// Nothing is used up.
+    Open,
+    /// With the latest time at which one of them resets, in UTC.
+    UsedUp(String),
+}
+
+/// What the usage page says. Anything but a clear answer stops.
+pub(super) fn window(sent: Sent) -> Result<Window, End> {
+    let (status, body) = match sent {
+        Sent::Reply { status, body, .. } => (status, body),
+        Sent::Unsent(Reason::Tool | Reason::Start) => return Err(Case::Program.into()),
+        Sent::Unknown(Reason::Key, _) => return Err(Case::KeyReturned.into()),
+        _ => return Err(Case::Unconnected.into()),
+    };
+    let case = match status {
+        200 => None,
+        401 => Some(Case::KeyRefused),
+        403 => Some(Case::NotAllowed),
+        429 | 500..=599 => Some(Case::Overloaded),
+        _ => Some(Case::Unexpected),
+    };
+    if let Some(case) = case {
+        let detail = format!("status {status}");
+        return Err(End { case, detail });
+    }
+    let unreadable = |field: String| End {
+        case: Case::Unreadable,
+        detail: field,
+    };
+    let page: Value = serde_json::from_slice(&body).map_err(|_| unreadable("JSON".into()))?;
+    let mut latest = None;
+    for name in ["rolling", "weekly", "monthly"] {
+        let limit = &page["usage"][name];
+        match limit["status"].as_str() {
+            Some("ok") => {}
+            Some("rate-limited") => {
+                let at = limit["resetsAt"].as_str().and_then(minute);
+                let at = at.ok_or_else(|| unreadable(format!("usage.{name}.resetsAt")))?;
+                latest = latest.max(Some(at));
+            }
+            _ => return Err(unreadable(format!("usage.{name}.status"))),
+        }
+    }
+    Ok(latest.map_or(Window::Open, Window::UsedUp))
+}
+
+/// `2026-11-23T00:00:00.000Z` as `2026-11-23 00:00`, and nothing else.
+fn minute(text: &str) -> Option<String> {
+    let shape = b"0000-00-00T00:00:00";
+    let fits = |(byte, model): (&u8, &u8)| match model {
+        b'0' => byte.is_ascii_digit(),
+        _ => byte == model,
+    };
+    let bytes = text.as_bytes();
+    let whole = bytes.len() >= shape.len() && bytes.last() == Some(&b'Z');
+    (whole && bytes.iter().zip(shape).all(fits))
+        .then(|| format!("{} {}", &text[..10], &text[11..16]))
+}

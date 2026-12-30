@@ -31,11 +31,13 @@ for line in sys.stdin:
         todo = json.loads(value(line))
 if not lines[-1].startswith("url = "):
     raise SystemExit(2)
+key = next(line for line in lines if "Authorization" in line).split("Bearer ")[1][:-2]
+if "early" in todo:
+    print(todo["early"].replace("<key>", key), end="", flush=True)
 if "mark" in todo:
     open(todo["mark"], "x").close()
 time.sleep(todo.get("wait", 0))
 
-key = next(line for line in lines if "Authorization" in line).split("Bearer ")[1][:-2]
 places = [f"/proc/{pid}/{name}" for pid in ("self", os.getppid()) for name in ("cmdline", "environ")]
 body = next((value(line) for line in lines if line.startswith("data-binary")), None)
 signal = ctypes.c_int()
@@ -51,8 +53,14 @@ reply = json.dumps({
     "body": body if len(body or "") < 1000 else len(body),
     "found": [place for place in places if key.encode() in open(place, "rb").read()],
 })
-if "size" in todo:
-    reply = "x" * todo["size"]
+name, _, size = os.path.basename(sys.argv[0]).partition("-")
+if size or "size" in todo:
+    reply = "x" * int(size or todo["size"])
+if "answer" in todo:
+    reply = todo["answer"]
+if "log" in todo:
+    with open(todo["log"], "a") as log:
+        log.writelines(line for line in lines if key not in line)
 if "echo" in todo:
     reply = f'{{"error":"Bad key {key}."}}'
 sys.stdout.write(reply)

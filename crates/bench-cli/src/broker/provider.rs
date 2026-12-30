@@ -13,6 +13,7 @@ pub trait Provider {
 /// One request that the journals already know. Whatever happens to it counts.
 pub struct Call<'a> {
     pub(super) operation: Id,
+    pub(super) attempt: Id,
     /// Most units that it may use, for the synthetic issuer.
     pub(super) cap: i64,
     pub(super) left: &'a dyn Fn() -> Option<Left>,
@@ -20,11 +21,30 @@ pub struct Call<'a> {
     pub(super) consumed: std::sync::Arc<std::sync::Mutex<u128>>,
 }
 
+#[cfg(test)]
+impl<'a> Call<'a> {
+    pub(crate) fn alone(operation: Id, attempt: Id, left: &'a dyn Fn() -> Option<Left>) -> Self {
+        Self {
+            operation,
+            attempt,
+            cap: 1,
+            left,
+            consumed: std::sync::Arc::default(),
+        }
+    }
+}
+
 impl Call<'_> {
     /// Never used for another request.
     #[must_use]
     pub fn operation(&self) -> Id {
         self.operation
+    }
+
+    /// The same for all requests of one attempt.
+    #[must_use]
+    pub fn attempt(&self) -> Id {
+        self.attempt
     }
 
     /// Ask again several times a second, because the user can cancel at any

@@ -116,7 +116,7 @@ and private state on a local disk.
 | Option | Meaning |
 | --- | --- |
 | `--entry FILE` | `Cargo.toml` or `app.py` inside the project, if there are several. |
-| `--target KIND:NAME` | `lib:NAME` or `bin:NAME` of that crate, if there are several. |
+| `--target KIND:NAME` | `lib:NAME` or `bin:NAME` of that crate, if there are several. Also names the program to build without a library that is not supported. |
 | `--toolchain DIR` | Installed Rust toolchain outside the project, if there are several. |
 | `--memory-mib N` | Memory of each build, 64 to 65,536, default 512. Half of it can hold new files. |
 | `--timeout-seconds N` | Time of each build, 1 to 3,600, default 30. |

@@ -110,7 +110,7 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
         env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
     shutil.copytree(sources / "tests/http", project, ignore=shutil.ignore_patterns("check.py", "retry.py", "__pycache__"))
 
-    def discover():
+    def discover(project=project):
         out = subprocess.run([bench, "discover", "--repo", project, "--working-tree"], env=env,
                              capture_output=True, text=True, timeout=60)
         assert out.returncode == 0, out
@@ -136,6 +136,26 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
     assert data["refs"] == {"inventory_id": inventory} and data["next"] == ["authorize"]
     data = call(*use, "--entry", "db/seed.sql", reason="config")
     assert data["open"] == ["project_root"], data
+
+    # A library that cannot be built is never left out without a word.
+    rust = tmp / "rust"
+    (rust / "src").mkdir(parents=True)
+    (rust / "Cargo.toml").write_text('[package]\nname = "unit"\nedition = "2024"\n[lib]\ncrate-type = ["cdylib"]\n')
+    (rust / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "unit"\nversion = "0.0.0"\n')
+    (rust / "src/lib.rs").write_text("")
+    for program in [True, False]:
+        if program:
+            (rust / "src/main.rs").write_text("fn main() {}\n")
+        else:
+            (rust / "src/main.rs").unlink()
+        other = ["--inventory", discover(rust)]
+        assert "rust_target" in call(*other, reason="config")["open"]
+        before = snapshot()
+        code, screen, _, asked = person(*other, keys=b"y\n")
+        assert not asked and code == 2 and snapshot() == before, screen
+        assert b"--target lib:" not in screen, "advise only what can work"
+        assert (b"Add one of these with --target\n    found   bin:unit\n" in screen) == program, screen
+        assert (b"declare a [[bin]] program\n    found   Cargo.toml\n" in screen) != program, screen
 
     before = snapshot()
     for keys in [b"n\n", b"\n", b"Y es\n", b"\x04"]:

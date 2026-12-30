@@ -92,7 +92,8 @@ fn choices(list: &[Decision]) -> String {
     for item in list {
         let option = match item.reason.as_str() {
             "project_root" => ". Add --entry PATH",
-            "rust_target" => ". Add --target lib:NAME or --target bin:NAME",
+            // Only these can be built. Without any there is nothing to choose.
+            "rust_target" if item.found.is_array() => ". Add one of these with --target",
             "toolchain" => ". Add --toolchain DIR",
             _ => "",
         };

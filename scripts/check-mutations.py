@@ -4311,6 +4311,9 @@ CASES += [
     ("cli", 'preflight/mod.rs', 'remember(&inventory)?;',
      '',
      'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', '"rust_target" if item.found.is_array() => ". Add one of these',
+     '"rust_target" => ". Add one of these',
+     'check-prepare-command.py'),
 ]
 
 

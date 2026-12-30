@@ -1741,7 +1741,17 @@ fn a_subscription_pause_cannot_extend_to_a_late_wakeup() {
 #[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
 fn a_subscription_keeps_a_message_queued_during_inference() {
     use tests::subscriptions::{accepted, limited, next};
+    // The worker stays alive after this, but nobody can finish the exchange.
+    let shut = |how| format!("socket.socket(fileno=1).shutdown(socket.{how})");
+    let (both, write, read) = (shut("SHUT_RDWR"), shut("SHUT_WR"), shut("SHUT_RD"));
+    let answered = format!("send(answer='done'); {both}");
     for (message, reply, end) in [
+        (&*both, limited(), End::Protocol),
+        (&write, limited(), End::Protocol),
+        (&read, limited(), End::Protocol),
+        (&both, accepted(1), End::Protocol),
+        (&answered, limited(), End::Collected),
+        (&answered, accepted(1), End::Collected),
         ("send(answer='done')", limited(), End::Collected),
         ("print('nonsense', flush=True)", limited(), End::Protocol),
         (
@@ -1767,6 +1777,8 @@ fn a_subscription_keeps_a_message_queued_during_inference() {
         assert_eq!(trial.report().end, end, "{message}");
         if end == End::Collected {
             assert_eq!(trial.report().answer.as_deref(), Some("done"));
+            // Nobody waits to see whether the worker ends as well.
+            assert!(trial.report().duration_ms.unwrap() < 4_000, "{message}");
         }
         assert_eq!(trial.provider().unwrap().provider_limit, None);
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);

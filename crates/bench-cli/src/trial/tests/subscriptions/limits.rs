@@ -550,7 +550,23 @@ impl Stop {
 
 #[test]
 fn queued_messages_decide_the_result_before_a_provider_repeat() {
+    queued_messages(Stop::Allowance);
+}
+
+#[test]
+fn queued_messages_decide_the_result_before_a_rate_stop() {
+    queued_messages(Stop::Rate);
+}
+
+#[test]
+fn queued_messages_decide_the_result_before_a_pause_beyond_the_deadline() {
+    queued_messages(Stop::Deadline);
+}
+
+/// What a worker did while the provider was busy, then this refusal.
+fn queued_messages(stop: Stop) {
     use End::{Collected, Interrupted, Protocol, Refused};
+    use std::net::Shutdown;
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Sent {
         Nothing,
@@ -572,144 +588,168 @@ fn queued_messages_decide_the_result_before_a_provider_repeat() {
         Memory,
         LongAnswer,
         CutOff,
+        Shut(Shutdown),
+        ShutAnswer,
+        ShutEnded,
     }
     use Sent::*;
     let plan = fixture::subscription_plan();
     let solution = Fixture::load().case(&plan.schedule()[0].task_id, "solutions")
         ["reference"]["src/rates.def"]["data"].as_str().unwrap().to_owned();
     let seconds = plan.timeout_seconds();
-    for stop in [Stop::Allowance, Stop::Rate, Stop::Deadline] {
-        for (sent, end, grade) in [
-            (Nothing, Interrupted, "infra"),
-            (Partial, Interrupted, "infra"),
-            (Request, Interrupted, "infra"),
-            (Pass, Collected, "verified"),
-            (Fail, Collected, "requirement"),
-            (ThenExit, Collected, "requirement"),
-            (AfterRequests, Collected, "requirement"),
-            (Bad, Protocol, "abandoned"),
-            (WrongId, Protocol, "abandoned"),
-            (OverBudget, Refused, "abandoned"),
-            (TooLong, Protocol, "abandoned"),
-            (Marker, Interrupted, "uncertain"),
-            (Secret, Interrupted, "uncertain"),
-            (LateAnswer, Interrupted, "uncertain"),
-            (LateBad, Interrupted, "uncertain"),
-            (LateExtra, Interrupted, "uncertain"),
-            (Memory, End::OutOfMemory, "uncertain"),
-            (LongAnswer, Collected, "requirement"),
-            (CutOff, Interrupted, "uncertain"),
-        ] {
-            let solution = solution.clone();
-            // The longest lines, which no ordinary socket buffer holds.
-            let long = Arc::new(Mutex::new(Vec::new()));
-            let lines = long.clone();
-            let (ready, queued) = mpsc::channel();
-            let fake = Fake::new(move |worker, _| {
-                if sent == Pass {
-                    fs::write(worker.project.join("src/rates.def"), &solution).unwrap();
-                }
-                let request = |worker: &mut Inside, id| {
-                    worker.send("infer", &json!({"id":id,"input":"question"}))
-                };
-                request(worker, 1);
-                match sent {
-                    Nothing | TooLong => (),
-                    Partial => worker.write(b"{"),
-                    Request => request(worker, 2),
-                    Pass | Fail | ThenExit | LateAnswer | Memory => worker.answer(),
-                    AfterRequests | OverBudget | LateExtra => {
-                        request(worker, 2);
-                        request(worker, 3);
-                        if sent != AfterRequests {
-                            request(worker, 4);
-                        }
-                        worker.answer();
-                    }
-                    Bad | LateBad => {
-                        worker.write(b"nonsense\n");
-                        worker.answer();
-                    }
-                    WrongId => request(worker, 3),
-                    LongAnswer | CutOff => {
-                        let line = |body: Value| {
-                            let mut line = body.to_string().into_bytes();
-                            line.resize(wire::MAX_FRAME - 1, b' ');
-                            [line, b"\n".to_vec()].concat()
-                        };
-                        let session = &worker.session;
-                        let ask = |id| {
-                            line(
-                                json!({"version":2,"session":session,"infer":{"id":id,"input":"question"}}),
-                            )
-                        };
-                        let mut lines = lines.lock().unwrap();
-                        lines.extend(ask(2));
-                        if sent == CutOff {
-                            lines.extend(ask(3));
-                        }
-                        lines.extend(line(json!({"version":2,"session":session,"answer":"done"})));
-                    }
-                    Marker => worker.write(&canary().as_bytes()[..4]),
-                    Secret => {
-                        // The marker is visible only after JSON decoding.
-                        let escaped = canary()
-                            .bytes()
-                            .map(|c| format!("\\u{c:04x}"))
-                            .collect::<String>();
-                        let msg = json!({"version":2,"session":worker.session,"infer":{"id":2,"input":"here"}});
-                        worker.write(format!("{msg}\n").replace("here", &escaped).as_bytes());
-                    }
-                }
-                if sent == Pass {
-                    // Nothing after the answer is interpreted.
-                    worker.write(canary().as_bytes());
-                }
-                ready.send(()).unwrap();
-                if sent != ThenExit {
-                    assert_eq!(worker.line(), None);
-                }
-            });
-            let (mut runner, _dir, broker, _) = start(&fake, &plan);
-            broker::tests::concurrent::before_reply(&broker, move || {
-                queued.recv_timeout(Duration::from_secs(5)).unwrap();
-            });
-            STOPPED.set(Some(Box::new(move |stopped, start| match sent {
-                TooLong => stopped.unread.resize(wire::MAX_FRAME, b' '),
-                Marker => stopped.unread.extend(&canary().as_bytes()[4..]),
-                LateAnswer | LateBad | LateExtra => stopped.at = start + 1000 * seconds as i64,
-                ThenExit => stopped.exit_code = Some(0),
-                Memory => stopped.oom_kills = Some(1),
-                LongAnswer | CutOff => {
-                    let long = long.lock().unwrap();
-                    (stopped.unread, stopped.more) = sandbox::unread(&long[..]);
-                }
-                _ => (),
-            })));
-            let trial = next(&mut runner, &broker, |_| stop.reply(&broker, seconds)).unwrap();
-            let p = trial.provider().unwrap();
-            assert_eq!(trial.report().end, end, "{stop:?} {sent:?}");
-            assert_eq!(p.calls.len(), 1);
-            assert_eq!(p.calls[0].outcome, CallOutcome::Refused);
-            assert_eq!(broker.calls(), Ok(1));
-            let repeat = grade == "infra";
-            let limit = match stop {
-                Stop::Allowance => ProviderLimit::Allowance,
-                _ => ProviderLimit::Rate,
-            };
-            assert_eq!(
-                p.provider_limit,
-                repeat.then_some(limit),
-                "{stop:?} {sent:?}"
-            );
-            let turn = runner.turn().unwrap().unwrap();
-            assert_eq!(turn.cell, usize::from(!repeat), "{stop:?} {sent:?}");
-            assert_eq!(turn.retry_of.is_some(), repeat);
-            // Grading depends on this end and evidence, not which kind
-            // of refusal arrived. Check each verdict on the first pass.
-            if matches!(stop, Stop::Allowance) || matches!(sent, Pass | Fail) {
-                check_grade(runner, &fake, &plan, grade);
+    for (sent, end, grade) in [
+        (Nothing, Interrupted, "infra"),
+        (Partial, Interrupted, "infra"),
+        (Request, Interrupted, "infra"),
+        (Pass, Collected, "verified"),
+        (Fail, Collected, "requirement"),
+        (ThenExit, Collected, "requirement"),
+        (AfterRequests, Collected, "requirement"),
+        (Bad, Protocol, "abandoned"),
+        (WrongId, Protocol, "abandoned"),
+        (OverBudget, Refused, "abandoned"),
+        (TooLong, Protocol, "abandoned"),
+        (Marker, Interrupted, "uncertain"),
+        (Secret, Interrupted, "uncertain"),
+        (LateAnswer, Interrupted, "uncertain"),
+        (LateBad, Interrupted, "uncertain"),
+        (LateExtra, Interrupted, "uncertain"),
+        (Memory, End::OutOfMemory, "uncertain"),
+        (LongAnswer, Collected, "requirement"),
+        (CutOff, Interrupted, "uncertain"),
+        // Even a reply could not have led to an answer.
+        (Shut(Shutdown::Both), Protocol, "abandoned"),
+        (Shut(Shutdown::Write), Protocol, "abandoned"),
+        (Shut(Shutdown::Read), Protocol, "abandoned"),
+        (ShutAnswer, Collected, "requirement"),
+        (ShutEnded, Interrupted, "uncertain"),
+    ] {
+        let solution = solution.clone();
+        // The longest lines, which no ordinary socket buffer holds.
+        let long = Arc::new(Mutex::new(Vec::new()));
+        let lines = long.clone();
+        let (ready, queued) = mpsc::channel();
+        let (taken, asked) = mpsc::channel();
+        let asked = Mutex::new(asked);
+        let fake = Fake::new(move |worker, _| {
+            if sent == Pass {
+                fs::write(worker.project.join("src/rates.def"), &solution).unwrap();
             }
+            let request = |worker: &mut Inside, id| {
+                worker.send("infer", &json!({"id":id,"input":"question"}))
+            };
+            request(worker, 1);
+            match sent {
+                Nothing | TooLong => (),
+                Partial => worker.write(b"{"),
+                Request => request(worker, 2),
+                Pass | Fail | ThenExit | LateAnswer | Memory => worker.answer(),
+                AfterRequests | OverBudget | LateExtra => {
+                    request(worker, 2);
+                    request(worker, 3);
+                    if sent != AfterRequests {
+                        request(worker, 4);
+                    }
+                    worker.answer();
+                }
+                Bad | LateBad => {
+                    worker.write(b"nonsense\n");
+                    worker.answer();
+                }
+                WrongId => request(worker, 3),
+                Shut(how) => worker.stream.shutdown(how).unwrap(),
+                ShutAnswer | ShutEnded => {
+                    if sent == ShutAnswer {
+                        // Stay in the socket, not behind the request.
+                        let asked = asked.lock().unwrap();
+                        asked.recv_timeout(Duration::from_secs(5)).unwrap();
+                        worker.answer();
+                    }
+                    worker.stream.shutdown(Shutdown::Both).unwrap();
+                }
+                LongAnswer | CutOff => {
+                    let line = |body: Value| {
+                        let mut line = body.to_string().into_bytes();
+                        line.resize(wire::MAX_FRAME - 1, b' ');
+                        [line, b"\n".to_vec()].concat()
+                    };
+                    let session = &worker.session;
+                    let ask = |id| {
+                        line(
+                            json!({"version":2,"session":session,"infer":{"id":id,"input":"question"}}),
+                        )
+                    };
+                    let mut lines = lines.lock().unwrap();
+                    lines.extend(ask(2));
+                    if sent == CutOff {
+                        lines.extend(ask(3));
+                    }
+                    lines.extend(line(json!({"version":2,"session":session,"answer":"done"})));
+                }
+                Marker => worker.write(&canary().as_bytes()[..4]),
+                Secret => {
+                    // The marker is visible only after JSON decoding.
+                    let escaped = canary()
+                        .bytes()
+                        .map(|c| format!("\\u{c:04x}"))
+                        .collect::<String>();
+                    let msg = json!({"version":2,"session":worker.session,"infer":{"id":2,"input":"here"}});
+                    worker.write(format!("{msg}\n").replace("here", &escaped).as_bytes());
+                }
+            }
+            if sent == Pass {
+                // Nothing after the answer is interpreted.
+                worker.write(canary().as_bytes());
+            }
+            ready.send(()).unwrap();
+            if sent != ThenExit {
+                assert_eq!(worker.line(), None);
+            }
+        });
+        fake.0.lasting.store(sent != ShutEnded, Ordering::Relaxed);
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        broker::tests::concurrent::before_reply(&broker, move || {
+            taken.send(()).unwrap();
+            queued.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        STOPPED.set(Some(Box::new(move |stopped, start| match sent {
+            TooLong => stopped.unread.resize(wire::MAX_FRAME, b' '),
+            Marker => stopped.unread.extend(&canary().as_bytes()[4..]),
+            LateAnswer | LateBad | LateExtra => stopped.at = start + 1000 * seconds as i64,
+            ThenExit => stopped.exit_code = Some(0),
+            Memory => stopped.oom_kills = Some(1),
+            LongAnswer | CutOff => {
+                let long = long.lock().unwrap();
+                (stopped.unread, stopped.more) = sandbox::unread(&long[..]);
+            }
+            _ => (),
+        })));
+        let trial = next(&mut runner, &broker, |_| stop.reply(&broker, seconds)).unwrap();
+        let p = trial.provider().unwrap();
+        assert_eq!(trial.report().end, end, "{stop:?} {sent:?}");
+        // An answer that is here already need not wait for the worker.
+        let waited = matches!(sent, Shut(_) | ShutEnded);
+        assert_eq!(LINGERED.take(), u32::from(waited), "{stop:?} {sent:?}");
+        assert_eq!(p.calls.len(), 1);
+        assert_eq!(p.calls[0].outcome, CallOutcome::Refused);
+        assert_eq!(broker.calls(), Ok(1));
+        let repeat = grade == "infra";
+        let limit = match stop {
+            Stop::Allowance => ProviderLimit::Allowance,
+            _ => ProviderLimit::Rate,
+        };
+        assert_eq!(
+            p.provider_limit,
+            repeat.then_some(limit),
+            "{stop:?} {sent:?}"
+        );
+        let turn = runner.turn().unwrap().unwrap();
+        assert_eq!(turn.cell, usize::from(!repeat), "{stop:?} {sent:?}");
+        assert_eq!(turn.retry_of.is_some(), repeat);
+        // Grading depends on this end and evidence, not which kind
+        // of refusal arrived. Check each verdict on the first pass.
+        if matches!(stop, Stop::Allowance) || matches!(sent, Pass | Fail) {
+            check_grade(runner, &fake, &plan, grade);
         }
     }
 }
@@ -749,6 +789,6 @@ fn queued_lines_keep_the_frame_bound_and_request_order() {
 
     for (size, more) in [(wire::MAX_QUEUED, false), (wire::MAX_QUEUED + 1, true)] {
         let (kept, cut) = sandbox::unread(&vec![b' '; size][..]);
-        assert_eq!((kept.len(), cut), (wire::MAX_QUEUED, more));
+        assert_eq!((kept.len(), cut), (size, more));
     }
 }

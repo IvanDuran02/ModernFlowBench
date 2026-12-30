@@ -12,6 +12,7 @@ use modernflowbench_core::{
     suite::{Limits, Proof, Start, Tree},
 };
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::{MemfdFlags, memfd_create},
     io::Errno,
 };
@@ -101,14 +102,24 @@ pub(super) struct Stopped {
 
 /// Once the worker has stopped, nobody can refill the socket. Keep a fixed
 /// bound even if the system allows very large socket buffers, and say whether
-/// anything lies beyond it.
+/// it was exceeded. The byte that shows this is kept, so nothing gets lost.
 pub(super) fn unread(stream: impl Read) -> (Vec<u8>, bool) {
     let bound = super::wire::MAX_QUEUED;
     let mut bytes = Vec::new();
     let _ = stream.take(bound as u64 + 1).read_to_end(&mut bytes);
     let more = bytes.len() > bound;
-    bytes.truncate(bound);
     (bytes, more)
+}
+
+/// Whether the worker has shut the connection in one direction or both. It may
+/// still run, but no reply could lead to an answer any more.
+pub(super) fn shut(mut stream: &UnixStream) -> bool {
+    let mut ended = [PollFd::new(stream, PollFlags::RDHUP)];
+    let now = Timespec::default();
+    // If it only stopped reading, just a write can tell. An empty one sends
+    // nothing, but fails like a reply.
+    poll(&mut ended, Some(&now)).is_ok_and(|n| n > 0)
+        || stream.write(&[]).is_err_and(|error| !super::again(&error))
 }
 
 /// Pass the status of Bubblewrap through standard error, and the worker through

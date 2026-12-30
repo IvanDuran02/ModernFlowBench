@@ -641,8 +641,19 @@ impl<'p> Runner<'p> {
         let pending = talk.pending;
         let mut received = talk.received;
         self.point("answered")?;
-        // A worker can close the conversation and go on.
-        let left_early = matches!(ended, Err((End::Exited, _))) && !room.ended(&watch);
+        // A provider limit only ends an attempt that could still have gone on.
+        let closed = matches!(ended, Err((End::Exited, _)))
+            || (timing.limit.is_some() && sandbox::shut(room.stream()));
+        if closed {
+            received.extend(sandbox::unread(room.stream()).0);
+        }
+        let settled = |bytes: &[u8]| {
+            let (number, cap) = pending?;
+            queued(self.plan, &turn.attempt, number, cap, bytes)
+        };
+        // A worker can close the conversation and go on. If its answer is
+        // here already, nobody has to wait and see.
+        let left_early = closed && settled(&received).is_none() && !room.ended(&watch);
         // Everything else can take time, so it has to wait.
         let stopped = room.stop(Some(&watch))?;
         let unclear = stopped.oom_kills != Some(0) || absent;
@@ -659,9 +670,8 @@ impl<'p> Runner<'p> {
             // exit. Even an accepted reply may have found a closed socket.
             if !unclear
                 && (timing.limit.is_some() || matches!(ended, Err((End::Exited, _))))
-                && let Some((number, cap)) = pending
-                && let Some(result) = queued(self.plan, &turn.attempt, number, cap, &received)
-                    .or_else(|| stopped.more.then(overfull))
+                && pending.is_some()
+                && let Some(result) = settled(&received).or_else(|| stopped.more.then(overfull))
             {
                 timing.limit = None;
                 ended = match result {
@@ -679,7 +689,7 @@ impl<'p> Runner<'p> {
             }
         }
         // With no conclusive message, let the ordinary exit rules decide.
-        if timing.limit.is_some() && (stopped.exit_code.is_some() || unclear) {
+        if timing.limit.is_some() && (closed || stopped.exit_code.is_some() || unclear) {
             timing.limit = None;
             ended = Err((End::Exited, "no answer".into()));
         }

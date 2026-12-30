@@ -4,14 +4,14 @@ use super::*;
 use crate::{
     broker::tests::Scratch,
     trial::{
-        End, Limits, Runner, Trial,
+        End, Limits, Runner, Systemd, Trial,
         tests::{Account, demand, setup},
     },
 };
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     thread::sleep,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 static NEVER: AtomicBool = AtomicBool::new(false);
@@ -66,6 +66,16 @@ fn run(
     cancel: &AtomicBool,
     reply: &mut dyn FnMut(usize) -> Value,
 ) -> (Trial, Vec<Value>) {
+    run_with(plan, &str::to_owned, cancel, reply)
+}
+
+/// The same, with a change to the text of the relay.
+fn run_with(
+    plan: &Locked,
+    change: &dyn Fn(&str) -> String,
+    cancel: &AtomicBool,
+    reply: &mut dyn FnMut(usize) -> Value,
+) -> (Trial, Vec<Value>) {
     let scratch = Scratch::new();
     let account = Account::new(20, 20);
     let limits = Limits {
@@ -76,8 +86,12 @@ fn run(
         ..account.limits()
     };
     let dir = scratch.0.join("run");
+    let program = program(plan);
+    let relay = change(std::str::from_utf8(&program.relay()).unwrap());
+    let worker = (relay.as_bytes(), Some(program));
     let mut runner =
-        Runner::create_installed(&dir, plan, setup().stamp, program(plan), limits).unwrap();
+        Runner::create_worker(Box::new(Systemd), &dir, plan, setup().stamp, worker, limits)
+            .unwrap();
     let turn = runner.turn().unwrap().unwrap();
     let mut seen = Vec::new();
     let mut provider = |input: &str| {
@@ -322,5 +336,102 @@ fn opencode_gives_up_after_replies_without_an_answer() {
         let end = (report.end, report.exit_code);
         assert_eq!(end, (End::Exited, Some(1)), "{report:?}");
         assert_eq!(seen.len(), 3);
+    }
+}
+
+/// Without a fixed title OpenCode asks for one, and that call starts first. The
+/// relay takes one connection at a time, so here the title waits until the
+/// answer has arrived, or until OpenCode is gone. The coordinator would refuse
+/// it, because it offers no tools, so a copy of the main request takes its place.
+/// The files show what the relay had of it.
+const TITLE: &str = r#"
+class Held(Provider):
+    title = main = None
+
+    def get_request(self):
+        if self.title is None:
+            self.title = super().get_request()
+        return super().get_request()
+
+    def busy(self):
+        return bool(self.title) or super().busy()
+
+    def service_actions(self):
+        if self.title and (ended() if LATE else self.main):
+            (peer, address), self.reading, self.title = self.title, True, ()
+            try:
+                self.finish_request(peer, address)
+            except Exception:
+                self.handle_error(peer, address)
+            peer.close()
+
+    def copy(self, text):
+        if self.main:
+            open("/work/title", "w").write(text)
+        self.main = self.main or text
+        return self.main
+
+
+server = Held(("#;
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_ends_while_it_still_asks_for_a_title() {
+    let plan = plan("deepseek-v4-flash", 60);
+    let prompt = plan.prompt(&plan.schedule()[0].task_id).unwrap();
+    // Sent in full and passed on, sent in full but too late, and cut off.
+    for (late, more) in [(false, 0), (true, 0), (true, 200_000)] {
+        let change = |relay: &str| {
+            let mut relay = relay.to_owned();
+            for (from, to) in [
+                ("*start[\"args\"]", "*start[\"args\"][:-2]"),
+                (
+                    "task[\"prompt\"].encode()",
+                    "(task[\"prompt\"] + \" x\" * MORE).encode()",
+                ),
+                (
+                    "input=kept[start:].decode()",
+                    "input=server.copy(kept[start:].decode())",
+                ),
+                (
+                    "    last(**fields)\n",
+                    "    open(\"/work/left\", \"w\").write(fields.get(\"dropped\", \"\"))\n    last(**fields)\n",
+                ),
+                ("\nserver = Provider((", TITLE),
+                ("LATE", if late { "True" } else { "False" }),
+                ("MORE", &more.to_string()),
+            ] {
+                assert_eq!(relay.matches(from).count(), 1, "{from}");
+                relay = relay.replace(from, to);
+            }
+            relay
+        };
+        let began = Instant::now();
+        let (trial, seen) = run_with(&plan, &change, &NEVER, &mut |n| {
+            if n == 1 {
+                // OpenCode does not wait for this.
+                sleep(Duration::from_secs(2));
+            }
+            says(["done", "A title"][n])
+        });
+        let report = trial.report();
+        assert_eq!(report.end, End::Collected, "{report:?}");
+        assert_eq!(report.answer.as_deref(), Some("done"));
+        assert_eq!(seen.len(), if late { 1 } else { 2 });
+        assert!(began.elapsed() < Duration::from_secs(20));
+        let files = trial.result().unwrap().files();
+        let text = |path: &str| {
+            let file = files.get(path)?;
+            Some(String::from_utf8(file.bytes().to_vec()).unwrap())
+        };
+        // Only a complete request reaches the point where it could be sent.
+        let (left, title) = (text("left").unwrap(), text("title"));
+        println!("{late}, {more}: {} bytes left", left.len());
+        assert_eq!(title.is_some(), more == 0);
+        let title = title.unwrap_or(left.clone());
+        assert!(title.contains(prompt.lines().next().unwrap()));
+        assert!(!title.contains("\"tools\""));
+        assert_eq!(serde_json::from_str::<Value>(&title).is_ok(), more == 0);
+        assert_eq!(left.is_empty(), !late);
     }
 }

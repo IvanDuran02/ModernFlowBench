@@ -23,9 +23,9 @@ session = task["session"]
 if sys.argv[1:] != ["--mfb-v3"] or task["version"] != 3 or task["model"] != policy["model"]:
     raise ValueError("task")
 
-grace = 1  # Seconds for a program to end after it has closed its connection.
+grace = 1  # Seconds for something that comes soon, or never.
+most = settings["max_request"] // 2  # Bytes of what else a last line may carry.
 output = threading.Lock()  # Held for each line, and for good after the last one.
-ended = threading.Event()  # The program is gone, so its own end decides.
 settled = threading.Event()  # No request waits for its reply.
 settled.set()
 printed = bytearray()  # The latest output, for a program that fails.
@@ -63,21 +63,27 @@ def fail(error):
     os._exit(1)
 
 
-def cut_off():
-    """The received part of a request that will never be complete."""
+def ended(seconds=0):
+    """Whether the program is gone. From then on only its own end counts."""
+    return bool(select.select([server.program], [], [], seconds)[0])
+
+
+def unsent():
+    """The beginning of the requests that will never be passed on."""
     # A program that is gone sends nothing more, so its last bytes arrive soon.
-    end = time.monotonic() + 1
-    while server.busy() and time.monotonic() < end:
+    end = time.monotonic() + grace
+    while server.busy() and len(server.kept) < most and time.monotonic() < end:
         time.sleep(0.005)
-    return server.partial
+    return bytes(server.kept[:most])
 
 
 def leave(status):
     """End like the program. What it left unfinished goes to the coordinator as
     an unfinished line, which it checks for grader markers and never keeps."""
-    text = bytes(cut_off() + printed).decode(errors="surrogateescape")
-    if text and output.acquire(timeout=0.1):
-        data = line(dropped=text)[:settings["max_request"] // 2 - 1].rstrip(b"\n")
+    # Take the output first. A program that prints too much can still go on.
+    if output.acquire(timeout=0.1) and (left := unsent() + printed):
+        data = line(dropped=left.decode(errors="surrogateescape"))
+        data = data[:most - 1].rstrip(b"\n")
         try:
             peer = socket.socket(fileno=os.dup(sys.stdout.fileno()))
             # The coordinator can be busy with a call. Never wait for that.
@@ -88,12 +94,23 @@ def leave(status):
     os._exit(status)
 
 
-def broken(closed):
-    # A program that ends takes its connection with it, so give the main thread
-    # time to see that. After that nothing is served again.
-    if closed and ended.wait(grace):
-        threading.Event().wait()
-    fail("broken_exchange")
+def finish(answer):
+    """The answer counts. What was left behind goes with it for the same check,
+    but never at its expense."""
+    fields = dict(answer=answer.decode(errors="surrogateescape"))
+    room = settings["max_request"] - len(line(dropped="", **fields))
+    data = encode(unsent().decode(errors="replace"))[1:-1][:max(0, min(room, most))]
+    while data:
+        try:
+            fields["dropped"] = json.loads(b'"%b"' % data)
+            break
+        except ValueError:
+            data = data[:-1]  # It ends with a part of a character.
+    last(**fields)
+    # The coordinator may still be busy with a request. It gives up on a worker
+    # that does not read the reply, and then the answer would be lost.
+    settled.wait()
+    os._exit(0)
 
 
 def events(reply, number):
@@ -121,28 +138,35 @@ class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         return super().parse_request() or self.send_error()
 
+    def check(self, size):
+        if size > settings["max_request"]:
+            if not ended():
+                fail("request_too_large")
+            raise ValueError("request too large")
+
     def do_POST(self):
         lengths = self.headers.get_all("Content-Length", [])
         if (self.path != "/v1/chat/completions" or len(lengths) != 1
                 or "Transfer-Encoding" in self.headers or not lengths[0].isdigit()):
             self.send_error()
         size = int(lengths[0])
-        if size > settings["max_request"]:
-            fail("request_too_large")
-        body = self.server.partial = bytearray()
-        while len(body) < size:
-            data = self.rfile.read1(size - len(body))
+        self.check(size)
+        kept, start = self.server.kept, len(self.server.kept)
+        while len(kept) < start + size:
+            data = self.rfile.read1(start + size - len(kept))
             if not data:
                 raise ConnectionError("request cut off")
-            body += data
-        self.server.partial = b""
+            kept += data
         self.server.reading = False
         self.server.number += 1
         number = self.server.number
-        request = line(infer=dict(id=number, input=body.decode()))
-        if len(request) > settings["max_request"]:
-            fail("request_too_large")
+        request = line(infer=dict(id=number, input=kept[start:].decode()))
+        self.check(len(request))
         with output:
+            # Nobody waits for the reply, so it must not cost anything.
+            if ended():
+                return
+            kept.clear()
             settled.clear()
             write(request)
         try:
@@ -151,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
             watch = select.poll()
             watch.register(sys.stdin, select.POLLIN)
             watch.register(self.connection, select.POLLRDHUP)
-            if sys.stdin.fileno() not in dict(watch.poll()) and not ended.wait(grace):
+            if sys.stdin.fileno() not in dict(watch.poll()) and not ended(grace):
                 fail("broken_exchange")
             raw = sys.stdin.buffer.readline(frame + 1)
         finally:
@@ -182,10 +206,14 @@ def closed(connection):
 class Provider(HTTPServer):
     number = 0
     reading = False  # A request has begun and is not complete.
-    partial = b""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.kept = bytearray()  # Bodies that are not passed on, or not yet.
 
     def busy(self):
-        return self.reading or select.select([self], [], [], 0)[0]
+        # During an open call nobody reads another request.
+        return self.reading or (settled.is_set() and select.select([self], [], [], 0)[0])
 
     def get_request(self):
         self.reading = True
@@ -197,7 +225,9 @@ class Provider(HTTPServer):
 
     def handle_error(self, request, address):
         self.reading = False
-        broken(closed(request))
+        # A program that ends takes its connection with it, so wait for that.
+        if not ended(grace if closed(request) else 0):
+            fail("broken_exchange")
 
 
 class Text:
@@ -261,7 +291,8 @@ def run():
     args, extra = command(f"http://127.0.0.1:{server.server_port}/v1")
     child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, env=dict(os.environ, **extra))
-    sys.excepthook = threading.excepthook = lambda *_: broken(False)
+    sys.excepthook = threading.excepthook = lambda *_: fail("broken_exchange")
+    process = server.program = os.pidfd_open(child.pid)
     threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
     # A descendant may inherit either pipe. Observe the installed process
     # itself and drain queued output on exit without waiting for another writer.
@@ -273,7 +304,6 @@ def run():
     watch = select.poll()
     watch.register(source, select.POLLIN)
     watch.register(sink, select.POLLOUT)
-    process = os.pidfd_open(child.pid)
     watch.register(process, select.POLLIN)
 
     def drain():
@@ -303,21 +333,13 @@ def run():
             if not pending:
                 watch.unregister(sink)
                 child.stdin.close()
-    ended.set()
     status = child.wait()
     if status != 0:
         # Popen returns negative signal numbers. Use the shell convention.
         drain()
         leave(128 - status if status < 0 else status)
     drain()
-    text = answer.answer().decode(errors="surrogateescape")
-    if cut_off():
-        fail("broken_exchange")  # The coordinator could not check that part.
-    last(answer=text)
-    # The coordinator may still be busy with a request. It gives up on a worker
-    # that does not read the reply, and then the answer would be lost.
-    settled.wait()
-    os._exit(0)
+    finish(answer.answer())
 
 
 server = Provider(("127.0.0.1", 0), Handler)

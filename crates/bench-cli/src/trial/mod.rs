@@ -868,12 +868,10 @@ impl Talk<'_> {
             // Whoever knows a marker has seen something that it must not see.
             // That matters more than anything else about a request.
             let request = match &message {
-                Some(
-                    wire::Message::Answer(_)
-                    | wire::Message::TooLarge
-                    | wire::Message::BrokenExchange,
-                ) => &[],
-                Some(wire::Message::Infer { input, .. }) => input.as_bytes(),
+                Some(wire::Message::TooLarge | wire::Message::BrokenExchange) => &[],
+                Some(wire::Message::Infer { input: text, .. } | wire::Message::Answer(_, text)) => {
+                    text.as_bytes()
+                }
                 None => &line,
             };
             if self.plan.leaks(request) {
@@ -883,7 +881,7 @@ impl Talk<'_> {
             let (id, input) = match message.ok_or_else(wrong)? {
                 wire::Message::TooLarge => return Err(harness::too_large()),
                 wire::Message::BrokenExchange => return Err(harness::broken_exchange()),
-                wire::Message::Answer(answer) => return Ok(answer),
+                wire::Message::Answer(answer, _) => return Ok(answer),
                 wire::Message::Infer { id, input } => (id, input),
             };
             if id != number {

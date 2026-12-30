@@ -4,3 +4,4 @@
 {"version":3,"session":"00000000000000000000000000000001","answer":"Done."}
 {"version":3,"session":"00000000000000000000000000000001","error":"request_too_large"}
 {"version":3,"session":"00000000000000000000000000000001","error":"broken_exchange"}
+{"version":3,"session":"00000000000000000000000000000001","answer":"Done.","dropped":"{\"model\":\"gpt-5\",\"mess"}

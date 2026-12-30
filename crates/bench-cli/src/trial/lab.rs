@@ -503,7 +503,7 @@ fn a_worker_without_its_interpreter_has_not_failed() {
 #[test]
 #[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
 fn installed_program_endings_reach_the_coordinator() {
-    use tests::installed::{EXITS, executable};
+    use tests::installed::{EXITS, ending, executable};
 
     let plan = hasty();
     let run = |bytes: &[u8]| {
@@ -542,6 +542,14 @@ fn installed_program_endings_reach_the_coordinator() {
     let detail = report.detail.clone().unwrap();
     assert_eq!((report.end, detail), marked("request"));
     assert_eq!(report.exit_code, Some(3));
+    // The same in a part of a request that it leaves behind an answer.
+    let text = format!("b'{{' + bytes.fromhex('{hex}')");
+    let program = ending("body", "done", 0.).replace("body[:50]", &text);
+    let trial = run(program.as_bytes());
+    let report = trial.report();
+    let detail = report.detail.clone().unwrap();
+    assert_eq!((report.end, detail), marked("request"));
+    assert!(report.answer.is_none() && trial.edit().is_none());
 }
 
 /// A script with the same endings as `fixtures/endings.py`.
@@ -603,7 +611,6 @@ fn installed_program_ends_like_a_script_during_a_call() {
                 "exit" | "close-exit" => (End::Exited, Some(3)),
                 "kill" => (End::Interrupted, Some(137)),
                 "stay" => (End::Interrupted, None),
-                _ if state == "body" => (End::Interrupted, None),
                 // The coordinator can stop it before it is gone.
                 _ => (End::Collected, report.exit_code.filter(|code| *code == 0)),
             };

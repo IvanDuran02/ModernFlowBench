@@ -88,7 +88,7 @@ for name, part in [("step_start", {}), ("text", dict(text=text)), ("step_finish"
         (&["README.md", "opencode.json"], json!([])),
     ] {
         let mut relay = relay(files, body);
-        let Some(Message::Answer(text)) = relay.message() else {
+        let Some(Message::Answer(text, _)) = relay.message() else {
             panic!("no answer")
         };
         let expected = json!([
@@ -127,7 +127,7 @@ fn opencode_answers_with_its_last_step() {
         let mut relay = relay(&[], &format!("sys.stdout.write({text})"));
         relay.message()
     };
-    let answer = Some(Message::Answer("It wörks.".into()));
+    let answer = Some(Message::Answer("It wörks.".into(), String::new()));
     assert_eq!(print(&[&first, &last], ""), answer);
     // Any other event is only a report.
     let wait = [json!({"type":"background_wait"})];

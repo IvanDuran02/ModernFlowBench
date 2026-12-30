@@ -56,15 +56,17 @@ installed = load("executable-v3.schema.json", folder)
 Draft202012Validator.check_schema(installed)
 v3 = Draft202012Validator(installed)
 messages = [json.loads(line) for line in (folder / "installed.jsonl").read_text(encoding="utf-8").splitlines()]
-if [message.keys() - {"version", "session"} for message in messages] != kinds + [{"error"}] * 2:
+if [message.keys() - {"version", "session"} for message in messages] != kinds + [{"error"}] * 2 + [{"answer", "dropped"}]:
     raise ValueError("a message of version 3 has no example")
 for message in messages:
     v3.validate(message)
     if validator.is_valid(message) or v3.is_valid({**message, "headers": {}}):
         raise ValueError("a version 3 message escaped its contract")
 for invalid in session + [{**messages[0], "model": None},
-                          {**messages[-1], "error": "retry"},
-                          {**messages[-1], "answer": "mixed"}]:
+                          {**messages[4], "error": "retry"},
+                          {**messages[4], "answer": "mixed"},
+                          {**messages[4], "dropped": "left"},
+                          {**messages[-1], "dropped": ""}]:
     if v3.is_valid(invalid):
         raise ValueError("version 3 accepted an invalid message")
 print("Private executable v1, v2 and v3 fixtures passed.")

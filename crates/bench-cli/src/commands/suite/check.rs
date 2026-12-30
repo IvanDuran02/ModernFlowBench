@@ -119,13 +119,19 @@ fn rows(result: &mut Value, rejected: &[Rejected]) {
     result["rejected"] = rejected.iter().map(row).collect();
 }
 
-/// Why nothing was saved. Only the author's own terminal shows names.
+/// Only the author's own terminal shows names. JSON has the IDs already.
+fn left(list: &[Rejected], request: &Request) -> Option<String> {
+    let shown = !request.json && !list.is_empty();
+    shown.then(|| answer::rejected(list, request.attended))
+}
+
+/// Why nothing was saved.
 fn problem(stop: &Stop, request: &Request, result: &mut Value) -> Problem {
     match stop {
         Stop::NoneEligible(list) | Stop::Lost(list) => {
             rows(result, list);
-            if !request.json && !list.is_empty() {
-                eprintln!("{}\n", answer::rejected(list, request.attended));
+            if let Some(text) = left(list, request) {
+                eprintln!("{text}\n");
             }
         }
         Stop::Part(all) => {
@@ -230,4 +236,32 @@ fn list(result: &mut Value, shown: &Shown) {
         .map(|case| &case.validation_id)
         .collect();
     result["refs"] = json!({"environment_id":shown.environment_id,"validation_ids":ids});
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_gets_no_names() {
+        let id = format!("candidate1_{}", "a".repeat(32));
+        let args = ["--candidate".to_owned(), id.clone()];
+        let list = [Rejected {
+            candidate_id: id,
+            task: "price_cap".into(),
+            reason: "unverified",
+        }];
+        for (ci, json) in [(true, false), (false, true)] {
+            let request = parse("validate", &args, ci, json).unwrap();
+            assert!(!request.private && !request.attended, "{ci} {json}");
+            let text = left(&list, &request);
+            assert_eq!(text.is_some(), !json);
+            assert!(!text.is_some_and(|text| text.contains("price_cap")));
+        }
+        let own = Request {
+            attended: true,
+            ..parse("validate", &args, true, false).unwrap()
+        };
+        assert!(left(&list, &own).unwrap().contains("price_cap"));
+    }
 }

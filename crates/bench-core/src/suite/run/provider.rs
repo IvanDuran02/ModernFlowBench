@@ -215,6 +215,8 @@ impl ProviderReport {
         if self.provider_limit.is_some() {
             return report.end == End::Interrupted
                 && report.duration_ms.is_some()
+                && report.exit_code.is_none()
+                && report.oom_kills == Some(0)
                 && report.answer.is_none()
                 && !uncertain
                 && accepted < route.calls_per_attempt;

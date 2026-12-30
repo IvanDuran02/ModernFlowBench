@@ -1,4 +1,5 @@
 //! A real, private broker and run journal with a thread in place of a sandbox.
+mod limits;
 use super::*;
 use broker::{Error as Limit, Refusal as Declined, Subscription};
 use modernflowbench_core::suite::{CallOutcome, Measure, Missing, ProviderCall, ProviderLimit};
@@ -16,6 +17,9 @@ pub(in crate::trial) fn login(plan: Subscription, window: &[u8]) -> Session {
     }
 }
 fn start<'p>(fake: &Fake, plan: &'p Locked) -> (Runner<'p>, Scratch, Broker, Subscription) {
+    // A worker blocked on inference normally has to be stopped. Only a
+    // worker that ends on its own supplies an exit status to the sandbox.
+    *fake.0.exit.lock().unwrap() = (None, Some(0));
     let mut limits = setup().limits;
     limits.inference = Some(Quota::calls(plan.subscription().unwrap().calls_per_attempt));
     let runner = fake.create_with(plan, WORKER, limits).unwrap();
@@ -34,7 +38,7 @@ pub(in crate::trial) fn limited() -> (Simulated, String) {
         String::new(),
     )
 }
-fn pause() -> (Simulated, String) {
+pub(in crate::trial) fn pause() -> (Simulated, String) {
     (
         Simulated::Refused(Declined::Rate {
             retry_at_boot_ms: None,
@@ -425,7 +429,11 @@ fn the_plan_bounds_repeats_even_when_the_next_window_also_stops() {
         let mut request = fixture::subscription_request();
         request.config.subscription.as_mut().unwrap().max_retries = repeats;
         let plan = lock_plan(request);
-        let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+        let fake = Fake::new(|worker, _| {
+            if worker.ask(1).is_some() {
+                worker.answer();
+            }
+        });
         let (mut runner, _dir, broker, terms) = start(&fake, &plan);
         let first = next(&mut runner, &broker, |_| {
             (
@@ -444,8 +452,17 @@ fn the_plan_bounds_repeats_even_when_the_next_window_also_stops() {
             first.provider().unwrap().allowance_wait_ms,
             Measure::known(0)
         );
-        assert!(
-            matches!(next(&mut runner, &broker, |_| panic!()), Err(Error::Provider{reason:Limit::RateLimit,message}) if message.contains("Rate limits"))
+        let remaining = plan.schedule().len() - 1 + repeats as usize;
+        let expected = format!(
+            "Rate limits stopped this plan. Remaining places: {remaining}. Resume this plan on the same account in the next window."
+        );
+        assert_eq!(first.report().detail.as_ref(), Some(&expected));
+        assert_eq!(
+            next(&mut runner, &broker, |_| panic!()).err(),
+            Some(Error::Provider {
+                reason: Limit::RateLimit,
+                message: expected
+            })
         );
         if repeats == 1 {
             broker.sign_out().unwrap();
@@ -459,11 +476,49 @@ fn the_plan_bounds_repeats_even_when_the_next_window_also_stops() {
                 second.provider().unwrap().provider_limit,
                 Some(ProviderLimit::Allowance)
             );
+            assert!(
+                second
+                    .report()
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .contains(&format!("Remaining places: {}.", plan.schedule().len() - 1))
+            );
         }
         assert_eq!(runner.receipts().unwrap().len(), 1 + repeats as usize);
         let turn = runner.turn().unwrap().unwrap();
         assert_eq!(turn.place(), &plan.schedule()[1]);
         assert_eq!(turn.retry_of, None);
+        // A limit on a non-repeatable attempt closes its place. The next
+        // grade belongs to the following place even if we just repeated.
+        broker.sign_out().unwrap();
+        broker.sign_in(login(terms, b"three")).unwrap();
+        let following = next(&mut runner, &broker, |_| accepted(3)).unwrap();
+        assert_eq!(following.report().cell, 1);
+        let receipts = runner.receipts().unwrap();
+        drop(runner);
+        let grades = grading::Grades::open(&fake.dir(), &plan).unwrap();
+        let stamp = Stamp {
+            namespace: "c".repeat(32).try_into().unwrap(),
+            created_ms: 4,
+        };
+        let mut parcel = Parcel;
+        let mut checked = grades.check(stamp, &mut parcel).unwrap();
+        let selected = receipts
+            .iter()
+            .map(|r| checked.grade(r).unwrap().unwrap().digest().to_owned())
+            .collect::<Vec<_>>();
+        let cells = grades.close(None).unwrap();
+        assert_eq!(
+            cells[0].selected(),
+            Some(selected[repeats as usize].as_str())
+        );
+        assert_eq!(
+            cells[0].record()["attempt_ids"].as_array().unwrap().len(),
+            1 + repeats as usize
+        );
+        assert_eq!(cells[1].selected(), Some(selected.last().unwrap().as_str()));
+        assert_eq!(grades.cells(None).unwrap()[1].digest(), cells[1].digest());
     }
 }
 

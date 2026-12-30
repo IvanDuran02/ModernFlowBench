@@ -65,7 +65,7 @@ A `failed` phase normally points to the worker. A subscription timeout after a m
 
 **Incomplete messages.** Before recording a worker failure, the coordinator checks the unfinished message for literal grader markers. After stopping the sandbox it also checks up to another 524,288 bytes queued in the socket, including markers split across the two buffers. It cannot detect bytes beyond this bound or bytes the worker never wrote.
 
-**After a crash,** `Runner::open` first stops whatever is left of the last attempt. Then it records it as `interrupted` or `not_started` and continues with the next free place. If the service manager cannot say whether everything has stopped, opening fails and nothing is recorded. A sandbox also ends on its own about one minute after the deadline, even if nobody comes back. If the coordinator is lost while a sandbox still starts, its worker finds nobody at the other end and does not run.
+**After a crash,** `Runner::open` first stops whatever is left of the last attempt. On a subscription run, asking for a turn after a runner error also recovers an unfinished attempt. Then it records it as `interrupted` or `not_started` and continues with the next free place. If the service manager cannot say whether everything has stopped, opening fails and nothing is recorded. A sandbox also ends on its own about one minute after the deadline, even if nobody comes back. If the coordinator is lost while a sandbox still starts, its worker finds nobody at the other end and does not run.
 
 ## Time and pauses
 
@@ -73,7 +73,7 @@ With a new plan, the coordinator records [private activity](roadmap/activity.md#
 
 [Live sampling](roadmap/activity.md#sampling-files) can still affect a running worker. Opening a file can send `SIGIO` to a worker holding a Linux write lease. By default the signal ends the process. If it kills the worker before it answers, the trial can end as `interrupted` with no answer.
 
-The [duration](../plan/m0/01-data.md#outcomes-and-units) and the deadline still include gaps. Read `Trial::report().paused_ms` alongside `duration_ms`. For example, a trial lasting 1,500 ms with 1,200 ms paused still took 1,500 ms. Its answer counts if it arrived and the sandbox stopped in time. Pauses change no grade.
+The [duration](../plan/m0/01-data.md#outcomes-and-units) and the deadline still include gaps. Read `Trial::report().paused_ms` alongside `duration_ms`. For example, a trial lasting 1,500 ms with 1,200 ms paused still took 1,500 ms. Its answer counts if it arrived and the sandbox stopped in time. The pause total itself changes no grade. An absence of at least one second during an unanswered trial can still leave too little evidence to blame the worker.
 
 The [watch](../crates/bench-cli/src/trial/watch.rs) compares two Linux clocks from the start of the first write until the worker stops. The boot clock includes system sleep. The monotonic clock excludes it. The difference in their advances measures sleep, even below one second. A gap of at least one second of awake time between observations also counts in full. Sleep inside that gap counts once. The coordinator keeps checking during provider work and while waiting for the sandbox to empty.
 
@@ -160,7 +160,7 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 
 ## Private formats
 
-**All fields are private.** A changed field in a fixed format needs a new format name. This includes the subscription setup, trial and journal below. Earlier records keep their original bytes and digests.
+**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. The private subscription formats `run-setup-3`, `trial-3` and run journal v3 stay open for corrections until the OpenCode integration in M3.4c merges. Earlier records keep their original bytes and digests.
 
 The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting.
 
@@ -206,7 +206,7 @@ A measurement has a `value` and a `reason`. Exactly one is null. A missing value
 | `retry_of` | Null on the original attempt. On a repeat, the original attempt's 32 hex digits. The frozen attempt adds the usual `attempt_` prefix. |
 | `gap_ms` | Milliseconds from the end of the first attempt to handoff of its repeat on Linux `CLOCK_BOOTTIME`. Use `missing` across a reboot or when the clock readings are unavailable and `not_applicable` on the first attempt. |
 | `allowance_wait_ms` | Milliseconds spent waiting for the broker's provider pause during this attempt, already inside `duration_ms`. Use `missing` for lost timing and `not_applicable` before launch. |
-| `provider_limit` | `rate` or `allowance` only if the coordinator saw that limit end the attempt. Otherwise null, including a timeout after a completed wait. |
+| `provider_limit` | `rate` or `allowance` only if the coordinator saw that limit end the attempt. Requires `exit_code` null and `oom_kills` zero. Otherwise null, including a timeout after a completed wait. |
 | `observed` | Separate measurements of `harness_build_digest`, `settings_digest`, `model_id`, `model_release` and `effort`. Never substitute the requested values. A reported model name alone leaves provenance unknown. |
 | `calls` | One row per journalled operation in order. `operation` is its unique digest. The broker supplies the `outcome` of `accepted`, `refused`, `unsent` or `uncertain`. Nothing follows an uncertain send. |
 | `calls[].model` | Model name reported for that call, measured separately from the identity of the agent. |
@@ -215,6 +215,10 @@ A measurement has a `value` and a `reason`. Exactly one is null. A missing value
 Sum each token field over accepted and uncertain calls. Refused and unsent calls contribute zero. An attempt with no calls used zero tokens. If just some values are known, the total is unknown with reason `partial`. If none are known, use the shared reason, or `missing` when the reasons differ. Keep the individual reasons on the calls.
 
 The journal has room for four sends per allowed call plus 4,096 extra rows per attempt, at most 44,096 rows. A peer can pause the broker after the coordinator writes an operation and before it sends anything. These unsent operations take rows without consuming calls or resetting the refusal count. For example, a one-call attempt can record an unsent operation, three refusals and an accepted call. Before writing another operation, check `Subscription::operation_limit()`. If the record is full, stop with `interrupted`, preserve the rows and leave `provider_limit` null. The grade is `invalid/uncertain` with no repeat.
+
+Before granting a repeat, the coordinator checks the stopped sandbox. A worker that exited on its own keeps its exit verdict, including when the exit happened between refusal and shutdown. A memory kill, unknown memory status, long coordinator absence or queued grader marker also rules out the repeat. The call receipt and observed wait survive even if the worker ended first. The account stop still applies to later calls.
+
+A provider wait ends by the observed retry time. If the coordinator comes back later, it records the additional absence separately. A long absence that leaves the worker without a listener through the deadline gives `interrupted` and `invalid/uncertain`.
 
 For example, a confirmed exhausted allowance ends an attempt with `end=interrupted` and `provider_limit=allowance`. It receives `invalid/infra` and can qualify for the one planned repeat. A worker that waits 1,000 ms for the provider, resumes and then misses the deadline has `end=timeout`, `allowance_wait_ms.value=1000` and a null `provider_limit`. It also receives `invalid/infra`, without a repeat. A timeout with no provider wait remains a loss.
 

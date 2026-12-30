@@ -303,7 +303,13 @@ impl<'p> Runner<'p> {
 
     /// The next place in the schedule, or `None` after the last one.
     pub fn turn(&self) -> Result<Option<Turn>> {
-        let cell = self.next(&self.database()?)?;
+        let db = self.database()?;
+        // A launch without a result must be settled before the subscription
+        // cursor can decide whether this place was used.
+        if self.plan.subscription().is_some() && journal::unfinished(&db)?.is_some() {
+            self.recover()?;
+        }
+        let cell = self.next(&db)?;
         let mut nonce = [0; 16];
         File::open("/dev/urandom")?.read_exact(&mut nonce)?;
         let attempt = format!("{:032x}", u128::from_be_bytes(nonce));
@@ -637,20 +643,38 @@ impl<'p> Runner<'p> {
         let left_early = matches!(ended, Err((End::Exited, _))) && !room.ended(&watch);
         // Everything else can take time, so it has to wait.
         let stopped = room.stop(Some(&watch))?;
+        // A refusal can arrive after the worker has exited. Even between
+        // that reply and our stop the worker may exit or be killed. Keep
+        // the receipts and wait, but let the ordinary exit rules decide.
+        if timing.limit.is_some()
+            && (stopped.exit_code.is_some() || stopped.oom_kills != Some(0) || absent)
+        {
+            timing.limit = None;
+            ended = Err((End::Exited, "no answer".into()));
+        }
         // A worker may have written while the provider was busy. Look for
         // markers across the boundary between the partial line and the socket.
-        if let Err((End::Exited | End::Protocol | End::Refused | End::Timeout, _)) = ended {
+        if timing.limit.is_some()
+            || matches!(
+                ended,
+                Err((End::Exited | End::Protocol | End::Refused | End::Timeout, _))
+            )
+        {
             received.extend(stopped.unread);
             if self.plan.leaks(&received) {
+                timing.limit = None;
                 ended = Err(marked("request"));
             }
         }
         // Cancellation or revocation can race with the last socket operation
         // or the stop itself. Never hide an unsettled dispatch.
-        if matches!(
-            ended,
-            Ok(_) | Err((End::Exited | End::Timeout | End::Protocol | End::Refused, _))
-        ) {
+        let limit = timing.limit.take();
+        if limit.is_some()
+            || matches!(
+                ended,
+                Ok(_) | Err((End::Exited | End::Timeout | End::Protocol | End::Refused, _))
+            )
+        {
             let checked = pool.map(|p| p.check(pooled::Phase::Stopped));
             if cancel.load(Ordering::Relaxed) {
                 ended = Err((End::Cancelled, "cancelled".into()));
@@ -660,6 +684,8 @@ impl<'p> Runner<'p> {
                 && let Err(reason) = approval.valid()
             {
                 ended = Err(reason);
+            } else {
+                timing.limit = limit;
             }
         }
         report.operations = journal::operations(&db, &turn.attempt)?;

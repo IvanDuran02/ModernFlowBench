@@ -1566,7 +1566,7 @@ with open("cache.db", "w+b") as data:
 #[test]
 #[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
 fn a_subscription_resumes_in_a_clean_sandbox() {
-    use tests::subscriptions::{accepted, limited, login, next, principal};
+    use tests::subscriptions::{accepted, limited, login, next};
     const KEY: &str = "MFB_PLANTED_ACCOUNT";
     // Plant an invented marker in the coordinator's environment without
     // changing the environment shared with other tests.
@@ -1595,23 +1595,9 @@ with open('src/parcel.c') as source:
 answer(infer(2, 'checked'))
 "#),
     );
-    let mut request = suite::fixture::subscription_request();
-    request
-        .config
-        .subscription
-        .as_mut()
-        .unwrap()
-        .harness_build_digest = Id::of(&script).hex().try_into().unwrap();
-    let plan = tests::lock_plan(request);
-    let mut limits = setup().limits;
-    limits.inference = Some(Quota::calls(3));
+    let plan = subscription_plan(&script, 30);
     let dir = scratch.0.join("run");
-    let mut runner = Runner::create(&dir, &plan, setup().stamp, &script, limits).unwrap();
-    let terms = runner.subscription(principal()).unwrap();
-    let ledger = Scratch::new();
-    let broker = Broker::create(&ledger.0, Id::of(b"lab")).unwrap();
-    broker.sign_in(login(terms, b"one")).unwrap();
-    broker.approve_subscription(terms, true, true).unwrap();
+    let (mut runner, ledger, broker, terms) = subscribed(&dir, &plan, &script);
     let first = next(&mut runner, &broker, |input| {
         assert_eq!(input, "edit");
         limited()
@@ -1650,4 +1636,102 @@ answer(infer(2, 'checked'))
     assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
     assert_eq!(runner.receipts().unwrap().len(), 2);
     assert_eq!(fs::read_to_string(file).unwrap(), marker);
+}
+
+fn subscription_plan(script: &[u8], seconds: u64) -> Locked {
+    let mut request = suite::fixture::subscription_request();
+    request.config.timeout_seconds = seconds;
+    request
+        .config
+        .subscription
+        .as_mut()
+        .unwrap()
+        .harness_build_digest = Id::of(script).hex().try_into().unwrap();
+    tests::lock_plan(request)
+}
+
+fn subscribed<'p>(
+    dir: &Path,
+    plan: &'p Locked,
+    script: &[u8],
+) -> (Runner<'p>, Scratch, Broker, broker::Subscription) {
+    use tests::subscriptions::{login, principal};
+    let mut limits = setup().limits;
+    limits.inference = Some(Quota::calls(3));
+    let runner = Runner::create(dir, plan, setup().stamp, script, limits).unwrap();
+    let terms = runner.subscription(principal()).unwrap();
+    let ledger = Scratch::new();
+    let broker = Broker::create(&ledger.0, Id::of(b"lab")).unwrap();
+    broker.sign_in(login(terms, b"one")).unwrap();
+    broker.approve_subscription(terms, true, true).unwrap();
+    (runner, ledger, broker, terms)
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_subscription_refusal_after_worker_exit_does_not_earn_a_repeat() {
+    use tests::subscriptions::{limited, next};
+    let script = worker("send(infer=dict(id=1, input='edit'))\nsys.exit(1)");
+    let plan = subscription_plan(&script, 10);
+    let scratch = Scratch::new();
+    let (mut runner, _ledger, broker, _) = subscribed(&scratch.0.join("run"), &plan, &script);
+    broker::tests::concurrent::before_reply(&broker, || sleep(Duration::from_millis(800)));
+    let trial = next(&mut runner, &broker, |_| limited()).unwrap();
+    assert_eq!(trial.report().exit_code, Some(1));
+    assert_eq!(trial.report().end, End::Exited);
+    assert_eq!(trial.provider().unwrap().provider_limit, None);
+    assert_eq!(runner.receipts().unwrap().len(), 1);
+    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_subscription_pause_cannot_extend_to_a_late_wakeup() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use tests::subscriptions::{pause, principal};
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = Path::new(&dir);
+        let script = worker("infer(1, 'edit')");
+        let plan = subscription_plan(&script, 3);
+        let (mut runner, _ledger, broker, _) = subscribed(&dir.join("run"), &plan, &script);
+        let turn = runner.turn().unwrap().unwrap();
+        let trial = runner
+            .run_subscription(
+                turn,
+                &broker,
+                principal(),
+                &mut |_| pause(),
+                &never(),
+                |_| fs::write(dir.join("waiting"), "").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(trial.report().end, End::Interrupted);
+        assert_eq!(
+            trial.report().detail.as_deref(),
+            Some("nobody listened for a while")
+        );
+        assert!(trial.report().paused_ms.unwrap() >= 3000);
+        let provider = trial.provider().unwrap();
+        assert_eq!(provider.provider_limit, None);
+        assert!((1..=1000).contains(provider.allowance_wait_ms.value().unwrap()));
+        assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+        return;
+    }
+    let scratch = Scratch::new();
+    let name = "trial::lab::a_subscription_pause_cannot_extend_to_a_late_wakeup";
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", name])
+        .env(CHILD, &scratch.0)
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while !scratch.0.join("waiting").exists() {
+        assert!(Instant::now() < end && child.try_wait().unwrap().is_none());
+        sleep(Duration::from_millis(5));
+    }
+    let pid = Pid::from_child(&child);
+    kill_process(pid, Signal::STOP).unwrap();
+    sleep(Duration::from_millis(3500));
+    kill_process(pid, Signal::CONT).unwrap();
+    assert!(child.wait().unwrap().success());
 }

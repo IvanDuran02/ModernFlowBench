@@ -1635,6 +1635,16 @@ mod subscriptions {
             change(&mut r, &mut p);
             assert!(run.record_subscription(&plan, r, None, p).is_err());
         };
+        reject(|r, _| r.exit_code = Some(0));
+        reject(|r, _| r.exit_code = Some(1));
+        reject(|r, _| r.oom_kills = Some(1));
+        reject(|r, _| r.oom_kills = None);
+        // The provider evidence needs its own elapsed time check even
+        // before the general report checks for a lost coordinator.
+        let (mut row, mut observed) = attempted();
+        row.duration_ms = None;
+        observed.allowance_wait_ms = Measure::unknown(Missing::Missing);
+        assert!(!observed.valid(plan.subscription().unwrap(), &row));
         reject(|r, _| r.end = End::Cancelled);
         reject(|r, _| r.end = End::Refused);
         reject(|r, p| {

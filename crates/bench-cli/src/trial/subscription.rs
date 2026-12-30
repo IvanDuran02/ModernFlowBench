@@ -25,9 +25,11 @@ pub(super) fn notice(reason: Limit, remaining: usize) -> String {
         Limit::RetryTooLate(_) => return "The provider pause reaches this attempt's deadline. Wait for it to finish before continuing.".into(),
         _ => return format!("{reason:?}"),
     };
-    format!(
-        "{message} Remaining places: {remaining}. Resume this plan on the same account after the reset."
-    )
+    let resume = match reason {
+        Limit::RateLimit => "Resume this plan on the same account in the next window.",
+        _ => "Resume this plan on the same account after the reset.",
+    };
+    format!("{message} Remaining places: {remaining}. {resume}")
 }
 
 fn sleep_until(until: i64) {
@@ -127,6 +129,13 @@ impl Runner<'_> {
 
 impl Talk<'_> {
     fn limited(&mut self, reason: Limit) -> (End, String) {
+        // The broker can notice expiry before the next coordinator tick.
+        // Preserve a timeout or cancellation already seen by the watch.
+        if reason == Limit::Expired
+            && let Err(end) = self.valid()
+        {
+            return end;
+        }
         let limit = match reason {
             Limit::Allowance(_) => ProviderLimit::Allowance,
             Limit::RateLimit | Limit::RetryTooLate(_) => ProviderLimit::Rate,
@@ -149,10 +158,9 @@ impl Talk<'_> {
         (self.on_wait)(until);
         let result = loop {
             if let Err(reason) = self.check(Some(to)) {
-                break Err(match reason.0 {
-                    End::Timeout => self.limited(Limit::RetryTooLate(until)),
-                    _ => reason,
-                });
+                // This pause would have ended before the deadline. A late
+                // wakeup cannot turn it into a terminal provider limit.
+                break Err(reason);
             }
             if boot_ms() >= until {
                 break Ok(());
@@ -161,13 +169,10 @@ impl Talk<'_> {
             match to.broker.subscription_ready(&to.lease) {
                 Ok(()) => break Ok(()),
                 Err(Limit::Throttled(_)) => sleep_until(until),
-                Err(Limit::Expired) if boot_ms() >= self.deadline => {
-                    break Err(self.limited(Limit::RetryTooLate(until)));
-                }
                 Err(reason) => break Err(self.limited(reason)),
             }
         };
-        let end = boot_ms();
+        let end = boot_ms().min(until);
         self.timing.wait_ms += (end - from).max(0) as u64;
         if let Some(recorder) = &mut self.recorder {
             recorder.allowance_wait(from, end);
@@ -181,10 +186,6 @@ impl Talk<'_> {
             match to.broker.subscription_ready(&to.lease) {
                 Ok(()) => return Ok(()),
                 Err(Limit::Throttled(until)) => self.wait_for_provider(to, until)?,
-                Err(Limit::Expired) => {
-                    self.valid()?;
-                    return Err(self.limited(Limit::Expired));
-                }
                 Err(reason) => return Err(self.limited(reason)),
             }
         }
@@ -269,12 +270,7 @@ impl Talk<'_> {
                 {
                     self.wait_for_provider(to, until)?;
                 }
-                Err(reason) => {
-                    if reason == Limit::Expired {
-                        self.valid()?;
-                    }
-                    return Err(self.limited(reason));
-                }
+                Err(reason) => return Err(self.limited(reason)),
                 Ok(_) => return Err((End::Interrupted, "Contradictory broker receipt".into())),
             }
         }

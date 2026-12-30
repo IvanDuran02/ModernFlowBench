@@ -139,6 +139,20 @@ fn all_faults_are_listed_with_their_case() {
     }
     let expected: Vec<_> = (1..=5).map(|n| case(n, "prompt")).collect();
     assert_eq!(faults(&prepared, &all), expected);
+    // The same if nobody could read a case.
+    for case in all["cases"].as_array_mut().unwrap() {
+        case["prompt"] = Value::Null;
+    }
+    let expected: Vec<_> = (1..=5)
+        .map(|n| (Some(n), Refusal::Format("cases")))
+        .collect();
+    assert_eq!(faults(&prepared, &all), expected);
+    let mut pairs = good.clone();
+    for (case, other) in [(3, 0), (4, 1)] {
+        pairs["cases"][case]["canary"] = pairs["cases"][other]["canary"].clone();
+    }
+    let expected = [case(4, "duplicate"), case(5, "duplicate")];
+    assert_eq!(faults(&prepared, &pairs), expected);
     let mut many = good.clone();
     many["cases"] = json!(vec![&good["cases"][0]; 1001]);
     let limit = Refusal::Limit("cases");
@@ -180,10 +194,15 @@ fn a_copy_of_the_file_in_the_project_is_found() {
     prepared.fixture.0["project"]["prompt"] = json!(copy.to_string());
     let origin = json!({"vcs":"git","source":"commit","history":"full"});
     let archives = crate::suite::fixture::archives();
-    let prepared = Prepared::of(prepared.fixture, &origin, archives, None);
+    let mut prepared = Prepared::of(prepared.fixture, &origin, archives, None);
     let place = Refusal::Leak("prompt".into());
     let expected = (1..=5).map(|n| (Some(n), place.clone()));
-    assert_eq!(faults(&prepared, &written), expected.collect::<Vec<_>>());
+    let expected: Vec<_> = expected.collect();
+    assert_eq!(faults(&prepared, &written), expected);
+    // Each case is named, even if the probe has the marker of another one.
+    let marker = written["cases"][2]["canary"].as_str().unwrap();
+    prepared.pin["probe"] = json!({"rust_source":format!("// {marker}\nfn main() {{}}")});
+    assert_eq!(faults(&prepared, &written), expected);
 }
 
 #[test]
@@ -198,6 +217,14 @@ fn a_probe_needs_the_marker_of_any_case() {
     assert_eq!(with(format!("// {marker}\nfn main() {{}}")), []);
     let missing = Refusal::Config("probe marker");
     assert_eq!(with("fn main() {}".into()), [(None, missing)]);
+
+    // Faults of other cases do not wait for the marker.
+    prepared.pin["probe"] = json!({"rust_source":format!("// {marker}\nfn main() {{}}")});
+    let tests = json!({"target":"rates","names":["small"]});
+    prepared.pin["regression"] = tests;
+    let expected: Vec<_> = (1..=5).map(|n| case(n, "project_tests")).collect();
+    assert_eq!(faults(&prepared, &written), expected);
+    prepared.pin["regression"] = Value::Null;
 
     // The marker can belong to the case that nobody could read.
     let mut unreadable = written.clone();
@@ -298,6 +325,97 @@ fn a_fault_in_the_shape_names_its_place() {
         detail(b"{\n\"format\" 1}"),
         "expected `:` at line 2 column 10"
     );
+}
+
+/// Fails every edit in the way that needs the most calls.
+struct Broken {
+    base: String,
+    pin: Value,
+    calls: usize,
+}
+impl Driver for Broken {
+    fn identity(&self) -> String {
+        digest(&self.pin)
+    }
+    fn verifier(&self) -> Option<Value> {
+        Some(self.pin.clone())
+    }
+    fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], _: u64) -> Observation {
+        self.calls += 1;
+        if tree.digest() != self.base {
+            return Observation::Broken;
+        }
+        let rows = queries.iter().map(|query| (query.check_id.into(), None));
+        Observation::Answers(rows.collect())
+    }
+}
+
+#[test]
+fn an_outline_names_the_most_calls_and_what_guards_old_behavior() {
+    let prepared = Prepared::load();
+    let mut written = document(&prepared);
+    written["cases"][1]["regression_checks"] = json!(["project_tests"]);
+    let file = Authored::parse(written.clone()).ok().unwrap();
+    let kinds: Vec<_> = file.outlines().map(|case| case.regression).collect();
+    assert_eq!(kinds[..2], [Regression::External, Regression::CoResident]);
+    for case in written["cases"].as_array_mut().unwrap() {
+        let open = case["regression_checks"].as_array().unwrap().is_empty();
+        assert_eq!(open, case.get("regression").is_none());
+    }
+    let bare = kinds.iter().filter(|kind| **kind == Regression::None);
+    let without = written["cases"].as_array().unwrap().iter();
+    let without = without.filter(|case| case.get("regression").is_none());
+    assert_eq!(bare.count(), without.count());
+
+    let good = document(&prepared);
+    let file = Authored::parse(good.clone()).ok().unwrap();
+    for (n, case) in (1..).zip(good["cases"].as_array().unwrap()) {
+        let one = file.clone().select(&[n].into()).unwrap();
+        let mut driver = Broken {
+            base: prepared.fixture.tree().unwrap().digest().into(),
+            pin: prepared.pin.clone(),
+            calls: 0,
+        };
+        let environment = prepared.environment(&mut driver).unwrap();
+        assert_eq!(driver.calls, HEALTH_CALLS);
+        let cases = one.import(environment, &set()).unwrap();
+        cases.validate(&mut driver, SEED).unwrap();
+        let [outline] = one.outlines().collect::<Vec<_>>().try_into().ok().unwrap();
+        assert_eq!(outline.most_calls, driver.calls - HEALTH_CALLS);
+        assert_eq!(outline.position, n);
+        assert_eq!(outline.task, case["task_id"]);
+        assert_eq!(outline.questions, case["checks"].as_array().unwrap().len());
+    }
+}
+
+#[test]
+fn a_selection_keeps_its_places_and_has_a_name_of_its_own() {
+    let written = document(&Prepared::load());
+    let file = Authored::parse(written.clone()).ok().unwrap();
+    let select = |file: &Authored, places: &[usize]| {
+        let places = places.iter().copied().collect();
+        file.clone().select(&places)
+    };
+    let two = select(&file, &[2, 5]).unwrap();
+    let places: Vec<_> = two.tasks().map(|(n, _)| n).collect();
+    assert_eq!(places, [2, 5]);
+    assert!(select(&file, &[2, 6]).is_none() && select(&two, &[1]).is_none());
+    let names = [&file, &two, &select(&file, &[2]).unwrap()].map(Authored::digest);
+    assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), 3);
+    assert_eq!(names[1], select(&file, &[5, 2]).unwrap().digest());
+
+    // Only what the selection contains counts.
+    let changed = |change: &dyn Fn(&mut Value)| {
+        let mut other = written.clone();
+        change(&mut other);
+        let other = Authored::parse(other).ok().unwrap();
+        select(&other, &[2, 5]).unwrap().digest() == names[1]
+    };
+    assert!(changed(&|file| file["cases"][0]["prompt"] = json!("other")));
+    assert!(!changed(&|file| file["cases"][1]["prompt"] = json!("other")));
+    assert!(!changed(
+        &|file| file["verifier"]["question_timeout_seconds"] = json!(3)
+    ));
 }
 
 #[test]

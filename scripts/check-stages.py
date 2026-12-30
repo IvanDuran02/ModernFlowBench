@@ -103,6 +103,16 @@ check(folder / "cases.schema.json", folder / "cases.example.json", dict(
     ("format", "cases-stage-2"), ("id", "candidate1_" + digits), ("environment_id", "../environment"),
     ("cases", []), ("cases", {"format": "authored-cases-2"}), ("validated", True),
 ])
+# The suite is the frozen one from above, before somebody registers it.
+check(folder / "validation.schema.json", folder / "validation.example.json", dict(
+    format="validation-stage-1", id=suite_id.replace("suite", "validation"), environment_id="environment_" + digits,
+    cases_id="cases_" + digits, positions=[1, 3], subject=sha256(b"synthetic check").hexdigest(),
+    object_digest=objects[0][1],
+), [
+    ("format", "validation-stage-2"), ("id", "validation1_" + digits), ("environment_id", "../environment"),
+    ("cases_id", "candidate1_" + digits), ("positions", []), ("positions", [0]), ("positions", [1, 1]),
+    ("positions", "1"), ("subject", None), ("object_digest", "a" * 63), ("suite_id", suite_id),
+])
 grants = folder.parent / "permission"
 check(grants / "schema.json", grants / "example.json", dict(
     format="grant-1", id="grant_" + digits, operation="build", subject=pinned,
@@ -111,4 +121,4 @@ check(grants / "schema.json", grants / "example.json", dict(
     ("format", "grant-2"), ("id", "stage_" + digits), ("operation", "send"), ("subject", "*"),
     ("user", -1), ("granted_ms", 1.5), ("until", "forever"),
 ])
-print("Private discovery, environment, cases, suite, plan and permission records match their independent examples.")
+print("Private discovery, environment, cases, validation, suite, plan and permission records match their independent examples.")

@@ -11,7 +11,7 @@ use super::{
     records::{Id, Namespace, Stamp},
     strict,
     tree::{Content, Tree},
-    verification::{Probe, RustTests, Verification},
+    verification::{PROJECT_TESTS, Probe, RustTests, Verification},
 };
 use serde::{
     Deserialize, Serialize,
@@ -118,6 +118,32 @@ impl Fault {
 pub fn candidate(set: &Namespace, position: usize) -> String {
     format!("candidate{position}_{}", &**set)
 }
+
+/// How a case would notice that something else broke.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Regression {
+    /// Answers are compared outside of the project.
+    External,
+    /// Only tests of the project, which run together with the edited code.
+    CoResident,
+    None,
+}
+
+/// What trying a case involves.
+pub struct Outline<'a> {
+    pub position: usize,
+    pub task: &'a str,
+    pub regression: Regression,
+    /// Questions to one build, without the tests of the project.
+    pub questions: usize,
+    /// The most that [`Cases::validate`] calls the driver for this case. An
+    /// edit that does not build needs a second look at the project.
+    pub most_calls: usize,
+}
+
+/// The calls before the first case, for the unchanged project.
+pub const HEALTH_CALLS: usize = 2;
 
 /// A readable file. Only [`Self::examine`] tells whether its cases fit a project.
 #[derive(Clone)]
@@ -226,6 +252,42 @@ impl Authored {
     pub fn faults(&self) -> &[Fault] {
         &self.faults
     }
+    /// Keep only the cases at these positions. `document` stays the whole
+    /// file. `None` if there is no such case.
+    #[must_use]
+    pub fn select(mut self, positions: &BTreeSet<usize>) -> Option<Self> {
+        self.cases.retain(|(n, _)| positions.contains(n));
+        (self.cases.len() == positions.len()).then_some(self)
+    }
+    /// Names the verifier settings and the content of the kept cases.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        let cases = self
+            .cases
+            .iter()
+            .map(|(n, _)| &self.document["cases"][n - 1]);
+        let cases: Vec<_> = cases.collect();
+        digest(&json!([FORMAT, self.document["verifier"], cases]))
+    }
+    /// Every readable case in the order of the file.
+    pub fn outlines(&self) -> impl Iterator<Item = Outline<'_>> {
+        self.cases.iter().map(|(position, case)| {
+            let tests = |id: &&Id| &***id == PROJECT_TESTS;
+            let own = case.regression_checks.iter().filter(tests).count();
+            let edits = 3 + usize::from(case.regression.is_some());
+            Outline {
+                position: *position,
+                task: &case.task_id,
+                regression: match case.regression_checks.len() {
+                    0 => Regression::None,
+                    all if all == own => Regression::CoResident,
+                    _ => Regression::External,
+                },
+                questions: case.checks.len() - own,
+                most_calls: 2 + 4 * edits,
+            }
+        })
+    }
     /// Position and task of every readable case.
     pub fn tasks(&self) -> impl Iterator<Item = (usize, &str)> {
         self.cases.iter().map(|(n, case)| (*n, &*case.task_id))
@@ -256,18 +318,24 @@ impl Authored {
                 }
             };
         let whole = import(&self.cases, environment.clone(), &set).err();
-        if let Some(why @ Refusal::Limit("cases")) = whole {
+        if self.cases.is_empty() && !faults.is_empty() {
+            // Nobody could read a case, which is no fault of its own.
+        } else if let Some(why @ Refusal::Limit("cases")) = whole {
             faults.push(Fault::file(why));
         } else if whole.is_some() {
             // The first problem is not enough. Look at each case alone, then
-            // compare those that are fine.
+            // at all that are fine.
             let markers = self
                 .cases
                 .iter()
                 .filter_map(|(_, case)| case.canary.clone());
             let markers: BTreeSet<_> = markers.collect();
+            let mut seen = BTreeSet::new();
             let mut fine = Vec::new();
             for (n, case) in &self.cases {
+                let names = [Some(&*case.task_id), case.canary.as_deref()];
+                let mut names = names.into_iter().enumerate();
+                let new = names.by_ref().filter(|name| seen.insert(*name)).count() == 2;
                 if leak(&markers, [("", case.prompt.as_bytes())].into_iter()).is_some() {
                     faults.push(Fault::case(*n, case, "leak"));
                     continue;
@@ -275,24 +343,20 @@ impl Authored {
                 let alone = [(*n, case.clone())];
                 match import(&alone, environment.clone(), &set).err() {
                     // The marker of a probe can belong to another case.
-                    None | Some(Refusal::Config("probe marker")) => fine.push((*n, case.clone())),
+                    None | Some(Refusal::Config("probe marker")) if new => {
+                        fine.push((*n, case.clone()));
+                    }
+                    None | Some(Refusal::Config("probe marker")) => {
+                        faults.push(Fault::case(*n, case, "duplicate"));
+                    }
                     Some(why) => faults.push(Fault::file(why).of(*n, &case.task_id)),
                 }
             }
-            let known = faults.len();
-            if let Some(why) = import(&fine, environment, &set).err() {
-                let owner = fine.iter().find(|(n, _)| {
-                    let id = candidate(&set, *n);
-                    matches!(&why, Refusal::Case(named, _) if *named == id)
-                });
-                // This can be the fault of a case that was left out.
-                let probe = why == Refusal::Config("probe marker");
-                let fault = Fault::file(why);
-                match owner {
-                    Some((n, case)) => faults.push(fault.of(*n, &case.task_id)),
-                    None if known > 0 && (probe || fine.is_empty()) => {}
-                    None => faults.push(fault),
-                }
+            if let Some(why) = import(&fine, environment, &set).err()
+                // The marker can belong to a case that was left out.
+                && (faults.is_empty() || !fine.is_empty() && why != Refusal::Config("probe marker"))
+            {
+                faults.push(Fault::file(why));
             }
         }
         faults.sort_by_key(|fault| fault.case);

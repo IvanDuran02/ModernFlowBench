@@ -42,6 +42,10 @@ def deadline(*_):
     raise TimeoutError()
 
 
+class Stopped(RuntimeError):
+    """A limit on time, memory or processes ended a program early."""
+
+
 def prefer_sandbox():
     # Run in the forked child of this single-threaded observer. Even when
     # most memory is in shared files, keep the outside observer alive to
@@ -90,16 +94,18 @@ def launch_target(group, args, until, command, data, bound, binary=None, manifes
             child.wait()
         except TimeoutError:
             child.kill()
-            return None
+            raise Stopped() from None
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
         after = counter(group, "pids.events", "max"), counter(group, "memory.events", "oom_kill")
         # An OOM kill can take Bubblewrap itself after a successful launch.
         # Without that evidence, a missing exit report is a verifier fault.
         if after[1] > before[1]:
-            return None
+            raise Stopped()
         code, = [r["exit-code"] for r in map(json.loads, report) if "exit-code" in r]
-        return output if code == 0 and before == after else None
+        if before != after:
+            raise Stopped()
+        return output if code == 0 else None
 
 
 def settings(recipe):
@@ -226,16 +232,23 @@ def collect(job, run):
     return {"answers": answers}
 
 
-def observe(group, args, job, seconds, per_question):
+def observe(group, args, job, seconds, per_question, strict=False):
+    """In a grade, a program that a limit stops gives no answer. When examples
+    show what the checks can do, it shows nothing, so a strict run is lost."""
     # The manifest helper shares the regression build's deadline.
     build_end = time.monotonic() + seconds
 
     def run(command, data, bound, binary=None, manifest=None):
         # Everything before the first question shares the build's deadline.
         until = time.monotonic() + per_question if command == ["/probe"] else build_end
-        if time.monotonic() >= until:
-            return None
-        result = launch_target(group, args, until, command, data, bound, binary, manifest)
+        try:
+            if time.monotonic() >= until:
+                raise Stopped()
+            result = launch_target(group, args, until, command, data, bound, binary, manifest)
+        except Stopped:
+            if strict:
+                raise
+            result = None
         # Reaping Bubblewrap can precede the last task in its namespace.
         # Only this observer should remain in the service between launches.
         cleanup = min(until, time.monotonic()) + 5
@@ -259,4 +272,5 @@ def main():
     job = json.load(sys.stdin)
     seconds = job.pop("stage_seconds")
     per_question = job.pop("question_seconds")
-    json.dump(observe(group, sys.argv[2:], job, seconds, per_question), sys.stdout)
+    strict = job.pop("strict")
+    json.dump(observe(group, sys.argv[2:], job, seconds, per_question, strict), sys.stdout)

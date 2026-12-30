@@ -757,3 +757,111 @@ fn cases_can_be_larger_than_any_other_record() {
     let again = super::cases(dir, &saved).unwrap();
     assert!(again.authored.document() == &large);
 }
+
+fn tried() -> Tried {
+    let subject = format!("{:x}", Sha256::digest(b"synthetic check"));
+    Tried {
+        environment_id: ENVIRONMENT.into(),
+        set: set(),
+        positions: [1, 3].into(),
+        subject: subject.try_into().unwrap(),
+    }
+}
+
+#[test]
+fn a_validation_keeps_its_evidence_but_is_no_suite_yet() {
+    let (state, environment) = prepared();
+    let dir = state.0.as_path();
+    let frozen = Fixture::load().suite(&mut Parcel).unwrap();
+    let name = Namespace::try_from(format!("{:0>32}", "a")).unwrap();
+    let save = |tried: &Tried| save_validation(dir, &name, tried, &frozen);
+    assert_eq!(save(&tried()), Err(Error::Unknown), "no environment");
+    environment::save(dir, ENVIRONMENT, &environment).unwrap();
+    let other = save_validation(dir, &set(), &tried(), &frozen);
+    assert_eq!(other, Err(Error::Conflict), "the IDs carry another name");
+    assert!(!dir.join(SUITE).exists());
+    save(&tried()).unwrap();
+    let path = dir.join(format!("stage_validation_{}.json", &*name));
+    let entry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let example: Value = serde_json::from_str(include_str!("validation.example.json")).unwrap();
+    assert_eq!(entry, example);
+    assert_eq!(save(&tried()), Err(Error::Conflict));
+
+    let (again, evidence) = validation(dir, &name).unwrap();
+    assert_eq!(again, tried());
+    assert!(evidence.objects() == frozen.objects());
+    assert_eq!(suite(dir, SUITE).err(), Some(Error::Unknown));
+    assert_eq!(save_suite(dir, &evidence).unwrap(), SUITE);
+    assert!(suite(dir, SUITE).is_ok() && validation(dir, &name).is_ok());
+    assert_eq!(validation(dir, &set()).err(), Some(Error::Unknown));
+
+    let reopen = |change: &dyn Fn(&mut Value)| {
+        let mut entry = example.clone();
+        change(&mut entry["record"]);
+        entry["digest"] = json!(digest(&entry["record"]));
+        fs::write(&path, entry.to_string()).unwrap();
+        validation(dir, &name).err()
+    };
+    assert_eq!(reopen(&|_| ()), None);
+    for (change, expected) in [
+        (
+            &|r: &mut Value| r["id"] = json!(format!("validation_{}", &*set())),
+            Error::Damaged,
+        ),
+        (&|r| r["cases_id"] = json!("cases_1"), Error::Damaged),
+        (&|r| r["positions"] = json!([]), Error::Damaged),
+        (&|r| r["approved"] = json!(true), Error::Damaged),
+        (&|r| r["subject"] = json!("a"), Error::Damaged),
+        (
+            &|r| r["object_digest"] = json!("a".repeat(64)),
+            Error::SuiteStorage,
+        ),
+        (
+            &|r| r["format"] = json!("validation-stage-2"),
+            Error::Version,
+        ),
+    ] as [(&dyn Fn(&mut Value), Error); 7]
+    {
+        assert_eq!(reopen(change), Some(expected));
+    }
+}
+
+#[test]
+fn a_validation_can_name_every_case_of_the_largest_file() {
+    let (state, environment) = prepared();
+    let dir = state.0.as_path();
+    environment::save(dir, ENVIRONMENT, &environment).unwrap();
+    let all = Tried {
+        positions: (1..=1000).collect(),
+        ..tried()
+    };
+    let name = Namespace::try_from(format!("{:0>32}", "a")).unwrap();
+    let frozen = Fixture::load().suite(&mut Parcel).unwrap();
+    save_validation(dir, &name, &all, &frozen).unwrap();
+    assert_eq!(validation(dir, &name).unwrap().0, all);
+}
+
+/// The evidence of another validation cannot take the place of this one.
+#[test]
+fn a_validation_stays_with_the_suite_of_its_own_name() {
+    let (state, environment) = prepared();
+    let dir = state.0.as_path();
+    environment::save(dir, ENVIRONMENT, &environment).unwrap();
+    let name = Namespace::try_from(format!("{:0>32}", "a")).unwrap();
+    let frozen = Fixture::load().suite(&mut Parcel).unwrap();
+    save_validation(dir, &name, &tried(), &frozen).unwrap();
+    let [from, to] = ["suite_", "stage_validation_"].map(|kind| {
+        let place = |name: &Namespace| dir.join(format!("{kind}{}", &**name));
+        (place(&name), place(&set()))
+    });
+    fs::rename(from.0, from.1).unwrap();
+    let mut entry: Value =
+        serde_json::from_slice(&fs::read(to.0.with_added_extension("json")).unwrap()).unwrap();
+    entry["record"]["id"] = json!(format!("validation_{}", &*set()));
+    entry["digest"] = json!(digest(&entry["record"]));
+    let mut file = OpenOptions::new();
+    let file = file.write(true).create_new(true).mode(0o600);
+    let mut file = file.open(to.1.with_added_extension("json")).unwrap();
+    file.write_all(entry.to_string().as_bytes()).unwrap();
+    assert_eq!(validation(dir, &set()).err(), Some(Error::Damaged));
+}

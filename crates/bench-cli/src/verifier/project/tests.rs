@@ -190,6 +190,7 @@ fn every_service_needs_capacity_for_its_actual_source_tree() {
             emergency: Limits::default(),
             enforced: true,
         },
+        strict: false,
     };
     let mut files = base.files().clone();
     files.insert("extra".into(), File::new(false, b"x"));

@@ -543,6 +543,60 @@ time_slices(True)
 time_slices(False, build=7)
 
 
+def strict_limits():
+    """Only a strict run ends when a limit stops a build or an answer."""
+    observe = observer["observe"]
+    stopped = observer["Stopped"]
+
+    def run(strict, limited, crash=None):
+        seen = []
+
+        def launch(group, args, until, command, data, bound, program, manifest):
+            seen.append(data if command == ["/probe"] else "libraries" if program else "build")
+            if seen[-1] == limited:
+                raise stopped()
+            if seen[-1] == "libraries":
+                return libraries
+            return None if seen[-1] == crash else b"ok" if program else libraries + binary
+
+        with patch.dict(observe.__globals__, launch_target=launch), patch("time.monotonic", lambda: 0), \
+                patch.object(Path, "read_text", return_value="1"):
+            return observe(Path("unit"), [], hidden(), 7, 2, strict)
+
+    for limited in ["build", "libraries"]:
+        assert run(False, limited) == "broken", "a grade counts a build without a result"
+    assert run(False, b"one") == {"answers": [None, "ok", "ok"]}, "a grade counts a missing answer"
+    assert run(True, None, crash=b"one") == {"answers": [None, "ok", "ok"]}, "a crash is an answer about the edit"
+    for limited in ["build", "libraries", b"one"]:
+        try:
+            run(True, limited)
+        except stopped:
+            continue
+        raise AssertionError(f"strict evidence ends when a limit stops {limited!r}")
+
+    # The second stage of a check of the project's own tests has no time left.
+    clock = 0
+
+    def slow(*_):
+        nonlocal clock
+        assert not clock, "nothing starts without time"
+        clock = 7
+        return b"manifest"
+
+    with patch.dict(observe.__globals__, launch_target=slow), patch("time.monotonic", lambda: clock), \
+            patch.object(Path, "read_text", return_value="1"):
+        try:
+            observe(Path("unit"), [], dict(job, manifest=source), 7, 2, True)
+        except stopped:
+            return
+        except RuntimeError:
+            pass
+        raise AssertionError("no time for a later stage is a limit too")
+
+
+strict_limits()
+
+
 def regression_timeout():
     observe = observer["observe"]
     clock = 20
@@ -599,12 +653,16 @@ def simulate(status=0, output=b"answer", tasks=0, oom=0, timeout=False, launched
 
 assert simulate() == b"answer", "observed response"
 assert simulate(overlay=(source["path"], b"normalized")) == b"answer", "mounted manifest"
-try:
-    assert simulate(oom=1, report=False) is None, "observed OOM kill after launch"
-except ValueError as error:
-    raise AssertionError("OOM kill took the exit reporter") from error
-for bad in [dict(status=1), dict(tasks=1), dict(oom=1), dict(timeout=True), dict(output=b"answer!")]:
-    assert simulate(**bad) is None, "crash, denied resources, timeout or extra output"
+for limit in [dict(oom=1, report=False), dict(tasks=1), dict(oom=1), dict(timeout=True)]:
+    try:
+        simulate(**limit)
+    except observer["Stopped"]:
+        continue
+    except ValueError as error:
+        raise AssertionError("OOM kill took the exit reporter") from error
+    raise AssertionError(f"a limit stopped the program: {limit}")
+for bad in [dict(status=1), dict(output=b"answer!")]:
+    assert simulate(**bad) is None, "crash or extra output"
 for bad in [dict(launched=0), dict(report=False)]:
     try:
         simulate(**bad)

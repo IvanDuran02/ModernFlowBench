@@ -12,6 +12,8 @@ use crate::{
     suite::{self, Store},
     supervisor::{self, Capacity},
 };
+use modernflowbench_core::suite::prepared::Record;
+use serde_json::Value;
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -154,13 +156,22 @@ pub fn build(state: &Path, plan: Allowed<Plan>) -> Result<String, Stop> {
     })
 }
 
-fn room(free: supervisor::Limits) -> Capacity {
+pub(super) fn room(free: supervisor::Limits) -> Capacity {
     Capacity {
         available: free,
         emergency: RESERVE,
         committed: supervisor::Limits::default(),
         // The service checks its own limits before it starts the sandbox.
         enforced: true,
+    }
+}
+
+/// Held while something of a project runs.
+pub(super) fn work(state: &Path) -> suite::Result<Store> {
+    let dir = state.join(WORK);
+    match Store::create(&dir) {
+        Err(suite::Error::Exists) => Store::open(&dir),
+        made => made,
     }
 }
 
@@ -175,12 +186,7 @@ fn build_with(
         toolchain,
         proposal,
     } = plan.value;
-    let dir = state.join(WORK);
-    let store = match Store::create(&dir) {
-        Err(suite::Error::Exists) => Store::open(&dir),
-        made => made,
-    };
-    let store = store.map_err(|error| match error {
+    let store = work(state).map_err(|error| match error {
         suite::Error::Busy => Stop::Busy,
         _ => Stop::Work,
     })?;
@@ -273,15 +279,46 @@ fn path(path: &Path) -> String {
     path.to_str().map_or_else(|| format!("{path:?}"), shown)
 }
 
-fn screen(root: &Path, review: &Review) -> String {
-    let record = review.proposal.review();
-    let recipe = &record.recipe;
-    let limits = &record.limits;
-    let from = match review.selection["revision"].as_str() {
+/// The first line of each approval screen.
+pub(super) fn origin(root: &Path, selection: &Value) -> String {
+    let from = match selection["revision"].as_str() {
         Some(revision) => format!("commit {}", shown(revision)),
         None => "the working tree, with uncommitted files".into(),
     };
-    let mut lines = vec![format!("Project    {} from {from}", path(root))];
+    format!("Project    {} from {from}", path(root))
+}
+
+pub(super) fn tools(toolchain: Option<&Path>, record: &Record) -> String {
+    let bytes: u64 = record.tools.values().map(|tool| tool.bytes).sum();
+    let place = match toolchain {
+        Some(root) => format!("{} and system files", path(root)),
+        None => "system files".into(),
+    };
+    format!(
+        "Tools      {place}, {} files with {} MiB fixed by checksum, the rest of /usr is not",
+        record.tools.len(),
+        bytes >> 20
+    )
+}
+
+pub(super) fn limits(limits: &Limits) -> String {
+    format!(
+        "Limits     {} MiB memory, {} MiB of it for new files, {} processes, {}% of a core, {} s per build",
+        limits.memory_bytes >> 20,
+        limits.scratch_bytes >> 20,
+        limits.tasks,
+        limits.cpu_percent,
+        limits.timeout_seconds
+    )
+}
+
+pub(super) const SANDBOX: &str =
+    "Sandbox    No network, no access to your home folder. The source is read-only.";
+
+fn screen(root: &Path, review: &Review) -> String {
+    let record = review.proposal.review();
+    let recipe = &record.recipe;
+    let mut lines = vec![origin(root, &review.selection)];
     if review.excluded > 0 {
         lines.push(format!("Left out   {} files or folders", review.excluded));
     }
@@ -295,16 +332,7 @@ fn screen(root: &Path, review: &Review) -> String {
     if settings.len() > LISTED {
         lines.push(format!("           and {} more", settings.len() - LISTED));
     }
-    let bytes: u64 = record.tools.values().map(|tool| tool.bytes).sum();
-    let tools = match &review.toolchain {
-        Some(root) => format!("{} and system files", path(root)),
-        None => "system files".into(),
-    };
-    lines.push(format!(
-        "Tools      {tools}, {} files with {} MiB fixed by checksum, the rest of /usr is not",
-        record.tools.len(),
-        bytes >> 20
-    ));
+    lines.push(tools(review.toolchain.as_deref(), record));
     let missing = rust::unavailable(record);
     if !missing.is_empty() {
         let missing = missing.join(", ");
@@ -337,17 +365,8 @@ fn screen(root: &Path, review: &Review) -> String {
             service["ready_status"]
         ));
     }
-    lines.push(format!(
-        "Limits     {} MiB memory, {} MiB of it for new files, {} processes, {}% of a core, {} s per build",
-        limits.memory_bytes >> 20,
-        limits.scratch_bytes >> 20,
-        limits.tasks,
-        limits.cpu_percent,
-        limits.timeout_seconds
-    ));
-    lines.push(
-        "Sandbox    No network, no access to your home folder. The source is read-only.".into(),
-    );
+    lines.push(limits(&record.limits));
+    lines.push(SANDBOX.into());
     lines.push(
         "Keeps      The checksum of the result and this permission, no files of the build.".into(),
     );
@@ -355,4 +374,4 @@ fn screen(root: &Path, review: &Review) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

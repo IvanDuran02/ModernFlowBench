@@ -168,7 +168,7 @@ tasks, their checks and example edits. The command reads the project again,
 compares it with the discovery and checks every case. It then saves the file
 and prints a candidate ID for each case. It runs nothing of the project, so
 it asks nothing and needs no sandbox. It also means that nothing shows yet
-that the cases work. No command of this version can try them.
+that the cases work. [`bench suite validate`](#try-the-cases) tries them.
 
 Keep the file outside the project, because it contains the answers. The
 command refuses a file inside the project folder, also through a link, and a
@@ -207,16 +207,17 @@ checks and edits.
 
 ### When cases are refused
 
-The command lists the first fault of every case at once. Cases that are fine
-alone are then compared with each other, for example for a repeated marker.
-Other faults of the same case, and faults that depend on a wrong case, show up
-once those are corrected. Wrong `verifier` settings come first.
+The command lists the first fault of every case at once, including a name or
+marker that an earlier case already has. Another fault of the same case shows
+up once the first one is corrected. Wrong `verifier` settings come first. A
+missing marker in `rust_source` comes last, because it can belong to any case.
 
 In your own terminal the list names the case and says what to change, and it
 can quote the file. Everywhere else the file is private: a log without a
 terminal or with `--ci` and the `faults` of the JSON result only have the
 position of a case and a reason. The names of saved tasks also appear only in
-your own terminal. Nothing is saved until every case is accepted.
+your own terminal, not in a file or pipe that takes the output. Nothing is
+saved until every case is accepted.
 
 | Reason | What to change |
 | --- | --- |
@@ -247,6 +248,112 @@ JSON output follows the
 ([example](../crates/bench-cli/src/commands/suite-build-result.example.json)).
 [`check-suite-command.py`](../scripts/check-suite-command.py) gives the command
 good and bad files for a synthetic library.
+
+## Try the cases
+
+```sh
+bench suite validate --candidate candidate1_0123456789abcdef0123456789abcdef
+```
+
+`suite build` prints this command with all its candidates. Repeat
+`--candidate` for each case that you want, all from one run of `suite build`.
+The command builds the unchanged project and every example edit, each time from
+scratch in the offline sandbox, and asks the checks of the case. Everything
+runs at least twice. Each case is then eligible or rejected with a reason. The
+command prints a validation ID for each eligible case and the
+[next command](#freeze-the-suite).
+
+Because this runs code of the project, the command first shows what it will do
+and asks one question. The screen lists the project, the cases, the tools, the
+build command, how the checks reach the project, the limits, what is kept, and
+the most builds and the longest time. There is no option that answers for you.
+A yes counts for the same source, tools, `verifier` settings, cases and grading
+code of ModernFlowBench. A yes to `prepare` is not enough. After the yes
+everything is read again, and any difference stops the command.
+
+| Reason of a rejected case | What to change |
+| --- | --- |
+| `unstable` | The same edit gave different answers. |
+| `base_regression` | A regression check fails without any edit. |
+| `already_met` | A requirement holds without any edit. |
+| `reference_rejected`, `alternative_rejected` | A correct edit does not build or fails a check. |
+| `partial_accepted` | The incomplete edit passes everything mandatory. |
+| `partial_unchanged` | The incomplete edit does not build or changes no answer. |
+| `regression_missed` | The harmful edit fails no regression check, or something else. |
+
+A case without a usable result is `unverified`. Then nothing is saved, not even
+for the other cases, and the exit code is 3. The yes is kept, so a repeat asks
+nothing. There are three causes:
+
+- **A limit on time, memory or processes** stopped a build or an answer. That can
+  happen because the computer is busy, so it never counts for or against an
+  edit. Try again. An edit that needs more every time cannot be tried: make it
+  faster, raise `question_timeout_seconds`, `timeout_seconds` or `memory_mib`,
+  or leave the case out.
+- **An example edit adds a Cargo package below `tests/`** and the file has
+  `project_tests`. The verifier restores that folder, so the edit cannot load.
+  Trying again does not help. Put the package elsewhere or leave the case out.
+- **The verifier itself failed.** Try again.
+
+An answer that depends on time in another way, for example because the program
+gives up early by itself, can still change on a busy computer. If both runs of an
+edit differ, the case is `unstable`. If both change in the same way, nothing
+notices it, so keep time out of what the checks read.
+
+### What the result does not show
+
+The checks only had to tell your example edits apart. That does not show that
+they notice every mistake. The text says so each time, and `cases[].regression`
+in the JSON result says who looks for broken old behavior:
+
+| Value | Meaning |
+| --- | --- |
+| `external` | At least one regression check compares an answer outside of the project. |
+| `co_resident` | Only `project_tests`. These tests run together with the edited code, which can influence them. |
+| `none` | The case has no regression checks. Nothing would notice broken old behavior. |
+
+| Code | Reason | What happened |
+| --- | --- | --- |
+| 0 | `ok` | At least one case is eligible. The evidence is saved. |
+| 2 | `approval_required` | Nobody could answer, or the answer was no. Nothing ran. |
+| 2 | `config` | No case is eligible, a selected case needs another one, or the project or the saved cases changed. |
+| 2 | `missing_dependency` | A tool is missing or not the one of the preparation. |
+| 2 | `usage`, `busy`, `invalid_artifact`, `unsupported` | The message names the next step. |
+| 3 | `incomplete` | Too little free memory, disk space or processes, or a case without a usable result. |
+| 4 | `internal` | Private state is damaged or cannot be written. |
+
+The rejected cases of a run without an eligible one are in `rejected` as well.
+Names of tasks appear only in your own terminal. JSON output follows the
+[result schema 2.0](../crates/bench-cli/src/commands/suite-validate-result.schema.json)
+([example](../crates/bench-cli/src/commands/suite-validate-result.example.json)).
+The same reserve as for `prepare` stays free, and only one of both commands
+builds at a time. Ctrl+C saves nothing.
+
+## Freeze the suite
+
+```sh
+bench suite freeze --validation validation1_0123456789abcdef0123456789abcdef
+```
+
+The command runs nothing of the project and asks nothing. It takes exactly the
+eligible cases of one validation, reads the stored evidence again and derives
+every result from it. It also reads the project, the tools and the cases again.
+If one of them is not the one that was tried, or a version of ModernFlowBench
+with other grading code tried them, it refuses. There is no option to go on:
+restore the old state or run `suite validate` again.
+
+To leave out an eligible case, validate the others alone. With only a part of
+the validation IDs the command stops and `refs.validation_ids` names all of
+them. Freezing the same validation twice gives the same suite. Rejected cases
+stay listed in the suite with their reason. No command can plan a comparison
+from it yet.
+
+Codes and reasons are those of `suite validate` without 3 and
+`approval_required`. JSON output follows the
+[result schema 2.0](../crates/bench-cli/src/commands/suite-freeze-result.schema.json)
+([example](../crates/bench-cli/src/commands/suite-freeze-result.example.json)).
+[`check-prepare-command.py`](../scripts/check-prepare-command.py) with `--lab`
+follows every printed command from a synthetic Rust library to a frozen suite.
 
 ## Permissions
 
@@ -286,7 +393,7 @@ discovery record and never changes.
 | `record.format` | Exactly `grant-1`. |
 | `record.id` | `grant_` and 32 lowercase hexadecimal digits. Matches the file name. |
 | `record.operation` | `build` (this source with these tools), `check` (example edits and tests), `run` (a plan's worker and the checks of its edits) or `verify` (grade saved edits with another verifier). |
-| `record.subject` | Lowercase SHA-256 of the exact record that the user approved. For `build` it is the [prepared record](prepare.md). |
+| `record.subject` | Lowercase SHA-256 of the exact record that the user approved. For `build` it is the [prepared record](prepare.md), for `check` the [subject](#validation-record) of a validation. |
 | `record.user` | Numeric Linux user ID of the person who answered. |
 | `record.granted_ms` | Time of the answer in Unix milliseconds. For display only, a grant does not expire. |
 | `digest` | SHA-256 of `record` as above. |
@@ -339,6 +446,29 @@ edits, so it stays private. A later command checks all of it again.
 The size limit is 32 MiB plus 4 KiB. See the
 [schema](../crates/bench-cli/src/stages/cases.schema.json) and
 [example](../crates/bench-cli/src/stages/cases.example.json).
+
+## Validation record
+
+The file `stage_validation_<32 hex digits>.json` says what a validation tried.
+The validation IDs `validation<number>_<32 hex digits>` end with the same
+digits, and so do the ID and the store of the later suite. The number follows
+the order of the task names.
+
+| Field | Meaning |
+| --- | --- |
+| `record.format` | Exactly `validation-stage-1`. |
+| `record.id` | `validation_` and 32 lowercase hexadecimal digits. Every validation gets a new one. |
+| `record.environment_id`, `record.cases_id` | The environment and the saved file of cases. |
+| `record.positions` | The selected cases by their position in that file, from 1. |
+| `record.subject` | SHA-256 of `["check-1", verifier, cases]` as compact JSON, also the subject of the `check` grant. `verifier` is the digest of the [verifier document](grading.md#prepared-project-verifier), which names the source, tools, build command, limits, probe and grading code. `cases` is the digest of the `verifier` settings and the selected cases as written. |
+| `record.object_digest` | SHA-256 of the suite record that can be frozen. |
+| `digest` | SHA-256 of `record` as above. |
+
+The evidence already lies in the store `suite_<32 hex digits>`, together with a
+copy of the project and the cases. Only `suite freeze` adds the index below, so
+no other command finds the suite before that. See the
+[schema](../crates/bench-cli/src/stages/validation.schema.json) and
+[example](../crates/bench-cli/src/stages/validation.example.json).
 
 ## Frozen suite and plan records
 

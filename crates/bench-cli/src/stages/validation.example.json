@@ -1,0 +1,15 @@
+{
+  "record": {
+    "format": "validation-stage-1",
+    "id": "validation_0000000000000000000000000000000a",
+    "environment_id": "environment_0123456789abcdef0123456789abcdef",
+    "cases_id": "cases_0123456789abcdef0123456789abcdef",
+    "positions": [
+      1,
+      3
+    ],
+    "subject": "4ed4872ff67cfd6f286af6bd9cf04d8fce9ef908e37c341969b30f0847519fdf",
+    "object_digest": "f5f23bb08bc9f75146d034abd7aa8e437cbe1eef413e457b17faff7d2879512f"
+  },
+  "digest": "bfeaa192bea603f145e4c7fe95feec225904bf06cba10627ed756dc399bf1567"
+}

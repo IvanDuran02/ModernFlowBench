@@ -236,14 +236,15 @@ impl Environment {
             return Err(Refusal::Limit("weight"));
         }
         let markers = cases.iter().map(|case| case.canary.clone()).collect();
-        if let Some(pin) = &self.verifier {
-            Verification::read(pin, &self.identity)?.bind(&markers, &cases)?;
-        }
         let prompts = cases.iter().map(|case| ("prompt", case.prompt.as_bytes()));
         let files = self.tree.files().iter();
         let visible = files.map(|(path, file)| (path.as_str(), file.bytes()));
         if let Some(place) = leak(&markers, visible.chain(prompts)) {
             return Err(Refusal::Leak(place));
+        }
+        // Last, because the marker of the probe can belong to any case.
+        if let Some(pin) = &self.verifier {
+            Verification::read(pin, &self.identity)?.bind(&markers, &cases)?;
         }
         for case in &mut cases {
             let blobs = ["prompt_digest", "oracle_digest", "reference_digest"];
@@ -557,6 +558,11 @@ impl Suite {
     }
     pub fn tasks(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(|entry| &*entry.case.task)
+    }
+    /// Candidate and validation ID of every eligible case.
+    pub fn eligible(&self) -> impl Iterator<Item = [&str; 2]> {
+        let entries = self.entries.iter();
+        entries.map(|entry| [&*entry.case.id, &*entry.validation_id])
     }
     /// Every record behind the suite and everything `reopen` needs.
     #[must_use]

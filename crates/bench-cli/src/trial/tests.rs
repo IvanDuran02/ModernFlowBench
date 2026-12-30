@@ -1,5 +1,6 @@
 //! The coordinator against a sandbox in this process. Its workers are threads,
 //! and every event is noted together with what the journal says at that time.
+mod between;
 pub(super) mod computer;
 pub(super) mod installed;
 pub(super) mod prepared;

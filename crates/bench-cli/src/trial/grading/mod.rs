@@ -7,7 +7,9 @@ mod cells;
 
 use super::{Computer, Error, Receipt, Result, journal};
 use crate::broker::storage::{self, DirectoryLock};
-use modernflowbench_core::suite::{Driver, End, Grade, Grader, Locked, Refusal, Run, Stamp, Trial};
+use modernflowbench_core::suite::{
+    Controls, Driver, End, Grade, Grader, Locked, Refusal, Run, Stamp, Trial,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     collections::BTreeSet,
@@ -290,6 +292,20 @@ impl<'p> Grades<'p> {
         })
     }
 
+    /// Continue with the recheck of an earlier handle of this run. The driver
+    /// has to be the same, and its tools must not have changed.
+    pub fn again<'a>(
+        &'a self,
+        controls: Controls,
+        driver: &'a mut dyn Driver,
+    ) -> Result<Checked<'a>> {
+        let grader = Grader::resume(self.plan, &self.run, controls, driver)?;
+        Ok(Checked {
+            store: self,
+            grader,
+        })
+    }
+
     /// Map a finished attempt to its original or latest exploratory version.
     pub fn lookup(&self, receipt: &Receipt, driver: Option<&str>) -> Result<Option<Grade>> {
         let trial = self.trial(receipt)?;
@@ -384,6 +400,12 @@ pub struct Checked<'a> {
 }
 
 impl Checked<'_> {
+    /// Keep the recheck, so that the handle can make room for a launch.
+    #[must_use]
+    pub fn release(self) -> Controls {
+        self.grader.release()
+    }
+
     pub fn grade(&mut self, receipt: &Receipt) -> Result<Option<Grade>> {
         let trial = self.store.trial(receipt)?;
         if trial.report().end == End::NotStarted {

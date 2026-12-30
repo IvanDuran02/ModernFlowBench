@@ -178,22 +178,22 @@ fn tools_are_read_again_before_a_launch_if_somebody_wrote_them() {
         // Between two trials.
         rewrite(&copy.file(place), b"other");
         assert_eq!(run_next(&mut runner).err(), wrong(place));
-        assert_eq!(count(&runner), 2 * cell);
+        assert_eq!(count(&runner), 3 * cell);
         rewrite(&copy.file(place), place.as_bytes());
 
-        // While the sandbox opens.
-        let file = copy.file(place);
-        ON_OPEN.set(Some(Box::new(move || rewrite(&file, b"other"))));
-        let trial = run_next(&mut runner).unwrap();
-        assert_eq!(trial.report().end, End::NotStarted);
-        let detail = format!("prepared tool changed: {place}");
-        assert_eq!(trial.report().detail, Some(detail));
-        assert_eq!(runner.turn().unwrap().unwrap().cell, cell);
-
-        // The same bytes are still the tool that was approved.
-        let file = copy.file(place);
-        rewrite(&file, place.as_bytes());
-        ON_OPEN.set(Some(Box::new(move || rewrite(&file, place.as_bytes()))));
+        // While the sandbox opens. It can already hold another file, even if
+        // the approved bytes are back.
+        for bytes in [b"other".as_slice(), place.as_bytes()] {
+            let file = copy.file(place);
+            ON_OPEN.set(Some(Box::new(move || rewrite(&file, bytes))));
+            let trial = run_next(&mut runner).unwrap();
+            assert_eq!(trial.report().end, End::NotStarted);
+            let detail = format!("prepared tool changed: {place}");
+            assert_eq!(trial.report().detail, Some(detail));
+            assert_eq!(runner.turn().unwrap().unwrap().cell, cell);
+            // The same bytes in a new file are still the approved tool.
+            rewrite(&copy.file(place), place.as_bytes());
+        }
         let trial = run_next(&mut runner).unwrap();
         assert_eq!(
             (trial.report().cell, trial.report().end),

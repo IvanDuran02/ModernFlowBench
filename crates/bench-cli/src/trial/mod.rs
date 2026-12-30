@@ -616,12 +616,6 @@ impl<'p> Runner<'p> {
         };
         self.point("opened")?;
         journal::computer::note(&db, turn.cell, &self.host.computer()?)?;
-        // Opening took a while, and reading changed files takes time as well.
-        if let Err(error) = self.tools.borrow_mut().refresh() {
-            report.proof = room.stop(None)?.proof;
-            report.detail = Some(extra::changed(&error));
-            return self.finish(report, None, None);
-        }
         // Opening can consume the time needed to run and stop the worker.
         if let Err((_, detail)) = pooled::before_launch(
             pool,
@@ -638,6 +632,13 @@ impl<'p> Runner<'p> {
         if self.program.as_ref().is_some_and(Installed::changed) {
             report.proof = room.stop(None)?.proof;
             report.detail = Some(harness::CHANGED.into());
+            return self.finish(report, None, None);
+        }
+        // The sandbox may hold another file than the path leads to by now,
+        // even if that one has the approved bytes again.
+        if let Err(error) = self.tools.borrow().check() {
+            report.proof = room.stop(None)?.proof;
+            report.detail = Some(extra::changed(&error));
             return self.finish(report, None, None);
         }
         // A pause during preparation leaves this place free. After launch

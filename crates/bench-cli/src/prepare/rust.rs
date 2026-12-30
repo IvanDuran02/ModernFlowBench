@@ -18,7 +18,8 @@ const OPTIONAL: [(&str, [&str; 2]); 2] = [
     ("cargo fmt", ["cargo-fmt", "rustfmt"]),
 ];
 
-/// The usual Cargo commands that no agent can use on this project.
+/// The usual Cargo commands that a preparation does not supply to agents. The
+/// system can still have its own in `/usr/bin`.
 #[must_use]
 pub fn unavailable(record: &Record) -> Vec<&'static str> {
     let has = |name: &str| record.tools.contains_key(&format!("/tools/bin/{name}"));

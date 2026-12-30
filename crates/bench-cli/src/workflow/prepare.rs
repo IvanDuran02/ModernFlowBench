@@ -336,7 +336,7 @@ fn screen(root: &Path, review: &Review) -> String {
     let missing = rust::unavailable(record);
     if !missing.is_empty() {
         let missing = missing.join(", ");
-        lines.push(format!("           Not available to agents: {missing}"));
+        lines.push(format!("           Not supplied to agents: {missing}"));
     }
     let folder = shown(&format!("/work/{}", recipe.root));
     let argv: Vec<_> = recipe.argv.iter().map(|arg| shown(arg)).collect();

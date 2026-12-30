@@ -39,7 +39,7 @@ A lost reply ends the attempt as `unsettled`. Recovery never sends an open opera
 | | |
 | --- | --- |
 | Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, the [tools of a prepared project](#tools-of-a-prepared-project) and, for an installed worker, `/tools/agent` are read-only. No other folder takes files. |
-| Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, no kind of socket except Unix, IPv4, IPv6 and Netlink, no [io_uring](prepare.md#review-a-rust-build), and no variable except `HOME`, `LANG`, `PATH`, those for a [supplied Cargo](#tools-of-a-prepared-project) and what a shell adds. |
+| Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, no [other kind of socket](prepare.md#review-a-rust-build) than Unix, IPv4, IPv6 and Netlink, no io_uring, and no variable except `HOME`, `LANG`, `PATH`, those for a [supplied Cargo](#tools-of-a-prepared-project) and what a shell adds. |
 | Rights | No capabilities, no new user namespaces, and no access to processes outside. |
 | Limits | Memory including all files, free space in each folder, processor time, processes and time. The same for all trials of a run and for every arm. The files of the largest arm are taken off the memory of all of them, so that no arm has less for its work because it starts with more. This stays so even if a worker deletes them. |
 
@@ -58,7 +58,9 @@ If Cargo is among them, `cargo test`, `cargo clippy` and `cargo fmt` work withou
 | `CARGO_NET_OFFLINE` | `true` | A dependency that is not in the lock fails at once with the name of the package. |
 | `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` | The compiler of the approved recipe | `/usr/bin/cc` can lead through `/etc`, which no sandbox has. |
 
-A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. Workers get [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`, even if this computer or the project has them. Projects with registry packages are refused for now, because no worker gets the archives yet.
+A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. The coordinator supplies [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`. Projects with registry packages are refused for now, because no worker gets the archives yet.
+
+A worker still sees everything in `/usr/bin`. If the system has its own `cargo-clippy` or `cargo-nextest` there, `cargo clippy` or `cargo nextest` starts it, although the preparation does not include it. Every arm finds the same program, but nobody checks it. An update of it leaves only a [sign](#earlier-formats-and-edits).
 
 A new run needs the installation of every tool below `/tools`. Without one it gives `Tools`, even if another run has left a [copy](#copies-of-tools) of it. A [pooled run](admission.md) takes no installation, so it cannot start with such a plan.
 

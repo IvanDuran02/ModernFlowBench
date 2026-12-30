@@ -1,6 +1,8 @@
 """Inside the build sandbox. The only output is an untrusted executable."""
+import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -8,9 +10,8 @@ from pathlib import Path
 
 OUT = "/tmp/out/"
 NATIVE = "x86_64-unknown-linux-gnu/"
+TARGET = re.compile(r"^\w+-\w+-[\w-]+/(?=.+/)")
 LOADER = "/lib64/ld-linux-x86-64.so.2"
-# The sandbox for a question has the same files here, and nothing else.
-SHARED = ("/usr/", "/work/", "/tools/")
 
 
 def finish(marker):
@@ -19,12 +20,23 @@ def finish(marker):
     sys.exit(0)
 
 
+def plain(recipe):
+    """The place without a build.target. This setting moves even a native
+    Cargo artifact and its deps/ directory under the target's name. An edit
+    can add, change or remove it."""
+    return TARGET.sub("", recipe["artifact"])
+
+
 def artifact_path(recipe):
     path = Path(OUT, recipe["artifact"])
-    # An explicit build.target moves even a native Cargo artifact and
-    # its deps/ directory under the host triple.
-    if recipe["argv"][0] == "/tools/bin/cargo" and not path.exists():
-        return Path(OUT, NATIVE, recipe["artifact"])
+    if recipe["argv"][0] != "/tools/bin/cargo" or path.exists():
+        return path
+    name = plain(recipe)
+    for moved in (Path(OUT, name), Path(OUT, NATIVE, name)):
+        if moved.exists():
+            return moved
+    if any(Path(OUT).glob("*/" + name)):
+        finish(b"probe-unlinked")
     return path
 
 
@@ -32,6 +44,7 @@ def build_library(recipe):
     """Ask Cargo where it put everything. Project code can print such lines
     too, but they only select paths inside this sandbox."""
     places, search = set(), {}
+    name = plain(recipe)
     with subprocess.Popen([*recipe["argv"], "--message-format=json"],
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as cargo:
         while line := cargo.stdout.readline(1 << 20):
@@ -42,9 +55,8 @@ def build_library(recipe):
             except ValueError:
                 continue
             files = message.get("filenames", [])
-            places |= {name[len(OUT):-len(recipe["artifact"])] for name in files
-                       if name.startswith(OUT) and name.endswith("/" + recipe["artifact"])}
-            for option in [f"dependency={Path(name).parent}" for name in files] + message.get("linked_paths", []):
+            places |= {file[len(OUT):-len(name)] for file in files if file.startswith(OUT) and file.endswith("/" + name)}
+            for option in [f"dependency={Path(file).parent}" for file in files] + message.get("linked_paths", []):
                 if len(search) < 4096:
                     search[option] = None
     if cargo.returncode:
@@ -55,7 +67,7 @@ def build_library(recipe):
     place = next((place for place in ("", NATIVE) if place in places), None)
     if place is None:
         finish(b"probe-unlinked")
-    return OUT + place + recipe["artifact"], [arg for option in search for arg in ("-L", option)]
+    return OUT + place + name, [arg for option in search for arg in ("-L", option)]
 
 
 def compile_probe(recipe, probe):
@@ -111,24 +123,34 @@ def loader(data):
     return None
 
 
-def finds_libraries(binary):
-    """Whether the program can find its libraries in the sandbox for a
-    question. This is how ldd asks. It runs no code of the program."""
-    with subprocess.Popen([LOADER, str(binary)], env={"LD_TRACE_LOADED_OBJECTS": "1"},
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as trace:
-        lines = trace.stdout.read(1 << 20).decode(errors="replace").splitlines()
-    for line in lines:
-        place = line.split(" => ")[-1].strip()
-        if place == "not found":
-            return False
-        # Other lines have no path, such as the one of the kernel's library.
-        if place.startswith("/") and not os.path.realpath(place.rsplit(" (0x", 1)[0]).startswith(SHARED):
-            return False
-    return True
+def libraries(binary, data):
+    """A digest of the files that the system's loader finds for a program,
+    asked as ldd does. The program does not start, but a library that it names
+    for auditing the loader can run code."""
+    places = []
+    if own := loader(data):
+        if not os.path.exists(own):
+            finish(b"probe-unlinked")
+        places.append(os.path.realpath(os.fsdecode(own)))
+    if places == [os.path.realpath(LOADER)]:
+        with subprocess.Popen([LOADER, str(binary)], env={**os.environ, "LD_TRACE_LOADED_OBJECTS": "1"},
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as trace:
+            lines = os.fsdecode(trace.stdout.read(1 << 20)).split("\n")
+        for line in lines:
+            place = line.split(" => ")[-1].strip()
+            if place == "not found":
+                finish(b"probe-unlinked")
+            # Other lines have no path, such as the one of the kernel's library.
+            if "/" in place:
+                places.append(os.path.realpath(place.rsplit(" (0x", 1)[0]))
+    return hashlib.sha256(os.fsencode("\n".join(places))).hexdigest().encode()
 
 
 def main():
     job = json.load(sys.stdin)
+    if "program" in job:
+        # In a sandbox like the one for a question, without the build folder.
+        finish(libraries(job["program"], Path(job["program"]).read_bytes()))
     recipe = job["recipe"]
     os.chdir(Path("/work") / recipe["root"])
     if job.get("probe", "executable") == "executable":
@@ -149,9 +171,7 @@ def main():
         data = stream.read(file.st_size + 1)
     if len(data) != file.st_size:
         sys.exit(1)
-    if loader(data) == LOADER.encode() and not finds_libraries(binary):
-        finish(b"probe-unlinked")
-    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.write(libraries(binary, data) + data)
 
 
 if __name__ == "__main__":

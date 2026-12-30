@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the service protocol with synthetic subprocesses, never project code."""
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -148,14 +149,20 @@ for content in [b"", b"normalized"]:
 
 seen = []
 binary = b"\x7fELFprogram"
+libraries = b"5" * 64
+build_helper = ["/usr/bin/python3", "-I", "-S", "-c", "trusted helper"]
 
 
 def target(command, data, bound, program=None):
     if program is None:
-        assert command == ["/usr/bin/python3", "-I", "-S", "-c", "trusted helper"], "fixed build helper"
+        assert command == build_helper, "fixed build helper"
         assert json.loads(data) == dict(recipe=redirected, probe="executable"), "no questions for the build"
-        assert bound == 16 << 20, "bounded executable"
-        return binary
+        assert bound == (16 << 20) + 64, "bounded executable"
+        return libraries + binary
+    if command == build_helper:
+        assert program == binary and not seen, "ask about the libraries before any question"
+        assert (json.loads(data), bound) == ({"program": "/probe"}, 64), "no question or recipe"
+        return libraries
     assert command == ["/probe"] and program == binary, "only the compiled binary"
     assert bound == 65536, "bounded answer"
     seen.append(data)
@@ -168,7 +175,23 @@ def hidden():
 
 assert collect(hidden(), target) == {"answers": ['{"strict_pass":true}', None, None]}, "bind raw answers only"
 assert seen == [b"one", b"two", b"three"], "one input per sandbox"
-assert collect(hidden(), lambda *_: b"PASS") == "broken", "no executable"
+for bad in [b"PASS", binary, b"PASS" + binary, libraries, libraries + b"PASS"]:
+    assert collect(hidden(), lambda *_: bad) == "broken", "no executable"
+
+
+def started(found):
+    def run(command, data, bound, program=None):
+        if program is None:
+            return libraries + binary
+        assert command == build_helper, "no question for a program that finds other files"
+        return found
+
+    return collect(hidden(), run)
+
+
+assert started(b"6" * 64) == "unlinked", "the program finds another library than in its build"
+assert started(b"probe-unlinked") == "unlinked", "the program needs the build folder"
+assert started(None) == "broken", "the build's limits hold until the first question"
 assert collect(hidden(), lambda *_: b"probe-unlinked") == "unlinked", "a program that no question can start"
 native = dict(root="", argv=["/tools/bin/gcc", "main.c"])
 
@@ -251,8 +274,9 @@ def compile_job(build, folder=None, messages=b"", cargo=0, accepts=lambda *_: Tr
         if env is None:
             assert args == build["recipe"]["argv"] + ["--message-format=json"], "ask Cargo for its files"
         else:
-            assert args == ["/lib64/ld-linux-x86-64.so.2", str(folder / build["recipe"]["artifact"])], "the system's loader"
-            assert env == {"LD_TRACE_LOADED_OBJECTS": "1"}, "list the libraries without starting the program"
+            path = build.get("program") or str(folder / build["recipe"]["artifact"])
+            assert args == ["/lib64/ld-linux-x86-64.so.2", path], "the system's loader"
+            assert env == {**os.environ, "LD_TRACE_LOADED_OBJECTS": "1"}, "list the libraries without starting the program"
             child.stdout = io.BytesIO(trace)
         child.__enter__.return_value = child
         return child
@@ -276,10 +300,21 @@ def produced(*files, reason="compiler-artifact", **more):
     return json.dumps({"reason": reason, "filenames": files, **more}, separators=(",", ":")).encode() + b"\n"
 
 
+def without_artifact(build, folder):
+    """A missing file ends the helper, which is a broken build."""
+    try:
+        return compile_job(build, folder)
+    except AssertionError as error:
+        assert isinstance(error.__cause__, FileNotFoundError), "only the artifact is missing"
+        return "missing"
+
+
 def health_artifacts():
-    build = dict(recipe=rust)
-    with TemporaryDirectory() as directory:
-        for prefix in ("", TRIPLE):
+    # An edit can set build.target, change it, or remove the original one.
+    musl = "x86_64-unknown-linux-musl/"
+    for place, prefix in [("", ""), ("", TRIPLE), (TRIPLE, TRIPLE), (TRIPLE, ""), (musl, musl), (musl, ""), (musl, TRIPLE)]:
+        with TemporaryDirectory() as directory:
+            build = dict(recipe=dict(rust, artifact=place + rust["artifact"]))
             artifact = Path(directory, prefix, rust["artifact"])
             artifact.parent.mkdir(parents=True)
             artifact.write_bytes(b"library")
@@ -290,7 +325,25 @@ def health_artifacts():
             artifact.symlink_to("other")
             Path(artifact.parent, "other").write_bytes(b"library")
             assert compile_job(build, Path(directory))[0] == 1, "health requires a real artifact"
-            artifact.unlink()
+    for place, name, moved, expected in [
+            ("", "debug/units", musl + "debug/units", (0, b"probe-unlinked", [])),
+            (TRIPLE, "debug/units", musl + "debug/units", (0, b"probe-unlinked", [])),
+            ("", "debug/units", "debug/other", "missing"), ("", "debug/units", "release/units", "missing"),
+            # A folder can look like a target. Then the name alone is no place.
+            ("", "release-with-debug/units", "debug/units", "missing")]:
+        with TemporaryDirectory() as directory:
+            artifact = Path(directory, moved)
+            artifact.parent.mkdir(parents=True)
+            artifact.write_bytes(b"program")
+            for probe in ({}, dict(probe="executable")):
+                build = dict(recipe=dict(rust, artifact=place + name), **probe)
+                assert without_artifact(build, Path(directory)) == expected, "only a program for another target cannot answer"
+    with TemporaryDirectory() as directory:
+        artifact = Path(directory, TRIPLE, "debug/units")
+        artifact.parent.mkdir(parents=True)
+        artifact.write_bytes(b"program")
+        native = dict(rust, artifact="debug/units", argv=["/tools/bin/gcc"])
+        assert without_artifact(dict(recipe=native), Path(directory)) == "missing", "only Cargo has such folders"
 
 
 health_artifacts()
@@ -302,7 +355,7 @@ def probes():
     native = OUT + TRIPLE + rust["artifact"]
     macros = OUT + "debug/build/derive/a1/out/libderive.so"
 
-    def job(messages, accepts=lambda *_: False, cargo=0):
+    def job(messages, accepts=lambda *_: False, cargo=0, build=build):
         code, marker, compiled = compile_job(build, messages=messages, accepts=accepts, cargo=cargo)
         return (code, marker), compiled
 
@@ -326,6 +379,13 @@ def probes():
         assert args[1:6] == ["--edition=2021", "--crate-name", "probe", "--extern", f"subject={found}"], "the host's library"
         assert args[6:16] == [*[arg for path in paths for arg in ("-L", path)], "-C", "linker=/usr/bin/cc"], "every reported folder"
         assert args[16:] == ["-o", "/tmp/probe", "-"], "keep the normal panic strategy first"
+
+    # The original has an explicit target, and the edit can remove it.
+    explicit = dict(build, recipe=dict(rust, artifact=TRIPLE + rust["artifact"]))
+    for found in (library, native):
+        result, compiled = job(produced(found), build=explicit)
+        assert result == unlinked and f"subject={found}" in compiled[0][0], "the library without a target"
+    assert job(produced(OUT + "debug/libother.rlib"), build=explicit) == (unavailable, []), "a renamed library"
 
     many = b"".join(produced(f"/tmp/out/{n}/x.rlib") for n in range(5000)) + produced(library)
     assert job(many)[1][0][0].count("-L") == 4096, "bounded compiler command"
@@ -369,25 +429,43 @@ def program(interpreter=b"/lib64/ld-linux-x86-64.so.2", bits=2):
 
 
 def loaded_libraries():
+    """The digest names the files themselves. Without the build folder, the
+    same question must give the same files."""
     build = dict(recipe=dict(recipe, artifact="debug/units"), probe="executable")
+    system = os.path.realpath("/lib64/ld-linux-x86-64.so.2")
+    usual_files = [system, os.path.realpath("/usr/lib/libc.so.6"), os.path.realpath("/usr/lib64/ld-linux-x86-64.so.2")]
     usual = (b"\tlinux-vdso.so.1 (0x00007f50bce73000)\n\tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f50bcc00000)\n"
              b"\t/usr/lib64/ld-linux-x86-64.so.2 (0x00007f50bce75000)\n")
     lost = usual + b"\tlibfoo.so => not found\n"
     with TemporaryDirectory() as directory:
         artifact = Path(directory, "debug/units")
         artifact.parent.mkdir()
-        for data, trace, starts in [
-                (program(), usual, True), (program(), b"", True), (program(), lost, False),
-                (program(), usual + b"\tlibfoo.so => /tmp/out/c/libfoo.so (0x00007f50bcc00000)\n", False),
-                (program(), usual + b"\t/tmp/out/c/libfoo.so (0x00007f50bcc00000)\n", False),
-                (program(), usual + b"\tlibfoo.so => /work/../tmp/libfoo.so (0x00007f50bcc00000)\n", False),
-                (program(), usual + b"\tlibfoo.so => /work/libfoo.so (0x00007f50bcc00000)\n", True),
-                (program(), usual + b"\tlibstd.so => /tmp/../tools/lib/libstd.so (0x00007f50bcc00000)\n", True),
-                (program(None), lost, True), (program(b"/lib/ld-musl-x86_64.so.1"), lost, True),
-                (program(bits=1), lost, True)]:
+        real, link = Path(directory).resolve() / "libfoo.so.1", Path(directory, "libfoo.so")
+        link.symlink_to(real.name)
+        another = os.fsencode(real)
+
+        def line(text):
+            return usual + b"\t" + text + b" (0x00007f50bcc00000)\n"
+
+        for data, trace, files in [
+                (program(), usual, usual_files), (program(), b"", [system]), (program(), lost, None),
+                (program(), line(b"libfoo.so => " + os.fsencode(link)), [*usual_files, str(real)]),
+                (program(), line(os.fsencode(link)), [*usual_files, str(real)]),
+                (program(), line(b"libfoo.so => vendor/libfoo.so"), [*usual_files, os.path.realpath("vendor/libfoo.so")]),
+                (program(), line(b"libfoo.so => /none/lib\xff.so"), [*usual_files, "/none/lib\udcff.so"]),
+                # Nothing to ask without a loader, or with one for other formats.
+                (program(None), lost, []), (program(bits=1), lost, []), (program(another), lost, None)]:
             artifact.write_bytes(data)
-            expected = data if starts else b"probe-unlinked"
-            assert compile_job(build, Path(directory), trace=trace) == (0, expected, []), "libraries for every question"
+            expected = b"probe-unlinked"
+            if files is not None:
+                expected = hashlib.sha256("\n".join(files).encode(errors="surrogateescape")).hexdigest().encode()
+            assert compile_job(build, Path(directory), trace=trace) == (
+                0, expected + data if files is not None else expected, []), "libraries in the build"
+            assert compile_job(dict(program=str(artifact)), trace=trace) == (0, expected, []), "libraries for a question"
+        real.write_bytes(b"another loader")
+        artifact.write_bytes(program(another))
+        expected = hashlib.sha256(another).hexdigest().encode()
+        assert compile_job(dict(program=str(artifact)), trace=lost) == (0, expected, []), "another loader decides alone"
 
 
 loaded_libraries()
@@ -403,12 +481,12 @@ assert collect(dict(hidden(), probe={"rust_function": "cost"}), unavailable) == 
 assert collect(hidden(), lambda *_: b"probe-unavailable") == "broken", "native builds need an artifact"
 for inputs in (["big"] * 112 + ["small"], ["small"] + ["big"] * 112):
     large = dict(hidden(), inputs=inputs)
-    rows = collect(large, lambda *args: (b"x" * 65536 if args[1] == b"big" else b"ok")
-                   if len(args) == 4 else binary)["answers"]
+    rows = collect(large, lambda *args: libraries + binary if len(args) == 3 else libraries if args[2] == 64
+                   else b"x" * 65536 if args[1] == b"big" else b"ok")["answers"]
     assert rows == ["ok" if s == "small" else None for s in inputs], "equal shares of seven MiB"
 
 
-def time_slices(stuck):
+def time_slices(stuck, build=3):
     observe = observer["observe"]
     clock = 0
     remaining = 1
@@ -418,18 +496,20 @@ def time_slices(stuck):
         assert manifest is None, "no overlay on the hidden probe"
         nonlocal clock, remaining, launches
         assert remaining == 1, "earlier sandbox must be gone before launch"
-        assert until - clock == (7 if program is None else 2), "independent time per question"
         launches += 1
+        if command == build_helper:
+            assert until == 7, "one deadline until the first question"
+            clock += build
+            return libraries + (b"" if program else binary)
+        assert until - clock == 2, "independent time per question"
         clock = until
-        if program is None:
-            return binary
         remaining = 3
         return None if data == b"one" else b"ok"
 
     def cleanup(_):
         nonlocal remaining, clock
         clock += 1
-        assert clock <= 15 or not stuck, "bounded cleanup wait"
+        assert clock <= 14 or not stuck, "bounded cleanup wait"
         if not stuck:
             remaining -= 1
 
@@ -442,14 +522,18 @@ def time_slices(stuck):
         try:
             result = observe(Path("unit"), [], hidden(), 7, 2)
         except RuntimeError:
-            assert stuck and launches == 2 and clock == 15, "five seconds to reap the first target"
+            assert stuck and launches == 3 and clock == 14, "five seconds to reap the first target"
             return
-        assert not stuck and launches == 4, "stuck cleanup loses evidence"
+        if build == 7:
+            assert (result, launches) == ("broken", 1), "no time left to ask about the libraries"
+            return
+        assert not stuck and launches == 5, "stuck cleanup loses evidence"
         assert result == {"answers": [None, "ok", "ok"]}, "one late question"
 
 
 time_slices(False)
 time_slices(True)
+time_slices(False, build=7)
 
 
 def regression_timeout():

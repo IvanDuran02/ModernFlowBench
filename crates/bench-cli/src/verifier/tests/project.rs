@@ -167,6 +167,11 @@ fn open_project(
         recipe.argv.splice(3..4, ["--bin".into(), "units".into()]);
         recipe.artifact = "debug/units".into();
     }
+    // Preparation needs the exact path, so an explicit target is part of it.
+    let config = tree.files().get(".cargo/config.toml");
+    if config.is_some_and(|file| file.bytes() == NATIVE.as_bytes()) {
+        recipe.artifact.insert_str(0, "x86_64-unknown-linux-gnu/");
+    }
     let proposal = Proposal::new(
         b"private inventory",
         tree.clone(),
@@ -1257,10 +1262,24 @@ fn an_edit_can_move_its_build_output_and_add_a_macro() {
     );
 }
 
-/// The original project has the macro, and its solutions set the target.
 #[test]
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
-fn qualification_accepts_a_macro_with_an_explicit_target() {
+fn a_macro_in_the_original_without_an_explicit_target() {
+    grade_macros(None, NATIVE);
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_macro_in_the_original_with_an_explicit_target() {
+    grade_macros(Some(NATIVE), COMMENT);
+}
+
+const CONFIG: &str = ".cargo/config.toml";
+const COMMENT: &str = "# Cargo's own defaults\n";
+
+/// The original project has the macro. One solution has the other setting,
+/// and a trial can have any.
+fn grade_macros(original: Option<&str>, other: &str) {
     let mut f = units();
     let mut files = f.tree().unwrap().files().clone();
     with_macro(&mut files, ORIGINAL);
@@ -1269,6 +1288,13 @@ fn qualification_accepts_a_macro_with_an_explicit_target() {
             f.0["project"][path] = json!(std::str::from_utf8(file.bytes()).unwrap());
         }
     }
+    if let Some(config) = original {
+        f.0["project"][CONFIG] = json!(config);
+    }
+    let mut source = |body: &str| {
+        with_macro(&mut files, body);
+        files[LIB].clone()
+    };
     let solutions = f.0["cases"][0]["solutions"].as_object_mut().unwrap();
     for (id, body) in [
         ("partial", INCOMPLETE),
@@ -1276,16 +1302,46 @@ fn qualification_accepts_a_macro_with_an_explicit_target() {
         ("alternative", ALTERNATIVE),
         ("regression", REGRESSION),
     ] {
-        with_macro(&mut files, body);
-        solutions[id] = json!({
-            (LIB): text(std::str::from_utf8(files[LIB].bytes()).unwrap()),
-            ".cargo/config.toml": text(NATIVE)
-        });
+        let library = source(body);
+        solutions[id] = json!({(LIB): text(std::str::from_utf8(library.bytes()).unwrap())});
+        if id == "alternative" {
+            solutions[id][CONFIG] = text(other);
+        }
     }
     let probe = Probe::RustFunction("cost".into());
     with_driver(&f.tree().unwrap(), probe, |driver| {
-        let suite = f.suite(driver).unwrap();
-        assert!(suite.rejected().is_empty());
+        let draft = f.propose(request(), driver).unwrap();
+        let id = draft.digest().to_owned();
+        let plan = draft.lock(&id).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
+        let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+        let mut wrong = vec![];
+        let mut index = 0;
+        for config in [None, Some(NATIVE), Some(COMMENT)] {
+            for (body, reason) in [
+                (REFERENCE, "verified"),
+                (INCOMPLETE, "requirement"),
+                (REGRESSION, "regression"),
+            ] {
+                let mut files = start.files().clone();
+                files.insert(LIB.into(), source(body));
+                files.remove(CONFIG);
+                if let Some(text) = config {
+                    files.insert(CONFIG.into(), File::new(false, text.as_bytes()));
+                }
+                let trial = run
+                    .record(&plan, report(index), Some(&Tree::new(files).unwrap()))
+                    .unwrap();
+                let grade = grader.grade(&trial).unwrap().unwrap();
+                let found = grade.record()["outcome"]["reason"].clone();
+                if found != reason {
+                    wrong.push((config, reason, found));
+                }
+                index += 1;
+            }
+        }
+        assert!(wrong.is_empty(), "{original:?}: {wrong:?}");
     });
 }
 
@@ -1301,7 +1357,7 @@ type Edit = Vec<(&'static str, String)>;
 /// A build script that compiles a small C library in Cargo's build folder.
 fn with_c(kind: &str, commands: &str) -> Edit {
     vec![
-        ("rate.c", "unsigned long rate(unsigned long n) { return n * 7; }".into()),
+        ("rate.c", RATE.into()),
         (
             LIB,
             "extern \"C\" { fn rate(n: usize) -> usize; }\npub fn cost(n: usize) -> usize { unsafe { rate(n) } }".into(),
@@ -1320,6 +1376,37 @@ fn with_c(kind: &str, commands: &str) -> Edit {
     ]
 }
 
+/// A build script that uses the library in the project's own folder. The
+/// program names the places where the loader looks for it.
+fn with_vendor(commands: &str, arguments: &str) -> Edit {
+    let mut edit = with_c("dylib", commands);
+    edit.retain(|(path, _)| *path != "rate.c");
+    let script = &mut edit.last_mut().unwrap().1;
+    *script = script.replace(
+        r#"println!("cargo:rustc-link-search=native={}", std::env::var("OUT_DIR").unwrap());"#,
+        &format!(
+            r#"println!("cargo:rustc-link-search=native=/work/vendor");
+                    let arguments = "{arguments}".replace("OUT_DIR", &std::env::var("OUT_DIR").unwrap());
+                    println!("cargo:rustc-link-arg-bins={{arguments}}");"#
+        ),
+    );
+    assert!(script.contains("/work/vendor"));
+    edit
+}
+
+/// A small synthetic shared library.
+fn shared_library() -> File {
+    let dir = Scratch::new();
+    std::fs::write(dir.0.join("rate.c"), RATE).unwrap();
+    let status = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "rate.c", "-o", "librate.so"])
+        .current_dir(&dir.0)
+        .status();
+    assert!(status.unwrap().success());
+    File::new(false, &std::fs::read(dir.0.join("librate.so")).unwrap())
+}
+
+const RATE: &str = "unsigned long rate(unsigned long n) { return n * 7; }";
 const ARCHIVE: &str =
     "cc -c -fPIC rate.c -o $OUT_DIR/rate.o; ar rcs $OUT_DIR/librate.a $OUT_DIR/rate.o";
 const SHARED: &str = "cc -shared -fPIC rate.c -o $OUT_DIR/librate.so";
@@ -1332,8 +1419,7 @@ fn flags(flags: &str) -> (&'static str, String) {
 }
 
 /// Ask one question about each edit of the original project.
-fn seen_after(f: &Fixture, probe: Probe, rows: Vec<(&str, Edit, Observation)>) {
-    let tree = f.tree().unwrap();
+fn seen_after(tree: &Tree, probe: Probe, rows: Vec<(&str, Edit, Observation)>) {
     let limits = ServiceLimits {
         timeout_seconds: 8,
         ..LIMITS
@@ -1342,7 +1428,7 @@ fn seen_after(f: &Fixture, probe: Probe, rows: Vec<(&str, Edit, Observation)>) {
         check_id: "ten",
         input: "10",
     }];
-    open_project(&tree, probe, None, limits, 2, |driver| {
+    open_project(tree, probe, None, limits, 2, |driver| {
         let mut driver = driver.unwrap();
         let mut wrong = vec![];
         for (name, edit, expected) in rows {
@@ -1422,16 +1508,24 @@ fn only_a_missing_interface_counts_against_a_library_that_built() {
             Observation::Unlinked,
         ),
     ];
-    seen_after(&units(), Probe::RustFunction("cost".into()), rows);
+    seen_after(
+        &units().tree().unwrap(),
+        Probe::RustFunction("cost".into()),
+        rows,
+    );
+}
+
+fn program() -> Fixture {
+    let mut f = units();
+    f.0["project"]["src/main.rs"] = json!(
+        "fn main() { let n = std::io::read_to_string(std::io::stdin()).unwrap(); print!(\"{}\", units::cost(n.parse().unwrap())) }"
+    );
+    f
 }
 
 #[test]
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
 fn a_program_without_its_libraries_is_no_answer_to_a_question() {
-    let mut f = units();
-    f.0["project"]["src/main.rs"] = json!(
-        "fn main() { let n = std::io::read_to_string(std::io::stdin()).unwrap(); print!(\"{}\", units::cost(n.parse().unwrap())) }"
-    );
     let rows = vec![
         ("unchanged", vec![], answer(Some("70"))),
         (
@@ -1473,7 +1567,93 @@ fn a_program_without_its_libraries_is_no_answer_to_a_question() {
             answer(None),
         ),
     ];
-    seen_after(&f, Probe::Executable, rows);
+    seen_after(&program().tree().unwrap(), Probe::Executable, rows);
+}
+
+/// Every edit works in the build. Only the loader knows what is left of it
+/// for a question: it can follow links, relative paths and $ORIGIN.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_program_finds_the_same_libraries_without_the_build_folder() {
+    let mut files = program().tree().unwrap().files().clone();
+    files.insert("vendor/librate.so".into(), shared_library());
+    let link = "ln -s /work/vendor/librate.so $OUT_DIR/librate.so";
+    let both = "-Wl,-rpath,OUT_DIR:/work/vendor";
+    let rows = vec![
+        (
+            "the project's library",
+            with_vendor("true", "-Wl,-rpath,/work/vendor"),
+            answer(Some("70")),
+        ),
+        (
+            "a relative path",
+            with_vendor("true", "-Wl,-rpath,vendor"),
+            answer(Some("70")),
+        ),
+        (
+            "a link in the build folder",
+            with_vendor(link, "-Wl,-rpath,OUT_DIR"),
+            Observation::Unlinked,
+        ),
+        (
+            "a link beside the program",
+            with_vendor(
+                "ln -s /work/vendor/librate.so /tmp/out/debug/librate.so",
+                "-Wl,-rpath,$ORIGIN",
+            ),
+            Observation::Unlinked,
+        ),
+        (
+            "a link to the same library",
+            with_vendor(link, both),
+            answer(Some("70")),
+        ),
+        (
+            "another library with this name",
+            with_vendor(
+                "echo 'unsigned long rate(unsigned long n) { return n * 9; }' | cc -shared -fPIC -x c - -o $OUT_DIR/librate.so",
+                both,
+            ),
+            Observation::Unlinked,
+        ),
+        (
+            "its own loader in the build folder",
+            with_vendor(
+                "cp /lib64/ld-linux-x86-64.so.2 $OUT_DIR/ld.so",
+                "-Wl,-rpath,/work/vendor,--dynamic-linker=OUT_DIR/ld.so",
+            ),
+            Observation::Unlinked,
+        ),
+    ];
+    seen_after(&Tree::new(files).unwrap(), Probe::Executable, rows);
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn an_edit_can_remove_the_explicit_target_of_a_program() {
+    let mut f = program();
+    f.0["project"][".cargo/config.toml"] = json!(NATIVE);
+    let rows = vec![
+        ("unchanged target", vec![], answer(Some("70"))),
+        (
+            "removed target",
+            vec![(".cargo/config.toml", "# Cargo's own defaults\n".into())],
+            answer(Some("70")),
+        ),
+        (
+            "removed program",
+            vec![
+                (".cargo/config.toml", String::new()),
+                (
+                    MANIFEST,
+                    "[package]\nname='units'\nversion='0.1.0'\nedition='2021'\nautobins=false\n"
+                        .into(),
+                ),
+            ],
+            Observation::Broken,
+        ),
+    ];
+    seen_after(&f.tree().unwrap(), Probe::Executable, rows);
 }
 
 /// Only names that Cargo reports itself. Nothing else about the build is told.
@@ -1508,5 +1688,9 @@ fn a_broken_build_names_only_a_package_that_cargo_cannot_get() {
             Observation::Broken,
         ),
     ];
-    seen_after(&units(), Probe::RustFunction("cost".into()), rows);
+    seen_after(
+        &units().tree().unwrap(),
+        Probe::RustFunction("cost".into()),
+        rows,
+    );
 }

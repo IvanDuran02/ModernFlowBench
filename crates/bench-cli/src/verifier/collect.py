@@ -10,7 +10,9 @@ from contextlib import ExitStack
 from pathlib import Path
 
 ANSWER = 65536
-BINARY = 16 << 20
+# The build helper sends a digest of the program's libraries, then the program.
+LIBRARIES = 64
+BINARY = LIBRARIES + (16 << 20)
 # How Cargo names a package that it could not get. Builds are offline.
 UNRESOLVED = re.compile(rb"^error: (?:no matching package named|failed to select a version for the requirement|"
                         rb"failed to get|failed to load source for dependency) `([A-Za-z0-9_-]{1,64})(?:`| = )", re.M)
@@ -192,13 +194,21 @@ def collect(job, run):
         return {"answers": []} if built == b"built" else "broken"
     if job["probe"] != "executable":
         job["recipe"] = dict(recipe, argv=recipe["argv"] + profile)
-    binary = run(command, json.dumps(job).encode(), BINARY)
-    if binary == b"probe-unavailable" and job["probe"] != "executable":
+    built = run(command, json.dumps(job).encode(), BINARY)
+    if built == b"probe-unavailable" and job["probe"] != "executable":
         return {"answers": [None] * len(inputs)}
-    if binary == b"probe-unlinked":
+    if built == b"probe-unlinked":
         return "unlinked"
-    if not binary or not binary.startswith(b"\x7fELF"):
-        return unresolved(recipe, run) if cargo and not binary else "broken"
+    if not built:
+        return unresolved(recipe, run) if cargo else "broken"
+    libraries, binary = built[:LIBRARIES], built[LIBRARIES:]
+    if not binary.startswith(b"\x7fELF"):
+        return "broken"
+    # Only this sandbox can show what the program finds without the build
+    # folder. It gets no question. Both answers must be the same files.
+    found = run(command, b'{"program": "/probe"}', LIBRARIES, binary)
+    if found != libraries:
+        return "unlinked" if found else "broken"
     answers = []
     # No question can displace the answer to another, even when a response
     # requires escaping in JSON. Leave room for the envelope and check IDs.
@@ -221,7 +231,8 @@ def observe(group, args, job, seconds, per_question):
     build_end = time.monotonic() + seconds
 
     def run(command, data, bound, binary=None, manifest=None):
-        until = build_end if binary is None else time.monotonic() + per_question
+        # Everything before the first question shares the build's deadline.
+        until = time.monotonic() + per_question if command == ["/probe"] else build_end
         if time.monotonic() >= until:
             return None
         result = launch_target(group, args, until, command, data, bound, binary, manifest)

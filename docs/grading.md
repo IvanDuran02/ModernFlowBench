@@ -84,7 +84,7 @@ All external questions in this suite use one probe. If it needs a missing functi
 
 ### Link the probe
 
-The verifier compiles the probe against the library that Cargo built. Cargo itself reports [where it put every file](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages), including procedural macros for the host and the search paths of build scripts. This also works with an explicit native target. If the probe does not link, the compiler tries once more with `-Cpanic=abort`, because an edit can force the library to abort. If that fails too, type checks without a linker decide who is responsible.
+The verifier compiles the probe against the library that Cargo built. Cargo itself reports [where it put every file](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages), including procedural macros for the host and the search paths of build scripts. The [explicit target](https://doc.rust-lang.org/cargo/reference/config.html#buildtarget) can change: an edit may add or remove the native one, whatever `recipe.artifact` names. If the probe does not link, the compiler tries once more with `-Cpanic=abort`, because an edit can force the library to abort. If that fails too, type checks without a linker decide who is responsible.
 
 | What happened | Result |
 | --- | --- |
@@ -96,9 +96,13 @@ The verifier compiles the probe against the library that Cargo built. Cargo itse
 
 A correct edit that keeps the interface therefore does not lose when only the separate probe cannot link. The price is that some faulty edits give no verdict. For example, a library that calls an undefined external symbol builds without an error. Its probe cannot link, so the grade is `invalid/grader` and not a loss.
 
-Each question starts the finished program in a new sandbox without the build folder. A native program or a probe can need a shared library that only existed there. Before any question, the verifier asks the system's loader for the libraries, as `ldd` does. If one is missing or is not below `/usr`, `/work` or `/tools`, the result is also `invalid/grader`. A static program names no loader and skips this check. So does a program that names another loader.
+Each question starts the finished program in a new sandbox without the build folder. A native program or a probe can need a shared library that only existed there, or a link to one. The verifier therefore asks the system's loader for the program's libraries twice, as `ldd` does: at the end of the build, and in a sandbox like the one for a question, but before any question. If a library or the loader is missing, or if the two answers do not name the same files, the result is also `invalid/grader`. This step does not start the program. Only a library that the program names for [auditing the loader](https://man7.org/linux/man-pages/man7/rtld-audit.7.html) can run code in it, without seeing a question. A static program has nothing to ask about. For a program with another loader, only the loader itself has to be the same file.
 
-Project code can print the same messages as Cargo. They only select paths inside the build sandbox. The worst result is a loss or an invalid grade for that edit. They never supply an answer. All these steps share the limit of the build. Reaching it is a broken build.
+The verifier does not know which files a program opens by itself while it runs, for example with `dlopen`, nor the folders that `cargo run` adds to the search. Such a program has to work from `/usr`, `/tools` and the project in `/work`. Otherwise its missing or wrong answers count.
+
+A program that Cargo built only for another target is `invalid/grader` as well. A program or probe that is missing, or larger than 16 MiB, is a broken build. The size limit is the same for every arm, and it counts against the edit that exceeds it.
+
+Project code can print the same messages as Cargo. They only select paths inside the build sandbox. The worst result is a loss or an invalid grade for that edit. They never supply an answer. All these steps share the time limit of the build. Reaching it is a broken build.
 
 ### Say why there are no answers
 

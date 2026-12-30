@@ -250,6 +250,40 @@ impl Broker {
             &s.store.boot,
         )
     }
+
+    /// The window in which this account can call now. They are counted, because
+    /// no provider names them. One ends when the provider says that it is used
+    /// up, or with a pause from before the last start of this computer, whose
+    /// end nobody can tell. So ask the provider first whether its allowance is
+    /// open. A call that something else has paid ends the account for good.
+    pub fn open_window(&self, route: Route) -> Result<Id> {
+        let s = self.state()?;
+        if !s.store.subscriptions {
+            return Err(Error::Version);
+        }
+        let (db, boot, now) = (&s.store.db, &s.store.boot, s.now());
+        let mut stop = db.prepare(
+            "SELECT max(CASE WHEN boot_id=?2 THEN reset_boot_ms END)
+             FROM window_stop WHERE account_pool=?1 GROUP BY account_pool",
+        )?;
+        let mut pause = db.prepare("SELECT 1 FROM pause WHERE account_pool=? AND boot_id<>?")?;
+        let mut frozen = db.prepare("SELECT 1 FROM frozen_pool WHERE pool_id=?")?;
+        let mut number = 1_u32;
+        loop {
+            let window = Id::bind(("window-1", number));
+            let pool = account(route, window);
+            if frozen.exists([&pool])? {
+                return Err(Error::Quarantined);
+            }
+            let stop: Option<Option<i64>> =
+                stop.query_row((&pool, boot), |row| row.get(0)).optional()?;
+            match stop {
+                Some(Some(reset)) if now < reset => return Err(Error::Allowance(Some(reset))),
+                None if !pause.exists((&pool, boot))? => return Ok(window),
+                _ => number = number.checked_add(1).ok_or(Error::Storage)?,
+            }
+        }
+    }
 }
 
 pub(super) fn account(route: Route, window: Id) -> String {

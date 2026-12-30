@@ -67,7 +67,8 @@ pub trait Provider: broker::Provider {
     /// [`Hands`] by then, so a question has to look at it.
     fn connect(&mut self, broker: &Broker, route: Route, to: &Account) -> Result<(), String>;
     /// Whether another attempt can start. Asked before every launch, so that
-    /// no attempt is lost to a limit that is already known.
+    /// no attempt is lost to a limit that is already known, or to a missing
+    /// connection. Without this, each place would be used up as interrupted.
     fn ready(&mut self, broker: &Broker) -> Result<(), String>;
     /// What the server sent since the last question, in short words of this
     /// program. Asked after every attempt, for whoever has to find out later
@@ -589,8 +590,13 @@ impl Course<'_> {
         drop(runner);
         let to = &self.job.agent.subscription;
         let signed = self.provider.connect(self.broker, terms.route, to);
-        signed.map_err(Halt::Provider)?;
+        signed.map_err(|text| self.refused(text))?;
         self.approve(terms)
+    }
+
+    /// Ctrl+C also ends a question for a key and a look at the allowance.
+    fn refused(&self, text: String) -> Halt {
+        self.calm().err().unwrap_or(Halt::Provider(text))
     }
 
     /// The approval belongs to exactly these terms. The ledger refuses it after
@@ -731,7 +737,8 @@ impl Course<'_> {
         if !matches!(self.machine.visible(), Ok(now) if now == self.job.visible) {
             return Err(Halt::Names);
         }
-        self.provider.ready(self.broker).map_err(Halt::Provider)?;
+        let ready = self.provider.ready(self.broker);
+        ready.map_err(|text| self.refused(text))?;
         let place = turn.position();
         (self.tell)(Event::Launch {
             place,

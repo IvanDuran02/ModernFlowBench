@@ -3,7 +3,7 @@ use super::{HOUR, planted, script, unknown};
 use crate::{
     broker::{Call, Id, Outcome, Provider, Refusal, tests::Scratch},
     remote::{
-        Case, End, Key, OpenCodeGo, Reason, Sender, Sent, Window,
+        Case, End, Key, MAX_BODY, OpenCodeGo, Reason, Sender, Sent, Window,
         go::{judge, streamed, window},
     },
 };
@@ -295,6 +295,23 @@ fn remote_bill_from_outside_counts_whatever_happened_to_the_reply() {
         let broken = Sent::Unknown(Reason::Curl(Some(56)), part);
         assert_eq!(judged(broken).0, Case::Closed);
     }
+    // The whole text of a piece can be such a word. It has no escape then.
+    for word in ["cost", "billing_source"] {
+        for delta in [
+            json!({"content":word}),
+            json!({"tool_calls":[{"index":0,"id":"a","function":{"name":"write","arguments":word}}]}),
+        ] {
+            let piece = json!({"choices":[{"delta":delta}]});
+            for text in [
+                piece.to_string(),
+                serde_json::to_string_pretty(&piece).unwrap(),
+            ] {
+                let text = format!("data: {}\n\n", text.replace('\n', ""));
+                let broken = Sent::Unknown(Reason::Curl(Some(56)), text.into());
+                assert_eq!(judged(broken).0, Case::Closed, "{word}");
+            }
+        }
+    }
     // A limit that declined the call before any work stays one.
     let limit = json!({"error":{"type":"GoUsageLimitError"},"cost":"0"});
     assert_eq!(judged(answer(429, None, limit)).0, Case::UsedUp);
@@ -386,6 +403,10 @@ fn remote_request_only_asks_for_pieces_and_the_bill() {
     for input in ["", "[]", "{", "null"] {
         assert_eq!(streamed(input), None);
     }
+    // The largest request that a worker may send still fits.
+    let largest = json!({"messages":"x".repeat((2 << 20) - 15)}).to_string();
+    assert_eq!(largest.len(), 2 << 20);
+    assert!(streamed(&largest).unwrap().len() <= MAX_BODY);
 }
 
 #[test]

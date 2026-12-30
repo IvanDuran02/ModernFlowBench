@@ -376,8 +376,9 @@ bench plan --suite suite_0123456789abcdef0123456789abcdef --agent agent.json --s
 ```
 
 The command tries every task in every arm, shows the complete comparison and
-asks whether to lock it. **It sends nothing and starts no agent.** `bench run`
-[will ask again](#run-the-comparison) before it does.
+asks whether to lock it. **It sends nothing and starts no agent.** After a yes it
+prints the `bench run` command, which [will ask again](#run-the-comparison)
+before it does.
 
 | Option | Meaning |
 | --- | --- |
@@ -473,9 +474,9 @@ bench run --plan plan_0123456789abcdef0123456789abcdef
 bench resume --run run_0123456789abcdef0123456789abcdef
 ```
 
-**This version has no connection to a provider yet.** Both commands therefore
-end with `unsupported`. They read nothing, ask nothing and send nothing. The
-rest of this section describes what they do once there is a connection.
+**So far this works only with [OpenCode Go](remote.md#with-bench-run)**, and no
+real reply has been seen yet. With any other address both commands end with
+`unsupported` and send nothing.
 
 `run` starts a locked plan. There is one run per plan, with the same 32 digits.
 A second `run` launches nothing and says how far the first one is. `resume`
@@ -495,8 +496,10 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
    The yes is kept for this plan and this text. A new name of a disk or another
    part asks again, and without a terminal the command then stops. These names
    are compared before each launch as well.
-3. The connection asks for what it needs, such as a key. ModernFlowBench does
-   not store or print a key.
+3. The connection asks for the key of the subscription. What you type is not
+   shown. The key is kept in memory only, so every command asks again. Without a
+   terminal, or with `--ci` or JSON output, nobody can type it and the command
+   stops with `provider`.
 4. The verifier has to agree with the examples of the suite again. This happens
    at the start of each command and after an hour or more of waiting. The screen
    says how long it took.
@@ -533,9 +536,9 @@ If the allowance is used up, the command stops with what the provider said.
 attempt that a limit ended is repeated once if the plan allows it.
 
 A run has its own folder `runs/run_<32 hex digits>` in private state. Besides
-the journals it can hold `provider.log`, with short notes about unusual answers
-of the server. They contain no text of the provider, no key and no name of an
-account. The program never reads them.
+the journals it can hold `provider.log`, which says for each agent how its calls
+ended. It contains no text of the provider, no key and no name of an account.
+The program never reads it.
 
 | Code | Reason | What happened |
 | --- | --- | --- |
@@ -565,7 +568,8 @@ this goes from a synthetic Rust library through all commands to a locked plan
 and then runs it. A test calls the same code as `bench run`, with the real
 sandbox, OpenCode 2.6.7 and the real verifier. Only the provider is a script.
 The test stops the third agent, resumes and expects the other places to be used
-and graded exactly once. Set `BENCH_TEST_OPENCODE` if the program is not
+and graded exactly once. After the stop, the requests go through the
+[connection to OpenCode Go](remote.md) with another script in place of curl. Set `BENCH_TEST_OPENCODE` if the program is not
 `/usr/bin/opencode`. No model is called.
 
 ## Permissions

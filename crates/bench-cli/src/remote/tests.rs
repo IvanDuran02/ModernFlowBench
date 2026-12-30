@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod connection;
 mod go;
 mod reply;
 
@@ -23,7 +24,7 @@ const HOUR: Left = Left {
 const BRIEF: Duration = Duration::from_millis(100);
 
 /// In two parts, so that no file of this test contains it.
-pub(super) fn planted() -> String {
+pub(crate) fn planted() -> String {
     ["oc_sk_planted", "0123456789abcdef"].join("_")
 }
 
@@ -244,10 +245,8 @@ fn remote_reply_is_complete_and_never_contains_the_key() {
         panic!("largest reply")
     };
     assert_eq!(body.len(), MAX_STREAM);
-    assert_eq!(
-        send(&json!({"size":MAX_STREAM + 1})),
-        unknown(Reason::TooLarge)
-    );
+    let large = all(&json!({"size":MAX_STREAM + 1}));
+    assert!(matches!(large, Sent::Unknown(Reason::TooLarge, body) if !body.is_empty()));
     assert_eq!(
         send(&json!({"report":"x".repeat(200_000)})),
         unknown(Reason::Report)

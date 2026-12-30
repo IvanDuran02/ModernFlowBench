@@ -1,12 +1,20 @@
 //! From a plan that `bench plan` locked to its last grade, with the real
 //! sandbox, the real OpenCode and the real verifier. Only the provider is a
-//! script. `scripts/check-prepare-command.py --lab` prepares the plan.
+//! script, and curl for the connection to OpenCode Go.
+//! `scripts/check-prepare-command.py --lab` prepares the plan.
 use super::*;
-use crate::broker::{Call, Outcome, Simulated};
+use crate::{
+    broker::{Call, Outcome, Simulated},
+    remote::tests::{connection::Go, planted},
+};
 use serde_json::Value;
 use std::env::var;
 
 const SOLVED: &str = "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    (n - n / 10) * 7\n}\n";
+
+fn command() -> String {
+    format!("cat > src/lib.rs <<'END'\n{SOLVED}END")
+}
 
 /// Lets each agent solve its task with one command.
 struct Script<'a> {
@@ -33,8 +41,7 @@ impl Script<'_> {
         let choice = if done {
             json!({"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"})
         } else {
-            let command = format!("cat > src/lib.rs <<'END'\n{SOLVED}END");
-            let input = json!({ "command": command }).to_string();
+            let input = json!({ "command": command() }).to_string();
             let function = json!({"name":"shell","arguments":input});
             let call = json!({"type":"function","id":"call_0","function":function});
             let message = json!({"role":"assistant","content":"","tool_calls":[call]});
@@ -50,8 +57,10 @@ impl Script<'_> {
 }
 
 impl Provider for Script<'_> {
-    fn notes(&self, _: &Account) -> Option<Vec<String>> {
-        Some(vec!["A script on this computer.".into()])
+    /// Those of the connection that goes on later. With others it would have to
+    /// ask again.
+    fn notes(&self, to: &Account) -> Option<Vec<String>> {
+        Go::new().connection(None).notes(to)
     }
     fn connect(&mut self, broker: &Broker, route: Route, _: &Account) -> Result<(), String> {
         self.connected += 1;
@@ -81,13 +90,7 @@ fn a_locked_plan_runs_stops_and_resumes_in_the_real_sandbox() {
     let plan = var("BENCH_TEST_PLAN").unwrap();
     let id = plan.strip_prefix("plan_").unwrap().to_owned();
     let id: Namespace = id.try_into().unwrap();
-    let go = |how, stop, person: bool| {
-        let cancel = AtomicBool::new(false);
-        let mut script = Script {
-            connected: 0,
-            answered: 0,
-            stop: (stop, &cancel),
-        };
+    let go = |how, cancel: &AtomicBool, provider: &mut dyn Provider, person: bool| {
         let mut ask = |screen: &str| {
             println!("{screen}");
             true
@@ -100,33 +103,44 @@ fn a_locked_plan_runs_stops_and_resumes_in_the_real_sandbox() {
         };
         let hands = Hands {
             ask: person.then_some(&mut ask as Ask),
-            provider: &mut script,
-            cancel: &cancel,
+            provider,
+            cancel,
             tell: &mut tell,
         };
         let shown = run(&state, &id, how, hands).unwrap();
         println!("{:?} {:?} {:?}", shown.code, shown.halt, shown.progress);
-        (shown, script.answered, told)
+        (shown, told)
     };
 
     // The third agent is stopped before it gets its first answer.
-    let (shown, answered, _) = go(How::First, 5, true);
+    let cancel = AtomicBool::new(false);
+    let mut script = Script {
+        connected: 0,
+        answered: 0,
+        stop: (5, &cancel),
+    };
+    let (shown, _) = go(How::First, &cancel, &mut script, true);
     assert_eq!((shown.code, shown.halt), (None, Some(Halt::Cancelled)));
-    assert_eq!((shown.places, answered), (6, 5));
+    assert_eq!((shown.places, script.answered), (6, 5));
     assert_eq!((shown.progress.launched, shown.progress.graded), (3, 2));
 
-    // Nobody has to be there, and nothing runs twice.
-    let (shown, answered, told) = go(How::Again, 0, false);
+    // Nobody has to agree again, and nothing runs twice.
+    let provider = Go::new();
+    provider.chat(&[json!({ "command": command() })]);
+    let mut connection = provider.connection(Some(&planted()));
+    let (shown, told) = go(How::Again, &provider.stop, &mut connection, false);
     // One place has no verdict, so the evaluation stays incomplete.
     assert_eq!((shown.code, shown.halt), (Some(3), None));
     assert_eq!((shown.progress.launched, shown.progress.graded), (6, 6));
-    assert_eq!(answered, 6);
+    let sent = provider.sent();
+    assert_eq!(sent.iter().filter(|kind| *kind == "chat").count(), 6);
     let launched: Vec<_> = told
         .iter()
         .filter(|line| line.starts_with("Run "))
         .collect();
     assert_eq!(launched, ["Run 4 of 6 …", "Run 5 of 6 …", "Run 6 of 6 …"]);
 
-    let (shown, answered, told) = go(How::Again, 0, false);
-    assert_eq!((shown.code, answered, told.len()), (Some(3), 0, 0));
+    let (shown, told) = go(How::Again, &provider.stop, &mut connection, false);
+    assert_eq!((shown.code, told.len()), (Some(3), 0));
+    assert!(provider.sent().is_empty());
 }

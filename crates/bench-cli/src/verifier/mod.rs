@@ -30,7 +30,10 @@ const LIMITS: [&str; 13] = [
     "CPUQuota=100%",
     // Keys of the user belong to the kernel and not to any file.
     "KeyringMode=private",
-    "SystemCallFilter=~@keyring",
+    // The same calls as in a trial. The last three can open sockets past the
+    // last rule here.
+    "SystemCallFilter=~@keyring syslog perf_event_open \
+     io_uring_setup io_uring_enter io_uring_register",
     "SystemCallErrorNumber=EPERM",
     "SystemCallArchitectures=native",
     // Others can lead out of an empty network, such as `AF_VSOCK`.

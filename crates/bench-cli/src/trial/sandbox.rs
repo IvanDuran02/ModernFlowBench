@@ -320,7 +320,9 @@ fn arguments(
         "KeyringMode=private",
         // Some computers let everybody read the log of the kernel, which names
         // devices, or see which files all other programs run.
-        "SystemCallFilter=~@keyring syslog perf_event_open",
+        // And io_uring opens sockets without the call that is limited below.
+        "SystemCallFilter=~@keyring syslog perf_event_open \
+         io_uring_setup io_uring_enter io_uring_register",
         "SystemCallErrorNumber=EPERM",
         "SystemCallArchitectures=native",
         // Others can lead out of an empty network, such as `AF_VSOCK` to the
@@ -1068,6 +1070,7 @@ fn only_known_places_in_proc_stay_visible() {
     }
     // The same names without any file, and the ways out without a network.
     let calls = "-p SystemCallFilter=~@keyring syslog perf_event_open \
+                 io_uring_setup io_uring_enter io_uring_register \
                  -p SystemCallErrorNumber=EPERM -p SystemCallArchitectures=native \
                  -p RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK /usr";
     assert!(args.join(" ").contains(calls));

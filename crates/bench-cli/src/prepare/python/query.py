@@ -10,35 +10,28 @@ import sys
 from contextlib import closing
 
 
+def authorize(action, *_):
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION):
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
 def rows(db, sql):
     db.execute("PRAGMA trusted_schema=OFF")
     db.execute("PRAGMA query_only=ON")
     db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
-    legacy = sqlite3.sqlite_version_info < (3, 53, 2)
-    blocked_format = False
-    # SQLite reports only the column read for a virtual generated column.
-    # Conservatively include all such columns of a table naming a formatter.
-    generated = set(db.cursor().execute("""
-        SELECT t.name, c.name FROM main.sqlite_schema AS t
-        CROSS JOIN pragma_table_xinfo(t.name, 'main') AS c
-        WHERE t.type='table' AND (instr(lower(t.sql), 'printf') OR instr(lower(t.sql), 'format'))
-          AND c.hidden=2
-    """)) if legacy else set()
-
-    def authorize(action, table=None, name=None, *_):
-        nonlocal blocked_format
-        # Both aliases could silently produce NULL on overflow before 3.53.2.
-        if legacy and ((action == sqlite3.SQLITE_FUNCTION and (name or "").lower() in ("printf", "format"))
-                       or (action == sqlite3.SQLITE_READ and (table, name) in generated)):
-            blocked_format = True
-        elif action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION):
-            return sqlite3.SQLITE_OK
-        return sqlite3.SQLITE_DENY
-
     db.set_authorizer(authorize)
-    # Decode TEXT explicitly so invalid UTF-8 is distinct from a reader fault.
-    db.text_factory = bytes.decode
     try:
+        if sqlite3.sqlite_version_info < (3, 53, 2):
+            # Either formatter can silently return NULL on overflow. The
+            # authorizer misses generated columns used by implicit joins.
+            db.text_factory = bytes
+            for step in db.cursor().execute("EXPLAIN " + sql):
+                opcode, operand = step[1], step[5]
+                if opcode in (b"Function", b"PureFunc") and operand.lower().startswith((b"printf(", b"format(")):
+                    return json.dumps("query-format")
+        # Decode TEXT explicitly so invalid UTF-8 is distinct from a reader fault.
+        db.text_factory = bytes.decode
         cursor = db.execute(sql)
         if len(cursor.description) > 16:
             return json.dumps("query-columns")
@@ -46,8 +39,6 @@ def rows(db, sql):
     except UnicodeDecodeError:
         return json.dumps("query-value")
     except sqlite3.Error as error:
-        if blocked_format:
-            return json.dumps("query-format")
         # Only the supplied SELECT can fail on a missing table or column.
         if getattr(error, "sqlite_errorcode", 0) & 255 == sqlite3.SQLITE_ERROR:
             return json.dumps("query")

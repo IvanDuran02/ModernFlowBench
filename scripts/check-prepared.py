@@ -462,37 +462,31 @@ with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query"
     for action in [sql.SQLITE_ATTACH, sql.SQLITE_DELETE, sql.SQLITE_PRAGMA, sql.SQLITE_RECURSIVE]:
         assert authorize(action) == sql.SQLITE_DENY, "unsafe query"
     assert cursor.fetchmany.call_args == call(17), "bounded row count"
+    explain = db.cursor.return_value.execute
+
+    def instructions(_):
+        assert db.execute.call_args_list == [call("PRAGMA trusted_schema=OFF"), call("PRAGMA query_only=ON")], "read-only EXPLAIN"
+        assert db.setlimit.call_args == call(0, 65536) and db.set_authorizer.called, "same limits for EXPLAIN"
+        return [(0, db.text_factory(b"Init"), 0, 1, 0, None, 0, None),
+                (1, db.text_factory(opcode), 1, 2, 3, db.text_factory(operand), 0, None)]
+
+    explain.side_effect = instructions
     for version, allowed in [((3, 53, 1), False), ((3, 53, 2), True)]:
         with patch.object(sql, "sqlite_version_info", version):
-            schema_check = db.cursor.return_value.execute
-            schema_check.reset_mock()
-            schema_check.return_value = [("labels", "rendered")]
-
-            def formatted(statement):
-                if statement == "query":
-                    check = db.set_authorizer.call_args.args[0]
-                    assert check(sql.SQLITE_READ, "table", "printf", None, None) == sql.SQLITE_OK, "column name"
-                    assert check(sql.SQLITE_FUNCTION, None, "length", None, None) == sql.SQLITE_OK, "ordinary function"
-                    expected = sql.SQLITE_OK if allowed else sql.SQLITE_DENY
-                    assert check(sql.SQLITE_READ, "labels", "rendered", "main", None) == expected, "generated expression"
-                    if check(sql.SQLITE_FUNCTION, None, function, None, "view") == sql.SQLITE_DENY:
-                        raise sql.DatabaseError()
-                return cursor
-
-            db.execute.side_effect = formatted
-            for function in ("PrInTf", "FORMAT"):
-                answer = "[[10]]" if allowed else '"query-format"'
-                try:
-                    assert reader["rows"](db, "query") == answer, "SQLite formatter limit"
-                except sql.Error as error:
-                    raise AssertionError("unclassified formatter refusal") from error
-            assert schema_check.called != allowed, "only older SQLite needs a generated column check"
-            if not allowed:
-                statement = schema_check.call_args.args[0]
-                for part in ("main.sqlite_schema", "pragma_table_xinfo", "c.hidden=2",
-                             "instr(lower(t.sql), 'printf')", "instr(lower(t.sql), 'format')"):
-                    assert part in statement, "virtual generated columns referencing formatters"
-    db.execute.side_effect = None
+            for opcode, operand, blocked in [
+                (b"Function", b"PrInTf(-1)", True),
+                (b"PureFunc", b"format(-1)", True),
+                (b"Function", b"length(1)", False),
+                (b"String8", b"printf(-1)", False),
+            ]:
+                db.reset_mock()
+                refused_format = blocked and not allowed
+                answer = '"query-format"' if refused_format else "[[10]]"
+                assert reader["rows"](db, "query") == answer, "SQLite formatter limit"
+                expected = [] if allowed else [call("EXPLAIN query")]
+                assert explain.call_args_list == expected, "inspect the supplied query on older SQLite"
+                assert (call("query") in db.execute.call_args_list) != refused_format, "refuse before execution"
+    explain.side_effect = None
     for quoted in ('SELECT "order" FROM awards', "SELECT '\"'", 'SELECT 1 /* " */'):
         assert reader["query"](quoted) == '"query-quotes"', "double quote in supplied SELECT"
     assert connect.call_count == 2, "reject double quotes before database recovery"

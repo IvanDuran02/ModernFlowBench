@@ -61,28 +61,49 @@ for sql in ('SELECT count(*) FROM awards WHERE "status" IS NOT NULL',
 fails("SELECT count(*) FROM orders", "query")
 fails("SELECT CAST(x'ff' AS TEXT)", "query-value")
 fails("SELECT length(hex(zeroblob(40000)))", "query-size")
-assert committed("SELECT 'format', NULL AS printf") == [["format", None]]
+assert committed("SELECT 'format(-1)', NULL AS printf, hex(x'ff')") == [["format(-1)", None, "FF"]]
 with closing(sqlite3.connect(DATABASE)) as db:
-    db.execute("CREATE VIEW label AS SELECT PrInTf('%s', 'ok') AS value")
-    db.execute("CREATE TABLE labels(v, rendered AS (printf('%100000s', v)))")
-    db.execute("INSERT INTO labels(v) VALUES(1)")
-    db.commit()
-assert committed("SELECT v FROM labels") == [[1]]
-if sqlite3.sqlite_version_info < (3, 53, 2):
-    checks = ["SELECT value FROM label", "SELECT rendered FROM labels",
-              "SELECT coalesce(printf('%100000s', 'x'), 'lost')"]
+    db.executescript("""
+        CREATE VIEW label AS SELECT PrInTf('%s', 'ok') AS value;
+        CREATE TABLE labels(v, rendered AS (printf('%100000s', v)), next AS (v+1));
+        INSERT INTO labels(v) VALUES(1);
+        CREATE VIEW matched AS SELECT count(*) AS n FROM labels a JOIN labels b USING(rendered);
+        CREATE TABLE pragma_table_xinfo(information, n AS (information+1));
+        INSERT INTO pragma_table_xinfo(information) VALUES(10);
+    """)
     if sqlite3.sqlite_version_info >= (3, 38, 0):
-        checks.append("SELECT length(FORMAT('%s', 'ok'))")
-    for sql in checks:
+        db.executescript("""
+            CREATE TABLE names(v, rendered AS (format('%100000s', v)));
+            INSERT INTO names(v) VALUES(1);
+        """)
+assert committed("SELECT v, next FROM labels") == [[1, 2]]
+assert committed("SELECT n FROM pragma_table_xinfo") == [[11]]
+oversized = [
+    "SELECT length(printf('%100000s', 'x'))",
+    "SELECT coalesce(printf('%100000s', 'x'), 'lost')",
+    "SELECT rendered FROM labels",
+    "SELECT count(*) FROM labels a JOIN labels b USING(rendered)",
+    "SELECT count(*) FROM labels a NATURAL JOIN labels b",
+    "SELECT count(*) FROM labels a LEFT JOIN labels b USING(rendered) WHERE b.v IS NULL",
+    "SELECT n FROM matched",
+]
+short = ["SELECT value FROM label"]
+if sqlite3.sqlite_version_info >= (3, 38, 0):
+    oversized.extend(["SELECT length(format('%100000s', 'x'))", "SELECT rendered FROM names"])
+    short.append("SELECT FORMAT('%s', 'ok')")
+if sqlite3.sqlite_version_info < (3, 53, 2):
+    for sql in oversized + short:
         try:
             committed(sql)
         except ValueError as error:
             assert "3.53.2" in str(error)
         else:
-            raise AssertionError("accepted unsafe formatting")
+            raise AssertionError("accepted unsafe formatting in " + sql)
 else:
-    assert committed("SELECT value FROM label") == [["ok"]]
-    assert committed("SELECT FORMAT('%s', 'ok')") == [["ok"]]
+    for sql in oversized:
+        fails(sql, "query-size")
+    for sql in short:
+        assert committed(sql) == [["ok"]]
 fails("SELECT zeroblob(65537)", "query-size")
 fails("SELECT * FROM wide", "query-columns")
 fails("VALUES " + ",".join(["(0)"] * 17), "query-rows")

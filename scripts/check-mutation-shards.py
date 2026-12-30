@@ -475,6 +475,11 @@ assert setup["on"] == {"push": {"branches": ["main"]}, "workflow_call": ""}, "ru
 assert "concurrency" not in setup and "concurrency" not in setup["jobs"]["setup"], "never coalesce setup"
 for check in ("check-mutations.py --check-catalog", "check-mutation-shards.py"):
     assert f"scripts/{check}\n" in (ROOT / "setup").read_text(), f"setup must run {check}"
+release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+allowed = {"contents": "read", "actions": "read"}
+assert jobs["regressions"]["permissions"] == release["jobs"]["checks"]["permissions"] == allowed, (
+    "GitHub refuses to start a release whose CI job asks for more than the caller grants"
+)
 for job in ("selection", "shards", "regressions"):
     checkout = jobs[job]["steps"][0]
     assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 2}, "fetch the merge parents"
@@ -501,6 +506,10 @@ assert step["env"]["MUTATION_JOBS"] == "${{ toJSON(needs.shards) }}", "pass the 
 assert step["env"]["MUTATION_SELECTION"] == "${{ needs.selection.result }}", "require a successful selection"
 assert "if" not in step, "the final command must run"
 assert not step.get("continue-on-error") and not gate.get("continue-on-error"), "failures must fail CI"
+covers = gate["steps"][-2]
+assert covers["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'", "only main has earlier full runs"
+assert covers["continue-on-error"] is True, "an unavailable list of merges says nothing about the mistakes"
+assert covers["env"] == {"GH_TOKEN": "${{ github.token }}"}, "read earlier runs"
 assert cases[-len(runner["GRADING"]):] == runner["GRADING"], "include grading in the full list"
 
 all_indices = list(range(len(cases)))
@@ -569,12 +578,32 @@ exec python3 "$@"
         ("success", "cancelled", outputs, "Mutation jobs did not succeed: cancelled"),
     ]:
         jobs_json = json.dumps({"result": status, "outputs": reports})
-        env = {"MUTATION_SELECTION": selection, "MUTATION_JOBS": jobs_json, "PATH": path}
+        env = {"MUTATION_SELECTION": selection, "MUTATION_JOBS": jobs_json, "PATH": path, "GITHUB_ACTIONS": "true"}
         result = subprocess.run(step["run"].split(), cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
         assert "python3 from PATH" in result.stderr, "the workflow command ignored PATH"
         if selection == status == "success" and reports == outputs:
             assert result.returncode == 0 and message in result.stdout, result
         else:
             assert result.returncode != 0 and message in result.stderr, result
+            assert f"::error title=Known mistakes::{message}" in result.stdout, "show the reason on the page of the run"
+
+    # A failure on main can come from any merge since the last full run that passed.
+    program = Path(directory, "bin/gh")
+    program.parent.mkdir()
+    program.write_text(r"""#!/bin/sh
+case "$1 $2" in
+    "api repos/some/project/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1")
+        echo '{"workflow_runs": [{"head_sha": "0123456789"}]}' ;;
+    "api repos/some/project/compare/0123456789...abcdef")
+        echo '{"commits": [{"commit": {"message": "Use 100% (#1)\n\nDetails"}}, {"commit": {"message": "Next (#2)"}}]}' ;;
+    *) exit 1 ;;
+esac
+""")
+    program.chmod(0o700)
+    env = {"GITHUB_REPOSITORY": "some/project", "GITHUB_SHA": "abcdef",
+           "PATH": f"{program.parent}{os.pathsep}{os.environ['PATH']}"}
+    result = subprocess.run(covers["run"].split(), cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
+    assert result.stdout == ("::notice title=Merges since the last full run that passed (0123456)::"
+                             "Use 100%25 (#1)%0ANext (#2)\n"), result
 
 print(f"All {len(cases)} mutations covered exactly once in shares of {list(map(len, parts))}.")

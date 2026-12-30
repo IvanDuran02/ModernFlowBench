@@ -2490,7 +2490,7 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "${{ github.event_name == 'pull_request' }}", "true",
      "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "&& github.ref == 'refs/heads/main'", "", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "&& github.ref == 'refs/heads/main' &&", "&&", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "if: github.event_name != 'push' || github.ref != 'refs/heads/main'",
      "if: github.event_name != 'push'", "check-mutation-shards.py"),
     ("repo", ".github/workflows/setup.yml", "branches: [main]", "branches: [other]", "check-mutation-shards.py"),
@@ -2514,6 +2514,11 @@ CASES = [
     ("repo", ".github/workflows/ci.yml", "toJSON(needs.shards)", "toJSON(needs)", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py --verify-shards",
      "continue-on-error: true\n        run: python3 -I scripts/check-mutations.py --verify-shards", "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '&event=push' '&status=success', '&event=push', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'annotate("error", ' '"Known mistakes"', 'annotate("notice", "Known mistakes"',
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "continue-on-error: true", "continue-on-error: false", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/release.yml", "      actions: read\n", "", "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'verify_shards(json.loads(' 'os.environ["MUTATION_JOBS"]), indices)',
      "pass", "check-mutation-shards.py"),
     ("cli", "verifier/sandbox.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
@@ -5072,6 +5077,24 @@ def completed(indices, shares):
     return ",".join(map(str, caught))
 
 
+def annotate(level, title, text):
+    """Show a message on the page of the CI run, so that nobody has to search the logs."""
+    for plain, code in ("%", "%25"), ("\r", "%0D"), ("\n", "%0A"):
+        text = text.replace(plain, code)
+    print(f"::{level} title={title}::{text}", flush=True)
+
+
+def merges(repository, head):
+    """Find what a full run on main covers: each merge since the last full run that passed."""
+    def read(path):
+        return json.loads(subprocess.check_output(["gh", "api", f"repos/{repository}/{path}"], timeout=60))
+
+    query = "branch=main&event=push&status=success&per_page=1"
+    passed = read(f"actions/workflows/ci.yml/runs?{query}")["workflow_runs"][0]["head_sha"]
+    commits = read(f"compare/{passed}...{head}")["commits"]
+    return passed, [commit["commit"]["message"].partition("\n")[0] for commit in commits]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
@@ -5080,12 +5103,18 @@ def main():
     mode.add_argument("--matrix", action="store_true", help="list CI shares to start")
     mode.add_argument("--shard", type=int, choices=SHARDS, help="run one CI share")
     mode.add_argument("--verify-shards", action="store_true", help="check CI results in MUTATION_JOBS")
+    mode.add_argument("--merges", action="store_true", help="name the merges that this full CI run covers")
     args = parser.parse_args()
     cases = GRADING if args.grading else CASES
     if args.check_catalog:
         check_catalog(ROOT, CASES, test_files(ROOT, CASES))
         check_compiled(CASES)
         print(f"Checked all {len(CASES)} targets and test names")
+        return
+
+    if args.merges:
+        passed, titles = merges(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"])
+        annotate("notice", f"Merges since the last full run that passed ({passed[:7]})", "\n".join(titles) or "None")
         return
 
     if args.matrix or args.verify_shards or args.shard:
@@ -5130,4 +5159,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        if "GITHUB_ACTIONS" in os.environ:
+            annotate("error", "Known mistakes", str(error).partition("\n")[0])
+        raise

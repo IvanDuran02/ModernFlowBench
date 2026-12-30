@@ -1964,37 +1964,47 @@ fn no_grader_marker_reaches_a_worker() {
     }
 
     // The worker writes a marker only after the coordinator has started
-    // the callback, and closes its socket before the reply.
-    let (start, ready) = mpsc::channel();
-    let ready = Mutex::new(ready);
-    let (done, wrote) = mpsc::channel();
-    let queued = marker.clone();
-    let fake = Fake::new(move |inside, _| {
-        inside.send("infer", &json!({"id":1, "input":"question"}));
-        ready
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap();
-        inside.write(queued.as_bytes());
-        inside.stream.shutdown(std::net::Shutdown::Both).unwrap();
-        done.send(()).unwrap();
-    });
-    let account = Account::new(1, 1);
-    let mut runner = fake.create_for(&plan, &account).unwrap();
-    let turn = runner.turn().unwrap().unwrap();
-    let mut script = |_: &str| {
-        start.send(()).unwrap();
-        wrote.recv_timeout(Duration::from_secs(5)).unwrap();
-        (demand(), "reply".into())
-    };
-    let inference = account.inference(&turn, &mut script).unwrap();
-    let trial = runner.run(turn, Some(inference), &never()).unwrap();
-    assert_eq!(trial.report().end, End::Interrupted);
-    assert_eq!(
-        trial.report().detail.as_deref(),
-        Some("the request has a grader marker")
-    );
+    // the callback. It closes its socket before the reply, or the reply is
+    // too late and only a look after the stop can find the marker.
+    for closes in [true, false] {
+        let (start, ready) = mpsc::channel();
+        let ready = Mutex::new(ready);
+        let (done, wrote) = mpsc::channel();
+        let queued = marker.clone();
+        let fake = Fake::new(move |inside, _| {
+            inside.send("infer", &json!({"id":1, "input":"question"}));
+            ready
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            inside.write(queued.as_bytes());
+            if closes {
+                inside.stream.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+            done.send(()).unwrap();
+            assert_eq!(inside.line(), None);
+        });
+        let account = Account::new(1, 1);
+        let plan = if closes { locked() } else { hasty() };
+        let mut runner = fake.create_for(&plan, &account).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let mut script = |_: &str| {
+            start.send(()).unwrap();
+            wrote.recv_timeout(Duration::from_secs(5)).unwrap();
+            if !closes {
+                sleep(Duration::from_millis(1_100));
+            }
+            (demand(), "reply".into())
+        };
+        let inference = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        assert_eq!(trial.report().end, End::Interrupted);
+        assert_eq!(
+            trial.report().detail.as_deref(),
+            Some("the request has a grader marker")
+        );
+    }
 
     // Whatever is wrong with a request, this comes first.
     let request = |id: u64, input: &str| json!({"id":id,"input":input});

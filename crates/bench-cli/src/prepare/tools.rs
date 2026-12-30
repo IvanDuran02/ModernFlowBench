@@ -34,6 +34,7 @@ pub struct Installation(pub(super) BTreeMap<String, PathBuf>);
 
 /// A new preparation and each new run require a full content check. Within
 /// that session only unchanged files may stand in for their hashes.
+#[derive(Default)]
 pub struct Tools {
     files: BTreeMap<String, (PathBuf, Identity)>,
     pub(super) pins: BTreeMap<String, Tool>,
@@ -64,10 +65,7 @@ impl Installation {
     }
 
     fn checked(self, agent: Option<&str>) -> Result<Tools> {
-        let mut tools = Tools {
-            files: BTreeMap::new(),
-            pins: BTreeMap::new(),
-        };
+        let mut tools = Tools::default();
         let mut remaining = 2 << 30;
         for (destination, path) in self.0 {
             let (stamp, pin) = inspect(&path, remaining, agent == Some(&destination))

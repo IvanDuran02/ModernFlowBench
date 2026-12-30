@@ -173,6 +173,85 @@ fn a_run_needs_the_tools_of_its_preparation() {
     assert_eq!(run_next(&mut runner).unwrap().report().end, End::Collected);
 }
 
+/// Everything in the journal of this run.
+fn journal(fake: &Fake) -> Vec<u8> {
+    fs::read(fake.dir().join("run.sqlite3")).unwrap()
+}
+
+#[test]
+fn a_lost_attempt_is_recorded_before_the_tools_are_checked() {
+    let (plan, copy) = (project(), copy());
+    let fake = Fake::new(|inside, _| inside.answer());
+    let mut runner = start(&fake, &plan, copy.tools()).unwrap();
+    run_next(&mut runner).unwrap();
+    // Nothing is lost here.
+    drop(runner);
+    fake.events();
+    let before = journal(&fake);
+    rewrite(&copy.file(CC), b"other");
+    assert_eq!(open(&fake, &plan, copy.tools()).err(), wrong(CC));
+    assert_eq!((journal(&fake), fake.events()), (before, Vec::new()));
+
+    rewrite(&copy.file(CC), CC.as_bytes());
+    let mut runner = open(&fake, &plan, copy.tools()).unwrap();
+    runner.crash = Some("launched");
+    let lost = Some(Error::Stuck("launched".into()));
+    assert_eq!(run_next(&mut runner).err(), lost);
+    drop(runner);
+    fake.events();
+    rewrite(&copy.file(CC), b"other");
+    let store = || grading::Grades::open(&fake.dir(), &plan).unwrap();
+    let read = || crate::report::Report::read(&store(), None, None);
+    let refused = |why| Some(Error::Refused(Refusal::Config(why)));
+    let lost = "attempt still running or needs recovery";
+    assert_eq!(read().err(), refused(lost));
+    assert_eq!(open(&fake, &plan, copy.tools()).err(), wrong(CC));
+    assert_eq!(fake.events(), ["clear [2, 2, 1]"]);
+    assert_eq!(read().err(), refused("not graded yet"));
+    // Once is enough, and nothing else has started.
+    let before = journal(&fake);
+    assert_eq!(open(&fake, &plan, copy.tools()).err(), wrong(CC));
+    assert_eq!((journal(&fake), fake.events()), (before, Vec::new()));
+    rewrite(&copy.file(CC), CC.as_bytes());
+    let runner = open(&fake, &plan, copy.tools()).unwrap();
+    let receipts = runner.receipts().unwrap();
+    let ends = receipts
+        .iter()
+        .map(|row| runner.trial(row).unwrap().report().end);
+    assert_eq!(ends.collect::<Vec<_>>(), [End::Collected, End::Interrupted]);
+}
+
+#[test]
+fn a_lost_attempt_is_recorded_before_the_program_is_checked() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("program");
+    executable(&path, b"installed");
+    let plan = super::installed::pinned(&path);
+    let agent = || Installed::inspect(&path, plan.expected(), None).unwrap();
+    let fake = Fake::new(|_, _| {});
+    let runner = super::installed::start(&fake, &plan, agent(), quota(&plan));
+    let (mut runner, _ledger, broker, _) = signed_in(runner);
+    runner.crash = Some("launched");
+    let lost = next(&mut runner, &broker, |_| limited()).err();
+    assert_eq!(lost, Some(Error::Stuck("launched".into())));
+    drop(runner);
+    fake.events();
+    let open = || {
+        let (host, none) = (Box::new(fake.clone()), Installation::default());
+        Runner::open_worker(host, &fake.dir(), &plan, Some(agent()), none)
+    };
+    executable(&path, b"new version");
+    let refused = Error::Refused(Refusal::Config("installed settings"));
+    assert_eq!(open().err(), Some(refused));
+    assert_eq!(fake.events(), ["clear [1, 1, 0]"]);
+    executable(&path, b"installed");
+    let runner = open().unwrap();
+    assert!(fake.events().is_empty());
+    let row = runner.receipts().unwrap().remove(0);
+    let trial = runner.trial(&row).unwrap();
+    assert_eq!(trial.report().end, End::Interrupted);
+}
+
 #[test]
 fn tools_are_read_again_before_a_launch_if_somebody_wrote_them() {
     let (plan, copy) = (project(), copy());

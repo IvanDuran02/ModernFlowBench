@@ -858,12 +858,10 @@ fn installed_launch_binds_the_program_read_only() {
     let file = "/usr/bin/true";
     let expected = modernflowbench_core::suite::fixture::request().expected;
     let agent = super::Installed::inspect(Path::new(file), &expected, None).unwrap();
-    let (_, extra) = Extra::check(
-        &modernflowbench_core::suite::fixture::locked(),
-        Some(&agent),
-        Default::default(),
-    )
-    .unwrap();
+    let plan = modernflowbench_core::suite::fixture::locked();
+    let mut extra = Extra::new(&plan).unwrap();
+    let none = Default::default();
+    extra.supply(&plan, Some(&agent), none).unwrap();
     let limits = super::tests::setup().limits;
     let args = arguments("unit", "worker", &limits, 1, (&extra, wire::INSTALLED));
     assert!(

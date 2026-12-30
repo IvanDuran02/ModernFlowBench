@@ -256,17 +256,19 @@ impl<'p> Runner<'p> {
         }
         clean(plan, worker)?;
         host.ready()?;
-        let (tools, extra) = Extra::check(plan, program.as_ref(), tools)?;
+        let mut extra = Extra::new(plan)?;
         let sha = |hex: String| Sha::try_from(hex).map_err(Refusal::from);
+        let settings = program.as_ref().map(Installed::settings_digest);
         let setup = Setup {
             stamp,
             worker_digest: match &program {
                 Some(program) => program.verify(plan)?,
                 None => sha(format!("{:x}", Sha256::digest(worker)))?,
             },
-            sandbox_digest: sha(extra.sandbox(&*host, program.as_ref(), &tools))?,
+            sandbox_digest: sha(extra.sandbox(&*host, settings))?,
             limits,
         };
+        let tools = extra.supply(plan, program.as_ref(), tools)?;
         let computer = host.computer()?;
         let run = Run::new(plan, setup)?;
         memory(plan, &run.setup().limits, worker)?;
@@ -318,20 +320,23 @@ impl<'p> Runner<'p> {
         let object = |id: &str| journal::object(&db, id);
         let run = Run::reopen(plan, &journal::setup(&db)?, object)?;
         grading::require_open(dir, &run)?;
-        let (tools, extra) = Extra::check(plan, program.as_ref(), tools)?;
+        let extra = Extra::new(plan)?;
         // Later trials would not be comparable with the earlier ones.
-        if extra.sandbox(&*host, program.as_ref(), &tools) != *run.setup().sandbox_digest {
+        let settings = program.as_ref().map(|agent| match plan.subscription() {
+            Some(route) => &route.settings_digest,
+            None => agent.settings_digest(),
+        });
+        if extra.sandbox(&*host, settings) != *run.setup().sandbox_digest {
             return Err(Error::Version);
         }
-        let digest = &run.setup().worker_digest;
+        let digest = run.setup().worker_digest.clone();
         let worker = match &program {
-            Some(agent) if agent.verify(plan)? == *digest => Some(agent.relay()),
-            Some(_) => return Err(Error::Version),
-            None => object(digest).filter(|b| format!("{:x}", Sha256::digest(b)) == **digest),
+            Some(agent) => Some(agent.relay()),
+            None => object(&digest).filter(|b| format!("{:x}", Sha256::digest(b)) == *digest),
         };
-        let runner = Self {
-            program,
-            tools: tools.into(),
+        let mut runner = Self {
+            program: None,
+            tools: RefCell::default(),
             extra,
             worker: worker.ok_or_else(|| Refusal::Blob(digest.to_string()))?,
             dir: dir.into(),
@@ -342,7 +347,16 @@ impl<'p> Runner<'p> {
             crash: None,
             lock,
         };
+        // What an earlier coordinator left has to end and be recorded, even if
+        // no other worker can start with the files of today.
         runner.recover()?;
+        if let Some(agent) = &program
+            && agent.verify(plan)? != digest
+        {
+            return Err(Error::Version);
+        }
+        let tools = runner.extra.supply(plan, program.as_ref(), tools)?;
+        (runner.program, runner.tools) = (program, tools.into());
         Ok(runner)
     }
 

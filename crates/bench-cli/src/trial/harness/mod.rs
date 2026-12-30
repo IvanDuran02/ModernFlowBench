@@ -102,14 +102,14 @@ fn installed_settings_pin_the_interpreter_separately() {
     assert_ne!(original.settings_digest(), changed.settings_digest());
 }
 
-pub(super) fn sandbox(host: String, program: Option<&Installed>) -> String {
-    match program {
-        Some(agent) => digest(&json!([
+pub(super) fn sandbox(host: String, settings: Option<&Sha>) -> String {
+    match settings {
+        Some(settings) => digest(&json!([
             "installed-1",
             host,
             "--ro-bind",
             "--mfb-v3",
-            agent.settings
+            settings
         ])),
         None => host,
     }

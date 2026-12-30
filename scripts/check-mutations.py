@@ -5833,6 +5833,8 @@ CASES += [
     ('cli', 'trial/grading/mod.rs', '*places.entry(place).or_insert(true) &= graded;',
      '*places.entry(place).or_insert(true) |= graded;',
      'a_result_without_a_grade_is_graded_before_anything_else_starts'),
+    ('cli', 'workflow/run.rs', 'stamp(id.clone())', 'stamp(fresh().map_err(|_| Stop::Version)?)',
+     'one_yes_grades_each_result_before_the_next_launch'),
     ('cli', 'report/mod.rs', 'Some("plan-policy-1" | "plan-policy-2")',
      'Some("plan-policy-1")',
      'one_yes_grades_each_result_before_the_next_launch'),

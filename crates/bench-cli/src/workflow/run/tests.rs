@@ -329,6 +329,11 @@ fn one_yes_grades_each_result_before_the_next_launch() {
     assert_eq!((shown.halt, shown.code), (None, Some(0)));
     assert_eq!((shown.places, places(shown.progress)), (6, (6, 6)));
     assert_eq!(shown.run_id, format!("run_{}", &*bench.id));
+    let (plan, _) = stages::launch(bench.state(), &format!("plan_{}", &*bench.id)).unwrap();
+    let grades = Grades::open_existing(&bench.dir(), &plan).unwrap().unwrap();
+    let cells = grades.cells(None).unwrap();
+    assert_eq!(cells[0].record()["run_id"], shown.run_id);
+    drop(grades);
     let mut expected = vec!["controls".to_owned(), "checked".into()];
     expected.extend((1..=6).flat_map(turn));
     assert_eq!(visit.events(), expected);

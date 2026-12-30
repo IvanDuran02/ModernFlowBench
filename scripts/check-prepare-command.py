@@ -412,7 +412,9 @@ fn main() {
             # The command cannot connect to a provider yet. A test runs the plan with a script instead.
             print("Running the locked plan ...", flush=True)
             test = "workflow::run::lab::a_locked_plan_runs_stops_and_resumes_in_the_real_sandbox"
-            subprocess.run(["cargo", "test", "--quiet", "--offline", "--locked", "-p", "modernflowbench", "--lib", "--", "--ignored", "--exact", test],
+            # It reads the agent and the toolchain again before each step, which takes minutes without optimization.
+            subprocess.run(["cargo", "test", "--release", "--quiet", "--offline", "--locked", "-p", "modernflowbench", "--lib",
+                            "--", "--ignored", "--exact", test],
                            cwd=ROOT, env={**os.environ, "BENCH_TEST_STATE": str(home), "BENCH_TEST_PLAN": name}, check=True, timeout=900)
             assert name.startswith("plan_") and locked() == [f"stage_{name.replace('plan', 'launch')}.json", f"stage_{name}.json"], out
         else:

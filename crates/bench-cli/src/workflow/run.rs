@@ -358,12 +358,16 @@ fn turns<T>(mut open: impl FnMut() -> trial::Result<T>) -> trial::Result<T> {
     open()
 }
 
-fn stamp() -> trial::Result<Stamp> {
+fn fresh() -> trial::Result<Namespace> {
+    Ok(stages::random()?.try_into().map_err(Refusal::from)?)
+}
+
+fn stamp(namespace: Namespace) -> Stamp {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    Ok(Stamp {
-        namespace: stages::random()?.try_into().map_err(Refusal::from)?,
+    Stamp {
+        namespace,
         created_ms: now.map_or(0, |now| now.as_millis() as u64),
-    })
+    }
 }
 
 /// Make a private folder and everything in it at once. An interrupted try
@@ -496,7 +500,8 @@ fn run_with(
     };
     if how == How::First {
         whole(&state.join(RUNS), &run_id, |new| {
-            let made = machine.create(new, &job, stamp().map_err(|_| Stop::Version)?);
+            // Everything that reads the journal expects the name of its folder.
+            let made = machine.create(new, &job, stamp(id.clone()));
             made.map_err(|error| match Halt::from(error) {
                 Halt::Agent => Stop::Agent,
                 Halt::Sandbox(needs) => Stop::Program(needs),
@@ -638,7 +643,7 @@ impl Course<'_> {
                     (self.tell)(Event::Controls);
                     let began = self.machine.now();
                     judge.strictly(true);
-                    let stamp = stamp()?;
+                    let stamp = stamp(fresh()?);
                     let controls = grades.check(stamp, &mut *judge).map(|c| c.release());
                     judge.strictly(false);
                     let controls = controls.map_err(|error| self.tool(error))?;

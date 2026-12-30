@@ -1,5 +1,9 @@
-use super::{installed::executable, *};
-use modernflowbench_core::suite::{fixture::Prepared, prepared::Tool};
+use super::{
+    installed::executable,
+    subscriptions::{limited, next, quota, signed_in},
+    *,
+};
+use modernflowbench_core::suite::{Request as Proposed, fixture::Prepared, prepared::Tool};
 use std::collections::BTreeMap;
 
 const CARGO: &str = "/tools/bin/cargo";
@@ -22,14 +26,13 @@ pub(in crate::trial) fn lock_prepared(
     project: Fixture,
     tools: BTreeMap<String, Tool>,
     argv: Vec<String>,
+    request: Proposed,
 ) -> Locked {
     let origin = json!({"vcs":"git","source":"commit","history":"full"});
     let mut project = Prepared::of(project, &origin, BTreeMap::new(), None);
     project.parts.record.tools = tools;
     project.parts.record.recipe.argv = argv;
     project.pin = project.verifier(2);
-    let mut request = request();
-    request.expected.model_id = Some("gpt-5".to_owned().try_into().unwrap());
     let draft = project.propose(request).unwrap();
     let digest = draft.digest().to_owned();
     draft.lock(&digest).unwrap()
@@ -39,7 +42,9 @@ pub(in crate::trial) fn lock_prepared(
 fn plan(places: &[&str], argv: &[&str]) -> Locked {
     let tools = places.iter().map(|p| ((*p).into(), tool(p.as_bytes())));
     let argv = argv.iter().map(|arg| (*arg).into()).collect();
-    lock_prepared(Fixture::load(), tools.collect(), argv)
+    let mut request = request();
+    request.expected.model_id = Some("gpt-5".to_owned().try_into().unwrap());
+    lock_prepared(Fixture::load(), tools.collect(), argv, request)
 }
 
 fn project() -> Locked {
@@ -223,6 +228,32 @@ fn tools_written_during_a_trial_invalidate_it_in_every_arm() {
         assert_eq!(trial.report().detail, Some(detail));
     }
     assert!(runner.turn().unwrap().is_none());
+}
+
+#[test]
+fn a_provider_limit_permits_no_repeat_after_a_tool_changed() {
+    let (copy, request) = (Copy::new(&[CC]), fixture::subscription_request());
+    let tools = [(CC.into(), tool(CC.as_bytes()))].into();
+    let plan = lock_prepared(Fixture::load(), tools, vec![CC.into()], request);
+    for changed in [false, true] {
+        let fake = Fake::new(|worker, _| assert!(worker.ask(1).is_none()));
+        *fake.0.exit.lock().unwrap() = (None, Some(0));
+        let host = Box::new(fake.clone());
+        let limits = quota(&plan);
+        let runner = create(host, &fake.dir(), &plan, WORKER, copy.tools(), limits).unwrap();
+        let file = copy.file(CC);
+        *fake.0.stopping.lock().unwrap() = Some(Box::new(move || {
+            if changed {
+                rewrite(&file, CC.as_bytes());
+            }
+        }));
+        let (mut runner, _ledger, broker, _) = signed_in(runner);
+        let trial = next(&mut runner, &broker, |_| limited()).unwrap();
+        assert_eq!(trial.report().end, End::Interrupted);
+        assert_eq!(trial.provider().unwrap().provider_limit.is_none(), changed);
+        let detail = trial.report().detail.as_deref().unwrap();
+        assert_eq!(detail == format!("prepared tool changed: {CC}"), changed);
+    }
 }
 
 #[test]

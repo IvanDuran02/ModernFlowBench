@@ -3,6 +3,7 @@ use crate::{
     prepare::{rust, tests::pins},
     trial::tests::prepared::{create, lock_prepared},
 };
+use modernflowbench_core::suite::fixture::request;
 use std::collections::BTreeMap;
 
 const LIB: &str = "/// Twice as much.
@@ -78,7 +79,7 @@ fn answers(root: &Path) -> Value {
     }
     let supply = || rust::library(root, "units").unwrap();
     let (recipe, tools) = supply();
-    let plan = lock_prepared(project, pins(tools), recipe.argv);
+    let plan = lock_prepared(project, pins(tools), recipe.argv, request());
 
     let scratch = Scratch::new();
     let mut limits = setup().limits;

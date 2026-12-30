@@ -67,7 +67,7 @@ The coordinator checks the tools four times:
 | Creating or opening a run | All files are hashed. A kept copy in another folder is fine. | `Tools` names it. There is no run, or it stays as it was. |
 | Before preparing a sandbox | Device, inode, length and change time. Only a file with a difference is hashed again. The same bytes are still the approved tool, for example after a repeated installation. | `Tools` names it. The place stays free. |
 | Right before the launch | Device, inode, length and change time only. | `not_started`, and the detail names the tool. The place stays free. This holds even for the same bytes, because the open sandbox may have another file. |
-| After stopping the worker | Device, inode, length and change time only. | `interrupted` in every arm, even for the same bytes, because nobody knows what the worker saw in between. |
+| After stopping the worker | Device, inode, length and change time only. | `interrupted` in every arm, even for the same bytes, because nobody knows what the worker saw in between. A provider limit then permits no repeat. |
 
 The checks hash hundreds of megabytes once per run and read only metadata after that. They assume a trusted installation. Update a toolchain between runs, or keep a copy of the old one until the run is closed.
 

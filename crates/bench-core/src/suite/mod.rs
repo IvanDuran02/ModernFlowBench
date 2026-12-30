@@ -57,6 +57,7 @@ mod strict;
 #[cfg(test)]
 mod tests;
 mod tree;
+pub mod verification;
 
 use crate::{context, inventory};
 use sha2::{Digest, Sha256};

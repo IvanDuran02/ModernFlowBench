@@ -1,7 +1,7 @@
 //! Build an approved synthetic project twice with the same installed tools.
 //! Neither discovery data nor a decoded record authorizes execution.
 mod cache;
-mod linux;
+pub(crate) mod linux;
 mod packages;
 pub mod python;
 pub mod rust;

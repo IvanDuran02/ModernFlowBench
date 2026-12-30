@@ -399,6 +399,15 @@ with patch.dict(scope, QUERY="reader", children=MagicMock(return_value=False)), 
     for reason in ["database", "query", "query-size", "query-columns", "query-rows", "query-value"]:
         child.return_value.stdout = json.dumps(reason)
         refused(failure, reason, controller["committed"], "query")
+    child.return_value.stdout = b'"query-format"'
+    try:
+        controller["committed"]("query")
+    except ValueError as error:
+        assert "3.53.2" in str(error), "missing SQLite version"
+    except (RuntimeError, failure) as error:
+        raise AssertionError("formatting needs a compatible reader") from error
+    else:
+        raise AssertionError("accepted unsafe formatting")
     child.return_value.stdout = b'"query-quotes"'
     refused(ValueError, "No double quotes in the supplied SELECT, even in text or comments. "
             "Use [order] for names, single quotes for text and char(34) for the character itself.",
@@ -453,6 +462,54 @@ with patch("sqlite3.connect") as connect, patch("sys.stdin", io.StringIO("query"
     for action in [sql.SQLITE_ATTACH, sql.SQLITE_DELETE, sql.SQLITE_PRAGMA, sql.SQLITE_RECURSIVE]:
         assert authorize(action) == sql.SQLITE_DENY, "unsafe query"
     assert cursor.fetchmany.call_args == call(17), "bounded row count"
+    explain = db.cursor.return_value.execute
+
+    def instructions(_):
+        assert db.execute.call_args_list == [call("PRAGMA trusted_schema=OFF"), call("PRAGMA query_only=ON")], "read-only EXPLAIN"
+        assert db.setlimit.call_args == call(0, 65536) and db.set_authorizer.called, "same limits for EXPLAIN"
+        assert not db.create_function.called, "load the schema before overriding formatters"
+        return [(0, db.text_factory(b"Init"), 0, 1, 0, None, 0, None),
+                (1, db.text_factory(opcode), 1, 2, 3, db.text_factory(operand), 0, None)]
+
+    explain.side_effect = instructions
+    for version, allowed in [((3, 53, 1), False), ((3, 53, 2), True)]:
+        with patch.object(sql, "sqlite_version_info", version):
+            for opcode, operand, blocked in [
+                (b"Function", b"PrInTf(-1)", True),
+                (b"PureFunc", b"format(-1)", True),
+                (b"Function", b"length(1)", False),
+                (b"String8", b"printf(-1)", False),
+            ]:
+                db.reset_mock()
+                refused_format = blocked and not allowed
+                answer = '"query-format"' if refused_format else "[[10]]"
+                assert reader["rows"](db, "query") == answer, "SQLite formatter limit"
+                expected = [] if allowed else [call("EXPLAIN query")]
+                assert explain.call_args_list == expected, "inspect the supplied query on older SQLite"
+                assert (call("query") in db.execute.call_args_list) != refused_format, "refuse before execution"
+    explain.side_effect = None
+
+    def nested_lookup(_):
+        for args, options in db.create_function.call_args_list:
+            name, arity, callback = args
+            assert arity == -1 and options.get("deterministic"), "preserve formatter signature"
+            if name == formatter:
+                try:
+                    callback("%s", "x")
+                except ValueError:
+                    # SQLite exposes a callback exception as a generic SQL error.
+                    error = sql.OperationalError("user-defined function raised exception")
+                    error.sqlite_errorcode = sql.SQLITE_ERROR
+                    raise error
+        return [(10,)]
+
+    cursor.fetchmany.side_effect = nested_lookup
+    for version, expected in [((3, 53, 1), '"query-format"'), ((3, 53, 2), "[[10]]")]:
+        with patch.object(sql, "sqlite_version_info", version):
+            for formatter in ("printf", "format"):
+                db.reset_mock()
+                assert reader["rows"](db, "query") == expected, "nested formatter compatibility error"
+    cursor.fetchmany.side_effect = None
     for quoted in ('SELECT "order" FROM awards', "SELECT '\"'", 'SELECT 1 /* " */'):
         assert reader["query"](quoted) == '"query-quotes"', "double quote in supplied SELECT"
     assert connect.call_count == 2, "reject double quotes before database recovery"

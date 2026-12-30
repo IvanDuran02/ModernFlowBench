@@ -9,7 +9,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const CHECK: &str = include_str!("limits.py");
+pub(crate) const CHECK: &str = include_str!("limits.py");
 const BUILD: &str = concat!(
     "QUERY = r'''\n",
     include_str!("python/query.py"),
@@ -23,9 +23,9 @@ const VENDORED: &str = concat!(
     "\n",
     include_str!("build.py")
 );
-pub(super) const TIMEOUT: &str = "/usr/bin/timeout";
+pub(crate) const TIMEOUT: &str = "/usr/bin/timeout";
 
-pub(super) fn identity() -> Sha {
+pub(crate) fn identity() -> Sha {
     digest(&json!([
         CHECK,
         BUILD,
@@ -47,8 +47,33 @@ pub(super) fn configure(
     packages: Option<&Path>,
     nonce: u128,
 ) {
-    run.args(["--kill-after=2", "35", "/usr/bin/systemd-run"])
-        .arg(format!("--unit=mfb-prepare-{nonce:032x}"))
+    service(run, tools, source, packages, nonce, None);
+    run.args([
+        "/usr/bin/python3",
+        "-I",
+        "-S",
+        "-c",
+        if packages.is_some() { VENDORED } else { BUILD },
+    ]);
+}
+
+/// The observer runs outside Bubblewrap. Preparation has one fixed build
+/// helper. Verification runs fresh targets and checks their exit reports.
+pub(crate) fn service(
+    run: &mut Command,
+    tools: &Tools,
+    source: &Path,
+    packages: Option<&Path>,
+    nonce: u128,
+    verifier: Option<(&str, &modernflowbench_core::suite::prepared::Limits)>,
+) {
+    let (name, observer, limits, oom) = match verifier {
+        None => ("prepare", CHECK, &LIMITS, "OOMPolicy=kill"),
+        Some((script, limits)) => ("verify", script, limits, "OOMPolicy=continue"),
+    };
+    let timeout = (limits.timeout_seconds + 5).to_string();
+    run.args(["--kill-after=2", &timeout, "/usr/bin/systemd-run"])
+        .arg(format!("--unit=mfb-{name}-{nonce:032x}"))
         .args([
             "--user",
             "--pipe",
@@ -59,12 +84,12 @@ pub(super) fn configure(
             "--working-directory=/",
         ]);
     for property in [
-        format!("MemoryMax={}", LIMITS.memory_bytes),
-        format!("TasksMax={}", LIMITS.tasks),
-        format!("RuntimeMaxSec={}", LIMITS.timeout_seconds),
-        format!("CPUQuota={}%", LIMITS.cpu_percent),
+        format!("MemoryMax={}", limits.memory_bytes),
+        format!("TasksMax={}", limits.tasks),
+        format!("RuntimeMaxSec={}", limits.timeout_seconds),
+        format!("CPUQuota={}%", limits.cpu_percent),
         "MemorySwapMax=0".into(),
-        "OOMPolicy=kill".into(),
+        oom.into(),
         "LimitCORE=0".into(),
         "TimeoutStopSec=1".into(),
         "KillMode=control-group".into(),
@@ -82,9 +107,9 @@ pub(super) fn configure(
         "-I",
         "-S",
         "-c",
-        CHECK,
+        observer,
     ])
-    .arg(json!(LIMITS).to_string())
+    .arg(json!(limits).to_string())
     .args([
         "--die-with-parent",
         "--new-session",
@@ -123,7 +148,7 @@ pub(super) fn configure(
         "/dev/null",
         "--size",
     ])
-    .arg(LIMITS.scratch_bytes.to_string())
+    .arg(limits.scratch_bytes.to_string())
     .args(["--tmpfs", "/tmp"])
     .arg("--ro-bind")
     .arg(source)
@@ -134,22 +159,12 @@ pub(super) fn configure(
     for (target, path) in tools.mounts() {
         run.arg("--ro-bind").arg(path).arg(target);
     }
-    run.args([
-        "--remount-ro",
-        "/",
-        "--chdir",
-        "/work",
-        "/usr/bin/python3",
-        "-I",
-        "-S",
-        "-c",
-        if packages.is_some() { VENDORED } else { BUILD },
-    ])
-    .env_clear()
-    .current_dir("/")
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    run.args(["--remount-ro", "/", "--chdir", "/work"])
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
 }
 
 pub(super) fn build(

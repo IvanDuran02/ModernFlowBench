@@ -1,6 +1,6 @@
 use super::*;
 use crate::preflight::{Inventory, discover, parse};
-use crate::prepare::discovery::{Choices, propose};
+use crate::prepare::discovery::{Choices, propose, propose_with};
 use std::{env, os::unix::fs::symlink, process::Command};
 
 // Set private roots in a fresh process, without changing other tests' environment.
@@ -131,7 +131,11 @@ fn inventory_must_reproduce_every_file() {
                     "-c",
                     "user.name=Fixture",
                     "-c",
-                    "user.email=test@example.invalid"
+                    "user.email=test@example.invalid",
+                    // Detached maintenance would change the repository
+                    // while the next capture reads it.
+                    "-c",
+                    "maintenance.auto=false",
                 ])
                 .args(args)
                 .status()
@@ -265,8 +269,19 @@ fn a_complete_project_becomes_one_proposal() {
     for name in ["fixture", "other"] {
         toolchain(&tools.join(name));
     }
+    // Ordinary checks need no sandbox, so its programs may be missing here.
+    let system = dir.0.join("program");
+    program(&system);
+    let place = |mut tools: Installation| {
+        for (name, path) in &mut tools.0 {
+            if name.starts_with("/usr/") {
+                path.clone_from(&system);
+            }
+        }
+        tools
+    };
     let ask = |choices: Choices| {
-        propose(&inventory(&root, true), choices).map_err(|list| {
+        propose_with(&inventory(&root, true), choices, &place).map_err(|list| {
             list.into_iter()
                 .map(|d| (d.reason, d.found))
                 .collect::<Vec<_>>()
@@ -301,7 +316,14 @@ fn a_complete_project_becomes_one_proposal() {
     assert_eq!(built.err(), Some(Error::PackageSource));
 
     put("crate/Cargo.lock", "version = 4\n");
-    let review = ask(target("lib:my-unit")).unwrap_or_else(|e| panic!("{e:?}"));
+    let edited = Limits {
+        tasks: 64,
+        ..LIMITS
+    };
+    let mut choices = target("lib:my-unit");
+    choices.limits = Some(edited.clone());
+    let review = ask(choices).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(review.proposal.review().limits, edited);
     let recipe = &review.proposal.review().recipe;
     assert_eq!(recipe.argv[2..4], ["--frozen", "--lib"]);
     assert_eq!(recipe.artifact, "debug/libmy_unit.rlib");

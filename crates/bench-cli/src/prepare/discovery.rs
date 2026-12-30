@@ -144,13 +144,27 @@ fn candidates(project: &Path, supplied: Option<PathBuf>, channel: Option<&str>) 
 type Decisions<T> = std::result::Result<T, Vec<Decision>>;
 
 pub fn propose(inventory: &Inventory, choices: Choices) -> Decisions<Review> {
+    propose_with(inventory, choices, &|tools| tools)
+}
+
+/// `place` lets a test supply its own files for the tools below `/usr`.
+pub(super) fn propose_with(
+    inventory: &Inventory,
+    choices: Choices,
+    place: &dyn Fn(Installation) -> Installation,
+) -> Decisions<Review> {
     let snapshot = inventory
         .recapture()
         .map_err(|p| vec![ask(p.0, &inventory.id, "verified source", p.1)])?;
-    select(snapshot, &inventory.root, choices)
+    select(snapshot, &inventory.root, choices, place)
 }
 
-fn select(snapshot: Snapshot, project: &Path, choices: Choices) -> Decisions<Review> {
+fn select(
+    snapshot: Snapshot,
+    project: &Path,
+    choices: Choices,
+    place: &dyn Fn(Installation) -> Installation,
+) -> Decisions<Review> {
     let Snapshot {
         tree,
         manifest,
@@ -297,7 +311,8 @@ fn select(snapshot: Snapshot, project: &Path, choices: Choices) -> Decisions<Rev
         (recipe, tools, Some(service))
     };
     recipe.root = root;
-    let mut proposal = Proposal::configured(&manifest, tree, &locks, recipe, installation, service)
+    let tools = place(installation);
+    let mut proposal = Proposal::configured(&manifest, tree, &locks, recipe, tools, service)
         .and_then(|p| p.with_limits(limits))
         .map_err(failed)?;
     proposal.needs_packages = !packages.is_empty();

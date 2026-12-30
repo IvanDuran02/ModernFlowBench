@@ -6,17 +6,22 @@ use crate::{
 use modernflowbench_core::suite::{Tree, prepared::LIMITS};
 use std::{cell::Cell, env, fs};
 
-struct Case {
-    state: PathBuf,
-    root: PathBuf,
+pub(in crate::workflow) struct Case {
+    pub state: PathBuf,
+    pub root: PathBuf,
     selection: Selection,
-    dir: Scratch,
+    pub dir: Scratch,
 }
 
 impl Case {
     fn review(&self, selection: &Selection, ask: Option<Ask>) -> Result<Allowed<Plan>, Stop> {
         let place = discovery::without_sandbox(&self.dir.0);
         review_with(&self.state, selection, ask, &place)
+    }
+    /// Prepare the same source with the tools of now.
+    pub(in crate::workflow) fn build(&self) -> String {
+        let allowed = self.review(&self.selection, Some(&mut |_| true)).unwrap();
+        build_with(&self.state, allowed, pretend).unwrap()
     }
 }
 
@@ -41,7 +46,18 @@ fn discovered(tree: &Tree) -> Case {
     }
 }
 
-fn stored(state: &Path) -> Vec<String> {
+/// A library that was prepared with stand-ins for all tools. The toolchain is
+/// the folder `rust` next to the source.
+pub(in crate::workflow) fn prepared(tree: &Tree) -> (Case, String) {
+    let mut case = discovered(tree);
+    let tools = case.root.with_file_name("rust");
+    discovery::toolchain(&tools);
+    case.selection.toolchain = Some(tools);
+    let id = case.build();
+    (case, id)
+}
+
+pub(in crate::workflow) fn stored(state: &Path) -> Vec<String> {
     let names = fs::read_dir(state).unwrap();
     names
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())

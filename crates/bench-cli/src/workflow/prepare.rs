@@ -374,4 +374,4 @@ fn screen(root: &Path, review: &Review) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

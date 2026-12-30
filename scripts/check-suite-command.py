@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Give the suite build command good and bad cases for a synthetic library.
+"""Give the suite commands good and bad input for a synthetic library.
 
 The saved environment is written here, independently of the prepare command.
-Nothing is built, so no sandbox or toolchain is needed."""
+Nothing is built, so no sandbox or toolchain is needed. Validate and freeze
+only refuse here. check-prepare-command.py --lab runs the whole sequence."""
 import copy
 from hashlib import sha256
 import json
@@ -73,15 +74,31 @@ for path, value in [(("verifier", "probe"), {"rust_source": "fn main() {}"}), ((
                     (("verifier", "project_tests"), {"target": "prices", "names": ["small"]})]:
     authored.validate(changed(*path, value=value))
 
-schema = load(commands / "suite-build-result.schema.json")
-Validator.check_schema(schema)
-validator = Validator(schema)
-result = load(commands / "suite-build-result.example.json")
-validator.validate(result)
-for change in [dict(schema_version="1.0"), dict(command="prepare"), dict(next=[]), dict(files=["report.json"]),
-               dict(faults=[{"reason": "leak"}]), dict(refs={"candidate_ids": result["refs"]["candidate_ids"]}),
-               dict(refs={"environment_id": result["refs"]["environment_id"]}), dict(exit_code=3), dict(path="/home")]:
-    assert not validator.is_valid({**result, **change}), f"the result accepts {change}"
+validators = {}
+IDS = dict(environment_id="environment_" + "b" * 32, validation_ids=["validation1_" + "d" * 32])
+ROW = dict(candidate_id="candidate1_" + "c" * 32, reason="unstable")
+for step, changes in dict(
+    build=[dict(next=[]), dict(faults=[{"reason": "leak"}]), dict(refs={"candidate_ids": ["candidate1_" + "c" * 32]}),
+           dict(refs={"environment_id": IDS["environment_id"]}), dict(exit_code=3)],
+    validate=[dict(next=[]), dict(cases=[]), dict(cases=[ROW]), dict(refs={}), dict(refs=dict(IDS, suite_id="suite_1")),
+              dict(rejected=[dict(ROW, task="price_cap")]), dict(rejected=[dict(ROW, reason="Not good")])],
+    freeze=[dict(next=["freeze_suite"]), dict(refs=IDS), dict(exit_code=3), dict(rejected=[dict(ROW, detail="secret")])],
+).items():
+    schema = load(commands / f"suite-{step}-result.schema.json")
+    Validator.check_schema(schema)
+    validators[step] = Validator(schema)
+    result = load(commands / f"suite-{step}-result.example.json")
+    validators[step].validate(result)
+    common = [dict(schema_version="1.0"), dict(command="prepare"), dict(files=["report.json"]), dict(path="/home")]
+    for change in common + changes:
+        assert not validators[step].is_valid({**result, **change}), f"the result of {step} accepts {change}"
+    for name in ["refs", "next", "message"] + ([] if step == "build" else ["cases", "rejected"]):
+        assert not validators[step].is_valid({k: v for k, v in result.items() if k != name}), f"{step} without {name}"
+refusal = dict(load(commands / "suite-validate-result.example.json"), exit_code=3, reason="incomplete", refs={}, next=[])
+del refusal["cases"]
+validators["validate"].validate(refusal)
+for change in [dict(reason="config"), dict(reason="ok"), dict(refs=IDS), dict(next=["freeze_suite"])]:
+    assert not validators["validate"].is_valid({**refusal, **change}), f"a refusal accepts {change}"
 
 if len(sys.argv) > 1:
     bench = Path(sys.argv[1]).resolve()
@@ -111,7 +128,7 @@ with tempfile.TemporaryDirectory() as folder:
         path.write_bytes(compact(dict(record=record, digest=digest(record))))
         path.chmod(0o600)
 
-    def prepare(number, target="--lib", **change):
+    def prepare(number, target="--lib", toolchain=None, **change):
         """What bench prepare saves for this library, without building it."""
         inventory = discover()
         manifest = (home / inventory / "manifest.json").read_bytes()
@@ -132,7 +149,7 @@ with tempfile.TemporaryDirectory() as folder:
         prepared.update(change)
         name = "environment_" + format(number, "032x")
         store(name, dict(format="environment-stage-1", id=name, inventory_id=inventory, prepared_digest=digest(prepared),
-                         prepared=prepared, service=service, toolchain=None, artifact_digest="a" * 64))
+                         prepared=prepared, service=service, toolchain=toolchain, artifact_digest="a" * 64))
         return name
 
     def snapshot():
@@ -143,22 +160,22 @@ with tempfile.TemporaryDirectory() as folder:
         for private in [folder, "src/lib.rs", "tenth unit", "mfb-canary-", "free_tenth"]:
             assert private.encode() not in output, f"{private} is in a log"
 
-    def log(*args):
-        out = subprocess.run([bench, "--ci", "suite", "build", *args], env=env, cwd=tmp, stdin=subprocess.DEVNULL,
+    def log(*args, options=("--ci",)):
+        out = subprocess.run([bench, *options, "suite", "build", *args], env=env, cwd=tmp, stdin=subprocess.DEVNULL,
                              capture_output=True, timeout=30)
         public(out.stdout + out.stderr)
         return out
 
-    def call(*args, code=2, reason):
+    def call(*args, code=2, reason, step="build"):
         before = snapshot()
         try:
-            out = subprocess.run([bench, "--ci", "--format", "json", "suite", "build", *args], env=env, cwd=tmp,
+            out = subprocess.run([bench, "--ci", "--format", "json", "suite", step, *args], env=env, cwd=tmp,
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
         except subprocess.TimeoutExpired:
             raise AssertionError(f"still waiting: {args}") from None
         assert out.returncode == code, (out.returncode, out.stdout, out.stderr)
         data = json.loads(out.stdout)
-        validator.validate(data)
+        validators[step].validate(data)
         assert (data["exit_code"], data["reason"]) == (code, reason), data
         public(out.stdout + out.stderr)
         if code:
@@ -174,18 +191,19 @@ with tempfile.TemporaryDirectory() as folder:
         expected = [f"  Case {n}: {why}" if n else f"  The file: {why}" for n, why in faults[:20]]
         assert out.returncode == 2 and out.stderr.decode().splitlines()[1:len(expected) + 1] == expected, out
 
-    def person(*args, options=()):
-        """What the author sees in a terminal of their own."""
+    def person(*args, options=(), piped=False, step="build"):
+        """What the author sees in a terminal of their own, and what goes to a pipe."""
         master, slave = pty.openpty()
         try:
-            child = subprocess.Popen([bench, *options, "suite", "build", *args], env=env, cwd=tmp, stdin=slave,
-                                     stdout=subprocess.PIPE, stderr=slave)
+            child = subprocess.Popen([bench, *options, "suite", step, *args], env=env, cwd=tmp, stdin=slave,
+                                     stdout=subprocess.PIPE if piped else slave, stderr=slave)
             screen, limit = b"", time.monotonic() + 60
             while time.monotonic() < limit:
                 if select.select([master], [], [], 0.05)[0]:
                     screen += os.read(master, 65536)
                 elif child.poll() is not None:
-                    return child.returncode, screen.decode().replace("\r\n", "\n"), child.stdout.read().decode()
+                    out = child.stdout.read().decode() if piped else ""
+                    return child.returncode, screen.decode().replace("\r\n", "\n"), out
             raise AssertionError("still running")
         finally:
             os.close(master)
@@ -211,13 +229,19 @@ with tempfile.TemporaryDirectory() as folder:
     record = dict(format="cases-stage-1", id=f"cases_{name}", environment_id=environment, cases=example)
     assert saved == dict(record=record, digest=digest(record)), "the saved file is another one"
     assert (home / f"stage_cases_{name}.json").stat().st_mode & 0o777 == 0o600, "the answers are private"
-    code, screen, out = person(*use)
-    assert code == 0 and not screen, screen
-    assert re.search(r"^Candidate   candidate2_[0-9a-f]{32}   price_cap$", out, re.M), out
-    assert "nothing shows yet that they work" in out and ids[0] not in out, "each import is a new set"
+    code, screen, _ = person(*use)
+    assert code == 0 and re.search(r"^Candidate   candidate2_[0-9a-f]{32}   price_cap$", screen, re.M), screen
+    assert "nothing shows yet that they work" in screen and ids[0] not in screen, "each import is a new set"
+    printed = re.findall(r"^Candidate   (\S+)", screen, re.M)
+    command = "bench suite validate" + "".join(f" --candidate {name}" for name in printed)
+    assert screen.splitlines()[-1] == f"Next        {command}", screen
 
-    out = log(*use)
-    assert out.returncode == 0 and re.search(rb"^Candidate   candidate1_[0-9a-f]{32}$", out.stdout, re.M), out
+    # Without --ci as well, a file, a pipe or a log gets no names.
+    code, screen, out = person(*use, piped=True)
+    assert (code, screen) == (0, ""), screen
+    for text in [out, person(*use, options=["--ci"])[1], *(log(*use, options=options).stdout.decode() for options in [["--ci"], []])]:
+        assert re.search(r"^Candidate   candidate1_[0-9a-f]{32}$", text, re.M), text
+        public(text.encode())
 
     # Every case has its fault, and only the author sees what the file says.
     bad = changed(*CASE, "prompt", value="")
@@ -270,6 +294,18 @@ with tempfile.TemporaryDirectory() as folder:
     first = example["cases"][0]["canary"]
     escaped = json.dumps(bad).replace(first, first.replace("-", "\\u002d"))
     refused(None, (0, "probe"), (1, "canary"), (2, "format"), text=escaped)
+    # A case that nobody can read says nothing about the number of cases.
+    bad = changed("cases", value=[dict(example["cases"][0], prompt=1)])
+    refused(bad, (1, "format"))
+    out = log(*use, options=[])
+    assert out.returncode == 2 and b"  Case 1: format" in out.stderr, "nobody watches, even without --ci"
+    # Every copy is named at once, next to other faults.
+    names = [f"mfb-canary-{n:032x}" for n in range(5)]
+    first, second = example["cases"]
+    bad = changed("cases", value=[dict(first, canary=names[0]), dict(second, canary=names[1]),
+                                  dict(first, canary=names[2]), dict(second, canary=names[3], task_id="other", prompt=""),
+                                  dict(second, canary=names[4])])
+    refused(bad, (3, "duplicate"), (4, "prompt"), (5, "duplicate"))
     many = changed("cases", value=[dict(example["cases"][0], prompt="")] * 25)
     refused(many, *((n, "prompt") for n in range(1, 26)))
     screen = person(*use)[1]
@@ -316,6 +352,35 @@ with tempfile.TemporaryDirectory() as folder:
         assert text in data["message"], data
         if number > 3:
             assert "faults" not in data and "The file" not in person(*other)[1], "the cases are not at fault"
+
+    # Validate and freeze. They never run anything here, because no tool is the prepared one.
+    def flags(kind, *names):
+        return [part for name in names for part in (f"--{kind}", name)]
+
+    absent = "f" * 32
+    for step, kind in [("validate", "candidate"), ("freeze", "validation")]:
+        one, two = (f"{kind}{n}_{absent}" for n in [1, 2])
+        for wrong in [[], [f"--{kind}"], flags(kind, one, one), flags(kind, one) + ["--yes", "y"], flags("suite", one),
+                      *(flags(kind, name) for name in [f"{kind}_{absent}", f"{kind}0_{absent}", f"{kind}01_{absent}",
+                                                       f"{kind}+1_{absent}", f"{kind}1_{absent[1:]}", f"../{one}"])]:
+            assert call(*wrong, step=step, reason="usage")["refs"] == {}, "use of an invalid argument"
+        message = call(*flags(kind, one, two), step=step, reason="invalid_artifact")["message"]
+        assert ("bench suite build" if step == "validate" else "bench suite validate") in message, message
+    other = ["--environment", prepare(8, toolchain=list(b"/nowhere")), *use[2:]]
+    ids, more = (call(*other, code=0, reason="ok")["refs"]["candidate_ids"] for _ in range(2))
+    message = call(*flags("candidate", ids[0], more[1]), step="validate", reason="config")["message"]
+    assert "several runs of bench suite build" in message, message
+    unknown = ids[0].replace("candidate1", "candidate3")
+    call(*flags("candidate", ids[0], unknown), step="validate", reason="invalid_artifact")
+    assert "no longer the one" in call(*flags("candidate", *ids), step="validate", reason="missing_dependency")["message"]
+    code, screen, _ = person(*flags("candidate", *ids), step="validate")
+    assert code == 2 and "Changed     lib\n" in screen and "[y/N]" not in screen, screen
+    assert "Changed" not in person(*flags("candidate", *ids), step="validate", options=["--ci"])[1], "nobody to answer"
+    assert not list(home.glob("grant_*")) and not list(home.glob("*validation_*")), "nothing was allowed or tried"
+    library.write_text(library.read_text() + "// later\n")
+    message = call(*flags("candidate", *ids), step="validate", reason="config")["message"]
+    assert "changed after discovery" in message, message
+
     project.rename(tmp / "moved")
     assert "Move it back" in call(*use, reason="config")["message"], "name the folder"
-print("The suite build command names the fault of every case, keeps answers private and runs nothing.")
+print("The suite commands name the fault of every case, keep answers private and run nothing without a yes.")

@@ -3,7 +3,8 @@
 
 The question needs an installed Bubblewrap, although nothing starts it before
 a yes. Without it only the refusals run. With --lab this also answers yes and
-builds twice in the sandbox. That needs a systemd user session as well."""
+builds twice in the sandbox, up to a frozen suite for a Rust library. That
+needs a systemd user session as well."""
 import fcntl
 import json
 import os
@@ -44,6 +45,7 @@ else:
     subprocess.run(["cargo", "build", "--offline", "--locked", "--bin", "bench"], cwd=ROOT, check=True)
     bench = (ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "debug/bench").resolve()
 QUESTION = b"Build this source with these tools? [y/N] "
+CHECK = b"Run these example edits and checks? [y/N] "
 asks = os.access("/usr/bin/bwrap", os.X_OK)
 assert asks or not lab, "the lab needs Bubblewrap"
 
@@ -79,7 +81,7 @@ def own_terminal():
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
-def person(*args, keys, early=b"", during=lambda: None, flags=(), extra={}, when=QUESTION):
+def person(*args, keys, early=b"", during=lambda: None, flags=(), extra={}, when=QUESTION, step=("prepare",)):
     """Type in a real terminal, but only after this text is visible."""
     master, slave = pty.openpty()
     try:
@@ -87,7 +89,7 @@ def person(*args, keys, early=b"", during=lambda: None, flags=(), extra={}, when
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4000, 0, 0))
         mode = termios.tcgetattr(slave)
         os.write(master, early)
-        child = subprocess.Popen([bench, *flags, "prepare", *args], env={**env, **extra}, cwd=tmp, stdin=slave,
+        child = subprocess.Popen([bench, *flags, *step, *args], env={**env, **extra}, cwd=tmp, stdin=slave,
                                  stdout=subprocess.PIPE, stderr=slave, start_new_session=True,
                                  preexec_fn=own_terminal)
         screen, typed, limit = b"", False, time.monotonic() + (90 if lab else 20)
@@ -104,7 +106,7 @@ def person(*args, keys, early=b"", during=lambda: None, flags=(), extra={}, when
                 os.write(master, keys)
         assert child.poll() is not None, "still running"
         assert termios.tcgetattr(slave) == mode, "the terminal is not as it was"
-        return child.returncode, screen.replace(b"\r\n", b"\n"), child.stdout.read(), QUESTION in screen
+        return child.returncode, screen.replace(b"\r\n", b"\n"), child.stdout.read(), b" [y/N] " in screen
     finally:
         os.close(master)
         os.close(slave)
@@ -301,7 +303,64 @@ fn main() {
             assert printed[:4] == ["Next", "bench", "suite", "build"] and printed[-1] == "FILE", printed
             saved = subprocess.run([bench, *printed[2:-1], example], env=env, capture_output=True, text=True, timeout=60)
             assert saved.returncode == 0 and saved.stdout.count("Candidate ") == 2, saved
-        print("Two offline builds each of an API and a Rust library, one question for each source.")
+
+        # Every printed command leads to the next one, up to a frozen suite.
+        (rust / "build.rs").unlink()
+        library = rust / "src/lib.rs"
+        library.write_text("pub fn cost(n: usize) -> usize {\n    n * 7\n}\n")
+        cases = json.loads(example.read_text())
+        # Its alternative edit misses one check, so the real verifier has to refuse it.
+        wrong = dict(cases["cases"][1], task_id="wrong_cap", canary="mfb-canary-" + "1" * 32)
+        wrong["partial"], wrong["alternative"] = wrong["alternative"], wrong["partial"]
+        cases["cases"].append(wrong)
+        file = tmp / "cases.json"
+        file.write_text(json.dumps(cases))
+
+        def follow(out):
+            printed = out.decode().splitlines()[-1].split()
+            assert printed[:2] == ["Next", "bench"], printed
+            return printed[2:]
+
+        def suite(command, code=0, reason="ok"):
+            """The same command with JSON, where nobody can answer."""
+            out = subprocess.run([bench, "--ci", "--format", "json", *command], env=env, cwd=tmp,
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+            assert out.returncode == code, out
+            data = json.loads(out.stdout)
+            Validator(json.loads((commands / f"suite-{command[1]}-result.schema.json").read_text())).validate(data)
+            assert data["reason"] == reason and b"_cap" not in out.stdout + out.stderr, "keep names out of logs"
+            return data
+
+        code, screen, out, _ = person("--inventory", discover(rust), "--toolchain", toolchain, keys=b"y\n")
+        assert code == 0, screen
+        code, screen, out, asked = person(keys=b"", step=[*follow(out)[:-1], str(file)])
+        assert code == 0 and not asked, screen
+        check = follow(out)
+        assert check[:2] == ["suite", "validate"] and len(check) == 8, check
+        suite(check, 2, "approval_required")
+        code, screen, out, asked = person(keys=b"y\n", step=check, when=CHECK)
+        assert asked and code == 0, screen
+        for part in [b"Cases      free_tenth\n           price_cap\n           wrong_cap\n", b"At most    56 builds in ",
+                     b"Checks     the function cost, with up to 4 questions per build\n"]:
+            assert part in screen, screen
+        for part in [b"Cases       2 of 3 can be used\n", b"alternative_rejected\n", b"\nNot shown   "]:
+            assert part in out and b"_cap" not in out, out
+        freeze = follow(out)
+        assert freeze[:2] == ["suite", "freeze"] and len(freeze) == 6, freeze
+        data = suite(check)
+        assert [case["regression"] for case in data["cases"]] == ["external"] * 2, data
+        assert [row["reason"] for row in data["rejected"]] == ["alternative_rejected"], data
+        assert not list((home / "work/copies").iterdir()), "no build copy stays"
+        original = library.read_bytes()
+        library.write_bytes(original + b"// later\n")
+        assert "changed after discovery" in suite(freeze, 2, "config")["message"]
+        library.write_bytes(original)
+        part = suite(freeze[:4], 2, "config")
+        assert part["refs"] == {"validation_ids": freeze[3::2]}, "name the whole selection"
+        frozen = suite(freeze)
+        assert frozen == suite(freeze), "the same suite again"
+        assert (home / f"stage_{frozen['refs']['suite_id']}.json").is_file(), frozen
+        print("Two offline builds each of an API and a Rust library, and a frozen suite from its cases.")
 print("The prepare command asks once, stores nothing without a yes and keeps paths private.")
 if not asks:
     print("Only the refusals ran, because Bubblewrap is not installed.")

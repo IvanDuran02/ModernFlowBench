@@ -272,9 +272,15 @@ fn opencode_answers_although_a_process_stays_connected() {
         .replace("python3", "setsid python3")
         .replace("for line", "time.sleep(1)\nfor line")
         .replace("sleep(2)' &", "sleep(50)' >/dev/null 2>&1 &");
+    // The relay's own second would be hard to tell from a busy computer.
+    let patient = |relay: &str| {
+        let long = relay.replace("\ngrace = 1 ", "\ngrace = 30 ");
+        assert_ne!(long, relay);
+        long
+    };
     let mut replied = Instant::now();
     let plan = plan("deepseek-v4-flash", 60);
-    let (trial, seen) = run(&plan, &NEVER, &mut |n| {
+    let (trial, seen) = run_with(&plan, &patient, &NEVER, &mut |n| {
         if n == 0 {
             return shell(&hold);
         }
@@ -284,8 +290,8 @@ fn opencode_answers_although_a_process_stays_connected() {
     });
     let after = replied.elapsed();
     let report = trial.report();
-    // The relay's own second would already be too long.
-    assert!(after < Duration::from_secs(1), "{after:?}");
+    eprintln!("ended {after:?} after the last reply");
+    assert!(after < Duration::from_secs(20), "{after:?}");
     assert_eq!(report.end, End::Collected, "{report:?}");
     assert_eq!(report.answer.as_deref(), Some("done"));
     assert_eq!(seen.len(), 2);

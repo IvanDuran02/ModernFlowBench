@@ -97,12 +97,22 @@ fn choices(list: &[Decision]) -> String {
             "toolchain" => ". Add --toolchain DIR",
             _ => "",
         };
-        let fix = item.fix.trim_end_matches('.');
-        lines.push(format!("  {fix}{option}"));
         let found: Vec<_> = match &item.found {
             Value::Array(items) => items.iter().collect(),
             other => vec![other],
         };
+        // The command has no option for the SQL inputs of a service.
+        let fix = match item.reason.as_str() {
+            "migration" | "seed" if !found.is_empty() => {
+                "Keep only one of these in the project and run bench discover again"
+            }
+            "migration" => {
+                "Add db/migrate.sql or a folder db/migrations and run bench discover again"
+            }
+            "seed" => "Add db/seed.sql and run bench discover again",
+            _ => item.fix.trim_end_matches('.'),
+        };
+        lines.push(format!("  {fix}{option}"));
         for value in found.iter().take(20) {
             let text = value.as_str().map_or_else(|| value.to_string(), shown);
             lines.push(format!("    found   {text}"));
@@ -158,6 +168,11 @@ fn failed(error: &Error) -> Problem {
             SETTINGS,
             "The project does not build offline. Try its build command with networking turned off, fix the project and run bench discover again.",
         ),
+        Error::Limit("tasks") => (
+            2,
+            SETTINGS,
+            "The build started more processes and threads than allowed. No option changes this limit. Let its build scripts use fewer and run bench discover again.",
+        ),
         Error::Limit(_) => (
             2,
             SETTINGS,
@@ -197,7 +212,7 @@ fn failed(error: &Error) -> Problem {
     (code, reason, message)
 }
 
-fn problem(stop: &Stop, result: &mut Value) -> Problem {
+fn problem(stop: &Stop, attended: bool, result: &mut Value) -> Problem {
     match stop {
         Stop::Stage(error) => stage(error),
         Stop::Open(list) => {
@@ -208,12 +223,22 @@ fn problem(stop: &Stop, result: &mut Value) -> Problem {
                 [only] if only.reason == "missing_dependency" => (
                     2,
                     "missing_dependency",
-                    "A tool for reading the project is missing. Run bench doctor for it.",
+                    "A tool that reads or builds the project is missing, such as Bubblewrap (bwrap). bench doctor lists what this computer has.",
                 ),
                 [only] if only.reason == "inventory_changed" => (
                     2,
                     SETTINGS,
                     "The project changed after discovery. Restore it or run bench discover again. Nothing was built.",
+                ),
+                [only] if only.reason == "scope_denied" => (
+                    2,
+                    SETTINGS,
+                    "Cannot read the project in the folder where bench discover found it. Move it back or run bench discover for the new folder. Nothing was built.",
+                ),
+                _ if attended => (
+                    2,
+                    SETTINGS,
+                    "The points above are open. Change the command or the project as described.",
                 ),
                 _ => (
                     2,
@@ -269,7 +294,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
         if !matches!(stop, Stop::Stage(_)) {
             result["refs"]["inventory_id"] = json!(selection.inventory);
         }
-        let problem = problem(&stop, result);
+        let problem = problem(&stop, *attended, result);
         result["next"] = match problem.1 {
             "approval_required" => json!(["authorize"]),
             "missing_dependency" => json!(["review_dependencies"]),

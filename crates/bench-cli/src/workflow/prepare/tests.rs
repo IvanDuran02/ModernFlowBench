@@ -10,7 +10,14 @@ struct Case {
     state: PathBuf,
     root: PathBuf,
     selection: Selection,
-    _dir: Scratch,
+    dir: Scratch,
+}
+
+impl Case {
+    fn review(&self, selection: &Selection, ask: Option<Ask>) -> Result<Allowed<Plan>, Stop> {
+        let place = discovery::without_sandbox(&self.dir.0);
+        review_with(&self.state, selection, ask, &place)
+    }
 }
 
 /// A discovered synthetic project in a process with private state of its own.
@@ -30,7 +37,7 @@ fn discovered(tree: &Tree) -> Case {
             toolchain: None,
             limits: LIMITS,
         },
-        _dir: dir,
+        dir,
     }
 }
 
@@ -45,7 +52,7 @@ fn stored(state: &Path) -> Vec<String> {
 /// Both builds return the same bytes without a sandbox.
 fn pretend(proposal: Proposal, digest: &str, store: &Store) -> Result<Prepared, Stop> {
     let built = proposal.build_with(digest, store, capacity(), |_, source, _, _| {
-        assert!(source.join("api/app.py").is_file());
+        assert!(source.join("api/app.py").is_file() || source.join("src/lib.rs").is_file());
         Ok("e".repeat(64).try_into().unwrap())
     });
     built.map_err(Stop::Build)
@@ -63,9 +70,9 @@ fn a_yes_prepares_exactly_what_the_screen_showed() {
         selection,
         ..
     } = &case;
-    let refused = review(state, selection, None).err();
+    let refused = case.review(selection, None).err();
     assert!(matches!(refused, Some(Stop::Unattended)));
-    let refused = review(state, selection, Some(&mut |_| false)).err();
+    let refused = case.review(selection, Some(&mut |_| false)).err();
     assert!(matches!(refused, Some(Stop::Declined)));
     assert!(stored(state).is_empty());
 
@@ -74,7 +81,7 @@ fn a_yes_prepares_exactly_what_the_screen_showed() {
         seen = screen.to_owned();
         true
     };
-    let allowed = review(state, selection, Some(&mut yes)).unwrap();
+    let allowed = case.review(selection, Some(&mut yes)).unwrap();
     for part in [
         &format!("{} from the working tree", root.display()),
         "Runs       /usr/bin/python3 -I -S -B -c",
@@ -96,12 +103,12 @@ fn a_yes_prepares_exactly_what_the_screen_showed() {
     assert_eq!(saved.toolchain, None);
 
     // The same build needs no second answer. Another limit is another build.
-    let again = review(state, selection, None).unwrap();
+    let again = case.review(selection, None).unwrap();
     assert_eq!(**again.digest(), saved.prepared.digest());
     assert!(build_with(state, again, pretend).unwrap() != id);
     let mut slower = selection.clone();
     slower.limits.timeout_seconds += 1;
-    let refused = review(state, &slower, None).err();
+    let refused = case.review(&slower, None).err();
     assert!(matches!(refused, Some(Stop::Unattended)));
 }
 
@@ -117,13 +124,13 @@ fn a_change_while_the_build_question_is_open_allows_nothing() {
         fs::write(&file, "RATE = 8\n").unwrap();
         true
     };
-    let Some(Stop::Open(list)) = review(state, &case.selection, Some(&mut change)).err() else {
+    let Some(Stop::Open(list)) = case.review(&case.selection, Some(&mut change)).err() else {
         panic!("the source changed");
     };
     assert_eq!(list[0].reason, "inventory_changed");
     assert!(stored(state).is_empty());
     fs::write(&file, original).unwrap();
-    assert!(review(state, &case.selection, Some(&mut |_| true)).is_ok());
+    assert!(case.review(&case.selection, Some(&mut |_| true)).is_ok());
 }
 
 #[test]
@@ -146,7 +153,7 @@ fn a_tool_that_changes_while_the_question_is_open_is_not_approved() {
         fs::write(cargo, [&text, "\n# newer\n".as_bytes()].concat()).unwrap();
         true
     };
-    let refused = review(&case.state, &case.selection, Some(&mut change)).err();
+    let refused = case.review(&case.selection, Some(&mut change)).err();
     assert!(matches!(refused, Some(Stop::Changed)), "{refused:?}");
     assert_eq!(asked.get(), 1);
     assert!(stored(&case.state).is_empty());
@@ -175,8 +182,8 @@ fn a_stored_yes_ends_with_every_input_that_changes_the_build() {
     case.selection.entry = Some("one/Cargo.toml".into());
     case.selection.target = Some("lib:units".into());
     case.selection.toolchain = Some(tools.clone());
-    assert!(review(&state, &case.selection, Some(&mut |_| true)).is_ok());
-    let allowed = |selection: &Selection| match review(&state, selection, None) {
+    assert!(case.review(&case.selection, Some(&mut |_| true)).is_ok());
+    let allowed = |selection: &Selection| match case.review(selection, None) {
         Ok(_) => true,
         Err(Stop::Unattended) => false,
         Err(other) => panic!("{other:?}"),
@@ -210,7 +217,7 @@ fn a_stored_yes_ends_with_every_input_that_changes_the_build() {
     // Any file of the project counts, even one of the crate that is not built.
     let readme = case.root.join("two/README.md");
     fs::write(readme, "Apply eight points per unit.").unwrap();
-    let list = match review(&state, &case.selection, None).err() {
+    let list = match case.review(&case.selection, None).err() {
         Some(Stop::Open(list)) => list,
         other => panic!("{other:?}"),
     };
@@ -223,6 +230,129 @@ fn a_stored_yes_ends_with_every_input_that_changes_the_build() {
     assert!(stored(&state).iter().all(|name| name.starts_with("grant_")));
 }
 
+/// The lab builds only a Python API, so this follows a Rust project.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_rust_project_keeps_its_toolchain_and_shows_what_is_not_listed() {
+    if !Path::new("/usr/bin/gcc").exists() || !discovery::isolated(false) {
+        return;
+    }
+    let mut files = project().files().clone();
+    for n in 10..23 {
+        let script = modernflowbench_core::suite::File::new(false, b"fn main() {}");
+        files.insert(format!("tools/{n}/build.rs"), script);
+    }
+    for left_out in ["target/debug/old", "node_modules/old"] {
+        files.insert(left_out.into(), files["README.md"].clone());
+    }
+    let mut case = discovered(&Tree::new(files).unwrap());
+    let tools = case.root.with_file_name("rust");
+    discovery::toolchain(&tools);
+    case.selection.toolchain = Some(tools.clone());
+    let mut seen = String::new();
+    let mut yes = |screen: &str| {
+        seen = screen.to_owned();
+        true
+    };
+    let allowed = case.review(&case.selection, Some(&mut yes)).unwrap();
+    for part in [
+        "Left out   2 files or folders",
+        "Also uses  build.rs\n           tools/10/build.rs",
+        "           tools/20/build.rs\n           and 2 more\nTools",
+    ] {
+        assert!(seen.contains(part), "{part}\n{seen}");
+    }
+    let id = build_with(&case.state, allowed, pretend).unwrap();
+    let saved = stages::environment(&case.state, &id).unwrap();
+    assert_eq!(saved.toolchain, Some(tools.clone()));
+
+    // Packages from a registry would need an approval of their own.
+    let lock = format!(
+        "version = 4\n[[package]]\nname = \"dep\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{}\"\n",
+        "a".repeat(64)
+    );
+    let files = [
+        ("Cargo.toml", None),
+        ("src/lib.rs", None),
+        ("Cargo.lock", Some(lock)),
+    ];
+    let files = files.map(|(name, text)| {
+        let file = text.map_or_else(
+            || project().files()[name].clone(),
+            |text| modernflowbench_core::suite::File::new(false, text.as_bytes()),
+        );
+        (name.to_owned(), file)
+    });
+    let mut case = discovered(&Tree::new(files.into()).unwrap());
+    case.selection.toolchain = Some(tools);
+    let never = &mut |_: &str| panic!("asked for a build that cannot run");
+    let refused = case.review(&case.selection, Some(never)).err();
+    assert!(matches!(refused, Some(Stop::Packages(1))), "{refused:?}");
+}
+
+/// Such as Bubblewrap on a new computer. The person learns its name.
+#[test]
+fn a_missing_tool_is_named_before_any_question() {
+    if !discovery::isolated(false) {
+        return;
+    }
+    let case = discovered(&http::project());
+    let absent = |tools: Installation| {
+        let tools = discovery::without_sandbox(&case.dir.0)(tools);
+        fs::remove_file(case.dir.0.join("program")).unwrap();
+        tools
+    };
+    let never = &mut |_: &str| panic!("asked for a build that cannot run");
+    let refused = review_with(&case.state, &case.selection, Some(never), &absent).err();
+    let Some(Stop::Open(list)) = refused else {
+        panic!("{refused:?}");
+    };
+    let [only] = list.as_slice() else {
+        panic!("{list:?}");
+    };
+    assert_eq!(only.reason, "missing_dependency");
+    assert_eq!(only.found, "/usr/bin/bwrap");
+}
+
+#[test]
+fn a_build_leaves_room_for_everything_else() {
+    if !discovery::isolated(false) {
+        return;
+    }
+    let case = discovered(&http::project());
+    let build = |free: supervisor::Limits| {
+        let allowed = case.review(&case.selection, Some(&mut |_| true)).unwrap();
+        build_with(&case.state, allowed, |proposal, digest, store| {
+            let sha: modernflowbench_core::suite::Sha = "e".repeat(64).try_into().unwrap();
+            let built =
+                proposal.build_with(digest, store, room(free), |_, _, _, _| Ok(sha.clone()));
+            built.map_err(Stop::Build)
+        })
+    };
+    let enough = supervisor::Limits {
+        cpu_millis: 1000,
+        ram_bytes: (512 << 20) + (1 << 30),
+        processes: 48 + 256,
+        scratch_bytes: (256 << 20) + (2 << 30),
+        files: 20_000,
+    };
+    assert!(build(enough).is_ok());
+    for less in [
+        |free: &mut supervisor::Limits| free.ram_bytes -= 1,
+        |free: &mut supervisor::Limits| free.processes -= 1,
+        |free: &mut supervisor::Limits| free.scratch_bytes -= 1,
+        |free: &mut supervisor::Limits| free.files = 10_000,
+    ] {
+        let mut free = enough;
+        less(&mut free);
+        let refused = build(free).err();
+        assert!(
+            matches!(refused, Some(Stop::Build(prepare::Error::Capacity(_)))),
+            "{refused:?}"
+        );
+    }
+}
+
 #[test]
 fn only_one_build_uses_the_work_folder_at_a_time() {
     if !discovery::isolated(false) {
@@ -230,7 +360,7 @@ fn only_one_build_uses_the_work_folder_at_a_time() {
     }
     let case = discovered(&http::project());
     let state = &case.state;
-    let allowed = || review(state, &case.selection, Some(&mut |_| true)).unwrap();
+    let allowed = || case.review(&case.selection, Some(&mut |_| true)).unwrap();
     let work = state.join(WORK);
     let store = Store::create(&work).unwrap();
     let never = |_: Proposal, _: &str, _: &Store| panic!("another build is running");

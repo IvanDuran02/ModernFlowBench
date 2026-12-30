@@ -242,6 +242,21 @@ pub(crate) fn toolchain(path: &Path) {
     program(&path.join("bin/rustc"));
 }
 
+/// Ordinary checks run no sandbox, so its programs may be missing. One file in
+/// this folder stands in for everything below `/usr`.
+pub(crate) fn without_sandbox(folder: &Path) -> impl Fn(Installation) -> Installation {
+    let system = folder.join("program");
+    program(&system);
+    move |mut tools| {
+        for (name, path) in &mut tools.0 {
+            if name.starts_with("/usr/") {
+                path.clone_from(&system);
+            }
+        }
+        tools
+    }
+}
+
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn a_complete_project_becomes_one_proposal() {
@@ -269,17 +284,7 @@ fn a_complete_project_becomes_one_proposal() {
     for name in ["fixture", "other"] {
         toolchain(&tools.join(name));
     }
-    // Ordinary checks need no sandbox, so its programs may be missing here.
-    let system = dir.0.join("program");
-    program(&system);
-    let place = |mut tools: Installation| {
-        for (name, path) in &mut tools.0 {
-            if name.starts_with("/usr/") {
-                path.clone_from(&system);
-            }
-        }
-        tools
-    };
+    let place = without_sandbox(&dir.0);
     let ask = |choices: Choices| {
         propose_with(&inventory(&root, true), choices, &place).map_err(|list| {
             list.into_iter()

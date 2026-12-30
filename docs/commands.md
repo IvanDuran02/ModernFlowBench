@@ -152,8 +152,8 @@ so. JSON output follows the
 ([example](../crates/bench-cli/src/commands/prepare-result.example.json)).
 `open` lists the reasons of open choices. `discover` keeps its 1.0 result.
 [`check-prepare-command.py`](../scripts/check-prepare-command.py) types the
-answers in a real terminal. With `--lab` it also says yes and builds a
-synthetic API.
+answers in a real terminal. Without Bubblewrap it checks only the refusals.
+With `--lab` it also says yes and builds a synthetic API and a Rust library.
 
 ## Permissions
 

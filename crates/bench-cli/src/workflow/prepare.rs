@@ -4,8 +4,8 @@ use crate::{
     permission::{self, Allowed, Ask, Operation, Refused, Subject},
     preflight,
     prepare::{
-        self, Limits, Prepared, Proposal,
-        discovery::{Choices, Decision, Review, propose},
+        self, Installation, Limits, Prepared, Proposal,
+        discovery::{Choices, Decision, Review, propose_with},
     },
     stages::{self, Environment},
     suite::{self, Store},
@@ -91,11 +91,24 @@ pub fn review(
     selection: &Selection,
     ask: Option<Ask>,
 ) -> Result<Allowed<Plan>, Stop> {
-    let derive = || subject(state, selection);
+    review_with(state, selection, ask, &|tools| tools)
+}
+
+fn review_with(
+    state: &Path,
+    selection: &Selection,
+    ask: Option<Ask>,
+    place: &dyn Fn(Installation) -> Installation,
+) -> Result<Allowed<Plan>, Stop> {
+    let derive = || subject(state, selection, place);
     Ok(permission::obtain(state, Operation::Build, ask, derive)?)
 }
 
-fn subject(state: &Path, selection: &Selection) -> Result<Subject<Plan>, Stop> {
+fn subject(
+    state: &Path,
+    selection: &Selection,
+    place: &dyn Fn(Installation) -> Installation,
+) -> Result<Subject<Plan>, Stop> {
     let source = stages::inventory(state, &selection.inventory)?;
     let inventory = preflight::Inventory {
         root: source.root,
@@ -109,7 +122,7 @@ fn subject(state: &Path, selection: &Selection) -> Result<Subject<Plan>, Stop> {
         limits: Some(selection.limits.clone()),
         service: None,
     };
-    let review = propose(&inventory, choices).map_err(Stop::Open)?;
+    let review = propose_with(&inventory, choices, place).map_err(Stop::Open)?;
     if !review.packages.is_empty() {
         return Err(Stop::Packages(review.packages.len()));
     }
@@ -133,15 +146,21 @@ fn subject(state: &Path, selection: &Selection) -> Result<Subject<Plan>, Stop> {
 pub fn build(state: &Path, plan: Allowed<Plan>) -> Result<String, Stop> {
     build_with(state, plan, |proposal, digest, store| {
         let folder = File::open(state).map_err(|_| Stop::Work)?;
-        let capacity = Capacity {
-            available: admission::free(&folder).map_err(|_| Stop::Unmeasured)?,
-            emergency: RESERVE,
-            committed: supervisor::Limits::default(),
-            // The service checks its own limits before it starts the sandbox.
-            enforced: true,
-        };
-        proposal.build(digest, store, capacity).map_err(Stop::Build)
+        let free = admission::free(&folder).map_err(|_| Stop::Unmeasured)?;
+        proposal
+            .build(digest, store, room(free))
+            .map_err(Stop::Build)
     })
+}
+
+fn room(free: supervisor::Limits) -> Capacity {
+    Capacity {
+        available: free,
+        emergency: RESERVE,
+        committed: supervisor::Limits::default(),
+        // The service checks its own limits before it starts the sandbox.
+        enforced: true,
+    }
 }
 
 fn build_with(

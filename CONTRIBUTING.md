@@ -55,7 +55,12 @@ The type check compiles the lifecycle examples with the public library and check
 
 Run `.venv/bin/python -I scripts/check-mutations.py` to check all known mistakes locally. This offline check puts mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test or check. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once. One share with four workers peaked at about 3.8 GiB in `/var/tmp` when sampled every three seconds. Allow at least 6 GiB of free space there and more for larger builds. Set `TMPDIR` to use another disk.
 
-The [goal](https://github.com/IvanDuran02/ModernFlowBench/issues/67) is under ten minutes from push to the final check, including the wait for runners. Setup checks every target and test name. On a pull request, CI compares the tested merge with its first parent and replays new or changed entries and those whose source or test file changed. Changes to the runner, workflows, build inputs or shared fixtures, and any uncertainty about the comparison, trigger the full list.
+The [goal](https://github.com/IvanDuran02/ModernFlowBench/issues/67) is under ten minutes from push to the final check, including the wait for runners. Setup checks every target and test name. On a pull request, CI compares the tested merge with its first parent and replays new or changed entries and those whose source or test file changed. It also replays:
+
+- after a change to a test file with helpers, the entries whose tests are in the same tests module or in a folder that uses it. `TEST_USERS` in [check-mutations.py](scripts/check-mutations.py) lists these folders. Setup compares the list with every `tests::` path in the Rust sources and names what is missing.
+- after a change to any other file under `crates/`, such as a schema or an expected answer, the entries with a source or test in its folder, or in the closest folder above that has any, and those that include the file.
+
+Changes to the runner, workflows, toolchain, Cargo files or shared fixtures trigger the full list. So does a crate file with no entries in any folder above it, a missing test or an uncertain comparison.
 
 CI aims for 64 entries per job, up to twelve jobs. **Detection of known mistakes** repeats the selection, reports why, lists the previous versions of removed or changed entries and requires each selected entry exactly once, or a skipped matrix when nothing applies. To repeat one full-list job locally, append `--shard 1` through `--shard 12`.
 

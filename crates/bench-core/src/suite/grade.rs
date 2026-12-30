@@ -48,6 +48,11 @@ impl Locked {
     /// Require a decidable suite before a new dispatch. Older runs can
     /// still reopen to record the end of an outstanding lease.
     pub fn check_controls(&self) -> Result<()> {
+        // The current runner only knows the original lease and journal.
+        // Keep subscription examples and replay separate from dispatch.
+        if self.subscription().is_some() {
+            return Err(Refusal::Config("subscription runner"));
+        }
         let suite = &self.draft().suite;
         suite.check_controls(suite)
     }
@@ -299,7 +304,7 @@ impl Decision {
     fn outcome(&self) -> Value {
         let (status, pass) = match self.reason {
             "verified" => ("pass", Some(true)),
-            "uncertain" | "grader" => ("invalid", None),
+            "uncertain" | "grader" | "infra" => ("invalid", None),
             _ => ("fail", Some(false)),
         };
         json!({"status":status,"reason":self.reason,"strict_pass":pass,
@@ -415,6 +420,16 @@ fn derive(
     let mut objects = Objects::default();
     let decision = match report.end {
         End::NotStarted => return Err(Refusal::Mismatch),
+        End::Interrupted if trial.provider().is_some_and(|p| p.provider_limit.is_some()) => {
+            Decision::adjudicate("infra")
+        }
+        End::Timeout
+            if trial
+                .provider()
+                .is_some_and(|p| p.allowance_wait_ms.value().is_some_and(|&n| n > 0)) =>
+        {
+            Decision::adjudicate("infra")
+        }
         End::Timeout => Decision::adjudicate("task_timeout"),
         End::Exited | End::Protocol | End::Unusable | End::Refused => {
             Decision::adjudicate("abandoned")

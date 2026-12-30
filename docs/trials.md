@@ -22,7 +22,7 @@ Before recording the launch, the coordinator checks that the service, pool reser
 
 After the launch record the place is used even if the coordinator crashes before sending the task. A pooled worker waits up to ten seconds for a current pressure reading. The coordinator measures again if the pool was busy or a group disappeared during the reading. Cancellation, loss of consent or an emergency stops the wait. The same time check applies throughout. If time runs out now, the end is `interrupted`. When the coordinator stops the waiting sandbox before the worker starts, it records zero work time and zero paused time.
 
-Every place is used once and in order. The code checks this, and so does the database. There are no retries.
+The current runner and its database use each place once and in order. The [subscription journal](#subscription-run-journal) has a separate rule for a repeat after a provider limit.
 
 ## What a worker has
 
@@ -59,7 +59,9 @@ The phase is `failed` only if the evidence points to the worker. A worker can ca
 
 ## Time and pauses
 
-With a new plan, the coordinator records [private activity](roadmap/activity.md#private-activity-1) separately. The worker may write a report in scratch. It can influence the descriptive totals alone. A missing report, failed counter or failed sample cannot affect the edit, grade, deadline or schedule.
+With a new plan, the coordinator records [private activity](roadmap/activity.md#private-activity-1) separately. The worker may write a report in scratch. The grader never reads activity. A missing report, failed counter or failed sample leaves a gap in the evidence. That gap has no effect on the edit, grade, deadline or schedule.
+
+[Live sampling](roadmap/activity.md#sampling-files) can still affect a running worker. Opening a file can send `SIGIO` to a worker holding a Linux write lease. By default the signal ends the process. If it kills the worker before it answers, the trial can end as `interrupted` with no answer.
 
 The [duration](../plan/m0/01-data.md#outcomes-and-units) and the deadline still include gaps. Read `Trial::report().paused_ms` alongside `duration_ms`. For example, a trial lasting 1,500 ms with 1,200 ms paused still took 1,500 ms. Its answer counts if it arrived and the sandbox stopped in time. Pauses change no grade.
 
@@ -146,9 +148,9 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 
 ## Private formats
 
-**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` becomes fixed when all of M3.0 and M3.1 have merged. Until then we can add fields under this name because no user command writes these trials yet. Earlier records keep their original bytes and digests.
+**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. The private subscription setup, trial and journal below remain open to corrections until the subscription runner merges in M3.4b part 2b. Earlier records keep their original bytes and digests.
 
-The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The provenance and the identity of the agent are unknown, and tokens are unsupported.
+The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting.
 
 | Format | Field | Meaning and units |
 | --- | --- | --- |
@@ -177,6 +179,42 @@ The conventions are those of the [suite formats](suite.md#private-formats), and 
 | | `marked` | A path with a grader marker, `answer` for the answer, or `null`. |
 | `edit-1` | `files` | Per changed path the executable flag and content digest, or `null` if it was deleted. |
 | `edit-2` | `files` | As above, with at least one `link <sha256>` row. The digest names a separate object containing the exact UTF-8 target text. |
+
+### Subscription trials
+
+The core and the [independent example](../scripts/check-suite.py) exercise these records offline. The current runner cannot start a subscription plan or write the new journal.
+
+Only a `locked-plan-3` can use `run-setup-3` and `trial-3`. The setup keeps the fields above. Its worker digest must equal the pinned build, `requests` and `units` both equal the plan's call limit and `units_per_request` is 1. The trial keeps the fields of `trial-2` except `operations`, which the ordered call rows replace.
+
+A measurement has a `value` and a `reason`. Exactly one is null. A missing value uses the frozen reasons `missing`, `unsupported`, `partial`, `redacted`, `disputed` or `not_applicable`. Zero records a measured zero.
+
+| Field | Meaning and units |
+| --- | --- |
+| `window_digest` | Digest of the account allowance window at lease issue. A reset can change this between attempts. |
+| `retry_of` | Null on the original attempt. On a repeat, the original attempt's 32 hex digits. The frozen attempt adds the usual `attempt_` prefix. |
+| `gap_ms` | Milliseconds from the end of the first attempt to handoff of its repeat on Linux `CLOCK_BOOTTIME`. Use `missing` across a reboot or when the clock readings are unavailable and `not_applicable` on the first attempt. |
+| `allowance_wait_ms` | Milliseconds spent waiting for the broker's provider pause during this attempt, already inside `duration_ms`. Use `missing` for lost timing and `not_applicable` before launch. |
+| `provider_limit` | `rate` or `allowance` only if the coordinator saw that limit end the attempt. Otherwise null, including a timeout after a completed wait. |
+| `observed` | Separate measurements of `harness_build_digest`, `settings_digest`, `model_id`, `model_release` and `effort`. Never substitute the requested values. A reported model name alone leaves provenance unknown. |
+| `calls` | One row per journalled operation in order. `operation` is its unique digest. The broker supplies the `outcome` of `accepted`, `refused`, `unsent` or `uncertain`. Nothing follows an uncertain send. |
+| `calls[].model` | Model name reported for that call, measured separately from the identity of the agent. |
+| `calls[].input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`, `quota_units` | Per-call measurements. Cached input is part of input, reasoning is part of output. The cost in dollars is unsupported. |
+
+Sum each token field over accepted and uncertain calls. Refused and unsent calls contribute zero. An attempt with no calls used zero tokens. If just some values are known, the total is unknown with reason `partial`. If none are known, use the shared reason, or `missing` when the reasons differ. Keep the individual reasons on the calls.
+
+The journal has room for four sends per allowed call plus 4,096 extra rows per attempt, at most 44,096 rows. A peer can pause the broker after the coordinator writes an operation and before it sends anything. These unsent operations take rows without consuming calls or resetting the refusal count. For example, a one-call attempt can record an unsent operation, three refusals and an accepted call. Before writing another operation, check `Subscription::operation_limit()`. If the record is full, stop with `interrupted`, preserve the rows and leave `provider_limit` null. This is an infrastructure interruption with no repeat.
+
+For example, a confirmed exhausted allowance ends an attempt with `end=interrupted` and `provider_limit=allowance`. It receives `invalid/infra` and can qualify for the one planned repeat. A worker that waits 1,000 ms for the provider, resumes and then misses the deadline has `end=timeout`, `allowance_wait_ms.value=1000` and a null `provider_limit`. It also receives `invalid/infra`, without a repeat. A timeout with no provider wait remains a loss.
+
+### Subscription run journal
+
+[Version 3](../crates/bench-cli/src/trial/v3.sql) is for a new subscription run only. The schema starts with empty version 1 and 2 tables. Opening an existing journal never upgrades it. Alongside the setup digest the run keeps the locked `max_retries`. Each lease keeps its `window_digest` and optional `retry_of` attempt. Each recorded launch uses its place even if the coordinator stops before writing the first line. An operation without a `provider_call` receipt after a crash has unknown outcome. Its receipt cannot be added after the result.
+
+The result records `started` (1 exactly when a launch exists), the observed stop time `stopped_ms` in boot milliseconds when known, and the terminal `provider_limit`. These fields belong in the same commit as the frozen attempt and its activity. The `next_turn` view takes the last launched attempt with a result in journal order. After a qualifying first limit it gives the same place with the original attempt ID. After a repeat, even a second limit, it advances.
+
+Before launch, waiting for a peer’s pause takes no place. A preparation that stops there records `started=0` and leaves the repeat budget intact. After launch, a peer’s pause allows handoff to proceed. The worker waits visibly at its first model request if the pause is still in force. Losing the coordinator after launch consumes the place and cannot authorize a repeat.
+
+### Earlier formats and edits
 
 Unchanged links have no row. Deleting a link or replacing it with a regular file still uses `edit-1` unless another row records link text. Existing edits keep their original bytes. Readers without link support cannot reopen linked suites. A reader that supports both revisions checks the row kinds, target bytes and resulting tree again on replay.
 

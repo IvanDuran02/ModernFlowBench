@@ -1,4 +1,4 @@
-//! Exact paired-1 arithmetic for balanced tasks (or steps within one episode).
+//! Exact arithmetic shared by both paired reducers for balanced tasks (or steps within one episode).
 //! All tasks have the same number of repetitions, so k cancels in weighted
 //! ratios. Never subtract two already-rounded wire rates.
 
@@ -7,6 +7,31 @@ use serde::Serialize;
 
 const LIMIT: u64 = (1 << 53) - 1;
 const PPM: i128 = 1_000_000;
+
+/// The protocols differ in how they account for time before pairing.
+/// Both use the same population, weights, arithmetic and uncertainty bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reducer {
+    Paired,
+    Subscription,
+}
+
+impl Reducer {
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Paired => "paired-1",
+            Self::Subscription => "paired-subscription-1",
+        }
+    }
+
+    /// Compare already reduced cells, one observation per scheduled place.
+    pub fn compare(self, tasks: &[Task]) -> Result<Comparison, Error> {
+        match self {
+            Self::Paired | Self::Subscription => compare(tasks),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Observation {

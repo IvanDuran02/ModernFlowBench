@@ -1,7 +1,12 @@
-//! Frozen v1.0 cells. Locked synthetic runs have no retries. A new analysis
-//! changes the selected grade, never the charged attempt or its usage.
-use super::{Locked, Objects, Refusal, Result, Run, Stamp, Trial, records::fetch};
+//! Frozen v1.0 cells. A new analysis changes the selected grade, never
+//! the charged attempts or their usage.
+use super::{
+    Locked, Measure, Namespace, Objects, ProviderLimit, Refusal, Result, Run, Sha, Stamp, Trial,
+    records::fetch, strict,
+};
+use crate::score::Reducer;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 #[derive(Clone)]
 pub struct CellRecord {
@@ -14,6 +19,11 @@ pub struct CellRecord {
 #[derive(Clone)]
 struct Source {
     run: String,
+    attempt: Namespace,
+    attempt_digest: String,
+    retry_of: Option<Namespace>,
+    provider_limit: Option<ProviderLimit>,
+    window: Option<Sha>,
     grade: String,
     driver: String,
     exploratory: bool,
@@ -89,6 +99,11 @@ impl CellRecord {
         let mut cell = Self::new(stamp, record, &[trial.attempt(), digest]);
         cell.source = Some(Source {
             run: run.digest().into(),
+            attempt: trial.report().attempt.clone(),
+            attempt_digest: trial.attempt().into(),
+            retry_of: trial.provider().and_then(|p| p.retry_of.clone()),
+            provider_limit: trial.provider().and_then(|p| p.provider_limit),
+            window: trial.provider().map(|p| p.window_digest.clone()),
             grade: digest.into(),
             driver: grade["verifier_digest"]
                 .as_str()
@@ -100,32 +115,97 @@ impl CellRecord {
         });
         Ok(cell)
     }
+
+    /// Keep the grade on the repeat and charge both attempts. The gap is
+    /// separate evidence and is never part of the time spent on the task.
+    fn combined(self, stamp: &Stamp, repeat: Self) -> Result<Self> {
+        let first = self.source.ok_or(Refusal::Mismatch)?;
+        let mut last = repeat.source.ok_or(Refusal::Mismatch)?;
+        if last.retry_of.as_ref() != Some(&first.attempt)
+            || self.record["cell"] != repeat.record["cell"]
+            || self.record["outcome"]["reason"] != "infra"
+            || (first.provider_limit == Some(ProviderLimit::Allowance)
+                && first.window == last.window)
+        {
+            return Err(Refusal::Mismatch);
+        }
+        let mut record = repeat.record;
+        record["attempt_ids"] = json!([self.record["attempt_ids"][0], record["attempt_ids"][0]]);
+        for key in [
+            "input_tokens",
+            "cached_input_tokens",
+            "output_tokens",
+            "reasoning_tokens",
+            "duration_ms",
+        ] {
+            let read = |row: &Value| strict::typed::<Measure<u64>>(&row["usage"][key], "usage");
+            record["usage"][key] = Measure::sum([read(&self.record)?, read(&record)?])?;
+        }
+        // Both attempts have unsupported USD, compute and peak RSS.
+        last.paused_ms = crate::score::total([first.paused_ms, last.paused_ms])
+            .map_err(|_| Refusal::Limit("pauses"))?;
+        let parents = [
+            first.attempt_digest.as_str(),
+            &first.grade,
+            last.attempt_digest.as_str(),
+            &last.grade,
+        ];
+        let mut cell = Self::new(stamp, record, &parents);
+        cell.source = Some(last);
+        Ok(cell)
+    }
 }
 
 impl Run {
     /// Complete a confirmed launch prefix. Only the coordinator can establish
     /// which places launched. Scheduled places beyond it are cancelled.
-    pub fn cells(&self, plan: &Locked, mut launched: Vec<CellRecord>) -> Result<Vec<CellRecord>> {
+    pub fn cells(&self, plan: &Locked, launched: Vec<CellRecord>) -> Result<Vec<CellRecord>> {
         self.check_plan(plan)?;
-        if launched.len() > plan.schedule().len() {
-            return Err(Refusal::Mismatch);
-        }
         let mut version = None;
-        for (row, place) in launched.iter().zip(plan.schedule()) {
+        let mut attempts = BTreeSet::new();
+        for row in &launched {
             let source = row.source.as_ref().ok_or(Refusal::Mismatch)?;
             let current = (&source.driver, source.exploratory);
             if !row.belongs_to(self)
-                || row.record["cell"] != json!(place)
                 || version.is_some_and(|old| old != current)
+                || row.record["attempt_ids"]
+                    .as_array()
+                    .is_none_or(|ids| ids.len() != 1)
+                || !attempts.insert(&source.attempt)
             {
                 return Err(Refusal::Mismatch);
             }
             version = Some(current);
         }
-        for index in launched.len()..plan.schedule().len() {
-            launched.push(self.unrun(plan, index)?);
+        let repeats = plan.reducer() == Reducer::Subscription
+            && plan
+                .subscription()
+                .is_some_and(|route| route.max_retries == 1);
+        let mut cells = Vec::with_capacity(plan.schedule().len());
+        let mut launches = launched.into_iter();
+        for (index, place) in plan.schedule().iter().enumerate() {
+            let Some(mut row) = launches.next() else {
+                cells.push(self.unrun(plan, index)?);
+                continue;
+            };
+            let source = row.source.as_ref().ok_or(Refusal::Mismatch)?;
+            if source.retry_of.is_some() || row.record["cell"] != json!(place) {
+                return Err(Refusal::Mismatch);
+            }
+            // A run may be closed before the repeat. If dispatch continues,
+            // the next launch must be this place's one fresh attempt.
+            if repeats
+                && source.provider_limit.is_some()
+                && let Some(repeat) = launches.next()
+            {
+                row = row.combined(&self.setup().stamp, repeat)?;
+            }
+            cells.push(row);
         }
-        Ok(launched)
+        if launches.next().is_some() {
+            return Err(Refusal::Mismatch);
+        }
+        Ok(cells)
     }
 
     fn unrun(&self, plan: &Locked, index: usize) -> Result<CellRecord> {
@@ -133,12 +213,17 @@ impl Run {
         let stamp = &self.setup().stamp;
         let zero = json!({"value":0,"reason":null});
         let na = json!({"value":null,"reason":"not_applicable"});
+        let basis = if plan.subscription().is_some() {
+            "subscription"
+        } else {
+            "synthetic"
+        };
         let record = json!({"schema_version":"1.0","kind":"cell","run_id":stamp.id("run"),
             "cell":cell,"attempt_ids":[],"grade_id":null,
             "outcome":{"status":"unrun","strict_pass":null,"reason":"cancelled","regression":"unknown","drift":"unknown"},
             "usage":{"input_tokens":zero,"cached_input_tokens":zero,"output_tokens":zero,"reasoning_tokens":zero,
                 "cost_usd_micros":zero,"duration_ms":na,"compute_ms":na,"peak_rss_bytes":na,
-                "basis":"synthetic","price_version":null}});
+                "basis":basis,"price_version":null}});
         Ok(CellRecord::new(stamp, record, &[&self.record]))
     }
 }

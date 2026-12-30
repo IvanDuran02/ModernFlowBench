@@ -165,6 +165,8 @@ Every arm uses the same budgets. Exceeding 500 ms, 20,000 files or 96 MiB gives 
 
 A walk takes time and cannot give an atomic snapshot. A write through a shared mapping can leave metadata unchanged and go unnoticed during a sample. A change and a restoration between samples can also escape detection. No sample establishes that a background command started or stopped.
 
+If a worker holds a [Linux write lease](https://man7.org/linux/man-pages/man2/F_SETLEASE.2const.html), opening that file to read it can block the sampler and send the lease holder `SIGIO`, which [terminates the process by default](https://man7.org/linux/man-pages/man7/signal.7.html).
+
 ### How the library handles a report
 
 The harness can write [activity-report-1](../../crates/bench-core/src/suite/activity/harness.json) to `/tmp/mfb-activity-1.json` in the **worker's scratch folder**. The worker can write it too. That is why the contents are always `reported` and can never decide a grade. After stopping the group, the coordinator reads that file once, only if it is a regular file. No raw report, argument, working directory or absolute timestamp goes into the journal.

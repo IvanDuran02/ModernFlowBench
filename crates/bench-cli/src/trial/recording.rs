@@ -264,12 +264,31 @@ pub(super) fn verify(activity: &Activity, report: &Report) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use modernflowbench_core::suite::{Proof, activity::rules_digest};
+    use modernflowbench_core::suite::{Proof, activity::rules_digest, fixture::locked};
     use serde_json::json;
 
     #[test]
-    fn a_scripted_allowance_wait_pause_and_timeout_take_their_own_time() {
-        let mut report = Report {
+    fn inconsistent_observations_become_unavailable() {
+        let plan = locked();
+        let fake = crate::trial::tests::Fake::new(|inside, _| inside.answer());
+        let mut runner = fake.create(&plan).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let trial = runner
+            .run(turn, None, &crate::trial::tests::never())
+            .unwrap();
+        let recorder = Recorder::new(0);
+        let duration = trial.report().duration_ms.unwrap();
+        // The model cannot have been busy past the end of this trial.
+        recorder.model.borrow_mut().push([0, duration + 1]);
+        let evidence = recorder.finish(trial.report(), &Watch::scripted(&[]), None);
+        let activity = document(&trial, &rules_digest(), Some(evidence)).unwrap();
+        assert_eq!(activity.observed().get(), Err(Reason::Unavailable));
+        assert_eq!(activity.commands().unwrap_err(), Reason::Unavailable);
+        verify(&activity, trial.report()).unwrap();
+    }
+
+    fn scripted_report() -> Report {
+        Report {
             attempt: "b".repeat(32).try_into().unwrap(),
             cell: 0,
             duration_ms: Some(3000),
@@ -282,7 +301,12 @@ mod tests {
             proof: Proof::Emptied,
             exit_code: None,
             oom_kills: Some(0),
-        };
+        }
+    }
+
+    #[test]
+    fn a_scripted_allowance_wait_pause_and_timeout_take_their_own_time() {
+        let mut report = scripted_report();
         // Two short sleeps during the check. Any single gap of a second
         // would interrupt the trial instead of timing out.
         let ticks = [
@@ -359,5 +383,40 @@ mod tests {
             recorder.allowance_wait(9200, 9201);
         }
         assert_eq!(recorder.observations(&report, &watch), Err(Reason::Limit));
+    }
+
+    #[test]
+    fn a_missing_duration_must_distinguish_a_lost_coordinator_from_no_launch() {
+        let mut report = Report {
+            duration_ms: None,
+            paused_ms: None,
+            end: End::NotStarted,
+            detail: None,
+            proof: Proof::Absent,
+            oom_kills: None,
+            ..scripted_report()
+        };
+        for reason in [
+            Reason::NotApplicable,
+            Reason::CoordinatorLost,
+            Reason::Unavailable,
+        ] {
+            let activity = Activity::record(
+                "a".repeat(64).try_into().unwrap(),
+                Reading::missing(reason),
+                None,
+            )
+            .unwrap();
+            report.end = End::NotStarted;
+            assert_eq!(
+                verify(&activity, &report).is_ok(),
+                reason == Reason::NotApplicable
+            );
+            report.end = End::Interrupted;
+            assert_eq!(
+                verify(&activity, &report).is_ok(),
+                reason == Reason::CoordinatorLost
+            );
+        }
     }
 }

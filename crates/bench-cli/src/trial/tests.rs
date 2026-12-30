@@ -22,10 +22,13 @@ use std::{
 
 const WORKER: &[u8] = b"worker";
 
+type OnStop = Box<dyn FnOnce(&mut Stopped, i64)>;
+
 thread_local! {
     pub(super) static UNSENT_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static OPENING_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     static ON_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static STOPPED: std::cell::Cell<Option<OnStop>> = const { std::cell::Cell::new(None) };
     pub(super) static LAUNCHED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
@@ -242,15 +245,21 @@ impl Room for FakeRoom {
         self.worker.take().unwrap().join().expect("worker");
         let at = watch.map_or_else(boot_ms, Watch::look);
         let (exit_code, oom_kills) = *self.fake.0.exit.lock().unwrap();
-        Ok(Stopped {
+        let (unread, more) = sandbox::unread(&self.stream);
+        let mut stopped = Stopped {
             proof: Proof::Emptied,
             at,
             exit_code,
             oom_kills,
             project: File::open(&self.project)?,
             scratch: File::open(self.project.with_file_name("tmp")).ok(),
-            unread: sandbox::unread(&self.stream),
-        })
+            unread,
+            more,
+        };
+        if let Some(check) = STOPPED.take() {
+            check(&mut stopped, watch.unwrap().start_ms());
+        }
+        Ok(stopped)
     }
 }
 
@@ -1344,6 +1353,7 @@ fn a_pause_during_the_final_read_is_seen() {
         timing: Default::default(),
         on_wait: &mut |_| {},
         remaining: 0,
+        pending: None,
         operations: 0,
         recorder: None,
         watch: Watch::new(Reading::now()),
@@ -2303,6 +2313,44 @@ fn a_whole_run_stays_within_its_approval() {
     let scope = turn.scope(id(1), route(Billing::Subscription));
     assert_ne!(Some(scope.data), data);
     assert_eq!(account.lease(scope).err(), Some(broker::Error::Denied));
+}
+
+#[test]
+fn a_failed_reply_write_cannot_discard_a_queued_answer() {
+    let plan = locked();
+    // What the worker had queued, and whether more of it was left unread.
+    for (answered, more, end) in [
+        (true, false, End::Collected),
+        (true, true, End::Collected),
+        (false, true, End::Interrupted),
+        (false, false, End::Exited),
+    ] {
+        let (finished, wait) = mpsc::channel();
+        let fake = Fake::new(move |worker, _| {
+            worker.send("infer", &json!({"id":1,"input":"question"}));
+            if answered {
+                worker.answer();
+            }
+            worker.stream.shutdown(std::net::Shutdown::Both).unwrap();
+            finished.send(()).unwrap();
+        });
+        let account = Account::new(1, 1);
+        let mut runner = fake.create_for(&plan, &account).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        broker::tests::concurrent::before_reply(&account.broker, move || {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        STOPPED.set(Some(Box::new(move |stopped, _| stopped.more = more)));
+        let mut script = |_: &str| (demand(), "text".to_owned());
+        let inference = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        let report = trial.report();
+        assert_eq!(report.end, end, "{:?}", report.detail);
+        let answer = answered.then_some("done");
+        assert_eq!(report.answer.as_deref(), answer);
+        assert_eq!(report.exit_code, Some(0));
+        assert_eq!(account.broker.calls(), Ok(1));
+    }
 }
 
 #[test]

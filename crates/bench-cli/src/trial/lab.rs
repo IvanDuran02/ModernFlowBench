@@ -515,6 +515,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         timing: Default::default(),
         on_wait: &mut |_| {},
         remaining: 0,
+        pending: None,
         operations: 0,
         recorder: None,
         watch: Watch::new(Reading::now()),
@@ -1734,4 +1735,41 @@ fn a_subscription_pause_cannot_extend_to_a_late_wakeup() {
     sleep(Duration::from_millis(3500));
     kill_process(pid, Signal::CONT).unwrap();
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn a_subscription_keeps_a_message_queued_during_inference() {
+    use tests::subscriptions::{accepted, limited, next};
+    for (message, reply, end) in [
+        ("send(answer='done')", limited(), End::Collected),
+        ("print('nonsense', flush=True)", limited(), End::Protocol),
+        (
+            "send(answer='done'); sys.exit(0)",
+            limited(),
+            End::Collected,
+        ),
+        (
+            "send(answer='done'); sys.exit(0)",
+            accepted(1),
+            End::Collected,
+        ),
+    ] {
+        let script = worker(&format!(
+            "send(infer=dict(id=1, input='edit'))\n{message}\ntime.sleep(60)"
+        ));
+        let plan = subscription_plan(&script, 10);
+        let scratch = Scratch::new();
+        let (mut runner, _ledger, broker, _) = subscribed(&scratch.0.join("run"), &plan, &script);
+        broker::tests::concurrent::before_reply(&broker, || sleep(Duration::from_millis(400)));
+        let mut reply = Some(reply);
+        let trial = next(&mut runner, &broker, |_| reply.take().unwrap()).unwrap();
+        assert_eq!(trial.report().end, end, "{message}");
+        if end == End::Collected {
+            assert_eq!(trial.report().answer.as_deref(), Some("done"));
+        }
+        assert_eq!(trial.provider().unwrap().provider_limit, None);
+        assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+        assert_eq!(broker.calls(), Ok(1));
+    }
 }

@@ -95,16 +95,20 @@ pub(super) struct Stopped {
     pub scratch: Option<File>,
     /// Bytes already queued when the conversation ended.
     pub unread: Vec<u8>,
+    /// Whether there were even more of them.
+    pub more: bool,
 }
 
 /// Once the worker has stopped, nobody can refill the socket. Keep a fixed
-/// bound even if the system allows very large socket buffers.
-pub(super) fn unread(stream: &UnixStream) -> Vec<u8> {
+/// bound even if the system allows very large socket buffers, and say whether
+/// anything lies beyond it.
+pub(super) fn unread(stream: impl Read) -> (Vec<u8>, bool) {
+    let bound = super::wire::MAX_QUEUED;
     let mut bytes = Vec::new();
-    let _ = stream
-        .take(super::wire::MAX_FRAME as u64)
-        .read_to_end(&mut bytes);
-    bytes
+    let _ = stream.take(bound as u64 + 1).read_to_end(&mut bytes);
+    let more = bytes.len() > bound;
+    bytes.truncate(bound);
+    (bytes, more)
 }
 
 /// Pass the status of Bubblewrap through standard error, and the worker through
@@ -712,12 +716,14 @@ impl Room for Unit {
         let project = self.project.take().ok_or_else(stuck)?;
         let (exit_code, reported) = self.report();
         let seen = events.ok().and_then(|text| count(&text, "oom_kill"));
+        let (unread, more) = unread(&self.stream);
         Ok(Stopped {
             proof: Proof::Emptied,
             at,
             exit_code,
             oom_kills: reported.or(seen),
-            unread: unread(&self.stream),
+            unread,
+            more,
             scratch: self.scratch.take(),
             project,
         })

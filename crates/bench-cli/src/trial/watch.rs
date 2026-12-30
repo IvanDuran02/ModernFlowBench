@@ -125,6 +125,11 @@ impl Watch {
         self.0.lock().unwrap().absent
     }
 
+    #[cfg(test)]
+    pub(super) fn start_ms(&self) -> i64 {
+        self.0.lock().unwrap().start
+    }
+
     pub(super) fn paused_ms(&self, duration_ms: u64) -> u64 {
         let ns = self.0.lock().unwrap().paused_ns;
         // Round once. The duration uses truncated boot timestamps, so it
@@ -342,6 +347,7 @@ mod tests {
             timing: Default::default(),
             on_wait: &mut |_| {},
             remaining: 0,
+            pending: None,
             operations: 0,
             recorder: None,
             watch: Watch::new(start),

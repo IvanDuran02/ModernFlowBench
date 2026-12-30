@@ -516,6 +516,7 @@ mod tests {
             timing: Default::default(),
             on_wait: &mut |_| {},
             remaining: 0,
+            pending: None,
             operations: 0,
             recorder: None,
         };

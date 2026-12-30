@@ -1134,12 +1134,22 @@ fn a_single_call_can_survive_an_unsent_race_and_three_refusals() {
             &never(),
             |at| {
                 waits += 1;
+                sleep(Duration::from_millis(5));
                 broker::tests::set_time(&broker, at)
             },
         )
         .unwrap();
     assert_eq!(done.report().end, End::Collected);
     assert_eq!(waits, 4);
+    let receipt = runner.receipts().unwrap().remove(0);
+    let activity = runner.activity(&receipt).unwrap().unwrap();
+    let spans = &activity.observed().get().unwrap().provider_limit;
+    assert_eq!(spans.len(), 4);
+    assert!(spans.iter().all(|[start, end]| start < end));
+    assert_eq!(
+        done.provider().unwrap().allowance_wait_ms,
+        Measure::known(spans.iter().map(|[start, end]| end - start).sum())
+    );
     let calls = &done.provider().unwrap().calls;
     assert_eq!(calls.len(), 5);
     assert_eq!(calls[0].outcome, CallOutcome::Unsent);

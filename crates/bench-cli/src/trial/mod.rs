@@ -615,6 +615,7 @@ impl<'p> Runner<'p> {
             watch: Watch::new(start_time),
             timing: Default::default(),
             on_wait,
+            pending: None,
             operations: 0,
             remaining: self.plan.schedule().len()
                 - turn.cell
@@ -637,21 +638,14 @@ impl<'p> Runner<'p> {
         let recorder = talk.recorder;
         let watch = talk.watch;
         let absent = watch.absent();
+        let pending = talk.pending;
         let mut received = talk.received;
         self.point("answered")?;
         // A worker can close the conversation and go on.
         let left_early = matches!(ended, Err((End::Exited, _))) && !room.ended(&watch);
         // Everything else can take time, so it has to wait.
         let stopped = room.stop(Some(&watch))?;
-        // A refusal can arrive after the worker has exited. Even between
-        // that reply and our stop the worker may exit or be killed. Keep
-        // the receipts and wait, but let the ordinary exit rules decide.
-        if timing.limit.is_some()
-            && (stopped.exit_code.is_some() || stopped.oom_kills != Some(0) || absent)
-        {
-            timing.limit = None;
-            ended = Err((End::Exited, "no answer".into()));
-        }
+        let unclear = stopped.oom_kills != Some(0) || absent;
         // A worker may have written while the provider was busy. Look for
         // markers across the boundary between the partial line and the socket.
         if timing.limit.is_some()
@@ -661,10 +655,33 @@ impl<'p> Runner<'p> {
             )
         {
             received.extend(stopped.unread);
-            if self.plan.leaks(&received) {
+            // An answer may precede both a refusal and the worker's own
+            // exit. Even an accepted reply may have found a closed socket.
+            if !unclear
+                && (timing.limit.is_some() || matches!(ended, Err((End::Exited, _))))
+                && let Some((number, cap)) = pending
+                && let Some(result) = queued(self.plan, &turn.attempt, number, cap, &received)
+                    .or_else(|| stopped.more.then(overfull))
+            {
+                timing.limit = None;
+                ended = match result {
+                    // We have no arrival timestamp for a queued line. The
+                    // normal capture check applies the same bound to answers.
+                    Err((End::Protocol | End::Refused, _)) if stopped.at >= deadline => {
+                        Err((End::Interrupted, "stopped after the deadline".into()))
+                    }
+                    other => other,
+                };
+            }
+            if ended.is_err() && self.plan.leaks(&received) {
                 timing.limit = None;
                 ended = Err(marked("request"));
             }
+        }
+        // With no conclusive message, let the ordinary exit rules decide.
+        if timing.limit.is_some() && (stopped.exit_code.is_some() || unclear) {
+            timing.limit = None;
+            ended = Err((End::Exited, "no answer".into()));
         }
         // Cancellation or revocation can race with the last socket operation
         // or the stop itself. Never hide an unsettled dispatch.
@@ -914,6 +931,8 @@ struct Talk<'a> {
     stream: &'a UnixStream,
     session: &'a str,
     received: Vec<u8>,
+    /// Worker request number and cap until its reply has been delivered.
+    pending: Option<(u64, u64)>,
     deadline: i64,
     cancel: &'a AtomicBool,
     watch: Watch,
@@ -929,6 +948,61 @@ type Ended<T> = std::result::Result<T, (End, String)>;
 fn marked(what: &str) -> (End, String) {
     let detail = format!("the {what} has a grader marker");
     (End::Interrupted, detail)
+}
+
+/// An answer or a mistake could lie in the part that was not read.
+fn overfull() -> Ended<String> {
+    let detail = "more messages were waiting than can be checked";
+    Err((End::Interrupted, detail.into()))
+}
+
+/// Apply the same protocol checks to live and queued messages.
+fn decode(plan: &Locked, session: &str, number: u64, line: &[u8]) -> Ended<wire::Message> {
+    let message = wire::message(session, line);
+    // A marker in the answer is checked at grading, alongside the files.
+    let request = match &message {
+        Some(wire::Message::Answer(_)) => &[],
+        Some(wire::Message::Infer { input, .. }) => input.as_bytes(),
+        None => line,
+    };
+    if plan.leaks(request) {
+        return Err(marked("request"));
+    }
+    let wrong = || (End::Protocol, format!("message {number}"));
+    let message = message.ok_or_else(wrong)?;
+    if let wire::Message::Infer { id, .. } = message
+        && id != number
+    {
+        return Err(wrong());
+    }
+    Ok(message)
+}
+
+/// After stopping the sandbox, keep the first conclusive message if
+/// there is one. No more requests may be dispatched.
+fn queued(
+    plan: &Locked,
+    session: &str,
+    pending: u64,
+    cap: u64,
+    bytes: &[u8],
+) -> Option<Ended<String>> {
+    for (number, frame) in (pending + 1..).zip(bytes.split_inclusive(|&b| b == b'\n')) {
+        let line = frame.strip_suffix(b"\n");
+        // An unfinished line must still have room for its line feed.
+        if line.unwrap_or(frame).len() >= wire::MAX_FRAME {
+            return Some(Err((End::Protocol, "a line is too long".into())));
+        }
+        match decode(plan, session, number, line?) {
+            Err(reason) => return Some(Err(reason)),
+            Ok(wire::Message::Answer(answer)) => return Some(Ok(answer)),
+            Ok(wire::Message::Infer { .. }) if number > cap => {
+                return Some(Err((End::Refused, "too many requests".into())));
+            }
+            Ok(wire::Message::Infer { .. }) => (),
+        }
+    }
+    None
 }
 
 impl broker::CallMonitor for Talk<'_> {
@@ -969,34 +1043,21 @@ impl Talk<'_> {
         for number in 1.. {
             let line = self.receive(inference.as_deref())?;
             let received_at = self.recorder.as_ref().map(|_| boot_ms());
-            let message = wire::message(self.session, &line);
-            // Whoever knows a marker has seen something that it must not see.
-            // That matters more than anything else about a request.
-            let request = match &message {
-                Some(wire::Message::Answer(_)) => &[],
-                Some(wire::Message::Infer { input, .. }) => input.as_bytes(),
-                None => &line,
-            };
-            if self.plan.leaks(request) {
-                return Err(marked("request"));
-            }
-            let wrong = || (End::Protocol, format!("message {number}"));
-            let (id, input) = match message.ok_or_else(wrong)? {
+            let input = match decode(self.plan, self.session, number, &line)? {
                 wire::Message::Answer(answer) => return Ok(answer),
-                wire::Message::Infer { id, input } => (id, input),
+                wire::Message::Infer { input, .. } => input,
             };
-            if id != number {
-                return Err(wrong());
-            }
             if let (Some(recorder), Some(received_at)) = (&mut self.recorder, received_at) {
                 recorder.request(received_at);
             }
             let refused = || (End::Refused, "inference was not approved".to_owned());
             let inference = inference.as_mut().ok_or_else(refused)?;
             // The broker refuses that as well, but this comes before the journal.
-            if number > inference.lease.terms().max_calls as u64 {
+            let cap = inference.lease.terms().max_calls as u64;
+            if number > cap {
                 return Err((End::Refused, "too many requests".into()));
             }
+            self.pending = Some((number, cap));
             let text = self.infer(inference, number, &input)?;
             let output = wire::output(self.session, number, &text);
             // The worker is not to blame for what a provider returns.
@@ -1007,6 +1068,7 @@ impl Talk<'_> {
                 )
             };
             self.send(&output.ok_or_else(wrong)?, Some(inference))?;
+            self.pending = None;
             if let Some(recorder) = &mut self.recorder {
                 recorder.delivered(boot_ms());
             }

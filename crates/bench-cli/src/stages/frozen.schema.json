@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Private frozen suite or plan lookup, version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["record", "digest"],
+  "properties": {
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "id", "suite_id", "object_digest"],
+      "properties": {
+        "format": {"const": "frozen-stage-1"},
+        "id": {
+          "oneOf": [
+            {"$ref": "#/$defs/suite"},
+            {"type": "string", "pattern": "^plan_[0-9a-f]{32}$", "maxLength": 37}
+          ]
+        },
+        "suite_id": {"$ref": "#/$defs/suite"},
+        "object_digest": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "digest": {"$ref": "#/$defs/sha256"}
+  },
+  "$defs": {
+    "suite": {"type": "string", "pattern": "^suite_[0-9a-f]{32}$", "maxLength": 38},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64}
+  }
+}

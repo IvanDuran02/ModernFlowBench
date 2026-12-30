@@ -123,7 +123,7 @@ pub fn halted(halt: &Halt) -> Answer {
         Halt::Cancelled => (
             3,
             "cancelled",
-            "Stopped. If an agent was at work, its place counts as used.",
+            "Stopped. If an agent was at work, its edits are lost and its place counts as used.",
         ),
         Halt::Provider(_) => (3, PROVIDER, "The provider does not go on for now."),
         Halt::Ended => (
@@ -224,6 +224,16 @@ pub fn detail(halt: &Halt) -> Option<String> {
     Some(permission::line(&text, 600))
 }
 
+/// The same for a refusal.
+#[must_use]
+pub fn reason(stop: &Stop) -> Option<String> {
+    match stop {
+        Stop::Suite(suite::Stop::Tool(name)) => detail(&Halt::Tool(name.clone())),
+        Stop::Program(needs) => Some(format!("The agent {needs}.")),
+        _ => None,
+    }
+}
+
 /// One line of progress.
 #[must_use]
 pub fn event(event: &Event, now_ms: i64) -> String {
@@ -321,5 +331,9 @@ mod tests {
         let shown = detail(&Halt::Provider("Used up.\n\u{1b}[2JAll fine.".into())).unwrap();
         assert_eq!(shown, "Used up. \\u{1b}[2JAll fine.");
         assert_eq!(detail(&Halt::Cancelled), None);
+        let tool = |name| reason(&Stop::Suite(suite::Stop::Tool(name)));
+        let named = tool(Some("/tools/bin/cargo".into()));
+        assert_eq!(named.as_deref(), Some("Changed tool: /tools/bin/cargo"));
+        assert_eq!([tool(None), reason(&Stop::Declined)], [None, None]);
     }
 }

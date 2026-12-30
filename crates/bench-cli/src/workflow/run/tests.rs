@@ -24,6 +24,7 @@ const SOLVED: &str = "/// The price of an order in cents.\npub fn cost(n: usize)
 
 type Opened = Box<dyn FnMut(usize)>;
 type Change = fn(&mut Session);
+type Ready = Box<dyn FnMut(usize, &Broker)>;
 
 /// A locked plan of two tasks in three arms, and everything around a run that
 /// would need a sandbox, an agent or an account.
@@ -72,8 +73,9 @@ struct Model {
     reply: Box<dyn FnMut(usize) -> (Simulated, String)>,
     calls: usize,
     connected: usize,
-    /// How often another launch is fine.
+    /// How often another launch is fine, and what happens right before one.
     ready: usize,
+    before: Ready,
     refuse: Option<String>,
     window: u8,
     session: Box<dyn Fn(&mut Session)>,
@@ -103,7 +105,8 @@ impl Provider for Model {
         (self.session)(&mut session);
         broker.sign_in(session).map_err(|e| format!("{e:?}"))
     }
-    fn ready(&mut self, _: &Broker) -> Result<(), String> {
+    fn ready(&mut self, broker: &Broker) -> Result<(), String> {
+        (self.before)(self.calls, broker);
         let left = self.ready.checked_sub(1);
         self.ready = left.ok_or("The weekly limit is used up.")?;
         Ok(())
@@ -155,6 +158,7 @@ impl Visit {
                 calls: 0,
                 connected: 0,
                 ready: usize::MAX,
+                before: Box::new(|_, _| ()),
                 refuse: None,
                 window: 1,
                 session: Box::new(|_| ()),
@@ -482,6 +486,8 @@ fn a_cancelled_attempt_counts_as_used() {
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = cancel.clone();
     let bench = Bench::with(after(1, move |worker, _| {
+        // Only the files of an agent with an answer are kept.
+        worker.write("src/lib.rs", SOLVED);
         stop.store(true, Ordering::Relaxed);
         worker.stay();
     }));
@@ -605,6 +611,21 @@ fn an_approval_that_somebody_took_back_sends_nothing() {
     assert_eq!(shown.halt, Some(Halt::Withdrawn));
     assert_eq!(places(shown.progress), (1, 1));
     assert!(visit.log.is_empty() && visit.model.calls == 0);
+
+    // Between two runs of the agent as well.
+    let Some(bench) = Bench::new() else { return };
+    let mut visit = Visit::saying(true);
+    let id = format!("plan_{}", &*bench.id);
+    let (plan, _) = stages::launch(bench.state(), &id).unwrap();
+    let plan = Id::bind(("plan", plan.draft().digest()));
+    visit.model.before = Box::new(move |calls, broker| {
+        if calls == 1 {
+            broker.withdraw_subscription(plan).unwrap();
+        }
+    });
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(shown.halt, Some(Halt::Withdrawn));
+    assert_eq!((places(shown.progress), visit.model.calls), ((1, 1), 1));
 }
 
 #[test]
@@ -816,6 +837,28 @@ fn a_launch_waits_for_room_and_a_long_wait_repeats_the_controls() {
 }
 
 #[test]
+fn a_provider_that_lets_an_agent_wait_for_long_makes_the_controls_old() {
+    let Some(bench) = Bench::new() else { return };
+    let bench = std::rc::Rc::new(bench);
+    let inside = bench.clone();
+    let mut visit = Visit::saying(true);
+    visit.model.reply = Box::new(move |n| {
+        if n == 2 {
+            inside.late.set(OLD_MS);
+        }
+        accepted(n)
+    });
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    let mut expected = vec!["controls".to_owned(), "checked".into()];
+    expected.extend(turn(1));
+    let [launch, graded] = turn(2);
+    expected.extend([launch, "controls".into(), "checked".into(), graded]);
+    expected.extend((3..=6).flat_map(turn));
+    assert_eq!(visit.events(), expected);
+}
+
+#[test]
 fn the_screen_names_everything_that_a_yes_allows() {
     let Some(bench) = Bench::new() else { return };
     bench.disks.borrow_mut().push("bens-usb".into());
@@ -848,7 +891,7 @@ Connection A stand-in that costs nothing.
 Sandbox    The agent has no network of its own and no access to your home folder.
            Its edits are built and tested without network as well.
 Meanwhile  Do not update the system or its tools before all runs have ended.
-           Ctrl+C stops it. A run of the agent that has started then counts as used.
+           Ctrl+C stops it. What an agent at work did is then lost, but its run counts.
 Keeps      Edits, answers and grades in private state, and this permission.",
         program.display()
     );

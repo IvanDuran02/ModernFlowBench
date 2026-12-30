@@ -6,7 +6,7 @@ use modernflowbench::{
     output, permission, stages,
     workflow::run::{
         Event, Halt, Hands, How, Provider, Shown, Stop,
-        answer::{answer, detail, event, refused},
+        answer::{answer, detail, event, reason, refused},
         run,
     },
 };
@@ -78,7 +78,7 @@ pub fn execute(request: &Request, result: &mut Value) -> (Option<String>, Proble
     };
     let [cancel, asking] = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
     // Ctrl+C ends an open question and the command with it. After that it ends
-    // the agent, keeps what it did, and the command stops by itself.
+    // the agent, keeps what is on record, and the command stops by itself.
     let watched = [SIGINT, SIGTERM].into_iter().all(|signal| {
         flag::register_conditional_shutdown(signal, 130, asking.clone()).is_ok()
             && flag::register(signal, cancel.clone()).is_ok()
@@ -121,6 +121,9 @@ fn say(
         Ok(shown) => shown,
         Err(stop) => {
             let problem = refused(&stop);
+            if let Some(text) = reason(&stop) {
+                let _ = writeln!(io::stderr(), "{text}");
+            }
             result["next"] = match problem.1 {
                 "approval_required" => json!(["authorize"]),
                 "missing_dependency" => json!(["review_dependencies"]),

@@ -499,7 +499,8 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
    finished run is graded before the next one starts, so that a changed tool or
    a full disk shows early. Before each grade the tools are compared with those
    of `bench prepare`. If one is different, nothing is graded or launched, and
-   the command names it.
+   the command names it. A tool that changes in the middle of a grade costs that
+   place its verdict.
 6. After the last grade the run is closed. A closed run never changes.
 
 **Do not update the system or its tools during a run.** A run compares every arm
@@ -509,9 +510,10 @@ While a run is open, both commands show counts and never a grade. Otherwise
 somebody could stop because of a result. Before each launch and each grade they
 wait until enough memory, processes and disk space are free.
 
-**Ctrl+C** ends the agent, keeps its edits and stops the command. The place of
-that agent counts as used. `resume` first grades what has no grade yet and then
-goes on. It never repeats a finished run.
+**Ctrl+C** ends the agent and stops the command. The place of that agent counts
+as used and gets no verdict, because only the edits of an agent that has
+finished are kept. `resume` first grades finished runs that have no grade yet
+and then goes on. It never repeats one.
 
 **Only one run at a time** uses a provider. The [record of all calls](broker.md)
 in `$XDG_STATE_HOME/modernflowbench/broker` keeps a lock for it. If this record

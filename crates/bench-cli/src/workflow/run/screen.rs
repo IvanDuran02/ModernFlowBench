@@ -83,7 +83,7 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
         "Meanwhile",
         &[
             "Do not update the system or its tools before all runs have ended.",
-            "Ctrl+C stops it. A run of the agent that has started then counts as used.",
+            "Ctrl+C stops it. What an agent at work did is then lost, but its run counts.",
         ],
     );
     entry(

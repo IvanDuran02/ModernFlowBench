@@ -4,6 +4,7 @@ pub mod admission;
 pub mod broker;
 mod ids;
 pub mod output;
+pub mod permission;
 pub mod prepare;
 pub mod report;
 pub mod supervisor;

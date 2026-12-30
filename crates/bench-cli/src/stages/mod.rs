@@ -1,6 +1,8 @@
 //! Private lookups between commands. No record here grants permission to run.
+mod environment;
 mod frozen;
 use crate::{broker, broker::storage, suite};
+pub use environment::{Environment, environment, save_environment};
 pub use frozen::{plan, save_plan, save_suite, suite};
 use modernflowbench_core::{
     inventory::digest,
@@ -23,8 +25,11 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const FORMAT: &str = "inventory-stage-1";
-const LIMIT: usize = 24 * 1024;
+/// A private record in a file of its own, written once under its final name.
+pub(crate) trait Stored: Serialize + serde::de::DeserializeOwned {
+    const FORMAT: &'static str;
+    const LIMIT: usize = 24 * 1024;
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -78,6 +83,10 @@ struct Record {
     manifest_digest: Sha,
 }
 
+impl Stored for Record {
+    const FORMAT: &'static str = "inventory-stage-1";
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Entry<T> {
@@ -91,7 +100,14 @@ fn name(id: &str, prefix: &str) -> Result<String> {
     Ok(format!("stage_{id}.json"))
 }
 
-fn lock(state: &Path) -> Result<storage::DirectoryLock> {
+/// 32 hexadecimal digits for a new ID.
+pub(crate) fn random() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+pub(crate) fn lock(state: &Path) -> Result<storage::DirectoryLock> {
     storage::lock(state).map_err(|error| match error {
         broker::Error::Busy => Error::Busy,
         _ => Error::Storage,
@@ -99,7 +115,7 @@ fn lock(state: &Path) -> Result<storage::DirectoryLock> {
 }
 
 /// Open the checked inode rather than reopening its name.
-fn read(dir: &File, name: &str) -> Result<Vec<u8>> {
+fn read(dir: &File, name: &str, limit: usize) -> Result<Vec<u8>> {
     let handle = suite::regular(dir, name).ok_or(Error::Storage)?;
     let meta = handle.metadata()?;
     if meta.mode() & 0o077 != 0 || meta.uid() != rustix::process::geteuid().as_raw() {
@@ -107,8 +123,8 @@ fn read(dir: &File, name: &str) -> Result<Vec<u8>> {
     }
     let file = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
     let mut bytes = Vec::new();
-    file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > LIMIT {
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
         return Err(Error::Damaged);
     }
     Ok(bytes)
@@ -127,7 +143,7 @@ impl Record {
         {
             return Err(Error::Damaged);
         }
-        let manifest = read(dir, &format!("{id}/manifest.json"))?;
+        let manifest = read(dir, &format!("{id}/manifest.json"), Self::LIMIT)?;
         if format!("{:x}", Sha256::digest(&manifest)) != *self.manifest_digest {
             return Err(Error::Damaged);
         }
@@ -143,26 +159,33 @@ pub fn save_inventory(state: &Path, id: &str, root: &Path, manifest_digest: &str
     let lock = lock(state)?;
     let dir = lock.folder();
     let record = Record {
-        format: FORMAT.into(),
+        format: Record::FORMAT.into(),
         inventory_id: id.into(),
         root: root.as_os_str().as_bytes().to_owned(),
         manifest_digest: Sha::try_from(manifest_digest.to_owned()).map_err(|_| Error::Storage)?,
     };
     record.check(state, dir, id)?;
-    match load::<Record>(&lock, &name, FORMAT) {
-        Err(Error::Unknown) => publish(&lock, &name, record),
+    match load::<Record>(&lock, &name) {
+        Err(Error::Unknown) => publish(&lock, &name, &record),
         Ok(_) => Err(Error::Conflict),
         Err(error) => Err(error),
     }
 }
 
-fn publish<T: Serialize>(lock: &storage::DirectoryLock, name: &str, record: T) -> Result<()> {
+pub(crate) fn publish<T: Stored>(
+    lock: &storage::DirectoryLock,
+    name: &str,
+    record: &T,
+) -> Result<()> {
     let dir = lock.folder();
     let entry = Entry {
         digest: digest(&serde_json::json!(record)),
         record,
     };
     let bytes = serde_json::to_vec(&entry).map_err(|_| Error::Storage)?;
+    if bytes.len() > T::LIMIT {
+        return Err(Error::Storage);
+    }
     // A stop before publication leaves no temporary name to block a retry.
     let mut file = File::from(
         openat(
@@ -188,23 +211,19 @@ fn publish<T: Serialize>(lock: &storage::DirectoryLock, name: &str, record: T) -
 
 /// An intact record of another format needs another version. Only the fields
 /// of this exact format are read, and none may be added to it.
-fn load<T: serde::de::DeserializeOwned>(
-    lock: &storage::DirectoryLock,
-    name: &str,
-    format: &str,
-) -> Result<T> {
+pub(crate) fn load<T: Stored>(lock: &storage::DirectoryLock, name: &str) -> Result<T> {
     if let Err(error) = fs::symlink_metadata(lock.path().join(name))
         && error.kind() == io::ErrorKind::NotFound
     {
         return Err(Error::Unknown);
     }
-    let bytes = read(lock.folder(), name)?;
+    let bytes = read(lock.folder(), name, T::LIMIT)?;
     let entry: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Error::Damaged)?;
     let record = &entry["record"];
     if entry["digest"] != digest(record) {
         return Err(Error::Damaged);
     }
-    if record["format"].as_str().ok_or(Error::Damaged)? != format {
+    if record["format"].as_str().ok_or(Error::Damaged)? != T::FORMAT {
         return Err(Error::Version);
     }
     // Read the bytes again. The first pass accepts repeated and extra fields.
@@ -217,7 +236,7 @@ fn load<T: serde::de::DeserializeOwned>(
 pub fn inventory(state: &Path, id: &str) -> Result<Source> {
     let name = name(id, "inventory_")?;
     let lock = lock(state)?;
-    let record: Record = load(&lock, &name, FORMAT)?;
+    let record: Record = load(&lock, &name)?;
     record.check(state, lock.folder(), id)?;
     Ok(Source {
         root: OsString::from_vec(record.root).into(),

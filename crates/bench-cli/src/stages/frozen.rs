@@ -1,6 +1,6 @@
 //! A store per frozen suite. Plans from the same suite share its blobs.
 //! An ID becomes visible only after the store commits all referenced data.
-use super::{Error, Result, load, lock, name, publish};
+use super::{Error, Result, Stored, load, lock, name, publish};
 use crate::{
     broker::storage::DirectoryLock,
     suite::{self, Store},
@@ -8,8 +8,6 @@ use crate::{
 use modernflowbench_core::suite::{Locked, Objects, Sha, Suite};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-
-const FORMAT: &str = "frozen-stage-1";
 
 impl From<suite::Error> for Error {
     fn from(error: suite::Error) -> Self {
@@ -30,6 +28,10 @@ struct Binding {
     object_digest: Sha,
 }
 
+impl Stored for Binding {
+    const FORMAT: &'static str = "frozen-stage-1";
+}
+
 impl Binding {
     /// Read the IDs from an already checked suite or plan.
     fn for_object(objects: &Objects, sha: &str) -> Result<Self> {
@@ -43,7 +45,7 @@ impl Binding {
         let Ids { suite_id, plan_id } =
             serde_json::from_slice(bytes).map_err(|_| Error::Storage)?;
         Ok(Self {
-            format: FORMAT.into(),
+            format: Self::FORMAT.into(),
             id: plan_id.unwrap_or_else(|| suite_id.clone()),
             suite_id,
             object_digest: Sha::try_from(sha.to_owned()).map_err(|_| Error::Storage)?,
@@ -59,7 +61,7 @@ impl Binding {
     }
 
     fn get(lock: &DirectoryLock, id: &str, prefix: &str) -> Result<Self> {
-        let binding: Self = load(lock, &name(id, prefix)?, FORMAT)?;
+        let binding: Self = load(lock, &name(id, prefix)?)?;
         if binding.id != id || (prefix == "suite_" && binding.suite_id != id) {
             return Err(Error::Damaged);
         }
@@ -67,7 +69,7 @@ impl Binding {
     }
 
     fn already_saved(&self, lock: &DirectoryLock, file: &str) -> Result<bool> {
-        match load::<Self>(lock, file, FORMAT) {
+        match load::<Self>(lock, file) {
             Err(Error::Unknown) => Ok(false),
             Ok(previous) if previous == *self => Ok(true),
             Ok(_) => Err(Error::Conflict),

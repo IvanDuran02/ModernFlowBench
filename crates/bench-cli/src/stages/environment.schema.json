@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Private environment stage, version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "record",
+    "digest"
+  ],
+  "properties": {
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "id",
+        "inventory_id",
+        "prepared_digest",
+        "prepared",
+        "service",
+        "toolchain",
+        "artifact_digest"
+      ],
+      "properties": {
+        "format": {
+          "const": "environment-stage-1"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^environment_[0-9a-f]{32}$",
+          "maxLength": 44
+        },
+        "inventory_id": {
+          "type": "string",
+          "pattern": "^inventory_[0-9a-f]{32}$",
+          "maxLength": 42
+        },
+        "prepared_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "prepared": {
+          "type": "object",
+          "required": [
+            "format"
+          ],
+          "properties": {
+            "format": {
+              "const": "prepared-environment-1"
+            }
+          }
+        },
+        "service": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "toolchain": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4095,
+              "prefixItems": [
+                {
+                  "const": 47
+                }
+              ],
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 255
+              }
+            }
+          ]
+        },
+        "artifact_digest": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "digest": {
+      "$ref": "#/$defs/sha256"
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    }
+  }
+}

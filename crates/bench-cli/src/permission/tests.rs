@@ -1,0 +1,197 @@
+use super::*;
+use crate::broker::tests::Scratch;
+use serde_json::{Value, json};
+use std::{cell::Cell, os::unix::fs::symlink};
+
+const SUBJECT: &str = "5cd69c2cb031853cd25f55fd855df8f0985c1e0774aa90351b4f181e9235e13c";
+
+fn sha(first: char) -> Sha {
+    format!("{first}{}", &SUBJECT[1..]).try_into().unwrap()
+}
+
+fn subject(digest: &Sha, screen: &str) -> Result<Subject<u8>, &'static str> {
+    Ok(Subject {
+        digest: digest.clone(),
+        screen: screen.into(),
+        value: 7,
+    })
+}
+
+fn yes(_: &str) -> bool {
+    true
+}
+
+fn files(state: &Path) -> Vec<String> {
+    let names = fs::read_dir(state).unwrap();
+    names
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+fn stored() -> (Scratch, std::path::PathBuf) {
+    let state = Scratch::new();
+    grant(&state.0, Operation::Build, &sha('5')).unwrap();
+    let path = state.0.join(files(&state.0).pop().unwrap());
+    (state, path)
+}
+
+#[test]
+fn a_question_is_asked_once_and_allows_only_its_own_digest() {
+    let state = Scratch::new();
+    let asked = Cell::new(0);
+    let mut ask = |screen: &str| {
+        assert_eq!(screen, "all of it");
+        // No lock is held, and nothing is stored before the answer.
+        assert!(lock(&state.0).is_ok());
+        assert!(files(&state.0).is_empty());
+        asked.set(asked.get() + 1);
+        true
+    };
+    let derive = || subject(&sha('5'), "all of it");
+    let first = obtain(&state.0, Operation::Build, Some(&mut ask), derive).unwrap();
+    assert_eq!((first.digest(), first.value), (&sha('5'), 7));
+    // Later nobody has to be there, not even for another wording.
+    let again = || subject(&sha('5'), "reworded");
+    let second = obtain(&state.0, Operation::Build, None, again).unwrap();
+    assert_eq!(second.digest(), &sha('5'));
+    assert_eq!(asked.get(), 1);
+    for (operation, digest) in [(Operation::Build, sha('6')), (Operation::Run, sha('5'))] {
+        let other = obtain(&state.0, operation, None, || subject(&digest, ""));
+        assert_eq!(other.err(), Some(Refused::Unattended));
+    }
+    assert_eq!(files(&state.0).len(), 1);
+}
+
+#[test]
+fn without_a_yes_nothing_is_stored() {
+    let state = Scratch::new();
+    let derive = || subject(&sha('5'), "");
+    let absent = obtain(&state.0, Operation::Build, None, derive);
+    assert_eq!(absent.err(), Some(Refused::Unattended));
+    let declined = obtain(&state.0, Operation::Build, Some(&mut |_| false), derive);
+    assert_eq!(declined.err(), Some(Refused::Declined));
+    assert!(files(&state.0).is_empty());
+}
+
+#[test]
+fn a_change_during_the_question_is_neither_stored_nor_used() {
+    let state = Scratch::new();
+    let changed = Cell::new(false);
+    let mut ask = |_: &str| {
+        changed.set(true);
+        true
+    };
+    // The digest, or only something on the screen that it does not cover.
+    for (digest, screen) in [(sha('6'), "before"), (sha('5'), "after")] {
+        changed.set(false);
+        let answer = obtain(&state.0, Operation::Build, Some(&mut ask), || {
+            if changed.get() {
+                subject(&digest, screen)
+            } else {
+                subject(&sha('5'), "before")
+            }
+        });
+        assert_eq!(answer.err(), Some(Refused::Changed));
+    }
+    changed.set(false);
+    let answer = obtain(&state.0, Operation::Build, Some(&mut ask), || {
+        if changed.get() {
+            Err("the source is gone")
+        } else {
+            subject(&sha('5'), "before")
+        }
+    });
+    assert_eq!(answer.err(), Some(Refused::Subject("the source is gone")));
+    assert!(files(&state.0).is_empty());
+}
+
+#[test]
+fn a_grant_matches_its_independent_example() {
+    let (_state, path) = stored();
+    let mut entry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let expected: Value = serde_json::from_str(include_str!("example.json")).unwrap();
+    let record = &mut entry["record"];
+    let stem = path.file_stem().unwrap().to_str().unwrap();
+    assert_eq!(record["id"], stem);
+    assert_eq!(record["user"], user());
+    assert!(record["granted_ms"].as_u64().unwrap() > 1_700_000_000_000);
+    for key in ["id", "user", "granted_ms"] {
+        record[key] = expected["record"][key].clone();
+    }
+    assert_eq!(*record, expected["record"]);
+}
+
+#[test]
+fn anything_but_an_intact_grant_of_this_user_allows_nothing() {
+    let (state, path) = stored();
+    let allowed = || granted(&state.0, Operation::Build, &sha('5')).unwrap();
+    assert!(allowed());
+    let original = fs::read(&path).unwrap();
+    let id = path.file_stem().unwrap().to_str().unwrap().to_owned();
+    for (field, value) in [
+        ("format", json!("grant-2")),
+        ("id", json!(format!("grant_{}", "0".repeat(32)))),
+        ("user", json!(user() + 1)),
+        ("operation", json!("anything")),
+        ("until", json!("forever")),
+    ] {
+        let mut entry: Value = serde_json::from_slice(&original).unwrap();
+        entry["record"][field] = value;
+        let digest = modernflowbench_core::inventory::digest(&entry["record"]);
+        entry["digest"] = json!(digest);
+        fs::write(&path, entry.to_string()).unwrap();
+        assert!(!allowed(), "{field}");
+    }
+    fs::write(&path, &original[1..]).unwrap();
+    assert!(!allowed());
+    // A second, intact grant still counts.
+    grant(&state.0, Operation::Build, &sha('5')).unwrap();
+    assert!(allowed());
+    let rest = files(&state.0);
+    let rest = rest.iter().find(|name| !name.contains(&id)).unwrap();
+    symlink("nowhere", state.0.join(format!("withdrawn_{rest}"))).unwrap();
+    assert!(!allowed());
+    // The file keeps its private mode, only its content is restored.
+    fs::write(&path, &original).unwrap();
+    assert!(allowed());
+    fs::write(state.0.join(format!("withdrawn_{id}.json")), "").unwrap();
+    assert!(!allowed());
+}
+
+#[test]
+fn a_permission_needs_storage_that_can_be_trusted() {
+    let state = Scratch::new();
+    let held = lock(&state.0).unwrap();
+    let busy = obtain(&state.0, Operation::Build, Some(&mut yes), || {
+        subject(&sha('5'), "")
+    });
+    assert_eq!(busy.err(), Some(Refused::Storage(Error::Busy)));
+    drop(held);
+    assert!(files(&state.0).is_empty());
+}
+
+#[test]
+fn only_a_complete_line_with_yes_is_a_yes() {
+    for (input, expected) in [
+        ("y\n", true),
+        ("yes\n", true),
+        ("yes\nno\n", true),
+        ("", false),
+        ("\n", false),
+        ("y", false),
+        ("Y es\n", false),
+        ("yes please\n", false),
+        (" y\n", false),
+        ("no\ny\n", false),
+        ("n\n", false),
+    ] {
+        let mut shown = Vec::new();
+        assert_eq!(
+            confirm(input.as_bytes(), &mut shown, "Build it?"),
+            expected,
+            "{input:?}"
+        );
+        assert_eq!(shown, b"Build it? [y/N] ");
+    }
+    assert!(!confirm(&b"y\n"[..], &mut [0; 3][..], "Build it?"));
+}

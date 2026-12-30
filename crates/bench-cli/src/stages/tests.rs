@@ -126,7 +126,8 @@ fn the_inventory_binding_is_immutable_and_partial_writes_are_invisible() {
     // Publishing itself never replaces a file either.
     let held = super::lock(&state.0).unwrap();
     let file = name(ID, "inventory_").unwrap();
-    assert_eq!(publish(&held, &file, "other"), Err(Error::Storage));
+    let saved: Record = load(&held, &file).unwrap();
+    assert_eq!(publish(&held, &file, &saved), Err(Error::Storage));
     drop(held);
     assert_eq!(inventory(&state.0, ID).unwrap().root, root());
     let tmp = state
@@ -202,7 +203,7 @@ fn changed_and_unsupported_inventory_bindings_are_refused() {
     fs::write(&path, duplicate).unwrap();
     assert_eq!(inventory(&state.0, ID).err(), Some(Error::Damaged));
     let mut padded = original;
-    padded.resize(LIMIT + 1, b' ');
+    padded.resize(Record::LIMIT + 1, b' ');
     fs::write(path, padded).unwrap();
     assert_eq!(inventory(&state.0, ID).err(), Some(Error::Damaged));
 }
@@ -473,4 +474,107 @@ fn an_index_is_not_proof_of_the_stored_objects() {
     change_binding(dir, &alias, "id", &alias);
     change_binding(dir, &alias, "suite_id", &alias);
     assert_eq!(suite(dir, &alias).err(), Some(Error::Damaged));
+}
+
+const ENVIRONMENT: &str = "environment_0123456789abcdef0123456789abcdef";
+
+fn example() -> Value {
+    serde_json::from_str(include_str!("environment.example.json")).unwrap()
+}
+
+/// The inventory in the example belongs to another manifest than [`MANIFEST`].
+fn prepared() -> (Scratch, Environment) {
+    let state = discovered();
+    let record = &mut example()["record"];
+    record["prepared"]["manifest_digest"] = json!(SHA);
+    let bytes = record["prepared"].to_string();
+    save_inventory(&state.0, ID, root(), SHA).unwrap();
+    let environment = Environment {
+        inventory_id: ID.into(),
+        prepared: modernflowbench_core::suite::prepared::Record::read(
+            bytes.as_bytes(),
+            &digest(&record["prepared"]),
+        )
+        .unwrap(),
+        service: None,
+        toolchain: Some("/opt/rust".into()),
+        artifact: Sha::try_from(record["artifact_digest"].as_str().unwrap().to_owned()).unwrap(),
+    };
+    (state, environment)
+}
+
+#[test]
+fn an_environment_comes_back_with_everything_that_was_prepared() {
+    let (state, mut before) = prepared();
+    let dir = state.0.as_path();
+    environment::save(dir, ENVIRONMENT, &before).unwrap();
+    let path = dir.join(format!("stage_{ENVIRONMENT}.json"));
+    let entry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut expected = example();
+    expected["record"]["prepared"]["manifest_digest"] = json!(SHA);
+    for (field, of) in [("prepared_digest", "prepared")] {
+        expected["record"][field] = json!(digest(&expected["record"][of]));
+    }
+    assert_eq!(entry["record"], expected["record"]);
+    let again = environment(dir, ENVIRONMENT).unwrap();
+    assert_eq!(again.inventory_id, ID);
+    assert_eq!(again.prepared, before.prepared);
+    assert_eq!(again.toolchain, before.toolchain);
+    assert_eq!(again.artifact, before.artifact);
+    assert_eq!(again.service, None);
+    let (first, second) = (
+        save_environment(dir, &before).unwrap(),
+        save_environment(dir, &before).unwrap(),
+    );
+    assert_ne!(first, second);
+    assert!(environment(dir, &first).is_ok());
+    assert_eq!(
+        environment::save(dir, ENVIRONMENT, &before),
+        Err(Error::Storage)
+    );
+
+    // Nothing that does not belong together can be saved.
+    before.service = Some(json!({}));
+    assert_eq!(save_environment(dir, &before), Err(Error::Damaged));
+    before.service = None;
+    before.toolchain = Some("opt/rust".into());
+    assert_eq!(save_environment(dir, &before), Err(Error::Damaged));
+    before.toolchain = None;
+    before.inventory_id = OTHER.into();
+    assert_eq!(save_environment(dir, &before), Err(Error::Unknown));
+}
+
+#[test]
+fn an_environment_stays_bound_to_its_inventory_service_and_record() {
+    let (state, before) = prepared();
+    let dir = state.0.as_path();
+    environment::save(dir, ENVIRONMENT, &before).unwrap();
+    let path = dir.join(format!("stage_{ENVIRONMENT}.json"));
+    let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let reopen = |change: &dyn Fn(&mut Value)| {
+        let mut entry = original.clone();
+        change(&mut entry["record"]);
+        entry["digest"] = json!(digest(&entry["record"]));
+        fs::write(&path, entry.to_string()).unwrap();
+        environment(dir, ENVIRONMENT).err()
+    };
+    assert_eq!(reopen(&|_| ()), None);
+    for change in [
+        &|r: &mut Value| r["id"] = json!(ENVIRONMENT.replace('0', "1")),
+        &|r: &mut Value| r["prepared"]["limits"]["tasks"] = json!(47),
+        &|r: &mut Value| r["service"] = json!({"port_env": "PORT"}),
+        &|r: &mut Value| r["toolchain"] = json!(b"opt"),
+        &|r: &mut Value| r["toolchain"] = json!(b"/opt/../rust"),
+        &|r: &mut Value| r["approved"] = json!(true),
+        &|r: &mut Value| {
+            r["prepared"]["manifest_digest"] = json!("a".repeat(64));
+            r["prepared_digest"] = json!(digest(&r["prepared"]));
+        },
+    ] as [&dyn Fn(&mut Value); 7]
+    {
+        assert_eq!(reopen(change), Some(Error::Damaged));
+    }
+    let newer = reopen(&|r| r["format"] = json!("environment-stage-2"));
+    assert_eq!(newer, Some(Error::Version));
+    assert_eq!(environment(dir, ID).err(), Some(Error::InvalidId));
 }

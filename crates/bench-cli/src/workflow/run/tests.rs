@@ -980,7 +980,10 @@ Also seen  Names of this computer. An agent can read and send them:
            but they identify this computer across runs.
 Runs       6, each for up to 15 min and 40 calls to the model
            and up to 6 more if a limit of the provider ends one
-At most    480 calls in 3 h, plus the checks
+Repeats    If a reply breaks off, the same request is sent again, at most twice in
+           a row and 10 times in each run. Both the broken call and the new one can
+           use up allowance or cost extra.
+At most    600 calls in 3 h, plus the checks
 Costs      You declare this as a subscription. It can still cost extra, for example
            when the included usage is used up. This program cannot prevent that.
 Connection A stand-in that costs nothing.
@@ -1001,7 +1004,7 @@ Keeps      Edits, answers and grades in private state, and this permission.",
     let screen = screen::screen(&bench.id, &job, &[]);
     for line in [
         "Model      example/Model-1.5, effort not set, the provider decides",
-        "At most    240 calls in 1 h 30 min, plus the checks",
+        "At most    300 calls in 1 h 30 min, plus the checks",
     ] {
         assert!(screen.lines().any(|shown| shown == line), "{screen}");
     }

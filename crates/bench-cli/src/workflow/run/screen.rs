@@ -9,7 +9,7 @@ use crate::{
         suite::check::{exact, time},
     },
 };
-use modernflowbench_core::suite::Namespace;
+use modernflowbench_core::suite::{MAX_BROKEN_REPLIES, Namespace};
 
 pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
     let (agent, route) = (&job.agent, &job.agent.subscription);
@@ -66,8 +66,20 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
     let more = format!("and up to {more} more if a limit of the provider ends one");
     let runs = [runs.as_str(), &more];
     entry("Runs", &runs[..1 + usize::from(attempts > places)]);
+    let resent = format!(
+        "a row and {MAX_BROKEN_REPLIES} times in each run. Both the broken call and the new one can"
+    );
+    entry(
+        "Repeats",
+        &[
+            "If a reply breaks off, the same request is sent again, at most twice in",
+            &resent,
+            "use up allowance or cost extra.",
+        ],
+    );
+    let all = attempts * (calls + MAX_BROKEN_REPLIES);
     let most = time(attempts * seconds);
-    let most = format!("{} calls in {most}, plus the checks", attempts * calls);
+    let most = format!("{all} calls in {most}, plus the checks");
     entry("At most", &[&most]);
     entry(
         "Costs",

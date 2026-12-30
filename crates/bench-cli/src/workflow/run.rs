@@ -596,7 +596,7 @@ impl Course<'_> {
     /// The approval belongs to exactly these terms. The ledger refuses it after
     /// somebody took it back.
     fn approve(&self, terms: Subscription) -> Result<(), Halt> {
-        let approved = self.broker.approve_subscription(terms, true, true);
+        let approved = self.broker.approve_subscription(terms, true, true, true);
         approved.map_err(|error| match error {
             broker::Error::Revoked => Halt::Withdrawn,
             broker::Error::Expired => Halt::Ended,

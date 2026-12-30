@@ -84,7 +84,7 @@ All external questions in this suite use one probe. If it needs a missing functi
 
 ### Link the probe
 
-The verifier compiles the probe against the library that Cargo built. Cargo itself reports [where it put every file](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages), including procedural macros for the host and the search paths of build scripts. The [explicit target](https://doc.rust-lang.org/cargo/reference/config.html#buildtarget) can change: an edit may add or remove the native one, whatever `recipe.artifact` names. If the probe does not link, the compiler tries once more with `-Cpanic=abort`, because an edit can force the library to abort. If that fails too, type checks without a linker decide who is responsible.
+The verifier compiles the probe against the library that Cargo built. Cargo itself reports [where it put every file](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages), including procedural macros for the host and the search paths of build scripts. The [explicit target](https://doc.rust-lang.org/cargo/reference/config.html#buildtarget) can change: an edit may add or remove the native one, whatever `recipe.artifact` names. To find the file then, the verifier also looks without the first folder of that path. A profile with the name of a folder in its own output, such as `examples/examples/tool`, could lead to another program there, so `review` refuses it. If the probe does not link, the compiler tries once more with `-Cpanic=abort`, because an edit can force the library to abort. If that fails too, type checks without a linker decide who is responsible.
 
 | What happened | Result |
 | --- | --- |

@@ -46,6 +46,16 @@ pub fn review(
     {
         return Err(Error::Unsupported("prepared Cargo project required"));
     }
+    // An edit can remove an explicit target, so the verifier also looks without
+    // the first folder. Where that is the profile, `examples/examples/tool`
+    // would lead to `examples/tool`, another program of the same build.
+    let folders: Vec<_> = prepared.recipe.artifact.splitn(3, '/').collect();
+    let repeated = matches!(folders[..], [first, second, _] if first == second);
+    if repeated && prepared.recipe.argv[0] == "/tools/bin/cargo" {
+        return Err(Error::Unsupported(
+            "the Cargo profile has the name of a folder in its own output, such as `examples`",
+        ));
+    }
     let script = digest(&json!([
         linux::identity(),
         include_str!("project.rs"),

@@ -256,6 +256,63 @@ fn both_the_review_and_original_snapshot_are_required_before_installation() {
     assert!(review(&record, Probe::Executable, None, prepared::LIMITS, 2).is_err());
 }
 
+/// If an edit deletes `examples/tool.rs` in the first of these projects, the
+/// lookup would find the ordinary program `tool` in the folder of the profile.
+#[test]
+fn a_profile_cannot_have_the_name_of_a_folder_in_it() {
+    let (record, base) = example();
+    let cargo = |options: &[&str], artifact: &str| {
+        let mut record = record.clone();
+        let command = ["/tools/bin/cargo", "build", "--frozen"];
+        record.recipe.argv = command.iter().chain(options).map(|&s| s.into()).collect();
+        record.recipe.artifact = artifact.into();
+        record
+    };
+    let named = |record: &Record| review(record, Probe::Executable, None, prepared::LIMITS, 2);
+    let programs = ["--bins", "--examples", "--profile", "examples"];
+    for refused in [
+        cargo(&programs, "examples/examples/tool"),
+        cargo(&programs, "examples/examples/libtool.rlib"),
+        cargo(&["--profile", "deps"], "deps/deps/tool"),
+    ] {
+        let artifact = &refused.recipe.artifact;
+        let Err(Error::Unsupported(message)) = named(&refused) else {
+            panic!("accepted {artifact}");
+        };
+        assert!(message.contains("profile"), "{message}");
+        // Nobody can approve it with a document from elsewhere either.
+        let mut pin = named(&record).unwrap();
+        pin.prepared_digest = refused.digest().try_into().unwrap();
+        let dir = crate::broker::tests::Scratch::new();
+        let store = Store::create(&dir.0.join("store")).unwrap();
+        let capacity = Capacity {
+            available: Limits::FIXTURE,
+            committed: Limits::default(),
+            emergency: Limits::default(),
+            enforced: true,
+        };
+        let (tools, approved) = (Installation::default(), pin.digest());
+        let result = Project::open(&store, &base, &refused, tools, pin, &approved, capacity);
+        assert_eq!(result.err(), Some(Error::Unsupported(message)));
+    }
+    for artifact in [
+        "examples/tool",
+        "examples/deps/tool",
+        "release/examples/tool",
+        "x86_64-unknown-linux-gnu/release/tool",
+        "x86_64-unknown-linux-gnu/examples/examples/tool",
+        "debug/debug",
+    ] {
+        assert!(named(&cargo(&[], artifact)).is_ok(), "{artifact}");
+    }
+    // Only Cargo has such folders, so only its files are looked up elsewhere.
+    let mut script = cargo(&[], "out/out/tool");
+    let tool = script.tools["/tools/bin/cargo"].clone();
+    script.tools.insert("/usr/bin/make".into(), tool);
+    script.recipe.argv = vec!["/usr/bin/make".into()];
+    assert!(named(&script).is_ok());
+}
+
 #[test]
 fn regression_manifest_comes_from_the_original_at_the_recipe_root() {
     let (mut record, _) = example();

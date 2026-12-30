@@ -4434,6 +4434,7 @@ TEST_USERS = {
     CLI + "broker/tests.rs": (CLI,),
     CLI + "broker/tests/concurrent.rs": (CLI + "trial/",),
     CLI + "suite/tests.rs": (CLI + "suite/", CLI + "trial/"),
+    CLI + "trial/harness/opencode/tests.rs": (CLI + "trial/harness/opencode/",),
     CLI + "trial/tests": (CLI + "trial/",),  # And the files in trial/tests/.
     "crates/bench-core/examples/lock_suite.rs": ("scripts/check-suite.py",),
 }

@@ -1,0 +1,57 @@
+# OpenCode in the sandbox
+
+[Settings](../crates/bench-cli/src/trial/harness/opencode.rs) · [Relay](../crates/bench-cli/src/trial/harness/relay.py) · [Lab](../crates/bench-cli/src/trial/harness/opencode/lab.rs) · [Protocol](trials.md#private-executable-protocol-v3)
+
+The controller can run the installed OpenCode 2.6.7 as the worker of a trial. So far only scripted replies have answered it. There is no command for this, no live model and no account.
+
+Use `Installed::opencode` on the program before `Runner::create_installed` or `Runner::open_installed`. It accepts exactly one build for Linux x86-64 (SHA-256 `cff1806e924875ca92d97f15c9c50d3a61c85a8d7d5a6a5f1d5ab3e82ccab9f1`, the one in Arch package 2.6.7-1). Another build can print other events or send other requests, so it needs its own check first ([#96](https://github.com/IvanDuran02/ModernFlowBench/issues/96)).
+
+## Compared with an ordinary start
+
+OpenCode runs once per trial as `opencode run --standalone --format json --title trial` in `/work`, with an empty home folder apart from the files of the arm. The controller writes all settings. They never come from the user's own OpenCode, and they are the same in every arm.
+
+| Setting | Here | Ordinary start | Can it change a result? |
+| --- | --- | --- | --- |
+| Instructions | `AGENTS.md` of the project, otherwise its `CLAUDE.md`. Also those in subfolders and in the home folder | The same files | No. The first requests were identical |
+| Project settings, agents, commands, plugins, skills | Off, and refused in an arm | [Loaded](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/config.mdx) | Yes, so nothing is left out silently |
+| Compaction | Off | [On](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/compaction.mdx) | **Yes, in long tasks.** Where a session would be summarized and go on, a trial fails at the limit of the model or of a request ([#102](https://github.com/IvanDuran02/ModernFlowBench/issues/102)) |
+| Tools | `read`, `glob`, `grep`, `shell` and `edit` with `write`, or `patch` for GPT-5 | [Also](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/tools.mdx) web, questions, subagents, skills and MCP | Yes. The sandbox has no network and nobody can answer |
+| Permissions | These tools may do everything, also outside the project | [Some actions ask first](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/permissions.mdx) | Only where somebody would say no. The sandbox is the limit |
+| Title of the session | Fixed | A second request to the model writes it | No, and it saves a call |
+| Time limits for a reply | Off | After a while OpenCode asks again | No. The trial has its own deadline, and a slow reply is not paid for twice |
+| Snapshots | Off | [On](https://github.com/anomalyco/opencode/blob/v2.6.7/services/site/src/docs/content/snapshots.mdx), for undo | No |
+| Updates, sharing, model list | Off | Uses the network | No |
+
+OpenCode also offers `opencode_worktree_remove` although no rule allows it. In the lab it refused the project, a subfolder and `/tmp`, and left them intact.
+
+An arm with OpenCode settings, agents, commands, plugins or skills is refused before a run exists, with `Config("OpenCode settings or skills in an arm")`. This covers `opencode.json`, `opencode.jsonc`, `.opencode/`, `.claude/skills/`, `.agents/skills/` and, in the home folder, everything of OpenCode except its `AGENTS.md`. Mark such a component as `blocked_host` in the [profile](suite.md) and accept a `portable` comparison, or keep it out of the comparison.
+
+## Answer and calls
+
+The answer is the text of the last step, after all work in the background. OpenCode has to exit with 0 and report that this step ended normally. Everything else follows the [table of endings](trials.md#private-executable-protocol-v3). Output that the relay cannot read counts as `broken_exchange`, so the trial is invalid and neither a loss nor a pass.
+
+| What the model does | What OpenCode does |
+| --- | --- |
+| Calls `bash` | Runs it as `shell` and says so. The history keeps `bash` |
+| Calls another unknown tool, or sends arguments that are no JSON | Reports the mistake to the model, which can go on |
+| Replies with nothing, stops at the token limit or gives an unknown reason for stopping | Asks again. After three replies without an answer or without an end it exits with 1 |
+| Starts a command that takes longer than its limit | Moves it to the background, waits for it before it exits and tells the model the result |
+| Leaves a process behind | Does not wait for it, even if the process holds the output open |
+
+Each of these calls counts like any other. The coordinator approves the names of tools that OpenCode offers. A name in the history is only a report, so any name of 1 to 64 letters, digits, `_` and `-` may stand there.
+
+## Needs
+
+- The [requirements for trials](trials.md#requirements) and ripgrep as `/usr/bin/rg`. Without it, OpenCode's `glob` and `grep` fail in the sandbox, because they cannot download it. `Installed::opencode` refuses such a computer.
+- About 22 MB of `/tmp` and 1 to 4 MB of the home folder for OpenCode itself. In the lab 512 MiB of memory, 96 processes and threads and 64 MiB for each of these folders were enough, without a compiler.
+- About one second until the first request.
+
+## Reproduce
+
+The ordinary tests use a stand-in that prints the events of OpenCode. The lab needs the real program and never contacts a provider or reads your settings:
+
+```sh
+cargo test --locked --release -p modernflowbench --lib -- --ignored --test-threads=4 harness::opencode::lab
+```
+
+Set `BENCH_TEST_OPENCODE` if the program is not `/usr/bin/opencode`. The lab edits with both kinds of tools, runs a failing command and answers. It also covers unknown tools, processes left behind, an idle connection, a deadline, a cancellation, three signals during an open call, and replies that OpenCode cannot use.

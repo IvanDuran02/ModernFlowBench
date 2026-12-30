@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 #[cfg(test)]
+mod lab;
+#[cfg(test)]
 mod tests;
 
 /// The standalone Linux x86-64 program of version 2.6.7. No other build has

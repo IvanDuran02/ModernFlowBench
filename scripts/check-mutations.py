@@ -19,6 +19,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
 SHARDS = range(1, 13)
+# Seconds for one mistake: a small build and one test. More means that it hangs.
+REPLAY = 180
+# The first run builds everything and then runs all tests of a crate.
+UNCHANGED = 600
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
@@ -2929,8 +2933,13 @@ CASES = [
     ("repo", "scripts/check-mutations.py", "for name in " "failures.split())",
      'for name in ' 'failures.split()) and " ... FAILED" in output',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'stderr=subprocess.PIPE, ' 'text=True, timeout=180',
-     'stderr=subprocess.STDOUT, text=True, timeout=180', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'stderr=subprocess.PIPE, ' 'text=True, timeout=limit',
+     'stderr=subprocess.STDOUT, text=True, timeout=limit', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'timeout=' 'limit,\n    )', 'timeout=None,\n    )', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'limit=' 'REPLAY', 'limit=UNCHANGED', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'test, ' 'UNCHANGED)', 'test)', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'except subprocess.' 'TimeoutExpired as error:',
+     'except ZeroDivisionError as error:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'AssertionError: " in ' 'result.stderr', 'AssertionError: " in result.stdout + result.stderr',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", '{old}\\n{result.stdout}' '\\n{result.stderr}', '{old}\\n{result.stdout}',
@@ -6313,7 +6322,7 @@ def check_compiled(cases):
             raise RuntimeError(f"Missing tests in {crate} {binary}: {sorted(required - names)}")
 
 
-def run(work, crate, test):
+def run(work, crate, test, limit=REPLAY):
     return subprocess.run(
         command(crate, test), cwd=work,
         # Copies stay small without debug information. A test that fails can
@@ -6322,7 +6331,7 @@ def run(work, crate, test):
              "TMPDIR": str(work / "tmp")},
         # Children of a test inherit stderr and can write into the middle of a
         # line. Libtest reports on stdout, so keep the two apart.
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=limit,
     )
 
 
@@ -6341,7 +6350,10 @@ def prepare(base, assigned=()):
               ("repo", "check-linux-labs.py"), ("repo", "check-scan-memory.py")]
     scripts = {test for *_, test in assigned if test.endswith(".py")} - {test for _, test in always}
     for crate, test in always + [("repo", test) for test in sorted(scripts)]:
-        baseline = run(base, crate, test)
+        try:
+            baseline = run(base, crate, test, UNCHANGED)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"{test or crate} needs over {UNCHANGED} seconds without a mistake") from error
         if baseline.returncode:
             raise RuntimeError(f"{test or crate} fails without a mistake\n{baseline.stdout}\n{baseline.stderr}")
 

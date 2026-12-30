@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -90,7 +91,7 @@ def check_unmodified(root):
     """A script that fails without a mistake would seem to catch every mistake."""
     ran = []
 
-    def run(work, crate, test):
+    def run(work, crate, test, limit=None):
         ran.append(test)
         return subprocess.CompletedProcess([], int(test == "check-prepared.py"), "output", "reason")
 
@@ -108,6 +109,37 @@ def check_unmodified(root):
 
 with tempfile.TemporaryDirectory() as directory:
     check_unmodified(Path(directory))
+
+
+def check_limits(root):
+    """The first run builds everything and runs all tests. A mistake that hangs is stopped much earlier."""
+    limits, slow = [], []
+    failed = "\nfailures:\n    tests::parent\n\ntest result: FAILED."
+
+    def start(command, timeout=None, **_):
+        limits.append(timeout)
+        if command[-1] in slow:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return subprocess.CompletedProcess(command, 101 if command[-1] == "parent" else 0, failed, "")
+
+    with patch.object(subprocess, "run", start), redirect_stdout(None):
+        runner["prepare"](root / "base")
+        assert len(limits) > 3 and set(limits) == {600}, f"limits without a mistake: {limits}"
+        limits.clear()
+        (root / "sample").write_text("right")
+        runner["replay"](root, [("repo", "sample", "right", "wrong", "parent")], [0])
+        assert limits == [180], f"limit of one mistake: {limits}"
+        slow.append("")
+        try:
+            runner["prepare"](root / "slow")
+            error = None
+        except Exception as raised:
+            error = str(raised)
+        assert error == "cli needs over 600 seconds without a mistake", error
+
+
+with tempfile.TemporaryDirectory() as directory:
+    check_limits(Path(directory))
 
 
 def check_selection(root):

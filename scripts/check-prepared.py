@@ -67,14 +67,18 @@ for key, value in [("tasks", 7), ("cpu_percent", 6401), ("timeout_seconds", 3601
 helpers = root.parents[3] / "bench-cli/src/prepare"
 
 
-def detect(files, entry, target=None, service=False):
-    """One selection, or the list of open questions as (reason, found)."""
+def expect(wanted, files, entry, target=None, service=False, key=None):
+    """Compare the open questions as (reason, found), or one field of the selection."""
     output = io.StringIO()
     with patch("sys.stdin", io.StringIO(json.dumps([files, entry, target, service]))), \
             patch("resource.setrlimit"), redirect_stdout(output):
-        runpy.run_path(str(helpers / "detect.py"))
-    answer = json.loads(output.getvalue())
-    return [(i["reason"], i["found"]) for i in answer["issues"]] or answer
+        try:
+            runpy.run_path(str(helpers / "detect.py"))
+            answer = json.loads(output.getvalue())
+        except Exception as error:
+            answer = dict(issues=[dict(reason="crash", found=type(error).__name__)])
+    answer = [(i["reason"], i["found"]) for i in answer["issues"]] or answer.get(key)
+    assert answer == wanted, f"detected {answer} instead of {wanted} for {files}"
 
 
 # The expected programs and libraries come from `cargo metadata` 1.100.0.
@@ -110,43 +114,40 @@ for text, sources, targets in [
     (new, ["examples/demo.rs"], []),
 ]:
     inputs = {"Cargo.toml": text, **dict.fromkeys(sources, "")}
-    answer = detect(inputs, "Cargo.toml")
-    if len(targets) == 1:
-        assert answer["target"] == targets[0], (text, sources, answer)
-    else:
-        assert answer == [("rust_target", targets or "Cargo.toml")], (text, sources, answer)
+    question = [("rust_target", targets or "Cargo.toml")]
+    expect(targets[0] if len(targets) == 1 else question, inputs, "Cargo.toml", key="target")
+    expect(question, inputs, "Cargo.toml", "bin:absent")
     # The same choices hold for a crate in a subfolder.
     nested = {f"crate/{name}": data for name, data in inputs.items()}
     for name in targets:
-        assert detect(inputs, "Cargo.toml", name)["target"] == name
-        assert detect(nested, "crate/Cargo.toml", name)["target"] == name
-    assert detect(inputs, "Cargo.toml", "bin:absent") == [("rust_target", targets or "Cargo.toml")]
+        expect(name, inputs, "Cargo.toml", name, key="target")
+        expect(name, nested, "crate/Cargo.toml", name, key="target")
 
-crate = {"crate/Cargo.toml": new, "crate/src/lib.rs": ""}
+entry = "crate/Cargo.toml"
+crate = {entry: new, "crate/src/lib.rs": ""}
 workspace = {**crate, "Cargo.toml": "[workspace]\n"}
-refused_member = [("workspace", "crate/Cargo.toml")]
-assert detect(workspace, "crate/Cargo.toml") == refused_member
-assert detect({**crate, "crate/Cargo.toml": new + "workspace = '../other'\n"}, "crate/Cargo.toml") == refused_member
-assert detect({**crate, "Cargo.toml": new}, "crate/Cargo.toml")["target"] == "lib:my-unit"
-assert detect({**workspace, "crate/Cargo.toml": new + "[workspace]\n"}, "crate/Cargo.toml")["target"] == "lib:my-unit"
+expect([("workspace", entry)], workspace, entry)
+expect([("workspace", entry)], {**crate, entry: new + "workspace = '../other'\n"}, entry)
+expect("lib:my-unit", {**crate, "Cargo.toml": new}, entry, key="target")
+expect("lib:my-unit", {**workspace, entry: new + "[workspace]\n"}, entry, key="target")
 # Only the selected manifest and those above it can block. Others are hints.
 for broken in ["[package\n", "a = " + "[" * 5000, None, "lib = 3\n"]:
-    fixture_file = "crate/tests/bad/Cargo.toml"
-    assert detect({**crate, fixture_file: broken}, "crate/Cargo.toml")["settings"] == [f"{fixture_file} (unreadable)"]
-    assert detect({**crate, "crate/Cargo.toml": broken}, "crate/Cargo.toml") == [("metadata", "crate/Cargo.toml")]
-settings = {**crate, "crate/Cargo.toml": new + "build = 'gen.rs'\n", "macro/Cargo.toml": "[lib]\nproc-macro = true\n",
+    other = "crate/tests/bad/Cargo.toml"
+    expect([f"{other} (unreadable)"], {**crate, other: broken}, entry, key="settings")
+    expect([("metadata", entry)], {**crate, entry: broken}, entry)
+settings = {**crate, entry: new + "build = 'gen.rs'\n", "macro/Cargo.toml": "[lib]\nproc-macro = true\n",
             "macro/build.rs": "", ".cargo/config.toml": ""}
-assert detect(settings, "crate/Cargo.toml")["settings"] == [
-    ".cargo/config.toml", "crate/gen.rs", "macro/Cargo.toml (proc macro)", "macro/build.rs"]
+expect([".cargo/config.toml", "crate/gen.rs", "macro/Cargo.toml (proc macro)", "macro/build.rs"],
+       settings, entry, key="settings")
 pin = "[toolchain]\nchannel = '1.100.0'\n"
 for found, channel in [({"rust-toolchain.toml": pin}, "1.100.0"), ({"rust-toolchain": "stable\n"}, "stable"),
                        ({"rust-toolchain": pin}, "1.100.0"),
                        ({"crate/rust-toolchain": "beta", "rust-toolchain": "stable"}, "beta")]:
-    assert detect({**crate, **found}, "crate/Cargo.toml")["channel"] == channel
-for found, reason in [({"rust-toolchain.toml": pin, "rust-toolchain": "stable"}, "toolchain_pin"),
-                      ({"rust-toolchain.toml": "[toolchain]\npath = '/opt/rust'\n"}, "metadata"),
-                      ({"rust-toolchain": "../rust"}, "metadata")]:
-    assert detect({**crate, **found}, "crate/Cargo.toml")[0][0] == reason
+    expect(channel, {**crate, **found}, entry, key="channel")
+both = {"rust-toolchain.toml": pin, "rust-toolchain": "stable"}
+expect([("toolchain_pin", ["rust-toolchain", "rust-toolchain.toml"])], {**crate, **both}, entry)
+for found in [{"rust-toolchain.toml": "[toolchain]\npath = '/opt/rust'\n"}, {"rust-toolchain": "../rust"}]:
+    expect([("metadata", entry)], {**crate, **found}, entry)
 
 sql = {"db/migrate.sql": "x", "db/seed.sql": "x"}
 code = "import os.path, sqlite3\nfrom http.server import HTTPServer\n"
@@ -155,23 +156,24 @@ for found in [{"api/app.py": code}, {"api/app.py": code + "from rates import X\n
               {"api/app.py": code + "from . import rates\n"},
               {"api/app.py": code, "requirements.txt": "# none\n\n"},
               {"api/app.py": code, "pyproject.toml": "[project]\noptional-dependencies = {dev = ['flask']}\n"}]:
-    answer = detect({**found, **sql}, "api/app.py")
-    assert (answer["migration"], answer["seed"]) == ("db/migrate.sql", "db/seed.sql"), found
-for found, questions in [
-    ({"app.py": code + "import flask.views\n"}, [("python_packages", ["flask"])]),
-    ({"app.py": code + "import flask, psycopg\n"}, [("database", ["psycopg"])]),
-    ({"app.py": code, "requirements.txt": "flask>=3\n"}, [("python_packages", ["flask"])]),
-    ({"app.py": code, "pyproject.toml": "[project]\ndependencies = ['flask>=3']\n"}, [("python_packages", ["flask"])]),
-    ({"app.py": "def"}, [("metadata", "app.py")]),
-    ({"app.py": code, "db/migrations/1.sql": "x"}, [("migration", ["db/migrate.sql", "db/migrations"])]),
+    expect("db/migrate.sql", {**found, **sql}, "api/app.py", key="migration")
+    expect("db/seed.sql", {**found, **sql}, "api/app.py", key="seed")
+for found, question in [
+    ({"app.py": code + "import flask.views\n"}, ("python_packages", ["flask"])),
+    ({"app.py": code + "import flask, psycopg\n"}, ("database", ["psycopg"])),
+    ({"app.py": code, "requirements.txt": "flask>=3\n"}, ("python_packages", ["flask"])),
+    ({"app.py": code, "pyproject.toml": "[project]\ndependencies = ['flask>=3']\n"}, ("python_packages", ["flask"])),
+    ({"app.py": "def"}, ("metadata", "app.py")),
+    ({"app.py": code, "db/migrations/1.sql": "x"}, ("migration", ["db/migrate.sql", "db/migrations"])),
 ]:
-    assert detect({**found, **sql}, "app.py") == questions, found
+    expect([question], {**found, **sql}, "app.py")
 two = {"api/app.py": code, "api/db/seed.sql": "x", **sql}
-assert detect(two, "api/app.py") == [("seed", ["api/db/seed.sql", "db/seed.sql"])]
-assert "seed" not in detect(two, "api/app.py", None, True), "keep the supplied service settings"
+expect([("seed", ["api/db/seed.sql", "db/seed.sql"])], two, "api/app.py")
+# Supplied service settings replace the search for SQL files.
+expect(None, two, "api/app.py", service=True, key="seed")
 folder = {"app.py": code, "db/seed.sql": "x", "db/migrations/README.md": "x"}
-assert detect(folder, "app.py") == [("migration", [])]
-assert detect({**folder, "db/migrations/1.sql": "x"}, "app.py")["migration"] == "db/migrations"
+expect([("migration", [])], folder, "app.py")
+expect("db/migrations", {**folder, "db/migrations/1.sql": "x"}, "app.py", key="migration")
 
 launch = runpy.run_path(str(helpers / "limits.py"))["launch"]
 outcome = runpy.run_path(str(helpers / "build.py"))["outcome"]

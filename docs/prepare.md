@@ -105,7 +105,7 @@ Preparation streams at most 2 GiB of tools through SHA-256. `Installation::verif
 
 ## What the lab measured
 
-On one Arch Linux x86-64 host with Rust 1.100.0, the release controller took 621 ms to resolve and hash 93 files (608,714,031 bytes) and construct the proposal. Checking their metadata took 67 µs on average over 100 calls in the same process. This was one run with no attempt to clear the filesystem cache.
+On one Arch Linux x86-64 host with Rust 1.100.0, the release controller took 621 ms to resolve and hash 93 files (608,714,031 bytes) and construct the proposal. Checking their metadata took 67 µs on average over 100 calls in the same process. This was one run with no attempt to clear the filesystem cache. With rustdoc, Clippy and rustfmt it was 98 files (646,233,143 bytes) in 478 ms, and 77 µs per check.
 
 With the default development profile the same source gave different Rust archives in two clean builds. The template disables incremental compilation. Both fresh builds then produced the same archive. The synthetic build script checked the read-only work tree and created a marker that must be absent at the start of each build. Removing the required README caused a build failure. That standalone case also passed on [hosted Ubuntu](https://github.com/IvanDuran02/ModernFlowBench/actions/runs/52596215922).
 

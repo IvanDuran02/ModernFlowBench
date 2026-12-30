@@ -16,6 +16,8 @@ import time
 DATABASE = Path("/tmp/service.sqlite3")
 PORT = 8080  # Each launch has its own network namespace.
 BODY = 65536
+# Preparation asks only this. The reader exempts exactly these bytes.
+COUNT = "SELECT count(*) FROM sqlite_schema"
 
 
 class ProjectFailure(Exception):
@@ -206,14 +208,15 @@ def committed(sql):
         raise RuntimeError("query before teardown")
     if len(sql.encode()) > 4096:
         raise ValueError("query limit")
-    result = subprocess.run([sys.executable, "-I", "-S", "-c", QUERY], input=sql.encode(),
+    result = subprocess.run([sys.executable, "-I", "-S", "-c", QUERY, COUNT], input=sql.encode(),
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             timeout=2, check=True)
     answer = json.loads(result.stdout)
     if answer == "query-format":
         raise ValueError(
             "SQLite before 3.53.2 can lose oversized printf() and format() results. "
-            "Avoid these functions or use a newer SQLite."
+            "Remove them from the query and the database schema or use a newer SQLite. "
+            "Either name counts before an opening bracket or a comment, and anywhere in a virtual table."
         )
     if answer == "query-quotes":
         raise ValueError(
@@ -232,7 +235,7 @@ def committed(sql):
 def check_api(root, document):
     try:
         run_api(root, document, [])
-        committed("SELECT count(*) FROM sqlite_schema")
+        committed(COUNT)
     except (ProjectFailure, CapacityError) as error:
         return str(error)
     return None

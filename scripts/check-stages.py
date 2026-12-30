@@ -63,4 +63,45 @@ for (stage, key), sample in zip(objects, examples, strict=True):
     ]:
         changed = {**record, field: value}
         assert not validator.is_valid(dict(entry, record=changed)), f"invalid {field}"
-print("Private discovery, suite and plan records match their independent examples.")
+
+
+def check(schema_file, example_file, record, invalid):
+    """Compare an example with values computed here, then break every field."""
+    schema = json.loads(schema_file.read_text())
+    Validator.check_schema(schema)
+    validator = Validator(schema)
+    encoded = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+    entry = dict(record=record, digest=sha256(encoded).hexdigest())
+    assert entry == json.loads(example_file.read_text()), f"wrong {example_file.name}"
+    validator.validate(entry)
+    for field in record:
+        incomplete = record.copy()
+        del incomplete[field]
+        assert not validator.is_valid(dict(entry, record=incomplete)), f"missing {field}"
+    for field, value in invalid:
+        assert not validator.is_valid(dict(entry, record={**record, field: value})), f"invalid {field}"
+    assert not validator.is_valid(dict(entry, approved=True)), "extra field"
+
+
+root = folder.parents[2]
+prepared = json.loads((root / "bench-core/src/suite/prepared/example.json").read_text())["record"]
+pinned = sha256(json.dumps(prepared, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+digits = "0123456789abcdef" * 2
+check(folder / "environment.schema.json", folder / "environment.example.json", dict(
+    format="environment-stage-1", id="environment_" + digits, inventory_id="inventory_" + digits,
+    prepared_digest=pinned, prepared=prepared, service=None, toolchain=list(b"/opt/rust"),
+    artifact_digest=sha256(b"synthetic library").hexdigest(),
+), [
+    ("format", "environment-stage-2"), ("id", "inventory_" + digits), ("inventory_id", "../inventory"),
+    ("prepared_digest", "F" * 64), ("prepared", {}), ("service", []), ("toolchain", [46]),
+    ("toolchain", [47, 0]), ("artifact_digest", None), ("approved", True),
+])
+grants = folder.parent / "permission"
+check(grants / "schema.json", grants / "example.json", dict(
+    format="grant-1", id="grant_" + digits, operation="build", subject=pinned,
+    user=1000, granted_ms=1767225600000,
+), [
+    ("format", "grant-2"), ("id", "stage_" + digits), ("operation", "send"), ("subject", "*"),
+    ("user", -1), ("granted_ms", 1.5), ("until", "forever"),
+])
+print("Private discovery, environment, suite, plan and permission records match their independent examples.")

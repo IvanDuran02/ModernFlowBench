@@ -14,6 +14,7 @@ use crate::broker::{
     storage::{self, DirectoryLock},
 };
 use crate::supervisor::{Clock, Limits, Pool, Pressure};
+pub use computer::free;
 use computer::{Computer, normalized};
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate, params,

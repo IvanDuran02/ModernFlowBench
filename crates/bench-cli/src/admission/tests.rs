@@ -280,6 +280,42 @@ fn invalid_vectors_and_large_numbers() {
 }
 
 #[test]
+fn a_job_without_a_pool_gets_what_all_groups_above_it_leave() {
+    let dir = files();
+    let machine = fake(&dir.0);
+    let folder = File::open(&dir.0).unwrap();
+    let uid = rustix::process::geteuid().as_raw();
+    assert_eq!(machine.free(&folder), Err(Unmeasured("cgroup.controllers")));
+    let mut group = "sys/fs/cgroup".to_owned();
+    for (part, ram, expected) in [
+        ("user.slice".into(), "max", 2048),
+        (format!("user-{uid}.slice"), "900", 900),
+        (format!("user@{uid}.service"), "max", 900),
+        ("app.slice".into(), "300", 300),
+    ] {
+        group = format!("{group}/{part}");
+        for (key, value) in [
+            ("cgroup.controllers", "memory"),
+            ("memory.max", ram),
+            ("memory.high", "max"),
+            ("memory.current", "0"),
+            ("memory.stat", "inactive_file 0"),
+        ] {
+            write(&dir.0, &format!("{group}/{key}"), value);
+        }
+        if group.contains('@') {
+            let free = machine.free(&folder).unwrap();
+            assert_eq!((free.ram_bytes, free.scratch_bytes), (expected, 1000));
+        }
+    }
+    // A group that cannot be looked at may have a lower limit.
+    let group = dir.0.join(group);
+    fs::rename(&group, group.with_extension("old")).unwrap();
+    std::os::unix::fs::symlink(&group, &group).unwrap();
+    assert_eq!(machine.free(&folder), Err(Unmeasured("app.slice")));
+}
+
+#[test]
 fn ancestor_limits_and_bad_measurements() {
     let dir = setup();
     let a = open(&dir.0);

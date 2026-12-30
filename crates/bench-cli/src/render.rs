@@ -1,17 +1,20 @@
 use crate::Demo;
 use serde_json::Value;
 
+/// Can move the cursor, start another line or turn the reading direction.
+pub(crate) fn moves(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{fffe}' | '\u{ffff}' | '\u{2028}' | '\u{2029}' | '\u{061c}'
+        )
+        || matches!(c, '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Keep untrusted strings on one line, outside CI directives and formulas.
 /// XML/HTML escaping is a separate step and always uses a text context.
 pub fn plain(s: &str) -> String {
-    let mut text = s
-        .replace(
-            |c: char| {
-                c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}' | '\u{2028}' | '\u{2029}' | '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            },
-            " ",
-        )
-        ;
+    let mut text = s.replace(moves, " ");
     for marker in [':', '#'] {
         let pair = marker.to_string().repeat(2);
         while text.contains(&pair) {

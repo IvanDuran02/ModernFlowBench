@@ -3,7 +3,7 @@
 use super::planted;
 use crate::remote::{
     Key,
-    reply::{Told, outside, read},
+    reply::{Told, Trace, read, trace},
 };
 use serde_json::{Value, json};
 
@@ -23,6 +23,10 @@ fn events(pieces: &[Value]) -> String {
 
 fn told(pieces: &[Value]) -> Told {
     read(events(pieces).as_bytes(), &key())
+}
+
+fn unreadable(field: &str) -> Told {
+    Told::Unreadable(field.into())
 }
 
 fn delta(delta: Value) -> Value {
@@ -119,12 +123,8 @@ fn remote_reply_is_joined_as_the_client_does_it() {
         text.replace('\n', "\r\n"),
         text.replace('\n', "\r"),
         format!("\u{feff}{text}"),
-        // A stream may have fields of its own, and a piece the same text twice.
+        // A stream may have fields of its own.
         format!("other: 1\n{text}"),
-        text.replace(
-            "\"delta\":{\"content\"",
-            "\"text\":\"x\",\"delta\":{\"content\"",
-        ),
         text.trim_end().to_owned(),
         events(&[
             delta(json!({"content":"x"})),
@@ -141,6 +141,14 @@ fn remote_reply_is_joined_as_the_client_does_it() {
             "{text:?} {told:?}"
         );
     }
+    // Empty fields and other words for the end change nothing.
+    let mut last = end("stop");
+    last["choices"][0]["native_finish_reason"] = json!("STOP");
+    last["choices"][0]["message"] = Value::Null;
+    let empty = json!({"content":"x","function_call":null,"annotations":[],"audio":{},"name":""});
+    let (whole, _) = complete(&[delta(empty), last, bill(usage()), done()]);
+    let message = json!({"role":"assistant","content":"x"});
+    assert_eq!(whole["choices"][0]["message"], message);
     // Nothing but an end is a reply without text.
     let (whole, _) = complete(&[end("length"), bill(usage()), done()]);
     let message = json!({"role":"assistant","content":null});
@@ -163,7 +171,7 @@ fn remote_reply_without_its_proper_end_is_cut_off() {
     for (missing, field) in [(1, "finish_reason"), (3, "[DONE]")] {
         let mut pieces = good.to_vec();
         pieces.remove(missing);
-        assert_eq!(told(&pieces), Told::Unreadable(field));
+        assert_eq!(told(&pieces), unreadable(field));
     }
     // Cut at every byte, also within a letter.
     let whole = events(&[
@@ -196,15 +204,19 @@ fn remote_reply_without_its_proper_end_is_cut_off() {
             assert_eq!(told(&pieces), Told::Failed, "{piece} {place}");
         }
         // Mostly nothing comes after it.
-        assert_eq!(told(&[good[0].clone(), piece]), Told::Failed);
+        assert_eq!(told(&[good[0].clone(), piece.clone()]), Told::Failed);
+        // In doubt it does not count as broken.
+        for pieces in [[json!({}), piece.clone()], [piece, json!({})]] {
+            assert_eq!(told(&pieces), unreadable("choices"));
+        }
     }
 }
 
 #[test]
 fn remote_reply_says_who_paid() {
-    let who = |pieces: &[Value]| match outside(events(pieces).as_bytes()) {
-        Some((cost, field)) => Err((cost, field)),
-        None => Ok(told(pieces)),
+    let who = |pieces: &[Value]| match trace(events(pieces).as_bytes()) {
+        Trace::Outside(cost, field) => Err((cost, field)),
+        _ => Ok(told(pieces)),
     };
     let paid = |usage: Value| {
         who(&[
@@ -270,6 +282,19 @@ fn remote_reply_says_who_paid() {
             (Some(4120), &json!(1200))
         );
     }
+    // A second bill that nobody can read is no proof.
+    for (other, field) in [
+        (source(json!("go"), json!("0.5")), COST),
+        (json!({"cost":0}), SOURCE),
+        (json!({"opencode":{"list_cost":0.5}}), SOURCE),
+    ] {
+        for pieces in [[usage(), other.clone()], [other, usage()]] {
+            let mut all = vec![end("stop")];
+            all.extend(pieces.map(bill));
+            all.push(done());
+            assert_eq!(told(&all), Told::NoBill(field));
+        }
+    }
     // It counts even if the rest is useless or the subscription is named too.
     let balance = bill(source(json!("balance"), json!(0.5)));
     for pieces in [
@@ -304,11 +329,29 @@ fn remote_reply_in_an_unknown_form_is_not_passed_on() {
         (json!({"choices":[5]}), "choices"),
         (json!({"choices":[null]}), "choices"),
         (json!({"choices":[{"delta":"x"}]}), "delta"),
-        (json!({"choices":[{"message":{"content":"x"}}]}), "message"),
-        (json!({"choices":[{"text":"x"}]}), "text"),
+        (json!({"type":"ping"}), "choices"),
+        (json!({}), "choices"),
+        (
+            json!({"choices":[{"message":{"content":"x"}}]}),
+            "choices.message",
+        ),
+        (
+            json!({"choices":[{"delta":{"content":""},"message":{"content":"x"}}]}),
+            "choices.message",
+        ),
+        (json!({"choices":[{"text":"x"}]}), "choices.text"),
+        (delta(json!({"text":"x"})), "delta.text"),
+        (delta(json!({"audio":{"id":"x"}})), "delta.audio"),
+        (delta(json!({"count":0})), "delta.count"),
+        // It could be anything.
+        (delta(json!({"<b>":"x"})), "delta.?"),
+        (
+            delta(json!({"a_name_of_more_than_thirty_letters":"x"})),
+            "delta.?",
+        ),
         (
             delta(json!({"function_call":{"name":"read","arguments":"{}"}})),
-            "function_call",
+            "delta.function_call",
         ),
         (delta(json!({"content":["x"]})), "content"),
         (delta(json!({"tool_calls":{}})), "tool_calls"),
@@ -349,10 +392,10 @@ fn remote_reply_in_an_unknown_form_is_not_passed_on() {
             done(),
         ];
         pieces.insert(place, piece.clone());
-        assert_eq!(told(&pieces), Told::Unreadable(field), "{piece}");
+        assert_eq!(told(&pieces), unreadable(field), "{piece}");
         if field == "data" {
             pieces.swap(0, 2);
-            assert_eq!(told(&pieces), Told::Unreadable(field), "{piece}");
+            assert_eq!(told(&pieces), unreadable(field), "{piece}");
         }
     }
     let calls = |count: usize| {
@@ -366,11 +409,23 @@ fn remote_reply_in_an_unknown_form_is_not_passed_on() {
         ])
     };
     assert!(matches!(calls(256), Told::Complete { .. }));
-    assert_eq!(calls(257), Told::Unreadable("tool_calls"));
+    assert_eq!(calls(257), unreadable("tool_calls"));
+    assert_eq!(calls(0), unreadable("tool_calls"));
+    // One name in two parts would become another one.
+    let name =
+        |text: &str| delta(json!({"tool_calls":[{"index":0,"id":"a","function":{"name":text}}]}));
+    let parts = [
+        name("re"),
+        name("ad"),
+        end("tool_calls"),
+        bill(usage()),
+        done(),
+    ];
+    assert_eq!(told(&parts), unreadable("tool_calls.function.name"));
     let part = delta(json!({"tool_calls":[5]}));
     assert_eq!(
         told(&[part, end("stop"), bill(usage()), done()]),
-        Told::Unreadable("tool_calls")
+        unreadable("tool_calls")
     );
 
     // No stream at all, but complete. It would come like this again.
@@ -382,14 +437,41 @@ fn remote_reply_in_an_unknown_form_is_not_passed_on() {
         "<html>\n<p>data: x</p>".into(),
         "[DONE]".into(),
     ] {
-        assert_eq!(read(text.as_bytes(), &key()), Told::Unreadable("data"));
+        assert_eq!(read(text.as_bytes(), &key()), unreadable("data"));
     }
     for text in ["", "\n", ": wait\n\n", "event: x\nid: 7\nretry: 5\nda"] {
         assert_eq!(read(text.as_bytes(), &key()), Told::CutOff, "{text:?}");
     }
+    // Only the last event can be the beginning of one, and only without an
+    // empty line behind it.
+    let good = events(&[delta(json!({"content":"x"}))]);
+    let other = events(&[delta(json!({"text":"x"}))]);
+    let line = good.trim_end();
+    let whole = events(&[
+        delta(json!({"content":"x"})),
+        end("stop"),
+        bill(usage()),
+        done(),
+    ]);
+    for (text, expected) in [
+        (format!("{good}data: {{\"cho"), Told::CutOff),
+        (format!("{good}data: {{\"cho\n"), Told::CutOff),
+        (format!("{good}data: {{\"cho\n\n"), unreadable("data")),
+        (format!("{good}{}", other.trim_end()), Told::CutOff),
+        (format!("{good}{other}"), unreadable("delta.text")),
+        (format!("{other}{good}"), unreadable("delta.text")),
+        (format!("{good}{line}\n{line}"), unreadable("data")),
+        // One object in two lines, and everything without empty lines.
+        (whole.replacen(",\"", ",\ndata: \"", 1), unreadable("data")),
+        (whole.replace("\n\n", "\n"), unreadable("data")),
+        // More after a proper end.
+        (format!("{whole}data: {{\"cho"), unreadable("data")),
+    ] {
+        assert_eq!(read(text.as_bytes(), &key()), expected, "{text}");
+    }
     let mut bytes = events(&[end("stop"), bill(usage()), done()]).into_bytes();
     bytes.splice(0..0, *b": \xff\n");
-    assert_eq!(read(&bytes, &key()), Told::Unreadable("UTF-8"));
+    assert_eq!(read(&bytes, &key()), unreadable("UTF-8"));
 }
 
 #[test]
@@ -415,4 +497,8 @@ fn remote_reply_hides_no_key_in_its_pieces() {
         all.extend([end("stop"), bill(usage()), done()]);
         assert_eq!(told(&all), Told::Key, "{pieces:?}");
     }
+    // One that looks like the name of a field.
+    let key = Key::new("only_letters").unwrap();
+    let text = events(&[delta(json!({"only_letters":"x"})), done()]);
+    assert_eq!(read(text.as_bytes(), &key), Told::Key);
 }

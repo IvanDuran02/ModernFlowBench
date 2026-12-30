@@ -88,8 +88,7 @@ fn remote_answer_counts_only_with_proof() {
             answer(
                 200,
                 None,
-                good.replace("{\"content\"", "[],\"x\":{\"x\"")
-                    .replace("\"delta\":[]", "\"delta\":{\"content\":[]}"),
+                good.replace("\"content\":\"x\"", "\"content\":[5]"),
             ),
             Case::Unreadable,
             nothing,
@@ -239,6 +238,9 @@ fn remote_bill_from_outside_counts_whatever_happened_to_the_reply() {
         for body in [
             stream.clone(),
             stream.replace('\n', "\r"),
+            // Without empty lines, and one object over two lines.
+            stream.replace("\n\n", "\n"),
+            stream.replace(",\"usage\"", ",\ndata: \"usage\""),
             format!("\u{feff}{stream}"),
             object.to_string(),
             serde_json::to_string_pretty(&object).unwrap(),
@@ -247,7 +249,49 @@ fn remote_bill_from_outside_counts_whatever_happened_to_the_reply() {
             expected(answer(status, None, body));
         }
     }
-    // The same without any sign of it.
+    // Cut at every byte, as a stream and in other forms. From the first byte on
+    // where the name of such a field is complete, nothing may go on.
+    let bill = json!({"choices":[],"usage":usage});
+    let text = json!({"choices":[{"delta":{"content":"x \"cost\""},"finish_reason":"stop"}]});
+    let cut = format!("data: {text}\n\ndata: {bill}\n\ndata: [DONE]\n\n");
+    for whole in [
+        cut.clone(),
+        cut.replace("\n\n", "\n"),
+        cut.replace("\"opencode\"", "\ndata: \"opencode\""),
+        object.to_string(),
+        serde_json::to_string_pretty(&object).unwrap(),
+    ] {
+        let named = ["\"cost\":", "\"billing_source\":"]
+            .map(|name| whole.find(name).unwrap() + name.len() - 1);
+        let named = named.into_iter().min().unwrap();
+        for size in 0..=whole.len() {
+            let part = &whole.as_bytes()[..size];
+            let reply = |status| answer(status, None, String::from_utf8(part.to_vec()).unwrap());
+            for sent in [
+                reply(200),
+                reply(429),
+                reply(502),
+                Sent::Unknown(Reason::Curl(Some(56)), part.to_vec()),
+                Sent::Unknown(Reason::Curl(Some(28)), part.to_vec()),
+                Sent::Unknown(Reason::Stopped, part.to_vec()),
+            ] {
+                let what = format!("{size} {sent:?}");
+                let (case, _, outcome) = judged(sent);
+                let stops = case >= Case::PaidOutside;
+                assert!(stops || size < named, "{case:?} {what}");
+                assert_ne!(case, Case::Answered);
+                assert_eq!(case == Case::PaidOutside, outcome.starts_with("billed"));
+            }
+        }
+        // Before that it is an ordinary broken connection.
+        let part = whole.as_bytes()[..named - 1].to_vec();
+        let broken = Sent::Unknown(Reason::Curl(Some(56)), part);
+        assert_eq!(judged(broken).0, Case::Closed);
+    }
+    // A limit that declined the call before any work stays one.
+    let limit = json!({"error":{"type":"GoUsageLimitError"},"cost":"0"});
+    assert_eq!(judged(answer(429, None, limit)).0, Case::UsedUp);
+    // The subscription has paid, so a broken connection is only that.
     let go = stream.replace("0.5", "0").replace("balance", "go");
     let broken = Sent::Unknown(Reason::Curl(Some(56)), go.into());
     assert_eq!(judged(broken).0, Case::Closed);
@@ -372,11 +416,12 @@ fn remote_provider_counts_every_end_and_remembers_a_stop() {
         case: Case::KeyRefused,
         detail: "status 401".into(),
     });
+    assert_eq!(send(b"two", 401, String::new()), (nothing, stop.clone()));
+    // Nothing leaves after that, whoever asks.
     assert_eq!(
-        send(b"two", 401, String::new()),
-        (nothing.clone(), stop.clone())
+        send(b"two", 200, stream("go", "z")),
+        ("unsent".into(), stop)
     );
-    assert_eq!(send(b"two", 404, String::new()), (nothing, stop));
 
     assert_eq!(
         provider.seen(),
@@ -384,7 +429,6 @@ fn remote_provider_counts_every_end_and_remembers_a_stop() {
             "Calls: 2 answered",
             "Calls: 1 not answered, because the provider had an error or too much load (status 503)",
             "Calls: 1 refused, because the key is not valid (status 401)",
-            "Calls: 1 refused, because the provider does not have this model (status 404)",
         ]
     );
     assert_eq!(provider.seen(), Vec::<String>::new());
@@ -396,9 +440,9 @@ fn remote_provider_counts_every_end_and_remembers_a_stop() {
     // One session for all calls of an attempt, and another one for the next.
     let log = fs::read_to_string(log).unwrap();
     let sessions: Vec<_> = log.lines().filter(|line| line.contains("ses_")).collect();
-    assert_eq!(sessions.len(), 5);
+    assert_eq!(sessions.len(), 4);
     assert_eq!(sessions[0], sessions[1]);
     assert_ne!(sessions[1], sessions[2]);
-    assert_eq!(sessions[2], sessions[4]);
-    assert_eq!(log.matches("\\\"stream\\\":true").count(), 5);
+    assert_eq!(sessions[2], sessions[3]);
+    assert_eq!(log.matches("\\\"stream\\\":true").count(), 4);
 }

@@ -22,8 +22,8 @@ pub(super) enum Told {
     /// Complete, but it does not say who paid. This field is missing or has an
     /// unknown form.
     NoBill(&'static str),
-    /// Complete, but this field is missing or has an unknown form.
-    Unreadable(&'static str),
+    /// This field is missing or unknown, or has an unknown form.
+    Unreadable(String),
     /// It contains the key.
     Key,
 }
@@ -40,6 +40,18 @@ const TEXTS: [&str; 5] = [
     "reasoning",
     "reasoning_text",
 ];
+/// Besides [`TEXTS`]. The details repeat the thoughts in another form.
+const DELTA: [&str; 3] = ["role", "tool_calls", "reasoning_details"];
+/// The last three only say in other words why the reply ended.
+const CHOICE: [&str; 7] = [
+    "index",
+    "delta",
+    "finish_reason",
+    "logprobs",
+    "native_finish_reason",
+    "stop_reason",
+    "matched_stop",
+];
 const FAILED: [&str; 4] = [
     "error",
     "network_error",
@@ -47,60 +59,98 @@ const FAILED: [&str; 4] = [
     "aborted",
 ];
 
-/// Whether something else than the subscription has paid, in whatever form the
-/// reply came and wherever it ended. One sign is enough: the most millionths of
-/// a dollar that it names, and the field that says so.
-pub(super) fn outside(bytes: &[u8]) -> Option<(u64, &'static str)> {
-    let (text, _) = decoded(bytes);
-    let mut most = None;
-    let mut look = |text: &str| {
-        let value: Value = serde_json::from_str(text).unwrap_or_default();
-        if let Bill::Outside(cost, field) = bill(&value["usage"]) {
-            most = most.max(Some((cost, field)));
-        }
-    };
-    pieces(&text).for_each(|piece| look(&piece));
-    // One object, or one in each line, instead of the stream that we asked for.
-    let lines = text.lines().filter(|line| !line.starts_with(DATA));
-    lines.for_each(&mut look);
-    look(&text);
-    most
+/// What a reply shows about who paid, in whatever form it came and wherever it
+/// ended.
+#[derive(Debug, PartialEq)]
+pub(super) enum Trace {
+    /// Something else than the subscription. One sign is enough: the most
+    /// millionths of a dollar that it names, and the field that says so.
+    Outside(u64, &'static str),
+    /// This field of a bill is there, but the bill can't be read.
+    Unclear(&'static str),
+    Nothing,
 }
 
-/// What a reply with status 200 says. Ask [`outside`] first.
+pub(super) fn trace(bytes: &[u8]) -> Trace {
+    let (text, _) = decoded(bytes);
+    let (mut most, mut unclear) = (None, None);
+    let mut look = |text: &str| {
+        let value: Value = serde_json::from_str(text).unwrap_or_default();
+        match bill(&value["usage"]) {
+            Bill::Outside(cost, field) => most = most.max(Some((cost, field))),
+            Bill::Unclear(_) => {
+                // In a text of the model, a quote always has an escape.
+                let names = [(SOURCE, "\"billing_source\""), (COST, "\"cost\"")];
+                let named = names.iter().find(|(_, name)| text.contains(name));
+                unclear = unclear.or(named.map(|(field, _)| *field));
+            }
+            Bill::Included(_) => {}
+        }
+    };
+    // One object, or one in each line, may come instead of a stream.
+    let lines = text.lines();
+    lines.for_each(|line| look(line.strip_prefix(DATA).unwrap_or(line)));
+    let long = pieces(&text).filter(|piece| is_long(piece));
+    long.for_each(|piece| look(&piece));
+    if !is_stream(&text) {
+        look(&text);
+    }
+    match (most, unclear) {
+        (Some((cost, field)), _) => Trace::Outside(cost, field),
+        (None, Some(field)) => Trace::Unclear(field),
+        (None, None) => Trace::Nothing,
+    }
+}
+
+/// What a reply with status 200 says. Look for a [`trace`] first. Only the form
+/// that is documented counts. Whatever else came would be lost without a word,
+/// and the agent would get an empty or changed answer.
 pub(super) fn read(bytes: &[u8], key: &Key) -> Told {
     let (text, valid) = decoded(bytes);
     let mut joined = Joined::default();
-    let mut bad = Vec::new();
+    let (mut odd, mut last) = (None, None);
     for piece in pieces(&text) {
         // Go on, because a later piece can say that the provider failed.
-        bad.extend(joined.add(&piece).err());
+        odd = odd.or(last.take());
+        last = joined.add(&piece).err();
+        if is_long(&piece) {
+            odd = odd.or(last.take()).or(Some("data".into()));
+        }
     }
-    let units = joined.bill();
-    if bad.contains(&Told::Failed) {
-        return Told::Failed;
+    // Only the last event can be the beginning of one, if no empty line ends it.
+    if text.ends_with("\n\n") {
+        odd = odd.or(last.take());
     }
     if !is_stream(&text) {
-        return Told::Unreadable("data");
+        odd = odd.or(Some("data".into()));
     }
-    if !joined.done && (joined.end.is_none() || units.is_err()) {
-        return Told::CutOff;
+    let units = joined.bill();
+    // An unknown form would come again, so never call it broken.
+    if odd.is_none() {
+        if joined.failed {
+            return Told::Failed;
+        }
+        if !joined.done && (joined.end.is_none() || units.is_err()) {
+            return Told::CutOff;
+        }
     }
-    // It would come in the same form again, so never call it cut off.
-    if !valid {
-        bad.push(Told::Unreadable("UTF-8"));
-    }
-    if !joined.done {
-        bad.push(Told::Unreadable("[DONE]"));
-    }
-    if let Some(first) = bad.into_iter().next() {
-        return first;
+    let rest = [(valid, "UTF-8"), (joined.done, "[DONE]")];
+    let rest = rest.into_iter().find(|(fine, _)| !fine);
+    let odd = odd.or(last).or(rest.map(|(_, name)| name.into()));
+    if let Some(field) = odd {
+        return match key.is_in(field.as_bytes()) {
+            true => Told::Key,
+            false => Told::Unreadable(field),
+        };
     }
     let Some(end) = joined.end.take() else {
-        return Told::Unreadable("finish_reason");
+        return unreadable("finish_reason");
     };
+    if end == "tool_calls" && joined.calls.is_empty() {
+        return unreadable("tool_calls");
+    }
     if let Some(field) = joined.calls.iter().find_map(Call::lacks) {
-        return Told::Unreadable(field);
+        return unreadable(field);
     }
     let units = match units {
         Ok(units) => units,
@@ -148,6 +198,11 @@ fn pieces(text: &str) -> impl Iterator<Item = String> {
         data.extend(line.strip_prefix(DATA).map(|text| text.trim().to_owned()));
         None
     })
+}
+
+/// An event with several lines of data, which the documentation never shows.
+fn is_long(piece: &str) -> bool {
+    piece.contains('\n')
 }
 
 enum Bill {
@@ -201,44 +256,47 @@ struct Joined {
     end: Option<String>,
     usage: Vec<Value>,
     done: bool,
+    /// The provider says that it failed on the way.
+    failed: bool,
 }
 
 impl Joined {
-    fn add(&mut self, piece: &str) -> Result<(), Told> {
+    /// Fails with the name of the field that is unknown or has another form.
+    fn add(&mut self, piece: &str) -> Result<(), String> {
         if piece == "[DONE]" {
             self.done = true;
             return Ok(());
         }
-        let mut piece: Value = serde_json::from_str(piece).map_err(|_| Told::Unreadable("data"))?;
-        // Some servers send `null` as a sign of life.
-        object(&piece, "data")?;
-        if !piece["usage"].is_null() {
+        let mut piece: Value = serde_json::from_str(piece).map_err(|_| "data")?;
+        if piece.is_null() {
+            return Ok(()); // A sign of life.
+        }
+        if !piece.is_object() {
+            return Err("data".into());
+        }
+        let paid = !piece["usage"].is_null();
+        if paid {
             self.usage.push(piece["usage"].take());
         }
         if !piece["error"].is_null() {
-            return Err(Told::Failed);
+            self.failed = true;
+            return Ok(());
         }
         if self.model.is_null() {
             self.model = piece["model"].take();
         }
         let choice = match &piece["choices"] {
-            Value::Null => return Ok(()),
+            Value::Null if paid => return Ok(()),
             Value::Array(list) => match &list[..] {
                 [] => return Ok(()),
                 [only @ Value::Object(_)] => only,
-                _ => return Err(Told::Unreadable("choices")),
+                _ => return Err("choices".into()),
             },
-            _ => return Err(Told::Unreadable("choices")),
+            _ => return Err("choices".into()),
         };
-        let delta = object(&choice["delta"], "delta")?;
-        // Other forms of a reply. Without them it would look empty.
-        let whole = |name: &&str| delta.is_null() && !choice[*name].is_null();
-        if let Some(name) = ["message", "text"].into_iter().find(whole) {
-            return Err(Told::Unreadable(name));
-        }
-        if !delta["function_call"].is_null() {
-            return Err(Told::Unreadable("function_call"));
-        }
+        known(choice, "choices", &CHOICE)?;
+        let delta = &choice["delta"];
+        known(delta, "delta", &[&TEXTS[..], &DELTA[..]].concat())?;
         for name in TEXTS {
             let more = text(&delta[name], name)?;
             if !more.is_empty() {
@@ -249,29 +307,29 @@ impl Joined {
             Value::Null => {}
             Value::Array(parts) if parts.is_empty() || self.end.is_none() => {
                 for part in parts {
-                    if !part.is_object() {
-                        return Err(Told::Unreadable("tool_calls"));
-                    }
                     self.call(part)?;
                 }
             }
-            _ => return Err(Told::Unreadable("tool_calls")),
+            _ => return Err("tool_calls".into()),
         }
         let end = text(&choice["finish_reason"], "finish_reason")?;
         if FAILED.contains(&end) {
-            return Err(Told::Failed);
+            self.failed = true;
+            return Ok(());
         }
         if !end.is_empty() && self.end.replace(end.into()).is_some_and(|old| old != end) {
-            return Err(Told::Unreadable("finish_reason"));
+            return Err("finish_reason".into());
         }
         Ok(())
     }
 
     /// The parts of one call share its index. Some servers leave it out or
     /// use one index for all calls, and then a new ID begins a new call.
-    fn call(&mut self, part: &Value) -> Result<(), Told> {
+    fn call(&mut self, part: &Value) -> Result<(), String> {
+        let function = &part["function"];
+        known(part, "tool_calls", &["index", "id", "type", "function"])?;
+        known(function, "tool_calls.function", &["name", "arguments"])?;
         let index = part["index"].as_u64();
-        let function = object(&part["function"], "tool_calls.function")?;
         let id = text(&part["id"], "tool_calls.id")?;
         let name = text(&function["name"], "tool_calls.function.name")?;
         let arguments = text(&function["arguments"], "tool_calls.function.arguments")?;
@@ -282,7 +340,7 @@ impl Joined {
         let place = self.calls.iter().rposition(ours);
         // Each part looks through all of them.
         if place.is_none() && self.calls.len() == MOST_CALLS {
-            return Err(Told::Unreadable("tool_calls"));
+            return Err("tool_calls".into());
         }
         let place = place.unwrap_or_else(|| {
             self.calls.push(Call {
@@ -296,6 +354,8 @@ impl Joined {
         for (place, text) in [(&mut call.id, id), (&mut call.name, name)] {
             if place.is_empty() {
                 *place = text.into();
+            } else if !text.is_empty() && *place != text {
+                return Err("tool_calls.function.name".into());
             }
         }
         call.arguments += arguments;
@@ -306,10 +366,12 @@ impl Joined {
     fn bill(&self) -> Result<Option<u64>, &'static str> {
         let mut told = Err("usage");
         for usage in &self.usage {
+            let only_counts = usage["cost"].is_null() && usage["opencode"].is_null();
             match bill(usage) {
                 Bill::Included(units) => told = Ok(units),
-                Bill::Unclear(field) => told = told.or(Err(field)),
-                Bill::Outside(_, field) => return Err(field),
+                Bill::Unclear(field) if only_counts => told = told.or(Err(field)),
+                // Not even next to a good one.
+                Bill::Unclear(field) | Bill::Outside(_, field) => return Err(field),
             }
         }
         told
@@ -350,19 +412,39 @@ impl Joined {
     }
 }
 
-/// An object or nothing.
-fn object<'a>(value: &'a Value, field: &'static str) -> Result<&'a Value, Told> {
-    match value {
-        Value::Null | Value::Object(_) => Ok(value),
-        _ => Err(Told::Unreadable(field)),
-    }
+fn unreadable(field: &str) -> Told {
+    Told::Unreadable(field.into())
+}
+
+/// Nothing, or an object in which only these fields say something. The name of
+/// another one is shown if it looks like the name of a field.
+fn known(value: &Value, place: &str, names: &[&str]) -> Result<(), String> {
+    let fields = match value {
+        Value::Null => return Ok(()),
+        Value::Object(fields) => fields,
+        _ => return Err(place.into()),
+    };
+    let empty = |value: &Value| match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(list) => list.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        _ => false,
+    };
+    let other = |(name, value): &(&String, &Value)| !names.contains(&&name[..]) && !empty(value);
+    let Some((name, _)) = fields.iter().find(other) else {
+        return Ok(());
+    };
+    let plain = name.len() <= 32 && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    let name = if plain { name } else { "?" };
+    Err(format!("{place}.{name}"))
 }
 
 /// A text or nothing.
-fn text<'a>(value: &'a Value, field: &'static str) -> Result<&'a str, Told> {
+fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str, String> {
     match value {
         Value::Null => Ok(""),
         Value::String(text) => Ok(text),
-        _ => Err(Told::Unreadable(field)),
+        _ => Err(field.into()),
     }
 }

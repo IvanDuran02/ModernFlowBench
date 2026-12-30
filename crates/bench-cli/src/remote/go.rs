@@ -3,7 +3,7 @@
 //! a call counts as used and nothing more is sent.
 use super::{
     Ask, Key, Reason, Sender, Sent,
-    reply::{self, Told},
+    reply::{self, Told, Trace},
 };
 use crate::broker::{self, Call, Id, Left, Outcome, Refusal, boot_ms};
 use serde_json::{Value, json};
@@ -35,6 +35,8 @@ impl fmt::Display for End {
     }
 }
 
+/// The order counts. The first four are certain. After those up to `Slow` the
+/// run goes on, although the call may have been paid. The rest stops it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Case {
     Answered,
@@ -74,7 +76,7 @@ impl Case {
             Self::Failed => "provider reported an error in the middle of the reply",
             Self::Slow => "no complete reply until the wait was over",
             Self::PaidOutside => "paid by something other than the subscription",
-            Self::NoBill => "answered without saying who paid",
+            Self::NoBill => "reply did not say clearly who paid",
             Self::Unreadable => "answered in an unknown form",
             Self::KeyRefused => "refused, because the key is not valid",
             Self::NotAllowed => {
@@ -105,6 +107,9 @@ pub struct OpenCodeGo {
 
 impl broker::Provider for OpenCodeGo {
     fn send(&mut self, input: &str, call: &Call<'_>) -> Outcome {
+        if self.stop.is_some() {
+            return Outcome::Unsent;
+        }
         let Some(body) = streamed(input) else {
             return self.end(Case::BadRequest.into(), Outcome::Unsent);
         };
@@ -131,7 +136,7 @@ impl OpenCodeGo {
 
     fn end(&mut self, end: End, outcome: Outcome) -> Outcome {
         if end.case.stops() {
-            self.stop.get_or_insert_with(|| end.clone());
+            self.stop = Some(end.clone());
         }
         *self.seen.entry(end).or_default() += 1;
         outcome
@@ -170,19 +175,13 @@ pub(super) fn streamed(input: &str) -> Option<String> {
 
 pub(super) fn judge(sent: Sent, key: &Key, operation: Id, now: i64) -> (End, Outcome) {
     let provider_key = Id::bind(("opencode-go-1", operation));
-    let uncertain = || Outcome::Uncertain {
-        retry_at_boot_ms: None,
-    };
-    let code = |reason| match reason {
-        Reason::Curl(Some(code)) => format!("curl {code}"),
-        _ => String::new(),
-    };
     let came = match &sent {
         Sent::Reply { body, .. } | Sent::Unknown(_, body) => &body[..],
         Sent::Unsent(_) => &[],
     };
+    let trace = reply::trace(came);
     // Whatever else is wrong with the reply, this has to be known.
-    if let Some((usd_micros, field)) = reply::outside(came) {
+    if let Trace::Outside(usd_micros, field) = trace {
         let detail = field.into();
         let outcome = Outcome::Billed {
             provider_key,
@@ -192,6 +191,23 @@ pub(super) fn judge(sent: Sent, key: &Key, operation: Id, now: i64) -> (End, Out
         let case = Case::PaidOutside;
         return (End { case, detail }, outcome);
     }
+    let (end, outcome) = meaning(sent, key, provider_key, now);
+    match trace {
+        // Never go on past a bill that nobody can read.
+        Trace::Unclear(field) if (Case::RateLimit..=Case::Slow).contains(&end.case) => {
+            let (case, detail) = (Case::NoBill, field.into());
+            (End { case, detail }, uncertain())
+        }
+        _ => (end, outcome),
+    }
+}
+
+/// The same without a look at who paid, except for a complete reply.
+fn meaning(sent: Sent, key: &Key, provider_key: Id, now: i64) -> (End, Outcome) {
+    let code = |reason| match reason {
+        Reason::Curl(Some(code)) => format!("curl {code}"),
+        _ => String::new(),
+    };
     let (status, retry_after, body) = match sent {
         Sent::Reply {
             status,
@@ -223,22 +239,21 @@ pub(super) fn judge(sent: Sent, key: &Key, operation: Id, now: i64) -> (End, Out
         }
     };
     if status == 200 {
-        let (case, field, outcome) = match reply::read(&body, key) {
+        let (case, detail, outcome) = match reply::read(&body, key) {
             Told::Complete { text, units } => {
                 let outcome = Outcome::Accepted {
                     provider_key,
                     units,
                     reply: text,
                 };
-                (Case::Answered, "", outcome)
+                (Case::Answered, String::new(), outcome)
             }
-            Told::CutOff => (Case::CutOff, "", broken(None)),
-            Told::Failed => (Case::Failed, "", broken(None)),
-            Told::NoBill(field) => (Case::NoBill, field, uncertain()),
+            Told::CutOff => (Case::CutOff, String::new(), broken(None)),
+            Told::Failed => (Case::Failed, String::new(), broken(None)),
+            Told::NoBill(field) => (Case::NoBill, field.into(), uncertain()),
             Told::Unreadable(field) => (Case::Unreadable, field, uncertain()),
-            Told::Key => (Case::KeyReturned, "", uncertain()),
+            Told::Key => (Case::KeyReturned, String::new(), uncertain()),
         };
-        let detail = field.into();
         return (End { case, detail }, outcome);
     }
     let later = retry_after.map(|seconds| now.saturating_add(i64::from(seconds) * 1000));
@@ -262,6 +277,12 @@ pub(super) fn judge(sent: Sent, key: &Key, operation: Id, now: i64) -> (End, Out
     };
     let detail = format!("status {status}");
     (End { case, detail }, outcome)
+}
+
+fn uncertain() -> Outcome {
+    Outcome::Uncertain {
+        retry_at_boot_ms: None,
+    }
 }
 
 /// No complete reply can come any more, but the call may have been paid.

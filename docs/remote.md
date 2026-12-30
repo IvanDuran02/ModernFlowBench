@@ -40,6 +40,7 @@ The first row that fits counts:
 | Answer | [Outcome](broker.md) | Run |
 | --- | --- | --- |
 | Any status and any end, also a broken one, if what came names another `billing_source` or a `cost` above 0 | `Billed` | **stops** |
+| The run would go on after it, but what came contains a `billing_source` or `cost` that can't be read, for example because the connection broke in the middle | `Uncertain` | **stops** |
 | 200, complete, `billing_source` is `go` or `go-plus` and `cost` is 0 | `Accepted`, with `allowance` in millionths of a dollar | goes on |
 | 200, but it is no stream, or it is complete and does not say who paid, has an unknown form or contains the key | `Uncertain` | **stops** |
 | 200 without its end, or with an error in the middle | broken | goes on |
@@ -52,12 +53,12 @@ The first row that fits counts:
 | `Unsent` | `Unsent` | goes on, unless a program has changed or the request does not fit |
 
 - **Broken** means that no complete reply can come any more, although the call may have been paid. The broker has no such outcome yet, so it counts as `Uncertain` for now ([#178](https://github.com/IvanDuran02/ModernFlowBench/issues/178)).
-- **Stops** means that no other attempt starts, because the next call would most likely end in the same way or could cost money.
+- **Stops** means that no other attempt starts, because the next call would most likely end in the same way or could cost money. The connection itself sends nothing any more either.
 - `[DONE]` alone is not the end. The bill can follow it, so curl reads until the connection ends. If only `[DONE]` or `finish_reason` is missing, the form is unknown and the run stops. It would be the same after another try.
 - The key can be split over two pieces or written with an escape. So it is searched again in the joined reply and in the decoded arguments of each call.
-- **An unknown form is never guessed.** That includes a whole message instead of pieces, a call without ID or name, and more than 256 calls in one reply. The agent would otherwise get an empty or changed answer.
+- **Only the documented form counts.** Each event is one line with one JSON object, `null` or `[DONE]`. Only the last one may be cut off, and only if no empty line follows it. Any other field that says something in a choice, a piece or a call stops the run, and so do a call without ID or name and more than 256 calls in one reply. Otherwise something would be lost without a word, and the agent would get an empty or changed answer.
 - Pieces are joined as the provider's client does it. Thoughts that come only as `reasoning_details` are left out, because a later request with them would be refused.
-- After each attempt the connection says how its calls ended, counted by our own names for each case. A connection that broke and a reply that took too long are always counted apart. If something helps to find the cause, it is added: the status, curl's exit code, or the name of the field that is missing or unknown. Its value and the provider's text are never shown.
+- After each attempt the connection says how its calls ended, counted by our own names for each case. A connection that broke and a reply that took too long are always counted apart. If something helps to find the cause, it is added: the status, curl's exit code, or the name of the field that is missing or unknown. A name that is not made of small letters and `_` is shown as `?`. The value of a field and the provider's text are never shown.
 
 The [usage page](https://opencode.ai/docs/console/go/#usage) says before a launch whether one of the three limits is used up. It is not a model call. If it can't be read or says anything unknown, nothing starts.
 

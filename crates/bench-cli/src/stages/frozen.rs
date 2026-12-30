@@ -124,6 +124,10 @@ pub fn suite(state: &Path, id: &str) -> Result<Suite> {
     Ok(suite)
 }
 
+pub(super) fn plan_id(plan: &Locked) -> Result<String> {
+    Ok(Binding::for_plan(plan)?.id)
+}
+
 /// Only a plan for the exact registered suite can share that suite's store.
 pub fn save_plan(state: &Path, plan: &Locked) -> Result<String> {
     let binding = Binding::for_plan(plan)?;

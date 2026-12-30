@@ -865,3 +865,69 @@ fn a_validation_stays_with_the_suite_of_its_own_name() {
     file.write_all(entry.to_string().as_bytes()).unwrap();
     assert_eq!(validation(dir, &set()).err(), Some(Error::Damaged));
 }
+
+#[test]
+fn a_plan_id_never_exists_without_the_names_behind_its_digests() {
+    let (state, environment) = prepared();
+    let dir = state.0.as_path();
+    let frozen = Fixture::load().suite(&mut Parcel).unwrap();
+    save_suite(dir, &frozen).unwrap();
+    let agent = crate::preset::tests::preset();
+    let plan = crate::preset::tests::plan(&agent);
+    let names = Launch {
+        environment_id: ENVIRONMENT.into(),
+        agent: agent.clone(),
+    };
+    let save = |launch: &Launch| save_launch(dir, &plan, launch);
+    assert_eq!(save(&names), Err(Error::Unknown), "no environment");
+    environment::save(dir, ENVIRONMENT, &environment).unwrap();
+    let mut other = names.clone();
+    other.agent.model = "other".into();
+    assert_eq!(save(&other), Err(Error::Conflict), "another plan's agent");
+
+    // The names are written first. If the plan fails after that, it has no ID.
+    let id = plan_id(&plan);
+    fs::rename(dir.join(SUITE), dir.join("moved")).unwrap();
+    assert!(save(&names).is_err());
+    assert_eq!(super::plan(dir, &id).err(), Some(Error::Unknown));
+    let path = dir.join(format!("stage_{}.json", id.replace("plan", "launch")));
+    let entry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut example: Value = serde_json::from_str(include_str!("launch.example.json")).unwrap();
+    example["record"]["id"] = json!(id.replace("plan", "launch"));
+    example["record"]["plan_digest"] = json!(plan.draft().digest());
+    example["digest"] = json!(digest(&example["record"]));
+    assert_eq!(entry, example);
+
+    fs::rename(dir.join("moved"), dir.join(SUITE)).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(save(&names).unwrap(), id);
+    let (again, launch) = launch(dir, &id).unwrap();
+    assert!(again.objects() == plan.objects());
+    assert_eq!(launch, names);
+
+    let reopen = |change: &dyn Fn(&mut Value)| {
+        let mut entry = entry.clone();
+        change(&mut entry["record"]);
+        entry["digest"] = json!(digest(&entry["record"]));
+        fs::write(&path, entry.to_string()).unwrap();
+        super::launch(dir, &id).err()
+    };
+    assert_eq!(reopen(&|_| ()), None);
+    for (field, value) in [
+        ("/id", json!(format!("launch_{}", &*set()))),
+        ("/plan_digest", json!("a".repeat(64))),
+        ("/agent/model", json!("other")),
+        ("/agent/subscription/account", json!("other")),
+        ("/agent/limits/home_mib", json!(0)),
+        ("/agent/program", json!("opencode")),
+    ] {
+        let set = |record: &mut Value| *record.pointer_mut(field).unwrap() = value.clone();
+        assert_eq!(reopen(&set), Some(Error::Damaged), "{field}");
+    }
+    fs::remove_file(&path).unwrap();
+    assert_eq!(super::launch(dir, &id).err(), Some(Error::Unknown));
+}
+
+fn plan_id(plan: &Locked) -> String {
+    frozen::plan_id(plan).unwrap()
+}

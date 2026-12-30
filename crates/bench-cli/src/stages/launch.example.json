@@ -1,0 +1,32 @@
+{
+  "record": {
+    "format": "launch-stage-1",
+    "id": "launch_0123456789abcdef0123456789abcdef",
+    "environment_id": "environment_0123456789abcdef0123456789abcdef",
+    "plan_digest": "c75bccf4839e3bcb90317713e0b7f3062a0e099013ca5f784457bd2b9d8c3354",
+    "agent": {
+      "format": "agent-preset-1",
+      "harness": "opencode",
+      "program": "/usr/bin/opencode",
+      "model": "example/Model-1.5",
+      "effort": "high",
+      "output_tokens": 32000,
+      "subscription": {
+        "provider": "Example Provider",
+        "account": "personal",
+        "destination": "https://models.example.com/v1"
+      },
+      "calls_per_attempt": 40,
+      "max_retries": 1,
+      "limits": {
+        "memory_mib": 2048,
+        "project_mib": 512,
+        "home_mib": 64,
+        "scratch_mib": 256,
+        "cpu_percent": 200,
+        "processes": 128
+      }
+    }
+  },
+  "digest": "27726f87f195a55f2ccaf15d01492c291f9b5ecff72900cb77e362abaa7906ac"
+}

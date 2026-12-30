@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent preset, version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "harness",
+    "program",
+    "model",
+    "effort",
+    "output_tokens",
+    "subscription",
+    "calls_per_attempt",
+    "max_retries",
+    "limits"
+  ],
+  "properties": {
+    "format": {
+      "const": "agent-preset-1"
+    },
+    "harness": {
+      "const": "opencode"
+    },
+    "program": {
+      "description": "Absolute path of the installed program.",
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^/"
+    },
+    "model": {
+      "description": "The provider's own spelling. It is sent as it is.",
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z][!-~]*$"
+    },
+    "effort": {
+      "description": "null if the model has no such setting. Then nothing is sent.",
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "output_tokens": {
+      "description": "The most tokens of one answer that the model can give.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "subscription": {
+      "description": "Declared by the person. The provider can still charge more than the subscription.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "account",
+        "destination"
+      ],
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^\\S(.*\\S)?$"
+        },
+        "account": {
+          "description": "A name for people. Not a key and not a user name that has to stay private.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^\\S(.*\\S)?$"
+        },
+        "destination": {
+          "description": "Where requests go. No user name, query or fragment, because a key could be in it.",
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^https://[^/:@?#\\\\\\s][^@?#\\\\\\s]*$"
+        }
+      }
+    },
+    "calls_per_attempt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000
+    },
+    "max_retries": {
+      "description": "New attempts at one place after the provider's limit ended the first.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "limits": {
+      "description": "What one trial may use.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "memory_mib",
+        "project_mib",
+        "home_mib",
+        "scratch_mib",
+        "cpu_percent",
+        "processes"
+      ],
+      "properties": {
+        "memory_mib": {
+          "description": "Everything together. Files stay in memory and count as well.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "project_mib": {
+          "description": "New files in the project.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "home_mib": {
+          "description": "New files in the home folder.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "scratch_mib": {
+          "description": "Each folder for temporary files.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "cpu_percent": {
+          "description": "100 is one processor.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 6400
+        },
+        "processes": {
+          "description": "Processes and threads.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        }
+      }
+    }
+  }
+}

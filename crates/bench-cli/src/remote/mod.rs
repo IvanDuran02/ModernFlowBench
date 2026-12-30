@@ -7,6 +7,8 @@ mod curl;
 mod key;
 #[cfg(test)]
 mod lab;
+#[allow(dead_code)] // Until the provider uses it.
+mod reply;
 #[cfg(test)]
 mod tests;
 

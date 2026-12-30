@@ -3,8 +3,10 @@ use modernflowbench_core::suite::{fixture::Prepared, prepared::Tool};
 use std::collections::BTreeMap;
 
 const CARGO: &str = "/tools/bin/cargo";
+const RUSTDOC: &str = "/tools/bin/rustdoc";
 const DRIVER: &str = "/tools/lib/driver.so";
 const CC: &str = "/usr/bin/cc";
+const TOOLS: [&str; 4] = [CARGO, RUSTDOC, DRIVER, CC];
 const LINKER: &str = r#"target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc-14""#;
 
 fn tool(bytes: &[u8]) -> Tool {
@@ -42,7 +44,7 @@ fn plan(places: &[&str], argv: &[&str]) -> Locked {
 
 fn project() -> Locked {
     plan(
-        &[CARGO, DRIVER, CC],
+        &TOOLS,
         &[CARGO, "build", "--config", "a.b=1", "--config", LINKER],
     )
 }
@@ -67,7 +69,7 @@ impl Copy {
 }
 
 fn copy() -> Copy {
-    Copy::new(&[CARGO, DRIVER, CC])
+    Copy::new(&TOOLS)
 }
 
 pub(in crate::trial) fn create<'p>(
@@ -101,8 +103,10 @@ fn wrong(place: &str) -> Option<Error> {
 
 /// The same bytes in a new file, as after a repeated installation.
 fn rewrite(file: &Path, bytes: &[u8]) {
-    fs::remove_file(file).unwrap();
-    executable(file, bytes);
+    // The old file stays until then, so the new one cannot get its number.
+    let new = file.with_extension("new");
+    executable(&new, bytes);
+    fs::rename(new, file).unwrap();
 }
 
 #[test]
@@ -124,7 +128,7 @@ fn every_arm_gets_exactly_the_checked_tools() {
     ];
     let env = env.map(|(name, value)| ["--setenv", name, value].map(String::from));
     // The system's own compiler is checked, but it is already in `/usr`.
-    let files = [CARGO, DRIVER].map(|place| {
+    let files = [CARGO, RUSTDOC, DRIVER].map(|place| {
         let file = copy.file(place).into_os_string().into_string().unwrap();
         ["--ro-bind".into(), file, place.into()]
     });
@@ -146,7 +150,7 @@ fn a_run_needs_the_tools_of_its_preparation() {
         assert_eq!(start(&fake, &plan, copy.tools()).err(), wrong(place));
         executable(&copy.file(place), place.as_bytes());
     }
-    let more = Copy::new(&[CARGO, DRIVER, CC, "/tools/more"]);
+    let more = Copy::new(&[CARGO, RUSTDOC, DRIVER, CC, "/tools/more"]);
     let refused = start(&fake, &plan, more.tools());
     assert_eq!(refused.err(), wrong("/tools/more"));
     assert!(!fake.dir().exists());
@@ -240,12 +244,24 @@ fn a_record_cannot_replace_the_installed_program() {
         assert_eq!(files.is_ok(), fake.dir().exists());
         files
     };
-    // The program and Cargo have a place each.
-    assert_eq!(with_program(&[CARGO]), Ok(2));
+    // Each of them has its own place.
+    assert_eq!(with_program(&[CARGO, RUSTDOC]), Ok(3));
     assert_eq!(
-        with_program(&[CARGO, "/tools/agent"]).err(),
+        with_program(&[CARGO, RUSTDOC, "/tools/agent"]).err(),
         wrong("/tools/agent")
     );
+}
+
+#[test]
+fn a_project_with_registry_packages_does_not_start_yet() {
+    let draft = Prepared::load().propose(request()).unwrap();
+    let digest = draft.digest().to_owned();
+    let plan = draft.lock(&digest).unwrap();
+    let fake = Fake::new(|_, _| {});
+    let refused = start(&fake, &plan, copy().tools()).err();
+    let reason = "cannot supply registry packages yet";
+    assert_eq!(refused, Some(Error::Sandbox(reason)));
+    assert!(!fake.dir().exists());
 }
 
 #[test]
@@ -253,6 +269,9 @@ fn only_mounted_tools_change_the_sandbox() {
     let digest = |plan: &Locked, tools| {
         let fake = Fake::new(|_, _| {});
         let runner = start(&fake, plan, tools).unwrap();
+        // The settings of Cargo belong to the Cargo that somebody supplied.
+        let [env, files] = runner.extra.arguments();
+        assert_eq!(env.contains(&"CARGO_HOME".into()), !files.is_empty());
         runner.run.setup().sandbox_digest.clone()
     };
     let host = Fake::new(|_, _| {}).digest();
@@ -262,9 +281,9 @@ fn only_mounted_tools_change_the_sandbox() {
     assert_eq!(*digest(&system, Copy::new(&[CC]).tools()), *host);
     let mut seen = vec![host.try_into().unwrap()];
     for (tools, argv) in [
-        (&[CARGO, CC][..], &[CARGO][..]),
-        (&[CARGO, DRIVER, CC], &[CARGO]),
-        (&[CARGO, CC], &[CARGO, LINKER]),
+        (&[CARGO, RUSTDOC][..], &[CARGO][..]),
+        (&[CARGO, RUSTDOC, DRIVER], &[CARGO]),
+        (&[CARGO, RUSTDOC], &[CARGO, LINKER]),
     ] {
         let digest = digest(&plan(tools, argv), Copy::new(tools).tools());
         assert!(!seen.contains(&digest));

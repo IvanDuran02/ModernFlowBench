@@ -8,6 +8,13 @@ use modernflowbench_core::suite::{
 };
 use serde_json::{Value, json};
 
+/// A suite only takes a toolchain that can test the project.
+fn cargo(file: &Path) -> Installation {
+    let mut tools = fake(file);
+    tools.0.insert("/tools/bin/rustdoc".into(), file.into());
+    tools
+}
+
 /// Every project builds. Nothing here asks it a question.
 struct Healthy(Value);
 impl Driver for Healthy {
@@ -50,7 +57,7 @@ fn handover(input: &Inventory, dir: &Path) -> (Preparation, Tree) {
         project.tree.clone(),
         &["Cargo.lock".into()],
         rust::recipe("units", "/usr/bin/gcc"),
-        fake(&tool),
+        cargo(&tool),
     )
     .unwrap();
     fs::write(dir.join("rate-1.0.0.crate"), b"data").unwrap();
@@ -165,7 +172,7 @@ fn a_service_is_read_against_its_project_before_a_suite_can_keep_it() {
             &project.tree,
             &[],
             recipe,
-            fake(&tool).inspect().unwrap().pins,
+            cargo(&tool).inspect().unwrap().pins,
             linux::identity(),
         );
         prepare::preparation(record.unwrap(), Some(document), Tree::default(), &project)

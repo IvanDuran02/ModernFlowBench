@@ -240,8 +240,9 @@ pub(crate) fn toolchain(path: &Path) {
         fs::create_dir_all(path.join(rust::TARGET).join(dir)).unwrap();
     }
     fs::create_dir_all(path.join("bin")).unwrap();
-    program(&path.join("bin/cargo"));
-    program(&path.join("bin/rustc"));
+    for name in ["cargo", "rustc", "rustdoc"] {
+        program(&path.join("bin").join(name));
+    }
 }
 
 /// Ordinary checks run no sandbox, so its programs may be missing. One file in

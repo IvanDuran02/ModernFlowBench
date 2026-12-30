@@ -361,6 +361,20 @@ fn approval_binds_manifest_and_driver_contents() {
 }
 
 #[test]
+fn only_a_project_with_cargo_can_lack_its_commands() {
+    let dir = Scratch::new();
+    let path = dir.0.join("tool");
+    program(&path);
+    let recipe = rust::recipe("units", "/usr/bin/gcc");
+    let proposal = Proposal::new(b"inventory", project(), &[], recipe, fake(&path)).unwrap();
+    let mut record = proposal.review().clone();
+    assert_eq!(rust::unavailable(&record), ["cargo clippy", "cargo fmt"]);
+    // As in a Python project.
+    record.tools.remove("/tools/bin/cargo").unwrap();
+    assert!(rust::unavailable(&record).is_empty());
+}
+
+#[test]
 fn approval_covers_the_exact_recipe_and_capacity_is_required() {
     let dir = Scratch::new();
     let path = dir.0.join("tool");

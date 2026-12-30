@@ -5,23 +5,38 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-const LIB: &str = "pub fn double(n: u32) -> u32 { n * 2 }
-#[test] fn inside() { assert_eq!(double(2), 4); }
+const LIB: &str = "/// Twice as much.
+///
+/// ```
+/// assert_eq!(units::double(1), 2);
+/// ```
+pub fn double(n: u32) -> u32 {
+    n * 2
+}
+#[test]
+fn inside() {
+    assert_eq!(double(2), 4);
+}
 ";
-const TEST: &str = "#[test] fn outside() { assert_eq!(units::double(3), 6); }";
+const TEST: &str = "#[test]
+fn outside() {
+    assert_eq!(units::double(3), 6);
+}
+";
 
 /// This worker knows nothing about its sandbox.
 const BODY: &str = r#"
 import shutil
-def cargo(folder):
-    run = subprocess.run(["cargo", "test"], cwd=folder, capture_output=True, text=True)
+def cargo(folder, *command):
+    run = subprocess.run(["cargo", *command], cwd=folder, capture_output=True, text=True)
     return [run.returncode, run.stdout, run.stderr]
-own = cargo("/work")
+own = [cargo("/work", *command) for command in (["test"], ["clippy"], ["fmt", "--check"])]
 shutil.copytree("/work", "/tmp/extra", ignore=shutil.ignore_patterns("target"))
 with open("/tmp/extra/Cargo.toml", "a") as file:
     file.write('\n[dependencies]\nextra = "1"\n')
 places = ["/tools/bin/cargo", "/tools/bin/new", "/new"]
-answer({"own": own, "extra": cargo("/tmp/extra"), "root": sorted(os.listdir("/")),
+answer({"own": own, "extra": cargo("/tmp/extra", "test"), "root": sorted(os.listdir("/")),
+        "tools": sorted(os.listdir("/tools/bin")),
         "written": [errno(lambda: open(place, "w")) for place in places]})
 "#;
 
@@ -33,9 +48,19 @@ fn toolchain() -> PathBuf {
     root
 }
 
-#[test]
-#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
-fn plain_cargo_test_works_in_every_arm() {
+/// The same toolchain without the programs that some installations lack.
+fn minimal(folder: &Path) -> PathBuf {
+    let (full, root) = (toolchain(), folder.join("minimal"));
+    fs::create_dir_all(root.join("bin")).unwrap();
+    for name in ["lib", "bin/cargo", "bin/rustc", "bin/rustdoc"] {
+        std::os::unix::fs::symlink(full.join(name), root.join(name)).unwrap();
+    }
+    root
+}
+
+/// What an ordinary worker sees in the first trial of each arm. All of them
+/// have to see the same.
+fn answers(root: &Path) -> Value {
     let mut project = Fixture::load();
     for (path, text) in [
         (
@@ -51,7 +76,7 @@ fn plain_cargo_test_works_in_every_arm() {
     ] {
         project.0["project"][path] = json!(text);
     }
-    let supply = || rust::library(&toolchain(), "units").unwrap();
+    let supply = || rust::library(root, "units").unwrap();
     let (recipe, tools) = supply();
     let plan = lock_prepared(project, pins(tools), recipe.argv);
 
@@ -74,34 +99,57 @@ fn plain_cargo_test_works_in_every_arm() {
         let turn = runner.turn().unwrap().unwrap();
         let arm = turn.place().arm_id.clone();
         let trial = runner.run(turn, None, &never()).unwrap();
+        let mut answer = answer(&trial);
         // Everything that Cargo wrote is in the output folder.
-        let edit = trial.edit().unwrap();
+        let edit = trial
+            .edit()
+            .unwrap_or_else(|| panic!("{:?}", trial.report()));
         assert_eq!(edit.patch().paths().count(), 0);
         assert!(trial.report().omitted.as_ref().unwrap().files > 0);
-
-        let answer = answer(&trial);
-        let [status, out, _] = [0, 1, 2].map(|i| &answer["own"][i]);
-        assert_eq!(status, 0, "{answer}");
+        for run in answer["own"].as_array_mut().unwrap() {
+            // Times differ in each run.
+            run[2] = json!("");
+        }
+        let out = answer["own"][0][1].take();
         let out = out.as_str().unwrap();
-        for name in ["inside", "outside"] {
+        for name in ["inside", "outside", "src/lib.rs - double (line 3)"] {
             assert!(out.contains(&format!("test {name} ... ok")), "{out}");
         }
-        assert_eq!(answer["extra"][0], 101, "{answer}");
-        let error = answer["extra"][2].as_str().unwrap();
-        assert!(
-            error.contains("no matching package named `extra` found"),
-            "{error}"
-        );
-        let refused = "Read-only file system";
-        assert_eq!(answer["written"], json!([refused, refused, refused]));
-        seen.insert(arm, answer["root"].clone());
+        seen.insert(arm, answer);
     }
-    let mut roots = seen.into_values();
-    let root = roots.next().unwrap();
-    assert!(roots.all(|other| other == root));
+    let mut seen = seen.into_values();
+    let first = seen.next().unwrap();
+    assert!(seen.all(|other| other == first));
+    first
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn the_usual_cargo_commands_work_in_every_arm() {
+    let answer = answers(&toolchain());
+    for run in answer["own"].as_array().unwrap() {
+        assert_eq!(run[0], 0, "{answer}");
+    }
+    let error = answer["extra"][2].as_str().unwrap();
+    assert_eq!(answer["extra"][0], 101, "{error}");
+    let missing = "no matching package named `extra` found";
+    assert!(error.contains(missing), "{error}");
+    let refused = "Read-only file system";
+    assert_eq!(answer["written"], json!([refused, refused, refused]));
     let names = json!([
         "adapter", "bin", "dev", "home", "lib", "lib64", "proc", "sbin", "tmp", "tools", "usr",
         "work"
     ]);
-    assert_eq!(root, names);
+    assert_eq!(answer["root"], names);
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_minimal_toolchain_still_tests_the_project_in_every_arm() {
+    let scratch = Scratch::new();
+    let answer = answers(&minimal(&scratch.0));
+    assert_eq!(answer["tools"], json!(["cargo", "rustc", "rustdoc"]));
+    let status = |i: usize| answer["own"][i][0].as_i64().unwrap();
+    assert_eq!(status(0), 0);
+    assert!(status(1) != 0 && status(2) != 0, "{answer}");
 }

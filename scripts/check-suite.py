@@ -139,7 +139,7 @@ def prepare(project, stack):
     record = dict(
         format="prepared-environment-1", platform="linux-x86_64", unpinned=["/usr"], limits=limits,
         manifest_digest=digest(manifest), snapshot_digest=digest(tree(project)), driver_digest=sha("preparation"),
-        lockfiles={"Cargo.lock": sha(lock)}, tools={"/tools/bin/cargo": dict(sha256=sha("tool"), bytes=4, executable=True)},
+        lockfiles={"Cargo.lock": sha(lock)}, tools={f"/tools/bin/{name}": dict(sha256=sha("tool"), bytes=4, executable=True) for name in ("cargo", "rustdoc")},
         recipe=dict(root="", argv=["/tools/bin/cargo", "build", "--frozen"], artifact="debug/parcel",
                     packages_digest=digest(tree(archives)), services_digest=None))
     verifier = dict(format="verifier-2", isolation="bubblewrap", prepared_digest=digest(record),

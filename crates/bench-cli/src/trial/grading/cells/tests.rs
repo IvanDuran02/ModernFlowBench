@@ -625,7 +625,8 @@ fn a_saved_report_outlives_the_tools_of_its_suite() {
     let host = Fake::new(|worker, _| worker.answer());
     let tool = state.0.join("cargo");
     executable(&tool, b"tool");
-    let tools = installation([("/tools/bin/cargo", tool.clone())]);
+    let places = ["/tools/bin/cargo", "/tools/bin/rustdoc"];
+    let tools = installation(places.map(|place| (place, tool.clone())));
     let mut runner = start(&host, &plan, tools).unwrap();
     let dir = runner.dir.clone();
     let turn = runner.turn().unwrap().unwrap();

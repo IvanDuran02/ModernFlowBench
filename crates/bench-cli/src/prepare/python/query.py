@@ -11,21 +11,18 @@ import sys
 from contextlib import closing
 
 
-# Either name, bare or quoted. SQLite ignores letter case.
-FORMATTER = re.compile(rb"(?<![\w$])(?:printf|format)[]\"`]?", re.IGNORECASE)
-# Whitespace, a byte order mark or a comment can stand before the bracket.
-GAP = re.compile(rb"[\s\xef\xbb\xbf]+|--[^\n]*|/\*.*?\*/", re.DOTALL)
+# A call, or a comment that could hide its bracket. SQLite ignores letter case
+# and treats a byte order mark as whitespace.
+CALL = re.compile(rb"(?<![\w$])(?:printf|format)[]\"`]?[\s\xef\xbb\xbf]*(?:\(|--|/\*)", re.IGNORECASE)
+NAME = re.compile(rb"(?<![\w$])(?:printf|format)(?![\w$])", re.IGNORECASE)
 
 
-def formats(text):
-    """Whether SQL could call a formatter. Matches in text and comments count too."""
-    for name in FORMATTER.finditer(text):
-        end = name.end()
-        while gap := GAP.match(text, end):
-            end = gap.end()
-        if text[end:end + 1] == b"(":
-            return True
-    return False
+def formats(text, stored=False):
+    """Whether SQL could reach a formatter. Matches in strings only refuse more."""
+    if CALL.search(text):
+        return True
+    # FTS4 builds calls itself from options such as uncompress=printf.
+    return stored and b"virtual" in text.lower() and NAME.search(text) is not None
 
 
 def authorize(action, *_):
@@ -34,18 +31,18 @@ def authorize(action, *_):
     return sqlite3.SQLITE_DENY
 
 
-def rows(db, sql):
+def rows(db, sql, fixed=None):
     db.execute("PRAGMA trusted_schema=OFF")
     db.execute("PRAGMA query_only=ON")
     db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 65536)
     db.set_authorizer(authorize)
     try:
-        if sqlite3.sqlite_version_info < (3, 53, 2):
+        if sqlite3.sqlite_version_info < (3, 53, 2) and sql != fixed:
             # Either formatter can silently return NULL on overflow. Views,
-            # generated columns and FTS4 content all come from the schema.
+            # generated columns and virtual tables all come from the schema.
             db.text_factory = bytes
             stored = db.execute("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")
-            if formats(sql.encode()) or any(formats(row[0]) for row in stored):
+            if formats(sql.encode()) or any(formats(row[0], True) for row in stored):
                 return json.dumps("query-format")
         # Decode TEXT explicitly so invalid UTF-8 is distinct from a reader fault.
         db.text_factory = bytes.decode
@@ -90,7 +87,7 @@ def snapshot(target):
     return True
 
 
-def query(sql):
+def query(sql, fixed=None):
     # A missing "column" can become a string. Changing the connection's
     # quoting rules would also change the meaning of the project's views.
     if '"' in sql:
@@ -106,7 +103,7 @@ def query(sql):
                 recovery.execute("PRAGMA trusted_schema=OFF")
                 recovery.execute("SELECT count(*) FROM sqlite_schema").fetchone()
             with closing(sqlite3.connect("file:" + target + "?mode=ro", uri=True)) as connection:
-                return rows(connection, sql)
+                return rows(connection, sql, fixed)
     except OSError as error:
         if error.errno == errno.EACCES:
             return json.dumps("database")
@@ -125,4 +122,5 @@ def query(sql):
 
 
 if __name__ == "__main__":
-    sys.stdout.write(query(sys.stdin.read(4097)))
+    # The controller's own query cannot reach a formatter and is exempt.
+    sys.stdout.write(query(sys.stdin.read(4097), *sys.argv[1:]))

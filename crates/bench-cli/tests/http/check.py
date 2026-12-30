@@ -88,6 +88,8 @@ with closing(sqlite3.connect(DATABASE)) as db:
     modules = {name for name, in db.execute("PRAGMA module_list")}
     if "fts4" in modules:
         db.executescript("CREATE VIRTUAL TABLE plain USING fts4(subject); INSERT INTO plain VALUES('hello');")
+    db.executescript("CREATE TABLE kinds(format, information); INSERT INTO kinds VALUES('short', 'long');")
+assert committed("SELECT format, information FROM kinds") == [["short", "long"]]
 if "json_each" in modules:
     assert committed("SELECT value FROM json_each('[1, 2]')") == [[1], [2]]
 # The database holds one kind of stored formatter at a time, so each has to be
@@ -129,6 +131,15 @@ if "fts4" in modules:
         "SELECT count(*) FROM bycolumn WHERE doc IS NULL": "query-size",
         "SELECT count(*) FROM bycolumn WHERE bycolumn MATCH '0*' AND doc IS NULL": "query-size",
     }))
+    # Here only an option names the function, and FTS4 builds the call.
+    for option in ["printf", "format", "[PrintF]"] if sqlite3.sqlite_version_info >= (3, 38, 0) else ["printf"]:
+        stored.append((f"""
+            CREATE VIRTUAL TABLE packed USING fts4(body, compress=trim, uncompress={option});
+            INSERT INTO packed VALUES('%70000d');
+        """, "DROP TABLE packed", {
+            "SELECT length(body) FROM packed": "query-size",
+            "SELECT count(*) FROM packed WHERE body IS NULL": "query-size",
+        }))
 else:
     print("Skipping external content checks because SQLite lacks FTS4", file=sys.stderr)
 for create, drop, queries in stored:

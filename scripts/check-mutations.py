@@ -2391,6 +2391,12 @@ CASES = [
     ("repo", "scripts/check-mutations.py", "for name in " "failures.split())",
      'for name in ' 'failures.split()) and " ... FAILED" in output',
      "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'stderr=subprocess.PIPE, ' 'text=True, timeout=180',
+     'stderr=subprocess.STDOUT, text=True, timeout=180', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'AssertionError: " in ' 'result.stderr', 'AssertionError: " in result.stdout + result.stderr',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '{old}\\n{result.stdout}' '\\n{result.stderr}', '{old}\\n{result.stdout}',
+     "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", "indices[shard - 1" "::len(parts)]", "indices[shard::len(parts)]",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'jobs["result"] ' '!= "success"', "False",
@@ -2425,8 +2431,26 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'return all_indices, "merge base ' 'or selection unavailable"', 'return [], "unknown"',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'if any(shared(path) ' 'for path in paths):', 'if False:',
+    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or any(map(shared, paths))', 'if moved or any(map(shared, paths))',
      "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or any(map(shared, paths))', 'if far or any(map(shared, paths))',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or any(map(shared, paths))', 'if far or moved',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '{"scripts/check-mutation-shards.py", ' '".github/workflows/ci.yml"}',
+     '{"scripts/check-mutation-shards.py"}', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '{"scripts/check-mutation-shards.py", ' '".github/workflows/ci.yml"}',
+     '{".github/workflows/ci.yml"}', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"rust-toolchain", ' '"rust-toolchain.toml"}', '"rust-toolchain.toml"}',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'include(?:_str|' '_bytes)?!', 'include_str!', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'users += ' 'ast.dump(node.value)', 'pass', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'and all(isinstance(part, PATHS) ' 'for part in ast.walk(node.value))', '',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'entries[n * ' 'len(entries) // 3]', 'entries[min(n, len(entries) - 1)]',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'for n in ' 'range(3)}', 'for n in range(2)}', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'elif i in ' 'sample:', 'elif False:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if not all(' 'files):', 'if False:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if validate' ':', 'if False:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'check_catalog(ROOT, ' 'CASES, test_files(ROOT, CASES))', 'pass',
@@ -2447,7 +2471,9 @@ CASES = [
     ("repo", "scripts/check-mutations.py", '(?:.*?/)' '??tests', '(?:.*/)?tests', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'for f in Path(path).parents ' 'if f in folders', 'for f in [Path(path).parent] if f in folders',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'if folder is None ' 'and not test_users(path):', 'if False:',
+    ("repo", "scripts/check-mutations.py", 'if folder is None ' 'and not any(', 'if False and not any(',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'not any(test.startswith(test_users(path)) ' 'for test in tests)', 'not test_users(path)',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'found.add(' 'path)', 'pass', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'elif any(p.startswith(users) ' 'for p in files[i]):', 'elif False:',
@@ -2484,7 +2510,7 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "${{ github.event_name == 'pull_request' }}", "true",
      "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "&& github.ref == 'refs/heads/main'", "", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "&& github.ref == 'refs/heads/main' &&", "&&", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "if: github.event_name != 'push' || github.ref != 'refs/heads/main'",
      "if: github.event_name != 'push'", "check-mutation-shards.py"),
     ("repo", ".github/workflows/setup.yml", "branches: [main]", "branches: [other]", "check-mutation-shards.py"),
@@ -2508,6 +2534,11 @@ CASES = [
     ("repo", ".github/workflows/ci.yml", "toJSON(needs.shards)", "toJSON(needs)", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py --verify-shards",
      "continue-on-error: true\n        run: python3 -I scripts/check-mutations.py --verify-shards", "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '&event=push' '&status=success', '&event=push', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'annotate("error", ' '"Known mistakes"', 'annotate("notice", "Known mistakes"',
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "continue-on-error: true", "continue-on-error: false", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/release.yml", "      actions: read\n", "", "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'verify_shards(json.loads(' 'os.environ["MUTATION_JOBS"]), indices)',
      "pass", "check-mutation-shards.py"),
     ("cli", "verifier/sandbox.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
@@ -4890,6 +4921,8 @@ CASES += GRADING
 
 
 RUNNER = "scripts/check-mutations.py"
+# The rest of the check itself. If one of these is broken, no selection can be trusted.
+CHECK = {"scripts/check-mutation-shards.py", ".github/workflows/ci.yml"}
 
 
 def source(crate, filename):
@@ -4926,20 +4959,32 @@ def check_catalog(root, cases, files):
             raise RuntimeError(f"Missing mutation test for {path}: {name}")
 
 
+# Paths put together from strings and names. Anything else in TEST_USERS counts as code.
+PATHS = (ast.Dict, ast.Tuple, ast.BinOp, ast.Add, ast.Constant, ast.Name, ast.Load)
+
+
 def catalog(text):
-    """Read the base as data. Only changes inside literal case lists can be local."""
+    """Read the base as data: its code, its entries and its TEST_USERS table.
+
+    Setup compares that table with the sources, so a new row cannot hide a user."""
     tree = ast.parse(text)
     entries = Counter()
+    users = ""
     for node in list(tree.body):
-        if isinstance(node, (ast.Assign, ast.AugAssign)) and isinstance(node.value, ast.List):
-            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
-            if isinstance(target, ast.Name) and target.id in {"CASES", "GRADING"}:
-                entries.update(ast.literal_eval(node.value))
-                node.value.elts.clear()
-                # A new section can add a whole CASES += [...] block.
-                if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
-                    tree.body.remove(node)
-    return ast.dump(tree), entries
+        if not isinstance(node, (ast.Assign, ast.AugAssign)):
+            continue
+        target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+        name = target.id if isinstance(target, ast.Name) else None
+        if name in {"CASES", "GRADING"} and isinstance(node.value, ast.List):
+            entries.update(ast.literal_eval(node.value))
+            node.value.elts.clear()
+            # A new section can add a whole CASES += [...] block.
+            if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
+                tree.body.remove(node)
+        elif name == "TEST_USERS" and all(isinstance(part, PATHS) for part in ast.walk(node.value)):
+            users += ast.dump(node.value)
+            node.value = ast.Dict([], [])
+    return ast.dump(tree), entries, users
 
 
 CLI = "crates/bench-cli/src/"
@@ -4965,6 +5010,7 @@ def test_users(path):
 
 
 def shared(path):
+    """Tell whether tests in any area can depend on this file."""
     file = Path(path)
     helpers = {"fixture", "fixtures", "testdata", "common", "helper", "helpers", "shared", "test_support"}
     return (
@@ -4972,23 +5018,38 @@ def shared(path):
                       "rust-toolchain", "rust-toolchain.toml"}
         or path.startswith((".github/workflows/", ".github/actions/", "plan/"))
         or ".cargo" in file.parts or file.stem in helpers or not helpers.isdisjoint(file.parts)
-        or (not path.startswith("crates/") and ("tests" in file.parts or file.stem in {"tests", "test"}))
+        or (not path.startswith("crates/") and "tests" in file.parts)
     )
+
+
+def sampled(files):
+    """Choose the same entries from every area, for a change that can weaken tests anywhere.
+
+    Such a change tends to blind whole test files. So take three entries of each
+    test file, evenly spaced to reach different tests, instead of a share of the list."""
+    areas = defaultdict(list)
+    for i, paths in enumerate(files):
+        for path in paths:
+            areas[path].append(i)
+    return {entries[n * len(entries) // 3] for entries in areas.values() for n in range(3)}
 
 
 def neighbors(root, paths, cases, files):
     """Find what can depend on a changed crate file that no entry names, such as a schema.
 
     That is every source and test in its folder, or in the closest folder above
-    that has any, and each one that includes the file. None means unknown."""
-    named = {p for p in set().union(*files, (source(*case[:2]) for case in cases)) if p.startswith("crates/")}
+    that has any, and each one that includes the file. Also tell whether a file
+    is far from every entry, so that nothing in the list is known to depend on it."""
+    tests = set().union(*files)
+    named = {p for p in tests.union(source(*case[:2]) for case in cases) if p.startswith("crates/")}
     unnamed = {p for p in paths - named if p.startswith("crates/")}
     folders = {Path(p).parent for p in named}
     nearest = set()
+    far = False
     for path in unnamed:
         folder = next((f for f in Path(path).parents if f in folders), None)
-        if folder is None and not test_users(path):
-            return None
+        if folder is None and not any(test.startswith(test_users(path)) for test in tests):
+            far = True
         nearest.add(folder)
     found = {p for p in named if Path(p).parent in nearest}
     if unnamed:
@@ -4997,11 +5058,13 @@ def neighbors(root, paths, cases, files):
                 included = re.findall(r'\binclude(?:_str|_bytes)?!\(\s*"([^"]+)"', (root / path).read_text())
                 if not unnamed.isdisjoint(os.path.normpath(Path(path).parent / p) for p in included):
                     found.add(path)
-    return found
+    return found, far
 
 
 def affected(root, cases, files, report):
-    """Compare the tested merge to its actual first parent, never to a moving branch."""
+    """Compare the tested merge to its actual first parent, never to a moving branch.
+
+    Leave the full list to main unless this change can break the check itself."""
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.PIPE,
                                        timeout=15).decode()
@@ -5012,9 +5075,10 @@ def affected(root, cases, files, report):
         changed = git("diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD", "--")
         paths = set(changed.split("\0")) - {""}
         added = set()
+        moved = False
         if RUNNER in paths:
-            old, previous = catalog(git("show", f"HEAD^1:{RUNNER}"))
-            new, current = catalog((root / RUNNER).read_text())
+            old, previous, before = catalog(git("show", f"HEAD^1:{RUNNER}"))
+            new, current, after = catalog((root / RUNNER).read_text())
             # Show the previous check even if a workflow change forces a full run.
             if report:
                 for case, count in (previous - current).items():
@@ -5022,16 +5086,16 @@ def affected(root, cases, files, report):
             if old != new or current != Counter(cases):
                 return all_indices, "mutation runner changed"
             added = (current - previous).keys()
-        if any(shared(path) for path in paths):
-            return all_indices, "shared fixture, workflow or build input changed"
+            moved = before != after
+        if not CHECK.isdisjoint(paths):
+            return all_indices, "check of the mutation runner changed"
         if not all(files):
             return all_indices, "could not locate every test"
-        near = neighbors(root, paths, cases, files)
-        if near is None:
-            return all_indices, "changed a crate file far from every entry"
+        near, far = neighbors(root, paths, cases, files)
     except (OSError, subprocess.SubprocessError, ValueError, SyntaxError, TypeError, RecursionError):
         return all_indices, "merge base or selection unavailable"
 
+    sample = sampled(files) if far or moved or any(map(shared, paths)) else set()
     users = tuple(user for path in paths for user in test_users(path))
     matches = Counter()
     indices = []
@@ -5046,11 +5110,13 @@ def affected(root, cases, files, report):
             matches["helper"] += 1
         elif source(*case[:2]) in near or near & files[i]:
             matches["nearby"] += 1
+        elif i in sample:
+            matches["sample"] += 1
         else:
             continue
         indices.append(i)
     return indices, (f"{matches['entry']} new or changed entries, {matches['source']} source, {matches['test']} test, "
-                     f"{matches['helper']} test helper, {matches['nearby']} nearby")
+                     f"{matches['helper']} test helper, {matches['nearby']} nearby, {matches['sample']} sample")
 
 
 def selection(event, validate, root=ROOT, cases=CASES, *, report=False):
@@ -5126,7 +5192,9 @@ def run(work, crate, test):
         # leave files behind, so its temporary folder is deleted with the copy.
         env={**os.environ, "CARGO_TARGET_DIR": str(work / "target"), "CARGO_PROFILE_DEV_DEBUG": "0",
              "TMPDIR": str(work / "tmp")},
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
+        # Children of a test inherit stderr and can write into the middle of a
+        # line. Libtest reports on stdout, so keep the two apart.
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180,
     )
 
 
@@ -5147,14 +5215,14 @@ def prepare(base, assigned=()):
     for crate, test in always + [("repo", test) for test in sorted(scripts)]:
         baseline = run(base, crate, test)
         if baseline.returncode:
-            raise RuntimeError(baseline.stdout)
+            raise RuntimeError(f"{test or crate} fails without a mistake\n{baseline.stdout}\n{baseline.stderr}")
 
 
 def caught_failure(result, test):
     if result.returncode == 0:
         return False
     if test.endswith(".py"):
-        return "\nAssertionError: " in result.stdout
+        return "\nAssertionError: " in result.stderr
 
     # A child can write between a test's name and its status. Use libtest's
     # final list instead, after the parent has waited for its children.
@@ -5183,7 +5251,7 @@ def replay(work, cases, indices):
             path.write_text(original.replace(old, new))
             result = run(work, crate, test)
             if not caught_failure(result, test):
-                raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}")
+                raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}\n{result.stderr}")
             print(f"{test} caught the regression in {filename}", flush=True)
             caught.append(i)
         finally:
@@ -5198,6 +5266,24 @@ def completed(indices, shares):
     return ",".join(map(str, caught))
 
 
+def annotate(level, title, text):
+    """Show a message on the page of the CI run, so that nobody has to search the logs."""
+    for plain, code in ("%", "%25"), ("\r", "%0D"), ("\n", "%0A"):
+        text = text.replace(plain, code)
+    print(f"::{level} title={title}::{text}", flush=True)
+
+
+def merges(repository, head):
+    """Find what a full run on main covers: each merge since the last full run that passed."""
+    def read(path):
+        return json.loads(subprocess.check_output(["gh", "api", f"repos/{repository}/{path}"], timeout=60))
+
+    query = "branch=main&event=push&status=success&per_page=1"
+    passed = read(f"actions/workflows/ci.yml/runs?{query}")["workflow_runs"][0]["head_sha"]
+    commits = read(f"compare/{passed}...{head}")["commits"]
+    return passed, [commit["commit"]["message"].partition("\n")[0] for commit in commits]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
@@ -5206,12 +5292,18 @@ def main():
     mode.add_argument("--matrix", action="store_true", help="list CI shares to start")
     mode.add_argument("--shard", type=int, choices=SHARDS, help="run one CI share")
     mode.add_argument("--verify-shards", action="store_true", help="check CI results in MUTATION_JOBS")
+    mode.add_argument("--merges", action="store_true", help="name the merges that this full CI run covers")
     args = parser.parse_args()
     cases = GRADING if args.grading else CASES
     if args.check_catalog:
         check_catalog(ROOT, CASES, test_files(ROOT, CASES))
         check_compiled(CASES)
         print(f"Checked all {len(CASES)} targets and test names")
+        return
+
+    if args.merges:
+        passed, titles = merges(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"])
+        annotate("notice", f"Merges since the last full run that passed ({passed[:7]})", "\n".join(titles) or "None")
         return
 
     if args.matrix or args.verify_shards or args.shard:
@@ -5256,4 +5348,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        if "GITHUB_ACTIONS" in os.environ:
+            annotate("error", "Known mistakes", str(error).partition("\n")[0])
+        raise

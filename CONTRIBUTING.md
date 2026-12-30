@@ -58,16 +58,23 @@ The type check compiles the lifecycle examples with the public library and check
 
 Run `.venv/bin/python -I scripts/check-mutations.py` to check all known mistakes locally. This offline check puts mistakes back into temporary copies of the sources, one at a time per copy. Each one must compile and fail its designated test or check. When changing those expressions, update the corresponding mutation in the same PR. It runs up to four builds at once. One share with four workers peaked at about 3.8 GiB in `/var/tmp` when sampled every three seconds. Allow at least 6 GiB of free space there and more for larger builds. Set `TMPDIR` to use another disk.
 
-The [goal](https://github.com/IvanDuran02/ModernFlowBench/issues/67) is under ten minutes from push to the final check, including the wait for runners. Setup checks every target and test name. On a pull request, CI compares the tested merge with its first parent and replays new or changed entries and those whose source or test file changed. It also replays:
+The [goal](https://github.com/IvanDuran02/ModernFlowBench/issues/67) is under ten minutes from push to the final check, including the wait for runners. Setup checks every target and test name. A pull request replays what belongs to its changes, and the full list runs on `main` after the merge.
+
+**On a pull request** CI compares the tested merge with its first parent. It replays new or changed entries and those whose source or test file changed. It also replays:
 
 - after a change to a test file with helpers, the entries whose tests are in the same tests module or in a folder that uses it. `TEST_USERS` in [check-mutations.py](scripts/check-mutations.py) lists these folders. Setup compares the list with every `tests::` path in the Rust sources and names what is missing.
 - after a change to any other file under `crates/`, such as a schema or an expected answer, the entries with a source or test in its folder, or in the closest folder above that has any, and those that include the file.
+- after a change that can weaken tests anywhere, a fixed sample. This covers Cargo files, the toolchain, Python requirements, workflows, `plan/`, shared fixtures and helpers, `TEST_USERS`, and crate files with no entries in any folder above them. The sample takes three evenly spaced entries of every test file, about 200 in total. It reaches each test file because such a change tends to affect whole files. A random draw of the same size misses many of them.
 
-Changes to the runner, workflows, toolchain, Cargo files or shared fixtures trigger the full list. So does a crate file with no entries in any folder above it, a missing test or an uncertain comparison.
+Only a change that can break the check itself runs the full list on a pull request: code in `check-mutations.py` outside its entries and `TEST_USERS`, `check-mutation-shards.py`, `ci.yml`, a missing test or an unknown base.
+
+**The risk:** a shared change can leave a single test unable to notice its mistake. The sample holds only some of the tests, so this may show up on `main` after the merge instead of in the pull request. Two more dependencies are followed only on `main`. A changed file that is itself the source of an entry selects just its own entries, even if other code reads it as data, such as `suite/schema.json`. Files that a Python check reads from another folder and other scripts that it runs are not traced.
 
 CI aims for 64 entries per job, up to twelve jobs. **Detection of known mistakes** repeats the selection, reports why, lists the previous versions of removed or changed entries and requires each selected entry exactly once, or a skipped matrix when nothing applies. To repeat one full-list job locally, append `--shard 1` through `--shard 12`.
 
-New pushes to a pull request cancel its older runs. Every merge to `main` runs [setup](.github/workflows/setup.yml). The full list runs separately, keeping the current run and only the newest waiting merge. Manual CI and release checks each run setup and the full list on their own commit.
+**On `main`** every merge runs [setup](.github/workflows/setup.yml). A full list in progress always finishes. A newer merge replaces only a waiting one, which then shows as cancelled, and the newer run covers both. GitHub's CI badge also says "failing" after a cancelled run, so open the [runs on main](https://github.com/IvanDuran02/ModernFlowBench/actions/workflows/ci.yml?query=branch%3Amain) to see the difference. Each run names the merges since the last full list that passed, and a failed one names the mistake that escaped, both under Annotations.
+
+New pushes to a pull request cancel its older runs. Manual CI and release checks each run setup and the full list on their own commit.
 
 ### Linux labs
 

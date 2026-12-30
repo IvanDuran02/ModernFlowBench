@@ -26,8 +26,8 @@ verify = runner["verify_shards"]
 
 
 def check_failures():
-    def caught(output, code=101, test="parent"):
-        return runner["caught_failure"](subprocess.CompletedProcess([], code, output), test)
+    def caught(output, errors="", code=101, test="parent"):
+        return runner["caught_failure"](subprocess.CompletedProcess([], code, output, errors), test)
 
     status = "test admission::tests::parent ... FAILED\n"
     split = "test admission::tests::parent ... thread 'child' panicked\nFAILED\n"
@@ -35,13 +35,15 @@ def check_failures():
     assert caught(status + failures), "ordinary Rust failure"
     assert caught(split + failures), "child output can split the status line"
     assert not caught(status + failures, code=0), "require a nonzero exit"
-    assert not caught("error: could not compile"), "build failure"
+    assert not caught("", "error: could not compile"), "build failure"
     assert not caught("running 0 tests\n\ntest result: ok. 0 passed"), "no matching tests"
     assert not caught("test tests::parent ... FAILED\n\ntest result: FAILED."), "no final failure list"
     assert not caught(status + failures + "\ntest result: ok. 1 passed"), "child failure only"
     assert not caught(status + failures + failures.replace("parent", "parent_child")), "wrong parent"
     assert caught(failures, test="memory.rs"), "integration test binary"
-    assert caught("\nAssertionError: incorrect result", test="check.py"), "Python failure"
+    assert not caught("", status + failures), "a child's report on stderr"
+    assert caught("", "\nAssertionError: incorrect result", test="check.py"), "Python failure"
+    assert not caught("\nAssertionError: incorrect result", test="check.py"), "a child's error on stdout"
 
 
 check_failures()
@@ -50,9 +52,38 @@ check_failures()
 def rejected(check, *args):
     try:
         check(*args)
-    except RuntimeError:
-        return
+    except RuntimeError as error:
+        return str(error)
     raise AssertionError(f"{check.__name__} accepted incomplete or failed work")
+
+
+def check_streams(work):
+    """The children of a test share its stderr and can write into libtest's last line."""
+    # From a full run on main, shortened. The test had failed as it should.
+    script = r"""
+import os
+os.write(1, b"running 1 test\ntest tests::parent ... FAILED\n\nfailures:\n\nfailures:\n    tests::parent\n\ntest result: FAILED")
+os.write(2, b"error: io error when listing tests: Os { code: 32, kind: BrokenPipe }\n")
+os.write(1, b". 0 passed; 1 failed; 0 ignored\n")
+raise SystemExit(101)
+"""
+    (work / "sample").write_text("right")
+    run, replay = runner["run"], runner["replay"]
+    names = replay.__globals__
+    case = ("repo", "sample", "right", "wrong", "parent")
+    with patch.dict(names, {"command": lambda *_: [sys.executable, "-I", "-c", script]}):
+        result = run(work, "core", "parent")
+    assert runner["caught_failure"](result, "parent"), "child output inside the summary"
+    assert not runner["caught_failure"](result, "other"), "a failure of a different test"
+    passed = subprocess.CompletedProcess([], 0, "from libtest", "from a child")
+    with patch.dict(names, {"run": lambda *_: passed}):
+        error = rejected(replay, work, [case], [0])
+    assert "from libtest" in error and "from a child" in error, "show both when a mistake escapes"
+    assert (work / "sample").read_text() == "right", "take each mistake out again"
+
+
+with tempfile.TemporaryDirectory() as directory:
+    check_streams(Path(directory))
 
 
 def check_unmodified(root):
@@ -61,7 +92,7 @@ def check_unmodified(root):
 
     def run(work, crate, test):
         ran.append(test)
-        return subprocess.CompletedProcess([], int(test == "check-prepared.py"), "")
+        return subprocess.CompletedProcess([], int(test == "check-prepared.py"), "output", "reason")
 
     def assigned(*scripts):
         return [case for case in cases if case[4] in scripts]
@@ -71,7 +102,8 @@ def check_unmodified(root):
         prepare(root / "passing", assigned("check-report-command.py", "check-suite.py"))
         assert ran.count("check-report-command.py") == ran.count("check-suite.py") == 1, "run each script once"
         assert "check-preflight.py" not in ran, "leave out what no assigned mistake needs"
-        rejected(prepare, root / "failing", assigned("check-prepared.py"))
+        error = rejected(prepare, root / "failing", assigned("check-prepared.py"))
+        assert error == "check-prepared.py fails without a mistake\noutput\nreason", error
 
 
 with tempfile.TemporaryDirectory() as directory:
@@ -108,18 +140,19 @@ def check_selection(root):
     path = runner["RUNNER"]
 
     def program(entries):
-        return f"CASES = {entries[:1]!r}\nCASES += {entries[1:-1]!r}\nGRADING = {entries[-1:]!r}\nCASES += GRADING\n"
+        return (f"CASES = {entries[:1]!r}\nCASES += {entries[1:-1]!r}\nGRADING = {entries[-1:]!r}\nCASES += GRADING\n"
+                "TEST_USERS = {'helper': ('user',)}\n")
 
-    def expect(want):
+    def expect(want, reason=""):
         got, why = runner["selection"]("pull_request", False, root, rows)
-        assert got == want, (got, want, why)
+        assert got == want and reason in why, (got, want, reason, why)
 
-    def change(filename, text, want):
+    def change(filename, text, want, reason=""):
         path = root / filename
         saved = path.read_text() if path.exists() else None
         write(filename, text)
         commit(base, head)
-        expect(want)
+        expect(want, reason)
         if saved is None:
             path.unlink()
         else:
@@ -139,23 +172,32 @@ def check_selection(root):
     write(source + "b.rs", "b!")
     base = commit(head)
     all_rows = list(range(len(rows)))
-    expect(all_rows)  # No merge base.
+    expect(all_rows, "merge base or selection unavailable")
     change("README.md", "docs", [])
     change("setup", "sample!", [2])
     for event in ("push", "workflow_dispatch"):
         assert runner["selection"](event, False, root, rows)[0] == all_rows, "main, tags and manual need all"
     change(source + "a.rs", "a!", [0])
     change(source + "check_b.rs", "#[test] fn tests_b() { check(); }", [1])
-    change(source + "check_b.rs", "fn tests_b() {}", all_rows)  # The test is gone.
+    change(source + "check_b.rs", "fn tests_b() {}", all_rows, "could not locate every test")
     change("scripts/example.py", "assert 1", [2])
     change("crates/bench-core/tests/memory.rs", "#[test] fn measures() { changed(); }", [3])
+    # The sample reaches the only entry of each test file here.
     for shared in ("Cargo.toml", "crates/bench-core/Cargo.toml", "Cargo.lock", "build.rs",
-                   "requirements-dev.txt", ".cargo/config.toml", "rust-toolchain.toml",
-                   ".github/workflows/ci.yml", ".github/actions/build/action.yml", "plan/m0/answer.json",
-                   "fixtures/shared.txt", "tests/check.sh", source + "test_support.rs", source + "suite/fixture.rs"):
-        change(shared, "global", all_rows)
-    change(path, program(rows) + "def replay(): pass\n", all_rows)
-    change(path, program(rows).replace("CASES += GRADING", "CASES += []"), all_rows)
+                   "requirements-dev.txt", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml",
+                   ".github/workflows/labs.yml", ".github/actions/build/action.yml", "plan/m0/answer.json",
+                   "fixtures/shared.txt", "tests/check.sh"):
+        change(shared, "global", all_rows, "0 nearby, 4 sample")
+    for shared in ("test_support.rs", "suite/fixture.rs"):
+        change(source + shared, "global", all_rows, "3 nearby, 1 sample")
+    # Only a change to the check itself needs the full list.
+    for check in (".github/workflows/ci.yml", "scripts/check-mutation-shards.py"):
+        change(check, "changed", all_rows, "check of the mutation runner changed")
+    code = "mutation runner changed"
+    change(path, program(rows) + "def replay(): pass\n", all_rows, code)
+    change(path, program(rows).replace("CASES += GRADING", "CASES += []"), all_rows, code)
+    change(path, program(rows).replace("('user',)", "('user', 'src/' + 'other')"), all_rows, "0 nearby, 4 sample")
+    change(path, program(rows).replace("('user',)", "tuple('user')"), all_rows, code)
     (root / "fixtures/shared.txt").rename(root / "moved.txt")
     commit(base, head)
     expect(all_rows)
@@ -258,6 +300,7 @@ def check_related(root):
         ("core", "suite/plan.rs", "suite/plan.rs", "plans"),
         ("core", "suite/plan.rs", None, "check-suite.py"),
         ("core", "suite/plan.rs", "../tests/memory.rs", "memory.rs"),
+        *[("core", "suite/plan.rs", None, "plans")] * 4,
     ]:
         entries.append((crate, source, "old", "new", name))
         if test:
@@ -268,8 +311,10 @@ def check_related(root):
         (root / path).touch()
     with (root / cli / "report/mod.rs").open("a") as file:
         file.write('const _: &str = include_str!(\n    "../../../bench-core/src/suite/activity/examples.json"\n);\n')
+        file.write('const _: &[u8] = include_bytes!("../../../bench-core/src/suite/activity/examples.bin");\n')
 
-    everything = list(range(len(entries)))
+    plans = [5, 6, 7, 8, 9, 10, 11]
+    sample = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10]  # Three of the five entries that plan.rs tests.
     for path, want in [
         (cli + "broker/tests.rs", [0, 1, 2, 3]),
         (cli + "broker/tests/concurrent.rs", [0, 1, 2]),
@@ -284,17 +329,31 @@ def check_related(root):
         (cli + "trial/pilot/data/worker.py", [2]),  # The closest folder above.
         (core + "suite/activity/rules.json", [4]),
         (core + "suite/activity/examples.json", [3, 4]),  # The report includes it.
-        (core + "suite/schema.json", [5, 6, 7]),
+        (core + "suite/activity/examples.bin", [3, 4]),
+        (core + "suite/schema.json", plans),
+        (core + "suite/fixture.rs", list(range(12))),  # Its folder and the sample.
         ("crates/bench-core/tests/data/rules.json", [7]),
         ("crates/bench-core/examples/lock_suite.rs", [6]),
-        ("crates/bench-core/examples/other.rs", everything),
-        ("crates/bench-cli/tests/http/api/app.py", everything),
-        ("crates/bench-environment/src/lib.rs", everything),
+        # Nothing in the list is known to depend on these.
+        ("crates/bench-core/examples/other.rs", sample),
+        ("crates/bench-cli/tests/http/api/app.py", sample),
+        ("crates/bench-environment/src/lib.rs", sample),
+        ("crates/bench-environment/src/tests.rs", sample),
+        ("crates/bench-cli/Cargo.toml", sample),
         ("scripts/lab/storage.py", []),
     ]:
         with patch.object(subprocess, "check_output", side_effect=[b"", path.encode() + b"\0"]):
             got, why = runner["selection"]("pull_request", False, root, entries)
         assert got == want, (path, got, want, why)
+
+
+def check_sample():
+    # One area per test file, however long. A test name can exist in two files.
+    files = [{"a"}] * 7 + [{"b"}] + [{"c"}] * 2 + [{"c", "d"}]
+    assert runner["sampled"](files) == {0, 2, 4, 7, 8, 9, 10}, "three evenly spaced entries of each test file"
+    files = runner["test_files"](ROOT, cases)
+    sample = runner["sampled"](files)
+    assert set().union(*(files[i] for i in sample)) == set().union(*files), "reach every test file"
 
 
 def test_paths(root, src):
@@ -408,6 +467,7 @@ with tempfile.TemporaryDirectory() as directory:
     check_selection(Path(directory))
 with tempfile.TemporaryDirectory() as directory:
     check_related(Path(directory))
+check_sample()
 with tempfile.TemporaryDirectory() as directory:
     source = "crates/bench-cli/src/"
     with patch.dict(runner["TEST_USERS"], {source + "stages/tests.rs": (source + "report/",),
@@ -420,7 +480,7 @@ for script in sorted((ROOT / "scripts").glob("*.py")):
         users = runner["test_users"]("crates/bench-core/examples/lock_suite.rs")
         assert f"scripts/{script.name}" in users, f"Add {script.name} to TEST_USERS for lock_suite.rs"
 
-_, actual = runner["catalog"]((ROOT / runner["RUNNER"]).read_text())
+_, actual, _ = runner["catalog"]((ROOT / runner["RUNNER"]).read_text())
 assert actual == Counter(cases), "read the full list, including grading, as data"
 
 for listed, ignored in [("tests_a: test\n", "tests_a: test\n"), ("tests_other: test\n", "")]:
@@ -443,6 +503,11 @@ assert setup["on"] == {"push": {"branches": ["main"]}, "workflow_call": ""}, "ru
 assert "concurrency" not in setup and "concurrency" not in setup["jobs"]["setup"], "never coalesce setup"
 for check in ("check-mutations.py --check-catalog", "check-mutation-shards.py"):
     assert f"scripts/{check}\n" in (ROOT / "setup").read_text(), f"setup must run {check}"
+release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+allowed = {"contents": "read", "actions": "read"}
+assert jobs["regressions"]["permissions"] == release["jobs"]["checks"]["permissions"] == allowed, (
+    "GitHub refuses to start a release whose CI job asks for more than the caller grants"
+)
 for job in ("selection", "shards", "regressions"):
     checkout = jobs[job]["steps"][0]
     assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 2}, "fetch the merge parents"
@@ -469,6 +534,10 @@ assert step["env"]["MUTATION_JOBS"] == "${{ toJSON(needs.shards) }}", "pass the 
 assert step["env"]["MUTATION_SELECTION"] == "${{ needs.selection.result }}", "require a successful selection"
 assert "if" not in step, "the final command must run"
 assert not step.get("continue-on-error") and not gate.get("continue-on-error"), "failures must fail CI"
+covers = gate["steps"][-2]
+assert covers["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'", "only main has earlier full runs"
+assert covers["continue-on-error"] is True, "an unavailable list of merges says nothing about the mistakes"
+assert covers["env"] == {"GH_TOKEN": "${{ github.token }}"}, "read earlier runs"
 assert cases[-len(runner["GRADING"]):] == runner["GRADING"], "include grading in the full list"
 
 all_indices = list(range(len(cases)))
@@ -537,12 +606,32 @@ exec python3 "$@"
         ("success", "cancelled", outputs, "Mutation jobs did not succeed: cancelled"),
     ]:
         jobs_json = json.dumps({"result": status, "outputs": reports})
-        env = {"MUTATION_SELECTION": selection, "MUTATION_JOBS": jobs_json, "PATH": path}
+        env = {"MUTATION_SELECTION": selection, "MUTATION_JOBS": jobs_json, "PATH": path, "GITHUB_ACTIONS": "true"}
         result = subprocess.run(step["run"].split(), cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
         assert "python3 from PATH" in result.stderr, "the workflow command ignored PATH"
         if selection == status == "success" and reports == outputs:
             assert result.returncode == 0 and message in result.stdout, result
         else:
             assert result.returncode != 0 and message in result.stderr, result
+            assert f"::error title=Known mistakes::{message}" in result.stdout, "show the reason on the page of the run"
+
+    # A failure on main can come from any merge since the last full run that passed.
+    program = Path(directory, "bin/gh")
+    program.parent.mkdir()
+    program.write_text(r"""#!/bin/sh
+case "$1 $2" in
+    "api repos/some/project/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1")
+        printf '%s\n' '{"workflow_runs": [{"head_sha": "0123456789"}]}' ;;
+    "api repos/some/project/compare/0123456789...abcdef")
+        printf '%s\n' '{"commits": [{"commit": {"message": "Use 100% (#1)\n\nDetails"}}, {"commit": {"message": "Next (#2)"}}]}' ;;
+    *) exit 1 ;;
+esac
+""")
+    program.chmod(0o700)
+    env = {"GITHUB_REPOSITORY": "some/project", "GITHUB_SHA": "abcdef",
+           "PATH": f"{program.parent}{os.pathsep}{os.environ['PATH']}"}
+    result = subprocess.run(covers["run"].split(), cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
+    assert result.stdout == ("::notice title=Merges since the last full run that passed (0123456)::"
+                             "Use 100%25 (#1)%0ANext (#2)\n"), result
 
 print(f"All {len(cases)} mutations covered exactly once in shares of {list(map(len, parts))}.")

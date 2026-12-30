@@ -1,7 +1,9 @@
-//! A trusted caller declares the billing route and gives two approvals for
+//! A trusted caller declares the billing route and gives three approvals for
 //! one plan. No account lookup, credential or provider guarantee is involved.
 use super::*;
-use modernflowbench_core::suite::{MAX_LEASE_SECONDS, MAX_OPERATIONS, TRIAL_GRACE_SECONDS};
+use modernflowbench_core::suite::{
+    MAX_BROKEN_REPLIES, MAX_LEASE_SECONDS, MAX_OPERATIONS, TRIAL_GRACE_SECONDS,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 
 /// Identical across attempts and account windows. The plan digest also
@@ -13,7 +15,11 @@ pub struct Subscription {
     pub data: Id,
     pub purpose: Purpose,
     pub route: Route,
+    /// Calls with an accepted reply.
     pub calls_per_attempt: i64,
+    /// Calls on top of them whose replies may break off.
+    pub broken_per_attempt: i64,
+    /// Covers both for every attempt.
     pub plan_calls: i64,
     pub timeout_seconds: u64,
 }
@@ -63,7 +69,7 @@ pub const RETRY_DELAYS_MS: [i64; 3] = [1_000, 2_000, 4_000];
 
 impl Subscription {
     fn binding(&self) -> Id {
-        Id::bind(("subscription-1", self))
+        Id::bind(("subscription-2", self))
     }
 
     fn check(&self, state: &State) -> Result<Session> {
@@ -72,7 +78,8 @@ impl Subscription {
         }
         if self.route.billing != Billing::Subscription
             || !(1..=MAX_OPERATIONS as i64).contains(&self.calls_per_attempt)
-            || self.plan_calls < self.calls_per_attempt
+            || !(0..=MAX_BROKEN_REPLIES as i64).contains(&self.broken_per_attempt)
+            || self.plan_calls < self.calls_per_attempt + self.broken_per_attempt
             || !(1..=MAX_LEASE_SECONDS - TRIAL_GRACE_SECONDS).contains(&self.timeout_seconds)
         {
             return Err(Error::Unenforceable);
@@ -102,14 +109,17 @@ impl Session {
 
 impl Broker {
     /// Approval is durable across a restart. A session, lease or decoded
-    /// plan alone conveys neither of these permissions.
+    /// plan alone conveys none of these permissions. `resend` allows sending
+    /// the same request again after its reply broke off. Both calls can use up
+    /// allowance or cost extra. Without it there is no run at all.
     pub fn approve_subscription(
         &self,
         plan: Subscription,
         disclose: bool,
         consume: bool,
+        resend: bool,
     ) -> Result<()> {
-        if !disclose || !consume {
+        if !disclose || !consume || !resend {
             return Err(Error::Denied);
         }
         let mut s = self.state()?;
@@ -127,7 +137,7 @@ impl Broker {
         Ok(tx.commit()?)
     }
 
-    /// End both permissions, including every active lease of this plan.
+    /// End all permissions, including every active lease of this plan.
     pub fn withdraw_subscription(&self, plan: Id) -> Result<()> {
         let mut s = self.state()?;
         if !s.store.subscriptions {
@@ -180,7 +190,7 @@ impl Broker {
             // The provider may report no remaining quota at all. This pool
             // shares stops and disputes, without inventing a quota estimate.
             account_limit: i64::MAX,
-            allowance: plan.calls_per_attempt,
+            allowance: plan.calls_per_attempt + plan.broken_per_attempt,
             max_calls: plan.calls_per_attempt,
             deadline_boot_ms: deadline,
             settle_by_boot_ms: deadline,
@@ -322,11 +332,13 @@ pub(super) fn refused(
         Refusal::Rate { retry_at_boot_ms } => {
             // Dispatch is append-only and a declared lease has at most one
             // outstanding operation. Count across inputs since its last
-            // accepted call, including a call with zero reported usage.
+            // accepted call, including a call with zero reported usage. A
+            // reply that broke off is not settled and ends no streak.
             let streak: usize = db.query_row(
                 "SELECT count(*) FROM refusal r JOIN dispatch d USING(operation)
                  WHERE d.lease_id=?1 AND d.rowid > coalesce((
                      SELECT max(a.rowid) FROM dispatch a JOIN counted_call k USING(operation)
+                     JOIN settlement s USING(operation)
                      WHERE a.lease_id=?1),0)",
                 [lease.id.hex()],
                 |row| row.get(0),

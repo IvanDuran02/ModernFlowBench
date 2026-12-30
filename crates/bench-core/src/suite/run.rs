@@ -22,7 +22,8 @@ mod output;
 mod provider;
 pub use output::OutputRoots;
 pub use provider::{
-    CallOutcome, Measure, Missing, ObservedControls, ProviderCall, ProviderLimit, ProviderReport,
+    CallOutcome, MAX_BROKEN_REPLIES, MAX_RESENDS, Measure, Missing, ObservedControls, ProviderCall,
+    ProviderLimit, ProviderReport,
 };
 
 /// Directory entries excluded from an edit by the plan. Count each name

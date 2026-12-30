@@ -485,8 +485,10 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
 1. The command compares the agent, its settings and every tool of the project
    with the plan. It then asks **once** and shows everything together: provider,
    account and address, the provider's own name for the model, the effort, the
-   most calls and time, what is sent, what can cost extra, and the names of
-   this computer that [an agent can see](trials.md#what-a-worker-learns-about-the-computer)
+   most calls and time, what is sent, that a request is
+   [sent again](trials.md#a-reply-that-breaks-off) after its reply broke off,
+   what can cost extra, and the names of this computer that
+   [an agent can see](trials.md#what-a-worker-learns-about-the-computer)
    and pass on: disks and folders, labels of disks, the kernel and the NIS
    domain.
 2. After a yes it reads all of this again. If anything differs, nothing starts.

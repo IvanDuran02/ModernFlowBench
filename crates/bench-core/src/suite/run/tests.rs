@@ -1712,33 +1712,40 @@ mod subscriptions {
         assert!(run.record_subscription(&plan, r, None, p).is_err());
     }
 
+    /// An attempt with these calls, if its record is allowed.
+    fn with_calls(
+        plan: &Locked,
+        run: &Run,
+        outcomes: &[CallOutcome],
+        end: End,
+        limit: Option<ProviderLimit>,
+    ) -> Result<Trial> {
+        let (mut r, mut p) = attempted();
+        r.end = end;
+        r.duration_ms = Some(plan.timeout_seconds() * 1000);
+        r.exit_code = (end == End::Exited).then_some(1);
+        r.oom_kills = Some(u64::from(end == End::OutOfMemory));
+        p.provider_limit = limit;
+        p.calls = outcomes
+            .iter()
+            .enumerate()
+            .map(|(i, &outcome)| {
+                let operation = format!("{i:064x}").try_into().unwrap();
+                let units = Measure::known(u64::from(outcome == CallOutcome::Accepted));
+                ProviderCall::unreported(operation, outcome, units)
+            })
+            .collect();
+        r.operations = p.calls.iter().map(|c| c.operation.clone()).collect();
+        run.record_subscription(plan, r, None, p)
+    }
+
     #[test]
     fn subscription_calls_stop_at_the_first_terminal_event() {
         use CallOutcome::{Accepted as A, Refused as R, Uncertain as U, Unsent as N};
         let plan = subscription_plan();
         let run = Run::new(&plan, setup_for_plan()).unwrap();
-        let record = |outcomes: &[CallOutcome], end, limit| {
-            let (mut r, mut p) = attempted();
-            r.end = end;
-            r.duration_ms = Some(plan.timeout_seconds() * 1000);
-            r.exit_code = (end == End::Exited).then_some(1);
-            r.oom_kills = Some(u64::from(end == End::OutOfMemory));
-            p.provider_limit = limit;
-            p.calls = outcomes
-                .iter()
-                .enumerate()
-                .map(|(i, &outcome)| {
-                    let operation = format!("{i:064x}").try_into().unwrap();
-                    ProviderCall::unreported(
-                        operation,
-                        outcome,
-                        Measure::known(u64::from(outcome == A)),
-                    )
-                })
-                .collect();
-            r.operations = p.calls.iter().map(|c| c.operation.clone()).collect();
-            run.record_subscription(&plan, r, None, p)
-        };
+        let record =
+            |outcomes: &[CallOutcome], end, limit| with_calls(&plan, &run, outcomes, end, limit);
         let limit = Some(ProviderLimit::Rate);
         assert!(record(&[R, R, R, A, R, R, R, A, R, R, R, A], End::Refused, None).is_ok());
         assert!(record(&[N, N, N, A], End::Interrupted, limit).is_ok());
@@ -1767,6 +1774,74 @@ mod subscriptions {
         // Three calls allow twelve sends and a reserve for unsent operations.
         assert!(record(&[N; 4108], End::Interrupted, None).is_ok());
         assert!(record(&[N; 4109], End::Interrupted, None).is_err());
+    }
+
+    #[test]
+    fn replies_that_break_off_have_limits_of_their_own() {
+        use CallOutcome::{Accepted as A, Broken as B, Refused as R, Uncertain as U, Unsent as N};
+        let mut request = crate::suite::fixture::subscription_request();
+        let terms = request.config.subscription.as_mut().unwrap();
+        terms.calls_per_attempt = 5;
+        let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
+        let digest = draft.digest().to_owned();
+        let plan = draft.lock(&digest).unwrap();
+        let mut settings = setup();
+        settings.limits.inference = Some(Quota::calls(5));
+        let run = Run::new(&plan, settings).unwrap();
+        let record =
+            |outcomes: &[CallOutcome], end, limit| with_calls(&plan, &run, outcomes, end, limit);
+        let limit = Some(ProviderLimit::Rate);
+        // Only an accepted reply starts the count of broken ones again.
+        let four = [B, B, A, B, B, A, B, B, A, B, B, A];
+        let ten = [&four[..], &[B, B]].concat();
+        for (last, kept) in [
+            (&[B][..], false),
+            (&[B, B], false),
+            (&[B, B, A], false),
+            (&[B, B, A, B], false),
+            (&[B, B, A, A, A, A, A], false),
+            (&[B, B, B], true),
+            (&[B, N, B, R, B], true),
+            (&[A, A, A, A, B, B, B], true),
+            (&ten[..13], false),
+            (&ten, true),
+        ] {
+            let trial = record(last, End::Unsettled, None).unwrap();
+            let provider = trial.provider().unwrap();
+            assert_eq!(provider.replies_kept_breaking(), kept, "{last:?}");
+            let done = last.iter().filter(|&&o| o == A).count() == 5;
+            for next in [A, B, R, N, U] {
+                let more = record(&[last, &[next]].concat(), End::Unsettled, None);
+                assert_eq!(more.is_ok(), !kept && !done, "{last:?} {next:?}");
+            }
+        }
+        // They neither end nor extend a row of refusals.
+        assert!(record(&[R, R, B, R, R], End::Interrupted, limit).is_ok());
+        assert!(record(&[R, R, B, R, R, A], End::Interrupted, None).is_err());
+        assert!(record(&[B, R, B, R, R, A], End::Interrupted, None).is_ok());
+        // Without a complete reply nobody can call the model too slow.
+        for last in [&[B][..], &[B, N]] {
+            assert!(record(last, End::Timeout, None).is_err(), "{last:?}");
+            for end in [
+                End::Unsettled,
+                End::Cancelled,
+                End::Interrupted,
+                End::Refused,
+                End::Protocol,
+                End::Exited,
+                End::OutOfMemory,
+            ] {
+                assert!(record(last, end, None).is_ok(), "{last:?} {end:?}");
+            }
+        }
+        for last in [&[B, A][..], &[B, R], &[B, U], &[B, A, N]] {
+            assert!(record(last, End::Timeout, None).is_ok(), "{last:?}");
+        }
+        // Even the largest plan has room for all of them.
+        let mut largest = plan.subscription().unwrap().clone();
+        largest.calls_per_attempt = MAX_OPERATIONS as u64;
+        let sent = 4 * largest.calls_per_attempt + 3 + MAX_BROKEN_REPLIES;
+        assert!(largest.operation_limit() > sent);
     }
 
     #[test]
@@ -1950,7 +2025,7 @@ mod subscriptions {
 
     #[test]
     fn proven_non_work_preserves_token_totals_across_a_repeat() {
-        use CallOutcome::{Accepted, Refused, Uncertain, Unsent};
+        use CallOutcome::{Accepted, Broken, Refused, Uncertain, Unsent};
         let plan = subscription_plan();
         let run = Run::new(&plan, setup_for_plan()).unwrap();
         let stamp = Stamp {
@@ -2008,10 +2083,12 @@ mod subscriptions {
             assert_eq!(usage["input_tokens"]["value"], 80);
             assert_eq!(usage["cached_input_tokens"]["reason"], "unsupported");
         }
-        let lost = grade(&[Accepted, Uncertain], false);
-        let usage = &lost.record()["usage"];
-        assert_eq!(usage["input_tokens"]["reason"], "partial");
-        assert_eq!(usage["output_tokens"]["reason"], "missing");
+        for outcome in [Uncertain, Broken] {
+            let lost = grade(&[Accepted, outcome], false);
+            let usage = &lost.record()["usage"];
+            assert_eq!(usage["input_tokens"]["reason"], "partial", "{outcome:?}");
+            assert_eq!(usage["output_tokens"]["reason"], "missing", "{outcome:?}");
+        }
     }
 
     #[test]

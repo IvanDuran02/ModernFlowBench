@@ -865,7 +865,7 @@
                    "reasoning_tokens", "quota_units"],
       "properties": {
         "operation": { "$ref": "#/$defs/sha" },
-        "outcome": { "enum": ["accepted", "refused", "unsent", "uncertain"] },
+        "outcome": { "enum": ["accepted", "refused", "unsent", "broken", "uncertain"] },
         "model": {
           "$ref": "#/$defs/measurement",
           "properties": { "value": { "type": ["string", "null"], "pattern": "^[!-~]{1,128}$" } }

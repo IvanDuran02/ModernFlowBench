@@ -25,6 +25,7 @@ fn brief(outcome: &Outcome) -> String {
         Outcome::Refused(refusal) => format!("{refusal:?}"),
         Outcome::Unsent => "unsent".into(),
         Outcome::Late { .. } => "late".into(),
+        Outcome::Broken { retry_at_boot_ms } => format!("broken {retry_at_boot_ms:?}"),
         Outcome::Uncertain { retry_at_boot_ms } => format!("uncertain {retry_at_boot_ms:?}"),
     }
 }
@@ -55,6 +56,8 @@ fn stream(source: &str, text: &str) -> String {
 #[test]
 fn remote_answer_counts_only_with_proof() {
     let nothing = "uncertain None";
+    // Only this may be sent again.
+    let broken = "broken None";
     let good = stream("go", "x");
     let limit = |kind: &str| json!({"type":"error","error":{"type":kind,"message":"private"}});
     for (sent, case, outcome) in [
@@ -73,11 +76,11 @@ fn remote_answer_counts_only_with_proof() {
             Case::KeyReturned,
             nothing,
         ),
-        (answer(200, None, ""), Case::CutOff, nothing),
+        (answer(200, None, ""), Case::CutOff, broken),
         (
             answer(200, None, "data: {\"error\":\"x\"}\n\n"),
             Case::Failed,
-            nothing,
+            broken,
         ),
         (
             answer(200, None, good.replace("cost", "price")),
@@ -126,7 +129,7 @@ fn remote_answer_counts_only_with_proof() {
         (
             answer(500, None, limit("GoUsageLimitError")),
             Case::Overloaded,
-            nothing,
+            broken,
         ),
         (
             answer(402, None, limit("GoUsageLimitError")),
@@ -136,24 +139,24 @@ fn remote_answer_counts_only_with_proof() {
         (
             answer(429, None, limit("CreditLimitExceeded")),
             Case::RateLimit,
-            nothing,
+            broken,
         ),
         (
             answer(429, Some(2), limit("server_error")),
             Case::RateLimit,
-            "uncertain Some(7000)",
+            "broken Some(7000)",
         ),
         (
             answer(429, Some(2), "not JSON"),
             Case::RateLimit,
-            "uncertain Some(7000)",
+            "broken Some(7000)",
         ),
         (
             answer(503, Some(3), ""),
             Case::Overloaded,
-            "uncertain Some(8000)",
+            "broken Some(8000)",
         ),
-        (answer(524, None, "<html>"), Case::Overloaded, nothing),
+        (answer(524, None, "<html>"), Case::Overloaded, broken),
         (
             answer(401, Some(3), limit("AuthError")),
             Case::KeyRefused,
@@ -205,7 +208,7 @@ fn remote_answer_counts_only_with_proof() {
     }
     for code in [16, 18, 52, 55, 56, 92] {
         let sent = unknown(Reason::Curl(Some(code)));
-        let expected = (Case::Closed, format!("curl {code}"), nothing.into());
+        let expected = (Case::Closed, format!("curl {code}"), broken.into());
         assert_eq!(judged(sent), expected);
     }
 }
@@ -281,6 +284,10 @@ fn remote_bill_from_outside_counts_whatever_happened_to_the_reply() {
                 assert!(stops || size < named, "{case:?} {what}");
                 assert_ne!(case, Case::Answered);
                 assert_eq!(case == Case::PaidOutside, outcome.starts_with("billed"));
+                // Never send again past a bill that nobody can read, or for a
+                // model that was too slow.
+                let again = !stops && case != Case::Slow;
+                assert_eq!(again, outcome.starts_with("broken"), "{case:?} {what}");
             }
         }
         // Before that it is an ordinary broken connection.
@@ -410,12 +417,13 @@ fn remote_provider_counts_every_end_and_remembers_a_stop() {
         (accepted.clone(), None)
     );
     assert_eq!(send(b"one", 200, stream("go", "y")), (accepted, None));
-    let nothing = "uncertain None".to_owned();
-    assert_eq!(send(b"two", 503, String::new()), (nothing.clone(), None));
+    let broken = "broken None".to_owned();
+    assert_eq!(send(b"two", 503, String::new()), (broken, None));
     let stop = Some(End {
         case: Case::KeyRefused,
         detail: "status 401".into(),
     });
+    let nothing = "uncertain None".to_owned();
     assert_eq!(send(b"two", 401, String::new()), (nothing, stop.clone()));
     // Nothing leaves after that, whoever asks.
     assert_eq!(

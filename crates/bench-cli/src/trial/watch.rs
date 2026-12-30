@@ -346,6 +346,7 @@ mod tests {
             deadline: i64::MAX,
             last_reply: i64::MAX,
             offline: None,
+            breaks: Default::default(),
             cancel: &AtomicBool::new(false),
             timing: Default::default(),
             on_wait: &mut |_| {},

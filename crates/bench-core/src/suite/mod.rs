@@ -75,9 +75,9 @@ pub use plan::{
 pub use profile::{Profile, Start, unreviewed};
 pub use records::{Id, Namespace, Objects, Sha, Stamp};
 pub use run::{
-    CallOutcome, Edit, End, Limits, MAX_OPERATIONS, Measure, Missing, ObservedControls, Omitted,
-    OutputRoots, Proof, ProviderCall, ProviderLimit, ProviderReport, Quota, Report, Run, Setup,
-    Trial, own_exit,
+    CallOutcome, Edit, End, Limits, MAX_BROKEN_REPLIES, MAX_OPERATIONS, MAX_RESENDS, Measure,
+    Missing, ObservedControls, Omitted, OutputRoots, Proof, ProviderCall, ProviderLimit,
+    ProviderReport, Quota, Report, Run, Setup, Trial, own_exit,
 };
 pub use strict::{MAX_JSON, import as import_json};
 pub use tree::{File, MAX_BYTES, MAX_FILE, MAX_FILES, Patch, Tree, valid_path};

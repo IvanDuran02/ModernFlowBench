@@ -193,9 +193,14 @@ impl Inference<'_> {
     fn quota(&self) -> Result<Quota> {
         let terms = self.lease.terms();
         let units = |n: i64| u64::try_from(n).map_err(|_| Error::Scope);
+        // Replies that break off come on top. The worker never sees them.
+        let allowance = match self.lease.declared() {
+            true => terms.max_calls,
+            false => terms.allowance,
+        };
         Ok(Quota {
             requests: units(terms.max_calls)?,
-            units: units(terms.allowance)?,
+            units: units(allowance)?,
             units_per_request: units(self.request_cap)?,
         })
     }
@@ -753,6 +758,7 @@ impl<'p> Runner<'p> {
             deadline,
             last_reply,
             offline: None,
+            breaks: Default::default(),
             cancel,
             watch: Watch::new(start_time),
             timing: Default::default(),
@@ -775,6 +781,7 @@ impl<'p> Runner<'p> {
         {
             talk.operations = tests::UNSENT_ROWS.take();
             talk.offline = tests::OFFLINE.take();
+            talk.breaks.all = tests::BROKEN.take();
         }
         let mut ended = talk.run(&task, inference.as_deref_mut());
         let mut timing = talk.timing;
@@ -1115,6 +1122,7 @@ struct Talk<'a> {
     last_reply: i64,
     /// Start of the first try to reach a provider that nobody has reached since.
     offline: Option<i64>,
+    breaks: subscription::Breaks,
     cancel: &'a AtomicBool,
     watch: Watch,
     recorder: Option<Recorder>,
@@ -1233,9 +1241,8 @@ impl broker::CallMonitor for Talk<'_> {
         }
         let now = boot_ms();
         let left = |until: i64| Duration::from_millis((until - now).max(0) as u64);
-        let send = self.offline.map_or(i64::MAX, |since| since + OFFLINE_MS);
         let left = Left {
-            send: left(send.min(self.deadline)),
+            send: left(self.deadline),
             reply: left(self.last_reply),
         };
         (left.reply > Duration::ZERO).then_some(left)
@@ -1292,6 +1299,8 @@ impl Talk<'_> {
             let input = harness::approved(self.program, self.plan, input)?;
             self.pending = Some((number, cap));
             let text = self.infer(inference, number, &input)?;
+            // After the deadline no reply can help the worker, whatever it says.
+            self.valid()?;
             let output = wire::output(version, self.session, number, &text);
             // The worker is not to blame for what a provider returns.
             let wrong = || {

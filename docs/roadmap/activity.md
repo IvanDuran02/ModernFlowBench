@@ -32,7 +32,7 @@ Every millisecond of an attempt belongs to exactly one group.
 | Checks | Tests, builds, type checks and linters |
 | Mixed | One command that combines a check with other work, such as an edit, a test run and a commit |
 | Other tools | Reading, searching, editing and other recognized commands |
-| Provider limit | Waiting because the provider allows no call at the moment, for example during a rate limit, or because there is no connection to it |
+| Provider limit | Waiting because the provider allows no call at the moment, for example during a rate limit, or because there is no connection to it. Also a call whose [reply broke off](../trials.md#a-reply-that-breaks-off), with the pause after it |
 | Model | Waiting for the model while no recognized command runs |
 | Idle | A complete report shows no activity |
 | Unknown | The evidence is missing or no rule recognized the command |

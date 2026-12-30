@@ -37,16 +37,16 @@ CASES = [
      "installed_relay_preserves_unsuccessful_exits_without_an_answer"),
     ("cli", "trial/harness/relay.py", "128 - status if status < 0 else status", "status",
      "installed_relay_preserves_unsuccessful_exits_without_an_answer"),
-    ("cli", "trial/harness/relay.py", "if len(answer) > frame:", "if False:",
+    ("cli", "trial/harness/relay.py", "if len(answer.text) > frame:", "if False:",
      "installed_relay_preserves_unsuccessful_exits_without_an_answer"),
-    ("cli", "trial/harness/relay.py", "    drain()\n    last(", "    while drain():\n        pass\n    last(",
+    ("cli", "trial/harness/relay.py", "    drain()\n    finish(", "    while drain():\n        pass\n    finish(",
      "installed_answer_does_not_wait_for_an_inherited_writer"),
-    ("cli", "trial/harness/relay.py", "if closed and ended.wait(1):", "if False:",
+    ("cli", "trial/harness/relay.py", "if not gone(request):", "if True:",
      "installed_relay_ends_like_its_program"),
-    ("cli", "trial/harness/relay.py", "ended.wait(1)", "ended.wait()",
+    ("cli", "trial/harness/relay.py", "grace if closed(connection) else 0", "None if closed(connection) else 0",
      "installed_relay_ends_like_its_program"),
     ("cli", "trial/harness/relay.py", "if closed(self.connection):", "if False:",
-     "installed_relay_ends_like_its_program"),
+     "installed_relay_can_be_late"),
     ("cli", "trial/harness/relay.py", "    output.acquire()\n", "",
      "installed_relay_ends_like_its_program"),
     ("cli", "trial/harness/relay.py", "    settled.wait()\n", "",
@@ -54,22 +54,150 @@ CASES = [
     ("cli", "trial/harness/relay.py", "    sys.stdin.buffer.read()\n", "",
      "installed_relay_ends_like_its_program"),
     ("cli", "trial/harness/relay.py", "with output:", "if True:",
-     "installed_relay_sends_nothing_after_the_answer"),
-    ("cli", "trial/harness/relay.py", "broken(closed(request))", "broken(True)",
+     "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", "grace if closed(connection) else 0", "grace",
      "installed_relay_refuses_requests_that_it_does_not_know"),
     ("cli", "trial/harness/relay.py", "super().parse_request() or self.send_error()", "super().parse_request()",
      "installed_relay_refuses_requests_that_it_does_not_know"),
     ("cli", "trial/harness/relay.py", "answer.decode(errors=\"surrogateescape\")", "answer.decode()",
      "installed_answer_is_judged_like_the_line_of_a_script"),
-    ("cli", "trial/harness/relay.py", "    sys.excepthook = threading.excepthook = lambda *_: broken(False)\n", "",
+    ("cli", "trial/harness/relay.py", "    sys.excepthook = threading.excepthook = lambda *_: fail(\"broken_exchange\")\n", "",
      "installed_relay_never_reports_its_own_fault_as_an_exit"),
     ("cli", "trial/harness/relay.py", "        finally:\n", "        except EOFError:\n            pass\n        else:\n",
      "installed_relay_does_not_outlive_its_coordinator"),
+    ("cli", "trial/harness/relay.py", "    drain()\n    finish(", "    finish(",
+     "installed_relay_can_be_late"),
+    ("cli", "trial/harness/relay.py", "unsent() + printed", "unsent()",
+     "installed_leftovers_are_checked_for_markers"),
+    ("cli", "trial/harness/relay.py", "unsent() + printed", "printed",
+     "installed_leftovers_are_checked_for_markers"),
+    ("cli", "trial/harness/relay.py", "leave(1)", "os._exit(1)",
+     "installed_leftovers_are_checked_for_markers"),
+    ("cli", "trial/harness/relay.py", "[:most - 1]", "",
+     "installed_leftovers_are_checked_for_markers"),
+    ("cli", "trial/harness/relay.py", ".rstrip(b\"\\n\")", "",
+     "installed_leftovers_are_checked_for_markers"),
+    ("cli", "trial/harness/relay.py", "peer.send(data, socket.MSG_DONTWAIT)", "peer.sendall(data) or len(data)",
+     "installed_leftovers_are_checked_for_markers"),
+    ("cli", "trial/harness/relay.py", "while data:\n            try:", "while False:\n            try:",
+     "installed_relay_ends_like_its_program"),
+    ("cli", "trial/harness/relay.py", "            watch.register(self.connection, select.POLLRDHUP)\n", "",
+     "installed_relay_ends_like_its_program"),
+    ("cli", "trial/harness/relay.py", "and not ended(grace):", "and True:",
+     "installed_relay_ends_like_its_program"),
+    ("cli", "trial/harness/relay.py", "if ended() or closed(self.connection):", "if closed(self.connection):",
+     "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", "if ended() or closed(self.connection):", "if ended():",
+     "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", "    os.write(closing[1], b\".\")\n", "",
+     "installed_leftovers_never_cost_the_answer"),
+    ("cli", "trial/harness/relay.py", "if self.connection not in ready or self.reads < 0:", "if self.reads < 0:",
+     "installed_leftovers_never_cost_the_answer"),
+    ("cli", "trial/harness/relay.py", "        drain()\n        leave(", "        leave(",
+     "installed_relay_can_be_late"),
+    ("cli", "trial/harness/relay.py", "if not gone(self.connection):", "if True:",
+     "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", "if not gone(self.connection):", "if not ended():",
+     "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", "data[:max(0, start + settings[\"max_request\"] - len(kept))]", "data",
+     "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", "            data = self.rfile.read1(min(rest, 1 << 16))\n", "            self.check(size)\n            data = self.rfile.read1(min(rest, 1 << 16))\n",
+     "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", "if (left := unsent() + printed) and output.acquire(timeout=0.1):", "if output.acquire(timeout=0.1) and (left := unsent() + printed):",
+     "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", "while server.busy() and", "while False and",
+     "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", "        waits = settled.is_set() and select.select([self], [], [], 0)[0]\n        return waits or self.reading\n", "        return self.reading or settled.is_set() and select.select([self], [], [], 0)[0]\n",
+     "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", "settled.is_set() and select", "select",
+     "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", "            kept.clear()\n", "",
+     "installed_relay_ends_like_its_program"),
+    ("cli", "trial/harness/relay.py", "server.done < enough and ", "",
+     "installed_leftovers_never_cost_the_answer"),
+    ("cli", "trial/harness/relay.py", "server.done + 1 + server.request_queue_size + 1", "server.done + 1",
+     "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", " and time.monotonic() < end:", ":",
+     "installed_leftovers_never_cost_the_answer"),
+    ("cli", "trial/harness/relay.py", "select.select([server.program, closing[0]], ", "select.select([server.program], ",
+     "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", "    except Exception:\n        pass  # None", "    except ValueError:\n        pass  # None",
+     "installed_leftovers_never_cost_the_answer"),
+    ("cli", "trial/harness/relay.py", "        self.reads -= closing[0] in ready\n", "",
+     "installed_leftovers_never_cost_the_answer"),
+    ("cli", "trial/harness/relay.py", "errors=\"replace\"", "errors=\"surrogateescape\"",
+     "installed_leftovers_never_cost_the_answer"),
+    ("cli", "trial/harness/relay.py", "[:max(0, min(room, most))]", "[:max(0, room)]",
+     "installed_leftovers_never_cost_the_answer"),
+    ("cli", "trial/harness/relay.py", "[:max(0, min(room, most))]", "[:most]",
+     "installed_leftovers_never_cost_the_answer"),
+    ("cli", "trial/harness/relay.py", "[:max(0, min(room, most))]", "[:min(room, most)]",
+     "installed_leftovers_never_cost_the_answer"),
+    ("cli", "trial/harness/relay.py", "            data = data[:-1]  # It", "            data = b\"\"  # It",
+     "installed_leftovers_never_cost_the_answer"),
+    ("cli", "trial/wire.rs", "line.len() - extra < MAX_FRAME", "line.len() < MAX_FRAME",
+     "installed_version_has_no_implicit_upgrade"),
+    ("cli", "trial/wire.rs", "(version == INSTALLED && !dropped", "(!dropped",
+     "installed_version_has_no_implicit_upgrade"),
+    ("cli", "trial/wire.rs", "&& !dropped.is_empty() ", "",
+     "installed_version_has_no_implicit_upgrade"),
+    ("cli", "trial/wire.rs", " && frame.answer.is_some())", ")",
+     "installed_version_has_no_implicit_upgrade"),
+    ("cli", "trial/wire.rs", "plain(&dropped.unwrap_or_default())", "dropped.unwrap_or_default()",
+     "installed_leftovers_are_checked_for_markers"),
+    ("cli", "trial/wire.rs", "None if part.is_empty() =>", "None if false =>",
+     "installed_request_can_be_read_without_its_end"),
+    ("cli", "trial/mod.rs", "Some(wire::Message::Infer { input: text, .. } | wire::Message::Answer(_, text))", "Some(wire::Message::Infer { input: text, .. })",
+     "installed_leftovers_are_checked_for_markers"),
+    ("cli", "trial/harness/relay.py", "elif part[\"messageID\"] != self.step:", "elif False:",
+     "opencode_answers_with_its_last_step"),
+    ("cli", "trial/harness/relay.py", "part[\"reason\"] == \"stop\"", "True",
+     "opencode_answers_with_its_last_step"),
+    ("cli", "trial/harness/relay.py", "if self.rest or not self.finished:", "if not self.finished:",
+     "opencode_answers_with_its_last_step"),
+    ("cli", "trial/harness/relay.py", "if self.rest or not self.finished:", "if self.rest:",
+     "opencode_answers_with_its_last_step"),
+    ("cli", "trial/harness/relay.py", "self.step, self.text, self.finished = part[\"messageID\"], b\"\", False", "self.step, self.finished = part[\"messageID\"], False",
+     "opencode_answers_with_its_last_step"),
+    ("cli", "trial/harness/relay.py", "list(names)[:1]", "list(names)",
+     "opencode_gets_only_settings_of_the_controller"),
+    ("cli", "trial/harness/relay.py", "(\"AGENTS.md\", \"CLAUDE.md\")", "(\"CLAUDE.md\", \"AGENTS.md\")",
+     "opencode_gets_only_settings_of_the_controller"),
+    ("cli", "trial/harness/relay.py", "filter(os.path.isfile, ", "filter(bool, ",
+     "opencode_gets_only_settings_of_the_controller"),
+    ("cli", "trial/harness/relay.py", "env=dict(os.environ, **extra)", "env=extra",
+     "opencode_gets_only_settings_of_the_controller"),
+    ("cli", "trial/harness/opencode.rs", "*tools.pins()[AGENT].sha256 != *BUILD", "false",
+     "opencode_needs_the_tested_build"),
+    ("cli", "trial/harness/opencode.rs", "if program.is_file()", "if true",
+     "opencode_needs_the_tested_build"),
+    ("cli", "trial/harness/opencode.rs", "vec![rule(\"*\", \"deny\")]", "Vec::new()",
+     "opencode_gets_only_settings_of_the_controller"),
+    ("cli", "trial/harness/opencode.rs", ", \"--title\", \"trial\"]", "]",
+     "opencode_gets_only_settings_of_the_controller"),
+    ("cli", "trial/harness/opencode.rs", "parts.contains(&\".opencode\")", "false",
+     "opencode_accepts_only_instructions_from_an_arm"),
+    ("cli", "trial/harness/opencode.rs", "\"opencode.json\" | \"opencode.jsonc\"", "\"opencode.json\"",
+     "opencode_accepts_only_instructions_from_an_arm"),
+    ("cli", "trial/harness/opencode.rs", "pair(\".agents\")", "false",
+     "opencode_accepts_only_instructions_from_an_arm"),
+    ("cli", "trial/harness/opencode.rs", "rest != \"AGENTS.md\"", "!rest.is_empty()",
+     "opencode_accepts_only_instructions_from_an_arm"),
+    ("cli", "trial/harness/opencode.rs", "(home && ", "(true && ",
+     "opencode_accepts_only_instructions_from_an_arm"),
+    ("cli", "trial/harness/mod.rs", "if self.opencode.is_some()", "if false",
+     "opencode_refuses_arms_that_it_would_change"),
+    ("cli", "trial/harness/mod.rs", "            opencode,\n            wire", "            wire",
+     "opencode_refuses_arms_that_it_would_change"),
+    ("cli", "trial/harness/request.rs", "(1..=64).contains(&name.len())", "true",
+     "installed_body_has_closed_controls_and_tools"),
+    ("cli", "trial/harness/request.rs", "b.is_ascii_alphanumeric() || b\"_-\".contains(&b)", "b != 0",
+     "installed_body_has_closed_controls_and_tools"),
     ("cli", "trial/mod.rs", "=> Err(harness::broken_exchange())", "=> Err(harness::too_large())",
      "installed_rejects_changes_before_dispatch"),
     ("cli", "trial/harness/relay.py", "response[\"version\"] != 3", "False",
      "installed_relay_bounds_escaped_lines_and_checks_replies"),
-    ("cli", "trial/harness/relay.py", "broken(closed(request))", "pass",
+    ("cli", "trial/harness/relay.py", "if not gone(request):\n            fail(\"broken_exchange\")", "if not gone(request):\n            pass",
      "installed_relay_bounds_escaped_lines_and_checks_replies"),
     ("cli", "prepare/tools.rs", "agent.is_some() && !pin.executable", "false",
      "installed_program_is_never_a_trial_copy"),
@@ -93,7 +221,7 @@ CASES = [
      "installed_rejects_changes_before_dispatch"),
     ("cli", "trial/wire.rs", "if version == INSTALLED =>", "=>",
      "installed_version_has_no_implicit_upgrade"),
-    ("cli", "trial/wire.rs", " && line.len() < MAX_FRAME", "",
+    ("cli", "trial/wire.rs", " && line.len() - extra < MAX_FRAME", "",
      "installed_version_has_no_implicit_upgrade"),
     ("cli", "trial/harness/mod.rs", "s.settings_digest != self.settings || ", "",
      "installed_build_and_settings_must_match_the_lock"),
@@ -101,7 +229,7 @@ CASES = [
      "installed_build_and_settings_must_match_the_lock"),
     ("cli", "trial/harness/mod.rs", "expected.effort.as_deref() != self.policy.effort.as_deref()", "false",
      "installed_build_and_settings_must_match_the_lock"),
-    ("cli", "trial/harness/mod.rs", "            policy,\n            wire::INSTALLED,", "            wire::INSTALLED,",
+    ("cli", "trial/harness/mod.rs", "            policy,\n            opencode,\n            wire", "            opencode,\n            wire",
      "installed_build_and_settings_must_match_the_lock"),
     ("cli", "trial/harness/mod.rs", "expected.model_id.as_deref() != Some(&self.policy.model)", "false",
      "installed_body_has_closed_controls_and_tools"),
@@ -137,7 +265,7 @@ CASES = [
      "installed_relay_delivers_one_complete_response_per_call"),
     ("cli", "trial/harness/relay.py", "call[\"index\"] = i", "call[\"index\"] = i + 1",
      "installed_relay_delivers_one_complete_response_per_call"),
-    ("cli", "trial/harness/relay.py", "if len(request) > settings[\"max_request\"]:", "if False:",
+    ("cli", "trial/harness/relay.py", "        self.check(len(request))\n", "",
      "installed_relay_bounds_escaped_lines_and_checks_replies"),
     ("cli", "trial/harness/relay.py", "response[\"session\"] != session", "False",
      "installed_relay_bounds_escaped_lines_and_checks_replies"),
@@ -2391,6 +2519,12 @@ CASES = [
     ("repo", "scripts/check-mutations.py", "for name in " "failures.split())",
      'for name in ' 'failures.split()) and " ... FAILED" in output',
      "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'stderr=subprocess.PIPE, ' 'text=True, timeout=180',
+     'stderr=subprocess.STDOUT, text=True, timeout=180', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'AssertionError: " in ' 'result.stderr', 'AssertionError: " in result.stdout + result.stderr',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '{old}\\n{result.stdout}' '\\n{result.stderr}', '{old}\\n{result.stdout}',
+     "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", "indices[shard - 1" "::len(parts)]", "indices[shard::len(parts)]",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'jobs["result"] ' '!= "success"', "False",
@@ -2425,8 +2559,26 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'return all_indices, "merge base ' 'or selection unavailable"', 'return [], "unknown"',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'if any(shared(path) ' 'for path in paths):', 'if False:',
+    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or any(map(shared, paths))', 'if moved or any(map(shared, paths))',
      "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or any(map(shared, paths))', 'if far or any(map(shared, paths))',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or any(map(shared, paths))', 'if far or moved',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '{"scripts/check-mutation-shards.py", ' '".github/workflows/ci.yml"}',
+     '{"scripts/check-mutation-shards.py"}', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '{"scripts/check-mutation-shards.py", ' '".github/workflows/ci.yml"}',
+     '{".github/workflows/ci.yml"}', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"rust-toolchain", ' '"rust-toolchain.toml"}', '"rust-toolchain.toml"}',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'include(?:_str|' '_bytes)?!', 'include_str!', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'users += ' 'ast.dump(node.value)', 'pass', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'and all(isinstance(part, PATHS) ' 'for part in ast.walk(node.value))', '',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'entries[n * ' 'len(entries) // 3]', 'entries[min(n, len(entries) - 1)]',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'for n in ' 'range(3)}', 'for n in range(2)}', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'elif i in ' 'sample:', 'elif False:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if not all(' 'files):', 'if False:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if validate' ':', 'if False:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'check_catalog(ROOT, ' 'CASES, test_files(ROOT, CASES))', 'pass',
@@ -2447,7 +2599,9 @@ CASES = [
     ("repo", "scripts/check-mutations.py", '(?:.*?/)' '??tests', '(?:.*/)?tests', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'for f in Path(path).parents ' 'if f in folders', 'for f in [Path(path).parent] if f in folders',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'if folder is None ' 'and not test_users(path):', 'if False:',
+    ("repo", "scripts/check-mutations.py", 'if folder is None ' 'and not any(', 'if False and not any(',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'not any(test.startswith(test_users(path)) ' 'for test in tests)', 'not test_users(path)',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'found.add(' 'path)', 'pass', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'elif any(p.startswith(users) ' 'for p in files[i]):', 'elif False:',
@@ -2484,7 +2638,7 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "${{ github.event_name == 'pull_request' }}", "true",
      "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "&& github.ref == 'refs/heads/main'", "", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "&& github.ref == 'refs/heads/main' &&", "&&", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "if: github.event_name != 'push' || github.ref != 'refs/heads/main'",
      "if: github.event_name != 'push'", "check-mutation-shards.py"),
     ("repo", ".github/workflows/setup.yml", "branches: [main]", "branches: [other]", "check-mutation-shards.py"),
@@ -2508,6 +2662,11 @@ CASES = [
     ("repo", ".github/workflows/ci.yml", "toJSON(needs.shards)", "toJSON(needs)", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py --verify-shards",
      "continue-on-error: true\n        run: python3 -I scripts/check-mutations.py --verify-shards", "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '&event=push' '&status=success', '&event=push', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'annotate("error", ' '"Known mistakes"', 'annotate("notice", "Known mistakes"',
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "continue-on-error: true", "continue-on-error: false", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/release.yml", "      actions: read\n", "", "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'verify_shards(json.loads(' 'os.environ["MUTATION_JOBS"]), indices)',
      "pass", "check-mutation-shards.py"),
     ("cli", "verifier/sandbox.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
@@ -4716,7 +4875,7 @@ CASES += [
      "a_large_record_is_only_too_new_in_another_format"),
     ("cli", "stages/mod.rs", "if bytes.len() > T::LIMIT {", "if false {",
      "a_large_record_is_only_too_new_in_another_format"),
-    ("cli", "stages/mod.rs", "read(lock.folder(), name, MOST)?", "read(lock.folder(), name, T::LIMIT)?",
+    ("cli", "stages/mod.rs", "read(lock.folder(), name, MOST.max(T::LIMIT))?", "read(lock.folder(), name, T::LIMIT)?",
      "a_large_record_is_only_too_new_in_another_format"),
     ("cli", "stages/mod.rs", "if !separate(root, state) {\n        return Err(Error::Project);", "if false {\n        return Err(Error::Project);",
      "a_stage_never_uses_paths_as_ids_or_shares_storage_with_the_project"),
@@ -4877,6 +5036,15 @@ CASES += [
     ("cli", 'commands/prepare.rs', '_ if attended =>',
      '_ if false =>',
      'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', '.filter(|_| item.reason == TOOL)',
+     '.filter(|_| false)',
+     'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', 'found.len() > LISTED',
+     'false',
+     'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', 'Otherwise check the permissions of its files.',
+     '',
+     'check-prepare-command.py'),
     ("cli", 'prepare/discovery.rs', 'Error::Tool(path) => ask(',
      'Error::Tool(path) if false => ask(',
      'a_missing_tool_is_named_before_any_question'),
@@ -4901,6 +5069,148 @@ CASES += [
     ("repo", 'scripts/lab/linux.sh', "echo 'Lab failed: bench prepare' >&2\n    failed=1",
      "echo 'Lab failed: bench prepare' >&2",
      'check-linux-labs.py'),
+]
+
+# M3.5. A file of cases is checked as a whole, kept private and never run here.
+CASES += [
+    ('core', 'suite/authored.rs', 'faults.sort_by_key(|fault| fault.case);\n        if',
+     'if',
+     'all_faults_are_listed_with_their_case'),
+    ('core', 'suite/authored.rs', 'file.faults.sort_by_key(|fault| fault.case);',
+     '',
+     'check-suite-command.py'),
+    ('core', 'suite/authored.rs', 'if !self.faults.is_empty() {\n            return Err(Refusal::Format("cases"));',
+     'if false {\n            return Err(Refusal::Format("cases"));',
+     'all_faults_are_listed_with_their_case'),
+    ('core', 'suite/authored.rs', 'return Err(Refusal::Case(id, "canary"));',
+     'continue;',
+     'all_faults_are_listed_with_their_case'),
+    ('core', 'suite/authored.rs', 'if *named == id)',
+     'if false && *named == id)',
+     'all_faults_are_listed_with_their_case'),
+    ('core', 'suite/authored.rs', 'None | Some(Refusal::Config("probe marker")) => fine.push',
+     'None => fine.push',
+     'a_probe_needs_the_marker_of_any_case'),
+    ('core', 'suite/authored.rs', 'known > 0 && (probe || fine.is_empty())',
+     'known > 0 && fine.is_empty()',
+     'a_probe_needs_the_marker_of_any_case'),
+    ('core', 'suite/authored.rs', 'known > 0 && (probe || fine.is_empty())',
+     'known > 0 && probe',
+     'all_faults_are_listed_with_their_case'),
+    ('core', 'suite/authored.rs', 'import(&fine, environment, &set).err()',
+     'import(&fine, environment, &set).err().filter(|_| known == 0)',
+     'all_faults_are_listed_with_their_case'),
+    ('core', 'suite/authored.rs', 'if leak(&markers, [("", case.prompt.as_bytes())].into_iter()).is_some() {',
+     'if false {',
+     'all_faults_are_listed_with_their_case'),
+    ('core', 'suite/authored.rs', 'marker.is_none_or(|marker| literal.contains(marker.as_bytes()))',
+     'true',
+     'an_escaped_marker_cannot_hide_a_copy_of_the_file'),
+    ('core', 'suite/authored.rs', 'names.sort_by(|a, b| a.as_str().cmp(&b.as_str()));',
+     'let _ = names;',
+     'a_fault_in_the_shape_names_its_place'),
+    ('core', 'suite/authored.rs', 'faults.insert(0, Fault::file(why));',
+     'faults.push(Fault::file(why));',
+     'a_wrong_preparation_is_named_before_the_cases'),
+    ('core', 'suite/authored.rs', 'limits.scratch_bytes = limits.memory_bytes / 2;',
+     '',
+     'a_verifier_keeps_the_prepared_limits_unless_the_file_names_others'),
+    ('core', 'suite/authored.rs', 'mib.checked_mul(1 << 20)',
+     'Some(mib.wrapping_mul(1 << 20))',
+     'a_verifier_keeps_the_prepared_limits_unless_the_file_names_others'),
+    ('core', 'suite/authored.rs', 'file.format != FORMAT',
+     'false',
+     'a_fault_in_the_shape_names_its_place'),
+    ('core', 'suite/authored.rs', 'Ok(again) if again == *value',
+     'Ok(_)',
+     'a_fault_in_the_shape_names_its_place'),
+    ('cli', 'stages/cases.rs', 'self.id != id',
+     'false',
+     'cases_come_back_as_written_and_stay_bound_to_their_environment'),
+    ('cli', 'stages/cases.rs', 'environment::find(lock, &self.environment_id)?;',
+     '',
+     'cases_come_back_as_written_and_stay_bound_to_their_environment'),
+    ('cli', 'stages/cases.rs', 'if authored.faults().is_empty()',
+     'if true',
+     'cases_come_back_as_written_and_stay_bound_to_their_environment'),
+    ('cli', 'stages/cases.rs', 'binding().open(&lock, &id(set))?;',
+     '',
+     'cases_come_back_as_written_and_stay_bound_to_their_environment'),
+    ('cli', 'stages/cases.rs', '#[serde(deny_unknown_fields)]\nstruct Binding',
+     'struct Binding',
+     'cases_come_back_as_written_and_stay_bound_to_their_environment'),
+    ('cli', 'stages/cases.rs', 'MAX_JSON + 4096',
+     '3 << 20',
+     'cases_can_be_larger_than_any_other_record'),
+    ('cli', 'stages/mod.rs', 'MOST.max(T::LIMIT)',
+     'MOST',
+     'cases_can_be_larger_than_any_other_record'),
+    ('cli', 'permission/mod.rs', 'text.chars().take(most).collect()',
+     'text.into()',
+     'a_line_from_a_file_stays_one_short_line'),
+    ('cli', 'permission/mod.rs', '.replace(\'\\n\', " ")',
+     '',
+     'a_line_from_a_file_stays_one_short_line'),
+    ('cli', 'workflow/suite.rs', 'place.starts_with(project.canonicalize().as_deref().unwrap_or(project))',
+     'false',
+     'check-suite-command.py'),
+    ('cli', 'workflow/suite.rs', 'OFlags::RDONLY | OFlags::NONBLOCK',
+     'OFlags::RDONLY',
+     'check-suite-command.py'),
+    ('cli', 'workflow/suite.rs', '(Ok(place), Ok(true))',
+     '(Ok(place), Ok(_))',
+     'check-suite-command.py'),
+    ('cli', 'workflow/suite.rs', 'MAX_JSON as u64 + 1',
+     'MAX_JSON as u64',
+     'check-suite-command.py'),
+    ('cli', 'workflow/suite.rs', '(Probe::Executable, true) =>',
+     '(Probe::Executable, true) if false =>',
+     'check-suite-command.py'),
+    ('cli', 'workflow/suite.rs', '(Probe::RustFunction(_) | Probe::RustSource(_), false) =>',
+     '(Probe::RustFunction(_) | Probe::RustSource(_), false) if false =>',
+     'check-suite-command.py'),
+    ('cli', 'workflow/suite.rs', 'faults.extend_from_slice(authored.faults());',
+     '',
+     'check-suite-command.py'),
+    ('cli', 'workflow/suite.rs', 'own.limits(&record.limits)?',
+     'record.limits.clone()',
+     'check-suite-command.py'),
+    ('cli', 'workflow/suite.rs', '|| record.recipe.packages_digest.is_some()',
+     '',
+     'check-suite-command.py'),
+    ('cli', 'workflow/suite.rs', 'record.recipe.services_digest.is_some() ||',
+     '',
+     'check-suite-command.py'),
+    ('cli', 'workflow/suite.rs', 'Some(Refusal::Prepared(text)) => Stop::Environment(text),',
+     '',
+     'check-suite-command.py'),
+    ('cli', 'workflow/prepare.rs', 'If that works, try a higher --memory-mib, because half of it holds new files. ',
+     '',
+     'a_failed_build_names_only_options_that_can_help'),
+    ('cli', 'commands/suite.rs', '!ci && !json && permission::attended()',
+     '!json && permission::attended()',
+     'check-suite-command.py'),
+    ('cli', 'commands/suite.rs', 'if *attended {',
+     'if true {',
+     'check-suite-command.py'),
+    ('cli', 'commands/suite.rs', 'list(faults, *attended)',
+     'list(faults, true)',
+     'check-suite-command.py'),
+    ('cli', 'commands/suite.rs', 'permission::line(&fault.task, 64)',
+     'fault.task',
+     'check-suite-command.py'),
+    ('cli', 'commands/suite.rs', 'permission::line(&fault.detail, 300)',
+     'fault.detail',
+     'check-suite-command.py'),
+    ('cli', 'commands/suite.rs', 'faults.iter().take(LISTED)',
+     'faults.iter()',
+     'check-suite-command.py'),
+    ('cli', 'commands/suite.rs', '|| slot.replace(value.clone()).is_some()',
+     '|| { *slot = Some(value.clone()); false }',
+     'check-suite-command.py'),
+    ('cli', 'commands/suite.rs', 'Namespace::try_from(id.to_owned()).map_err(|_| "usage")?;',
+     'let _ = Namespace::try_from(id.to_owned());',
+     'check-suite-command.py'),
 ]
 
 
@@ -5042,6 +5352,8 @@ CASES += GRADING
 
 
 RUNNER = "scripts/check-mutations.py"
+# The rest of the check itself. If one of these is broken, no selection can be trusted.
+CHECK = {"scripts/check-mutation-shards.py", ".github/workflows/ci.yml"}
 
 
 def source(crate, filename):
@@ -5078,20 +5390,32 @@ def check_catalog(root, cases, files):
             raise RuntimeError(f"Missing mutation test for {path}: {name}")
 
 
+# Paths put together from strings and names. Anything else in TEST_USERS counts as code.
+PATHS = (ast.Dict, ast.Tuple, ast.BinOp, ast.Add, ast.Constant, ast.Name, ast.Load)
+
+
 def catalog(text):
-    """Read the base as data. Only changes inside literal case lists can be local."""
+    """Read the base as data: its code, its entries and its TEST_USERS table.
+
+    Setup compares that table with the sources, so a new row cannot hide a user."""
     tree = ast.parse(text)
     entries = Counter()
+    users = ""
     for node in list(tree.body):
-        if isinstance(node, (ast.Assign, ast.AugAssign)) and isinstance(node.value, ast.List):
-            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
-            if isinstance(target, ast.Name) and target.id in {"CASES", "GRADING"}:
-                entries.update(ast.literal_eval(node.value))
-                node.value.elts.clear()
-                # A new section can add a whole CASES += [...] block.
-                if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
-                    tree.body.remove(node)
-    return ast.dump(tree), entries
+        if not isinstance(node, (ast.Assign, ast.AugAssign)):
+            continue
+        target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+        name = target.id if isinstance(target, ast.Name) else None
+        if name in {"CASES", "GRADING"} and isinstance(node.value, ast.List):
+            entries.update(ast.literal_eval(node.value))
+            node.value.elts.clear()
+            # A new section can add a whole CASES += [...] block.
+            if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
+                tree.body.remove(node)
+        elif name == "TEST_USERS" and all(isinstance(part, PATHS) for part in ast.walk(node.value)):
+            users += ast.dump(node.value)
+            node.value = ast.Dict([], [])
+    return ast.dump(tree), entries, users
 
 
 CLI = "crates/bench-cli/src/"
@@ -5104,6 +5428,7 @@ TEST_USERS = {
     CLI + "broker/tests/concurrent.rs": (CLI + "trial/",),
     CLI + "prepare/tests": (CLI + "trial/", CLI + "verifier/", CLI + "workflow/"),  # And the files in prepare/tests/.
     CLI + "suite/tests.rs": (CLI + "suite/", CLI + "trial/"),
+    CLI + "trial/harness/opencode/tests.rs": (CLI + "trial/harness/opencode/",),
     CLI + "trial/tests": (CLI + "trial/",),  # And the files in trial/tests/.
     "crates/bench-core/examples/lock_suite.rs": ("scripts/check-suite.py",),
 }
@@ -5117,6 +5442,7 @@ def test_users(path):
 
 
 def shared(path):
+    """Tell whether tests in any area can depend on this file."""
     file = Path(path)
     helpers = {"fixture", "fixtures", "testdata", "common", "helper", "helpers", "shared", "test_support"}
     return (
@@ -5124,23 +5450,38 @@ def shared(path):
                       "rust-toolchain", "rust-toolchain.toml"}
         or path.startswith((".github/workflows/", ".github/actions/", "plan/"))
         or ".cargo" in file.parts or file.stem in helpers or not helpers.isdisjoint(file.parts)
-        or (not path.startswith("crates/") and ("tests" in file.parts or file.stem in {"tests", "test"}))
+        or (not path.startswith("crates/") and "tests" in file.parts)
     )
+
+
+def sampled(files):
+    """Choose the same entries from every area, for a change that can weaken tests anywhere.
+
+    Such a change tends to blind whole test files. So take three entries of each
+    test file, evenly spaced to reach different tests, instead of a share of the list."""
+    areas = defaultdict(list)
+    for i, paths in enumerate(files):
+        for path in paths:
+            areas[path].append(i)
+    return {entries[n * len(entries) // 3] for entries in areas.values() for n in range(3)}
 
 
 def neighbors(root, paths, cases, files):
     """Find what can depend on a changed crate file that no entry names, such as a schema.
 
     That is every source and test in its folder, or in the closest folder above
-    that has any, and each one that includes the file. None means unknown."""
-    named = {p for p in set().union(*files, (source(*case[:2]) for case in cases)) if p.startswith("crates/")}
+    that has any, and each one that includes the file. Also tell whether a file
+    is far from every entry, so that nothing in the list is known to depend on it."""
+    tests = set().union(*files)
+    named = {p for p in tests.union(source(*case[:2]) for case in cases) if p.startswith("crates/")}
     unnamed = {p for p in paths - named if p.startswith("crates/")}
     folders = {Path(p).parent for p in named}
     nearest = set()
+    far = False
     for path in unnamed:
         folder = next((f for f in Path(path).parents if f in folders), None)
-        if folder is None and not test_users(path):
-            return None
+        if folder is None and not any(test.startswith(test_users(path)) for test in tests):
+            far = True
         nearest.add(folder)
     found = {p for p in named if Path(p).parent in nearest}
     if unnamed:
@@ -5149,11 +5490,13 @@ def neighbors(root, paths, cases, files):
                 included = re.findall(r'\binclude(?:_str|_bytes)?!\(\s*"([^"]+)"', (root / path).read_text())
                 if not unnamed.isdisjoint(os.path.normpath(Path(path).parent / p) for p in included):
                     found.add(path)
-    return found
+    return found, far
 
 
 def affected(root, cases, files, report):
-    """Compare the tested merge to its actual first parent, never to a moving branch."""
+    """Compare the tested merge to its actual first parent, never to a moving branch.
+
+    Leave the full list to main unless this change can break the check itself."""
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.PIPE,
                                        timeout=15).decode()
@@ -5164,9 +5507,10 @@ def affected(root, cases, files, report):
         changed = git("diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD", "--")
         paths = set(changed.split("\0")) - {""}
         added = set()
+        moved = False
         if RUNNER in paths:
-            old, previous = catalog(git("show", f"HEAD^1:{RUNNER}"))
-            new, current = catalog((root / RUNNER).read_text())
+            old, previous, before = catalog(git("show", f"HEAD^1:{RUNNER}"))
+            new, current, after = catalog((root / RUNNER).read_text())
             # Show the previous check even if a workflow change forces a full run.
             if report:
                 for case, count in (previous - current).items():
@@ -5174,16 +5518,16 @@ def affected(root, cases, files, report):
             if old != new or current != Counter(cases):
                 return all_indices, "mutation runner changed"
             added = (current - previous).keys()
-        if any(shared(path) for path in paths):
-            return all_indices, "shared fixture, workflow or build input changed"
+            moved = before != after
+        if not CHECK.isdisjoint(paths):
+            return all_indices, "check of the mutation runner changed"
         if not all(files):
             return all_indices, "could not locate every test"
-        near = neighbors(root, paths, cases, files)
-        if near is None:
-            return all_indices, "changed a crate file far from every entry"
+        near, far = neighbors(root, paths, cases, files)
     except (OSError, subprocess.SubprocessError, ValueError, SyntaxError, TypeError, RecursionError):
         return all_indices, "merge base or selection unavailable"
 
+    sample = sampled(files) if far or moved or any(map(shared, paths)) else set()
     users = tuple(user for path in paths for user in test_users(path))
     matches = Counter()
     indices = []
@@ -5198,11 +5542,13 @@ def affected(root, cases, files, report):
             matches["helper"] += 1
         elif source(*case[:2]) in near or near & files[i]:
             matches["nearby"] += 1
+        elif i in sample:
+            matches["sample"] += 1
         else:
             continue
         indices.append(i)
     return indices, (f"{matches['entry']} new or changed entries, {matches['source']} source, {matches['test']} test, "
-                     f"{matches['helper']} test helper, {matches['nearby']} nearby")
+                     f"{matches['helper']} test helper, {matches['nearby']} nearby, {matches['sample']} sample")
 
 
 def selection(event, validate, root=ROOT, cases=CASES, *, report=False):
@@ -5278,7 +5624,9 @@ def run(work, crate, test):
         # leave files behind, so its temporary folder is deleted with the copy.
         env={**os.environ, "CARGO_TARGET_DIR": str(work / "target"), "CARGO_PROFILE_DEV_DEBUG": "0",
              "TMPDIR": str(work / "tmp")},
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
+        # Children of a test inherit stderr and can write into the middle of a
+        # line. Libtest reports on stdout, so keep the two apart.
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180,
     )
 
 
@@ -5299,14 +5647,14 @@ def prepare(base, assigned=()):
     for crate, test in always + [("repo", test) for test in sorted(scripts)]:
         baseline = run(base, crate, test)
         if baseline.returncode:
-            raise RuntimeError(baseline.stdout)
+            raise RuntimeError(f"{test or crate} fails without a mistake\n{baseline.stdout}\n{baseline.stderr}")
 
 
 def caught_failure(result, test):
     if result.returncode == 0:
         return False
     if test.endswith(".py"):
-        return "\nAssertionError: " in result.stdout
+        return "\nAssertionError: " in result.stderr
 
     # A child can write between a test's name and its status. Use libtest's
     # final list instead, after the parent has waited for its children.
@@ -5335,7 +5683,7 @@ def replay(work, cases, indices):
             path.write_text(original.replace(old, new))
             result = run(work, crate, test)
             if not caught_failure(result, test):
-                raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}")
+                raise RuntimeError(f"Mutation escaped {test}: {old}\n{result.stdout}\n{result.stderr}")
             print(f"{test} caught the regression in {filename}", flush=True)
             caught.append(i)
         finally:
@@ -5350,6 +5698,24 @@ def completed(indices, shares):
     return ",".join(map(str, caught))
 
 
+def annotate(level, title, text):
+    """Show a message on the page of the CI run, so that nobody has to search the logs."""
+    for plain, code in ("%", "%25"), ("\r", "%0D"), ("\n", "%0A"):
+        text = text.replace(plain, code)
+    print(f"::{level} title={title}::{text}", flush=True)
+
+
+def merges(repository, head):
+    """Find what a full run on main covers: each merge since the last full run that passed."""
+    def read(path):
+        return json.loads(subprocess.check_output(["gh", "api", f"repos/{repository}/{path}"], timeout=60))
+
+    query = "branch=main&event=push&status=success&per_page=1"
+    passed = read(f"actions/workflows/ci.yml/runs?{query}")["workflow_runs"][0]["head_sha"]
+    commits = read(f"compare/{passed}...{head}")["commits"]
+    return passed, [commit["commit"]["message"].partition("\n")[0] for commit in commits]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
@@ -5358,12 +5724,18 @@ def main():
     mode.add_argument("--matrix", action="store_true", help="list CI shares to start")
     mode.add_argument("--shard", type=int, choices=SHARDS, help="run one CI share")
     mode.add_argument("--verify-shards", action="store_true", help="check CI results in MUTATION_JOBS")
+    mode.add_argument("--merges", action="store_true", help="name the merges that this full CI run covers")
     args = parser.parse_args()
     cases = GRADING if args.grading else CASES
     if args.check_catalog:
         check_catalog(ROOT, CASES, test_files(ROOT, CASES))
         check_compiled(CASES)
         print(f"Checked all {len(CASES)} targets and test names")
+        return
+
+    if args.merges:
+        passed, titles = merges(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"])
+        annotate("notice", f"Merges since the last full run that passed ({passed[:7]})", "\n".join(titles) or "None")
         return
 
     if args.matrix or args.verify_shards or args.shard:
@@ -5408,4 +5780,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        if "GITHUB_ACTIONS" in os.environ:
+            annotate("error", "Known mistakes", str(error).partition("\n")[0])
+        raise

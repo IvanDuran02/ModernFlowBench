@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Private cases stage, version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "record",
+    "digest"
+  ],
+  "properties": {
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "id",
+        "environment_id",
+        "cases"
+      ],
+      "properties": {
+        "format": {
+          "const": "cases-stage-1"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^cases_[0-9a-f]{32}$",
+          "maxLength": 38
+        },
+        "environment_id": {
+          "type": "string",
+          "pattern": "^environment_[0-9a-f]{32}$",
+          "maxLength": 44
+        },
+        "cases": {
+          "type": "object",
+          "description": "The complete file of the author, as in bench-core/src/suite/authored.schema.json.",
+          "required": [
+            "format"
+          ],
+          "properties": {
+            "format": {
+              "const": "authored-cases-1"
+            }
+          }
+        }
+      }
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    }
+  }
+}

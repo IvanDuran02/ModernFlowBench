@@ -2863,13 +2863,24 @@ mod activity {
         }
     }
 
+    /// Keep a reply open until the next file sample and the margin after it. A
+    /// busy machine can delay the sample past any fixed time.
+    fn next_sample() -> impl Fn() + Clone + Send + 'static {
+        let (sampled, samples) = mpsc::channel();
+        recording::sampler::SAMPLED.set(Some(sampled));
+        let samples = Arc::new(Mutex::new(samples));
+        move || {
+            // Without a sample the reply goes on, and the test misses the state.
+            let _ = samples.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            sleep(Duration::from_millis(50));
+        }
+    }
+
     #[test]
     fn a_lone_check_writing_a_file_between_model_calls_keeps_its_result() {
         let plan = locked();
         let account = Account::new(2, 2);
-        broker::tests::concurrent::before_reply(&account.broker, || {
-            sleep(Duration::from_millis(200))
-        });
+        broker::tests::concurrent::before_reply(&account.broker, next_sample());
         let fake = Fake::new(|inside, _| {
             inside.ask(1).unwrap();
             let start = boot_ms();
@@ -2889,7 +2900,7 @@ mod activity {
         let activity = first(&runner);
         let seen = activity.observed().get().unwrap();
         assert_eq!(seen.model.len(), 2);
-        assert!(seen.model[0][1] - seen.model[0][0] >= 200);
+        assert!(seen.model[0][1] - seen.model[0][0] >= 100);
         let (ms, state) = &seen.file_states[0];
         assert_eq!(state.get(), Ok(&1));
         assert!(*ms >= seen.model[0][0] + 50 && *ms + 50 <= seen.model[0][1]);
@@ -3000,10 +3011,9 @@ mod activity {
         });
         let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
+        let sampled = next_sample();
         let mut script = |_: &str| {
-            broker::tests::concurrent::before_reply(&account.broker, || {
-                sleep(Duration::from_millis(250))
-            });
+            broker::tests::concurrent::before_reply(&account.broker, sampled.clone());
             (demand(), "text".into())
         };
         let inference = account.inference(&turn, &mut script).unwrap();

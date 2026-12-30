@@ -107,9 +107,11 @@ pub(super) fn save(state: &Path, id: &str, environment: &Environment) -> Result<
     publish(&lock, &file, &binding())
 }
 
+pub(super) fn find(lock: &DirectoryLock, id: &str) -> Result<Environment> {
+    load::<Binding>(lock, &name(id, "environment_")?)?.open(lock, id)
+}
+
 /// Later commands still compare the source and every tool with this record.
 pub fn environment(state: &Path, id: &str) -> Result<Environment> {
-    let file = name(id, "environment_")?;
-    let lock = lock(state)?;
-    load::<Binding>(&lock, &file)?.open(&lock, id)
+    find(&lock(state)?, id)
 }

@@ -15,6 +15,14 @@ const MAX_CHECKS: usize = 1_000;
 const CANARY: &str = "mfb-canary-";
 const CANARY_LEN: usize = CANARY.len() + 32;
 
+/// The markers that stand literally in these bytes, valid or not.
+pub(super) fn literal(bytes: &[u8]) -> BTreeSet<&[u8]> {
+    let places = bytes.windows(CANARY_LEN);
+    places
+        .filter(|w| w.starts_with(CANARY.as_bytes()))
+        .collect()
+}
+
 /// Grader files carry a unique marker, so an exact copy is easy to find in
 /// anything a worker could read. Encoded or paraphrased copies are not found.
 pub(super) fn leak<'a>(
@@ -50,7 +58,7 @@ struct Candidate {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Requirement {
+pub(super) struct Requirement {
     requirement_id: Id,
     weight: u64,
     mandatory: bool,
@@ -90,13 +98,13 @@ pub(super) enum Category {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Check {
+pub(super) struct Check {
     check_id: Id,
     input: String,
     expected: String,
 }
 
-type Files = BTreeMap<String, Option<Content>>;
+pub(super) type Files = BTreeMap<String, Option<Content>>;
 
 /// `authored-solutions-1`. Scripted edits with known outcomes.
 #[derive(Serialize, Deserialize)]

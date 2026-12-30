@@ -4,7 +4,7 @@
 
 A comparison is only as good as its tasks. Before any agent runs, this library asks two questions. Can each grader tell a correct change from an incomplete or harmful one? Does every task work in every arm? Tasks that fail either question stay out, with a visible reason.
 
-This is a library for trusted Rust callers. It takes a synthetic project, or a [discovered and prepared one](#use-a-prepared-project). `bench suite build`, `bench suite validate`, `bench suite freeze` and `bench plan` still return `2 unsupported`. The planner runs nothing itself. A trusted driver builds the project and reports what it saw. The default tests use an in-process driver. The optional [lab](#reproduce) repeats their decisions with GCC in a sandbox.
+This is a library for trusted Rust callers. It takes a synthetic project, or a [discovered and prepared one](#use-a-prepared-project). [`bench suite build`](commands.md#save-cases-for-a-prepared-project) checks and saves cases from one file. `bench suite validate`, `bench suite freeze` and `bench plan` still return `2 unsupported`. The planner runs nothing itself. A trusted driver builds the project and reports what it saw. The default tests use an in-process driver. The optional [lab](#reproduce) repeats their decisions with GCC in a sandbox.
 
 ## From project to locked plan
 
@@ -23,7 +23,7 @@ Show `Draft::review` before asking for confirmation. It shows what is compared, 
 
 ## Write a case
 
-A case is one [frozen candidate record](../plan/m0/01-data.md) with a prompt, an oracle and solutions. Put an array of records in `cases.json` and the other files next to it in `blobs/`, named by their SHA-256. The record must name `inventory_<namespace>` and `environment_<namespace>` of its environment and use the cutoff `synthetic`. Import reads regular files only. It refuses links, including symbolic links in the path to the folder.
+For a project from `bench prepare`, write all cases in [one file](commands.md#the-file-authored-cases-1). It has the fields below, and the command derives the records. In the library, a case is one [frozen candidate record](../plan/m0/01-data.md) with a prompt, an oracle and solutions. Put an array of records in `cases.json` and the other files next to it in `blobs/`, named by their SHA-256. The record must name `inventory_<namespace>` and `environment_<namespace>` of its environment and use the cutoff `synthetic`. Import reads regular files only. It refuses links, including symbolic links in the path to the folder.
 
 **`authored-oracle-1`** says how a task is graded.
 

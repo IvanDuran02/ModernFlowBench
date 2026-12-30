@@ -1,7 +1,9 @@
 //! Private lookups between commands. No record here grants permission to run.
+mod cases;
 mod environment;
 mod frozen;
 use crate::{broker, broker::storage, suite};
+pub use cases::{Cases, cases, save_cases};
 pub use environment::{Environment, environment, save_environment};
 pub use frozen::{plan, save_plan, save_suite, suite};
 use modernflowbench_core::{
@@ -246,7 +248,7 @@ pub(crate) fn load<T: Stored>(lock: &storage::DirectoryLock, name: &str) -> Resu
     {
         return Err(Error::Unknown);
     }
-    let bytes = read(lock.folder(), name, MOST)?;
+    let bytes = read(lock.folder(), name, MOST.max(T::LIMIT))?;
     let entry: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Error::Damaged)?;
     let record = &entry["record"];
     if entry["digest"] != digest(record) {

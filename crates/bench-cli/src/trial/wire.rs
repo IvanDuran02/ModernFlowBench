@@ -40,6 +40,8 @@ struct Frame {
     #[serde(default, deserialize_with = "present")]
     answer: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    dropped: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     error: Option<String>,
 }
 #[derive(Deserialize)]
@@ -63,8 +65,10 @@ pub(super) enum Message {
         id: u64,
         input: String,
     },
-    /// The worker is done. Nothing after this is read.
-    Answer(String),
+    /// The worker is done. Nothing after this is read. The second text is what
+    /// an installed program left behind of requests that nobody sent. It is only
+    /// checked for grader markers and never stored.
+    Answer(String, String),
     TooLarge,
     BrokenExchange,
 }
@@ -115,6 +119,12 @@ pub(super) fn message(version: u8, session: &str, line: &[u8]) -> Option<Message
     if frame.version != version || frame.session != session {
         return None;
     }
+    // It costs the answer nothing, not even a part of its own limit.
+    let dropped = frame.dropped;
+    let extra = dropped.as_ref().map_or(Some(0), |dropped| {
+        let size = serde_json::to_string(dropped).ok()?.len() + r#","dropped":"#.len();
+        (version == INSTALLED && !dropped.is_empty() && frame.answer.is_some()).then_some(size)
+    })?;
     match (frame.infer, frame.answer, frame.error.as_deref()) {
         (None, None, Some(error)) if version == INSTALLED => match error {
             "request_too_large" => Some(Message::TooLarge),
@@ -124,11 +134,30 @@ pub(super) fn message(version: u8, session: &str, line: &[u8]) -> Option<Message
         (Some(Infer { id, input }), None, None) if text(&input) => {
             Some(Message::Infer { id, input })
         }
-        (None, Some(answer), None) if text(&answer) && line.len() < MAX_FRAME => {
-            Some(Message::Answer(answer))
+        (None, Some(answer), None) if text(&answer) && line.len() - extra < MAX_FRAME => {
+            Some(Message::Answer(answer, plain(&dropped.unwrap_or_default())))
         }
         _ => None,
     }
+}
+
+/// The text of a request that may be cut off, so nobody can parse it. A
+/// complete request is checked for markers after parsing. This gives the same
+/// result for every character that a marker can have.
+fn plain(json: &str) -> String {
+    let mut parts = json.split('\\');
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    while let Some(part) = parts.next() {
+        let code = part.strip_prefix('u').and_then(|code| code.get(..4));
+        let code = code.and_then(|code| u32::from_str_radix(code, 16).ok());
+        match code.and_then(char::from_u32) {
+            Some(letter) => text.extend([letter.encode_utf8(&mut [0; 4]), &part[5..]]),
+            // The second of two backslashes starts nothing.
+            None if part.is_empty() => text.extend(["\\", parts.next().unwrap_or_default()]),
+            None => text.push_str(part),
+        }
+    }
+    text
 }
 
 #[test]
@@ -144,7 +173,10 @@ fn executable_v2_is_closed() {
     let read = |line: &str| message(SCRIPT, SESSION, line.trim_end().as_bytes());
     assert_eq!(read(second), Some(Message::Infer { id: 1, input }));
     assert_eq!(output(SCRIPT, SESSION, 1, "Nothing."), bytes(third));
-    assert_eq!(read(fourth), Some(Message::Answer("done".into())));
+    assert_eq!(
+        read(fourth),
+        Some(Message::Answer("done".into(), String::new()))
+    );
 
     let invalid = include_bytes!("fixtures/invalid.json");
     let invalid: Vec<serde_json::Value> = serde_json::from_slice(invalid).unwrap();
@@ -187,7 +219,7 @@ fn executable_v2_is_closed() {
 fn installed_version_has_no_implicit_upgrade() {
     const SESSION: &str = "00000000000000000000000000000001";
     let mut messages = include_str!("fixtures/installed.jsonl").lines();
-    let [task_line, infer, reply, answer, error, broken] =
+    let [task_line, infer, reply, answer, error, broken, left] =
         std::array::from_fn(|_| messages.next().unwrap());
     let read = |s: &str| message(INSTALLED, SESSION, s.as_bytes());
     let bytes = |s: &str| Some(format!("{s}\n").into_bytes());
@@ -198,16 +230,37 @@ fn installed_version_has_no_implicit_upgrade() {
     let text = r#"{"choices":[{"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}]}"#;
     assert_eq!(output(INSTALLED, SESSION, 1, text), bytes(reply));
     assert!(matches!(read(infer), Some(Message::Infer { id: 1, .. })));
-    assert_eq!(read(answer), Some(Message::Answer("Done.".into())));
+    let done = |left: &str| Some(Message::Answer("Done.".into(), left.into()));
+    assert_eq!(read(answer), done(""));
+    assert_eq!(read(left), done(r#"{"model":"gpt-5","mess"#));
     assert_eq!(read(error), Some(Message::TooLarge));
     assert_eq!(read(broken), Some(Message::BrokenExchange));
     assert_eq!(messages.next(), None);
     assert_eq!(read(&error.replace("request_too_large", "other")), None);
     assert_eq!(read(&answer.replace("Done.", &"x".repeat(MAX_FRAME))), None);
-    for s in [infer, answer, error, broken] {
+    for s in [infer, answer, error, broken, left] {
         assert_eq!(message(SCRIPT, SESSION, s.as_bytes()), None);
         assert_eq!(read(&s.replace(":3,", ":2,")), None);
         assert_eq!(read(&s.replace(":3,", ":4,")), None);
+    }
+    // What was left behind belongs to an answer and does not count for its size.
+    let field = &left[left.find(r#","dropped""#).unwrap()..];
+    for s in [infer, error, broken] {
+        assert_eq!(read(&format!("{}{field}", &s[..s.len() - 1])), None);
+    }
+    let v2 = left.replace(":3,", ":2,");
+    assert_eq!(message(SCRIPT, SESSION, v2.as_bytes()), None);
+    for wrong in ["\"\"", "null", "1"] {
+        let line = format!(r#"{},"dropped":{wrong}}}"#, &answer[..answer.len() - 1]);
+        assert_eq!(read(&line), None, "{wrong}");
+    }
+    let long = "\\u0001\\n\\\"ö".repeat(100_000);
+    for (size, fits) in [(MAX_FRAME - 1, true), (MAX_FRAME, false)] {
+        let line = answer.replace("Done.", &"x".repeat(size - answer.len() + 5));
+        assert_eq!(line.len(), size);
+        assert_eq!(read(&line).is_some(), fits);
+        let line = format!(r#"{},"dropped":"{long}"}}"#, &line[..size - 1]);
+        assert_eq!(read(&line).is_some(), fits);
     }
     for s in [error, broken] {
         assert_eq!(
@@ -218,5 +271,24 @@ fn installed_version_has_no_implicit_upgrade() {
             read(&s.replace("\"error\"", "\"answer\":\"mixed\",\"error\"")),
             None
         );
+    }
+}
+
+#[test]
+fn installed_request_can_be_read_without_its_end() {
+    for (json, text) in [
+        ("", ""),
+        (r#"{"content":"mfb-1"#, r#"{"content":"mfb-1"#),
+        (r"\u006dfb-1 m\u0066\u0062-\u0031", "mfb-1 mfb-1"),
+        // The text itself has a backslash.
+        (r"\\u006dfb", r"\u006dfb"),
+        (r"\\\u006dfb", r"\mfb"),
+        (r"\nmfb \/ \umfb-1", "nmfb / umfb-1"),
+        // Cut off within a character.
+        (r"mfb\u00", "mfbu00"),
+        (r"mfb\", r"mfb\"),
+        (r"\ud83d\u00e9ö\uö", "ud83déöuö"),
+    ] {
+        assert_eq!(plain(json), text, "{json}");
     }
 }

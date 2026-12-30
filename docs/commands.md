@@ -157,6 +157,97 @@ so. JSON output follows the
 answers in a real terminal. Without Bubblewrap it checks only the refusals.
 With `--lab` it also says yes and builds a synthetic API and a Rust library.
 
+## Save cases for a prepared project
+
+```sh
+bench suite build --environment environment_0123456789abcdef0123456789abcdef --cases FILE
+```
+
+`prepare` prints this command with its ID. `FILE` is one JSON file with the
+tasks, their checks and example edits. The command reads the project again,
+compares it with the discovery and checks every case. It then saves the file
+and prints a candidate ID for each case. It runs nothing of the project, so
+it asks nothing and needs no sandbox. It also means that nothing shows yet
+that the cases work. No command of this version can try them.
+
+Keep the file outside the project, because it contains the answers. The
+command refuses a file inside the project folder, also through a link, and a
+project that contains the marker of a case. Copies elsewhere are up to you.
+
+### The file `authored-cases-1`
+
+Start with the [example](../crates/bench-core/src/suite/authored.example.json).
+It has two cases for a Rust library whose function `cost(n)` returns `n * 7`.
+The [schema](../crates/bench-core/src/suite/authored.schema.json) works in
+editors. IDs and digests of the frozen records are derived from the file.
+
+| Field | Meaning |
+| --- | --- |
+| `format` | Exactly `authored-cases-1`. |
+| `verifier.probe` | How the checks reach the project. `"executable"` for a program that reads standard input. For a library `{"rust_function": "cost"}` or a small program in `{"rust_source": "…"}`, which has to repeat the marker of one case. See [probes](grading.md#prepared-project-verifier). |
+| `verifier.question_timeout_seconds` | Time for one answer, 1 to 3,600. |
+| `verifier.memory_mib`, `verifier.timeout_seconds` | Limits of each grading build, 64 to 65,536 and 1 to 3,600. Left out, they are those of the preparation. Half of the memory can hold new files. |
+| `verifier.project_tests` | Optional. `target` names a file in `tests/` without `.rs`, `names` lists its tests to run in any order. Every case then needs the check `project_tests`. |
+| `cases[]` | 1 to 1,000 cases. |
+
+Each case has these fields. [Write a case](suite.md#write-a-case) explains
+checks and edits.
+
+| Field | Meaning |
+| --- | --- |
+| `task_id` | A name of its own, 1 to 64 characters from `a-z`, `0-9`, `_` and `-`, starting with a letter. |
+| `task` | `family_id`, `stratum`, `weight` and `category`. |
+| `canary` | A marker of its own, `mfb-canary-` and 32 lowercase hexadecimal digits. Without one, the command shows a new one to paste. It never adds one itself, because then nobody could recognize a copy of the original file. Write it literally, without JSON escapes such as `\u002d`. |
+| `prompt` | The task for the agent, up to 64 KiB. |
+| `requirements` | Each with `requirement_id`, `weight`, `mandatory` and its `checks`. |
+| `regression_checks` | Checks for behavior that has to stay. Can be empty. |
+| `protected` | Files and folders that no edit may touch. |
+| `checks` | Each with `check_id`, `input` and `expected`. |
+| `partial`, `reference`, `alternative`, `regression` | The example edits. Leave `regression` out if `regression_checks` is empty. |
+
+### When cases are refused
+
+The command lists the first fault of every case at once. Cases that are fine
+alone are then compared with each other, for example for a repeated marker.
+Other faults of the same case, and faults that depend on a wrong case, show up
+once those are corrected. Wrong `verifier` settings come first.
+
+In your own terminal the list names the case and says what to change, and it
+can quote the file. Everywhere else the file is private: a log without a
+terminal or with `--ci` and the `faults` of the JSON result only have the
+position of a case and a reason. The names of saved tasks also appear only in
+your own terminal. Nothing is saved until every case is accepted.
+
+| Reason | What to change |
+| --- | --- |
+| `format` | A field is missing, unknown or of another type. The terminal names the place. |
+| `limit` | The file, a case or the edited project is too large, or there are no cases. |
+| `path` | A path leaves the project, or is both a file and a folder. |
+| `leak` | The project contains the marker of the case, or its prompt contains any marker. |
+| `canary` | The marker is missing, has another form or is written with JSON escapes, which would hide a copy of the file. |
+| `prompt`, `requirements`, `checks` | A value is empty, too long, repeated or not linked as described above. |
+| `duplicate` | Two cases share a `task_id` or a marker. |
+| `project_tests` | The check and the verifier setting do not belong together, or the setting has no usable names. |
+| `protected`, `protected_link`, `protected_path` | A protected path is not usable, or an edit touches one. |
+| `redundant_edit` | An edit changes nothing, or two edits are the same. |
+| `regression_control` | `regression` and `regression_checks` have to come together. |
+| `probe`, `verifier` | The probe does not fit what the environment builds, or a limit is out of range. |
+| `unsupported` | This version cannot use the case. |
+
+| Code | Reason | What happened |
+| --- | --- | --- |
+| 0 | `ok` | The cases are saved. Each run saves a new set, also for the same file. |
+| 2 | `config` | The cases, their place or the project need a change. |
+| 2 | `unsupported` | This version cannot grade the environment, for example a Python API. |
+| 2 | `usage`, `busy`, `invalid_artifact`, `missing_dependency` | The message names the next step. |
+| 4 | `internal` | Private state is damaged or cannot be written. |
+
+JSON output follows the
+[result schema 2.0](../crates/bench-cli/src/commands/suite-build-result.schema.json)
+([example](../crates/bench-cli/src/commands/suite-build-result.example.json)).
+[`check-suite-command.py`](../scripts/check-suite-command.py) gives the command
+good and bad files for a synthetic library.
+
 ## Permissions
 
 Nothing in this document gives permission to run something, apart from a
@@ -229,6 +320,25 @@ inventory and compares every tool with the record.
 The size limit is 3 MiB. See the
 [schema](../crates/bench-cli/src/stages/environment.schema.json) and
 [example](../crates/bench-cli/src/stages/environment.example.json).
+
+## Saved cases record
+
+The file `stage_cases_<32 hex digits>.json` keeps one accepted file of cases
+with its environment. The candidate IDs `candidate<position>_<32 hex digits>`
+end with the same digits. The record contains prompts, answers and example
+edits, so it stays private. A later command checks all of it again.
+
+| Field | Meaning |
+| --- | --- |
+| `record.format` | Exactly `cases-stage-1`. |
+| `record.id` | `cases_` and 32 lowercase hexadecimal digits. |
+| `record.environment_id` | The saved environment that the cases were checked against. |
+| `record.cases` | The complete file as written, [`authored-cases-1`](#the-file-authored-cases-1). |
+| `digest` | SHA-256 of `record` as above. |
+
+The size limit is 32 MiB plus 4 KiB. See the
+[schema](../crates/bench-cli/src/stages/cases.schema.json) and
+[example](../crates/bench-cli/src/stages/cases.example.json).
 
 ## Frozen suite and plan records
 

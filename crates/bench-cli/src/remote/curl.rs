@@ -3,7 +3,7 @@ use super::{
     alive::{Alive, EVERY, answers},
 };
 use crate::{
-    broker::Id,
+    broker::{Id, Left},
     prepare::{Error, Installation, Tools},
 };
 use rustix::{
@@ -45,14 +45,6 @@ pub enum Ask<'a> {
     Chat { session: Id, body: &'a str },
     /// How much of the allowance is used. Not a model call.
     Usage,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Left {
-    /// The request may leave within this time. It ends at the deadline.
-    pub send: Duration,
-    /// Somebody waits this long for the reply.
-    pub reply: Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -142,6 +134,10 @@ impl Sender {
             go,
             key,
         })
+    }
+
+    pub(super) fn key(&self) -> &Key {
+        &self.key
     }
 
     /// Try once, with one request at most. `left` is asked several times a

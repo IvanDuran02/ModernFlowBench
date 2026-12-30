@@ -73,6 +73,11 @@ reply = json.dumps({
 })
 if "size" in todo:
     reply = "x" * todo["size"]
+if "answer" in todo:
+    reply = todo["answer"]
+if "log" in todo:
+    with open(todo["log"], "a") as log:
+        log.writelines(line for line in lines if key not in line)
 if "echo" in todo:
     reply = f'{{"error":"Bad key {key}."}}'
 sys.stdout.write(reply)

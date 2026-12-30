@@ -4,13 +4,14 @@
 //! pipe and nowhere else. See `docs/remote.md` for the rules.
 mod alive;
 mod curl;
+mod go;
 mod key;
 #[cfg(test)]
 mod lab;
-#[allow(dead_code)] // Until the provider uses it.
 mod reply;
 #[cfg(test)]
 mod tests;
 
-pub use curl::{Ask, Left, MAX_BODY, MAX_REPLY, MAX_STREAM, NotReady, Reason, Sender, Sent};
+pub use curl::{Ask, MAX_BODY, MAX_REPLY, MAX_STREAM, NotReady, Reason, Sender, Sent};
+pub use go::{Case, OpenCodeGo, Window};
 pub use key::{Key, NoKey};

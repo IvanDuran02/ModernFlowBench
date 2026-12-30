@@ -2,7 +2,7 @@
 //! of the real provider leads to the fake one there, and the certificates that
 //! the system trusts are replaced by one made for this test.
 use super::{tests::planted, *};
-use crate::broker::{Id, tests::Scratch};
+use crate::broker::{Id, Left, tests::Scratch};
 use rustix::{
     fs::OFlags,
     process::{Pid, Signal, kill_process},

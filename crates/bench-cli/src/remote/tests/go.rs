@@ -1,0 +1,330 @@
+//! What each answer means for the call and for the run.
+use super::{HOUR, planted, script};
+use crate::{
+    broker::{Call, Id, Outcome, Provider, Refusal, tests::Scratch},
+    remote::{
+        Case, Key, OpenCodeGo, Reason, Sender, Sent, Window,
+        go::{judge, streamed, window},
+    },
+};
+use serde_json::{Value, json};
+use std::fs;
+
+const NOW: i64 = 5_000;
+
+/// Outcomes can't be compared, because nothing else has to.
+fn brief(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Accepted { units, reply, .. } => format!("accepted {units:?} {}", reply.len() > 9),
+        Outcome::Billed {
+            usd_micros, reply, ..
+        } => format!("billed {usd_micros} {reply:?}"),
+        Outcome::Refused(Refusal::Allowance { reset_boot_ms }) => {
+            format!("used up {reset_boot_ms:?}")
+        }
+        Outcome::Refused(refusal) => format!("{refusal:?}"),
+        Outcome::Unsent => "unsent".into(),
+        Outcome::Late { answering } => format!("late {answering}"),
+        Outcome::Uncertain { retry_at_boot_ms } => format!("uncertain {retry_at_boot_ms:?}"),
+    }
+}
+
+fn judged(sent: Sent) -> (Case, String) {
+    let key = Key::new(&planted()).unwrap();
+    let (case, outcome) = judge(sent, &key, Id::of(b"operation"), NOW);
+    (case, brief(&outcome))
+}
+
+fn answer(status: u16, retry_after: Option<u32>, body: impl ToString) -> Sent {
+    let body = body.to_string().into_bytes();
+    Sent::Reply {
+        status,
+        retry_after,
+        body,
+    }
+}
+
+fn stream(source: &str, text: &str) -> String {
+    let usage = json!({"prompt_tokens":1,"cost":0,
+        "opencode":{"billing_source":source,"allowance":0.002}});
+    let piece =
+        json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}],"usage":usage});
+    format!("data: {piece}\n\ndata: [DONE]\n\n")
+}
+
+#[test]
+fn remote_answer_counts_only_with_proof() {
+    let nothing = "uncertain None";
+    let good = stream("go", "x");
+    let limit = |kind: &str| json!({"type":"error","error":{"type":kind,"message":"private"}});
+    for (sent, case, outcome) in [
+        (
+            answer(200, None, &good),
+            Case::Answered,
+            "accepted Some(2000) true",
+        ),
+        (
+            answer(200, None, stream("balance", "x")),
+            Case::PaidOutside,
+            "billed 0 \"\"",
+        ),
+        (
+            answer(200, None, stream("go", &planted())),
+            Case::KeyReturned,
+            nothing,
+        ),
+        (answer(200, None, ""), Case::CutOff, nothing),
+        (
+            answer(200, None, "data: {\"error\":\"x\"}\n\n"),
+            Case::Failed,
+            nothing,
+        ),
+        (
+            answer(200, None, good.replace("cost", "price")),
+            Case::NoBill,
+            nothing,
+        ),
+        (
+            answer(
+                200,
+                None,
+                good.replace("{\"content\"", "[],\"x\":{\"x\"")
+                    .replace("\"delta\":[]", "\"delta\":{\"content\":[]}"),
+            ),
+            Case::Unreadable,
+            nothing,
+        ),
+        // An error with a good stream in it is still an error.
+        (answer(201, None, &good), Case::Unexpected, nothing),
+        (answer(307, None, ""), Case::Unexpected, nothing),
+        // Proof that no work was done, with the time until the reset.
+        (
+            answer(429, Some(60), limit("GoUsageLimitError")),
+            Case::UsedUp,
+            "used up Some(65000)",
+        ),
+        (
+            answer(429, None, limit("GoUsageLimitError")),
+            Case::UsedUp,
+            "used up None",
+        ),
+        (
+            answer(429, Some(1), limit("BudgetLimitError")),
+            Case::UsedUp,
+            "used up Some(6000)",
+        ),
+        (
+            answer(402, None, limit("CreditLimitExceeded")),
+            Case::UsedUp,
+            "used up None",
+        ),
+        // The same names with another status prove nothing.
+        (
+            answer(200, None, limit("GoUsageLimitError")),
+            Case::CutOff,
+            nothing,
+        ),
+        (
+            answer(500, None, limit("GoUsageLimitError")),
+            Case::Overloaded,
+            nothing,
+        ),
+        (
+            answer(402, None, limit("GoUsageLimitError")),
+            Case::NotAllowed,
+            nothing,
+        ),
+        (
+            answer(429, None, limit("CreditLimitExceeded")),
+            Case::RateLimit,
+            nothing,
+        ),
+        (
+            answer(429, Some(2), limit("server_error")),
+            Case::RateLimit,
+            "uncertain Some(7000)",
+        ),
+        (
+            answer(429, Some(2), "not JSON"),
+            Case::RateLimit,
+            "uncertain Some(7000)",
+        ),
+        (
+            answer(503, Some(3), ""),
+            Case::Overloaded,
+            "uncertain Some(8000)",
+        ),
+        (answer(524, None, "<html>"), Case::Overloaded, nothing),
+        (
+            answer(401, Some(3), limit("AuthError")),
+            Case::KeyRefused,
+            nothing,
+        ),
+        (answer(403, None, ""), Case::NotAllowed, nothing),
+        (answer(404, None, ""), Case::NoModel, nothing),
+        (answer(410, None, ""), Case::NoModel, nothing),
+        (answer(400, None, ""), Case::BadRequest, nothing),
+        (answer(413, None, ""), Case::BadRequest, nothing),
+        (answer(408, None, ""), Case::Unexpected, nothing),
+        (
+            Sent::Late(b": keep-alive\n\n".to_vec()),
+            Case::Silent,
+            "late false",
+        ),
+        (
+            Sent::Late(good[..good.len() - 9].into()),
+            Case::Slow,
+            "late true",
+        ),
+        (
+            Sent::Unsent(Reason::Curl(Some(7))),
+            Case::Unconnected,
+            "unsent",
+        ),
+        (Sent::Unsent(Reason::Stopped), Case::Unconnected, "unsent"),
+        (Sent::Unsent(Reason::Tool), Case::Program, "unsent"),
+        (Sent::Unsent(Reason::Request), Case::BadRequest, "unsent"),
+        (Sent::Unknown(Reason::Stopped), Case::Unknown, nothing),
+        (Sent::Unknown(Reason::Slept), Case::Unknown, nothing),
+        (
+            Sent::Unknown(Reason::Curl(Some(28))),
+            Case::Unknown,
+            nothing,
+        ),
+        (Sent::Unknown(Reason::Key), Case::KeyReturned, nothing),
+        (Sent::Unknown(Reason::TooLarge), Case::Unexpected, nothing),
+        (Sent::Unknown(Reason::Report), Case::Program, nothing),
+        (Sent::Unknown(Reason::Curl(None)), Case::Program, nothing),
+        (
+            Sent::Unknown(Reason::Curl(Some(35))),
+            Case::Program,
+            nothing,
+        ),
+    ] {
+        let what = format!("{sent:?}");
+        assert_eq!(judged(sent), (case, outcome.to_owned()), "{what}");
+    }
+    for code in [16, 18, 52, 55, 56, 92] {
+        let sent = Sent::Unknown(Reason::Curl(Some(code)));
+        assert_eq!(judged(sent), (Case::Closed, nothing.into()));
+    }
+}
+
+#[test]
+fn remote_window_is_open_only_if_the_page_says_so() {
+    let page = |limits: [Value; 3]| {
+        let [rolling, weekly, monthly] = limits;
+        answer(
+            200,
+            None,
+            json!({"usage":{"rolling":rolling,"weekly":weekly,"monthly":monthly}}),
+        )
+    };
+    let limit = |status: &str, at: &str| json!({"status":status,"percent":30,"resetsAt":at});
+    let [one, two] = ["2026-11-21T15:07:00.000Z", "2026-11-23T00:00:00Z"];
+    let ok = || limit("ok", one);
+    let used = |at| limit("rate-limited", at);
+    let until = |at: &str| Ok(Window::UsedUp(at.into()));
+    let unreadable = Err(Case::Unreadable);
+    for (sent, expected) in [
+        (page([ok(), ok(), ok()]), Ok(Window::Open)),
+        (page([used(one), ok(), ok()]), until("2026-11-21 15:07")),
+        (
+            page([used(two), ok(), used(one)]),
+            until("2026-11-23 00:00"),
+        ),
+        (page([ok(), ok(), limit("new", one)]), unreadable.clone()),
+        (page([ok(), Value::Null, ok()]), unreadable.clone()),
+        (page([used("soon"), ok(), ok()]), unreadable.clone()),
+        (
+            page([used("2026-11-21T15:07:00+01:00"), ok(), ok()]),
+            unreadable.clone(),
+        ),
+        (
+            page([used("2026-11-21 15:07:00.000Z"), ok(), ok()]),
+            unreadable.clone(),
+        ),
+        (page([used("Z"), ok(), ok()]), unreadable.clone()),
+        (answer(200, None, "<html>"), unreadable),
+        (answer(401, None, ""), Err(Case::KeyRefused)),
+        (answer(403, None, ""), Err(Case::NotAllowed)),
+        (answer(429, None, ""), Err(Case::Overloaded)),
+        (answer(502, None, ""), Err(Case::Overloaded)),
+        (answer(302, None, ""), Err(Case::Unexpected)),
+        (Sent::Unsent(Reason::Curl(Some(6))), Err(Case::Unconnected)),
+        (Sent::Unsent(Reason::Tool), Err(Case::Program)),
+        (
+            Sent::Unknown(Reason::Curl(Some(56))),
+            Err(Case::Unconnected),
+        ),
+        (Sent::Unknown(Reason::Key), Err(Case::KeyReturned)),
+    ] {
+        let what = format!("{sent:?}");
+        assert_eq!(window(sent), expected, "{what}");
+    }
+}
+
+#[test]
+fn remote_request_only_asks_for_pieces_and_the_bill() {
+    let approved = json!({"model":"a-name","max_tokens":9,"stream":false,
+        "messages":[{"role":"user","content":"\u{e9} \"x\""}],"tools":[]});
+    let mut expected = approved.clone();
+    expected["stream"] = json!(true);
+    expected["stream_options"] = json!({"include_usage":true});
+    let sent = streamed(&approved.to_string()).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&sent).unwrap(), expected);
+    for input in ["", "[]", "{", "null"] {
+        assert_eq!(streamed(input), None);
+    }
+}
+
+#[test]
+fn remote_provider_counts_every_end_and_remembers_a_stop() {
+    let dir = Scratch::new();
+    let log = dir.0.join("log");
+    let sender = Sender::with(
+        &script(),
+        crate::remote::curl::GO,
+        Key::new(&planted()).unwrap(),
+    );
+    let mut provider = OpenCodeGo::new(sender.unwrap());
+    let mut send = |attempt: &[u8], status: u16, text: String| {
+        let left = || Some(HOUR);
+        let call = Call::alone(Id::of(text.as_bytes()), Id::of(attempt), &left);
+        let input = json!({"answer":text,"log":log,
+            "report":format!("mfb-1 {status} 300 0.001 \n")});
+        let outcome = brief(&provider.send(&input.to_string(), &call));
+        (outcome, provider.stopped())
+    };
+    let accepted = "accepted Some(2000) true".to_owned();
+    assert_eq!(
+        send(b"one", 200, stream("go", "x")),
+        (accepted.clone(), None)
+    );
+    assert_eq!(send(b"one", 200, stream("go", "y")), (accepted, None));
+    let nothing = "uncertain None".to_owned();
+    assert_eq!(send(b"two", 503, String::new()), (nothing.clone(), None));
+    let stop = Some(Case::KeyRefused);
+    assert_eq!(send(b"two", 401, String::new()), (nothing.clone(), stop));
+    assert_eq!(send(b"two", 404, String::new()), (nothing, stop));
+
+    assert_eq!(
+        provider.seen(),
+        [
+            "Calls: 2 answered",
+            "Calls: 1 not answered, because the provider had an error or too much load",
+            "Calls: 1 refused, because the key is not valid",
+            "Calls: 1 refused, because the provider does not have this model",
+        ]
+    );
+    assert_eq!(provider.seen(), Vec::<String>::new());
+
+    // One session for all calls of an attempt, and another one for the next.
+    let log = fs::read_to_string(log).unwrap();
+    let sessions: Vec<_> = log.lines().filter(|line| line.contains("ses_")).collect();
+    assert_eq!(sessions.len(), 5);
+    assert_eq!(sessions[0], sessions[1]);
+    assert_ne!(sessions[1], sessions[2]);
+    assert_eq!(sessions[2], sessions[4]);
+    assert_eq!(log.matches("\\\"stream\\\":true").count(), 5);
+}

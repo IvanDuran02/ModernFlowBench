@@ -66,12 +66,16 @@ pub(super) fn read(bytes: &[u8], key: &Key) -> Told {
     if bad.contains(&Told::Failed) {
         return Told::Failed;
     }
-    let Some(end) = joined.end.take().filter(|_| joined.done) else {
+    if !joined.done {
         return Told::CutOff;
-    };
+    }
+    // It would come in the same form again, so never call it cut off.
     if !bad.is_empty() || matches!(text, Cow::Owned(_)) {
         return Told::Unreadable;
     }
+    let Some(end) = joined.end.take() else {
+        return Told::CutOff;
+    };
     let Some(Bill::Included(units)) = bill else {
         return Told::NoBill;
     };

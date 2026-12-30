@@ -1,7 +1,7 @@
 //! Every rule of the sender with a script in place of curl. The real curl runs
 //! against a fake provider in `lab`.
 use super::*;
-use crate::broker::{Id, tests::Scratch};
+use crate::broker::{Id, Left, tests::Scratch};
 use rustix::process::{Resource, getrlimit};
 use serde_json::{Value, json};
 use std::{
@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod go;
 mod reply;
 
 const HOUR: Left = Left {

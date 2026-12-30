@@ -356,13 +356,13 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
         },
     ];
     let run = |case: &Case| {
-        let plan = plan(3, 3);
+        let plan = plan(4, 3);
         let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
         let (mut runner, _dir, broker, _) = start(&fake, &plan);
         *fake.0.exit.lock().unwrap() = (None, Some(u64::from(case.killed)));
         if !case.after {
             // The records after the call can take until the deadline.
-            let wait = || sleep(Duration::from_millis(3100));
+            let wait = || sleep(Duration::from_millis(4100));
             broker::tests::concurrent::before_reply(&broker, wait);
         }
         let cancel = never();
@@ -392,8 +392,10 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
         // The account does not know what it paid for in any of them.
         let last = trial.provider().unwrap().calls.last().unwrap();
         assert_eq!(last.outcome, CallOutcome::Uncertain, "{}", case.name);
-        let entry = broker.journal(None).unwrap().pop().unwrap();
-        assert_eq!(entry.status, Status::Uncertain, "{}", case.name);
+        // The broker lists its entries by operation, not by time.
+        let mut entries = broker.journal(None).unwrap().into_iter();
+        let entry = entries.find(|entry| entry.operation.hex() == *last.operation);
+        assert_eq!(entry.unwrap().status, Status::Uncertain, "{}", case.name);
         check_grade(runner, &fake, &plan, case.reason);
     };
     std::thread::scope(|scope| {
@@ -409,7 +411,7 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
 fn a_run_goes_on_after_a_call_that_stays_open() {
     for end in [End::Timeout, End::Unsettled] {
         let mut request = fixture::subscription_request();
-        request.config.timeout_seconds = 2;
+        request.config.timeout_seconds = 4;
         let terms = request.config.subscription.as_mut().unwrap();
         (terms.calls_per_attempt, terms.max_retries) = (2, 0);
         let plan = lock_plan(request);

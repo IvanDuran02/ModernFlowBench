@@ -84,12 +84,89 @@ file with mode 0600, links it under the final name without replacing any
 existing file and syncs the directory. The Linux filesystem must support
 `O_TMPFILE` and hard links. A crash before publication leaves no file
 to block a retry. A reader refuses symbolic links, shared files, duplicate
-fields, extra fields and damaged data.
+fields, extra fields, added white space and damaged data.
+
+Every discovery gets an ID of its own. Saving the same ID a second time is
+refused as already in use, even with the same values. An intact record in
+another format asks for the version that saved it, even if it has fields that
+this version does not know or is larger, up to 3 MiB. Repeating a command does
+not repair a damaged record. Restore it from a trusted backup or repeat the
+stage that made it.
 
 See the [schema](../crates/bench-cli/src/stages/schema.json) and
 [example](../crates/bench-cli/src/stages/example.json). The
 [independent check](../scripts/check-stages.py) uses a synthetic manifest
 fragment to test the byte calculation. It does not build a project.
+
+## Permissions
+
+Nothing in this document gives permission to run something, apart from a
+[grant](../crates/bench-cli/src/permission/mod.rs). It is written after a
+person has answered a question in a terminal with `y` or `yes`. End of input
+and any other answer are a no. Keys pressed before a question was visible, or
+left over from the answer to an earlier one, never count. There is no option
+that answers for the user. Names from the project cannot imitate the screen:
+control, direction and invisible characters appear as `\u{…}`, and a line that
+is too long goes on below after `>`.
+
+This is the library behind the coming `prepare` command. No command asks a
+question or writes a grant or an environment record yet.
+
+1. The command reads its inputs, shows them and asks. It holds no lock while
+   it waits.
+2. After a yes it reads all inputs again. If the digest or anything on the
+   screen is different, it stops. Nothing is stored or run.
+3. It stores the grant and goes on with the inputs from step 2. If another
+   command uses private state, it waits up to 30 seconds. After that the
+   answer is lost and has to be given again.
+
+Later the same operation with the same digest needs no question. Without a
+terminal, with `--ci`, `--format json` or `CI=true`, only a stored grant
+counts.
+
+A grant is a file `grant_<32 lowercase hex digits>.json` in private state. It
+uses the lock, permissions, size limit, checksum and publication steps of the
+discovery record and never changes.
+
+| Field | Meaning |
+| --- | --- |
+| `record.format` | Exactly `grant-1`. |
+| `record.id` | `grant_` and 32 lowercase hexadecimal digits. Matches the file name. |
+| `record.operation` | `build` (this source with these tools), `check` (example edits and tests), `run` (a plan's worker and the checks of its edits) or `verify` (grade saved edits with another verifier). |
+| `record.subject` | Lowercase SHA-256 of the exact record that the user approved. For `build` it is the [prepared record](prepare.md). |
+| `record.user` | Numeric Linux user ID of the person who answered. |
+| `record.granted_ms` | Time of the answer in Unix milliseconds. For display only, a grant does not expire. |
+| `digest` | SHA-256 of `record` as above. |
+
+A damaged file, another version, another user or an unknown field allows
+nothing and does not hide an intact grant. A file `withdrawn_<grant ID>.json`
+ends the grant, whatever it contains. Sending project data to a provider and
+using a subscription are not grants. The [broker](broker.md) keeps those
+approvals. See the [schema](../crates/bench-cli/src/permission/schema.json)
+and [example](../crates/bench-cli/src/permission/example.json).
+
+## Prepared environment record
+
+The file `stage_environment_<32 hex digits>.json` binds a finished
+[preparation](prepare.md) to its inventory. It holds no copy of the source
+and none of the build. A later command reads the source again through the
+inventory and compares every tool with the record.
+
+| Field | Meaning |
+| --- | --- |
+| `record.format` | Exactly `environment-stage-1`. |
+| `record.id` | `environment_` and 32 lowercase hexadecimal digits. Every preparation gets a new one. |
+| `record.inventory_id` | The discovery it was built from. Its manifest digest must be the one in `prepared`. |
+| `record.prepared_digest` | Lowercase SHA-256 of `prepared`, which is also the subject of the build grant. |
+| `record.prepared` | The complete [prepared record](../crates/bench-core/src/suite/prepared/schema.json): recipe, tools, lock files and limits. |
+| `record.service` | The service document of an API, otherwise null. Its digest must be the one in the recipe. |
+| `record.toolchain` | Absolute path of the installed toolchain as 1 to 4,095 bytes, or null. Private, like the project path. |
+| `record.artifact_digest` | Lowercase SHA-256 of the file that both builds produced. |
+| `digest` | SHA-256 of `record` as above. |
+
+The size limit is 3 MiB. See the
+[schema](../crates/bench-cli/src/stages/environment.schema.json) and
+[example](../crates/bench-cli/src/stages/environment.example.json).
 
 ## Frozen suite and plan records
 

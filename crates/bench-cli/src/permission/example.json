@@ -1,0 +1,11 @@
+{
+  "record": {
+    "format": "grant-1",
+    "id": "grant_0123456789abcdef0123456789abcdef",
+    "operation": "build",
+    "subject": "5cd69c2cb031853cd25f55fd855df8f0985c1e0774aa90351b4f181e9235e13c",
+    "user": 1000,
+    "granted_ms": 1767225600000
+  },
+  "digest": "a81b9980833a947d3ccc9302f17c82b438f24fdb7f12544ccefb3e62430d2ca3"
+}

@@ -67,7 +67,7 @@ use std::collections::BTreeSet;
 pub use cell::CellRecord;
 pub use driver::{Driver, Observation, Query};
 pub use freeze::{Cases, Environment, MAX_BLOB, Rejection, Suite, Validated};
-pub use grade::{Grade, Grader};
+pub use grade::{Controls, Grade, Grader};
 pub use plan::{
     Billing, Cell, Config, Draft, Exclusion, GeneratedDirs, Identity, Locked, MAX_LEASE_SECONDS,
     Repository, Request, Subscription, TRIAL_GRACE_SECONDS,

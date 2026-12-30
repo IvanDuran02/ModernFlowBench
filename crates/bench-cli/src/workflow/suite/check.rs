@@ -17,7 +17,7 @@ use modernflowbench_core::{
     suite::{
         Driver, Environment, Namespace, Refusal, Rejection, Sha, Stamp, Suite, Tree,
         authored::{Authored, Fault, HEALTH_CALLS, Regression, candidate},
-        prepared::Preparation,
+        prepared::{Preparation, Record},
         verification::{Probe, Verification},
     },
 };
@@ -232,6 +232,14 @@ pub fn time(seconds: u64) -> String {
     }
 }
 
+/// A limit that somebody agrees to is never rounded.
+pub(in crate::workflow) fn exact(seconds: u64) -> String {
+    match seconds % 60 {
+        0 => time(seconds),
+        _ => format!("{seconds} s"),
+    }
+}
+
 /// No file can push the command off the screen with a long list.
 pub(in crate::workflow) const LISTED: usize = 12;
 
@@ -313,7 +321,7 @@ pub(in crate::workflow) fn drive<T, E: From<Stop>>(
     attempt(&mut start(check, &store, free(state)?, &|tools| tools)?)
 }
 
-fn free(state: &Path) -> Result<Limits, Stop> {
+pub(in crate::workflow) fn free(state: &Path) -> Result<Limits, Stop> {
     let folder = File::open(state).map_err(|_| Stop::Work)?;
     admission::free(&folder).map_err(|_| Stop::Unmeasured)
 }
@@ -331,21 +339,77 @@ fn start<'a>(
     free: Limits,
     place: Place,
 ) -> Result<Project<'a>, Stop> {
-    // The verifier would only report a lost answer.
-    let claim = claim(&check.pin, &check.tree);
-    room(free).admit(claim).map_err(|_| Stop::Room)?;
-    let (_, installed) = rust::library(&check.toolchain, "any")?;
-    let project = Project::open(
-        store,
-        &check.tree,
-        &check.parts.record,
-        place(installed),
-        check.pin.clone(),
-        &check.pin.digest(),
-        room(free),
-    )?;
+    let Check {
+        toolchain,
+        tree,
+        parts,
+        pin,
+        ..
+    } = check;
+    let project = verifier(toolchain, tree, &parts.record, pin, store, free, place)?;
     // Otherwise a busy computer could turn a right answer into a missing one.
     Ok(project.strict())
+}
+
+fn verifier<'a>(
+    toolchain: &Path,
+    tree: &'a Tree,
+    record: &'a Record,
+    pin: &Verification,
+    store: &'a Store,
+    free: Limits,
+    place: Place,
+) -> Result<Project<'a>, Stop> {
+    // The verifier would only report a lost answer.
+    room(free).admit(claim(pin, tree)).map_err(|_| Stop::Room)?;
+    let (_, installed) = rust::library(toolchain, "any")?;
+    Ok(Project::open(
+        store,
+        tree,
+        record,
+        place(installed),
+        pin.clone(),
+        &pin.digest(),
+        room(free),
+    )?)
+}
+
+/// What grades the edits of an agent, from a locked plan.
+pub(in crate::workflow) struct Grading {
+    pub toolchain: PathBuf,
+    pub tree: Tree,
+    pub record: Record,
+    pub pin: Verification,
+}
+
+/// A driver for the controls and for the edits of an agent. A limit that stops
+/// a check says nothing about a control, but in a grade it is a missing answer.
+pub(in crate::workflow) trait Judge: Driver {
+    fn strictly(&mut self, on: bool);
+}
+
+impl Judge for Project<'_> {
+    fn strictly(&mut self, on: bool) {
+        self.strict = on;
+    }
+}
+
+/// The same verifier as for the examples, for as long as `work` takes.
+pub(in crate::workflow) fn grade<T>(
+    state: &Path,
+    grading: &Grading,
+    work: impl FnOnce(&mut dyn Judge) -> T,
+) -> Result<T, Stop> {
+    let Grading {
+        toolchain,
+        tree,
+        record,
+        pin,
+    } = grading;
+    let store = folder(state)?;
+    let place: Place = &|tools| tools;
+    let mut project = verifier(toolchain, tree, record, pin, &store, free(state)?, place)?;
+    Ok(work(&mut project))
 }
 
 fn validate_with(

@@ -19,6 +19,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
 SHARDS = range(1, 13)
+# Seconds for one mistake: a small build and one test. More means that it hangs.
+REPLAY = 180
+# The first run builds everything and then runs all tests of a crate.
+UNCHANGED = 600
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
@@ -435,6 +439,22 @@ CASES = [
      "everything_that_names_a_disk_is_listed"),
     ("cli", "trial/disks.rs", "name.escape_debug().to_string()", "name.to_string()",
      "everything_that_names_a_disk_is_listed"),
+    ("cli", "trial/disks.rs", "places.insert(target.to_owned());", "places.insert(\"/\".to_owned());",
+     "only_file_systems_that_a_worker_gets_are_asked_for_their_label"),
+    ("cli", "trial/disks.rs", "named.map(|label| shown(label)).collect()", "named.cloned().collect()",
+     "every_label_is_listed_once_and_harmless"),
+    ("cli", "trial/disks.rs", "output.status.success().then_some(&output.stdout)", "Some(b\"[]\")",
+     "every_label_is_listed_once_and_harmless"),
+    ("cli", "trial/labels.py", "if error.errno not in UNSUPPORTED:", "if False:",
+     "every_label_is_listed_once_and_harmless"),
+    ("cli", "trial/labels.py", "if error.errno not in UNSUPPORTED:", "if True:",
+     "every_label_is_listed_once_and_harmless"),
+    ("cli", "trial/labels.py", "bytes([int(code[1], 8)])", "code[0]",
+     "every_label_is_listed_once_and_harmless"),
+    ("cli", "trial/disks.rs", "(!name.is_empty() && name != \"(none)\")", "(!name.is_empty())",
+     "a_kernel_and_a_domain_can_carry_a_name"),
+    ("cli", "trial/disks.rs", "kernel: shown(&system(\"osrelease\")?),", "kernel: system(\"osrelease\")?,",
+     "a_kernel_and_a_domain_can_carry_a_name"),
     ("cli", "trial/extra.rs", '"--ro-bind".into(), file.clone()', '"--bind".into(), file.clone()',
      "installed_launch_binds_the_program_read_only"),
     ("cli", "trial/mod.rs", "if program.is_none() {", "if true {",
@@ -3024,8 +3044,13 @@ CASES = [
     ("repo", "scripts/check-mutations.py", "for name in " "failures.split())",
      'for name in ' 'failures.split()) and " ... FAILED" in output',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'stderr=subprocess.PIPE, ' 'text=True, timeout=180',
-     'stderr=subprocess.STDOUT, text=True, timeout=180', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'stderr=subprocess.PIPE, ' 'text=True, timeout=limit',
+     'stderr=subprocess.STDOUT, text=True, timeout=limit', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'timeout=' 'limit,\n    )', 'timeout=None,\n    )', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'limit=' 'REPLAY', 'limit=UNCHANGED', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'test, ' 'UNCHANGED)', 'test)', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'except subprocess.' 'TimeoutExpired as error:',
+     'except ZeroDivisionError as error:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'AssertionError: " in ' 'result.stderr', 'AssertionError: " in result.stdout + result.stderr',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", '{old}\\n{result.stdout}' '\\n{result.stderr}', '{old}\\n{result.stdout}',
@@ -3097,7 +3122,7 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", '".cargo" in ' 'file.parts', 'False', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", '"tests" in ' 'file.parts', 'False', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'CLI + "broker/tests/concurrent.rs": ' '(CLI + "trial/",),', '',
+    ("repo", "scripts/check-mutations.py", 'CLI + "broker/tests/concurrent.rs": ' '(CLI + "trial/", CLI + "workflow/"),', '',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", ': ' '("scripts/check-suite.py",)', ': ()', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if own ' 'else []', 'if False else []', "check-mutation-shards.py"),
@@ -3143,9 +3168,13 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "${{ github.event_name == 'pull_request' }}", "true",
      "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "&& github.ref == 'refs/heads/main' &&", "&&", "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "if: github.event_name != 'push' || github.ref != 'refs/heads/main'",
-     "if: github.event_name != 'push'", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "17 10,22 * * *", "17 10 * * *", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "  pull_request:\n", "  pull_request:\n  push:\n    branches: [main]\n",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "if: github.event_name != 'schedule'", "if: github.event_name == 'pull_request'",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "if: github.ref == 'refs/heads/main'", "if: github.event_name == 'schedule'",
+     "check-mutation-shards.py"),
     ("repo", ".github/workflows/setup.yml", "branches: [main]", "branches: [other]", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "shard: ${{ fromJSON(needs.selection.outputs.shards) }}",
      "shard: [1]", "check-mutation-shards.py"),
@@ -3167,7 +3196,13 @@ CASES = [
     ("repo", ".github/workflows/ci.yml", "toJSON(needs.shards)", "toJSON(needs)", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py --verify-shards",
      "continue-on-error: true\n        run: python3 -I scripts/check-mutations.py --verify-shards", "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", '&event=push' '&status=success', '&event=push', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '&event={event}' '&status=success', '&event={event}', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'for event in ("schedule", ' '"workflow_dispatch"):',
+     'for event in ("schedule",):', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'for event in ("schedule", ' '"workflow_dispatch"):',
+     'for event in ("workflow_dispatch",):', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'max(runs, ' 'key=lambda run: run["created_at"])', 'runs[0]',
+     "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'annotate("error", ' '"Known mistakes"', 'annotate("notice", "Known mistakes"',
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "continue-on-error: true", "continue-on-error: false", "check-mutation-shards.py"),
@@ -6008,6 +6043,130 @@ CASES += [
     ('cli', 'preset.rs', 'tasks: limits.processes,',
      'tasks: limits.cpu_percent,',
      'a_plan_belongs_to_the_file_it_was_made_with'),
+    # A recheck that outlives one handle of the grade journal.
+    ('core', 'suite/grade.rs', 'if controls.run != run.digest() {',
+     'if false {',
+     'a_kept_recheck_serves_only_the_same_driver_and_run'),
+    ('core', 'suite/grade.rs', '*driver.identity() != *controls.checked.env.identity\n            || ',
+     '',
+     'a_kept_recheck_serves_only_the_same_driver_and_run'),
+    ('core', 'suite/grade.rs', '\n            || driver.verifier() != controls.verifier',
+     '',
+     'a_kept_recheck_serves_only_the_same_driver_and_run'),
+    ('cli', 'trial/grading/mod.rs', 'Grader::resume(self.plan, &self.run, controls, driver)?',
+     'Grader::check(self.plan, &self.run, Stamp { namespace: "5".repeat(32).try_into().unwrap(), created_ms: 1 }, { drop(controls); driver })?',
+     'verdicts_between_launches_change_neither_the_order_nor_the_controls'),
+    ('core', 'suite/grade.rs', 'belongs(plan, run)?;\n        if controls.run',
+     'if controls.run',
+     'a_kept_recheck_serves_only_the_same_driver_and_run'),
+    # bench run and resume
+    ('cli', 'workflow/run.rs', 'false => Some(ledger(state)?),',
+     'false => None,',
+     'the_ledger_serves_one_run_and_is_never_replaced'),
+    ('cli', 'workflow/run.rs', 'missing(&state.join(LEDGER)) && missing(&state.join(RUNS))',
+     'missing(&state.join(LEDGER))',
+     'the_ledger_serves_one_run_and_is_never_replaced'),
+    ('cli', 'workflow/run.rs', 'if unused(state) {',
+     'if true {',
+     'two_first_runs_share_one_ledger'),
+    ('cli', 'workflow/run.rs', 'if !matches!(self.machine.visible(), Ok(now) if now == self.job.visible) {',
+     'if false {',
+     'a_new_name_during_a_run_stops_before_the_next_agent'),
+    ('cli', 'workflow/run.rs', '                self.approve(runner.subscription(principal())?)?;\n',
+     '',
+     'an_approval_that_somebody_took_back_sends_nothing'),
+    ('cli', 'workflow/run.rs', 'self.idle_ms += (self.machine.now() - began - worked).max(0);',
+     'let _ = (began, worked);',
+     'a_provider_that_lets_an_agent_wait_for_long_makes_the_controls_old'),
+    ('cli', 'workflow/run.rs', '"run-1", self.plan.draft().digest(), screen]',
+     '"run-1", self.plan.draft().digest()]',
+     'a_new_name_of_this_computer_asks_again'),
+    ('cli', 'workflow/run.rs', 'if !same {',
+     'if !same && false {',
+     'a_change_while_the_question_is_open_starts_nothing'),
+    ('cli', 'workflow/run.rs', 'notes.ok_or(Stop::Unreachable)?',
+     'notes.unwrap_or_default()',
+     'nothing_starts_without_a_yes_to_this_screen'),
+    ('cli', 'workflow/run.rs', 'free.admit(claim).map_err(|_| suite::Stop::Room)?;',
+     'let _ = free.admit(claim);',
+     'nothing_starts_without_a_yes_to_this_screen'),
+    ('cli', 'workflow/run.rs', 'if how == How::First || shown.halt != Some(Halt::Open) {',
+     'if shown.halt != Some(Halt::Open) {',
+     'a_result_without_a_grade_is_graded_before_anything_else_starts'),
+    ('cli', 'workflow/run.rs', 'match fs::remove_dir_all(&new) {',
+     'match Err::<(), _>(io::Error::from(io::ErrorKind::NotFound)) {',
+     'what_an_interrupted_start_left_is_replaced'),
+    ('cli', 'workflow/run.rs', 'Err(trial::Error::Busy) => sleep(Duration::from_millis(20)),',
+     'Err(trial::Error::Busy) => return Err(trial::Error::Busy),',
+     'a_short_lock_of_another_command_ends_nothing'),
+    ('cli', 'workflow/run.rs', 'broker::Error::Revoked => Halt::Withdrawn,',
+     'broker::Error::Revoked => Halt::Ended,',
+     'an_approval_that_somebody_took_back_sends_nothing'),
+    ('cli', 'workflow/run.rs', 'self.provider.ready(self.broker).map_err(Halt::Provider)?;',
+     'let _ = self.provider.ready(self.broker);',
+     'a_connection_that_is_not_ready_costs_no_attempt'),
+    ('cli', 'workflow/run.rs', 'const OLD_MS: i64 = 60 * 60 * 1000;',
+     'const OLD_MS: i64 = 60 * 60 * 10000;',
+     'a_launch_waits_for_room_and_a_long_wait_repeats_the_controls'),
+    ('cli', 'workflow/run.rs', 'judge.strictly(true);',
+     '',
+     'a_launch_waits_for_room_and_a_long_wait_repeats_the_controls'),
+    ('cli', 'workflow/run.rs', 'judge.strictly(false);',
+     '',
+     'a_launch_waits_for_room_and_a_long_wait_repeats_the_controls'),
+    ('cli', 'workflow/run.rs', 'if self.failed == TRIES {',
+     'if self.failed > TRIES {',
+     'an_agent_that_never_starts_uses_up_nothing'),
+    ('cli', 'workflow/run.rs', '_ => self.failed = 0,',
+     '_ => (),',
+     'an_agent_that_never_starts_uses_up_nothing'),
+    ('cli', 'workflow/run.rs', 'fn sign_in(&mut self) -> Result<(), Halt> {\n        self.calm()?;',
+     'fn sign_in(&mut self) -> Result<(), Halt> {',
+     'a_connection_that_is_not_ready_costs_no_attempt'),
+    ('cli', 'workflow/run.rs', 'self.calm()?;\n            let free',
+     'let free',
+     'a_result_without_a_grade_is_graded_before_anything_else_starts'),
+    ('cli', 'workflow/run.rs', 'Err(prepare::Error::Tool(name)) => Some(name),',
+     'Err(prepare::Error::Tool(name)) => Some(name).filter(|_| false),',
+     'a_changed_tool_grades_and_launches_nothing'),
+    ('cli', 'workflow/run.rs', '.mode(0o600)',
+     '.mode(0o644)',
+     'a_used_up_allowance_goes_on_only_in_a_new_window'),
+    ('cli', 'workflow/run.rs', '.map(|text| line(text, 200))',
+     '.map(|text| text.clone())',
+     'a_used_up_allowance_goes_on_only_in_a_new_window'),
+    ('cli', 'workflow/run/screen.rs', 'places * (1 + agent.max_retries)',
+     'places',
+     'the_screen_names_everything_that_a_yes_allows'),
+    ('cli', 'workflow/run/screen.rs', 'seen.disks.iter().map',
+     'seen.disks.iter().take(1).map',
+     'the_screen_names_everything_that_a_yes_allows'),
+    ('cli', 'workflow/run/screen.rs', 'seen.labels.iter().map',
+     'seen.labels.iter().take(0).map',
+     'a_new_name_of_this_computer_asks_again'),
+    ('cli', 'workflow/run/screen.rs', '        .chain([("kernel", &seen.kernel)])\n',
+     '',
+     'a_new_name_of_this_computer_asks_again'),
+    ('cli', 'workflow/run/screen.rs', 'seen.domain.iter().map',
+     'seen.domain.iter().take(0).map',
+     'a_new_name_of_this_computer_asks_again'),
+    ('cli', 'workflow/run/answer.rs', '=> detail(&Halt::Tool(name.clone())),',
+     '=> detail(&Halt::Tool(name.clone().filter(|_| false))),',
+     'progress_shows_counts_and_harmless_lines'),
+    ('cli', 'workflow/run/answer.rs', 'Some(permission::line(&text, 600))',
+     'Some(text)',
+     'progress_shows_counts_and_harmless_lines'),
+    ('cli', 'workflow/run/answer.rs', 'Halt::Cancelled => (\n            3,',
+     'Halt::Cancelled => (\n            2,',
+     'a_command_that_may_have_sent_something_never_says_2'),
+    ('cli', 'trial/grading/mod.rs', '*places.entry(place).or_insert(true) &= graded;',
+     '*places.entry(place).or_insert(true) |= graded;',
+     'a_result_without_a_grade_is_graded_before_anything_else_starts'),
+    ('cli', 'workflow/run.rs', 'stamp(id.clone())', 'stamp(fresh().map_err(|_| Stop::Version)?)',
+     'one_yes_grades_each_result_before_the_next_launch'),
+    ('cli', 'report/mod.rs', 'Some("plan-policy-1" | "plan-policy-2")',
+     'Some("plan-policy-1")',
+     'one_yes_grades_each_result_before_the_next_launch'),
     ('cli', 'workflow/suite/check.rs', 'Ok(project.strict())', 'Ok(project)',
      'a_check_starts_only_alone_and_with_enough_room'),
     ('cli', 'workflow/suite/check.rs', '            Refusal::Limit(_) => Stop::Large,\n', '',
@@ -6045,8 +6204,8 @@ CASES += [
     ('cli', 'workflow/suite/check.rs', 'if names.len() > LISTED {',
      'if false {',
      'the_screen_names_the_most_builds_and_everything_that_runs'),
-    ('cli', 'workflow/suite/check.rs', 'room(free).admit(claim).map_err(|_| Stop::Room)?;',
-     'let _ = (claim, Stop::Room);',
+    ('cli', 'workflow/suite/check.rs', 'room(free).admit(claim(pin, tree)).map_err(|_| Stop::Room)?;',
+     'let _ = (claim(pin, tree), Stop::Room);',
      'a_check_starts_only_alone_and_with_enough_room'),
     ('cli', 'workflow/suite/check.rs', 'suite::Error::Busy => Stop::Busy,',
      '',
@@ -6215,13 +6374,14 @@ TEST_USERS = {
     CLI + "admission/tests.rs": (CLI + "admission/", CLI + "trial/"),
     CLI + "admission/worker.rs": (CLI + "trial/",),
     CLI + "broker/tests.rs": (CLI,),
-    CLI + "broker/tests/concurrent.rs": (CLI + "trial/",),
+    CLI + "broker/tests/concurrent.rs": (CLI + "trial/", CLI + "workflow/"),
     CLI + "prepare/tests": (CLI + "trial/", CLI + "verifier/", CLI + "workflow/"),  # And the files in prepare/tests/.
     CLI + "preset/tests.rs": (CLI + "stages/", CLI + "workflow/"),
     CLI + "remote/tests.rs": (CLI + "remote/lab.rs",),
-    CLI + "suite/tests.rs": (CLI + "suite/", CLI + "trial/"),
+    CLI + "suite/tests.rs": (CLI + "suite/", CLI + "trial/", CLI + "workflow/"),
     CLI + "trial/harness/opencode/tests.rs": (CLI + "trial/harness/opencode/",),
-    CLI + "trial/tests": (CLI + "trial/",),  # And the files in trial/tests/.
+    CLI + "trial/tests": (CLI + "trial/", CLI + "workflow/"),  # And the files in trial/tests/.
+    CLI + "workflow/plan/tests.rs": (CLI + "workflow/",),
     CLI + "workflow/prepare/tests.rs": (CLI + "workflow/",),
     CLI + "workflow/suite/check/tests.rs": (CLI + "workflow/",),
     "crates/bench-core/examples/lock_suite.rs": ("scripts/check-suite.py",),
@@ -6411,7 +6571,7 @@ def check_compiled(cases):
             raise RuntimeError(f"Missing tests in {crate} {binary}: {sorted(required - names)}")
 
 
-def run(work, crate, test):
+def run(work, crate, test, limit=REPLAY):
     return subprocess.run(
         command(crate, test), cwd=work,
         # Copies stay small without debug information. A test that fails can
@@ -6420,7 +6580,7 @@ def run(work, crate, test):
              "TMPDIR": str(work / "tmp")},
         # Children of a test inherit stderr and can write into the middle of a
         # line. Libtest reports on stdout, so keep the two apart.
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=limit,
     )
 
 
@@ -6439,7 +6599,10 @@ def prepare(base, assigned=()):
               ("repo", "check-linux-labs.py"), ("repo", "check-scan-memory.py")]
     scripts = {test for *_, test in assigned if test.endswith(".py")} - {test for _, test in always}
     for crate, test in always + [("repo", test) for test in sorted(scripts)]:
-        baseline = run(base, crate, test)
+        try:
+            baseline = run(base, crate, test, UNCHANGED)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"{test or crate} needs over {UNCHANGED} seconds without a mistake") from error
         if baseline.returncode:
             raise RuntimeError(f"{test or crate} fails without a mistake\n{baseline.stdout}\n{baseline.stderr}")
 
@@ -6504,8 +6667,12 @@ def merges(repository, head):
     def read(path):
         return json.loads(subprocess.check_output(["gh", "api", f"repos/{repository}/{path}"], timeout=60))
 
-    query = "branch=main&event=push&status=success&per_page=1"
-    passed = read(f"actions/workflows/ci.yml/runs?{query}")["workflow_runs"][0]["head_sha"]
+    runs = []
+    # A run of a pull request can have a branch of this name too, but not the full list.
+    for event in ("schedule", "workflow_dispatch"):
+        query = f"branch=main&event={event}&status=success&per_page=1"
+        runs += read(f"actions/workflows/ci.yml/runs?{query}")["workflow_runs"]
+    passed = max(runs, key=lambda run: run["created_at"])["head_sha"]
     commits = read(f"compare/{passed}...{head}")["commits"]
     return passed, [commit["commit"]["message"].partition("\n")[0] for commit in commits]
 

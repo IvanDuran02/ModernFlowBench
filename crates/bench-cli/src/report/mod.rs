@@ -225,6 +225,22 @@ fn gate(cells: &[CellRecord], required: bool, sealed: bool) -> (u8, Option<&'sta
     (if incomplete.is_some() { 3 } else { 0 }, incomplete)
 }
 
+/// The code of the evaluation after a run was closed. Its verdicts count the
+/// same way with and without repeats.
+pub(crate) fn finished(store: &Grades<'_>) -> Result<u8> {
+    let view = store.snapshot(None)?;
+    let policy = &view.plan.draft().review()["policy"];
+    let known = matches!(
+        policy["format"].as_str(),
+        Some("plan-policy-1" | "plan-policy-2")
+    );
+    let required = policy["config"]["fail_on_new_regression"].as_bool();
+    match required.filter(|_| known) {
+        Some(required) => Ok(gate(&view.cells, required, view.sealed).0),
+        None => Err(crate::trial::Error::Version),
+    }
+}
+
 fn regression_required(policy: &Value) -> Result<bool> {
     if policy["format"] != "plan-policy-1" {
         return Err(crate::trial::Error::Version);

@@ -1,8 +1,10 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
+  # The full list needs many runners for up to an hour. After a merge only
+  # setup.yml runs. These times are away from the daily Linux labs.
+  schedule:
+    - cron: '17 10,22 * * *'
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -10,16 +12,16 @@ on:
 permissions:
   contents: read
 
-# On main a newer push never stops a running full check. It replaces only a
-# waiting one, which then shows as cancelled, and covers its merges too.
-# A release tag or manual run gets its own group.
+# Only a newer push to the same pull request stops a run. Every scheduled, manual
+# or release run has its own group.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   setup:
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    # Every merge has run it already.
+    if: github.event_name != 'schedule'
     uses: ./.github/workflows/setup.yml
 
   selection:
@@ -99,7 +101,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
       - name: Name the merges that a full run on main covers
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}

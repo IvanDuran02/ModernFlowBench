@@ -375,6 +375,66 @@ fn controls_include_each_edit_of_rejected_cases() {
     );
 }
 
+/// Parcel with a chosen name and document, which counts what it is asked.
+struct Named(char, Option<Value>, usize);
+
+impl Driver for Named {
+    fn identity(&self) -> String {
+        self.0.to_string().repeat(64)
+    }
+    fn verifier(&self) -> Option<Value> {
+        self.1.clone()
+    }
+    fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+        self.2 += 1;
+        Parcel.observe(tree, queries, seed)
+    }
+}
+
+#[test]
+fn a_kept_recheck_serves_only_the_same_driver_and_run() {
+    let plan = locked();
+    let run = Run::new(&plan, setup()).unwrap();
+    let trial = run
+        .record(&plan, report(&plan), Some(&left(&plan, "reference")))
+        .unwrap();
+    let mut driver = Named('b', None, 0);
+    let grade = |grader: &mut Grader<'_>| grader.grade(&trial).unwrap().unwrap();
+    let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+    let (first, recheck) = (grade(&mut grader), grader.recheck_digest().to_owned());
+    let controls = grader.release();
+
+    driver.2 = 0;
+    let mut grader = Grader::resume(&plan, &run, controls, &mut driver).unwrap();
+    assert_eq!(grader.recheck_digest(), recheck);
+    assert_eq!(grade(&mut grader).digest(), first.digest());
+    let controls = grader.release();
+    // Two observations of the edit, and no control again.
+    assert_eq!(driver.2, 2);
+
+    let check = || {
+        let mut driver = Named('b', None, 0);
+        let grader = Grader::check(&plan, &run, stamp(), &mut driver);
+        grader.unwrap().release()
+    };
+    let mut other = setup();
+    other.stamp.created_ms += 1;
+    let other = Run::new(&plan, other).unwrap();
+    let refused = Grader::resume(&plan, &other, controls, &mut driver).err();
+    assert_eq!(refused, Some(Refusal::Mismatch));
+    for mut changed in [Named('d', None, 0), Named('b', Some(json!({})), 0)] {
+        let refused = Grader::resume(&plan, &run, check(), &mut changed).err();
+        assert_eq!(refused, Some(Refusal::Driver));
+        assert_eq!(changed.2, 0);
+    }
+    let mut request = request();
+    request.seed += 1;
+    let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
+    let digest = draft.digest().to_owned();
+    let foreign = draft.lock(&digest).unwrap();
+    assert!(Grader::resume(&foreign, &run, check(), &mut driver).is_err());
+}
+
 #[test]
 fn an_empty_run_cannot_close_another_plan() {
     let run = Run::new(&locked(), setup()).unwrap();
@@ -1200,12 +1260,12 @@ mod project {
             assert_eq!(grade.changed_manifests().len(), usize::from(manifest));
             reopened(&plan, &run, &trial, &grade);
             assert!(matches!(other.grade(&trial), Err(Refusal::Driver)));
-            let approved = other.verifier.take();
+            let approved = other.controls.verifier.take();
             assert!(matches!(
                 other.regrade(&trial, &grade),
                 Err(Refusal::Driver)
             ));
-            other.verifier = approved;
+            other.controls.verifier = approved;
             let again = other.regrade(&trial, &grade).unwrap();
             assert_ne!(again.digest(), grade.digest());
             let saved = Grade::reopen(&plan, &run, &trial, again.digest(), |id| {

@@ -4,12 +4,13 @@ use super::{
     *,
 };
 
-const LITE: &str = "Model-1.5-lite";
+pub(super) const LITE: &str = "Model-1.5-lite";
 
 fn over() -> Option<Halt> {
     Some(Halt::Model {
         asked: "example/Model-1.5".into(),
         named: [LITE.to_owned()].into(),
+        paid: false,
     })
 }
 

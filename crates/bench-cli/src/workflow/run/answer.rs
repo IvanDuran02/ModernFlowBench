@@ -136,6 +136,26 @@ pub fn halted(halt: &Halt) -> Answer {
             PROVIDER,
             "The sign-in does not belong to the provider, the account and the address of this plan. Nothing was sent with it.",
         ),
+        Halt::Model { paid: true, .. } => (
+            3,
+            PROVIDER,
+            "The answers came from another model than the one this plan asks for, and a call was paid by something other than the subscription. Nothing more is sent for this account, also not for a new plan. Look at the billing page of the provider. Everything that has ended is graded and kept.",
+        ),
+        Halt::Paid => (
+            3,
+            PROVIDER,
+            "A call was paid by something other than the subscription. Nothing more is sent for this account, also not for a new plan. Look at the billing page of the provider. Everything that has ended is graded and kept.",
+        ),
+        Halt::Lost => (
+            3,
+            PROVIDER,
+            "The last run of the agent ended because an answer of the provider did not arrive. That can be the connection, the provider or a slow model. Its place counts as used. bench resume goes on with the next one. If that stops right away as well, try again later.",
+        ),
+        Halt::Stuck(_) => (
+            3,
+            PROVIDER,
+            "So this connection sends nothing more. A new command does not know the reason: bench resume takes the next place and will most likely stop there again. Go on only once the reason is gone.",
+        ),
         Halt::Model { .. } => (
             3,
             PROVIDER,
@@ -225,8 +245,8 @@ pub fn answer(shown: &Shown) -> Answer {
 #[must_use]
 pub fn detail(halt: &Halt) -> Option<String> {
     let text = match halt {
-        Halt::Provider(text) => text.clone(),
-        Halt::Model { asked, named } => {
+        Halt::Provider(text) | Halt::Stuck(text) => text.clone(),
+        Halt::Model { asked, named, .. } => {
             let named: Vec<_> = named.iter().map(String::as_str).collect();
             format!(
                 "Asked for: {asked}. Named in the answers: {}.",
@@ -278,6 +298,7 @@ pub fn event(event: &Event, now_ms: i64) -> String {
             let seconds = ((until - now_ms).max(0) as u64).div_ceil(1000);
             format!("The provider asks to wait {} …", time(seconds))
         }
+        Event::Paid => "A call was paid by something other than the subscription. Look at the billing page of the provider.".into(),
     }
 }
 
@@ -295,7 +316,11 @@ mod tests {
             Halt::Model {
                 asked: "a".into(),
                 named: ["b".into()].into(),
+                paid: false,
             },
+            Halt::Paid,
+            Halt::Lost,
+            Halt::Stuck("text".into()),
             Halt::Withdrawn,
             Halt::Ended,
             Halt::Account,
@@ -360,10 +385,21 @@ mod tests {
         let other = Halt::Model {
             asked: "vendor/Model-5".into(),
             named: ["Model-4".into(), "Model-5-lite".into()].into(),
+            paid: true,
         };
         assert_eq!(
             detail(&other).unwrap(),
             "Asked for: vendor/Model-5. Named in the answers: Model-4, Model-5-lite."
         );
+        // Whoever pays for it has to hear it in each case.
+        let paid = "paid by something other than the subscription";
+        assert!(text(Event::Paid).contains(paid));
+        for halt in [other, Halt::Paid] {
+            let said = halted(&halt).2;
+            assert!(said.contains(paid) && said.contains("not for a new plan"));
+        }
+        let stuck = Halt::Stuck("The last call:\nno bill.".into());
+        assert_eq!(detail(&stuck).unwrap(), "The last call: no bill.");
+        assert!(halted(&stuck).2.contains("most likely stop there again"));
     }
 }

@@ -55,6 +55,23 @@ pub(super) fn require_open(dir: &Path, run: &Run) -> Result<()> {
     Ok(())
 }
 
+/// What the answers so far say against any other launch for a plan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Barred {
+    /// Names that cannot mean the model of the plan.
+    pub models: BTreeSet<String>,
+    /// A call was paid by something other than the subscription.
+    pub paid: bool,
+}
+
+impl Barred {
+    pub(crate) fn add(&mut self, trial: &Trial, plan: &Locked) {
+        let models = trial.other_models(plan).into_iter();
+        self.models.extend(models.map(str::to_owned));
+        self.paid |= trial.paid_outside();
+    }
+}
+
 /// The private grade journal of a single run.
 /// How far a run has come. It has counts only, never a verdict.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -256,14 +273,12 @@ impl<'p> Grades<'p> {
         })
     }
 
-    /// Names in the answers so far that cannot mean the model of the plan.
-    pub fn other_models(&self) -> Result<BTreeSet<String>> {
-        let mut names = BTreeSet::new();
+    pub fn barred(&self) -> Result<Barred> {
+        let mut barred = Barred::default();
         for receipt in self.receipts()? {
-            let trial = self.trial(&receipt)?;
-            names.extend(trial.other_models(self.plan).into_iter().map(str::to_owned));
+            barred.add(&self.trial(&receipt)?, self.plan);
         }
-        Ok(names)
+        Ok(barred)
     }
 
     // A valid grade alone cannot justify selecting it after a conclusive

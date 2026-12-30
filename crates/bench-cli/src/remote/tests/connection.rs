@@ -203,14 +203,13 @@ fn remote_connection_starts_nothing_after_a_stop() {
     };
     let call = Call::alone(Id::of(b"call"), Id::of(b"attempt"), &left);
     let input = "{\"messages\":[]}";
+    assert_eq!(connection.stopped(), None);
     let first = connection.send(input, &call);
     assert!(matches!(first, Outcome::Uncertain { .. }));
     assert!(matches!(connection.send(input, &call), Outcome::Unsent));
     let why = "reply did not say clearly who paid (usage.opencode.billing_source)";
-    assert_eq!(
-        connection.ready(&broker).unwrap_err(),
-        format!("The last call to OpenCode Go: {why}.")
-    );
+    let text = connection.stopped().unwrap();
+    assert_eq!(text, format!("The last call to OpenCode Go: {why}."));
     assert_eq!(go.sent(), ["usage", "chat"]);
 }
 

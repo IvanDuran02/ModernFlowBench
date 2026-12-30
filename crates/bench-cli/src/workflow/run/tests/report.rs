@@ -4,7 +4,7 @@ use crate::report::Report;
 
 /// Two calls for each task, so that a limit can end an attempt that has
 /// already used tokens.
-fn twice(worker: &mut Worker<'_>, _: &str) {
+pub(super) fn twice(worker: &mut Worker<'_>, _: &str) {
     if worker.ask(1, &body()).is_none() {
         return;
     }
@@ -100,7 +100,7 @@ fn a_report_counts_both_attempts_and_names_both_models() {
     let mut visit = Visit::alone();
     visit.model.window = 2;
     // The same request is sent again.
-    visit.model.breaks = Some(4);
+    visit.model.breaks = vec![4];
     visit.model.reply = Box::new(|n| match n {
         // Neither a name nor a number.
         5 => accepted(n),

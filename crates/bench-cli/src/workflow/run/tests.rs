@@ -1,3 +1,4 @@
+mod lost;
 mod other;
 mod report;
 
@@ -25,6 +26,7 @@ mod go;
 
 const MUCH: u64 = 1 << 40;
 const LITTLE: u64 = 1 << 30;
+const UNKNOWN: &str = "The last call: answered in an unknown form.";
 const SOLVED: &str = "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    (n - n / 10) * 7\n}\n";
 
 type Opened = Box<dyn FnMut(usize)>;
@@ -77,8 +79,10 @@ struct Visit {
 
 struct Model {
     reply: Box<dyn FnMut(usize) -> (Simulated, String)>,
-    /// The reply to the call with this number breaks off.
-    breaks: Option<usize>,
+    /// The replies to the calls with these numbers break off.
+    breaks: Vec<usize>,
+    /// After this many calls the connection sends nothing more.
+    stuck: Option<usize>,
     calls: usize,
     connected: usize,
     /// How often another launch is fine, and what happens right before one.
@@ -93,7 +97,7 @@ struct Model {
 
 impl broker::Provider for Model {
     fn send(&mut self, input: &str, call: &Call<'_>) -> Outcome {
-        if self.breaks == Some(self.calls + 1) {
+        if self.breaks.contains(&(self.calls + 1)) {
             self.calls += 1;
             return Outcome::Broken {
                 retry_at_boot_ms: None,
@@ -140,6 +144,10 @@ impl Provider for Model {
         (self.session)(&mut session);
         broker.sign_in(session).map_err(|e| format!("{e:?}"))
     }
+    fn stopped(&self) -> Option<String> {
+        let stuck = self.stuck.filter(|count| self.calls >= *count);
+        stuck.map(|_| UNKNOWN.into())
+    }
     fn ready(&mut self, broker: &Broker) -> Result<(), String> {
         (self.before)(self.calls, broker);
         let left = self.ready.checked_sub(1);
@@ -178,7 +186,8 @@ impl Visit {
             answer: None,
             model: Model {
                 reply: Box::new(accepted),
-                breaks: None,
+                breaks: vec![],
+                stuck: None,
                 calls: 0,
                 connected: 0,
                 ready: usize::MAX,
@@ -214,6 +223,7 @@ impl Visit {
             Event::Graded(n) => format!("graded {n}"),
             Event::Room(pool) => format!("{pool:?}"),
             Event::Pause(_) => "pause".into(),
+            Event::Paid => "paid".into(),
         };
         self.log.iter().map(line).collect()
     }
@@ -708,15 +718,16 @@ fn a_frozen_account_is_no_question_of_the_sign_in() {
         )
     });
     let shown = bench.go(How::First, &mut visit).unwrap();
-    assert!(text(&shown).contains("contradict the approval"));
-    assert_eq!(visit.model.calls, 2);
+    assert_eq!((shown.halt, visit.model.calls), (Some(Halt::Lost), 2));
 
     // Not even a new window helps.
     let mut visit = Visit::alone();
     visit.model.window = 2;
     let shown = bench.go(How::Again, &mut visit).unwrap();
-    assert!(text(&shown).contains("Nothing more is sent on this account."));
-    assert_eq!(visit.model.calls, 0);
+    let text = text(&shown);
+    assert!(text.contains("contradict the approval"), "{text}");
+    assert!(text.contains("Nothing more is sent on this account."));
+    assert_eq!((places(shown.progress), visit.model.calls), ((2, 2), 0));
 }
 
 #[test]

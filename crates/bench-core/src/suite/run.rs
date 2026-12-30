@@ -928,6 +928,34 @@ impl Trial {
             .map(String::as_str)
             .collect()
     }
+
+    /// A call was paid by something other than the subscription. Nothing more
+    /// can be sent for this account.
+    #[must_use]
+    pub fn paid_outside(&self) -> bool {
+        let disputed = Measure::unknown(Missing::Disputed);
+        let mut calls = self.provider().into_iter().flat_map(|p| &p.calls);
+        calls.any(|call| call.quota_units == disputed)
+    }
+
+    /// This attempt has no result because an answer of the provider did not
+    /// arrive, whatever the reason was. A limit is not among them, because the
+    /// provider has said so, and neither is a model that was provably too slow.
+    #[must_use]
+    pub fn cut_off(&self) -> bool {
+        let Some(provider) = self.provider() else {
+            return false;
+        };
+        let last = provider.calls.last().map(|call| call.outcome);
+        match self.report.end {
+            End::Unsettled => true,
+            // There was no connection for too long.
+            End::Interrupted => {
+                provider.provider_limit.is_none() && last == Some(CallOutcome::Unsent)
+            }
+            _ => false,
+        }
+    }
     #[must_use]
     pub fn report(&self) -> &Report {
         &self.report

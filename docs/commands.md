@@ -1,5 +1,56 @@
 # Passing a project between commands
 
+## Report a saved run
+
+Use the exact run ID from a registered project run. The following ID is
+illustrative. The first command shows the primary comparison. The second
+requires a plan with a `bare` arm.
+
+```sh
+bench report --run run_dddddddddddddddddddddddddddddddd
+bench --ci --format json report --run run_dddddddddddddddddddddddddddddddd --treatment bare
+```
+
+Both commands read stored, scripted runs. No command yet creates one.
+Run the [offline check](../scripts/check-report-command.py) after setup
+to exercise the examples in temporary storage. Demo IDs, older unregistered
+journals and subscription reports are unsupported. The original demo and
+preflight commands still use their version 1.0 results. No migration runs.
+
+The text starts with correct changes and missing places. Open runs show
+which places are still available. Each successful export creates a fresh
+`report_<id>` directory under `$XDG_STATE_HOME/modernflowbench` or
+`$HOME/.local/state/modernflowbench`. Keep its [three files](report.md)
+private. Repeating the command leaves earlier exports alone. Custom
+destinations and named regrades are unavailable in this version.
+
+The reader resolves `runs/run_<p>` and `plan_<p>` with the same 32 lowercase
+hex digits. It checks the plan, run and grade journal together. It does not
+install a grade journal, seal a run, launch a worker or contact a provider.
+SQLite may roll back an interrupted transaction. A busy run can be retried.
+Use a build with execution enabled to resume grading an interrupted run.
+
+### Report result 2.0
+
+JSON mode writes one newline-terminated [command result](../crates/bench-cli/src/commands/report-result.schema.json).
+The [example](../crates/bench-cli/src/commands/report-result.example.json)
+shows a successful export of a run that failed its regression gate.
+The [1.0 contract](../plan/m0/04-cli.md) still defines global flags.
+Keep the result private. It includes local IDs and filenames. It contains
+no project paths or worker output and sends nothing to a provider.
+
+| Field | Meaning |
+| --- | --- |
+| `kind`, `schema_version`, `command` | Exactly `cli_result`, `2.0`, `report`. |
+| `exit_code`, `reason` | Exported (0), bad input, unsupported operation or busy (2), unfinished work (3), or damaged storage or failed export (4). Use the reason for automation. |
+| `message` | A short explanation for the reader. |
+| `refs` | The run ID for unfinished work or an export, plus the report ID once a file has been published. |
+| `files` | Completed files in order. A partial export can list fewer than three. |
+| `next` | `inspect_report` on success, `resume` for unfinished work, otherwise empty. |
+| `evaluation_exit_code` | Only on successful export. The original evaluation succeeded (0), failed its regression gate (1), or is incomplete (3). A gate failure still gives export status 0. |
+
+## Stage storage
+
 The stage store is a library. The existing `discover` command and its 1.0
 inventory stay unchanged. Older inventories have no saved path. Looking one
 up returns `Unknown`, even when another inventory is available. Discover the

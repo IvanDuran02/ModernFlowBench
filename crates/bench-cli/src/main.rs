@@ -1,5 +1,6 @@
 //! Linux/WSL entry point. The private worker mode has no CLI, filesystem
 //! inputs, inherited environment, provider adapter or command interpreter.
+mod commands;
 mod preflight;
 use modernflowbench::{output, render};
 
@@ -17,18 +18,21 @@ use std::{
 };
 
 const WORKER: &str = "modernflowbench-inventory-worker";
-const HELP: &str = "ModernFlowBench — offline demo and repository preflight
+const HELP: &str = "ModernFlowBench — offline demo, repository preflight and private reports
 
 Usage: bench [--ci] [--format text|json] demo --fixture inventory-v1 [--out DIR]
 
        bench [--ci] [--format text|json] doctor --repo DIR
        bench [--ci] [--format text|json] discover --repo DIR [--revision REF | --working-tree]
+       bench [--ci] [--format text|json] report --run RUN_ID [--treatment ARM]
 
   Git defaults to HEAD. Plain folders require --working-tree (includes ignored files).
   --revision     HEAD, full SHA-1, refs/heads/NAME or refs/tags/NAME
   --ci           Run without prompts (the demo is always noninteractive)
   --format       Print a human summary or one JSON result (default text)
   --out DIR      Create a private directory under an existing trusted parent
+  --run RUN_ID   Read the grades of a saved project run and export a new private report
+  --treatment    Compare a planned arm with ordinary (defaults to the primary arm)
   --help         Show usage
   --version      Show the CLI version
 
@@ -69,6 +73,7 @@ enum Action {
     Version,
     Demo(Option<PathBuf>),
     Preflight(preflight::Request),
+    Report(commands::Selection),
 }
 
 fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Action, &'static str> {
@@ -123,6 +128,9 @@ fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Actio
     if matches!(first.as_str(), "doctor" | "discover") {
         return preflight::parse(first == "doctor", args, ci || format == Some("json"))
             .map(Action::Preflight);
+    }
+    if first == "report" {
+        return commands::parse(args).map(Action::Report);
     }
     if first != "demo" {
         return Err("unsupported");
@@ -259,6 +267,17 @@ fn main() -> ExitCode {
                 )
             }
         },
+        Ok(Action::Report(request)) => match commands::report(&request, &mut result, machine) {
+            Ok(text) => {
+                summary = Some(text);
+                (
+                    0,
+                    "ok",
+                    "Private report saved. The original evaluation is unchanged.",
+                )
+            }
+            Err(problem) => problem,
+        },
         Ok(Action::Demo(out)) => {
             let mut random = [0; 16];
             match File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)) {
@@ -309,6 +328,9 @@ fn main() -> ExitCode {
         }
     };
     if machine {
+        if command == "report" {
+            result["schema_version"] = json!("2.0");
+        }
         result["command"] = json!(command);
         result["exit_code"] = json!(code);
         result["reason"] = json!(reason);

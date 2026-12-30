@@ -688,3 +688,82 @@ fn older_journals_keep_pause_warnings_on_both_summaries() {
         }
     }
 }
+
+// Build only offline examples for the end-to-end command check. A run
+// created by the CLI shares its plan namespace.
+#[test]
+fn offline_command_examples() {
+    let scratch = Scratch::new();
+    let state = std::env::var_os("MFB_TEST_REPORT_STATE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or(scratch.0.clone());
+    let mut settings = request();
+    settings.stamp.namespace = setup().stamp.namespace;
+    settings.config.fail_on_new_regression = true;
+    settings.config.timeout_seconds = 2;
+    let draft = Fixture::load().propose(settings, &mut Parcel).unwrap();
+    let id = draft.digest().to_owned();
+    let plan = draft.lock(&id).unwrap();
+    let frozen = Fixture::load().suite(&mut Parcel).unwrap();
+    crate::stages::save_suite(&state, &frozen).unwrap();
+    let plan_id = crate::stages::save_plan(&state, &plan).unwrap();
+    let runs = state.join("runs");
+    let dir = runs.join(plan_id.replacen("plan_", "run_", 1));
+    for folder in [&runs, &dir] {
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+            .create(folder)
+            .unwrap();
+    }
+    record(&dir, &plan, plan.schedule().len(), Example::Original);
+    let store = Grades::open_existing(&dir, &plan).unwrap().unwrap();
+    let open = Report::read(&store, None, None).unwrap();
+    open.export(&state.join("open")).unwrap();
+    let partial = state.join("partial");
+    let mut published = Vec::new();
+    let result = open.export_with(&partial, |file| {
+        assert!(partial.join(file).is_file());
+        published.push(file);
+        if file == "report.json" {
+            fs::create_dir(partial.join(".report.html.tmp")).unwrap();
+        }
+    });
+    assert!(result.is_err());
+    assert_eq!(published, ["report.json"]);
+    assert!(partial.join("report.json").is_file());
+    assert!(!partial.join("report.html").exists());
+    fs::copy(dir.join("grades.sqlite3"), state.join("open.sqlite3")).unwrap();
+    store.close(None).unwrap();
+    for (name, arm) in [("closed", None), ("secondary", Some("bare"))] {
+        Report::read(&store, None, arm)
+            .unwrap()
+            .export(&state.join(name))
+            .unwrap();
+    }
+    drop(store);
+    // An installed journal without grades for the same run.
+    let empty = Scratch::new();
+    record(&empty.0, &plan, 0, Example::Original);
+    fs::copy(empty.0.join("grades.sqlite3"), state.join("empty.sqlite3")).unwrap();
+    fs::copy(empty.0.join("run.sqlite3"), state.join("unstarted.sqlite3")).unwrap();
+
+    // A valid run and corresponding plan, but with different namespaces.
+    let other = Fixture::load().propose(request(), &mut Parcel).unwrap();
+    let digest = other.digest().to_owned();
+    let plan = other.lock(&digest).unwrap();
+    let id = crate::stages::save_plan(&state, &plan).unwrap();
+    let wrong = runs.join(id.replacen("plan_", "run_", 1));
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+        .create(&wrong)
+        .unwrap();
+    record(&wrong, &plan, 0, Example::Original);
+
+    let mut settings = modernflowbench_core::suite::fixture::subscription_request();
+    settings.stamp.namespace = "e".repeat(32).try_into().unwrap();
+    let draft = Fixture::load().propose(settings, &mut Parcel).unwrap();
+    let digest = draft.digest().to_owned();
+    let plan = draft.lock(&digest).unwrap();
+    let id = crate::stages::save_plan(&state, &plan).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+        .create(runs.join(id.replacen("plan_", "run_", 1)))
+        .unwrap();
+}

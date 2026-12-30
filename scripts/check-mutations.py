@@ -3076,6 +3076,52 @@ CASES = [
 ]
 
 
+# M3.5. Offline export resolves one registered run and never installs grades.
+CASES += [
+    ("cli", "commands/mod.rs", 'value.strip_prefix("run_").ok_or("usage")?', 'value.strip_prefix("run_").unwrap_or(value)',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'if namespace.is_none() =>', '=>',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'if treatment.is_none() =>', '=>',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'Id::try_from(value.clone()).map_err(|_| "usage")?;', '',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", '"--out" | "--report" => return Err("unsupported")', '"--out" | "--report" => continue',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'stages::Error::Busy => BUSY', 'stages::Error::Busy => DAMAGED',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'stages::Error::Unknown => UNKNOWN', 'stages::Error::Unknown => DAMAGED',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'if let Err(e) = dir.symlink_metadata()', 'if let Err(e) = state.symlink_metadata()',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'if plan.subscription().is_some()', 'if false',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'Grades::open_existing(&dir, &plan)', 'Grades::open(&dir, &plan).map(Some)',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'trial::Error::Busy => BUSY', 'trial::Error::Busy => UNKNOWN',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'trial::Error::Version => VERSION', 'trial::Error::Version => DAMAGED',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", '=> INCOMPLETE,', '=> DAMAGED,',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", '            RECOVER\n', '            INCOMPLETE\n',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'selection.treatment.as_deref()', 'None',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'if report.run_id() != run', 'if false',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'json!(report.evaluation_exit_code())', 'json!(0)',
+     "check-report-command.py"),
+    ("cli", "commands/mod.rs", 'result["files"].as_array_mut().unwrap().push(json!(file));', '',
+     "check-report-command.py"),
+    ("cli", "main.rs", 'result["schema_version"] = json!("2.0")', 'result["schema_version"] = json!("1.0")',
+     "check-report-command.py"),
+    ("cli", "report/render.rs", 'output::export(&dir, "report.html", &self.html())?;\n        written("report.html");',
+     'written("report.html");\n        output::export(&dir, "report.html", &self.html())?;', "offline_command_examples"),
+    ("cli", "commands/report-result.schema.json", '"else": {"properties": {"refs": {"not": {"required": ["report_id"]}}}}',
+     '"else": {}', "check-report-command.py"),
+]
+
 # M3.5. A private report must preserve the full schedule and mark pauses.
 CASES += [
     ("cli", "report/mod.rs", 'if required && outcome["regression"] == "major"', 'if sealed && required && outcome["regression"] == "major"',

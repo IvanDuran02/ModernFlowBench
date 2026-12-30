@@ -19,7 +19,7 @@ With more than one round, first average each task over its usable pairs. A task 
 
 ## Read or export
 
-This step is a library. Commands for project runs come later. Open the two journals together with [Grades::open](grading.md#grade-a-run). Recover any pending launch and finish grading before reporting. The reader cannot recover a worker, run checks or ask a provider anything.
+Use the [offline report command](commands.md#report-a-saved-run) for a registered run. In Rust, open the two journals together with [Grades::open_existing](grading.md#grade-a-run). Recover any pending launch and finish grading before reporting. The reader cannot recover a worker, run checks or ask a provider anything.
 
 - Call `report::Report::read(&grades, None, None)` for the primary comparison. Use a sealed verifier digest in the first optional argument for an exploratory regrade. Use a different planned treatment name in the second for a secondary comparison against ordinary.
 - `Grades::snapshot` checks every stored cell on a sealed run. An open run gives a provisional schedule and remains open. An unfinished attempt gives `attempt still running or needs recovery`. A finished launch without a grade gives `not graded yet`. Restore a missing journal from a trusted complete backup. A refused launch uses no place.

@@ -31,8 +31,8 @@
     "model": {
       "description": "The provider's own spelling. It is sent as it is.",
       "type": "string",
-      "maxLength": 128,
-      "pattern": "^[A-Za-z][!-~]*$"
+      "maxLength": 64,
+      "pattern": "^[A-Za-z][A-Za-z0-9._/:-]*$"
     },
     "effort": {
       "description": "null if the model has no such setting. Then nothing is sent.",

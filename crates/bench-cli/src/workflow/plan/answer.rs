@@ -255,7 +255,7 @@ fn field(name: &str) -> &'static str {
     match name {
         "program" => "The absolute path of the installed OpenCode program.",
         "model" => {
-            "The name that the provider uses for the model. It starts with a letter, has at most 64 characters, no spaces and no marker of a case."
+            "The name that the provider uses for the model. It starts with a letter and has at most 64 letters, digits or . _ - / : characters. It cannot contain the marker of a case."
         }
         "output_tokens" => "At least 1. Use what the provider allows for this model.",
         "provider" | "account" => {

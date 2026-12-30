@@ -127,6 +127,7 @@ for part, name in [(agent, name) for name in agent] + [(agent[part], name) for p
     part[name] = kept
 for field, value in [
     ("format", "agent-preset-2"), ("harness", "codex"), ("program", "opencode"), ("model", "two words"), ("model", ".5"),
+    ("model", "name#high"),
     ("effort", ""), ("output_tokens", 0), ("calls_per_attempt", 10_001), ("max_retries", 2), ("api_key", "secret"),
     *[("subscription", dict(agent["subscription"], destination=place)) for place in [
         "http://example.com", "https://", "https:///v1", "https://key@example.com", "https://example.com/?key=1"]],

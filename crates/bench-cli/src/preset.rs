@@ -75,12 +75,15 @@ pub struct Fault {
 }
 
 /// Our short name for a model. The plan has no room for a dot or a capital.
+/// OpenCode sends no request for a name with any other character.
 fn label(model: &str) -> Option<Id> {
     let plain = |c: char| match c.to_ascii_lowercase() {
-        c @ ('a'..='z' | '0'..='9' | '_' | '-') => c,
-        _ => '-',
+        c @ ('a'..='z' | '0'..='9' | '_' | '-') => Some(c),
+        '.' | '/' | ':' => Some('-'),
+        _ => None,
     };
-    model.chars().map(plain).collect::<String>().try_into().ok()
+    let name: Option<String> = model.chars().map(plain).collect();
+    name?.try_into().ok()
 }
 
 /// A name for people, in one line.
@@ -144,15 +147,12 @@ impl Preset {
         let useful = sizes.iter().all(|mib| (1..=MOST_MIB).contains(*mib))
             && (1..=6400).contains(cpu_percent)
             && (1..=65_536).contains(processes);
-        let model = (1..=128).contains(&self.model.len())
-            && self.model.bytes().all(|b| b.is_ascii_graphic())
-            && label(&self.model).is_some();
         let program = Path::new(&self.program).is_absolute() && !self.program.contains('\0');
         let account = &self.subscription;
         [
             ("format", self.format == FORMAT),
             ("program", program),
-            ("model", model),
+            ("model", label(&self.model).is_some()),
             ("output_tokens", self.output_tokens > 0),
             ("provider", named(&account.provider)),
             ("account", named(&account.account)),

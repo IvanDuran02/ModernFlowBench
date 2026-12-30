@@ -433,7 +433,7 @@ This file has no place for a key and allows no request. This version supports
 | --- | --- |
 | `format`, `harness` | Exactly `agent-preset-1` and `opencode`. |
 | `program` | Absolute path of the installed program. The plan fixes its content. |
-| `model` | The provider's own name for the model, up to 64 characters without spaces. |
+| `model` | The provider's own name for the model. Starts with a letter, at most 64 letters, digits, `.`, `_`, `-`, `/` or `:`. |
 | `effort` | A setting of the model such as `high`. |
 | `output_tokens` | The most tokens of one answer. Use what the provider allows for this model. |
 | `subscription.provider`, `subscription.account` | Names for you to recognize, 1 to 64 characters. |

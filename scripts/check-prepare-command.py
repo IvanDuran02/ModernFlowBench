@@ -387,6 +387,7 @@ fn main() {
         setup.write_text(json.dumps(dict(format="profile-components-1", components=parts)))
         agent.write_text(json.dumps(preset))
         installed = suite(plan, 2)["reason"] != "missing_dependency"
+        last = "a frozen suite from its cases"
         locked = lambda: sorted(path.name for path in home.glob("stage_*") if "plan" in path.name or "launch" in path.name)
         if installed:
             suite(plan, 2, "approval_required")
@@ -404,6 +405,7 @@ fn main() {
                          b"Nothing was sent, and no agent has started."]:
                 assert text in screen, screen
             name = out.split()[1].decode()
+            last = "a locked plan for its frozen suite"
             assert name.startswith("plan_") and locked() == [f"stage_{name.replace('plan', 'launch')}.json", f"stage_{name}.json"], out
         else:
             print("No plan was locked, because the tested version of OpenCode is not installed.")
@@ -428,7 +430,7 @@ fn main() {
         assert log.returncode == 3 and b"unverified\n" in log.stderr and b"_cap" not in log.stderr + log.stdout, log
         saved = [path.name for path in sorted(home.iterdir()) if path not in before]
         assert all(name.startswith("grant_") for name in saved), f"only the yes is new: {saved}"
-        print("Two offline builds each of an API and a Rust library, and a frozen suite from its cases.")
+        print(f"Two offline builds each of an API and a Rust library, and {last}.")
 print("The prepare command asks once, stores nothing without a yes and keeps paths private.")
 if not asks:
     print("Only the refusals ran, because Bubblewrap is not installed.")

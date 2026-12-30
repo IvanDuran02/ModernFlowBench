@@ -205,7 +205,7 @@ def check_selection(root):
     base = commit(head)
     all_rows = list(range(len(rows)))
     expect(all_rows, "merge base or selection unavailable")
-    change("README.md", "docs", [])
+    change("README.md", "docs", [], "0 sample; 4 left to the full list on main, including 0 for")
     change("setup", "sample!", [2])
     for event in ("push", "workflow_dispatch"):
         assert runner["selection"](event, False, root, rows)[0] == all_rows, "main, tags and manual need all"
@@ -219,16 +219,16 @@ def check_selection(root):
                    "requirements-dev.txt", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml",
                    ".github/workflows/labs.yml", ".github/actions/build/action.yml", "plan/m0/answer.json",
                    "fixtures/shared.txt", "tests/check.sh"):
-        change(shared, "global", all_rows, "0 nearby, 4 sample")
+        change(shared, "global", all_rows, "4 sample; 0 left to the full list")
     for shared in ("test_support.rs", "suite/fixture.rs"):
-        change(source + shared, "global", all_rows, "3 nearby, 1 sample")
+        change(source + shared, "global", all_rows, "4 sample; 0 left to the full list")
     # Only a change to the check itself needs the full list.
     for check in (".github/workflows/ci.yml", "scripts/check-mutation-shards.py"):
         change(check, "changed", all_rows, "check of the mutation runner changed")
     code = "mutation runner changed"
     change(path, program(rows) + "def replay(): pass\n", all_rows, code)
     change(path, program(rows).replace("CASES += GRADING", "CASES += []"), all_rows, code)
-    change(path, program(rows).replace("('user',)", "('user', 'src/' + 'other')"), all_rows, "0 nearby, 4 sample")
+    change(path, program(rows).replace("('user',)", "('user', 'src/' + 'other')"), all_rows, "4 sample")
     change(path, program(rows).replace("('user',)", "tuple('user')"), all_rows, code)
     (root / "fixtures/shared.txt").rename(root / "moved.txt")
     commit(base, head)
@@ -320,7 +320,7 @@ def check_selection(root):
 
 
 def check_related(root):
-    """Pick exactly the entries that depend on a file which none of them names."""
+    """Find exactly the entries that depend on a file which none of them names, and replay only a sample."""
     cli, core = "crates/bench-cli/src/", "crates/bench-core/src/"
     entries = []
     for crate, source, test, name in [
@@ -347,36 +347,51 @@ def check_related(root):
 
     plans = [5, 6, 7, 8, 9, 10, 11]
     sample = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10]  # Three of the five entries that plan.rs tests.
-    for path, want in [
-        (cli + "broker/tests.rs", [0, 1, 2, 3]),
-        (cli + "broker/tests/concurrent.rs", [0, 1, 2]),
-        (cli + "broker/tests/adapters.rs", [0, 1]),  # Tests in the same module.
-        (cli + "broker/tests/wire/tests.rs", [0, 1]),
-        (cli + "trial/tests.rs", [2]),
-        (cli + "trial/tests/limits.rs", [2]),
-        (cli + "admission/tests.rs", [2]),
-        (cli + "admission/worker.rs", [2]),
-        (cli + "suite/tests.rs", [2]),
-        (cli + "trial/lab.py", [2]),
-        (cli + "trial/pilot/data/worker.py", [2]),  # The closest folder above.
-        (core + "suite/activity/rules.json", [4]),
-        (core + "suite/activity/examples.json", [3, 4]),  # The report includes it.
-        (core + "suite/activity/examples.bin", [3, 4]),
-        (core + "suite/schema.json", plans),
-        (core + "suite/fixture.rs", list(range(12))),  # Its folder and the sample.
-        ("crates/bench-core/tests/data/rules.json", [7]),
-        ("crates/bench-core/examples/lock_suite.rs", [6]),
+    files = runner["test_files"](root, entries)
+    for path, connected, want in [
+        (cli + "broker/tests.rs", [0, 1, 2, 3], sample),
+        (cli + "broker/tests/concurrent.rs", [0, 1, 2], sample),
+        (cli + "broker/tests/adapters.rs", [0, 1], sample),  # Tests in the same module.
+        (cli + "broker/tests/wire/tests.rs", [0, 1], sample),
+        (cli + "trial/tests.rs", [2], [2]),  # Its only test. No other file uses its helpers.
+        (cli + "trial/tests/limits.rs", [2], sample),
+        (cli + "admission/tests.rs", [2], sample),
+        (cli + "admission/worker.rs", [2], sample),
+        (cli + "suite/tests.rs", [2], sample),
+        (cli + "trial/lab.py", [2], []),
+        (cli + "trial/pilot/data/worker.py", [2], []),  # The closest folder above.
+        (core + "suite/activity/rules.json", [4], []),
+        (core + "suite/activity/examples.json", [3, 4], []),  # The report includes it.
+        (core + "suite/activity/examples.bin", [3, 4], []),
+        (core + "suite/schema.json", plans, []),
+        (core + "suite/fixture.rs", plans, sample),
+        (core + "suite/tests.rs", plans, sample),
+        ("crates/bench-core/tests/data/rules.json", [7], []),
+        ("crates/bench-core/examples/lock_suite.rs", [6], sample),
         # Nothing in the list is known to depend on these.
-        ("crates/bench-core/examples/other.rs", sample),
-        ("crates/bench-cli/tests/http/api/app.py", sample),
-        ("crates/bench-environment/src/lib.rs", sample),
-        ("crates/bench-environment/src/tests.rs", sample),
-        ("crates/bench-cli/Cargo.toml", sample),
-        ("scripts/lab/storage.py", []),
+        ("crates/bench-core/examples/other.rs", [], sample),
+        ("crates/bench-cli/tests/http/api/app.py", [], sample),
+        ("crates/bench-environment/src/lib.rs", [], sample),
+        ("crates/bench-environment/src/tests.rs", [], sample),
+        ("crates/bench-cli/Cargo.toml", [], sample),
+        ("scripts/lab/storage.py", [], []),
     ]:
+        why, _ = runner["connections"](root, {path}, entries, files)
+        found = [i for i, reason in enumerate(why) if reason]
+        assert found == connected, (path, found, connected, why)
         with patch.object(subprocess, "check_output", side_effect=[b"", path.encode() + b"\0"]):
             got, why = runner["selection"]("pull_request", False, root, entries)
         assert got == want, (path, got, want, why)
+        # Name what did not run, and do not count an entry twice.
+        for name, report in [
+            ("broker/tests.rs", "1 test, 9 sample; 2 left to the full list on main, "
+                                "including 0 for a changed test helper and 0 nearby"),
+            ("suite/activity/examples.json", "0 test, 0 sample; 12 left to the full list on main, "
+                                             "including 0 for a changed test helper and 2 nearby"),
+            ("core/src/suite/tests.rs", "0 test, 10 sample; 2 left to the full list on main, "
+                                        "including 2 for a changed test helper and 0 nearby"),
+        ]:
+            assert not path.endswith(name) or report in why, (path, why)
 
 
 def check_sample():
@@ -498,7 +513,9 @@ def check_references(root):
 with tempfile.TemporaryDirectory() as directory:
     check_selection(Path(directory))
 with tempfile.TemporaryDirectory() as directory:
-    check_related(Path(directory))
+    source = "crates/bench-core/src/suite/"
+    with patch.dict(runner["TEST_USERS"], {source + "tests.rs": (source + "plan.rs",)}):
+        check_related(Path(directory))
 check_sample()
 with tempfile.TemporaryDirectory() as directory:
     source = "crates/bench-cli/src/"
@@ -555,7 +572,7 @@ assert jobs["shards"]["if"] == "needs.selection.outputs.shards != '[]'", "skip o
 assert jobs["shards"]["strategy"]["matrix"]["shard"] == (
     "${{ fromJSON(needs.selection.outputs.shards) }}"
 ), "start only the selected jobs"
-assert jobs["shards"]["timeout-minutes"] == 40, "keep the time limit per share"
+assert jobs["shards"]["timeout-minutes"] == 60, "keep the time limit per share"
 check = jobs["shards"]["steps"][-1]
 assert check["id"] == "check" and check["run"] == (
     ".venv/bin/python -I scripts/check-mutations.py --shard ${{ matrix.shard }}"

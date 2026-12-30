@@ -3164,11 +3164,18 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'return all_indices, "merge base ' 'or selection unavailable"', 'return [], "unknown"',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or any(map(shared, paths))', 'if moved or any(map(shared, paths))',
+    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or "helper"', 'if moved or "helper"', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or "helper"', 'if far or "helper"', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'or "helper" in why ' 'or any(', 'or any(', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", ' or any(map(shared, ' 'paths)):', ':', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'REPLAYED = {"entry", ' '"source"', 'REPLAYED = {"helper", "entry", "source"',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or any(map(shared, paths))', 'if far or any(map(shared, paths))',
+    ("repo", "scripts/check-mutations.py", 'REPLAYED = {"entry", ' '"source"', 'REPLAYED = {"nearby", "entry", "source"',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'if far ' 'or moved or any(map(shared, paths))', 'if far or moved',
+    ("repo", "scripts/check-mutations.py", 'why[i] = why[i] if ' 'why[i] in REPLAYED else "sample"', 'why[i] = "sample"',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'len(cases) - ' 'len(indices)', 'count[None]', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", "including {count['" "helper']}", "including {count['nearby']}",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", '{"scripts/check-mutation-shards.py", ' '".github/workflows/ci.yml"}',
      '{"scripts/check-mutation-shards.py"}', "check-mutation-shards.py"),
@@ -3183,7 +3190,6 @@ CASES = [
     ("repo", "scripts/check-mutations.py", 'entries[n * ' 'len(entries) // 3]', 'entries[min(n, len(entries) - 1)]',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'for n in ' 'range(3)}', 'for n in range(2)}', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'elif i in ' 'sample:', 'elif False:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if not all(' 'files):', 'if False:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if validate' ':', 'if False:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'check_catalog(ROOT, ' 'CASES, test_files(ROOT, CASES))', 'pass',
@@ -3209,11 +3215,11 @@ CASES = [
     ("repo", "scripts/check-mutations.py", 'not any(test.startswith(test_users(path)) ' 'for test in tests)', 'not test_users(path)',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'found.add(' 'path)', 'pass', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'elif any(p.startswith(users) ' 'for p in files[i]):', 'elif False:',
+    ("repo", "scripts/check-mutations.py", 'elif any(p.startswith(users) ' 'for p in tests):', 'elif False:',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'elif source(*case[:2]) in near ' 'or near & files[i]:', 'elif near & files[i]:',
+    ("repo", "scripts/check-mutations.py", 'elif source(*case[:2]) in near ' 'or near & tests:', 'elif near & tests:',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'elif source(*case[:2]) in near ' 'or near & files[i]:', 'elif source(*case[:2]) in near:',
+    ("repo", "scripts/check-mutations.py", 'elif source(*case[:2]) in near ' 'or near & tests:', 'elif source(*case[:2]) in near:',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutation-shards.py", 'assert user.startswith(users(helper)), f"Add', 'assert True, f"Add',
      "check-mutation-shards.py"),
@@ -3236,7 +3242,7 @@ CASES = [
     ("repo", "scripts/check-mutations.py", 'if case in ' 'added:', 'if False:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'elif source(*case[:2]) ' 'in paths:', 'elif False:',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'elif paths & ' 'files[i]:', 'elif False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'elif paths & ' 'tests:', 'elif False:', "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "if: ${{ always() }}", "if: ${{ success() }}",
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "github.event.pull_request.number ||", "github.ref ||",
@@ -3258,7 +3264,7 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "--matrix", "--help", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "needs.selection.result", "needs.shards.result", "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "timeout-minutes: 40", "timeout-minutes: 50",
+    ("repo", ".github/workflows/ci.yml", "timeout-minutes: 60", "timeout-minutes: 40",
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "--shard ${{ matrix.shard }}", "--shard 1",
      "check-mutation-shards.py"),
@@ -6519,6 +6525,32 @@ def neighbors(root, paths, cases, files):
     return found, far
 
 
+# What a pull request replays. An entry that only a changed test helper or a
+# file nearby can reach is left to the full list on main.
+REPLAYED = {"entry", "source", "test", "sample"}
+
+
+def connections(root, paths, cases, files, added=()):
+    """Tell for each entry how the change can reach it, and whether a file is far from every entry."""
+    near, far = neighbors(root, paths, cases, files)
+    users = tuple(user for path in paths for user in test_users(path))
+    why = []
+    for case, tests in zip(cases, files, strict=True):
+        if case in added:
+            why.append("entry")
+        elif source(*case[:2]) in paths:
+            why.append("source")
+        elif paths & tests:
+            why.append("test")
+        elif any(p.startswith(users) for p in tests):
+            why.append("helper")
+        elif source(*case[:2]) in near or near & tests:
+            why.append("nearby")
+        else:
+            why.append(None)
+    return why, far
+
+
 def affected(root, cases, files, report):
     """Compare the tested merge to its actual first parent, never to a moving branch.
 
@@ -6549,32 +6581,18 @@ def affected(root, cases, files, report):
             return all_indices, "check of the mutation runner changed"
         if not all(files):
             return all_indices, "could not locate every test"
-        near, far = neighbors(root, paths, cases, files)
+        why, far = connections(root, paths, cases, files, added)
     except (OSError, subprocess.SubprocessError, ValueError, SyntaxError, TypeError, RecursionError):
         return all_indices, "merge base or selection unavailable"
 
-    sample = sampled(files) if far or moved or any(map(shared, paths)) else set()
-    users = tuple(user for path in paths for user in test_users(path))
-    matches = Counter()
-    indices = []
-    for i, case in enumerate(cases):
-        if case in added:
-            matches["entry"] += 1
-        elif source(*case[:2]) in paths:
-            matches["source"] += 1
-        elif paths & files[i]:
-            matches["test"] += 1
-        elif any(p.startswith(users) for p in files[i]):
-            matches["helper"] += 1
-        elif source(*case[:2]) in near or near & files[i]:
-            matches["nearby"] += 1
-        elif i in sample:
-            matches["sample"] += 1
-        else:
-            continue
-        indices.append(i)
-    return indices, (f"{matches['entry']} new or changed entries, {matches['source']} source, {matches['test']} test, "
-                     f"{matches['helper']} test helper, {matches['nearby']} nearby, {matches['sample']} sample")
+    if far or moved or "helper" in why or any(map(shared, paths)):
+        for i in sampled(files):
+            why[i] = why[i] if why[i] in REPLAYED else "sample"
+    indices = [i for i, reason in enumerate(why) if reason in REPLAYED]
+    count = Counter(why)
+    return indices, (f"{count['entry']} new or changed entries, {count['source']} source, {count['test']} test, "
+                     f"{count['sample']} sample; {len(cases) - len(indices)} left to the full list on main, "
+                     f"including {count['helper']} for a changed test helper and {count['nearby']} nearby")
 
 
 def selection(event, validate, root=ROOT, cases=CASES, *, report=False):
@@ -6587,7 +6605,9 @@ def selection(event, validate, root=ROOT, cases=CASES, *, report=False):
 
 
 def shards(indices):
-    # Aim for at most 64 replays per job until we reach the runner budget.
+    # Aim for at most 64 replays per job until we reach the runner budget. A job
+    # needs about 5 minutes before the first one and 6 seconds for each. The
+    # slowest job of a run takes up to a quarter longer and should stay below 15.
     return list(SHARDS)[:(len(indices) + 63) // 64]
 
 

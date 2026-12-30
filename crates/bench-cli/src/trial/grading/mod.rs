@@ -26,16 +26,21 @@ fn empty(db: &Connection) -> Result<bool> {
     Ok(db.query_row(sql, [], |row| row.get(0))?)
 }
 
-/// Called only while holding the run lock. A crash before installation
-/// commits can leave an empty database. It cannot contain a sealed set.
+/// Check under the run lock. An interrupted installation can leave an
+/// empty database. SQLite may first have to roll back a transaction.
+fn uninitialized(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+        Ok(_) => empty(&storage::connect(path)?),
+    }
+}
+
+/// Called only while holding the run lock. An empty database cannot
+/// contain a sealed set.
 pub(super) fn require_open(dir: &Path, run: &Run) -> Result<()> {
     let path = dir.join(NAME);
-    match path.symlink_metadata() {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-        Ok(_) => (),
-    }
-    if empty(&storage::connect(&path)?)? {
+    if uninitialized(&path)? {
         return Ok(());
     }
     let db = storage::database(&path, V2)?;
@@ -57,18 +62,34 @@ pub struct Grades<'p> {
 }
 
 impl<'p> Grades<'p> {
-    /// Open finished trials without recovering or continuing the run. Make
-    /// the grade journal on first use, in the same private folder.
-    pub fn open(dir: &Path, plan: &'p Locked) -> Result<Self> {
+    fn lock_run(dir: &Path, plan: &'p Locked) -> Result<Self> {
         let lock = storage::lock(dir)?;
         let db = journal::open(dir)?;
         let run = Run::reopen(plan, &journal::setup(&db)?, |id| journal::object(&db, id))?;
-        let store = Self {
+        Ok(Self {
             dir: dir.into(),
             lock,
             plan,
             run,
-        };
+        })
+    }
+
+    /// Open an existing grade journal without installing one or adding
+    /// records. A missing or empty journal gives `None`. SQLite can roll
+    /// back an interrupted transaction while opening either database.
+    pub fn open_existing(dir: &Path, plan: &'p Locked) -> Result<Option<Self>> {
+        let store = Self::lock_run(dir, plan)?;
+        if uninitialized(&dir.join(NAME))? {
+            return Ok(None);
+        }
+        store.database()?;
+        Ok(Some(store))
+    }
+
+    /// Open finished trials without recovering or continuing the run. Make
+    /// the grade journal on first use, in the same private folder.
+    pub fn open(dir: &Path, plan: &'p Locked) -> Result<Self> {
+        let store = Self::lock_run(dir, plan)?;
         let path = dir.join(NAME);
         match OpenOptions::new()
             .write(true)

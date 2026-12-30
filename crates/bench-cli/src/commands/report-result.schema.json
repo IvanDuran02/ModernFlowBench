@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Offline report command result 2.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "schema_version", "command", "exit_code", "reason", "message", "refs", "files", "next"],
+  "properties": {
+    "kind": {"const": "cli_result"},
+    "schema_version": {"const": "2.0"},
+    "command": {"const": "report"},
+    "exit_code": {"enum": [0, 2, 3, 4]},
+    "evaluation_exit_code": {"enum": [0, 1, 3]},
+    "reason": {"type": "string"},
+    "message": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+    "refs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {"type": "string", "pattern": "^run_[0-9a-f]{32}$", "maxLength": 36},
+        "report_id": {"type": "string", "pattern": "^report_[0-9a-f]{32}$", "maxLength": 39}
+      },
+      "dependentRequired": {"report_id": ["run_id"]}
+    },
+    "files": {
+      "type": "array",
+      "prefixItems": [{"const": "report.json"}, {"const": "report.html"}, {"const": "junit.xml"}],
+      "items": false
+    },
+    "next": {"enum": [[], ["resume"], ["inspect_report"]]}
+  },
+  "oneOf": [
+    {
+      "required": ["evaluation_exit_code"],
+      "properties": {
+        "exit_code": {"const": 0}, "reason": {"const": "ok"},
+        "refs": {"required": ["run_id", "report_id"]},
+        "files": {"minItems": 3}, "next": {"const": ["inspect_report"]}
+      }
+    },
+    {
+      "properties": {
+        "exit_code": {"const": 2},
+        "reason": {"enum": ["usage", "unsupported", "busy", "invalid_artifact"]},
+        "refs": {"const": {}}, "files": {"const": []}, "next": {"const": []}
+      }
+    },
+    {
+      "properties": {
+        "exit_code": {"const": 3}, "reason": {"enum": ["incomplete", "uncertain_dispatch"]},
+        "refs": {"required": ["run_id"], "maxProperties": 1},
+        "files": {"const": []}, "next": {"const": ["resume"]}
+      }
+    },
+    {
+      "properties": {"exit_code": {"const": 4}, "reason": {"const": "internal"}, "next": {"const": []}}
+    }
+  ],
+  "allOf": [
+    {
+      "if": {"properties": {"exit_code": {"const": 0}}},
+      "else": {"not": {"required": ["evaluation_exit_code"]}}
+    },
+    {
+      "if": {"properties": {"files": {"minItems": 1}}},
+      "then": {"properties": {"refs": {"required": ["report_id"]}}},
+      "else": {"properties": {"refs": {"not": {"required": ["report_id"]}}}}
+    }
+  ]
+}

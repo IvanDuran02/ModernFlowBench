@@ -237,7 +237,7 @@ with tempfile.TemporaryDirectory() as tmp:
                    env={**os.environ, "MFB_REPORT_EXAMPLES": tmp}, cwd=ROOT, check=True)
     examples = Path(tmp) / "examples"
     for name, modes in {
-        "full": ["closed", "secondary", "regrade"], "partial": ["open", "closed"], "empty": ["open", "closed"],
+        "full": ["open", "closed", "secondary", "regrade"], "partial": ["open", "closed"], "empty": ["open", "closed"],
         "uneven": ["closed"], "ungated": ["open", "closed", "regrade"], "timeout": ["closed"],
         "missing": ["closed"], "unrun": ["closed"],
     }.items():
@@ -249,4 +249,4 @@ with tempfile.TemporaryDirectory() as tmp:
             for mode in modes:
                 check(directory / mode, run, grades, plan)
 assert not validate.is_valid(json.loads((ROOT / "plan/m0/examples/report.json").read_text()))
-print("All fourteen reports agree with an independent calculation from the stored grades.")
+print("All fifteen reports agree with an independent calculation from the stored grades.")

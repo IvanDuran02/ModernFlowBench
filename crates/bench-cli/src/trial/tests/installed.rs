@@ -1,4 +1,5 @@
 use super::*;
+use rustix::process::{Pid, Signal, kill_process};
 use std::{
     io::{BufRead, BufReader},
     os::fd::OwnedFd,
@@ -44,7 +45,7 @@ fn local_relay(agent: &Installed, path: &Path) -> String {
 
 fn command(relay: &str, dir: &Path) -> Command {
     let mut command = Command::new("/usr/bin/python3");
-    command.env_clear().current_dir(dir);
+    command.env_clear().env("KEPT", "yes").current_dir(dir);
     command.args(["-IS", "-c", relay, "--mfb-v3"]);
     command
 }
@@ -86,7 +87,7 @@ pub(in crate::trial) fn long_reply() -> String {
 
 /// A relay on this computer, with the test as its coordinator. Both share one
 /// socket as in the sandbox.
-struct Relay {
+pub(in crate::trial) struct Relay {
     child: Child,
     lines: BufReader<UnixStream>,
     scratch: Scratch,
@@ -105,20 +106,30 @@ impl Relay {
     fn start(program: &str) -> Self {
         Self::changed(program, "", "")
     }
-    /// With another text in one place of the relay.
+    /// With another text in the relay.
     fn changed(program: &str, from: &str, to: &str) -> Self {
-        let plan = plan("gpt-5");
-        let scratch = Scratch::new();
+        Self::of(Scratch::new(), program, from, to, |path| {
+            Installed::inspect(path, plan("gpt-5").expected(), None).unwrap()
+        })
+    }
+    /// In a folder that can have files already.
+    pub(in crate::trial) fn of(
+        scratch: Scratch,
+        program: &str,
+        from: &str,
+        to: &str,
+        agent: impl Fn(&Path) -> Installed,
+    ) -> Self {
         let path = scratch.0.join("program");
         executable(&path, program.as_bytes());
-        let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+        let agent = agent(&path);
         let (stream, inside) = UnixStream::pair().unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let relay = local_relay(&agent, &path);
         assert!(relay.contains(from));
-        let child = command(&relay.replacen(from, to, 1), &scratch.0)
+        let child = command(&relay.replace(from, to), &scratch.0)
             .stdin(OwnedFd::from(inside.try_clone().unwrap()))
             .stdout(OwnedFd::from(inside))
             .spawn()
@@ -154,7 +165,7 @@ impl Relay {
         self.lines.read_until(b'\n', &mut line).unwrap();
         (line.pop() == Some(b'\n')).then_some(line)
     }
-    fn message(&mut self) -> Option<wire::Message> {
+    pub(in crate::trial) fn message(&mut self) -> Option<wire::Message> {
         let line = self.line()?;
         Some(wire::message(3, SESSION, &line).unwrap())
     }
@@ -181,15 +192,29 @@ impl Relay {
         sleep(Duration::from_millis(200));
         assert_eq!(self.child.try_wait().unwrap(), None);
     }
+    /// The relay sees all of this at once.
+    fn paused(&mut self, act: impl FnOnce(&mut Self)) {
+        let relay = Pid::from_child(&self.child);
+        kill_process(relay, Signal::STOP).unwrap();
+        act(self);
+        kill_process(relay, Signal::CONT).unwrap();
+    }
     /// The coordinator goes away.
     fn hang_up(&mut self) {
         let stream = self.lines.get_ref();
         stream.shutdown(std::net::Shutdown::Write).unwrap();
     }
     /// Nothing comes any more, and this is the status.
-    fn ends(mut self, code: i32) {
-        assert_eq!(self.line(), None);
+    fn ends(self, code: i32) {
+        self.drops(code);
+    }
+    /// The same. Gives what came without the end of a line.
+    pub(in crate::trial) fn drops(mut self, code: i32) -> String {
+        let mut rest = String::new();
+        self.lines.read_to_string(&mut rest).unwrap();
+        assert!(!rest.contains('\n'), "{rest}");
         assert_eq!(self.child.wait().unwrap().code(), Some(code));
+        rest
     }
 }
 
@@ -217,13 +242,14 @@ fn installed_relay_ends_like_its_program() {
         match end {
             "exit" | "close-exit" => relay.ends(3),
             "kill" => relay.ends(137),
+            // Nobody could check the half of a request that it left.
+            "done" | "close-done" if state == "body" => {
+                assert_eq!(relay.message(), Some(wire::Message::BrokenExchange));
+                relay.stays();
+            }
             "stay" => {
+                // Also during a call. No reply can repair that.
                 relay.wait_for("closed");
-                if open {
-                    // Short enough for a single write.
-                    let text = r#"{"choices":[{"message":{},"finish_reason":"stop"}]}"#;
-                    relay.reply(calls, text);
-                }
                 assert_eq!(relay.message(), Some(wire::Message::BrokenExchange));
                 // Its answer comes too late, and its status counts no more.
                 relay.mark("leave");
@@ -254,6 +280,125 @@ fn installed_relay_ends_like_its_program() {
             });
         }
     });
+}
+
+#[test]
+fn installed_relay_can_be_late() {
+    let mut relay = Relay::start(
+        r#"#!/usr/bin/python3 -IS
+import os, time
+with open("new", "w") as file:
+    file.write(str(os.getpid()))
+os.rename("new", "ready")
+while not os.path.exists("go"):
+    time.sleep(0.01)
+os.write(1, b"done")
+"#,
+    );
+    relay.wait_for("ready");
+    let program = fs::read_to_string(relay.scratch.0.join("ready")).unwrap();
+    relay.paused(|relay| {
+        relay.mark("go");
+        let end = Instant::now() + Duration::from_secs(10);
+        let gone = || {
+            let stat = fs::read_to_string(format!("/proc/{program}/stat"));
+            stat.unwrap().contains(") Z ")
+        };
+        while !gone() {
+            assert!(Instant::now() < end);
+            sleep(Duration::from_millis(5));
+        }
+    });
+    assert_eq!(relay.message(), Some(wire::Message::Answer("done".into())));
+    relay.ends(0);
+
+    // The program has closed its connection before the reply came.
+    let mut relay = Relay::start(&ending("open", "stay", 60.));
+    relay.asks(1);
+    relay.paused(|relay| {
+        relay.mark("go");
+        relay.wait_for("closed");
+        // Short enough for a single write.
+        let text = r#"{"choices":[{"message":{},"finish_reason":"stop"}]}"#;
+        relay.reply(1, text);
+    });
+    assert_eq!(relay.message(), Some(wire::Message::BrokenExchange));
+}
+
+/// The relay drops this text. A script would have sent it.
+#[test]
+fn installed_text_without_an_answer_is_checked_for_markers() {
+    let plan = plan("gpt-5");
+    let marker = Fixture::load().case("zero", "oracle")["canary"].clone();
+    let marker = marker.as_str().unwrap();
+    let hex = |text: &str| -> String { text.bytes().map(|b| format!("{b:02x}")).collect() };
+    let run = |state: &str, (fill, extra): (&str, usize), text: &str| {
+        let text = format!("bytes.fromhex('{}')", hex(text));
+        let program = ending(state, "exit", 0.1);
+        let program = match state {
+            "body" => program.replace("body[:50]", &format!("b'{{' + {text}")),
+            _ => program.replace("b\"partial\"", &format!("{text} + {fill} * {extra}")),
+        };
+        let scratch = Scratch::new();
+        let path = scratch.0.join("program");
+        executable(&path, program.as_bytes());
+        let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+        let relay = local_relay(&agent, &path);
+        // Too much output is a failure of the program.
+        let code = if extra > wire::MAX_FRAME { 1 } else { 3 };
+        let gone = Arc::new(AtomicBool::new(false));
+        let left = gone.clone();
+        let fake = Fake::new(move |inside, task| {
+            let output = OwnedFd::from(inside.stream.try_clone().unwrap());
+            let mut command = command(&relay, &inside.project);
+            command.stdin(Stdio::piped()).stdout(output);
+            let mut child = command.spawn().unwrap();
+            // Waiting would close it, like a coordinator that goes away.
+            let mut input = child.stdin.take().unwrap();
+            writeln!(input, "{task}").unwrap();
+            assert_eq!(child.wait().unwrap().code(), Some(code as i32));
+            left.store(true, Ordering::Relaxed);
+        });
+        *fake.0.exit.lock().unwrap() = (Some(code), Some(0));
+        let account = Account::new(2, 2);
+        let mut runner = start(&fake, &plan, agent, account.limits());
+        let turn = runner.turn().unwrap().unwrap();
+        let mut provider = |_: &str| {
+            // The relay never waits for a coordinator that is busy.
+            let end = Instant::now() + Duration::from_secs(10);
+            while !gone.load(Ordering::Relaxed) {
+                assert!(Instant::now() < end);
+                sleep(Duration::from_millis(5));
+            }
+            (demand(), long_reply())
+        };
+        let inference = account.inference(&turn, &mut provider).unwrap();
+        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        for path in [fake.dir().join("run.sqlite3"), account.journal()] {
+            let bytes = fs::read(path).unwrap();
+            for text in ["mfb-canary", "private text", "dropped"] {
+                assert!(!bytes.windows(text.len()).any(|s| s == text.as_bytes()));
+            }
+        }
+        let report = trial.report();
+        assert_eq!(report.exit_code, Some(code));
+        (report.end, report.detail.clone().unwrap())
+    };
+    // The last one is six times as long in JSON.
+    let (none, long, escaped) = (("b''", 0), ("b'x'", 600_000), ("b'\\1'", 500_000));
+    for (state, extra) in [
+        ("none", none),
+        ("none", long),
+        ("none", escaped),
+        ("body", none),
+        ("open", none),
+        ("open", long),
+    ] {
+        let case = format!("{state}, {extra:?}");
+        assert_eq!(run(state, extra, marker), marked("request"), "{case}");
+        let (end, _) = run(state, extra, "private text");
+        assert_eq!(end, End::Exited, "{case}");
+    }
 }
 
 #[test]
@@ -339,6 +484,32 @@ print("x" * 500_000, end="", flush=True)"#,
     sleep(Duration::from_millis(200));
     let answer = wire::Message::Answer("x".repeat(500_000));
     assert_eq!(relay.message(), Some(answer));
+    relay.ends(0);
+}
+
+#[test]
+fn installed_relay_waits_for_an_idle_connection() {
+    let program = || {
+        let send = "peer = send(head + body)";
+        ending("open", "done", 60.).replacen(send, &format!("idle = send(b'')\n    {send}"), 1)
+    };
+    let mut relay = Relay::start(
+        &program().replace("wait(\"go\")", "wait(\"go\"); idle.close(); peer.recv(1)"),
+    );
+    relay.stays();
+    relay.mark("go");
+    // The request comes later, but only once.
+    relay.asks(1);
+    relay.reply(1, &long_reply());
+    assert_eq!(relay.message(), Some(wire::Message::Answer("done".into())));
+    relay.ends(0);
+
+    // The program can end and leave this connection to another process.
+    let mut relay = Relay::start(&program().replace(
+        "wait(\"go\")",
+        "peer.close()\n        if os.fork() == 0:\n            time.sleep(5)\n            os._exit(0)",
+    ));
+    assert_eq!(relay.message(), Some(wire::Message::Answer("done".into())));
     relay.ends(0);
 }
 
@@ -788,19 +959,21 @@ print("unexpected answer")
         } else {
             wire::output(version, reply, id, text).unwrap()
         };
-        input.write_all(&response).unwrap();
-        let result = child.wait_with_output().unwrap();
-        assert!(!result.status.success());
-        let mut lines = result.stdout.lines().map(|line| {
-            let line = line.unwrap();
-            serde_json::from_str::<Value>(&line).unwrap()
-        });
+        let mut lines = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map(|line| {
+                let line = line.unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            });
         if test == "large" {
             assert_eq!(lines.next().unwrap()["error"], "request_too_large");
         } else {
             assert_eq!(lines.next().unwrap()["infer"]["id"], 1);
+            input.write_all(&response).unwrap();
             assert_eq!(lines.next().unwrap()["error"], "broken_exchange");
         }
+        drop(child.stdin.take());
         assert_eq!(lines.next(), None);
+        assert!(!child.wait().unwrap().success());
     }
 }

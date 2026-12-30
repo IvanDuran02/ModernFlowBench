@@ -11,11 +11,11 @@ use std::collections::BTreeSet;
 pub(super) struct Policy {
     pub model: String,
     pub effort: Option<String>,
-    output: u32,
-    max_tokens_field: &'static str,
+    pub output: u32,
+    pub max_tokens_field: &'static str,
     tools: Vec<&'static str>,
-    header_timeout: bool,
-    chunk_timeout: bool,
+    pub header_timeout: bool,
+    pub chunk_timeout: bool,
 }
 
 impl Policy {

@@ -532,6 +532,16 @@ fn installed_program_endings_reach_the_coordinator() {
         assert_eq!(report.exit_code, Some(code as u64));
         assert!(report.answer.is_none() && trial.edit().is_none());
     }
+    // A marker in text that the relay drops. The program must not contain it.
+    let marker = Fixture::load().case("zero", "oracle")["canary"].clone();
+    let marker = marker.as_str().unwrap();
+    let hex: String = marker.bytes().map(|b| format!("{b:02x}")).collect();
+    let print = format!("import os\nos.write(1, bytes.fromhex('{hex}'))\nos._exit(3)\n");
+    let trial = run(format!("#!/usr/bin/python3 -IS\n{print}").as_bytes());
+    let report = trial.report();
+    let detail = report.detail.clone().unwrap();
+    assert_eq!((report.end, detail), marked("request"));
+    assert_eq!(report.exit_code, Some(3));
 }
 
 /// A script with the same endings as `fixtures/endings.py`.
@@ -593,6 +603,7 @@ fn installed_program_ends_like_a_script_during_a_call() {
                 "exit" | "close-exit" => (End::Exited, Some(3)),
                 "kill" => (End::Interrupted, Some(137)),
                 "stay" => (End::Interrupted, None),
+                _ if state == "body" => (End::Interrupted, None),
                 // The coordinator can stop it before it is gone.
                 _ => (End::Collected, report.exit_code.filter(|code| *code == 0)),
             };
@@ -601,7 +612,7 @@ fn installed_program_ends_like_a_script_during_a_call() {
             assert_eq!(report.answer.as_deref(), done.then_some("done"), "{case}");
             assert_eq!(trial.edit().is_some(), done, "{case}");
             let broke = report.detail.as_deref() == Some(&harness::broken_exchange().1);
-            assert_eq!(broke, end == "stay", "{case}");
+            assert_eq!(broke, expected == (End::Interrupted, None), "{case}");
             let asked = match state {
                 "none" | "header" | "body" => 0,
                 "second" => 2,

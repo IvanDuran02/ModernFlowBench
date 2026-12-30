@@ -43,7 +43,9 @@ pub(in crate::trial) fn signed_in(
     let dir = Scratch::new();
     let broker = Broker::create(&dir.0, Id::of(b"runner")).unwrap();
     broker.sign_in(login(terms, b"one")).unwrap();
-    broker.approve_subscription(terms, true, true).unwrap();
+    broker
+        .approve_subscription(terms, true, true, true)
+        .unwrap();
     (runner, dir, broker, terms)
 }
 pub(in crate::trial) fn limited() -> (Simulated, String) {
@@ -107,7 +109,9 @@ fn allowance_reset_keeps_the_plan_both_attempts_and_one_grade() {
     });
     let (mut runner, dir, broker, terms) = start(&fake, &plan);
     assert_eq!(terms.calls_per_attempt, 3);
-    assert_eq!(terms.plan_calls, 6 * plan.schedule().len() as i64);
+    assert_eq!(terms.broken_per_attempt, 10);
+    // Two attempts at each place, with three calls and ten broken replies.
+    assert_eq!(terms.plan_calls, 26 * plan.schedule().len() as i64);
     assert_eq!(terms.timeout_seconds, plan.timeout_seconds());
     assert_eq!(terms.route.account, Id::of(b"account"));
     assert_eq!(terms.route.provider, Id::of(b"provider"));
@@ -901,7 +905,7 @@ fn a_peer_limit_between_calls_never_reaches_the_provider_again() {
             } else {
                 let mut other = terms;
                 other.plan = Id::of(b"other plan");
-                peer.approve_subscription(other, true, true).unwrap();
+                peer.approve_subscription(other, true, true, true).unwrap();
                 let lease = peer.reserve_subscription(other, Id::of(b"peer")).unwrap();
                 let request = Request {
                     scope: lease.scope(),

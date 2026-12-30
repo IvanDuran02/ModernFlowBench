@@ -285,8 +285,15 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn dispatch(&mut self, lease: &Lease, request: Request, now: i64) -> Result<()> {
-        let status = self.try_dispatch(lease, request, now);
+    /// `broken` says how many open calls of this lease get no reply any more.
+    pub(super) fn dispatch(
+        &mut self,
+        lease: &Lease,
+        request: Request,
+        now: i64,
+        broken: i64,
+    ) -> Result<()> {
+        let status = self.try_dispatch(lease, request, now, broken);
         self.dispatch_status(lease, now, status)
     }
 
@@ -309,7 +316,13 @@ impl Store {
         }
     }
 
-    fn try_dispatch(&mut self, lease: &Lease, request: Request, now: i64) -> Result<()> {
+    fn try_dispatch(
+        &mut self,
+        lease: &Lease,
+        request: Request,
+        now: i64,
+        broken: i64,
+    ) -> Result<()> {
         let tx = self.db.transaction_with_behavior(Immediate)?;
         let t = lease.terms;
         let key = lease.id.hex();
@@ -325,18 +338,18 @@ impl Store {
         let (calls, used): (i64, i64) = if lease.subscription.is_some() {
             // One request at a time per declared attempt. A co-tenant's
             // attempts remain independent while this one awaits a receipt.
-            if tx
-                .prepare("SELECT 1 FROM unresolved WHERE lease_id=?")?
-                .exists([&key])?
-            {
+            // Only calls that can get no reply any more leave room for
+            // another one, and the approval limits their number.
+            let count = |view: &str| -> Result<i64> {
+                let sql = format!("SELECT count(*) FROM {view} WHERE lease_id=?");
+                Ok(tx.query_row(&sql, [&key], |r| r.get(0))?)
+            };
+            let open = count("unresolved")?;
+            if open > broken || (open > 0 && broken >= t.allowance - t.max_calls) {
                 return Err(Error::Uncertain);
             }
-            let n = tx.query_row(
-                "SELECT count(*) FROM counted_call WHERE lease_id=?",
-                [&key],
-                |r| r.get(0),
-            )?;
-            (n, n)
+            let used = count("counted_call")?;
+            (used - broken, used)
         } else {
             tx.query_row(
                 "SELECT count(*),coalesce(sum(coalesce(s.units,d.max_units)),0)

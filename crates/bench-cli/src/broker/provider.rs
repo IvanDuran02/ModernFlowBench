@@ -82,6 +82,13 @@ pub enum Outcome {
         /// keepalive. It changes nothing but the explanation.
         answering: bool,
     },
+    /// The request may have left, but its complete reply can no longer arrive.
+    /// The connection broke or stayed dead, the reply ended too early, or the
+    /// provider reported an error of its own. A throttle without proof belongs
+    /// here as well. What the call has used stays open. If the user has agreed
+    /// to it, the caller sends the same request again as a new operation. With
+    /// a time, nobody uses this account window before.
+    Broken { retry_at_boot_ms: Option<i64> },
     /// Everything else. With a time, nobody uses this account window before.
     Uncertain { retry_at_boot_ms: Option<i64> },
 }

@@ -5,7 +5,7 @@ use crate::workflow::{
     prepare::shown,
     suite::check::{LISTED, time},
 };
-use modernflowbench_core::suite::{Draft, Profile};
+use modernflowbench_core::suite::{Draft, MAX_BROKEN_REPLIES, Profile};
 use serde_json::Value;
 
 const INDENT: &str = "           ";
@@ -182,6 +182,10 @@ pub(super) fn screen(selection: &Selection, inputs: &Inputs, draft: &Draft) -> S
     lines.push(format!(
         "At most    {calls} calls to the model in {}, plus the checks of each result",
         time(attempts * selection.timeout_seconds)
+    ));
+    lines.push(format!(
+        "{INDENT}and up to {} more if replies break off",
+        attempts * MAX_BROKEN_REPLIES
     ));
     if arms.len() > 2 {
         let share = arms.len() as u64;

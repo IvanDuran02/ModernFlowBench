@@ -1,8 +1,10 @@
 //! Subscription authority and provider waits belong to the coordinator.
 //! A worker sends exactly the same requests as on the legacy path.
 use super::*;
-use crate::broker::{Charge, Error as Limit, Subscription};
-use modernflowbench_core::suite::{CallOutcome, Measure, ProviderCall, ProviderLimit};
+use crate::broker::{Charge, Error as Limit, RETRY_DELAYS_MS, Subscription};
+use modernflowbench_core::suite::{
+    CallOutcome, MAX_BROKEN_REPLIES, MAX_RESENDS, Measure, ProviderCall, ProviderLimit,
+};
 
 fn pin(hex: &Sha) -> Id {
     Id(std::array::from_fn(|n| {
@@ -30,6 +32,16 @@ pub(super) fn notice(reason: Limit, remaining: usize) -> String {
         _ => "Resume this plan on the same account after the reset.",
     };
     format!("{message} Remaining places: {remaining}. {resume}")
+}
+
+/// Replies of one attempt that broke off.
+#[derive(Default)]
+pub(super) struct Breaks {
+    pub(super) all: u64,
+    /// Since the last accepted reply.
+    in_a_row: u64,
+    /// The last request that may have left got such a reply.
+    last: bool,
 }
 
 fn sleep_until(until: i64) {
@@ -63,7 +75,8 @@ impl Runner<'_> {
                 )),
             },
             calls_per_attempt: calls as i64,
-            plan_calls: (attempts * calls) as i64,
+            broken_per_attempt: MAX_BROKEN_REPLIES as i64,
+            plan_calls: (attempts * (calls + MAX_BROKEN_REPLIES)) as i64,
             timeout_seconds: self.plan.timeout_seconds(),
         })
     }
@@ -130,6 +143,16 @@ impl Runner<'_> {
     }
 }
 
+/// Nobody knows whether the model would have been fast enough.
+fn broke_off(too_often: bool) -> (End, String) {
+    let reason = match too_often {
+        true => "Replies kept breaking off.",
+        false => "The last reply broke off, and there was no time to ask again.",
+    };
+    let detail = format!("{reason} Nobody knows what these calls have used.");
+    (End::Unsettled, detail)
+}
+
 impl Talk<'_> {
     fn limited(&mut self, reason: Limit) -> (End, String) {
         // The broker can notice expiry before the next coordinator tick.
@@ -184,7 +207,37 @@ impl Talk<'_> {
     /// waiting, from the start of that try.
     fn reconnect(&mut self, to: &Inference<'_>, from: i64) -> Ended<()> {
         let since = *self.offline.get_or_insert(from);
-        let until = boot_ms() + RECONNECT_MS;
+        self.rest(to, from, boot_ms() + RECONNECT_MS)?;
+        if boot_ms() - since >= OFFLINE_MS {
+            return Err(no_connection());
+        }
+        Ok(())
+    }
+
+    /// The reply broke off, and the worker does not know about it. Prepare to
+    /// send the same request again, which the user has approved. Neither the
+    /// call nor the pause is the worker's fault, so both count as waiting.
+    fn resend(&mut self, to: &Inference<'_>, from: i64, retry_at: Option<i64>) -> Ended<()> {
+        self.breaks.all += 1;
+        self.breaks.in_a_row += 1;
+        let now = boot_ms();
+        let too_often = self.breaks.in_a_row > MAX_RESENDS || self.breaks.all >= MAX_BROKEN_REPLIES;
+        let pause = RETRY_DELAYS_MS[self.breaks.in_a_row as usize - 1];
+        let until = (now + pause).max(retry_at.unwrap_or(0));
+        if too_often || until >= self.deadline {
+            self.waited(from, now);
+            // The user may have ended this attempt in the meantime.
+            self.valid()?;
+            return Err(broke_off(too_often));
+        }
+        if retry_at.is_some() {
+            (self.on_wait)(until);
+        }
+        self.rest(to, from, until)
+    }
+
+    /// Nothing is sent before `until`. All time since `from` was lost.
+    fn rest(&mut self, to: &Inference<'_>, from: i64, until: i64) -> Ended<()> {
         let result = loop {
             if let Err(reason) = self.check(Some(to)) {
                 break Err(reason);
@@ -194,13 +247,8 @@ impl Talk<'_> {
             }
             sleep_until(until);
         };
-        let end = boot_ms();
-        self.waited(from, end);
-        result?;
-        if end - since >= OFFLINE_MS {
-            return Err(no_connection());
-        }
-        Ok(())
+        self.waited(from, boot_ms());
+        result
     }
 
     fn waited(&mut self, from: i64, end: i64) {
@@ -227,6 +275,14 @@ impl Talk<'_> {
         number: u64,
         input: &str,
     ) -> Ended<String> {
+        let reply = self.ask(to, number, input);
+        reply.map_err(|reason| match reason {
+            (End::Timeout, _) if self.breaks.last => broke_off(false),
+            other => other,
+        })
+    }
+
+    fn ask(&mut self, to: &mut Inference<'_>, number: u64, input: &str) -> Ended<String> {
         let storage = |error: Error| (End::Interrupted, format!("{error:?}"));
         let limit = self
             .plan
@@ -238,8 +294,9 @@ impl Talk<'_> {
                 return Err((End::Interrupted, "Provider operation journal full".into()));
             }
             self.provider_ready(to)?;
-            // A new broker operation for every proven refusal. Do not
-            // consume another worker request number on the wire.
+            // A new broker operation for every proven refusal and every reply
+            // that broke off. Do not consume another worker request number on
+            // the wire.
             self.operations += 1;
             let request = Request {
                 scope: to.lease.scope(),
@@ -277,6 +334,7 @@ impl Talk<'_> {
                     }
                     Status::Settled(Charge::ProvenUnsent) => CallOutcome::Unsent,
                     Status::Refused => CallOutcome::Refused,
+                    _ if matches!(result, Err(Limit::Broken(_))) => CallOutcome::Broken,
                     _ => CallOutcome::Uncertain,
                 },
                 Err(Limit::Denied) if result.is_err() => CallOutcome::Unsent,
@@ -297,6 +355,9 @@ impl Talk<'_> {
                 agent.usage(self.plan, &text).record(&mut call);
             }
             journal::provider::call(self.db, &call).map_err(storage)?;
+            if outcome != CallOutcome::Unsent {
+                self.breaks.last = outcome == CallOutcome::Broken;
+            }
             if outcome == CallOutcome::Uncertain {
                 // What the call has used stays open in each case. Only a proof
                 // that the model was too slow can count against this attempt.
@@ -325,6 +386,7 @@ impl Talk<'_> {
             }
             match result {
                 Ok(_) if outcome == CallOutcome::Accepted => {
+                    self.breaks.in_a_row = 0;
                     return if self.plan.leaks(text.as_bytes()) {
                         Err(marked("reply"))
                     } else {
@@ -332,6 +394,7 @@ impl Talk<'_> {
                     };
                 }
                 Err(Limit::Exhausted) => return Err((End::Refused, "too many requests".into())),
+                Err(Limit::Broken(retry_at)) => self.resend(to, began, retry_at)?,
                 Err(Limit::Unreachable) if outcome == CallOutcome::Unsent => {
                     self.reconnect(to, began)?;
                 }

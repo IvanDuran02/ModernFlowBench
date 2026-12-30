@@ -182,9 +182,14 @@ impl Inference<'_> {
     fn quota(&self) -> Result<Quota> {
         let terms = self.lease.terms();
         let units = |n: i64| u64::try_from(n).map_err(|_| Error::Scope);
+        // Replies that break off come on top. The worker never sees them.
+        let allowance = match self.lease.declared() {
+            true => terms.max_calls,
+            false => terms.allowance,
+        };
         Ok(Quota {
             requests: units(terms.max_calls)?,
-            units: units(terms.allowance)?,
+            units: units(allowance)?,
             units_per_request: units(self.request_cap)?,
         })
     }
@@ -742,6 +747,7 @@ impl<'p> Runner<'p> {
             deadline,
             last_reply,
             offline: None,
+            breaks: Default::default(),
             cancel,
             watch: Watch::new(start_time),
             timing: Default::default(),
@@ -764,6 +770,7 @@ impl<'p> Runner<'p> {
         {
             talk.operations = tests::UNSENT_ROWS.take();
             talk.offline = tests::OFFLINE.take();
+            talk.breaks.all = tests::BROKEN.take();
         }
         let mut ended = talk.run(&task, inference.as_deref_mut());
         let mut timing = talk.timing;
@@ -1104,6 +1111,7 @@ struct Talk<'a> {
     last_reply: i64,
     /// Start of the first try to reach a provider that nobody has reached since.
     offline: Option<i64>,
+    breaks: subscription::Breaks,
     cancel: &'a AtomicBool,
     watch: Watch,
     recorder: Option<Recorder>,

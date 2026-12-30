@@ -32,6 +32,8 @@ type OnStop = Box<dyn FnOnce(&mut Stopped, i64)>;
 thread_local! {
     pub(super) static UNSENT_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static OFFLINE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    /// Replies that broke off before the first request.
+    pub(super) static BROKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static OPENING_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     static ON_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static STOPPED: std::cell::Cell<Option<OnStop>> = const { std::cell::Cell::new(None) };
@@ -1400,6 +1402,7 @@ fn a_pause_during_the_final_read_is_seen() {
         deadline: boot_ms() + 10_000,
         last_reply: i64::MAX,
         offline: None,
+        breaks: Default::default(),
         cancel: &never(),
         timing: Default::default(),
         on_wait: &mut |_| {},

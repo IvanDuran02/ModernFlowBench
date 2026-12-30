@@ -157,6 +157,7 @@ Runs       6, which is 2 tasks in 3 arms, once each
 Each run   15 min, 40 calls, 2048 MiB memory, 128 processes, 200% of a core
            512 MiB new files in the project, 64 at home, 256 in each temporary folder
 At most    480 calls to the model in 3 h, plus the checks of each result
+           and up to 120 more if replies break off
            Each arm adds 2 runs and up to 160 calls. For fewer of them:
            --profiles ordinary,current
 Keeps      This plan in private state.

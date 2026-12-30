@@ -469,6 +469,7 @@ fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
         deadline,
         last_reply: deadline,
         offline: None,
+        breaks: Default::default(),
         cancel: &never(),
         watch: Watch::scripted(&[(now, now), (deadline, deadline)]),
         timing: Default::default(),

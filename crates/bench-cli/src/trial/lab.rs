@@ -788,6 +788,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         deadline: boot_ms() + 30_000,
         last_reply: i64::MAX,
         offline: None,
+        breaks: Default::default(),
         cancel: &cancel,
         timing: Default::default(),
         on_wait: &mut |_| {},
@@ -1943,7 +1944,9 @@ fn subscribed<'p>(
     let ledger = Scratch::new();
     let broker = Broker::create(&ledger.0, Id::of(b"lab")).unwrap();
     broker.sign_in(login(terms, b"one")).unwrap();
-    broker.approve_subscription(terms, true, true).unwrap();
+    broker
+        .approve_subscription(terms, true, true, true)
+        .unwrap();
     (runner, ledger, broker, terms)
 }
 

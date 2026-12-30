@@ -459,6 +459,8 @@ def subscription_run(bundle, setup, fixture):
     early = dict(accepted, model=unknown, output_tokens=unknown)
     late = dict(dict.fromkeys(tokens, lost), outcome="uncertain", model=lost, quota_units=lost)
     calls += [[dict(early, operation=a * 64), dict(late, operation=b * 64)] for a, b in ("34", "56")]
+    # The same request was sent again after its first reply broke off.
+    calls[3].insert(1, dict(late, outcome="broken", operation="7" * 64))
     limit = record["cell_limit"]
     known_tokens = [(known(8), known(4)), (known(16), known(8)), *[(dict(lost, reason="partial"), lost)] * 2]
     for ordinal, rows in enumerate(calls):
@@ -478,7 +480,7 @@ def subscription_run(bundle, setup, fixture):
             gap_ms=known(60000) if repeat else na, allowance_wait_ms=known([1000, 0, 0, 1000][ordinal]),
             provider_limit=None if ordinal else "allowance", observed=observed, calls=rows))
         # Only the accepted calls used tokens. No call reported the subsets.
-        # Nobody knows what an open call used.
+        # Nobody knows what an open call or one with a broken reply used.
         used, written = known_tokens[ordinal]
         subset = lost if timeout else unknown
         usage = dict(input_tokens=used, output_tokens=written, reasoning_tokens=subset, cached_input_tokens=subset)

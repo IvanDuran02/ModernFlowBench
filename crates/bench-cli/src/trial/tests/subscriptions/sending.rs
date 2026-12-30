@@ -1,5 +1,6 @@
 //! Both journals know a request before a provider gets it. A provider gets it
 //! once, whatever happens then.
+mod broken;
 use super::*;
 use broker::{Call, Outcome};
 use tests::installed::{pinned_for, start as start_installed};
@@ -160,8 +161,18 @@ fn a_killed_coordinator_leaves_a_record_and_sends_nothing_again() {
             RECORDED.set(Some(Box::new(kill)));
         }
         let mut provider = Counting(vec![], |call: &Call<'_>| {
-            if at == "sent" {
+            if at != "sending" {
                 receive(&place, call);
+            }
+            // This leaves it a pause before it sends the request again.
+            if at == "pausing" {
+                let _ = spawn(move || {
+                    sleep(Duration::from_millis(300));
+                    kill();
+                });
+                return Outcome::Broken {
+                    retry_at_boot_ms: None,
+                };
             }
             kill();
             unclear()
@@ -169,7 +180,8 @@ fn a_killed_coordinator_leaves_a_record_and_sends_nothing_again() {
         try_next(&mut runner, &broker, &mut provider, &never());
         unreachable!("killed");
     }
-    for at in ["recorded", "sending", "sent"] {
+    for at in ["recorded", "sending", "sent", "pausing"] {
+        let received_first = usize::from(["sent", "pausing"].contains(&at));
         let place = Scratch::new();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         let name = "a_killed_coordinator_leaves_a_record_and_sends_nothing_again";
@@ -186,7 +198,7 @@ fn a_killed_coordinator_leaves_a_record_and_sends_nothing_again() {
         assert_eq!(output.status.signal(), Some(9), "{output:?}");
         let ledger = Scratch(fs::read_link(place.0.join("broker")).unwrap());
         let received = || fs::read_to_string(place.0.join("received")).unwrap_or_default();
-        assert_eq!(received().lines().count(), usize::from(at == "sent"));
+        assert_eq!(received().lines().count(), received_first);
 
         let fake = begin(&place.0);
         let mut lost = None;
@@ -195,7 +207,9 @@ fn a_killed_coordinator_leaves_a_record_and_sends_nothing_again() {
             let receipt = runner.receipts().unwrap().pop().unwrap();
             let trial = runner.trial(&receipt).unwrap();
             assert_eq!(trial.report().end, End::Interrupted);
-            assert_eq!(outcomes(&trial), [CallOutcome::Uncertain]);
+            let broken = at == "pausing";
+            let outcome = [CallOutcome::Uncertain, CallOutcome::Broken][usize::from(broken)];
+            assert_eq!(outcomes(&trial), [outcome]);
             assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
             let operation = trial.report().operations[0].clone();
             let broker = Broker::resume(&ledger.0, Id::of(b"runner")).unwrap();
@@ -224,7 +238,7 @@ fn a_killed_coordinator_leaves_a_record_and_sends_nothing_again() {
             (1, End::Collected)
         );
         let received = received();
-        assert_eq!(received.lines().count(), 1 + usize::from(at == "sent"));
+        assert_eq!(received.lines().count(), 1 + received_first);
         assert_ne!(received.lines().last(), lost.as_deref());
     }
 }
@@ -496,7 +510,8 @@ fn a_run_goes_on_after_a_call_that_stays_open() {
         let places = plan.schedule().len();
         let fake = asking(2);
         let (mut runner, _dir, broker, terms) = start(&fake, &plan);
-        assert_eq!(terms.plan_calls, 2 * places as i64);
+        // Ten replies of each attempt may break off.
+        assert_eq!(terms.plan_calls, 12 * places as i64);
         let mut calls = 0;
         let mut provider = Counting(vec![], |call: &Call<'_>| {
             calls += 1;
@@ -524,9 +539,12 @@ fn a_run_goes_on_after_a_call_that_stays_open() {
             .map(|entry| entry.operation.hex())
             .collect();
         assert_eq!(open, provider.0[..1]);
-        // Its attempt keeps what it reserved, so the plan has no calls left.
-        let another = broker.reserve_subscription(terms, Id::of(b"another"));
-        assert_eq!(another.err(), Some(Limit::Exhausted));
+        // Its attempt keeps the twelve calls that it reserved, not only one.
+        let another = |n: &usize| broker.reserve_subscription(terms, Id::bind(n));
+        let more = (0..).take_while(|n| another(n).is_ok()).count();
+        let room = |kept: usize| (12 * places - kept - 2 * (places - 1)) / 12;
+        assert_eq!(more, room(12));
+        assert_ne!(more, room(1));
     }
 }
 

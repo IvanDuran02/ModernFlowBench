@@ -4,6 +4,12 @@ use super::*;
 use crate::suite::{Id, Subscription};
 use std::collections::BTreeSet;
 
+/// Replies of one attempt that may break off. Each can use up allowance, so
+/// they come on top of the calls that a plan allows for its accepted replies.
+pub const MAX_BROKEN_REPLIES: u64 = 10;
+/// How often the same request is sent again without an accepted reply between.
+pub const MAX_RESENDS: u64 = 2;
+
 impl Subscription {
     /// Check this before journalling another operation. Three refusals can
     /// precede each accepted call or the final refusal. Leave space for
@@ -54,6 +60,9 @@ pub enum CallOutcome {
     Accepted,
     Refused,
     Unsent,
+    /// The request may have left, and its reply can no longer arrive.
+    Broken,
+    /// Nobody knows whether the reply is still on its way.
     Uncertain,
 }
 
@@ -76,7 +85,7 @@ impl ProviderCall {
     pub fn unreported(operation: Sha, outcome: CallOutcome, quota_units: Measure<u64>) -> Self {
         let reason = match outcome {
             CallOutcome::Accepted => Missing::Unsupported,
-            CallOutcome::Uncertain => Missing::Missing,
+            CallOutcome::Broken | CallOutcome::Uncertain => Missing::Missing,
             CallOutcome::Unsent | CallOutcome::Refused => Missing::NotApplicable,
         };
         let tokens = Measure::unknown(reason);
@@ -162,6 +171,17 @@ pub struct ProviderReport {
 }
 
 impl ProviderReport {
+    /// This attempt could not go on, because its replies kept breaking off.
+    /// A single one right at the deadline is not enough.
+    #[must_use]
+    pub fn replies_kept_breaking(&self) -> bool {
+        let broken = |call: &&ProviderCall| call.outcome == CallOutcome::Broken;
+        let since = |call: &&ProviderCall| call.outcome != CallOutcome::Accepted;
+        let in_a_row = self.calls.iter().rev().take_while(since).filter(broken);
+        in_a_row.count() as u64 > MAX_RESENDS
+            || self.calls.iter().filter(broken).count() as u64 >= MAX_BROKEN_REPLIES
+    }
+
     pub(super) fn valid(&self, route: &Subscription, report: &Report) -> bool {
         let missing = Measure::unknown(Missing::Missing);
         let na = Measure::unknown(Missing::NotApplicable);
@@ -191,6 +211,8 @@ impl ProviderReport {
         }
         let mut accepted = 0;
         let mut streak = 0;
+        let (mut broken, mut in_a_row) = (0, 0);
+        let mut broke = false;
         let mut ids = BTreeSet::new();
         let mut uncertain = false;
         for call in &self.calls {
@@ -198,17 +220,23 @@ impl ProviderReport {
                 || !call.valid()
                 || uncertain
                 || streak >= 4
+                || in_a_row > MAX_RESENDS
+                || broken >= MAX_BROKEN_REPLIES
                 || accepted >= route.calls_per_attempt
             {
                 return false;
             }
+            if call.outcome != CallOutcome::Unsent {
+                broke = call.outcome == CallOutcome::Broken;
+            }
             match call.outcome {
                 CallOutcome::Accepted => {
                     accepted += 1;
-                    streak = 0;
+                    (streak, in_a_row) = (0, 0);
                 }
                 CallOutcome::Refused => streak += 1,
                 CallOutcome::Unsent => (),
+                CallOutcome::Broken => (broken, in_a_row) = (broken + 1, in_a_row + 1),
                 CallOutcome::Uncertain => uncertain = true,
             }
         }
@@ -220,6 +248,10 @@ impl ProviderReport {
                 && report.answer.is_none()
                 && !uncertain
                 && accepted < route.calls_per_attempt;
+        }
+        // Nobody knows how long the reply that broke off would have taken.
+        if broke && report.end == End::Timeout {
+            return false;
         }
         // A timeout with an open call says that the coordinator has proof of a
         // model that was still busy. What the call used is another question.
@@ -256,7 +288,7 @@ impl ProviderReport {
     pub(in crate::suite) fn work(&self) -> impl Iterator<Item = &ProviderCall> {
         self.calls
             .iter()
-            .filter(|call| matches!(call.outcome, CallOutcome::Accepted | CallOutcome::Uncertain))
+            .filter(|call| !matches!(call.outcome, CallOutcome::Refused | CallOutcome::Unsent))
     }
 
     fn sum(&self, field: impl Fn(&ProviderCall) -> Measure<u64>) -> Result<Value> {

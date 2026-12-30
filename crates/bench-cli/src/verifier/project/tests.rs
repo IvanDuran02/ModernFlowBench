@@ -127,11 +127,13 @@ fn example() -> (Record, Tree) {
         "../../../../bench-core/src/suite/prepared/example.json"
     ))
     .unwrap();
-    let record = Record::read(
+    let mut record = Record::read(
         example["record"].to_string().as_bytes(),
         example["digest"].as_str().unwrap(),
     )
     .unwrap();
+    let output = ["--target-dir", "/tmp/out"].map(String::from);
+    record.recipe.argv.extend(output);
     let files = example["source"]
         .as_object()
         .unwrap()
@@ -256,6 +258,88 @@ fn both_the_review_and_original_snapshot_are_required_before_installation() {
     assert!(review(&record, Probe::Executable, None, prepared::LIMITS, 2).is_err());
 }
 
+/// An edit could change an alias or another program that starts Cargo, and with
+/// it the profile. In another output folder the lookup misses an edit's file.
+#[test]
+fn a_cargo_recipe_builds_into_the_output_folder() {
+    let (record, base) = example();
+    let recipe = |argv: &[&str]| {
+        let mut record = record.clone();
+        record.recipe.argv = argv.iter().map(|&arg| arg.into()).collect();
+        record
+    };
+    let named = |record: &Record| review(record, Probe::Executable, None, prepared::LIMITS, 2);
+    const CARGO: &str = "/tools/bin/cargo";
+    const OUT: [&str; 2] = ["--target-dir", "/tmp/out"];
+    for refused in [
+        &[CARGO][..],
+        &[CARGO, OUT[0], OUT[1]],
+        &[CARGO, "graded", OUT[0], OUT[1]],
+        &[CARGO, "b", OUT[0], OUT[1]],
+        &[CARGO, "run", "--package", "xtask", OUT[0], OUT[1]],
+        &[CARGO, "--frozen", "build", OUT[0], OUT[1]],
+        &[CARGO, "build", "--frozen"],
+        &[CARGO, "build", OUT[0]],
+        &[CARGO, "build", OUT[1], OUT[0]],
+        &[CARGO, "build", OUT[0], "--frozen", OUT[1]],
+        &[CARGO, "build", OUT[0], "/tmp/out/debug"],
+        &[CARGO, "build", "--target-dir=/tmp/out/x"],
+        &[CARGO, "build", OUT[0], OUT[1], OUT[0], OUT[1]],
+        &[CARGO, "build", OUT[0], OUT[1], OUT[0], "/tmp/out/x"],
+        &[CARGO, "build", OUT[0], OUT[1], "--target-dir=/tmp/out/x"],
+    ] {
+        let mut refused = recipe(refused);
+        // The reason is the command, also where the artifact looks like a
+        // profile with the name of a folder in its own output.
+        refused.recipe.artifact = "debug/debug/tool".into();
+        let argv = &refused.recipe.argv;
+        let Err(Error::Unsupported(message)) = named(&refused) else {
+            panic!("accepted {argv:?}");
+        };
+        assert!(message.contains("--target-dir /tmp/out"), "{message}");
+        // Nobody can approve it with a document from elsewhere either.
+        let mut pin = named(&record).unwrap();
+        pin.prepared_digest = refused.digest().try_into().unwrap();
+        assert_eq!(
+            opened(&base, &refused, pin),
+            Err(Error::Unsupported(message))
+        );
+    }
+    for accepted in [
+        &[CARGO, "build", OUT[0], OUT[1]][..],
+        &[CARGO, "build", OUT[0], OUT[1], "--release", "--bin", "tool"],
+        &[
+            CARGO,
+            "build",
+            "--config",
+            "build.target-dir='/tmp/out/x'",
+            OUT[0],
+            OUT[1],
+        ],
+    ] {
+        assert!(named(&recipe(accepted)).is_ok(), "{accepted:?}");
+    }
+    // Another build program needs none of this.
+    let mut script = recipe(&["/usr/bin/make", "all"]);
+    let tool = script.tools[CARGO].clone();
+    script.tools.insert("/usr/bin/make".into(), tool);
+    assert!(named(&script).is_ok());
+}
+
+/// Open the project with a document that names this record.
+fn opened(base: &Tree, record: &Record, pin: Verification) -> Result<()> {
+    let dir = crate::broker::tests::Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let capacity = Capacity {
+        available: Limits::FIXTURE,
+        committed: Limits::default(),
+        emergency: Limits::default(),
+        enforced: true,
+    };
+    let (tools, approved) = (Installation::default(), pin.digest());
+    Project::open(&store, base, record, tools, pin, &approved, capacity).map(|_| ())
+}
+
 /// If an edit deletes `examples/tool.rs` in the first of these projects, the
 /// lookup would find the ordinary program `tool` in the folder of the profile.
 #[test]
@@ -263,8 +347,8 @@ fn a_profile_cannot_have_the_name_of_a_folder_in_it() {
     let (record, base) = example();
     let cargo = |options: &[&str], artifact: &str| {
         let mut record = record.clone();
-        let command = ["/tools/bin/cargo", "build", "--frozen"];
-        record.recipe.argv = command.iter().chain(options).map(|&s| s.into()).collect();
+        let options = options.iter().map(|&option| option.into());
+        record.recipe.argv.extend(options);
         record.recipe.artifact = artifact.into();
         record
     };
@@ -283,17 +367,10 @@ fn a_profile_cannot_have_the_name_of_a_folder_in_it() {
         // Nobody can approve it with a document from elsewhere either.
         let mut pin = named(&record).unwrap();
         pin.prepared_digest = refused.digest().try_into().unwrap();
-        let dir = crate::broker::tests::Scratch::new();
-        let store = Store::create(&dir.0.join("store")).unwrap();
-        let capacity = Capacity {
-            available: Limits::FIXTURE,
-            committed: Limits::default(),
-            emergency: Limits::default(),
-            enforced: true,
-        };
-        let (tools, approved) = (Installation::default(), pin.digest());
-        let result = Project::open(&store, &base, &refused, tools, pin, &approved, capacity);
-        assert_eq!(result.err(), Some(Error::Unsupported(message)));
+        assert_eq!(
+            opened(&base, &refused, pin),
+            Err(Error::Unsupported(message))
+        );
     }
     for artifact in [
         "examples/tool",

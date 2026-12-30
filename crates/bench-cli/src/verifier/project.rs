@@ -46,12 +46,25 @@ pub fn review(
     {
         return Err(Error::Unsupported("prepared Cargo project required"));
     }
+    let argv = &prepared.recipe.argv;
+    let cargo = argv[0] == "/tools/bin/cargo";
+    // An alias or another program could take the profile from the project, and
+    // the lookup of an edit's file starts at `/tmp/out`.
+    let builds = argv.get(1).is_some_and(|arg| arg == "build");
+    let mut pairs = argv.windows(2);
+    let placed = pairs.any(|pair| pair == ["--target-dir", "/tmp/out"]);
+    let outputs = argv.iter().filter(|arg| arg.starts_with("--target-dir"));
+    if cargo && !(builds && placed && outputs.count() == 1) {
+        return Err(Error::Unsupported(
+            "a Cargo recipe needs `cargo build` with `--target-dir /tmp/out` exactly once",
+        ));
+    }
     // An edit can remove an explicit target, so the verifier also looks without
     // the first folder. Where that is the profile, `examples/examples/tool`
     // would lead to `examples/tool`, another program of the same build.
     let folders: Vec<_> = prepared.recipe.artifact.splitn(3, '/').collect();
     let repeated = matches!(folders[..], [first, second, _] if first == second);
-    if repeated && prepared.recipe.argv[0] == "/tools/bin/cargo" {
+    if repeated && cargo {
         return Err(Error::Unsupported(
             "the Cargo profile has the name of a folder in its own output, such as `examples`",
         ));

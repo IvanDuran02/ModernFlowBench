@@ -2,7 +2,7 @@
 
 [Sender](../crates/bench-cli/src/remote/curl.rs) · [Reply](../crates/bench-cli/src/remote/reply.rs) · [Meaning](../crates/bench-cli/src/remote/go.rs) · [Key](../crates/bench-cli/src/remote/key.rs) · [Connection](../crates/bench-cli/src/remote/connection.rs) · [Tests](../crates/bench-cli/src/remote/tests.rs) · [Lab](../crates/bench-cli/src/remote/lab.rs)
 
-`bench run` and `bench resume` send the requests of an agent to OpenCode Go with your key. Each request goes out once. Afterwards this part says what is certain and what the answer means for the [broker](broker.md). **So far it has only talked to a fake provider** in a sandbox without a way out.
+`bench run` and `bench resume` send the requests of an agent to OpenCode Go with your key. A request goes out again only if its reply [broke off](trials.md#a-reply-that-breaks-off). After each one this part says what is certain and what the answer means for the [broker](broker.md). **So far it has only talked to a fake provider** in a sandbox without a way out.
 
 ## With bench run
 

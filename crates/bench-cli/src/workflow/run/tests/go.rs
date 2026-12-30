@@ -126,6 +126,28 @@ fn a_used_up_allowance_of_go_costs_no_place() {
     assert_eq!(chats(&go), 5);
 }
 
+/// The connection breaks in the middle of the first reply.
+#[test]
+fn a_broken_reply_of_go_is_asked_for_again_in_the_same_place() {
+    let Some(bench) = bench() else { return };
+    let go = Go::new();
+    let mut broken = paid("go");
+    broken["answer"] = json!("data: {\"choices\":[{\"delta\":{\"con");
+    broken["exit"] = json!(56);
+    go.chat(&[broken, paid("go")]);
+    let (shown, _) = visit(&bench, &go, How::First);
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!((places(shown.progress), chats(&go)), ((6, 6), 7));
+    let kept = kept(&bench);
+    let first: Vec<_> = kept.lines().filter(|line| line.starts_with("1 ")).collect();
+    assert_eq!(first.len(), 2, "{kept}");
+    assert!(first.contains(&"1 Calls: 1 answered"), "{kept}");
+    assert!(
+        first.iter().any(|line| line.ends_with("(curl 56)")),
+        "{kept}"
+    );
+}
+
 /// Otherwise every place that is left would be used up without an answer.
 #[test]
 fn a_missing_connection_before_a_launch_costs_no_place() {

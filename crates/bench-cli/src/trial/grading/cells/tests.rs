@@ -189,6 +189,18 @@ fn record(dir: &Path, plan: &Locked, count: usize, example: Example) {
                 _ => report["commands"] = json!([]),
             }
         }
+        if example == Example::Missing && arm == "ordinary" && heavy {
+            // Repeat a check on unchanged files. A later step masks
+            // the status both times.
+            report["commands"][0]["steps"] = json!([["cargo", "test"], ["cargo", "build"]]);
+            let mut repeat = report["commands"][0].clone();
+            repeat["start_ms"] = json!(60);
+            repeat["end_ms"] = json!(85);
+            report["commands"].as_array_mut().unwrap().push(repeat);
+        }
+        if example == Example::Missing && arm == "portable_current" && !heavy {
+            report["commands"][0]["status"] = json!("unfinished");
+        }
         if example == Example::Missing && arm == "ordinary" && !heavy {
             // 20 ms for a completed check, 7 ms for mixed work and no
             // known end for the last command.
@@ -247,7 +259,7 @@ fn regrade(store: &Grades<'_>, cells: &[CellRecord]) -> Sha {
 
 fn check_timing(summary: &str, rows: &str, secondary: bool) {
     if secondary {
-        assert!(summary.contains("Time covers 1 round on 1 task with verdicts"));
+        assert!(summary.contains("Time covers 1 round on 1 task with verdicts in both arms. Check shares use 0 rounds with both reports."));
     } else {
         assert!(summary.contains("Time covers 2 rounds on 2 tasks with verdicts"));
         assert!(summary.contains(concat!(
@@ -257,6 +269,34 @@ fn check_timing(summary: &str, rows: &str, secondary: bool) {
         )));
     }
     assert!(rows.contains("Harness checks 1 passed, 0 failed"));
+}
+
+fn check_results(text: &str, html: &str) {
+    let row = text
+        .lines()
+        .find(|line| {
+            line.starts_with("portable_current ")
+                && line.split_whitespace().nth(1) == Some("passed")
+        })
+        .unwrap();
+    assert_eq!(
+        row.split_whitespace().collect::<Vec<_>>(),
+        ["portable_current", "passed", "2", "0", "0"]
+    );
+    assert!(html.contains(
+        "<th scope=row>portable_current</th><td>passed</td><td>2</td><td>0</td><td>0</td>"
+    ));
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with('#') && line.contains("bare   fail (regression)"))
+    );
+    for output in [text, html] {
+        assert!(
+            output
+                .contains("Ordinary got 1 of 2 scheduled task attempts right. 1 failed, 0 invalid")
+        );
+        assert!(output.contains("model 20 ms, provider limit 5 ms, paused 0 ms, unknown 0 ms, checks 20 ms, mixed 0 ms, other tools 0 ms, idle 155 ms"));
+    }
 }
 
 #[test]
@@ -317,9 +357,13 @@ fn report_from_private_journals() {
                 assert_eq!(doc["lower_ppm"], -1_000_000);
                 assert_eq!(doc["upper_ppm"], 1_000_000);
                 assert_eq!(doc["arms"][1]["name"], arm.unwrap_or("portable_current"));
+                assert_eq!(doc["sealed"], name != "open");
                 assert!(html.contains("default-src 'none'"));
                 assert!(text.contains("Bare got "));
                 for output in [&text, &html] {
+                    let treatment = arm.unwrap_or("portable_current");
+                    let direction = format!("The difference ({treatment} minus ordinary)");
+                    assert!(output.contains(&direction));
                     assert!(output.contains("lies between -100 and 100 percentage points"));
                     assert_eq!(output.contains("Open run."), name == "open");
                     assert!(!output.contains("the run is still open"));
@@ -358,6 +402,9 @@ fn report_from_private_journals() {
                         assert!(html.contains("Exploratory regrade"));
                         assert_eq!(doc["arms"][0]["final_checks"]["passed"], json!([0, 2, 0]));
                     } else {
+                        if arm.is_none() {
+                            check_results(&text, &html);
+                        }
                         assert!(html.contains("1 pass (synthetic)"));
                         assert_eq!(doc["arms"][0]["final_checks"]["passed"], json!([1, 1, 0]));
                     }
@@ -395,6 +442,10 @@ fn report_from_private_journals() {
                     assert_eq!(doc["sealed"], false);
                     assert_eq!(doc["arms"][0]["unrun"], 0);
                     if count == 0 {
+                        for output in [&text, &html] {
+                            assert!(output.contains("Time covers 0 rounds on 0 tasks"));
+                            assert!(output.contains("Check shares use 0 rounds"));
+                        }
                         assert_eq!(doc["arms"][0]["not_run_yet"], 2);
                         assert_eq!(doc["arms"][0]["paired"]["total_ms"], Value::Null);
                         assert_eq!(doc["arms"][0]["paired"]["reason"], "no_pairs");
@@ -410,9 +461,7 @@ fn report_from_private_journals() {
                 Err(Error::Refused(Refusal::Config("treatment")))
             ));
         }
-        if count < all {
-            export("open", None, None);
-        }
+        export("open", None, None);
         let cells = store.close(None).unwrap();
         export("closed", None, None);
         if count == all {
@@ -494,9 +543,15 @@ fn report_gate_and_task_weights() {
                 assert_eq!(doc["evaluation_exit_code"], 3);
                 for output in [report.text(), report.html()] {
                     assert!(output.contains("incomplete (exit 3) because a verdict is missing"));
+                    assert!(!output.contains("failed its regression gate"));
                     if example == Example::Missing {
                         assert!(output.contains("Time (partly reported)"));
                         assert!(output.contains("checks 20 ms, mixed 7 ms"));
+                        assert!(output.contains("model 15 ms, provider limit 5 ms, paused 15 ms, unknown 0 ms, checks 35 ms, mixed 0 ms, other tools 0 ms, idle 30 ms"));
+                        assert!(output.contains("Check share 35 ms / 80 ms"));
+                        assert!(output.contains("Repeats 1 (25 ms)"));
+                        assert!(output.contains("0 passed, 0 failed, 0 unfinished, 2 unknown."));
+                        assert!(output.contains("0 passed, 0 failed, 1 unfinished, 0 unknown."));
                     }
                 }
                 if example == Example::Missing {
@@ -526,6 +581,10 @@ fn report_gate_and_task_weights() {
                 // task of weight 1. Only two of those three have both reports.
                 assert_eq!(doc["paired_rounds"], 4);
                 assert_eq!(doc["reported_rounds"], 3);
+                for output in [report.text(), report.html()] {
+                    assert!(output.contains("Time covers 4 rounds on 2 tasks with verdicts in both arms. Check shares use 3 rounds with both reports."));
+                    assert!(output.contains("Portable current got 4 of 6 scheduled task attempts right. 0 failed, 2 invalid"));
+                }
                 let [a, b] = [0, 1].map(|i| &doc["arms"][i]["paired"]);
                 assert_eq!(a["total_ms"], 3100);
                 assert_eq!(a["weighted_mean_ms"], 400);

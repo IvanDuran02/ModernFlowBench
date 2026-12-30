@@ -76,7 +76,12 @@
       "properties": {
         "version": { "$ref": "#/$defs/version" },
         "session": { "$ref": "#/$defs/session" },
-        "answer": { "$ref": "#/$defs/text" }
+        "answer": { "$ref": "#/$defs/text" },
+        "dropped": {
+          "description": "The beginning of requests that nobody sent",
+          "type": "string",
+          "minLength": 1
+        }
       }
     }
   }

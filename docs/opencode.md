@@ -28,14 +28,14 @@ An arm with OpenCode settings, agents, commands, plugins or skills is refused be
 
 ## Answer and calls
 
-The answer is the text of the last step, after all work in the background. OpenCode has to exit with 0 and report that this step ended normally. Everything else follows the [table of endings](trials.md#private-executable-protocol-v3). Output that the relay cannot read counts as `broken_exchange`, so the trial is invalid and neither a loss nor a pass.
+The answer is the text of the last step, after all work in the background. OpenCode has to exit with 0 after a step that ended normally, or that stopped for a call without having one. After a step with a call it always goes on, so if another step is missing, the output is incomplete. Everything else follows the [table of endings](trials.md#private-executable-protocol-v3). Output that the relay cannot read counts as `broken_exchange`, so the trial is invalid and neither a loss nor a pass.
 
 | What the model does | What OpenCode does |
 | --- | --- |
 | Calls `bash` | Runs it as `shell` and says so. The history keeps `bash` |
 | Calls another unknown tool, or sends arguments that are no JSON | Reports the mistake to the model, which can go on |
 | Calls a tool with a name over 64 characters, or without a name | Repeats a long name, which the coordinator refuses (`refused`). Without a name it exits with 1 (`exited`) |
-| Stops with `tool_calls`, but calls nothing | Exits with 0. Its last step did not end normally, so the trial is `interrupted` |
+| Stops with `tool_calls`, but calls nothing | Exits with 0, after its work in the background. The text of this step is the answer, and the edit is graded like any other. Without text the trial ends as `protocol` like any empty answer |
 | Replies with nothing, stops at the token limit or gives an unknown reason for stopping | Asks again. After three replies without an answer or without an end it exits with 1 |
 | Starts a command that takes longer than its limit | Moves it to the background, waits for it before it exits and tells the model the result |
 | Leaves a process behind | Does not wait for it, even if the process holds the output open |
@@ -58,4 +58,4 @@ The ordinary tests use a stand-in that prints the events of OpenCode. The lab ne
 cargo test --locked --release -p modernflowbench --lib -- --ignored --test-threads=4 harness::opencode::lab
 ```
 
-Set `BENCH_TEST_OPENCODE` if the program is not `/usr/bin/opencode`. The lab edits with both kinds of tools, runs a failing command and answers. It also covers unknown tools, processes left behind, idle connections, also after the end, a deadline, a cancellation, three signals during an open call, replies that OpenCode cannot use, and an end while the call for a title is open, late or only half sent.
+Set `BENCH_TEST_OPENCODE` if the program is not `/usr/bin/opencode`. The lab edits with both kinds of tools, runs a failing command and answers. It also covers unknown tools, processes left behind, idle connections, also after the end, a deadline, a cancellation, three signals during an open call, replies that OpenCode cannot use or that stop for a call without having one, and an end while the call for a title is open, late or only half sent.

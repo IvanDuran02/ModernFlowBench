@@ -468,3 +468,44 @@ fn opencode_ends_while_it_still_asks_for_a_title() {
         assert_eq!(left.is_empty(), !late);
     }
 }
+
+/// OpenCode has nothing left to do then, not even in the background.
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_ends_after_a_reply_without_the_call_it_stopped_for() {
+    let none = |text: &str| {
+        let mut reply = says(text);
+        reply["finish_reason"] = json!("tool_calls");
+        reply
+    };
+    let mut listed = none("That is all.");
+    listed["message"]["tool_calls"] = json!([]);
+    let edit = "echo 'UPTO(30, \"15\")' >> src/rates.def";
+    let slow = json!({"command":format!("sleep 3; {edit}"),"timeout":1000});
+    let edit = || shell(edit);
+    let answered = (End::Collected, Some("That is all."));
+    for (script, end) in [
+        (vec![edit(), none("That is all.")], answered),
+        (vec![edit(), listed], answered),
+        (vec![edit(), none("")], (End::Protocol, None)),
+        // It waits for its command, and the model hears of the result.
+        (
+            vec![
+                calls(&[("shell", slow)]),
+                none("Wait."),
+                none("That is all."),
+            ],
+            answered,
+        ),
+    ] {
+        let plan = plan("deepseek-v4-flash", 60);
+        let (trial, seen) = run(&plan, &NEVER, &mut |n| script[n].clone());
+        let report = trial.report();
+        assert_eq!((report.end, report.answer.as_deref()), end, "{report:?}");
+        assert_eq!(seen.len(), script.len());
+        if end == answered {
+            let edit = trial.edit().unwrap().patch();
+            assert_eq!(edit.paths().collect::<Vec<_>>(), ["src/rates.def"]);
+        }
+    }
+}

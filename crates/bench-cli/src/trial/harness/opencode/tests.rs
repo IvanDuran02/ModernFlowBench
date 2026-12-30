@@ -136,7 +136,18 @@ fn opencode_answers_with_its_last_step() {
     let failed = [start("a"), text("a", "It fails."), json!({"type":"retry"})];
     let late = [text("a", "It fails."), finish("a", "error")];
     assert_eq!(print(&[&failed, &last, &late], ""), answer);
+    // It stopped for a call that the reply did not have.
+    let nothing = [
+        start("b"),
+        text("b", "It wörks."),
+        finish("b", "tool-calls"),
+    ];
+    assert_eq!(print(&[&nothing], ""), answer);
+    assert_eq!(print(&[&first, &nothing], ""), answer);
+    let late = [start("a"), finish("a", "tool-calls"), first[2].clone()];
+    assert_eq!(print(&[&late], ""), broken);
     // It ended well but never finished, or nobody can tell.
+    assert_eq!(print(&[&[start("a"), finish("a", "length")]], ""), broken);
     assert_eq!(print(&[], ""), broken);
     assert_eq!(print(&[&first], ""), broken);
     assert_eq!(print(&[&last, &[start("c")]], ""), broken);

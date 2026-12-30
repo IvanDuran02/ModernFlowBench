@@ -1,0 +1,273 @@
+use super::{installed::executable, *};
+use modernflowbench_core::suite::{fixture::Prepared, prepared::Tool};
+use std::collections::BTreeMap;
+
+const CARGO: &str = "/tools/bin/cargo";
+const DRIVER: &str = "/tools/lib/driver.so";
+const CC: &str = "/usr/bin/cc";
+const LINKER: &str = r#"target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc-14""#;
+
+fn tool(bytes: &[u8]) -> Tool {
+    Tool {
+        sha256: format!("{:x}", Sha256::digest(bytes)).try_into().unwrap(),
+        bytes: bytes.len() as u64,
+        executable: true,
+    }
+}
+
+/// A plan whose project was prepared with these tools.
+pub(in crate::trial) fn lock_prepared(
+    project: Fixture,
+    tools: BTreeMap<String, Tool>,
+    argv: Vec<String>,
+) -> Locked {
+    let origin = json!({"vcs":"git","source":"commit","history":"full"});
+    let mut project = Prepared::of(project, &origin, BTreeMap::new(), None);
+    project.parts.record.tools = tools;
+    project.parts.record.recipe.argv = argv;
+    project.pin = project.verifier(2);
+    let mut request = request();
+    request.expected.model_id = Some("gpt-5".to_owned().try_into().unwrap());
+    let draft = project.propose(request).unwrap();
+    let digest = draft.digest().to_owned();
+    draft.lock(&digest).unwrap()
+}
+
+/// The bytes of each tool are its own place.
+fn plan(places: &[&str], argv: &[&str]) -> Locked {
+    let tools = places.iter().map(|p| ((*p).into(), tool(p.as_bytes())));
+    let argv = argv.iter().map(|arg| (*arg).into()).collect();
+    lock_prepared(Fixture::load(), tools.collect(), argv)
+}
+
+fn project() -> Locked {
+    plan(
+        &[CARGO, DRIVER, CC],
+        &[CARGO, "build", "--config", "a.b=1", "--config", LINKER],
+    )
+}
+
+/// One copy of these tools on this computer.
+struct Copy(Scratch, Vec<&'static str>);
+
+impl Copy {
+    fn new(places: &[&'static str]) -> Self {
+        let copy = Self(Scratch::new(), places.into());
+        for place in places {
+            executable(&copy.file(place), place.as_bytes());
+        }
+        copy
+    }
+    fn file(&self, place: &str) -> PathBuf {
+        self.0.0.join(place.replace('/', "_"))
+    }
+    fn tools(&self) -> Installation {
+        crate::prepare::tests::installation(self.1.iter().map(|p| (*p, self.file(p))))
+    }
+}
+
+fn copy() -> Copy {
+    Copy::new(&[CARGO, DRIVER, CC])
+}
+
+pub(in crate::trial) fn create<'p>(
+    host: Box<dyn Host>,
+    dir: &Path,
+    plan: &'p Locked,
+    worker: &[u8],
+    tools: Installation,
+    limits: Limits,
+) -> Result<Runner<'p>> {
+    let worker = (worker, None);
+    Runner::create_worker(host, dir, plan, setup().stamp, worker, tools, limits)
+}
+
+pub(in crate::trial) fn start<'p>(
+    fake: &Fake,
+    plan: &'p Locked,
+    tools: Installation,
+) -> Result<Runner<'p>> {
+    let host = Box::new(fake.clone());
+    create(host, &fake.dir(), plan, WORKER, tools, setup().limits)
+}
+
+fn open<'p>(fake: &Fake, plan: &'p Locked, tools: Installation) -> Result<Runner<'p>> {
+    Runner::open_worker(Box::new(fake.clone()), &fake.dir(), plan, None, tools)
+}
+
+fn wrong(place: &str) -> Option<Error> {
+    Some(Error::Tools(prepare::Error::Tool(place.into())))
+}
+
+/// The same bytes in a new file, as after a repeated installation.
+fn rewrite(file: &Path, bytes: &[u8]) {
+    fs::remove_file(file).unwrap();
+    executable(file, bytes);
+}
+
+#[test]
+fn every_arm_gets_exactly_the_checked_tools() {
+    let (plan, copy) = (project(), copy());
+    let fake = Fake::new(|inside, _| inside.answer());
+    let mut runner = start(&fake, &plan, copy.tools()).unwrap();
+    for _ in plan.schedule() {
+        assert_eq!(run_next(&mut runner).unwrap().report().end, End::Collected);
+    }
+    let env = [
+        ("PATH", "/tools/bin:/usr/bin"),
+        ("CARGO_HOME", "/tmp/cargo"),
+        ("CARGO_NET_OFFLINE", "true"),
+        (
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+            "/usr/bin/gcc-14",
+        ),
+    ];
+    let env = env.map(|(name, value)| ["--setenv", name, value].map(String::from));
+    // The system's own compiler is checked, but it is already in `/usr`.
+    let files = [CARGO, DRIVER].map(|place| {
+        let file = copy.file(place).into_os_string().into_string().unwrap();
+        ["--ro-bind".into(), file, place.into()]
+    });
+    let supplied = fake.0.supplied.lock().unwrap();
+    assert_eq!(supplied.len(), plan.schedule().len());
+    for worker in &*supplied {
+        assert_eq!(*worker, [env.concat(), files.concat()]);
+    }
+}
+
+#[test]
+fn a_run_needs_the_tools_of_its_preparation() {
+    let (plan, copy) = (project(), copy());
+    let fake = Fake::new(|inside, _| inside.answer());
+    assert_eq!(fake.create(&plan).err(), wrong(CARGO));
+    // Even a tool that no worker gets on its own.
+    for place in [DRIVER, CC] {
+        executable(&copy.file(place), b"other");
+        assert_eq!(start(&fake, &plan, copy.tools()).err(), wrong(place));
+        executable(&copy.file(place), place.as_bytes());
+    }
+    let more = Copy::new(&[CARGO, DRIVER, CC, "/tools/more"]);
+    let refused = start(&fake, &plan, more.tools());
+    assert_eq!(refused.err(), wrong("/tools/more"));
+    assert!(!fake.dir().exists());
+    let unprepared = locked();
+    let refused = start(&fake, &unprepared, copy.tools());
+    assert_eq!(refused.err(), wrong(CARGO));
+
+    drop(start(&fake, &plan, copy.tools()).unwrap());
+    assert_eq!(fake.open(&plan).err(), wrong(CARGO));
+    executable(&copy.file(CC), b"other");
+    assert_eq!(open(&fake, &plan, copy.tools()).err(), wrong(CC));
+    // An update can leave the old toolchain at another place.
+    let kept = self::copy();
+    let mut runner = open(&fake, &plan, kept.tools()).unwrap();
+    assert_eq!(run_next(&mut runner).unwrap().report().end, End::Collected);
+}
+
+#[test]
+fn tools_are_read_again_before_a_launch_if_somebody_wrote_them() {
+    let (plan, copy) = (project(), copy());
+    let fake = Fake::new(|inside, _| inside.answer());
+    let mut runner = start(&fake, &plan, copy.tools()).unwrap();
+    let count = |runner: &Runner<'_>| runner.receipts().unwrap().len();
+    for (cell, place) in [DRIVER, CC].into_iter().enumerate() {
+        // Between two trials.
+        rewrite(&copy.file(place), b"other");
+        assert_eq!(run_next(&mut runner).err(), wrong(place));
+        assert_eq!(count(&runner), 2 * cell);
+        rewrite(&copy.file(place), place.as_bytes());
+
+        // While the sandbox opens.
+        let file = copy.file(place);
+        ON_OPEN.set(Some(Box::new(move || rewrite(&file, b"other"))));
+        let trial = run_next(&mut runner).unwrap();
+        assert_eq!(trial.report().end, End::NotStarted);
+        let detail = format!("prepared tool changed: {place}");
+        assert_eq!(trial.report().detail, Some(detail));
+        assert_eq!(runner.turn().unwrap().unwrap().cell, cell);
+
+        // The same bytes are still the tool that was approved.
+        let file = copy.file(place);
+        rewrite(&file, place.as_bytes());
+        ON_OPEN.set(Some(Box::new(move || rewrite(&file, place.as_bytes()))));
+        let trial = run_next(&mut runner).unwrap();
+        assert_eq!(
+            (trial.report().cell, trial.report().end),
+            (cell, End::Collected)
+        );
+    }
+}
+
+#[test]
+fn tools_written_during_a_trial_invalidate_it_in_every_arm() {
+    let (plan, copy) = (project(), copy());
+    let started = AtomicU64::new(0);
+    let fake = Fake::new(move |inside, _| {
+        // Without the change, a missing answer would count as a loss.
+        if started.fetch_add(1, Ordering::Relaxed) % 4 < 2 {
+            inside.answer();
+        }
+    });
+    let mut runner = start(&fake, &plan, copy.tools()).unwrap();
+    for place in plan.schedule().iter().zip([DRIVER, CC].iter().cycle()) {
+        let (file, place) = (copy.file(place.1), *place.1);
+        let stop = move || rewrite(&file, place.as_bytes());
+        *fake.0.stopping.lock().unwrap() = Some(Box::new(stop));
+        let trial = run_next(&mut runner).unwrap();
+        assert_eq!(trial.report().end, End::Interrupted);
+        let detail = format!("prepared tool changed: {place}");
+        assert_eq!(trial.report().detail, Some(detail));
+    }
+    assert!(runner.turn().unwrap().is_none());
+}
+
+#[test]
+fn a_record_cannot_replace_the_installed_program() {
+    let with_program = |places: &[&'static str]| {
+        let (plan, copy) = (plan(places, &[CARGO]), Copy::new(places));
+        let fake = Fake::new(|_, _| {});
+        let agent = Installed::inspect(Path::new("/usr/bin/true"), plan.expected(), None).unwrap();
+        let runner = Runner::create_worker(
+            Box::new(fake.clone()),
+            &fake.dir(),
+            &plan,
+            setup().stamp,
+            (&agent.relay(), Some(agent)),
+            copy.tools(),
+            setup().limits,
+        );
+        let files = runner.map(|runner| runner.extra.arguments()[1].len() / 3);
+        assert_eq!(files.is_ok(), fake.dir().exists());
+        files
+    };
+    // The program and Cargo have a place each.
+    assert_eq!(with_program(&[CARGO]), Ok(2));
+    assert_eq!(
+        with_program(&[CARGO, "/tools/agent"]).err(),
+        wrong("/tools/agent")
+    );
+}
+
+#[test]
+fn only_mounted_tools_change_the_sandbox() {
+    let digest = |plan: &Locked, tools| {
+        let fake = Fake::new(|_, _| {});
+        let runner = start(&fake, plan, tools).unwrap();
+        runner.run.setup().sandbox_digest.clone()
+    };
+    let host = Fake::new(|_, _| {}).digest();
+    assert_eq!(*digest(&locked(), Installation::default()), *host);
+    // Everything that this build used is in `/usr`.
+    let system = plan(&[CC], &[CC]);
+    assert_eq!(*digest(&system, Copy::new(&[CC]).tools()), *host);
+    let mut seen = vec![host.try_into().unwrap()];
+    for (tools, argv) in [
+        (&[CARGO, CC][..], &[CARGO][..]),
+        (&[CARGO, DRIVER, CC], &[CARGO]),
+        (&[CARGO, CC], &[CARGO, LINKER]),
+    ] {
+        let digest = digest(&plan(tools, argv), Copy::new(tools).tools());
+        assert!(!seen.contains(&digest));
+        seen.push(digest);
+    }
+}

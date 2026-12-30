@@ -602,12 +602,17 @@ fn report_gate_and_task_weights() {
 
 #[test]
 fn a_saved_report_outlives_the_tools_of_its_suite() {
+    use crate::{
+        prepare::tests::installation,
+        trial::tests::{installed::executable, prepared::start},
+    };
     use modernflowbench_core::suite::{
         Profile,
         fixture::{Offers, Prepared},
     };
 
-    let prepared = Prepared::load();
+    let origin = json!({"vcs":"git","source":"commit","history":"full"});
+    let prepared = Prepared::of(Fixture::load(), &origin, Default::default(), None);
     let mut settings = request();
     settings.config.profiles = vec![Profile::Ordinary, Profile::Current];
     let draft = prepared.propose(settings).unwrap();
@@ -618,11 +623,15 @@ fn a_saved_report_outlives_the_tools_of_its_suite() {
 
     let plan = suites.plan(&id).unwrap();
     let host = Fake::new(|worker, _| worker.answer());
-    let mut runner = host.create(&plan).unwrap();
+    let tool = state.0.join("cargo");
+    executable(&tool, b"tool");
+    let tools = installation([("/tools/bin/cargo", tool.clone())]);
+    let mut runner = start(&host, &plan, tools).unwrap();
     let dir = runner.dir.clone();
     let turn = runner.turn().unwrap().unwrap();
     runner.run(turn, None, &never()).unwrap();
     drop(runner);
+    fs::remove_file(tool).unwrap();
     let store = Grades::open(&dir, &plan).unwrap();
     let mut driver = Offers::new(prepared.pin.clone());
     let receipt = &store.receipts().unwrap()[0];

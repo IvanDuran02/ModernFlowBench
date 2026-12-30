@@ -1,6 +1,7 @@
 //! The coordinator against a sandbox in this process. Its workers are threads,
 //! and every event is noted together with what the journal says at that time.
 pub(super) mod installed;
+pub(super) mod prepared;
 use super::{
     sandbox::{Room, Stopped},
     *,
@@ -101,6 +102,7 @@ struct Shared {
     lasting: AtomicBool,
     /// What each worker got.
     memory: Mutex<Vec<u64>>,
+    supplied: Mutex<Vec<[Vec<String>; 2]>>,
     /// Runs when a sandbox stops.
     stopping: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
@@ -133,6 +135,7 @@ impl Fake {
             exit: Mutex::new((Some(0), Some(0))),
             lasting: AtomicBool::new(false),
             memory: Mutex::default(),
+            supplied: Mutex::default(),
             stopping: Mutex::default(),
         };
         Self(Arc::new(shared), "fake-1")
@@ -182,10 +185,12 @@ impl Host for Fake {
     }
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
         self.0.note("open");
-        if spec.program.is_none() {
+        if spec.version == wire::SCRIPT {
             assert_eq!(spec.worker, WORKER);
         }
         self.0.memory.lock().unwrap().push(spec.memory);
+        let supplied = spec.extra.arguments();
+        self.0.supplied.lock().unwrap().push(supplied);
         if self.0.broken.swap(false, Ordering::Relaxed) {
             return Err(Error::Sandbox("did not start"));
         }

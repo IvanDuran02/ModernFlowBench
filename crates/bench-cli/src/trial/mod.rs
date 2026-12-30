@@ -4,6 +4,7 @@
 //! The coordinator writes down what it is about to do, starts a worker in a
 //! disposable sandbox, answers its requests, stops everything in the sandbox,
 //! and only then reads what the worker left.
+mod extra;
 mod files;
 pub mod grading;
 pub mod harness;
@@ -19,6 +20,8 @@ use crate::broker::{
     self, Billing, Broker, Id, Purpose, Request, Route, Scope, Simulated, Status, boot_ms,
     storage::{DirectoryLock, is_at, lock},
 };
+use crate::prepare::{self, Installation, Tools};
+use extra::Extra;
 use files::Problem;
 use harness::Installed;
 #[cfg(test)]
@@ -32,6 +35,7 @@ use rusqlite::Connection;
 use sandbox::{Host, Spec, Systemd};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::BTreeSet,
     fs::{self, DirBuilder, File},
     io::{self, Read, Write},
@@ -71,6 +75,9 @@ pub enum Error {
     /// This computer cannot start a sandbox, or cannot say whether an earlier
     /// one has ended. The worker of this turn did not get its task.
     Sandbox(&'static str),
+    /// A tool of the prepared project is missing, has other bytes, or nobody
+    /// prepared the project with it. No worker got a task.
+    Tools(prepare::Error),
     /// Nobody can tell whether this service has ended.
     Stuck(String),
     /// The broker could not end the approval. The trial is recorded, unless
@@ -192,6 +199,10 @@ pub struct Runner<'p> {
     run: Run,
     worker: Vec<u8>,
     program: Option<Installed>,
+    /// The tools of the prepared project, as they were when somebody last
+    /// read all of them.
+    tools: RefCell<Tools>,
+    extra: Extra,
     host: Box<dyn Host>,
     #[cfg(test)]
     crash: Option<&'static str>,
@@ -201,7 +212,8 @@ pub struct Runner<'p> {
 impl<'p> Runner<'p> {
     /// Start a run in a new folder. The path has to be absolute without `..`,
     /// and its parent has to exist. `worker` is an executable file that runs
-    /// with nothing but `/usr` of this system.
+    /// with nothing but `/usr` of this system. A prepared project needs its
+    /// tools as well, see [`Self::create_installed`].
     pub fn create(
         dir: &Path,
         plan: &'p Locked,
@@ -226,7 +238,8 @@ impl<'p> Runner<'p> {
         worker: &[u8],
         limits: Limits,
     ) -> Result<Self> {
-        Self::create_worker(host, dir, plan, stamp, (worker, None), limits)
+        let none = Installation::default();
+        Self::create_worker(host, dir, plan, stamp, (worker, None), none, limits)
     }
 
     fn create_worker(
@@ -235,6 +248,7 @@ impl<'p> Runner<'p> {
         plan: &'p Locked,
         stamp: Stamp,
         (worker, program): (&[u8], Option<Installed>),
+        tools: Installation,
         limits: Limits,
     ) -> Result<Self> {
         if worker.is_empty() || worker.len() > MAX_FILE {
@@ -242,6 +256,7 @@ impl<'p> Runner<'p> {
         }
         clean(plan, worker)?;
         host.ready()?;
+        let (tools, extra) = Extra::check(plan, program.as_ref(), tools)?;
         let sha = |hex: String| Sha::try_from(hex).map_err(Refusal::from);
         let setup = Setup {
             stamp,
@@ -249,7 +264,7 @@ impl<'p> Runner<'p> {
                 Some(program) => program.verify(plan)?,
                 None => sha(format!("{:x}", Sha256::digest(worker)))?,
             },
-            sandbox_digest: sha(harness::sandbox(host.digest(), program.as_ref()))?,
+            sandbox_digest: sha(extra.sandbox(&*host, program.as_ref(), &tools))?,
             limits,
         };
         let run = Run::new(plan, setup)?;
@@ -277,6 +292,8 @@ impl<'p> Runner<'p> {
             run,
             worker: worker.to_vec(),
             program,
+            tools: tools.into(),
+            extra,
             host,
             #[cfg(test)]
             crash: None,
@@ -284,7 +301,7 @@ impl<'p> Runner<'p> {
     }
 
     fn open_on(host: Box<dyn Host>, dir: &Path, plan: &'p Locked) -> Result<Self> {
-        Self::open_worker(host, dir, plan, None)
+        Self::open_worker(host, dir, plan, None, Installation::default())
     }
 
     fn open_worker(
@@ -292,14 +309,16 @@ impl<'p> Runner<'p> {
         dir: &Path,
         plan: &'p Locked,
         program: Option<Installed>,
+        tools: Installation,
     ) -> Result<Self> {
         let lock = lock(dir)?;
         let db = journal::open_for(dir, plan)?;
         let object = |id: &str| journal::object(&db, id);
         let run = Run::reopen(plan, &journal::setup(&db)?, object)?;
         grading::require_open(dir, &run)?;
+        let (tools, extra) = Extra::check(plan, program.as_ref(), tools)?;
         // Later trials would not be comparable with the earlier ones.
-        if harness::sandbox(host.digest(), program.as_ref()) != *run.setup().sandbox_digest {
+        if extra.sandbox(&*host, program.as_ref(), &tools) != *run.setup().sandbox_digest {
             return Err(Error::Version);
         }
         let digest = &run.setup().worker_digest;
@@ -310,6 +329,8 @@ impl<'p> Runner<'p> {
         };
         let runner = Self {
             program,
+            tools: tools.into(),
+            extra,
             worker: worker.ok_or_else(|| Refusal::Blob(digest.to_string()))?,
             dir: dir.into(),
             plan,
@@ -482,6 +503,7 @@ impl<'p> Runner<'p> {
         if let Some(program) = &self.program {
             program.verify(self.plan)?;
         }
+        self.tools.borrow_mut().refresh().map_err(Error::Tools)?;
         let db = self.database()?;
         // A turn of another run can have the same number.
         let next = self.at(self.next(&db)?, turn.attempt.clone());
@@ -566,7 +588,8 @@ impl<'p> Runner<'p> {
         let opened = self.host.open(&Spec {
             name: &name,
             worker: &self.worker,
-            program: self.program.as_ref(),
+            extra: &self.extra,
+            version: harness::version(self.program.as_ref()),
             start,
             limits: &setup.limits,
             memory,
@@ -590,6 +613,12 @@ impl<'p> Runner<'p> {
             }
         };
         self.point("opened")?;
+        // Opening took a while, and reading changed files takes time as well.
+        if let Err(error) = self.tools.borrow_mut().refresh() {
+            report.proof = room.stop(None)?.proof;
+            report.detail = Some(extra::changed(&error));
+            return self.finish(report, None, None);
+        }
         // Opening can consume the time needed to run and stop the worker.
         if let Err((_, detail)) = pooled::before_launch(
             pool,
@@ -776,6 +805,9 @@ impl<'p> Runner<'p> {
                 ended = Err(pressure);
             } else if self.program.as_ref().is_some_and(Installed::changed) {
                 ended = Err((End::Interrupted, harness::CHANGED.into()));
+            } else if let Err(error) = self.tools.borrow().check() {
+                // Nobody knows which bytes the worker saw in between.
+                ended = Err((End::Interrupted, extra::changed(&error)));
             } else if let Some(approval) = inference
                 && let Err(reason) = approval.valid()
             {

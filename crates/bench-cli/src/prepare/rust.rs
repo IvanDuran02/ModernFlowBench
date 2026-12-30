@@ -56,7 +56,7 @@ pub(super) fn with_support(
         return Err(Error::Tool("Rust sysroot".into()));
     }
     let mut tools = Installation::system()?;
-    for name in ["bin/cargo", "bin/rustc"] {
+    for name in ["bin/cargo", "bin/rustc", "bin/rustdoc"] {
         tools.0.insert(format!("/tools/{name}"), root.join(name));
     }
     for dir in [

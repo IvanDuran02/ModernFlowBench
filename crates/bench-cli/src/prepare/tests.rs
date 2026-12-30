@@ -4,8 +4,21 @@ mod packages;
 mod suite;
 use super::*;
 use crate::broker::tests::Scratch;
-use modernflowbench_core::suite::File;
+use modernflowbench_core::suite::{File, prepared::Tool};
 use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
+
+/// These files stand in for the tools that a record lists.
+pub(crate) fn installation<'a>(
+    files: impl IntoIterator<Item = (&'a str, std::path::PathBuf)>,
+) -> Installation {
+    let files = files.into_iter();
+    Installation(files.map(|(place, file)| (place.into(), file)).collect())
+}
+
+/// What a record would list for these tools.
+pub(crate) fn pins(tools: Installation) -> std::collections::BTreeMap<String, Tool> {
+    tools.inspect().unwrap().pins
+}
 
 fn project() -> Tree {
     let files = [

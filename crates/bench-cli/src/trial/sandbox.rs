@@ -3,8 +3,9 @@
 //! handle that leads out is the socket to the coordinator.
 use super::{
     Error, Result, Watch,
+    extra::Extra,
     files::{entries, path},
-    harness::Installed,
+    wire,
 };
 use crate::{broker::boot_ms, suite::write};
 use modernflowbench_core::{
@@ -45,7 +46,9 @@ pub(super) struct Spec<'a> {
     pub name: &'a str,
     /// An executable file.
     pub worker: &'a [u8],
-    pub program: Option<&'a Installed>,
+    pub extra: &'a Extra,
+    /// The protocol that this worker speaks.
+    pub version: u8,
     pub start: &'a Start,
     pub limits: &'a Limits,
     /// What is left of the memory limit after the files of the largest arm.
@@ -182,8 +185,9 @@ fn arguments(
     worker: &str,
     limits: &Limits,
     seconds: u64,
-    program: Option<&Installed>,
+    (extra, version): (&Extra, u8),
 ) -> Vec<String> {
+    let [env, files] = extra.arguments();
     let text = |rows: &[&str]| rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>();
     let mut args = text(&["--user", "--pipe", "--wait", "--collect", "--quiet"]);
     args.extend(text(&["--expand-environment=no", "--unit", name]));
@@ -222,20 +226,13 @@ fn arguments(
         "--hostname",
         "sandbox",
     ]));
-    args.extend(text(&["--clearenv", "--setenv", "PATH", "/usr/bin"]));
+    args.push("--clearenv".into());
+    args.extend(env);
     args.extend(text(&[
         "--setenv", "HOME", "/home", "--setenv", "LANG", "C.UTF-8",
     ]));
     args.extend(text(&["--ro-bind", "/usr", "/usr"]));
-    if let Some(program) = program {
-        for (target, path) in program.tools.mounts() {
-            args.extend(text(&[
-                "--ro-bind",
-                path.to_str().expect("checked program path"),
-                target,
-            ]));
-        }
-    }
+    args.extend(files);
     for (target, link) in [
         ("usr/bin", "/bin"),
         ("usr/bin", "/sbin"),
@@ -276,11 +273,7 @@ fn arguments(
         WAIT,
         "sh",
         "/adapter",
-        if program.is_some() {
-            "--mfb-v3"
-        } else {
-            "--mfb-v2"
-        },
+        &format!("--mfb-v{version}"),
     ]));
     args
 }
@@ -330,7 +323,9 @@ impl Host for Systemd {
             tasks: 0,
             inference: None,
         };
-        digest(&json!(["sandbox-1", arguments("", "", &limits, 0, None)]))
+        // Neither do they contain what only some runs supply.
+        let none = (&Extra::default(), wire::SCRIPT);
+        digest(&json!(["sandbox-1", arguments("", "", &limits, 0, none)]))
     }
 
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
@@ -395,7 +390,8 @@ impl Systemd {
             socket.set_read_timeout(Some(TICK))?;
             socket.set_write_timeout(Some(TICK))?;
         }
-        let mut args = arguments(spec.name, &handle, &limits, spec.seconds, spec.program);
+        let kind = (spec.extra, spec.version);
+        let mut args = arguments(spec.name, &handle, &limits, spec.seconds, kind);
         let stdin = match &pin {
             Some((file, _)) => {
                 let start = args
@@ -856,15 +852,22 @@ fn whatever_is_missing_has_a_name() {
 fn installed_launch_binds_the_program_read_only() {
     let file = "/usr/bin/true";
     let expected = modernflowbench_core::suite::fixture::request().expected;
-    let agent = Installed::inspect(Path::new(file), &expected, None).unwrap();
+    let agent = super::Installed::inspect(Path::new(file), &expected, None).unwrap();
+    let (_, extra) = Extra::check(
+        &modernflowbench_core::suite::fixture::locked(),
+        Some(&agent),
+        Default::default(),
+    )
+    .unwrap();
     let limits = super::tests::setup().limits;
-    let args = arguments("unit", "worker", &limits, 1, Some(&agent));
+    let args = arguments("unit", "worker", &limits, 1, (&extra, wire::INSTALLED));
     assert!(
         args.windows(3)
             .any(|w| w == ["--ro-bind", file, "/tools/agent"])
     );
     assert!(args.ends_with(&["/adapter".to_owned(), "--mfb-v3".to_owned()]));
-    let args = arguments("unit", "worker", &limits, 1, None);
+    let none = (&Extra::default(), wire::SCRIPT);
+    let args = arguments("unit", "worker", &limits, 1, none);
     assert!(!args.iter().any(|s| s == file));
     assert_eq!(args.last().unwrap(), "--mfb-v2");
 }

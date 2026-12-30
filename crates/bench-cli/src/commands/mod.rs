@@ -1,6 +1,7 @@
 //! Offline commands for private, registered runs.
 pub mod plan;
 pub mod prepare;
+pub mod run;
 pub mod suite;
 use modernflowbench::{
     output,

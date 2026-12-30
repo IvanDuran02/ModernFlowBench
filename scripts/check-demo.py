@@ -151,7 +151,7 @@ def check(home):
     assert "Usage" in invoke(home, "--help")
     assert "Usage" in invoke(home, "demo", "--help")
     assert invoke(home, "--version").startswith("bench ")
-    assert machine(home, "run", reason="unsupported")["command"] == "run"
+    assert machine(home, "verify", reason="unsupported")["command"] == "verify"
     assert machine(home, "other", reason="usage")["command"] == "unknown"
     for args in [
         ["demo"], ["demo", "--fixture", "./inventory-v1"], ["--ci", *DEMO],

@@ -290,6 +290,13 @@ fn relocation_requires_identical_tools() {
     fake(&copy).verify(pinned).unwrap();
     let replacement = Installation([("/tools/other".into(), copy.clone())].into());
     assert!(replacement.verify(pinned).is_err());
+    // Neither one tool more nor one less is the approved set.
+    let mut more = fake(&copy);
+    more.0.insert("/tools/other".into(), copy.clone());
+    let differs = |place: &str| Some(Error::Tool(place.into()));
+    assert_eq!(more.verify(pinned).err(), differs("/tools/other"));
+    let none = Installation::default().verify(pinned);
+    assert_eq!(none.err(), differs("/tools/bin/cargo"));
     fs::rename(&copy, &first).unwrap();
     assert!(tools.check().is_err());
     let moved = fake(&first).verify(pinned).unwrap();

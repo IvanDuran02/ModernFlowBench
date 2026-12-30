@@ -1,0 +1,16 @@
+{
+  "kind": "cli_result",
+  "schema_version": "2.0",
+  "command": "prepare",
+  "exit_code": 0,
+  "reason": "ok",
+  "message": "Environment saved. No worker has run.",
+  "refs": {
+    "inventory_id": "inventory_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "environment_id": "environment_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "files": [],
+  "next": [
+    "build_suite"
+  ]
+}

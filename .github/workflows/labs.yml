@@ -19,7 +19,7 @@ jobs:
           uname -sr
           /usr/bin/gcc -dumpfullversion
           test "$(/usr/bin/gcc -dumpversion)" -ge 15
-          /usr/bin/python3 -I -c 'import sqlite3, venv; print(sqlite3.sqlite_version)'
+          /usr/bin/python3 -I -c 'import ensurepip, sqlite3, venv; print(sqlite3.sqlite_version)'
           systemctl --user show -p Version,ControlGroup
           cat "/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value)/cgroup.controllers"
           sysctl kernel.apparmor_restrict_unprivileged_userns
@@ -32,4 +32,7 @@ jobs:
       - name: Run the synthetic Linux labs
         env:
           RUSTUP_TOOLCHAIN: stable
-        run: bash scripts/lab/linux.sh
+        run: |
+          /usr/bin/python3 -m venv .venv
+          .venv/bin/python3 -I -m pip --disable-pip-version-check install --quiet -r requirements-dev.txt
+          PATH="$PWD/.venv/bin:$PATH" bash scripts/lab/linux.sh

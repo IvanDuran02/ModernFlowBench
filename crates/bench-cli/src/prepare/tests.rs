@@ -1,5 +1,5 @@
 pub(crate) mod discovery;
-mod http;
+pub(crate) mod http;
 mod packages;
 mod suite;
 use super::*;
@@ -7,7 +7,7 @@ use crate::broker::tests::Scratch;
 use modernflowbench_core::suite::File;
 use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
 
-fn project() -> Tree {
+pub(crate) fn project() -> Tree {
     let files = [
         (
             "Cargo.toml",
@@ -54,7 +54,7 @@ fn main() {
     .unwrap()
 }
 
-fn capacity() -> Capacity {
+pub(crate) fn capacity() -> Capacity {
     Capacity {
         available: supervisor::Limits {
             cpu_millis: 1000,

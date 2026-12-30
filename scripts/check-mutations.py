@@ -5513,6 +5513,7 @@ TEST_USERS = {
     CLI + "broker/tests.rs": (CLI,),
     CLI + "broker/tests/concurrent.rs": (CLI + "trial/",),
     CLI + "prepare/tests": (CLI + "trial/", CLI + "verifier/", CLI + "workflow/"),  # And the files in prepare/tests/.
+    CLI + "preset/tests.rs": (CLI + "stages/",),
     CLI + "suite/tests.rs": (CLI + "suite/", CLI + "trial/"),
     CLI + "trial/harness/opencode/tests.rs": (CLI + "trial/harness/opencode/",),
     CLI + "trial/tests": (CLI + "trial/",),  # And the files in trial/tests/.

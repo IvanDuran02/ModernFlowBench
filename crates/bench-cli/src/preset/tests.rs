@@ -126,6 +126,10 @@ fn a_person_learns_of_every_wrong_field_at_once() {
     for name in ["effort", "limits", "max_retries", "output_tokens"] {
         assert_eq!(without(name), ["format"], "{name}");
     }
+    let mut unsaid = example();
+    unsaid.as_object_mut().unwrap().remove("effort");
+    let unsaid = Preset::read(unsaid.to_string().as_bytes()).unwrap_err();
+    assert!(unsaid[0].detail.contains("`effort`"), "{unsaid:?}");
     assert_eq!(faults(|v| v["api_key"] = json!("secret")), ["format"]);
     let twice = example()
         .to_string()

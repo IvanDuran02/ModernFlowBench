@@ -4,7 +4,7 @@
 use super::{
     Error, Result, Stored, environment,
     frozen::{plan, plan_id, save_plan},
-    load, lock, name, publish,
+    load, lock, name, patient, publish,
 };
 use crate::preset::Preset;
 use modernflowbench_core::suite::{Locked, Sha};
@@ -55,12 +55,13 @@ pub fn save_launch(state: &Path, plan: &Locked, launch: &Launch) -> Result<Strin
         agent: launch.agent.clone(),
     };
     let file = name(&binding.id, "launch_")?;
-    {
+    // Each step waits on its own, because the first one works only once.
+    patient(|| {
         let lock = lock(state)?;
         environment::find(&lock, &binding.environment_id)?;
-        publish(&lock, &file, &binding)?;
-    }
-    super::patient(|| save_plan(state, plan))
+        publish(&lock, &file, &binding)
+    })?;
+    patient(|| save_plan(state, plan))
 }
 
 /// The plan with the names behind its digests.

@@ -20,6 +20,51 @@ impl Subscription {
     }
 }
 
+/// A name without the date at its end, and the digits of that date. Many
+/// builds only have a month and a day.
+fn undated(name: &str) -> (&str, Option<String>) {
+    let found = [5, 9, 11].into_iter().find_map(|width| {
+        let (base, end) = name.split_at_checked(name.len().checked_sub(width)?)?;
+        let day = end.strip_prefix('-')?;
+        let digits = day.replace('-', "");
+        let (year, rest) = digits.split_at_checked(digits.len().checked_sub(4)?)?;
+        let (month, date) = rest.split_at_checked(2)?;
+        let last = match month {
+            "02" => "29",
+            "04" | "06" | "09" | "11" => "30",
+            _ => "31",
+        };
+        let written = day == digits || day == format!("{year}-{month}-{date}");
+        let real = digits.bytes().all(|b| b.is_ascii_digit())
+            && (year.is_empty() || year.len() == 4 && year.starts_with("20"))
+            && ("01"..="12").contains(&month)
+            && ("01"..=last).contains(&date);
+        (written && real).then_some((base, Some(digits)))
+    });
+    found.unwrap_or((name, None))
+}
+
+/// Whether the name in an answer can mean the model that was asked for. This
+/// never proves it. Routes put their own words before a slash, and a date can
+/// be the release behind an alias. A date without a year fits every year. Any
+/// other difference is another model.
+pub(super) fn may_be(asked: &str, named: &str) -> bool {
+    let [asked, named] = [asked, named].map(|name| {
+        let own = name.rsplit('/').next().unwrap_or_default();
+        own.to_ascii_lowercase()
+    });
+    let ((asked, wanted), (named, given)) = (undated(&asked), undated(&named));
+    asked == named
+        && wanted
+            .zip(given)
+            .is_none_or(|(a, b)| a.ends_with(&b) || b.ends_with(&a))
+}
+
+/// The spelling of a model in requests and answers.
+pub(in crate::suite) fn spelled(name: &str) -> bool {
+    (1..=128).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Missing {
@@ -119,9 +164,7 @@ impl ProviderCall {
             .all(|&n| n <= strict::SAFE && (!no_work || n == 0))
             && within(self.cached_input_tokens, self.input_tokens)
             && within(self.reasoning_tokens, self.output_tokens)
-            && self.model.value().is_none_or(|name| {
-                (1..=128).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic())
-            })
+            && self.model.value().is_none_or(|name| spelled(name))
     }
 }
 
@@ -327,5 +370,23 @@ impl Measure<u64> {
             (true, Some(_)) => Measure::unknown(Missing::Partial),
             (false, Some(reason)) => Measure::unknown(reason),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Written by hand. `check-report.py` has its own rule for the same table.
+    #[test]
+    fn only_a_date_or_a_route_can_differ_in_the_name_of_a_model() {
+        let table: Vec<(String, String, String)> =
+            serde_json::from_str(include_str!("names.json")).unwrap();
+        assert!(table.len() > 20);
+        for (asked, named, drift) in table {
+            let expected = drift == "unknown";
+            assert_eq!(may_be(&asked, &named), expected, "{asked} {named}");
+            assert_eq!(may_be(&named, &asked), expected, "{named} {asked}");
+        }
     }
 }

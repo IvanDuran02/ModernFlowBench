@@ -136,6 +136,11 @@ pub fn halted(halt: &Halt) -> Answer {
             PROVIDER,
             "The sign-in does not belong to the provider, the account and the address of this plan. Nothing was sent with it.",
         ),
+        Halt::Model { .. } => (
+            3,
+            PROVIDER,
+            "The answers came from another model than the one this plan asks for, so no more runs of the agent start for it. Everything that has ended is graded and kept. To go on, lock a new plan with bench plan.",
+        ),
         Halt::Withdrawn => (
             3,
             APPROVAL,
@@ -221,6 +226,13 @@ pub fn answer(shown: &Shown) -> Answer {
 pub fn detail(halt: &Halt) -> Option<String> {
     let text = match halt {
         Halt::Provider(text) => text.clone(),
+        Halt::Model { asked, named } => {
+            let named: Vec<_> = named.iter().map(String::as_str).collect();
+            format!(
+                "Asked for: {asked}. Named in the answers: {}.",
+                named.join(", ")
+            )
+        }
         Halt::Tool(Some(name)) => format!("Changed tool: {name}"),
         Halt::Sandbox(needs) => format!("The sandbox {needs}."),
         Halt::NotStarted(Some(text)) => format!("The last reason: {text}"),
@@ -280,6 +292,10 @@ mod tests {
             Halt::Busy,
             Halt::Cancelled,
             Halt::Provider("text".into()),
+            Halt::Model {
+                asked: "a".into(),
+                named: ["b".into()].into(),
+            },
             Halt::Withdrawn,
             Halt::Ended,
             Halt::Account,
@@ -341,5 +357,13 @@ mod tests {
         let named = tool(Some("/tools/bin/cargo".into()));
         assert_eq!(named.as_deref(), Some("Changed tool: /tools/bin/cargo"));
         assert_eq!([tool(None), reason(&Stop::Declined)], [None, None]);
+        let other = Halt::Model {
+            asked: "vendor/Model-5".into(),
+            named: ["Model-4".into(), "Model-5-lite".into()].into(),
+        };
+        assert_eq!(
+            detail(&other).unwrap(),
+            "Asked for: vendor/Model-5. Named in the answers: Model-4, Model-5-lite."
+        );
     }
 }

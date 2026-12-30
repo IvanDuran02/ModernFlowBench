@@ -365,6 +365,7 @@ pub fn subscription_request() -> Request {
         repository: super::Repository::None,
         calls_per_attempt: 3,
         max_retries: 1,
+        model: None,
     });
     request
 }

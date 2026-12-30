@@ -2,11 +2,13 @@
 """Recalculate the private reports from synthetic SQLite journals, without the Rust reader."""
 from collections import Counter
 from copy import deepcopy
+from datetime import date
 from fractions import Fraction
 from hashlib import sha256
 import json
 from pathlib import Path
 import os
+import re
 import runpy
 import sqlite3
 import stat
@@ -29,6 +31,8 @@ Validator.check_schema(extended)
 validate = Validator(schema)
 registry = Registry().with_resource(schema["$id"], Resource.from_contents(schema))
 validate_subscription = Validator(extended, registry=registry)
+NAMES = json.loads((ROOT / "crates/bench-core/src/suite/run/names.json").read_text())
+DATED = re.compile(r"(.*)-(?:(20\d\d)(-?)(\d\d)\3(\d\d)|(\d\d)(\d\d))", re.ASCII)
 # Calls that may have used something.
 WORKED = ("accepted", "broken", "uncertain")
 TOKENS = ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens"]
@@ -51,6 +55,30 @@ def activity(doc):
     return dict(result, source=source, first_check_paused_ms=paused, **{
         key: observed[key] if observed else doc["observed"] for key in ["cpu_ms", "peak_memory_bytes"]
     })
+
+
+def dated(name):
+    # The name without a date after it, the year if there is one, and the day.
+    name = name.lower().split("/")[-1]
+    if not (match := DATED.fullmatch(name)):
+        return name, None, None
+    bare, year, _, *days = match.groups()
+    try:
+        # A leap year, because a build without a year can be from one.
+        return bare, year, date(2024, *(int(n) for n in days if n))
+    except ValueError:
+        return name, None, None
+
+
+def drift(asked, named):
+    # A name fits if only a route before it or one date after it is different.
+    # A missing year says nothing about the build, so it fits every year.
+    bare, years, days = ({part, other} - {None} for part, other in zip(dated(asked), dated(named)))
+    return "unknown" if len(bare) == 1 and len(years) < 2 and len(days) < 2 else "mismatch"
+
+
+for asked, named, result in NAMES:
+    assert drift(asked, named) == drift(named, asked) == result, (asked, named)
 
 
 def total(measures):
@@ -91,7 +119,7 @@ def elapsed_time(evidence):
                 paused_ms=None if None in paused else sum(paused), pause_reason=evidence[-1]["pause_reason"])
 
 
-def schedule(plan, run, grades, sealed, key):
+def schedule(plan, run, grades, sealed, key, agent=None):
     # Start from the plan, not the selected cells in the grade journal.
     subscription = plan["schema_version"] == "subscription-1"
     tasks = {t["task_id"]: (i, t["weight"]) for i, t in enumerate(plan["tasks"], 1)}
@@ -130,6 +158,9 @@ def schedule(plan, run, grades, sealed, key):
                          checks=checks, cargo_manifests=None, cargo_manifests_reason="not_recorded",
                          activity=activity(doc), activity_reason=None)
             if subscription:
+                named = answers(evidence["calls"])["models"]
+                found = {drift(agent["model"], model["name"]) for model in named}
+                assert grade["outcome"]["drift"] == min(found, default="unknown"), found
                 shown["provider"] = dict(elapsed=elapsed_time([evidence]), gap_ms=evidence["gap_ms"],
                                          waiting_ms=evidence["allowance_wait_ms"], limit=evidence["provider_limit"],
                                          **answers(evidence["calls"]))
@@ -201,7 +232,7 @@ def arm(name, rows, paired, reported):
                   includes_pause=any(r["elapsed"]["paused_ms"] for r in paired) if paired else None,
                   reported_share_ppm=ppm(n, d), share_reason=None if d else "no_paired_reports")
     # The pilot has unknown identity in every arm and no priced launches.
-    assert all(r["drift"] == "unknown" for r in rows)
+    assert all(r["drift"] in ("unknown", "mismatch") for r in rows)
     return dict(name=name, scheduled=len(rows), passed=good, failed=bad, invalid=counts["invalid"],
                 unrun=counts["unrun"], not_run_yet=counts["not_run_yet"], valid_rate_ppm=ppm(good, good+bad),
                 scheduled_rate_ppm=ppm(good, len(rows)), weighted_rate_ppm=None,
@@ -213,7 +244,7 @@ def arm(name, rows, paired, reported):
 def expected(plan, run, grades, mode, agent):
     setup = get(run, run.execute("SELECT setup FROM run").fetchone()[0])
     sealed = mode != "open"
-    original = schedule(plan, run, grades, sealed, None)
+    original = schedule(plan, run, grades, sealed, None, agent)
     verdicts = all(r["status"] in ("pass", "fail") for r in original)
     regressions = {r["regression"] for r in original} if plan["fail_on_new_regression"] else set()
     code = 0 if sealed and verdicts and "unknown" not in regressions else 3
@@ -222,7 +253,7 @@ def expected(plan, run, grades, mode, agent):
     key = None
     if mode == "regrade":
         (key,), = grades.execute("SELECT DISTINCT driver FROM grade WHERE original IS NOT NULL")
-    rows = schedule(plan, run, grades, sealed, key) if key else original
+    rows = schedule(plan, run, grades, sealed, key, agent) if key else original
     names = [plan["primary"]["baseline"], "bare" if mode == "secondary" else plan["primary"]["treatment"]]
     places = [r for r in rows if r["arm"] in names]
     by_arm = [[r for r in places if r["arm"] == name] for name in names]
@@ -310,7 +341,8 @@ def check(folder, run, grades, plan, agent=None):
 with tempfile.TemporaryDirectory() as tmp:
     subscription = Path(tmp) / "subscription"
     subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "modernflowbench", "--lib", "--",
-                    "trial::grading::cells::tests::report_", "workflow::run::tests::report::a_report_counts_"],
+                    "trial::grading::cells::tests::report_", "workflow::run::tests::report::a_report_counts_",
+                    "workflow::run::tests::other::a_report_says_"],
                    env={**os.environ, "MFB_REPORT_EXAMPLES": tmp, "MFB_SUBSCRIPTION_EXAMPLE": str(subscription)},
                    cwd=ROOT, check=True)
     examples = Path(tmp) / "examples"
@@ -326,14 +358,22 @@ with tempfile.TemporaryDirectory() as tmp:
         with sqlite3.connect(directory / "run.sqlite3") as run, sqlite3.connect(directory / "grades.sqlite3") as grades:
             for mode in modes:
                 check(directory / mode, run, grades, plan)
-    # One run through a subscription. Its third place got a second attempt.
-    plan = json.loads((subscription / "plan.json").read_bytes())
-    launch, = (subscription / "state").glob("stage_launch_*.json")
-    agent = json.loads(launch.read_bytes())["record"]["agent"]
-    closed, = (subscription / "state/runs").iterdir()
-    for directory, modes in [(subscription / "stopped", ["open"]), (closed, ["closed", "secondary"])]:
-        with sqlite3.connect(directory / "run.sqlite3") as run, sqlite3.connect(directory / "grades.sqlite3") as grades:
-            for mode in modes:
-                check(subscription / mode, run, grades, plan, agent)
+    # Two runs through a subscription. The third place of the first one got a
+    # second attempt. Another model answered at the last place of the other.
+    for root, before, last in [(subscription, ["open"], ["closed", "secondary"]), (subscription / "other", [], ["open"])]:
+        plan = json.loads((root / "plan.json").read_bytes())
+        launch, = (root / "state").glob("stage_launch_*.json")
+        agent = json.loads(launch.read_bytes())["record"]["agent"]
+        closed, = (root / "state/runs").iterdir()
+        for directory, modes in [(root / "stopped", before), (closed, last)]:
+            if not modes:
+                continue
+            with (sqlite3.connect(directory / "run.sqlite3") as run,
+                  sqlite3.connect(directory / "grades.sqlite3") as grades):
+                for mode in modes:
+                    check(root / mode, run, grades, plan, agent)
+    places = json.loads((subscription / "other/open/report.json").read_text())["places"]
+    used = [p["drift"] for p in places if p["attempts"]]
+    assert used.count("mismatch") == 1 and used[-1] == "mismatch", used
 assert not validate.is_valid(json.loads((ROOT / "plan/m0/examples/report.json").read_text()))
-print("All eighteen reports agree with an independent calculation from the stored grades.")
+print("All nineteen reports agree with an independent calculation from the stored grades.")

@@ -363,6 +363,17 @@ A field that is absent or `null` is `missing` and never 0. A number of tokens th
 
 `observed` states what the coordinator has checked itself. `harness_build_digest` and `settings_digest` are those of the installed program. They were compared with the plan before the launch, and its files were still the same after the stop. `effort` is the one in every request that the coordinator approves, once a provider has accepted such a request. Until then, and if the plan names none, it is `missing`. `model_id` and `model_release` stay `unsupported`, whatever name the provider gives. An attempt whose coordinator was lost has only its calls. A reader accepts either no observation or exactly these values for the plan.
 
+#### Another model
+
+A provider can answer with another model than the one that was asked for. If the plan has the exact name of its model, each grade compares it with the names in the answers of its own attempt and sets `drift` in the outcome:
+
+- **`mismatch`** if one answer names another model, even if other answers have the right name or none.
+- **`unknown`** in every other case. A matching name does not show which release worked, so a name alone never leads to `matched`.
+
+Upper and lower case and everything up to the last `/` make no difference, because routes add their own words there. A date at the end, like `-20261120`, `-2026-11-20` or `-1120`, can be the release behind an alias. If only one of the two names has one, or both have the same, they fit. Without a year only month and day count, so `-1120` fits `-20261120`. Two different dates and any other addition, like `-lite`, `-fast`, `-1` or `-2048`, are another model. Four digits that happen to be a month and a day, like `-1024`, count as a date even if they mean a size. The report shows both names, so you can tell. [These examples](../crates/bench-core/src/suite/run/names.json) were written by hand. An answer with an unknown end counts if it has a name. Refused and unsent calls have no answer.
+
+The verdict of the attempt stays as it is. `bench run` [starts no further attempt](commands.md#run-the-comparison) after a `mismatch`.
+
 #### Limits of a record
 
 The journal has room for four sends per allowed call plus 4,096 extra rows per attempt, at most 44,096 rows. Broken replies take up to ten of the extra rows. A peer can pause the broker after the coordinator writes an operation and before it sends anything, or there is no connection. These unsent operations take rows without consuming calls or resetting the refusal count. For example, a one-call attempt can record an unsent operation, three refusals and an accepted call. Before writing another operation, check `Subscription::operation_limit()`. If the record is full, stop with `interrupted`, preserve the rows and leave `provider_limit` null. The grade is `invalid/uncertain` with no repeat.

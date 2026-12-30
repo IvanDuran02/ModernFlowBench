@@ -14,7 +14,7 @@ fn twice(worker: &mut Worker<'_>, _: &str) {
     }
 }
 
-fn counted(n: usize, model: &str) -> (Simulated, String) {
+pub(super) fn counted(n: usize, model: &str) -> (Simulated, String) {
     let (demand, text) = accepted(n);
     let mut reply: Value = serde_json::from_str(&text).unwrap();
     reply["model"] = json!(model);
@@ -25,7 +25,7 @@ fn counted(n: usize, model: &str) -> (Simulated, String) {
 }
 
 /// Read it as `bench report` does.
-fn read(bench: &Bench, arm: Option<&str>) -> Report {
+pub(super) fn read(bench: &Bench, arm: Option<&str>) -> Report {
     let id = format!("plan_{}", &*bench.id);
     let (plan, launch) = stages::launch(bench.state(), &id).unwrap();
     let grades = Grades::open_existing(&bench.dir(), &plan).unwrap();
@@ -36,7 +36,7 @@ fn read(bench: &Bench, arm: Option<&str>) -> Report {
     Report::read_subscription(&grades, &launch.agent, None, arm).unwrap()
 }
 
-fn copy(from: &Path, to: &Path) {
+pub(super) fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -76,9 +76,9 @@ fn a_report_counts_both_attempts_and_names_both_models() {
     let mut visit = Visit::saying(true);
     visit.model.reply = Box::new(|n| match n {
         6 => used_up(),
-        // One arm gets a name that no other has.
-        1 => counted(n, "Model-1.5-a"),
-        _ => counted(n, "Model-1.5-b"),
+        // One arm gets a release that no other has.
+        1 => counted(n, "Model-1.5-20261101"),
+        _ => counted(n, "Model-1.5-20261102"),
     });
     let shown = bench.go(How::First, &mut visit).unwrap();
     assert!(text(&shown).contains("allowance used up"));
@@ -91,7 +91,7 @@ fn a_report_counts_both_attempts_and_names_both_models() {
         "Every request asks for the model example/Model-1.5, effort high. The agent is opencode, version unknown.",
         "Provider Example Provider, account personal, as you named them. Nobody has checked the account.",
         "  Trial ended interrupted. The allowance was used up.",
-        "  Calls to the model   1 accepted, 1 refused   model in the answers Model-1.5-b (1 call)",
+        "  Calls to the model   1 accepted, 1 refused   model in the answers Model-1.5-20261102 (1 call)",
         "  Used   tokens in 500, cached 5, out 10, reasoning 3",
     ] {
         assert!(text.lines().any(|found| found == line), "{line}\n{text}");
@@ -104,7 +104,7 @@ fn a_report_counts_both_attempts_and_names_both_models() {
     visit.model.reply = Box::new(|n| match n {
         // Neither a name nor a number.
         5 => accepted(n),
-        _ => counted(n, "Model-1.5-c"),
+        _ => counted(n, "Model-1.5-20261103"),
     });
     let shown = bench.go(How::Again, &mut visit).unwrap();
     assert_eq!((shown.halt, shown.code), (None, Some(0)));
@@ -126,7 +126,8 @@ fn a_report_counts_both_attempts_and_names_both_models() {
     assert_eq!(place["tokens"]["input_tokens"]["value"], 500 + 100 + 200);
     let used = find(&closed["arms"], "name", &json!(arm));
     assert_eq!(used["provider"]["second_attempts"], 1);
-    let models = json!([{"name":"Model-1.5-b","calls":1},{"name":"Model-1.5-c","calls":3}]);
+    let models =
+        json!([{"name":"Model-1.5-20261102","calls":1},{"name":"Model-1.5-20261103","calls":3}]);
     assert_eq!(used["provider"]["models"], models);
     assert_eq!(used["provider"]["unnamed_calls"], 2);
     let calls = json!({"accepted":5,"refused":1,"unsent":0,"broken":1,"uncertain":0});
@@ -134,14 +135,14 @@ fn a_report_counts_both_attempts_and_names_both_models() {
     // The pause before the second request.
     let waited = used["provider"]["waiting_ms"]["value"].as_u64().unwrap();
     assert!((1000..60_000).contains(&waited), "{waited}");
-    let models = "Model-1.5-b (1 call), Model-1.5-c (3 calls), no name (2 calls)";
+    let models = "Model-1.5-20261102 (1 call), Model-1.5-20261103 (3 calls), no name (2 calls)";
     let models = format!("{arm}   model in the answers {models}");
     let partial = format!("{arm}   tokens unknown (partial)   waiting for the provider ");
     let found = |line: &&str| line.starts_with(&partial) && line.ends_with("   1 second attempt");
     assert_eq!(text.lines().filter(found).count(), 1, "{text}");
     for line in [
         &*models,
-        "  Calls to the model   2 accepted, 1 with a reply that broke off   model in the answers Model-1.5-c (1 call), no name (2 calls)",
+        "  Calls to the model   2 accepted, 1 with a reply that broke off   model in the answers Model-1.5-20261103 (1 call), no name (2 calls)",
         "  Attempt 1 of 2 ended interrupted. The allowance was used up. The next attempt decides the result.",
         "  Attempt 2 of 2 ended collected.",
         "  Both attempts   tokens in 800, cached 8, out 30, reasoning 9",
@@ -150,13 +151,14 @@ fn a_report_counts_both_attempts_and_names_both_models() {
     }
     // The arms that are not compared are there as well.
     let count = |end: &str| text.lines().filter(|line| line.ends_with(end)).count();
-    let models = "Model-1.5-b (2 calls), Model-1.5-c (2 calls)";
+    let models = "Model-1.5-20261102 (2 calls), Model-1.5-20261103 (2 calls)";
     assert_eq!(
         count(&format!("model in the answers {models}")),
         1,
         "{text}"
     );
-    let models = "Model-1.5-a (1 call), Model-1.5-b (1 call), Model-1.5-c (2 calls)";
+    let models =
+        "Model-1.5-20261101 (1 call), Model-1.5-20261102 (1 call), Model-1.5-20261103 (2 calls)";
     assert_eq!(
         count(&format!("model in the answers {models}")),
         1,

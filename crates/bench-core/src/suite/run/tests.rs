@@ -1437,7 +1437,7 @@ fn edit_revisions_distinguish_link_text_from_regular_bytes() {
 
 mod subscriptions {
     use super::*;
-    use crate::suite::{Grader, fixture::subscription_plan};
+    use crate::suite::{Grade, Grader, Locked, fixture::subscription_plan};
 
     fn setup_for_plan() -> Setup {
         let mut settings = setup();
@@ -1632,6 +1632,110 @@ mod subscriptions {
         assert_eq!(place["attempt_ids"].as_array().unwrap().len(), 2);
         assert_eq!(place["grade_id"], passed.record()["grade_id"]);
         assert_eq!(place["outcome"]["status"], "pass");
+    }
+
+    /// An attempt whose accepted calls got these names in their answers.
+    fn answered(names: &[Option<&str>]) -> (Report, ProviderReport) {
+        let (mut row, mut provider) = attempted();
+        row.end = End::Refused;
+        provider.provider_limit = None;
+        let calls = names.iter().enumerate().map(|(n, name)| {
+            let id = format!("{n:064x}").try_into().unwrap();
+            let mut call = ProviderCall::unreported(id, CallOutcome::Accepted, Measure::known(1));
+            if let Some(name) = name {
+                call.model = Measure::known((*name).to_owned());
+            }
+            call
+        });
+        provider.calls = calls.collect();
+        let ids = provider.calls.iter().map(|call| call.operation.clone());
+        row.operations = ids.collect();
+        (row, provider)
+    }
+
+    #[test]
+    fn one_answer_of_another_model_is_a_mismatch() {
+        let mut request = crate::suite::fixture::subscription_request();
+        let route = request.config.subscription.as_mut().unwrap();
+        route.model = Some("vendor/Model-5".into());
+        let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
+        let digest = draft.digest().to_owned();
+        let objects = draft.lock(&digest).unwrap().objects();
+        let stored = |id: &str| Some(objects.get(id)?.to_vec());
+        let plan = Locked::reopen(&digest, stored).unwrap();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let stamp = Stamp {
+            namespace: "c".repeat(32).try_into().unwrap(),
+            created_ms: 4,
+        };
+        let mut parcel = Parcel;
+        let mut grader = Grader::check(&plan, &run, stamp, &mut parcel).unwrap();
+        let mut drift = |(row, provider): (Report, ProviderReport)| {
+            let trial = run.record_subscription(&plan, row, None, provider).unwrap();
+            let grade = grader.grade(&trial).unwrap().unwrap();
+            let read = |id: &str| {
+                let own = grade.objects().get(id).or(trial.objects().get(id));
+                Some(own?.to_vec())
+            };
+            let again = Grade::reopen(&plan, &run, &trial, grade.digest(), read).unwrap();
+            assert_eq!(again.record(), grade.record());
+            let other: Vec<_> = trial.other_models(&plan).into_iter().collect();
+            let drift = again.record()["outcome"]["drift"].clone();
+            assert_eq!(drift == "mismatch", !other.is_empty());
+            assert!(other.is_empty() || other == ["Model-5-lite"]);
+            drift
+        };
+        let [same, other] = [Some("Model-5-20261120"), Some("Model-5-lite")];
+        for (names, expected) in [
+            (vec![], "unknown"),
+            (vec![same, same], "unknown"),
+            (vec![same, None], "unknown"),
+            (vec![None, None], "unknown"),
+            (vec![other, same], "mismatch"),
+            (vec![same, other], "mismatch"),
+            (vec![other, None], "mismatch"),
+            (vec![None, other], "mismatch"),
+        ] {
+            assert_eq!(drift(answered(&names)), expected, "{names:?}");
+        }
+        // Whoever refuses a request has not answered it.
+        let (row, mut provider) = answered(&[other, same]);
+        let refused = &mut provider.calls[0];
+        (refused.outcome, refused.quota_units) = (CallOutcome::Refused, Measure::known(0));
+        assert_eq!(drift((row, provider)), "unknown");
+        // A reply that broke off has no name, which says nothing about others.
+        for (name, expected) in [(None, "unknown"), (same, "unknown"), (other, "mismatch")] {
+            let (row, mut provider) = answered(&[None, name]);
+            let id = provider.calls[0].operation.clone();
+            let used = Measure::unknown(Missing::Missing);
+            provider.calls[0] = ProviderCall::unreported(id, CallOutcome::Broken, used);
+            assert_eq!(drift((row, provider)), expected, "{name:?}");
+        }
+    }
+
+    /// These digests are from before a plan had the exact name of its model.
+    #[test]
+    fn old_plans_and_grades_keep_their_bytes() {
+        let plan = subscription_plan();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let stamp = Stamp {
+            namespace: "c".repeat(32).try_into().unwrap(),
+            created_ms: 4,
+        };
+        let mut parcel = Parcel;
+        let mut grader = Grader::check(&plan, &run, stamp, &mut parcel).unwrap();
+        let (row, provider) = answered(&[Some("other"), None]);
+        let trial = run.record_subscription(&plan, row, None, provider).unwrap();
+        let grade = grader.grade(&trial).unwrap().unwrap();
+        assert_eq!(grade.record()["outcome"]["drift"], "unknown");
+        assert_eq!(
+            [plan.draft().digest(), trial.attempt(), grade.digest()],
+            [
+                "d10c31bb57c17f8173786e388f935ec4f3e707e524baacea191cb261c0014a2a",
+                "8fff4cf0dd0099c542d9a998ca2435e7942c2065fe570b894769323fb0331c15",
+                "26e0880bf785be39c0cf7a8e766b4a0266ecde694c33e2c3f86cb3dd3a59f0aa",
+            ]
+        );
     }
 
     #[test]

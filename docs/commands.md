@@ -537,6 +537,12 @@ If the allowance is used up, the command stops with what the provider said.
 `resume` goes on once the connection reports that calls are possible again. An
 attempt that a limit ended is repeated once if the plan allows it.
 
+If an answer names [another model](trials.md#another-model) than the plan, that
+attempt still ends and gets its grade, but no further one starts in any arm. The
+command names the model that was asked for and the ones that answered. `resume`
+then asks nothing, sends nothing and only grades what has no grade yet. The run
+stays open, `bench report` shows it, and another model needs a new plan.
+
 A run has its own folder `runs/run_<32 hex digits>` in private state. Besides
 the journals it can hold `provider.log`, which says for each agent how its calls
 ended. It contains no text of the provider, no key and no name of an account.
@@ -547,7 +553,7 @@ The program never reads it.
 | 0 | `ok` | Every run has ended and is graded. |
 | 1 | `regression` | The same, but there is a new regression and the plan forbids them. |
 | 2 | `approval_required`, `config`, `busy`, `missing_dependency`, `invalid_artifact`, `unsupported`, `usage` | This command started nothing. The message names the next step. |
-| 3 | `provider` | The provider does not go on for now, or the sign-in does not fit. The run is open. |
+| 3 | `provider` | The provider does not go on for now, it answered with another model, or the sign-in does not fit. The run is open. |
 | 3 | `cancelled` | Ctrl+C. The run is open. |
 | 3 | `incomplete`, `busy`, `approval_required`, `missing_dependency` | The run is open, or it is closed and not every place has a usable grade. |
 | 4 | `internal` | The run, the plan or the record of calls is damaged or cannot be written. |
@@ -557,7 +563,7 @@ the [result schema 2.0](../crates/bench-cli/src/commands/run-result.schema.json)
 ([example](../crates/bench-cli/src/commands/run-result.example.json)).
 `progress` counts the places of the plan, those whose task an agent got, and
 those of them with a grade. `next` is `resume` for an open run that can go on
-and `inspect_report` for a closed one. Progress goes to the error output.
+and `inspect_report` for a closed one or after an answer of another model. Progress goes to the error output.
 
 ### Reproduce a run
 

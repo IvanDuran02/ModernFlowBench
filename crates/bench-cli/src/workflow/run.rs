@@ -37,6 +37,7 @@ use modernflowbench_core::{
 use rustix::fs::{CWD, OFlags, RenameFlags, renameat_with};
 use serde_json::json;
 use std::{
+    collections::BTreeSet,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -110,6 +111,11 @@ pub enum Halt {
     Cancelled,
     /// The provider does not go on for now.
     Provider(String),
+    /// Answers came from another model than the one of the plan.
+    Model {
+        asked: String,
+        named: BTreeSet<String>,
+    },
     /// Somebody took the approval back.
     Withdrawn,
     /// The sign-in does not last until the end of another attempt.
@@ -428,31 +434,54 @@ fn unused(state: &Path) -> bool {
     missing(&state.join(LEDGER)) && missing(&state.join(RUNS))
 }
 
-/// What is known about a run without going on with it.
-fn status(run_id: String, dir: &Path, plan: &Locked) -> Shown {
+fn renamed(plan: &Locked, named: &BTreeSet<String>) -> Halt {
+    let asked = plan.subscription().and_then(|route| route.model.clone());
+    Halt::Model {
+        asked: asked.unwrap_or_default(),
+        named: named.clone(),
+    }
+}
+
+/// What is known about a run without going on with it, and names of other
+/// models in the answers of an open one.
+fn status(run_id: String, dir: &Path, plan: &Locked) -> (Shown, BTreeSet<String>) {
     let read = || {
         let Some(grades) = Grades::open_existing(dir, plan)? else {
-            return Ok((Progress::default(), None));
+            return Ok(Default::default());
         };
         let progress = grades.progress()?;
-        let code = match grades.sealed()? {
-            true => Some(crate::report::finished(&grades)?),
-            false => None,
-        };
-        Ok((progress, code))
+        Ok(match grades.sealed()? {
+            true => {
+                let code = crate::report::finished(&grades)?;
+                (progress, Some(code), BTreeSet::new())
+            }
+            false => (progress, None, grades.other_models()?),
+        })
     };
+    let places = plan.schedule().len();
+    let mut other = BTreeSet::new();
     let (progress, code, halt) = match turns(read) {
-        Ok((progress, code)) => (progress, code, code.is_none().then_some(Halt::Open)),
+        Ok((progress, code, named)) => {
+            other = named;
+            // Until then `resume` still has something to do.
+            let over = progress.graded == progress.launched && progress.launched < places;
+            let halt = match over && !other.is_empty() {
+                true => renamed(plan, &other),
+                false => Halt::Open,
+            };
+            (progress, code, code.is_none().then_some(halt))
+        }
         Err(trial::Error::Busy) => (Progress::default(), None, Some(Halt::Busy)),
         Err(_) => (Progress::default(), None, Some(Halt::Storage)),
     };
-    Shown {
+    let shown = Shown {
         run_id,
-        places: plan.schedule().len(),
+        places,
         progress,
         code,
         halt,
-    }
+    };
+    (shown, other)
 }
 
 /// Run a locked plan or go on with its open run. There is one run per plan, so
@@ -479,9 +508,11 @@ fn run_with(
     if how == How::Again && missing(&dir) {
         return Err(Stop::Unknown);
     }
+    let mut other = BTreeSet::new();
     if !missing(&dir) {
         let (plan, _) = stages::launch(state, &format!("plan_{}", &**id))?;
-        let shown = status(run_id.clone(), &dir, &plan);
+        let shown;
+        (shown, other) = status(run_id.clone(), &dir, &plan);
         if how == How::First || shown.halt != Some(Halt::Open) {
             return Ok(shown);
         }
@@ -497,7 +528,13 @@ fn run_with(
         let notes = provider.notes(&job.agent.subscription);
         Ok(job.subject(id, &notes.ok_or(Stop::Unreachable)?))
     };
-    let job = permission::obtain(state, Operation::Run, ask, derive)?.value;
+    // After an answer of another model nothing more is sent. What has ended
+    // still gets its grade, and nobody is asked for that.
+    let over = !other.is_empty();
+    let job = match over {
+        true => Job::read(machine, state, id)?,
+        false => permission::obtain(state, Operation::Run, ask, derive)?.value,
+    };
     let broker = match held {
         Some(broker) => broker,
         None => {
@@ -539,8 +576,12 @@ fn run_with(
         controls: None,
         idle_ms: 0,
         failed: 0,
+        other,
     };
-    let mut halt = course.sign_in().err();
+    let mut halt = match over {
+        true => None,
+        false => course.sign_in().err(),
+    };
     if halt.is_none() {
         let judged = machine.judge(state, &job.grading, &mut |judge| course.go(judge).err());
         halt = judged.unwrap_or_else(|stop| {
@@ -552,7 +593,7 @@ fn run_with(
             })
         });
     }
-    let mut shown = status(run_id, &dir, &job.plan);
+    let (mut shown, _) = status(run_id, &dir, &job.plan);
     if shown.code.is_none() {
         shown.halt = halt.or(shown.halt);
     }
@@ -573,6 +614,8 @@ struct Course<'a> {
     /// Waited since the last recheck.
     idle_ms: i64,
     failed: usize,
+    /// Names in the answers that cannot mean the model of the plan.
+    other: BTreeSet<String>,
 }
 
 impl Course<'_> {
@@ -613,6 +656,8 @@ impl Course<'_> {
 
     /// Grade, launch, and so on, until every place has a grade.
     fn go(&mut self, judge: &mut dyn Judge) -> Result<(), Halt> {
+        // The sign-in has settled an attempt that a crash left open.
+        self.other = turns(|| Grades::open(self.dir, &self.job.plan)?.other_models())?;
         loop {
             self.grade(judge)?;
             if !self.launch()? {
@@ -722,6 +767,14 @@ impl Course<'_> {
 
     /// Give the next task to an agent. `false` if every place was used.
     fn launch(&mut self) -> Result<bool, Halt> {
+        if !self.other.is_empty() {
+            // Another model needs a new plan. This holds for every arm.
+            let runner = turns(|| self.machine.open(self.dir, self.job))?;
+            return match runner.turn()? {
+                Some(_) => Err(renamed(&self.job.plan, &self.other)),
+                None => Ok(false),
+            };
+        }
         let claim = self.job.trial().map_err(|_| Halt::Unmeasured)?;
         self.room(claim)?;
         if self.idle_ms >= OLD_MS {
@@ -764,6 +817,8 @@ impl Course<'_> {
             }
             trial => trial?,
         };
+        let named = trial.other_models(&self.job.plan);
+        self.other.extend(named.into_iter().map(str::to_owned));
         let report = trial.report();
         let worked = report.duration_ms.unwrap_or_default() as i64;
         self.idle_ms += (self.machine.now() - began - worked).max(0);

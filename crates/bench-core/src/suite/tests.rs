@@ -1,5 +1,5 @@
 use super::{
-    fixture::{Fixture, Parcel, SEED, request, text},
+    fixture::{Fixture, Parcel, SEED, request, subscription_request, text},
     plan::order,
     *,
 };
@@ -1070,6 +1070,13 @@ fn component_documents_cannot_hide_or_smuggle_files() {
     let mut named = request();
     named.expected.model_id = Some(marker.as_str().unwrap().to_owned().try_into().unwrap());
     let found = propose(&Fixture::load(), named).err();
+    assert_eq!(found, Some(Refusal::Leak("expected.model_id".into())));
+
+    // And its exact spelling, which the short name does not show.
+    let mut spelled = subscription_request();
+    let route = spelled.config.subscription.as_mut().unwrap();
+    route.model = Some(format!("vendor/{}", marker.as_str().unwrap()));
+    let found = propose(&Fixture::load(), spelled).err();
     assert_eq!(found, Some(Refusal::Leak("expected.model_id".into())));
 }
 

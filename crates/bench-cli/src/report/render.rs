@@ -518,6 +518,14 @@ impl Report {
         if differ(used.iter().filter_map(|(_, usage)| usage.as_ref())) {
             lines.push("The answers do not name the same models in every arm. A difference between the arms can come from that.".into());
         }
+        let places = self.places.iter().chain(&self.others);
+        let other = places.filter(|place| place.drift == "mismatch").count();
+        if other > 0 {
+            lines.push(format!(
+                "At {} the answers name another model than the one that was asked for.",
+                count(other, "place")
+            ));
+        }
         for (arm, usage) in used {
             lines.extend(usage.iter().flat_map(|usage| usage.lines(arm)));
         }

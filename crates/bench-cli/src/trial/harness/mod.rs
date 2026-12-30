@@ -1,12 +1,13 @@
 //! Installed workers. Only the controller chooses the files, settings and
 //! model. A relay inside the sandbox has the same authority as any script.
+mod opencode;
 mod request;
 
 use super::{End, Error, Limits, Locked, Refusal, Result, Runner, Sha, Stamp, Systemd, wire};
 use crate::prepare::{Installation, Tools};
 use modernflowbench_core::{inventory::digest, suite::Identity};
 use request::Policy;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::Path;
 
 pub(super) const CHANGED: &str = "installed program changed";
@@ -18,6 +19,8 @@ const RELAY: &str = include_str!("relay.py");
 pub struct Installed {
     pub(super) tools: Tools,
     policy: Policy,
+    /// How to start OpenCode. Any other program takes the relay's interface.
+    opencode: Option<Value>,
     settings: Sha,
 }
 
@@ -27,17 +30,16 @@ impl Installed {
     /// Supply the model's known output limit or None for the 32,000 fallback.
     pub fn inspect(path: &Path, identity: &Identity, output: Option<u32>) -> Result<Self> {
         let policy = Policy::new(identity, output)?;
-        let tools = Installation::programs(AGENT, [(AGENT, path), (PYTHON, Path::new(PYTHON))])
-            .map_err(|_| Error::Sandbox("check the installed worker and Python"))?;
-        Ok(Self::pinned(tools, policy))
+        Ok(Self::pinned(tools(path)?, policy, None))
     }
 
-    fn pinned(tools: Tools, policy: Policy) -> Self {
+    fn pinned(tools: Tools, policy: Policy, opencode: Option<Value>) -> Self {
         let settings = digest(&json!([
             "installed-1",
             tools.pins(),
             RELAY,
             policy,
+            opencode,
             wire::INSTALLED,
             wire::MAX_REQUEST,
             wire::MAX_FRAME
@@ -47,6 +49,7 @@ impl Installed {
         Self {
             tools,
             policy,
+            opencode,
             settings,
         }
     }
@@ -75,6 +78,9 @@ impl Installed {
         {
             return Err(Refusal::Config("installed settings").into());
         }
+        if self.opencode.is_some() {
+            opencode::check_arms(plan)?;
+        }
         if self.changed() {
             return Err(Error::Sandbox(CHANGED));
         }
@@ -83,11 +89,17 @@ impl Installed {
 
     pub(super) fn relay(&self) -> Vec<u8> {
         let settings = json!({"policy": self.policy, "max_request":wire::MAX_REQUEST,
-                              "max_frame":wire::MAX_FRAME,"agent":AGENT});
+                              "max_frame":wire::MAX_FRAME,"agent":AGENT,
+                              "opencode":self.opencode});
         RELAY
             .replace("SETTINGS_JSON", &json!(settings.to_string()).to_string())
             .into_bytes()
     }
+}
+
+fn tools(path: &Path) -> Result<Tools> {
+    Installation::programs(AGENT, [(AGENT, path), (PYTHON, Path::new(PYTHON))])
+        .map_err(|_| Error::Sandbox("check the installed worker and Python"))
 }
 
 #[test]
@@ -97,7 +109,7 @@ fn installed_settings_pin_the_interpreter_separately() {
     let original = Installed::inspect(path, &expected, None).unwrap();
     // Substitute only the interpreter bytes. Neither executable is run.
     let tools = Installation::programs(AGENT, [(AGENT, path), (PYTHON, path)]).unwrap();
-    let changed = Installed::pinned(tools, Policy::new(&expected, None).unwrap());
+    let changed = Installed::pinned(tools, Policy::new(&expected, None).unwrap(), None);
     assert_eq!(original.build_digest(), changed.build_digest());
     assert_ne!(original.settings_digest(), changed.settings_digest());
 }

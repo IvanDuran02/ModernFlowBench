@@ -1109,7 +1109,9 @@ fn decode(
     let message = wire::message(harness::version(program), session, line);
     // A marker in the answer is checked at grading, alongside the files.
     let request = match &message {
-        Some(wire::Message::Infer { input, .. }) => input.as_bytes(),
+        Some(wire::Message::Infer { input: text, .. } | wire::Message::Answer(_, text)) => {
+            text.as_bytes()
+        }
         Some(_) => &[],
         None => line,
     };
@@ -1118,7 +1120,7 @@ fn decode(
     }
     let wrong = || (End::Protocol, format!("message {number}"));
     match message.ok_or_else(wrong)? {
-        wire::Message::Answer(answer) => Ok(ControlFlow::Break(answer)),
+        wire::Message::Answer(answer, _) => Ok(ControlFlow::Break(answer)),
         wire::Message::TooLarge => Err(harness::too_large()),
         wire::Message::BrokenExchange => Err(harness::broken_exchange()),
         wire::Message::Infer { id, .. } if id != number => Err(wrong()),

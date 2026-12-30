@@ -509,7 +509,7 @@ fn a_worker_without_its_interpreter_has_not_failed() {
 #[test]
 #[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
 fn installed_program_endings_reach_the_coordinator() {
-    use tests::installed::{EXITS, executable};
+    use tests::installed::{EXITS, crowded, ending, executable};
 
     let plan = hasty();
     let run = |bytes: &[u8]| {
@@ -532,6 +532,16 @@ fn installed_program_endings_reach_the_coordinator() {
     let success = run(b"#!/bin/sh\nsleep 60 &\nprintf done\n");
     assert_eq!(success.report().end, End::Collected);
     assert_eq!(success.report().answer.as_deref(), Some("done"));
+    // This ends well before the limit of one second. The relay must not use up
+    // the rest, although twelve processes never stop to connect.
+    for _ in 0..5 {
+        let done = run(crowded("os.write(1, b\"done\")").as_bytes());
+        let report = done.report();
+        assert_eq!(report.end, End::Collected, "{report:?}");
+        eprintln!("crowded: {:?} ms", report.duration_ms);
+        let failed = run(crowded("os._exit(3)").as_bytes());
+        assert_eq!(failed.report().end, End::Exited, "{:?}", failed.report());
+    }
     for &(bytes, code, end) in EXITS {
         let trial = run(bytes);
         let report = trial.report();
@@ -539,6 +549,24 @@ fn installed_program_endings_reach_the_coordinator() {
         assert_eq!(report.exit_code, Some(code as u64));
         assert!(report.answer.is_none() && trial.edit().is_none());
     }
+    // A marker in text that the relay drops. The program must not contain it.
+    let marker = Fixture::load().case("zero", "oracle")["canary"].clone();
+    let marker = marker.as_str().unwrap();
+    let hex: String = marker.bytes().map(|b| format!("{b:02x}")).collect();
+    let print = format!("import os\nos.write(1, bytes.fromhex('{hex}'))\nos._exit(3)\n");
+    let trial = run(format!("#!/usr/bin/python3 -IS\n{print}").as_bytes());
+    let report = trial.report();
+    let detail = report.detail.clone().unwrap();
+    assert_eq!((report.end, detail), marked("request"));
+    assert_eq!(report.exit_code, Some(3));
+    // The same in a part of a request that it leaves behind an answer.
+    let text = format!("b'{{' + bytes.fromhex('{hex}')");
+    let program = ending("body", "done", 0.).replace("body[:50]", &text);
+    let trial = run(program.as_bytes());
+    let report = trial.report();
+    let detail = report.detail.clone().unwrap();
+    assert_eq!((report.end, detail), marked("request"));
+    assert!(report.answer.is_none() && trial.edit().is_none());
 }
 
 /// A script with the same endings as `fixtures/endings.py`.
@@ -609,7 +637,7 @@ fn installed_program_ends_like_a_script_during_a_call() {
             assert_eq!(report.answer.as_deref(), done.then_some("done"), "{case}");
             assert_eq!(trial.edit().is_some(), done, "{case}");
             let broke = report.detail.as_deref() == Some(&harness::broken_exchange().1);
-            assert_eq!(broke, end == "stay", "{case}");
+            assert_eq!(broke, expected == (End::Interrupted, None), "{case}");
             let asked = match state {
                 "none" | "header" | "body" => 0,
                 "second" => 2,
@@ -665,8 +693,10 @@ fn a_provider_limit_ends_an_installed_program_like_a_script() {
         let runner =
             Runner::create_installed(&dir, &plan, stamp, agent, none, quota(&plan)).unwrap();
         let (mut runner, _ledger, broker, _) = signed_in(runner);
+        // Give the relay its second to see that a program goes on.
+        let wait = if end == "stay" { 2_000 } else { 600 };
         let trial = next(&mut runner, &broker, |_| {
-            sleep(Duration::from_millis(600));
+            sleep(Duration::from_millis(wait));
             limited()
         })
         .unwrap();
@@ -710,6 +740,12 @@ fn a_provider_limit_ends_an_installed_program_like_a_script() {
                 large,
                 (End::Refused, None),
                 &*too_large,
+            ),
+            (
+                ("open", "stay", 0.3),
+                text,
+                (End::Interrupted, None),
+                &*broken,
             ),
             (
                 ("body", "stay", 0.3),

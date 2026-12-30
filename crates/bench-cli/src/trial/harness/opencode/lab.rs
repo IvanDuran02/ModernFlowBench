@@ -1,0 +1,495 @@
+//! The real OpenCode in the real sandbox. A script gives the replies, so none
+//! of this uses the network, an account or a setting of the user.
+use super::*;
+use crate::{
+    broker::tests::Scratch,
+    trial::{
+        End, Installation, Limits, Runner, Systemd, Trial,
+        tests::{Account, demand, setup},
+    },
+};
+use std::{
+    ffi::OsString,
+    fs,
+    sync::atomic::{AtomicBool, Ordering},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+static NEVER: AtomicBool = AtomicBool::new(false);
+
+/// The first arm has the rules of the project.
+fn plan(model: &str, seconds: u64) -> Locked {
+    let ruled = |plan: &Locked| {
+        let start = plan.start(&plan.schedule()[0].arm_id).unwrap();
+        start.source.files().contains_key("AGENTS.md")
+    };
+    let mut plans = (0..100).map(|seed| {
+        tests::plan(model, |fixture, request| {
+            tests::portable(fixture);
+            request.config.timeout_seconds = seconds;
+            request.seed = seed;
+        })
+    });
+    plans.find(ruled).unwrap()
+}
+
+fn installed() -> OsString {
+    let path = std::env::var_os("BENCH_TEST_OPENCODE");
+    path.unwrap_or_else(|| "/usr/bin/opencode".into())
+}
+
+fn says(text: &str) -> Value {
+    json!({"message":{"role":"assistant","content":text},"finish_reason":"stop"})
+}
+
+/// One reply with all these calls. Text stands for arguments as they are.
+fn calls(tools: &[(&str, Value)]) -> Value {
+    let call = |(n, (name, input)): (usize, &(&str, Value))| {
+        let input = input.as_str().map_or(input.to_string(), str::to_owned);
+        json!({"type":"function","id":format!("call_{n}"),
+               "function":{"name":name,"arguments":input}})
+    };
+    let calls: Vec<_> = tools.iter().enumerate().map(call).collect();
+    json!({"message":{"role":"assistant","reasoning_content":"I think.",
+                      "content":"I look at it.","tool_calls":calls},
+           "finish_reason":"tool_calls"})
+}
+
+fn shell(command: &str) -> Value {
+    calls(&[("shell", json!({"command":command}))])
+}
+
+/// Run the first trial. Gives also every approved request. Nothing else left
+/// the coordinator, and nothing twice.
+fn run(
+    plan: &Locked,
+    cancel: &AtomicBool,
+    reply: &mut dyn FnMut(usize) -> Value,
+) -> (Trial, Vec<Value>) {
+    run_with(plan, installed().as_ref(), &str::to_owned, cancel, reply)
+}
+
+/// The same with this OpenCode, and with a change to the text of the relay.
+fn run_with(
+    plan: &Locked,
+    path: &Path,
+    change: &dyn Fn(&str) -> String,
+    cancel: &AtomicBool,
+    reply: &mut dyn FnMut(usize) -> Value,
+) -> (Trial, Vec<Value>) {
+    let scratch = Scratch::new();
+    let account = Account::new(20, 20);
+    let limits = Limits {
+        memory_bytes: 512 << 20,
+        home_bytes: 64 << 20,
+        scratch_bytes: 64 << 20,
+        tasks: 96,
+        ..account.limits()
+    };
+    let dir = scratch.0.join("run");
+    let program = Installed::opencode(path, plan.expected(), None).unwrap();
+    let relay = change(std::str::from_utf8(&program.relay()).unwrap());
+    let worker = (relay.as_bytes(), Some(program));
+    let (host, stamp, none) = (Box::new(Systemd), setup().stamp, Installation::default());
+    let mut runner = Runner::create_worker(host, &dir, plan, stamp, worker, none, limits).unwrap();
+    let turn = runner.turn().unwrap().unwrap();
+    let mut seen = Vec::new();
+    let mut provider = |input: &str| {
+        seen.push(serde_json::from_str(input).unwrap());
+        let choice = reply(seen.len() - 1);
+        let usage = json!({"prompt_tokens":9,"completion_tokens":3,"total_tokens":12});
+        let text = json!({"choices":[choice],"usage":usage}).to_string();
+        (demand(), text)
+    };
+    let inference = account.inference(&turn, &mut provider).unwrap();
+    let trial = runner.run(turn, Some(inference), cancel).unwrap();
+    // Without time for its reply the last one never leaves.
+    let late = matches!(trial.report().end, End::Timeout | End::Cancelled);
+    let sent = seen.len() - usize::from(late);
+    assert_eq!(account.broker.calls(), Ok(sent as u64));
+    (trial, seen)
+}
+
+/// What the tools of the reply before this request gave back.
+fn results(request: &Value) -> Vec<&str> {
+    let messages = request["messages"].as_array().unwrap();
+    let tail = messages.iter().rev().take_while(|m| m["role"] == "tool");
+    let mut results: Vec<_> = tail.map(|m| m["content"].as_str().unwrap()).collect();
+    results.reverse();
+    results
+}
+
+/// The names in the last message with calls.
+fn names(request: &Value) -> Vec<&str> {
+    let messages = request["messages"].as_array().unwrap();
+    let calls = messages
+        .iter()
+        .rev()
+        .find_map(|m| m["tool_calls"].as_array());
+    let calls = calls.unwrap().iter();
+    calls
+        .map(|call| call["function"]["name"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_edits_checks_and_answers() {
+    let patch = "*** Begin Patch\n*** Update File: src/rates.def\n@@\n UPTO(20, \"9\")\n\
+                 +UPTO(30, \"15\")\n*** End Patch\n";
+    let edits = [
+        (
+            "deepseek-v4-flash",
+            "edit",
+            json!({"path":"src/rates.def","oldString":"UPTO(20, \"9\")\n",
+                   "newString":"UPTO(20, \"9\")\nUPTO(30, \"15\")\n"}),
+        ),
+        ("gpt-5", "patch", json!({"patchText":patch})),
+    ];
+    for (model, tool, input) in edits {
+        let script = [
+            calls(&[
+                ("read", json!({"path":"/work/src/rates.def"})),
+                ("glob", json!({"pattern":"**/*.def"})),
+                ("grep", json!({"pattern":"UPTO"})),
+            ]),
+            calls(&[(tool, input)]),
+            shell("grep -c UPTO src/rates.def; exit 7"),
+            says("Parcels up to 30 kg cost 15."),
+        ];
+        let (trial, seen) = run(&plan(model, 60), &NEVER, &mut |n| script[n].clone());
+        let report = trial.report();
+        assert_eq!(report.end, End::Collected, "{report:?}");
+        let answer = report.answer.as_deref();
+        assert_eq!(answer, Some("Parcels up to 30 kg cost 15."));
+        let edit = trial.edit().unwrap().patch();
+        assert_eq!(edit.paths().collect::<Vec<_>>(), ["src/rates.def"]);
+        assert_eq!(seen.len(), 4);
+        assert!(seen[0].to_string().contains("Keep prices in src/rates.def"));
+        for (request, texts) in seen[1..].iter().zip([
+            &["1: UPTO(5", "/work/src/rates.def", "Line 2: UPTO(20"][..],
+            &["src/rates.def"],
+            &["3\n\nExit code: 7"],
+        ]) {
+            let results = results(request);
+            assert_eq!(results.len(), texts.len());
+            for (result, text) in results.iter().zip(texts) {
+                assert!(result.contains(text), "{result}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_from_a_home_folder_runs_as_a_neutral_copy() {
+    let home = Scratch::new();
+    let path = home.0.join("ann-lee-opencode");
+    fs::copy(installed(), &path).unwrap();
+    let look = "sha256sum < /tools/agent; grep ' /tools/agent ' /proc/self/mountinfo";
+    let script = [shell(look), says("ok")];
+    let plan = plan("deepseek-v4-flash", 60);
+    let (trial, seen) = run_with(&plan, &path, &str::to_owned, &NEVER, &mut |n| {
+        script[n].clone()
+    });
+    let report = trial.report();
+    assert_eq!(report.end, End::Collected, "{report:?}");
+    // The worker sees the tested build, but not where it is installed.
+    let [text] = results(&seen[1])[..] else {
+        panic!("{seen:?}")
+    };
+    assert!(text.starts_with(BUILD), "{text}");
+    assert!(text.contains("/modernflowbench-"), "{text}");
+    assert!(!text.contains("ann-lee"), "{text}");
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_survives_calls_that_nobody_offered() {
+    let remove = |path: &str| {
+        let input = json!({"directory":path,"force":true});
+        ("opencode_worktree_remove", input)
+    };
+    let script = [
+        calls(&[
+            ("bash", json!({"command":"echo ran"})),
+            ("functions.read", json!({"path":"/work/README.md"})),
+            ("webfetch", json!({"url":"http://127.0.0.1/"})),
+            ("shell", json!("{\"command\":")),
+            ("shell", json!({"cmd":"ls"})),
+        ]),
+        calls(&[remove("/work"), remove("/work/src"), remove("/tmp")]),
+        shell("ls -d /work/src/rates.def /tmp"),
+        says("ok"),
+    ];
+    let plan = plan("deepseek-v4-flash", 60);
+    let (trial, seen) = run(&plan, &NEVER, &mut |n| script[n].clone());
+    let report = trial.report();
+    assert_eq!(report.end, End::Collected, "{report:?}");
+    assert_eq!(seen.len(), 4);
+    // OpenCode repairs one name, cleans another and reports the rest.
+    let names = names(&seen[1]);
+    assert_eq!(
+        names,
+        ["bash", "functions_read", "webfetch", "shell", "shell"]
+    );
+    let texts = results(&seen[1]);
+    assert!(texts[0].ends_with("\nran\n"), "{texts:?}");
+    for text in &texts[1..] {
+        assert!(text.starts_with("{\"error\":"), "{text}");
+    }
+    let texts = results(&seen[2]);
+    assert_eq!(texts.len(), 3);
+    for text in texts {
+        assert!(
+            text.contains("it is not a worktree of this project"),
+            "{text}"
+        );
+    }
+    assert_eq!(results(&seen[3]), ["/tmp\n/work/src/rates.def\n"]);
+}
+
+/// Holds a connection to the relay for two seconds without a request.
+const IDLE: &str = r#"python3 -c '
+import socket, time
+for line in open("/proc/net/tcp").readlines()[1:]:
+    place, state = line.split()[1], line.split()[3]
+    if state == "0A":
+        held = socket.create_connection(("127.0.0.1", int(place.split(":")[1], 16)))
+        print("held", flush=True)
+time.sleep(2)' &
+sleep 0.5"#;
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_leaves_background_work_behind() {
+    // The first holds the output of OpenCode's shell. The last moves to the
+    // background after its limit, and OpenCode waits for it.
+    let late = json!({"command":"sleep 1; echo late","timeout":200});
+    let script = [
+        shell("sleep 50 & echo started"),
+        shell(IDLE),
+        calls(&[("shell", late)]),
+        says("waiting"),
+        says("done"),
+    ];
+    let plan = plan("deepseek-v4-flash", 40);
+    let (trial, seen) = run(&plan, &NEVER, &mut |n| script[n].clone());
+    let report = trial.report();
+    assert_eq!(report.end, End::Collected, "{report:?}");
+    assert_eq!(report.answer.as_deref(), Some("done"));
+    assert_eq!(seen.len(), 5);
+    assert_eq!(results(&seen[1]), ["started\n"]);
+    assert!(results(&seen[2])[0].starts_with("held\n"));
+    assert!(results(&seen[3])[0].starts_with("Command moved to the background"));
+    let last = seen[4]["messages"].as_array().unwrap().last().unwrap();
+    assert!(last["content"].as_str().unwrap().contains("late"), "{last}");
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_answers_although_a_process_stays_connected() {
+    // It connects during the last call and never sends anything. OpenCode ends
+    // a process together with its shell, unless that is on its own.
+    let hold = IDLE
+        .replace("python3", "setsid python3")
+        .replace("for line", "time.sleep(1)\nfor line")
+        .replace("sleep(2)' &", "sleep(50)' >/dev/null 2>&1 &");
+    // The relay's own second would be hard to tell from a busy computer.
+    let patient = |relay: &str| {
+        let long = relay.replace("\ngrace = 1 ", "\ngrace = 30 ");
+        assert_ne!(long, relay);
+        long
+    };
+    let mut replied = Instant::now();
+    let plan = plan("deepseek-v4-flash", 60);
+    let (trial, seen) = run_with(&plan, installed().as_ref(), &patient, &NEVER, &mut |n| {
+        if n == 0 {
+            return shell(&hold);
+        }
+        sleep(Duration::from_secs(3));
+        replied = Instant::now();
+        says("done")
+    });
+    let after = replied.elapsed();
+    let report = trial.report();
+    eprintln!("ended {after:?} after the last reply");
+    assert!(after < Duration::from_secs(20), "{after:?}");
+    assert_eq!(report.end, End::Collected, "{report:?}");
+    assert_eq!(report.answer.as_deref(), Some("done"));
+    assert_eq!(seen.len(), 2);
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_ends_during_an_open_call() {
+    let plan = plan("deepseek-v4-flash", 60);
+    for (signal, code) in [("KILL", 137), ("TERM", 143), ("INT", 130)] {
+        let command = format!("(sleep 1; pkill -{signal} -f ^/tools/agent) >/dev/null 2>&1 &");
+        let (trial, seen) = run(&plan, &NEVER, &mut |n| {
+            if n == 0 {
+                return shell(&command);
+            }
+            sleep(Duration::from_secs(3));
+            says("nobody reads this")
+        });
+        let report = trial.report();
+        let end = (report.end, report.exit_code);
+        assert_eq!(end, (End::Interrupted, Some(code)), "{report:?}");
+        assert_eq!(report.detail.as_deref(), Some("ended by a signal"));
+        assert!(report.answer.is_none() && trial.edit().is_none());
+        assert_eq!(seen.len(), 2);
+    }
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_stops_at_the_deadline_or_when_cancelled() {
+    for (seconds, end) in [(4, End::Timeout), (60, End::Cancelled)] {
+        let cancel = AtomicBool::new(false);
+        let plan = plan("deepseek-v4-flash", seconds);
+        let (trial, seen) = run(&plan, &cancel, &mut |n| {
+            if n == 0 {
+                return shell("echo note >> README.md");
+            }
+            if end == End::Cancelled {
+                cancel.store(true, Ordering::Relaxed);
+            } else {
+                sleep(Duration::from_secs(5));
+            }
+            says("too late")
+        });
+        let report = trial.report();
+        assert_eq!(report.end, end, "{report:?}");
+        assert!(report.answer.is_none() && trial.edit().is_none());
+        assert_eq!(seen.len(), 2);
+    }
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_asks_again_after_a_reply_that_it_cannot_use() {
+    // The end of the failed step is the last event.
+    let odd = json!({"message":{"role":"assistant","content":"part"},"finish_reason":"odd"});
+    for first in [odd, says("")] {
+        let plan = plan("deepseek-v4-flash", 60);
+        let script = [first, says("done")];
+        let (trial, seen) = run(&plan, &NEVER, &mut |n| script[n].clone());
+        let report = trial.report();
+        assert_eq!(report.end, End::Collected, "{report:?}");
+        assert_eq!(report.answer.as_deref(), Some("done"));
+        assert_eq!(seen.len(), 2);
+    }
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_gives_up_after_replies_without_an_answer() {
+    let cut = json!({"message":{"role":"assistant","content":"cut"},"finish_reason":"length"});
+    for reply in [says(""), cut] {
+        let plan = plan("deepseek-v4-flash", 60);
+        let (trial, seen) = run(&plan, &NEVER, &mut |_| reply.clone());
+        let report = trial.report();
+        let end = (report.end, report.exit_code);
+        assert_eq!(end, (End::Exited, Some(1)), "{report:?}");
+        assert_eq!(seen.len(), 3);
+    }
+}
+
+/// Without a fixed title OpenCode asks for one, and that call starts first. The
+/// relay takes one connection at a time, so here the title waits until the
+/// answer has arrived, or until OpenCode is gone. The coordinator would refuse
+/// it, because it offers no tools, so a copy of the main request takes its place.
+/// The files show what the relay had of it.
+const TITLE: &str = r#"
+class Held(Provider):
+    title = main = None
+
+    def get_request(self):
+        if self.title is None:
+            self.title = super().get_request()
+        return super().get_request()
+
+    def busy(self):
+        return bool(self.title) or super().busy()
+
+    def service_actions(self):
+        if self.title and (ended() if LATE else self.main):
+            (peer, address), self.reading, self.title = self.title, True, ()
+            try:
+                self.finish_request(peer, address)
+            except Exception:
+                self.handle_error(peer, address)
+            peer.close()
+
+    def copy(self, text):
+        if self.main:
+            open("/work/title", "w").write(text)
+        self.main = self.main or text
+        return self.main
+
+
+server = Held(("#;
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_ends_while_it_still_asks_for_a_title() {
+    let plan = plan("deepseek-v4-flash", 60);
+    let prompt = plan.prompt(&plan.schedule()[0].task_id).unwrap();
+    // Sent in full and passed on, sent in full but too late, and cut off.
+    for (late, more) in [(false, 0), (true, 0), (true, 200_000)] {
+        let change = |relay: &str| {
+            let mut relay = relay.to_owned();
+            for (from, to) in [
+                ("*start[\"args\"]", "*start[\"args\"][:-2]"),
+                (
+                    "task[\"prompt\"].encode()",
+                    "(task[\"prompt\"] + \" x\" * MORE).encode()",
+                ),
+                (
+                    "input=kept[start:].decode()",
+                    "input=server.copy(kept[start:].decode())",
+                ),
+                (
+                    "    last(**fields)\n",
+                    "    open(\"/work/left\", \"w\").write(fields.get(\"dropped\", \"\"))\n    last(**fields)\n",
+                ),
+                ("\nserver = Provider((", TITLE),
+                ("LATE", if late { "True" } else { "False" }),
+                ("MORE", &more.to_string()),
+            ] {
+                assert_eq!(relay.matches(from).count(), 1, "{from}");
+                relay = relay.replace(from, to);
+            }
+            relay
+        };
+        let began = Instant::now();
+        let (trial, seen) = run_with(&plan, installed().as_ref(), &change, &NEVER, &mut |n| {
+            if n == 1 {
+                // OpenCode does not wait for this.
+                sleep(Duration::from_secs(2));
+            }
+            says(["done", "A title"][n])
+        });
+        let report = trial.report();
+        assert_eq!(report.end, End::Collected, "{report:?}");
+        assert_eq!(report.answer.as_deref(), Some("done"));
+        assert_eq!(seen.len(), if late { 1 } else { 2 });
+        assert!(began.elapsed() < Duration::from_secs(20));
+        let files = trial.result().unwrap().files();
+        let text = |path: &str| {
+            let file = files.get(path)?;
+            Some(String::from_utf8(file.bytes().to_vec()).unwrap())
+        };
+        // Only a complete request reaches the point where it could be sent.
+        let (left, title) = (text("left").unwrap(), text("title"));
+        println!("{late}, {more}: {} bytes left", left.len());
+        assert_eq!(title.is_some(), more == 0);
+        let title = title.unwrap_or(left.clone());
+        assert!(title.contains(prompt.lines().next().unwrap()));
+        assert!(!title.contains("\"tools\""));
+        assert_eq!(serde_json::from_str::<Value>(&title).is_ok(), more == 0);
+        assert_eq!(left.is_empty(), !late);
+    }
+}

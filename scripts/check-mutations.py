@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
-SHARDS = range(1, 7)
+SHARDS = range(1, 13)
 # Replace exactly one expression. Compilation failures and unrelated test
 # failures never count as a successful detection. The last field names a test
 # or a script in this folder.
@@ -2161,7 +2161,13 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "${{ github.event_name == 'pull_request' }}", "true",
      "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "shard: [1, 2, 3, 4, 5, 6]", "shard: [1, 2, 3, 4, 5]",
+    ("repo", ".github/workflows/ci.yml", "shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]",
+     "shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "timeout-minutes: 20", "timeout-minutes: 30",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "--shard ${{ matrix.shard }}", "--shard 1",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "name: Detection of known mistakes", "name: Regressions",
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "steps.check.outputs.shard_6", "steps.check.outputs.shard_5",
      "check-mutation-shards.py"),
@@ -3410,7 +3416,9 @@ def caught_failure(result, test):
 
 def replay(work, cases, indices):
     caught = []
-    for i in indices:
+    # Group each worker's own entries by crate and file. Switching back to
+    # the CLI after a core mutation makes Cargo rebuild its core dependency.
+    for i in sorted(indices, key=lambda i: cases[i][:2]):
         crate, filename, old, new, test = cases[i]
         path = work / filename if crate == "repo" else work / f"crates/bench-{crate}/src/{filename}"
         if not path.resolve().is_relative_to(work):

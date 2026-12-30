@@ -103,7 +103,19 @@ stored = [("CREATE VIEW label AS SELECT PrInTf('%s', 'ok') AS value", "DROP VIEW
     "SELECT rendered FROM labels": "query-size",
     "SELECT count(*) FROM labels a JOIN labels b USING(rendered)": "query-size",
     "SELECT count(*) FROM labels a NATURAL JOIN labels b": "query-size",
+    "SELECT count(*) FROM labels a LEFT JOIN labels b USING(rendered) WHERE b.v IS NULL": "query-size",
+}), ("""
+    CREATE TABLE labels(v, rendered AS (printf('%100000s', v)));
+    INSERT INTO labels(v) VALUES(1);
+    CREATE VIEW matched AS SELECT count(*) AS n FROM labels a JOIN labels b USING(rendered);
+""", "DROP VIEW matched; DROP TABLE labels", {
+    "SELECT n FROM matched": "query-size",
 })]
+if sqlite3.sqlite_version_info >= (3, 38, 0):
+    stored.append(("""
+        CREATE TABLE names(v, rendered AS (format('%100000s', v)));
+        INSERT INTO names(v) VALUES(1);
+    """, "DROP TABLE names", {"SELECT v FROM names": [[1]], "SELECT rendered FROM names": "query-size"}))
 if "fts4" in modules:
     assert committed("SELECT subject FROM plain") == [["hello"]]
     # FTS4 reads external content with SQL of its own, which EXPLAIN hides.

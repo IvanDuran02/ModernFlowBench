@@ -4,7 +4,7 @@
 
 A [locked plan](suite.md) says which task runs in which arm, and in which order. This library carries it out, one worker at a time. Each worker gets the prompt and the files of its arm in a sandbox of its own. The coordinator answers its requests, stops everything in the sandbox and then keeps what the worker changed.
 
-This is a library for trusted Rust callers. No command starts a worker yet. Workers are scripts or pinned installed programs, projects are synthetic and inference comes from the [synthetic broker](broker.md). No account is used.
+This is a library for trusted Rust callers. [`bench run`](commands.md#run-the-comparison) uses it for [subscription plans](suite.md#subscription-plans) with an installed agent. No command starts any other worker. In the tests, projects are synthetic, workers are scripts or pinned installed programs, and a script answers in place of a provider. They use no account.
 
 Use [shared admission](admission.md) to run independent plans concurrently. Call `Runner::create_pooled` and `Runner::open_pooled` with the same pool. The sandbox digest binds the pool and launcher. Ordinary runs keep their original digest. Reopening in a different mode fails with `Version`. A pooled run can also return `Admission` with a [pool refusal](admission.md#refusals). `Cleanup` preserves both a trial error and an error returning its reservation. Restore the pool and reopen the run before continuing.
 

@@ -1,6 +1,6 @@
-# Offline provider broker
+# Provider broker
 
-The [Rust broker](../crates/bench-cli/src/broker/mod.rs) exercises consent, budgeting and crash recovery against a synthetic provider. It accepts no credentials. The text of a request or reply passes through a [provider](#sending-a-request) and is never kept here. It has no network transport, launcher bridge or user-facing command. The demo, doctor and discovery never open a runner ledger. Real account access and project execution remain subject to the [M2 gates](roadmap/README.md#m2-work-packages).
+The [Rust broker](../crates/bench-cli/src/broker/mod.rs) decides about consent, budgets and crash recovery before a model is called. [`bench run`](commands.md#run-the-comparison) uses it for [declared subscriptions](#declared-subscriptions) and connects it to [OpenCode Go](remote.md). Its tests and all other uses have a synthetic provider. The broker keeps no credentials. The text of a request or reply passes through a [provider](#sending-a-request) and is never kept here. The demo, doctor and discovery never open a runner ledger. Real account access and project execution remain subject to the [M2 gates](roadmap/README.md#m2-work-packages).
 
 ## Who controls a request
 

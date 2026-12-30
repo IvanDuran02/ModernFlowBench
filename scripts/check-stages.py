@@ -96,6 +96,13 @@ check(folder / "environment.schema.json", folder / "environment.example.json", d
     ("prepared_digest", "F" * 64), ("prepared", {}), ("service", []), ("toolchain", [46]),
     ("toolchain", [47, 0]), ("artifact_digest", None), ("approved", True),
 ])
+check(folder / "cases.schema.json", folder / "cases.example.json", dict(
+    format="cases-stage-1", id="cases_" + digits, environment_id="environment_" + digits,
+    cases=json.loads((root / "bench-core/src/suite/authored.example.json").read_text()),
+), [
+    ("format", "cases-stage-2"), ("id", "candidate1_" + digits), ("environment_id", "../environment"),
+    ("cases", []), ("cases", {"format": "authored-cases-2"}), ("validated", True),
+])
 grants = folder.parent / "permission"
 check(grants / "schema.json", grants / "example.json", dict(
     format="grant-1", id="grant_" + digits, operation="build", subject=pinned,
@@ -104,4 +111,4 @@ check(grants / "schema.json", grants / "example.json", dict(
     ("format", "grant-2"), ("id", "stage_" + digits), ("operation", "send"), ("subject", "*"),
     ("user", -1), ("granted_ms", 1.5), ("until", "forever"),
 ])
-print("Private discovery, environment, suite, plan and permission records match their independent examples.")
+print("Private discovery, environment, cases, suite, plan and permission records match their independent examples.")

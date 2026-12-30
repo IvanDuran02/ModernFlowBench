@@ -1,0 +1,171 @@
+{
+  "record": {
+    "format": "cases-stage-1",
+    "id": "cases_0123456789abcdef0123456789abcdef",
+    "environment_id": "environment_0123456789abcdef0123456789abcdef",
+    "cases": {
+      "format": "authored-cases-1",
+      "verifier": {
+        "probe": {
+          "rust_function": "cost"
+        },
+        "question_timeout_seconds": 2
+      },
+      "cases": [
+        {
+          "task_id": "free_tenth",
+          "task": {
+            "family_id": "prices",
+            "stratum": "features",
+            "weight": 1,
+            "category": "feature"
+          },
+          "canary": "mfb-canary-5d0c1f7a92e84b36a1c7e05f3b9d2468",
+          "prompt": "Make every tenth unit free in cost(n). An order of 10 units costs as much as one of 9. Smaller orders keep their price.\n",
+          "requirements": [
+            {
+              "requirement_id": "discount",
+              "weight": 1,
+              "mandatory": true,
+              "checks": [
+                "ten",
+                "many"
+              ]
+            }
+          ],
+          "regression_checks": [
+            "small"
+          ],
+          "protected": [
+            "Cargo.toml"
+          ],
+          "checks": [
+            {
+              "check_id": "ten",
+              "input": "10",
+              "expected": "63"
+            },
+            {
+              "check_id": "many",
+              "input": "21",
+              "expected": "133"
+            },
+            {
+              "check_id": "small",
+              "input": "3",
+              "expected": "21"
+            }
+          ],
+          "partial": {
+            "src/lib.rs": {
+              "exec": false,
+              "encoding": "utf8",
+              "data": "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    if n == 10 { 63 } else { n * 7 }\n}\n"
+            }
+          },
+          "reference": {
+            "src/lib.rs": {
+              "exec": false,
+              "encoding": "utf8",
+              "data": "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    (n - n / 10) * 7\n}\n"
+            }
+          },
+          "alternative": {
+            "src/lib.rs": {
+              "exec": false,
+              "encoding": "utf8",
+              "data": "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    (n / 10 * 9 + n % 10) * 7\n}\n"
+            }
+          },
+          "regression": {
+            "src/lib.rs": {
+              "exec": false,
+              "encoding": "utf8",
+              "data": "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    (n - n / 10) * 7 + usize::from(n < 10)\n}\n"
+            }
+          }
+        },
+        {
+          "task_id": "price_cap",
+          "task": {
+            "family_id": "prices",
+            "stratum": "features",
+            "weight": 1,
+            "category": "feature"
+          },
+          "canary": "mfb-canary-e19b40c67a5d4f2388d6b1027cfa9e53",
+          "prompt": "Never charge more than 700 cents for an order in cost(n). Orders up to that price stay as they are.\n",
+          "requirements": [
+            {
+              "requirement_id": "cap",
+              "weight": 1,
+              "mandatory": true,
+              "checks": [
+                "above",
+                "large"
+              ]
+            }
+          ],
+          "regression_checks": [
+            "limit",
+            "odd"
+          ],
+          "protected": [
+            "Cargo.toml"
+          ],
+          "checks": [
+            {
+              "check_id": "above",
+              "input": "101",
+              "expected": "700"
+            },
+            {
+              "check_id": "large",
+              "input": "5000",
+              "expected": "700"
+            },
+            {
+              "check_id": "limit",
+              "input": "100",
+              "expected": "700"
+            },
+            {
+              "check_id": "odd",
+              "input": "3",
+              "expected": "21"
+            }
+          ],
+          "partial": {
+            "src/lib.rs": {
+              "exec": false,
+              "encoding": "utf8",
+              "data": "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    if n == 101 { 700 } else { n * 7 }\n}\n"
+            }
+          },
+          "reference": {
+            "src/lib.rs": {
+              "exec": false,
+              "encoding": "utf8",
+              "data": "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    (n * 7).min(700)\n}\n"
+            }
+          },
+          "alternative": {
+            "src/lib.rs": {
+              "exec": false,
+              "encoding": "utf8",
+              "data": "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    n.min(100) * 7\n}\n"
+            }
+          },
+          "regression": {
+            "src/lib.rs": {
+              "exec": false,
+              "encoding": "utf8",
+              "data": "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    if n > 100 { 700 } else { n * 7 + n % 2 }\n}\n"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "digest": "d115e6bf1c10f8e15c25befa18a187f67263f1099bc26028e50e1ceb3b09b27a"
+}

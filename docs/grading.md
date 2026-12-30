@@ -143,11 +143,11 @@ The sandbox has a higher out-of-memory kill priority than the outside observer. 
 
 ## One grade per scheduled place
 
-The core checks [subscription trial records](trials.md#subscription-trials) in offline examples. The private formats and `paired-subscription-1` remain open to corrections until the subscription runner merges in M3.4b part 2b.
+The subscription runner keeps [each attempt](trials.md#subscription-trials) in the run journal. The private subscription formats and `paired-subscription-1` stay open for corrections until the OpenCode integration in M3.4c merges.
 
 A subscription run allows one repeat of a place when the plan permits it and a provider limit observed by the coordinator ended the original attempt. Both launches need grades. Each keeps its own trial, window, usage and activity. If the allowance ran out, the repeat must belong to a new window of the same account. Closing before a repeat leaves the original `invalid/infra` result. A later place cannot take the repeat's turn.
 
-`paired-subscription-1` keeps both attempt IDs in order, uses the repeat's grade and adds both attempts' durations and token totals. A missing part keeps the total unknown. An attempt with only refused or unsent calls, or no calls at all, contributes zero tokens.
+`paired-subscription-1` keeps both attempt IDs in order, uses the repeat's grade and adds both attempts' durations and token totals. A missing part keeps the total unknown. An attempt with only refused or unsent calls, or no calls at all, contributes zero tokens without changing the reason for a missing total. A measured zero on an accepted call counts as known. A partial total stays partial, even if the other attempt reported no usage.
 
 In the [independent example](../scripts/check-suite.py), the original attempt lasts 2 seconds including 1 second of waiting. After 60 seconds away, the repeat takes 3 seconds and fails. This is **one scheduled failure lasting 5 seconds**. The 60-second gap remains in `trial-3`. Three accepted calls each used 8 input and 4 output tokens. The two refusals leave the totals at 24 input and 12 output tokens. Cached input and reasoning remain unsupported.
 

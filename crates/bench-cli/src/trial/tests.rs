@@ -23,9 +23,16 @@ use std::{
 
 const WORKER: &[u8] = b"worker";
 
+type OnStop = Box<dyn FnOnce(&mut Stopped, i64)>;
+
 thread_local! {
+    pub(super) static UNSENT_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static OPENING_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     static ON_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static STOPPED: std::cell::Cell<Option<OnStop>> = const { std::cell::Cell::new(None) };
+    /// How often the runner waited for a sandbox to end on its own.
+    static LINGERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static ON_LINGER: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static LAUNCHED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
@@ -233,6 +240,10 @@ impl Room for FakeRoom {
         &self.stream
     }
     fn ended(&self, _: &Watch) -> bool {
+        LINGERED.set(LINGERED.get() + 1);
+        if let Some(action) = ON_LINGER.take() {
+            action();
+        }
         !self.fake.0.lasting.load(Ordering::Relaxed)
     }
     fn stop(mut self: Box<Self>, watch: Option<&Watch>) -> Result<Stopped> {
@@ -244,15 +255,21 @@ impl Room for FakeRoom {
         self.worker.take().unwrap().join().expect("worker");
         let at = watch.map_or_else(boot_ms, Watch::look);
         let (exit_code, oom_kills) = *self.fake.0.exit.lock().unwrap();
-        Ok(Stopped {
+        let (unread, more) = sandbox::unread(&self.stream);
+        let mut stopped = Stopped {
             proof: Proof::Emptied,
             at,
             exit_code,
             oom_kills,
             project: File::open(&self.project)?,
             scratch: File::open(self.project.with_file_name("tmp")).ok(),
-            unread: sandbox::unread(&self.stream),
-        })
+            unread,
+            more,
+        };
+        if let Some(check) = STOPPED.take() {
+            check(&mut stopped, watch.unwrap().start_ms());
+        }
+        Ok(stopped)
     }
 }
 
@@ -281,7 +298,7 @@ fn another_plan() -> Locked {
     request.seed += 1;
     lock_plan(request)
 }
-fn lock_plan(request: modernflowbench_core::suite::Request) -> Locked {
+pub(super) fn lock_plan(request: modernflowbench_core::suite::Request) -> Locked {
     let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
     let digest = draft.digest().to_owned();
     draft.lock(&digest).unwrap()
@@ -1344,6 +1361,11 @@ fn a_pause_during_the_final_read_is_seen() {
         received: Vec::new(),
         deadline: boot_ms() + 10_000,
         cancel: &never(),
+        timing: Default::default(),
+        on_wait: &mut |_| {},
+        remaining: 0,
+        pending: None,
+        operations: 0,
         recorder: None,
         watch: Watch::new(Reading::now()),
     };
@@ -1911,7 +1933,7 @@ fn no_grader_marker_reaches_a_worker() {
     let old = Run::new(&plan, old).unwrap();
     let objects = old.objects().clone().with_blob(worker);
     DirBuilder::new().mode(0o700).create(fake.dir()).unwrap();
-    drop(journal::install(&fake.dir(), old.digest(), &objects).unwrap());
+    drop(journal::install(&fake.dir(), old.digest(), &objects, None).unwrap());
     let mut runner = fake.open(&plan).unwrap();
     assert_eq!(run_next(&mut runner).err(), leak);
     assert_eq!(runner.receipts(), Ok(vec![]));
@@ -1942,37 +1964,47 @@ fn no_grader_marker_reaches_a_worker() {
     }
 
     // The worker writes a marker only after the coordinator has started
-    // the callback, and closes its socket before the reply.
-    let (start, ready) = mpsc::channel();
-    let ready = Mutex::new(ready);
-    let (done, wrote) = mpsc::channel();
-    let queued = marker.clone();
-    let fake = Fake::new(move |inside, _| {
-        inside.send("infer", &json!({"id":1, "input":"question"}));
-        ready
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap();
-        inside.write(queued.as_bytes());
-        inside.stream.shutdown(std::net::Shutdown::Both).unwrap();
-        done.send(()).unwrap();
-    });
-    let account = Account::new(1, 1);
-    let mut runner = fake.create_for(&plan, &account).unwrap();
-    let turn = runner.turn().unwrap().unwrap();
-    let mut script = |_: &str| {
-        start.send(()).unwrap();
-        wrote.recv_timeout(Duration::from_secs(5)).unwrap();
-        (demand(), "reply".into())
-    };
-    let inference = account.inference(&turn, &mut script).unwrap();
-    let trial = runner.run(turn, Some(inference), &never()).unwrap();
-    assert_eq!(trial.report().end, End::Interrupted);
-    assert_eq!(
-        trial.report().detail.as_deref(),
-        Some("the request has a grader marker")
-    );
+    // the callback. It closes its socket before the reply, or the reply is
+    // too late and only a look after the stop can find the marker.
+    for closes in [true, false] {
+        let (start, ready) = mpsc::channel();
+        let ready = Mutex::new(ready);
+        let (done, wrote) = mpsc::channel();
+        let queued = marker.clone();
+        let fake = Fake::new(move |inside, _| {
+            inside.send("infer", &json!({"id":1, "input":"question"}));
+            ready
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            inside.write(queued.as_bytes());
+            if closes {
+                inside.stream.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+            done.send(()).unwrap();
+            assert_eq!(inside.line(), None);
+        });
+        let account = Account::new(1, 1);
+        let plan = if closes { locked() } else { hasty() };
+        let mut runner = fake.create_for(&plan, &account).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        let mut script = |_: &str| {
+            start.send(()).unwrap();
+            wrote.recv_timeout(Duration::from_secs(5)).unwrap();
+            if !closes {
+                sleep(Duration::from_millis(1_100));
+            }
+            (demand(), "reply".into())
+        };
+        let inference = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        assert_eq!(trial.report().end, End::Interrupted);
+        assert_eq!(
+            trial.report().detail.as_deref(),
+            Some("the request has a grader marker")
+        );
+    }
 
     // Whatever is wrong with a request, this comes first.
     let request = |id: u64, input: &str| json!({"id":id,"input":input});
@@ -2302,6 +2334,44 @@ fn a_whole_run_stays_within_its_approval() {
     let scope = turn.scope(id(1), route(Billing::Subscription));
     assert_ne!(Some(scope.data), data);
     assert_eq!(account.lease(scope).err(), Some(broker::Error::Denied));
+}
+
+#[test]
+fn a_failed_reply_write_cannot_discard_a_queued_answer() {
+    let plan = locked();
+    // What the worker had queued, and whether more of it was left unread.
+    for (answered, more, end) in [
+        (true, false, End::Collected),
+        (true, true, End::Collected),
+        (false, true, End::Interrupted),
+        (false, false, End::Exited),
+    ] {
+        let (finished, wait) = mpsc::channel();
+        let fake = Fake::new(move |worker, _| {
+            worker.send("infer", &json!({"id":1,"input":"question"}));
+            if answered {
+                worker.answer();
+            }
+            worker.stream.shutdown(std::net::Shutdown::Both).unwrap();
+            finished.send(()).unwrap();
+        });
+        let account = Account::new(1, 1);
+        let mut runner = fake.create_for(&plan, &account).unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        broker::tests::concurrent::before_reply(&account.broker, move || {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        STOPPED.set(Some(Box::new(move |stopped, _| stopped.more = more)));
+        let mut script = |_: &str| (demand(), "text".to_owned());
+        let inference = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        let report = trial.report();
+        assert_eq!(report.end, end, "{:?}", report.detail);
+        let answer = answered.then_some("done");
+        assert_eq!(report.answer.as_deref(), answer);
+        assert_eq!(report.exit_code, Some(0));
+        assert_eq!(account.broker.calls(), Ok(1));
+    }
 }
 
 #[test]
@@ -2847,11 +2917,11 @@ mod activity {
             BEGIN SELECT RAISE(ABORT,'interrupted insert'); END;",
         )
         .unwrap();
-        assert!(journal::finish(&mut db, &trial, Some(&activity)).is_err());
+        assert!(journal::finish(&mut db, &trial, Some(&activity), None).is_err());
         assert!(journal::receipts(&db).unwrap().is_empty());
         assert!(journal::unfinished(&db).unwrap().unwrap().launched);
         db.execute_batch("DROP TRIGGER stop_activity").unwrap();
-        journal::finish(&mut db, &trial, Some(&activity)).unwrap();
+        journal::finish(&mut db, &trial, Some(&activity), None).unwrap();
         assert_eq!(first(&other).bytes(), activity.bytes());
     }
 
@@ -2883,7 +2953,7 @@ mod activity {
             let attempt = &trial.report().attempt;
             journal::lease(&db, attempt, 0, "boot").unwrap();
             journal::launch(&db, attempt).unwrap();
-            journal::finish(&mut db, &trial, Some(&activity)).unwrap();
+            journal::finish(&mut db, &trial, Some(&activity), None).unwrap();
             let row = other.receipts().unwrap().remove(0);
             let read = other.activity(&row);
             if observed.get().is_ok() {
@@ -3173,3 +3243,5 @@ mod activity {
         }
     }
 }
+
+pub(super) mod subscriptions;

@@ -885,6 +885,7 @@
           "if": { "properties": { "provider_limit": { "type": "string" } } },
           "then": { "properties": {
             "end": { "const": "interrupted" }, "answer_digest": { "type": "null" }, "duration_ms": { "type": "integer" },
+            "exit_code": { "type": "null" }, "oom_kills": { "const": 0 },
             "calls": { "items": { "properties": { "outcome": { "not": { "const": "uncertain" } } } } }
           } }
         },

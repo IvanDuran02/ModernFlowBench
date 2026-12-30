@@ -187,13 +187,6 @@ pub fn subscription_plan() -> Locked {
     draft.lock(&digest).unwrap()
 }
 
-/// Reconstruct a private subscription example without starting a runner.
-pub fn subscription_run(plan: &Locked) -> Result<Run> {
-    let mut settings = setup();
-    settings.limits.inference = Some(super::Quota::calls(3));
-    Run::restore(plan, settings)
-}
-
 /// The plan for [`request`].
 #[must_use]
 pub fn locked() -> Locked {

@@ -24,6 +24,7 @@ After setup, run the following checks from the checkout root. For a manual setup
 ```sh
 ./scripts/check-rust.sh
 PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
+.venv/bin/python -I scripts/check-workflows.py
 .venv/bin/python -I scripts/check-types.py
 .venv/bin/python -I scripts/check-mutations.py --check-catalog
 .venv/bin/python -I scripts/check-mutation-shards.py
@@ -54,6 +55,8 @@ The demo check runs the release binary in a temporary home with an empty tool pa
 ```sh
 BENCH_TEST_BROWSER=google-chrome cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
 ```
+
+The workflow check keeps pull requests away from keys, from write access and from our own computers. It allows only listed events, GitHub's Ubuntu runners and rights to read, and refuses every mention of a secret. A pull request can change a workflow and this check too, so the check only makes such a change visible in the review. **The protection itself is that this repository has no secret and no runner of its own. Keep it that way.** Real model calls need a person at a terminal and never run in CI.
 
 The type check compiles the lifecycle examples with the public library and checks the exact Rust diagnostics. The suite check derives every record of the example suite and plans in Python and compares them. The [activity check](docs/roadmap/activity.md#private-activity-1) reconstructs the example documents and counts individual milliseconds in Python. Both implementations must match the same digests and hand calculations. The [report check](docs/report.md#independent-check) compares fifteen private exports with a Python calculation from the trial and grade journals.
 

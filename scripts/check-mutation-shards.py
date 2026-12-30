@@ -621,9 +621,9 @@ exec python3 "$@"
     program.write_text(r"""#!/bin/sh
 case "$1 $2" in
     "api repos/some/project/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1")
-        echo '{"workflow_runs": [{"head_sha": "0123456789"}]}' ;;
+        printf '%s\n' '{"workflow_runs": [{"head_sha": "0123456789"}]}' ;;
     "api repos/some/project/compare/0123456789...abcdef")
-        echo '{"commits": [{"commit": {"message": "Use 100% (#1)\n\nDetails"}}, {"commit": {"message": "Next (#2)"}}]}' ;;
+        printf '%s\n' '{"commits": [{"commit": {"message": "Use 100% (#1)\n\nDetails"}}, {"commit": {"message": "Next (#2)"}}]}' ;;
     *) exit 1 ;;
 esac
 """)

@@ -171,6 +171,7 @@ fn select(
         selection,
         stack,
         excluded,
+        ..
     } = snapshot;
     let entries: Vec<_> = tree
         .files()

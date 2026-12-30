@@ -8,7 +8,7 @@ const BUDGET: Budget = Budget {
     idle_seconds: 3600,
 };
 
-fn locked(data: &[u8]) -> String {
+pub(super) fn locked(data: &[u8]) -> String {
     let sha = File::new(false, data);
     format!(
         r#"version = 4
@@ -30,7 +30,7 @@ dependencies = [
     )
 }
 
-fn source(lock: &str) -> Tree {
+pub(super) fn source(lock: &str) -> Tree {
     let mut files = project().files().clone();
     for (name, body) in [
         ("Cargo.lock", lock),

@@ -104,6 +104,10 @@ pub enum Refusal {
     Unhealthy,
     /// Another driver produced the earlier evidence, or this one changed.
     Driver,
+    /// A part of a prepared environment is wrong or missing, and what to do.
+    Prepared(&'static str),
+    /// This build has no reader for the verifier version with this name.
+    Verifier(String),
     NoEligibleCase(Vec<Rejection>),
     Component(String, &'static str),
     /// No component owns this file, but an agent might load it.

@@ -7,8 +7,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+const FORMAT: &str = "verifier-2";
 /// Reserved only for the project test result of a verifier-2 case.
 pub const PROJECT_TESTS: &str = "project_tests";
+
+/// Whether a suite keeps this verifier in its own document. The built-in
+/// `verifier-1` stays outside and only grades name it. This is the only place
+/// that knows the versions, so that no other one can pass for "no verifier".
+pub(super) fn inline(document: &Value) -> Result<bool> {
+    match document["format"].as_str() {
+        Some("verifier-1") => Ok(false),
+        Some(FORMAT) => Ok(true),
+        Some(name)
+            if (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic()) =>
+        {
+            Err(Refusal::Verifier(name.into()))
+        }
+        _ => Err(Refusal::Format("verifier")),
+    }
+}
 
 /// One external interface for all cases in this suite. A source probe
 /// reads one input and prints values. Never put assertions or answers in it.
@@ -61,7 +78,7 @@ impl Verification {
         regression: Option<RustTests>,
     ) -> Result<Self> {
         let pin = Self {
-            format: "verifier-2".into(),
+            format: FORMAT.into(),
             isolation: "bubblewrap".into(),
             prepared_digest,
             snapshot_digest,
@@ -77,7 +94,7 @@ impl Verification {
 
     fn check(&self) -> Result<()> {
         let limits = &self.limits;
-        if self.format != "verifier-2"
+        if self.format != FORMAT
             || self.isolation != "bubblewrap"
             || !(64 << 20..=64 << 30).contains(&limits.memory_bytes)
             || !limits.memory_bytes.is_multiple_of(4096)

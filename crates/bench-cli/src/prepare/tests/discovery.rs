@@ -48,6 +48,29 @@ pub(super) fn save(tree: &Tree, root: &Path) -> Inventory {
     inventory(root, true)
 }
 
+pub(super) fn git(root: &Path, args: &[&str]) {
+    assert!(
+        Command::new("/usr/bin/git")
+            .current_dir(root)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                // Detached maintenance would change the repository
+                // while the next capture reads it.
+                "-c",
+                "maintenance.auto=false",
+            ])
+            .args(args)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
 #[test]
 fn inventory_must_reproduce_every_file() {
     if !isolated(false) {
@@ -121,28 +144,7 @@ fn inventory_must_reproduce_every_file() {
         "--working-tree".into(),
     ];
     assert!(discover(parse(false, &args, true).unwrap()).is_err());
-    let git = |args: &[&str]| {
-        assert!(
-            Command::new("/usr/bin/git")
-                .current_dir(&root)
-                .env_clear()
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .args([
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=test@example.invalid",
-                    // Detached maintenance would change the repository
-                    // while the next capture reads it.
-                    "-c",
-                    "maintenance.auto=false",
-                ])
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        )
-    };
+    let git = |args: &[&str]| git(&root, args);
     git(&["init", "-q", "--template="]);
     git(&["add", "."]);
     git(&["commit", "-qm", "one"]);

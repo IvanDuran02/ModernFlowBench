@@ -603,9 +603,12 @@ fn a_missing_connection_never_makes_an_attempt_lose() {
             Outcome::Unsent
         });
         let trial = try_next(&mut runner, &broker, &mut provider, &never());
-        let tries = provider.0.len();
-        assert!((1..=if lasting { 1 } else { 2 }).contains(&tries));
-        assert_eq!(outcomes(&trial), vec![CallOutcome::Unsent; tries]);
+        // If the deadline comes while the second try is written down, that try
+        // is in the record, but it never reaches the provider.
+        let (tries, calls) = (provider.0.len(), outcomes(&trial));
+        let most = if lasting { 1 } else { 2 };
+        assert!(1 <= tries && tries <= calls.len() && calls.len() <= most);
+        assert_eq!(calls, vec![CallOutcome::Unsent; calls.len()]);
         let waited = *trial.provider().unwrap().allowance_wait_ms.value().unwrap();
         assert!(waited >= tried, "{waited} {tried}");
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);

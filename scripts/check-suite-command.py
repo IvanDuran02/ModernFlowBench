@@ -111,8 +111,8 @@ with tempfile.TemporaryDirectory() as folder:
         path.write_bytes(compact(dict(record=record, digest=digest(record))))
         path.chmod(0o600)
 
-    def prepare(number, target="--lib", **change):
-        """What bench prepare saves for this library, without building it."""
+    def prepare(number, program=None, **change):
+        """What bench prepare saves for the library or this program, without building it."""
         inventory = discover()
         manifest = (home / inventory / "manifest.json").read_bytes()
         snapshot = load(home / inventory / "inventory.json")["snapshot_digest"]
@@ -120,9 +120,10 @@ with tempfile.TemporaryDirectory() as folder:
         prepared.update(manifest_digest=digest(manifest), snapshot_digest=snapshot,
                         lockfiles={"Cargo.lock": digest((project / "Cargo.lock").read_bytes())})
         prepared["recipe"].update(
-            argv=["/tools/bin/cargo", "build", "--frozen", target, "--config", "profile.dev.incremental=false", "--config",
+            argv=["/tools/bin/cargo", "build", "--frozen", *(["--bin", program] if program else ["--lib"]),
+                  "--config", "profile.dev.incremental=false", "--config",
                   'target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc"', "--jobs", "1", "--target-dir", "/tmp/out"],
-            artifact="debug/libprices.rlib")
+            artifact="debug/" + (program or "libprices.rlib"))
         prepared["tools"].update({tool: prepared["tools"]["/tools/bin/cargo"]
                                   for tool in ["/tools/bin/rustc", "/tools/bin/rustdoc", "/usr/bin/gcc"]})
         service = change.pop("service", None)
@@ -308,7 +309,7 @@ with tempfile.TemporaryDirectory() as folder:
 
     # An environment that cannot be used says what to do.
     for number, options, reason, text in [
-        (3, dict(target="--bin"), "config", "The cases file needs changes"),
+        (3, dict(program="prices"), "config", "The cases file needs changes"),
         (4, dict(service={"format": "http-sqlite-1"}), "unsupported", "only grade Rust projects"),
         (5, dict(packages=True), "unsupported", "without registry packages"),
         (6, dict(without=["rustdoc"]), "config", "prepared without rustdoc"),
@@ -319,6 +320,9 @@ with tempfile.TemporaryDirectory() as folder:
         assert text in data["message"], data
         if number > 3:
             assert "faults" not in data and "The file" not in person(*other)[1], "the cases are not at fault"
+        else:
+            assert data["faults"] == [dict(reason="probe")], data
+            assert "This environment builds a program." in person(*other)[1], "say which probe fits"
     project.rename(tmp / "moved")
     assert "Move it back" in call(*use, reason="config")["message"], "name the folder"
 print("The suite build command names the fault of every case, keeps answers private and runs nothing.")

@@ -78,7 +78,7 @@ pub use run::{
     OutputRoots, Proof, ProviderCall, ProviderLimit, ProviderReport, Quota, Report, Run, Setup,
     Trial, own_exit,
 };
-pub use strict::MAX_JSON;
+pub use strict::{MAX_JSON, import as import_json};
 pub use tree::{File, MAX_BYTES, MAX_FILE, MAX_FILES, Patch, Tree, valid_path};
 
 pub type Result<T> = std::result::Result<T, Refusal>;

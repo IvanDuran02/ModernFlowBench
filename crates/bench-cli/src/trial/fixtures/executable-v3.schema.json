@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ModernFlowBench private executable protocol v3, one object per line",
+  "oneOf": [
+    { "$ref": "#/$defs/task" },
+    { "$ref": "#/$defs/infer" },
+    { "$ref": "#/$defs/output" },
+    { "$ref": "#/$defs/error" },
+    { "$ref": "#/$defs/answer" }
+  ],
+  "$defs": {
+    "version": { "const": 3 },
+    "session": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+    "text": { "type": "string", "minLength": 1, "not": { "pattern": "\u0000" } },
+    "id": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "task": {
+      "description": "Coordinator to worker, once",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "session", "model", "prompt"],
+      "properties": {
+        "version": { "$ref": "#/$defs/version" },
+        "session": { "$ref": "#/$defs/session" },
+        "model": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+        "prompt": { "$ref": "#/$defs/text" }
+      }
+    },
+    "infer": {
+      "description": "Worker to coordinator",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "session", "infer"],
+      "properties": {
+        "version": { "$ref": "#/$defs/version" },
+        "session": { "$ref": "#/$defs/session" },
+        "infer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "input"],
+          "properties": { "id": { "$ref": "#/$defs/id" }, "input": { "$ref": "#/$defs/text" } }
+        }
+      }
+    },
+    "output": {
+      "description": "Coordinator to worker, once per accepted request",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "session", "output"],
+      "properties": {
+        "version": { "$ref": "#/$defs/version" },
+        "session": { "$ref": "#/$defs/session" },
+        "output": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "text"],
+          "properties": { "id": { "$ref": "#/$defs/id" }, "text": { "$ref": "#/$defs/text" } }
+        }
+      }
+    },
+    "error": {
+      "description": "Worker to coordinator, last message",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "session", "error"],
+      "properties": {
+        "version": { "$ref": "#/$defs/version" },
+        "session": { "$ref": "#/$defs/session" },
+        "error": { "enum": ["request_too_large", "broken_exchange"] }
+      }
+    },
+    "answer": {
+      "description": "Worker to coordinator, last message",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "session", "answer"],
+      "properties": {
+        "version": { "$ref": "#/$defs/version" },
+        "session": { "$ref": "#/$defs/session" },
+        "answer": { "$ref": "#/$defs/text" }
+      }
+    }
+  }
+}

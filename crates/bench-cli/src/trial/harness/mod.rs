@@ -1,0 +1,186 @@
+//! Installed workers. Only the controller chooses the files, settings and
+//! model. A relay inside the sandbox has the same authority as any script.
+mod request;
+
+use super::{End, Error, Limits, Locked, Refusal, Result, Runner, Sha, Stamp, Systemd, wire};
+use crate::prepare::{Installation, Tools};
+use modernflowbench_core::{inventory::digest, suite::Identity};
+use request::Policy;
+use serde_json::json;
+use std::path::Path;
+
+pub(super) const CHANGED: &str = "installed program changed";
+const AGENT: &str = "/tools/agent";
+const PYTHON: &str = "/usr/bin/python3";
+const RELAY: &str = include_str!("relay.py");
+
+/// Trusted local installation, single use. Inspect anew for every create or open.
+pub struct Installed {
+    pub(super) tools: Tools,
+    policy: Policy,
+    settings: Sha,
+}
+
+impl Installed {
+    /// A controller-selected program that takes the loopback provider URL and
+    /// JSON settings as arguments, reads the prompt and prints its answer.
+    /// Supply the model's known output limit or None for the 32,000 fallback.
+    pub fn inspect(path: &Path, identity: &Identity, output: Option<u32>) -> Result<Self> {
+        let policy = Policy::new(identity, output)?;
+        let tools = Installation::programs(AGENT, [(AGENT, path), (PYTHON, Path::new(PYTHON))])
+            .map_err(|_| Error::Sandbox("check the installed worker and Python"))?;
+        Ok(Self::pinned(tools, policy))
+    }
+
+    fn pinned(tools: Tools, policy: Policy) -> Self {
+        let settings = digest(&json!([
+            "installed-1",
+            tools.pins(),
+            RELAY,
+            policy,
+            wire::INSTALLED,
+            wire::MAX_REQUEST,
+            wire::MAX_FRAME
+        ]))
+        .try_into()
+        .expect("digest");
+        Self {
+            tools,
+            policy,
+            settings,
+        }
+    }
+
+    #[must_use]
+    pub fn settings_digest(&self) -> &Sha {
+        &self.settings
+    }
+
+    #[must_use]
+    pub fn build_digest(&self) -> &Sha {
+        &self.tools.pins()[AGENT].sha256
+    }
+
+    pub(super) fn changed(&self) -> bool {
+        self.tools.check().is_err()
+    }
+
+    pub(super) fn verify(&self, plan: &Locked) -> Result<Sha> {
+        let expected = plan.expected();
+        if expected.model_id.as_deref() != Some(&self.policy.model)
+            || expected.effort.as_deref() != self.policy.effort.as_deref()
+            || plan.subscription().is_some_and(|s| {
+                s.settings_digest != self.settings || &s.harness_build_digest != self.build_digest()
+            })
+        {
+            return Err(Refusal::Config("installed settings").into());
+        }
+        if self.changed() {
+            return Err(Error::Sandbox(CHANGED));
+        }
+        Ok(self.build_digest().clone())
+    }
+
+    pub(super) fn relay(&self) -> Vec<u8> {
+        let settings = json!({"policy": self.policy, "max_request":wire::MAX_REQUEST,
+                              "max_frame":wire::MAX_FRAME,"agent":AGENT});
+        RELAY
+            .replace("SETTINGS_JSON", &json!(settings.to_string()).to_string())
+            .into_bytes()
+    }
+}
+
+#[test]
+fn installed_settings_pin_the_interpreter_separately() {
+    let expected = modernflowbench_core::suite::fixture::request().expected;
+    let path = Path::new("/usr/bin/true");
+    let original = Installed::inspect(path, &expected, None).unwrap();
+    // Substitute only the interpreter bytes. Neither executable is run.
+    let tools = Installation::programs(AGENT, [(AGENT, path), (PYTHON, path)]).unwrap();
+    let changed = Installed::pinned(tools, Policy::new(&expected, None).unwrap());
+    assert_eq!(original.build_digest(), changed.build_digest());
+    assert_ne!(original.settings_digest(), changed.settings_digest());
+}
+
+pub(super) fn sandbox(host: String, program: Option<&Installed>) -> String {
+    match program {
+        Some(agent) => digest(&json!([
+            "installed-1",
+            host,
+            "--ro-bind",
+            "--mfb-v3",
+            agent.settings
+        ])),
+        None => host,
+    }
+}
+
+pub(super) fn version(program: Option<&Installed>) -> u8 {
+    if program.is_some() {
+        wire::INSTALLED
+    } else {
+        wire::SCRIPT
+    }
+}
+
+pub(super) fn too_large() -> (End, String) {
+    (End::Refused, "model request exceeds 2 MiB".into())
+}
+
+/// Nobody knows what the program would have done with a working connection.
+pub(super) fn broken_exchange() -> (End, String) {
+    let detail = "the exchange with the installed program broke";
+    (End::Interrupted, detail.into())
+}
+
+impl<'p> Runner<'p> {
+    pub fn create_installed(
+        dir: &Path,
+        plan: &'p Locked,
+        stamp: Stamp,
+        program: Installed,
+        limits: Limits,
+    ) -> Result<Self> {
+        Self::create_worker(
+            Box::new(Systemd),
+            dir,
+            plan,
+            stamp,
+            (&program.relay(), Some(program)),
+            limits,
+        )
+    }
+
+    pub fn open_installed(dir: &Path, plan: &'p Locked, program: Installed) -> Result<Self> {
+        Self::open_worker(Box::new(Systemd), dir, plan, Some(program))
+    }
+}
+
+/// Only a coordinator reply can establish a context refusal. Never record
+/// the provider's message, which may echo private input.
+pub(super) fn check_reply(plan: &Locked, text: &str) -> super::Ended<()> {
+    let invalid = || (End::Interrupted, "invalid model reply".to_string());
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    if plan.leaks(value.to_string().as_bytes()) {
+        return Err(super::marked("reply"));
+    }
+    if value["error"]["code"] == "context_length_exceeded" {
+        return Err((End::Refused, "provider context length exceeded".into()));
+    }
+    let choices = value["choices"].as_array().ok_or_else(invalid)?;
+    if choices.len() != 1
+        || !choices[0]["message"].is_object()
+        || !choices[0]["finish_reason"].is_string()
+    {
+        return Err(invalid());
+    }
+    let calls = &choices[0]["message"]["tool_calls"];
+    if !calls.is_null()
+        && !calls
+            .as_array()
+            .is_some_and(|a| a.iter().all(serde_json::Value::is_object))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}

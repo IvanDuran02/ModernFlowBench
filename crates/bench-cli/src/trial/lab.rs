@@ -309,6 +309,7 @@ fn nobody_writes_after_the_end() {
     let start = plan.start(&plan.schedule()[0].arm_id).unwrap();
     let limits = &setup().limits;
     let spec = Spec {
+        program: None,
         name: &name,
         worker: &worker,
         start,
@@ -367,6 +368,7 @@ time.sleep(60)
         let memory = (96 << 20) - sandbox::memory(&start);
         let name = unused();
         let room = Systemd.open(&Spec {
+            program: None,
             name: &name,
             worker: &worker(body),
             start: &start,
@@ -498,12 +500,148 @@ fn a_worker_without_its_interpreter_has_not_failed() {
     assert_eq!(report.detail.as_deref(), Some("may not have started"));
 }
 
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn installed_program_endings_reach_the_coordinator() {
+    use tests::installed::{EXITS, executable};
+
+    let plan = hasty();
+    let run = |bytes: &[u8]| {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("program");
+        executable(&path, bytes);
+        let program = Installed::inspect(&path, plan.expected(), None).unwrap();
+        let mut runner = Runner::create_installed(
+            &scratch.0.join("run"),
+            &plan,
+            setup().stamp,
+            program,
+            setup().limits,
+        )
+        .unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        runner.run(turn, None, &NEVER).unwrap()
+    };
+    let success = run(b"#!/bin/sh\nsleep 60 &\nprintf done\n");
+    assert_eq!(success.report().end, End::Collected);
+    assert_eq!(success.report().answer.as_deref(), Some("done"));
+    for &(bytes, code, end) in EXITS {
+        let trial = run(bytes);
+        let report = trial.report();
+        assert_eq!(report.end, end, "{report:?}");
+        assert_eq!(report.exit_code, Some(code as u64));
+        assert!(report.answer.is_none() && trial.edit().is_none());
+    }
+}
+
+/// A script with the same endings as `fixtures/endings.py`.
+fn scripted_ending(state: &str, end: &str) -> Vec<u8> {
+    let state = match state {
+        "none" => "",
+        "body" => "os.write(1, b'{\"version\":2,')",
+        "open" => "send(infer={'id': 1, 'input': 'text'})",
+        "second" => "infer(1, 'text'); send(infer={'id': 2, 'input': 'text'})",
+        "reply" => "send(infer={'id': 1, 'input': 'text'}); os.read(0, 1)",
+        _ => unreachable!(),
+    };
+    let end = match end {
+        "exit" => "os._exit(3)",
+        "kill" => "os.kill(os.getpid(), signal.SIGKILL)",
+        // A script has to read its own reply before it can go.
+        _ => "send(answer='done'); sys.stdin.buffer.readline()",
+    };
+    worker(&format!("{state}\ntime.sleep(0.3)\n{end}\n"))
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn installed_program_ends_like_a_script_during_a_call() {
+    use tests::installed::{ENDS, STATES, ending, executable, long_reply, plan, possible};
+
+    let plan = plan("gpt-5");
+    let run = |installed: Option<String>, script: &[u8]| {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("run");
+        let account = Account::new(2, 2);
+        let (stamp, limits) = (setup().stamp, account.limits());
+        let mut runner = match installed {
+            Some(program) => {
+                let path = scratch.0.join("program");
+                executable(&path, program.as_bytes());
+                let program = Installed::inspect(&path, plan.expected(), None).unwrap();
+                Runner::create_installed(&dir, &plan, stamp, program, limits)
+            }
+            None => Runner::create(&dir, &plan, stamp, script, limits),
+        }
+        .unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        // Longer than the program needs to end or to close its connection.
+        let mut provider = |_: &str| {
+            sleep(Duration::from_millis(600));
+            (demand(), long_reply())
+        };
+        let inference = account.inference(&turn, &mut provider).unwrap();
+        let trial = runner.run(turn, Some(inference), &NEVER).unwrap();
+        (trial, account.broker.calls().unwrap())
+    };
+    let check = |state: &str| {
+        for end in ENDS.into_iter().filter(|end| possible(state, end)) {
+            let (trial, calls) = run(Some(ending(state, end, 0.3)), b"");
+            let report = trial.report();
+            let case = format!("{state}, {end}: {report:?}");
+            let expected = match end {
+                "exit" | "close-exit" => (End::Exited, Some(3)),
+                "kill" => (End::Interrupted, Some(137)),
+                "stay" => (End::Interrupted, None),
+                // The coordinator can stop it before it is gone.
+                _ => (End::Collected, report.exit_code.filter(|code| *code == 0)),
+            };
+            assert_eq!((report.end, report.exit_code), expected, "{case}");
+            let done = report.end == End::Collected;
+            assert_eq!(report.answer.as_deref(), done.then_some("done"), "{case}");
+            assert_eq!(trial.edit().is_some(), done, "{case}");
+            let broke = report.detail.as_deref() == Some(&harness::broken_exchange().1);
+            assert_eq!(broke, end == "stay", "{case}");
+            let asked = match state {
+                "none" | "header" | "body" => 0,
+                "second" => 2,
+                _ => 1,
+            };
+            assert_eq!(
+                (report.operations.len(), calls),
+                (asked, asked as u64),
+                "{case}"
+            );
+
+            // A script has no headers and no connection to close. Half a line
+            // before an answer spoils that answer.
+            let same = matches!(end, "exit" | "kill") || (end == "done" && state != "body");
+            if same && state != "header" {
+                let (script, _) = run(None, &scripted_ending(state, end));
+                let script = script.report();
+                let both = |report: &Report| (report.end, report.answer.clone());
+                assert_eq!(both(script), both(report), "{case}, {script:?}");
+                if !done {
+                    assert_eq!(script.exit_code, report.exit_code, "{case}");
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for state in STATES {
+            let check = &check;
+            scope.spawn(move || check(state));
+        }
+    });
+}
+
 /// Give a worker its task, wait for its answer, and return its folder.
 fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
     let (db, cancel) = (rusqlite::Connection::open_in_memory().unwrap(), never());
     let session = name.strip_prefix("mfb-trial-").unwrap();
     let session = session.strip_suffix(".service").unwrap();
     let mut talk = Talk {
+        program: None,
         pool: None,
         db: &db,
         plan: &locked(),
@@ -515,7 +653,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         recorder: None,
         watch: Watch::new(Reading::now()),
     };
-    let task = wire::task(session, None, "prompt").unwrap();
+    let task = wire::task(wire::SCRIPT, session, None, "prompt").unwrap();
     assert_eq!(talk.run(&task, None), Ok("done".into()));
     let ours = |entry: &fs::DirEntry| {
         let group = fs::read_to_string(entry.path().join("cgroup"));
@@ -778,6 +916,7 @@ fn a_sandbox_without_a_coordinator_ends_in_time() {
     );
     let name = unused();
     let room = Systemd.open(&Spec {
+        program: None,
         name: &name,
         worker: &worker,
         start: plan.start(&plan.schedule()[0].arm_id).unwrap(),
@@ -1052,6 +1191,7 @@ sys.stdin.readline()
         let room = runner
             .host
             .open(&Spec {
+                program: None,
                 name: &service(&turn.attempt),
                 worker: script,
                 start: &start,
@@ -1110,6 +1250,7 @@ fn a_conflicting_service_is_never_stopped() {
     let name = service(&turn.attempt);
     let sentinel = Systemd
         .open(&Spec {
+            program: None,
             name: &name,
             worker: &worker,
             start: runner.visible(&turn.place).unwrap().1,

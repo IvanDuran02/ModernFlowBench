@@ -131,7 +131,27 @@ pub(super) fn normalized(path: &str) -> bool {
         && path[1..].split('/').all(|c| !matches!(c, "" | "." | ".."))
 }
 
+/// What a single job of this user could get right now. It is the same reading
+/// that a pool takes, but it reserves nothing.
+pub fn free(folder: &File) -> Result<Limits> {
+    Computer::host().free(folder)
+}
+
 impl Computer {
+    /// Transient services of the user's own service manager start in `app.slice`.
+    /// systemd creates that group with the first of them.
+    pub fn free(&self, folder: &File) -> Result<Limits> {
+        let uid = rustix::process::geteuid().as_raw();
+        let mut parent = format!("/user.slice/user-{uid}.slice/user@{uid}.service");
+        let apps = format!("{parent}/app.slice");
+        match self.groups()?.join(&apps[1..]).try_exists() {
+            Ok(true) => parent = apps,
+            Ok(false) => {}
+            Err(_) => return Err(Unmeasured("app.slice")),
+        }
+        Ok(self.available(folder, &parent)?.0)
+    }
+
     pub fn host() -> Self {
         Self {
             root: "/".into(),

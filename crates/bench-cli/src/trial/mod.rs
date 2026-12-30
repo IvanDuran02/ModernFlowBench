@@ -46,7 +46,7 @@ use std::{
 };
 use watch::{Reading, Watch};
 
-pub use journal::Receipt;
+pub use journal::{Receipt, computer::Computer};
 
 /// Memory that a worker needs at least, besides its own file and those of its
 /// arm. The lab checks that this is enough for a script.
@@ -267,6 +267,7 @@ impl<'p> Runner<'p> {
             sandbox_digest: sha(extra.sandbox(&*host, program.as_ref(), &tools))?,
             limits,
         };
+        let computer = host.computer()?;
         let run = Run::new(plan, setup)?;
         memory(plan, &run.setup().limits, worker)?;
         let mut objects = run.objects().clone();
@@ -284,6 +285,7 @@ impl<'p> Runner<'p> {
             run.digest(),
             &objects,
             plan.subscription().map(|r| r.max_retries),
+            &computer,
         );
         Ok(Self {
             lock: lock.inspect_err(|_| journal::discard(dir))?,
@@ -613,6 +615,7 @@ impl<'p> Runner<'p> {
             }
         };
         self.point("opened")?;
+        journal::computer::note(&db, turn.cell, &self.host.computer()?)?;
         // Opening took a while, and reading changed files takes time as well.
         if let Err(error) = self.tools.borrow_mut().refresh() {
             report.proof = room.stop(None)?.proof;

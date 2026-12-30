@@ -1,7 +1,11 @@
 use super::*;
 use crate::trial::{
     Error, Runner,
-    tests::{Fake, never},
+    tests::{
+        Fake,
+        computer::{computer, older},
+        never,
+    },
 };
 use modernflowbench_core::suite::{
     Driver,
@@ -95,7 +99,14 @@ fn study(example: Example) -> Locked {
 // calculation. No sandbox, broker, worker file or verifier installation.
 fn record(dir: &Path, plan: &Locked, count: usize, example: Example) {
     let run = Run::new(plan, setup()).unwrap();
-    let _lock = journal::install(dir, run.digest(), run.objects(), None).unwrap();
+    let _lock = journal::install(
+        dir,
+        run.digest(),
+        run.objects(),
+        None,
+        &computer("one", 1, 1),
+    )
+    .unwrap();
     let mut db = journal::open(dir).unwrap();
     for (i, place) in plan.schedule().iter().take(count).enumerate() {
         let arm = place.arm_id.as_str();
@@ -675,7 +686,14 @@ fn a_pending_attempt_needs_recovery() {
     let plan = locked();
     let run = Run::new(&plan, setup()).unwrap();
     {
-        let _lock = journal::install(&dir.0, run.digest(), run.objects(), None).unwrap();
+        let _lock = journal::install(
+            &dir.0,
+            run.digest(),
+            run.objects(),
+            None,
+            &computer("one", 1, 1),
+        )
+        .unwrap();
         let db = journal::open(&dir.0).unwrap();
         let id = "1".repeat(32);
         journal::lease(&db, &id, 0, "test").unwrap();
@@ -696,10 +714,16 @@ fn older_journals_keep_pause_warnings_on_both_summaries() {
     let plan = legacy_plan();
     let run = Run::new(&plan, setup()).unwrap();
     {
-        let _lock = journal::install(&dir.0, run.digest(), run.objects(), None).unwrap();
+        let _lock = journal::install(
+            &dir.0,
+            run.digest(),
+            run.objects(),
+            None,
+            &computer("one", 1, 1),
+        )
+        .unwrap();
         let mut db = journal::open(&dir.0).unwrap();
-        db.execute_batch("DROP TABLE activity; PRAGMA user_version=1;")
-            .unwrap();
+        older(&db, 1);
         for cell in 0..plan.schedule().len() {
             let report = TrialReport {
                 cell,

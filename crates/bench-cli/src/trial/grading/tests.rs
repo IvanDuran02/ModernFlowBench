@@ -1,5 +1,5 @@
 use super::*;
-use crate::broker::tests::Scratch;
+use crate::{broker::tests::Scratch, trial::tests::computer::computer};
 use modernflowbench_core::suite::{
     File, Observation, Proof, Query, Report, Tree,
     fixture::{Fixture, Parcel, locked, setup},
@@ -20,7 +20,14 @@ fn stored(plan: &Locked, n: u64) -> Scratch {
     let mut setup = setup();
     setup.stamp = stamp(n);
     let run = Run::new(plan, setup).unwrap();
-    let _lock = journal::install(&dir.0, run.digest(), run.objects(), None).unwrap();
+    let _lock = journal::install(
+        &dir.0,
+        run.digest(),
+        run.objects(),
+        None,
+        &computer("one", 1, 1),
+    )
+    .unwrap();
     let mut db = journal::open(&dir.0).unwrap();
     for (i, end) in [
         (0_usize, End::NotStarted),

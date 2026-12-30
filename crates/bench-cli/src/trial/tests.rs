@@ -1,5 +1,6 @@
 //! The coordinator against a sandbox in this process. Its workers are threads,
 //! and every event is noted together with what the journal says at that time.
+pub(super) mod computer;
 pub(super) mod installed;
 pub(super) mod prepared;
 use super::{
@@ -10,6 +11,7 @@ use crate::broker::{
     Enforcement, Session, Terms,
     tests::{Scratch, expire_before_sending},
 };
+use computer::{computer, older};
 use modernflowbench_core::suite::{
     MAX_FILES,
     fixture::{self, Fixture, Parcel, locked, request},
@@ -103,6 +105,7 @@ struct Shared {
     /// What each worker got.
     memory: Mutex<Vec<u64>>,
     supplied: Mutex<Vec<[Vec<String>; 2]>>,
+    computer: Mutex<Computer>,
     /// Runs when a sandbox stops.
     stopping: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
@@ -136,6 +139,7 @@ impl Fake {
             lasting: AtomicBool::new(false),
             memory: Mutex::default(),
             supplied: Mutex::default(),
+            computer: Mutex::new(computer("one", 1, 1)),
             stopping: Mutex::default(),
         };
         Self(Arc::new(shared), "fake-1")
@@ -182,6 +186,9 @@ impl Host for Fake {
     }
     fn digest(&self) -> String {
         format!("{:x}", Sha256::digest(self.1))
+    }
+    fn computer(&self) -> Result<Computer> {
+        Ok(self.0.computer.lock().unwrap().clone())
     }
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
         self.0.note("open");
@@ -1938,7 +1945,16 @@ fn no_grader_marker_reaches_a_worker() {
     let old = Run::new(&plan, old).unwrap();
     let objects = old.objects().clone().with_blob(worker);
     DirBuilder::new().mode(0o700).create(fake.dir()).unwrap();
-    drop(journal::install(&fake.dir(), old.digest(), &objects, None).unwrap());
+    drop(
+        journal::install(
+            &fake.dir(),
+            old.digest(),
+            &objects,
+            None,
+            &computer("one", 1, 1),
+        )
+        .unwrap(),
+    );
     let mut runner = fake.open(&plan).unwrap();
     assert_eq!(run_next(&mut runner).err(), leak);
     assert_eq!(runner.receipts(), Ok(vec![]));
@@ -3066,8 +3082,7 @@ mod activity {
         let fake = Fake::new(|inside, _| inside.answer());
         let mut runner = fake.create(&plan).unwrap();
         let db = runner.database().unwrap();
-        db.execute_batch("DROP TABLE activity; PRAGMA user_version=1;")
-            .unwrap();
+        older(&db, 1);
         run_next(&mut runner).unwrap();
         runner.crash = Some("launched");
         assert_eq!(

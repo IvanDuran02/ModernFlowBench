@@ -38,12 +38,40 @@ A lost reply ends the attempt as `unsettled`. Recovery never sends an open opera
 
 | | |
 | --- | --- |
-| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer and, for an installed worker, `/tools/agent` are read-only. No other folder takes files. |
-| Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, and no variable except `HOME`, `LANG`, `PATH` and what a shell adds. |
+| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, the [tools of a prepared project](#tools-of-a-prepared-project) and, for an installed worker, `/tools/agent` are read-only. No other folder takes files. |
+| Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, and no variable except `HOME`, `LANG`, `PATH`, those for a [supplied Cargo](#tools-of-a-prepared-project) and what a shell adds. |
 | Rights | No capabilities, no new user namespaces, and no access to processes outside. |
 | Limits | Memory including all files, free space in each folder, processor time, processes and time. The same for all trials of a run and for every arm. The files of the largest arm are taken off the memory of all of them, so that no arm has less for its work because it starts with more. This stays so even if a worker deletes them. |
 
 The worker runs its own tools inside the sandbox. It cannot ask the coordinator to run, read or fetch anything. The sandbox does not use the `copies` folder of the suite store, which stays for sandboxes with a disk of their own.
+
+### Tools of a prepared project
+
+A plan with a [prepared project](suite.md#use-a-prepared-project) names every tool of the approved build with its digest. Pass the installation, for example from `rust::library`, to `Runner::create_installed` or `Runner::open_installed`. It must lead to exactly the files in the record. Workers find those below `/tools` at the same place, read-only and alike in every arm. Tools in `/usr` are checked too, but a worker already has them. A project whose tools are all in `/usr` needs no mount and keeps the sandbox digest of an ordinary run.
+
+If Cargo is among them, `cargo test`, `cargo clippy` and `cargo fmt` work without further settings:
+
+| Variable | Value | Reason |
+| --- | --- | --- |
+| `PATH` | `/tools/bin:/usr/bin` | The approved toolchain comes before any other in `/usr`. |
+| `CARGO_HOME` | `/tmp/cargo` | Locks and caches stay out of `/home`, which belongs to the arm. |
+| `CARGO_NET_OFFLINE` | `true` | A dependency that is not in the lock fails at once with the name of the package. |
+| `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` | The compiler of the approved recipe | `/usr/bin/cc` can lead through `/etc`, which no sandbox has. |
+
+A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. Workers get [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`, even if this computer or the project has them. Projects with registry packages are refused for now, because no worker gets the archives yet.
+
+The coordinator checks the tools four times:
+
+| When | Check | If a tool is not the approved one |
+| --- | --- | --- |
+| Creating or opening a run | All files are hashed. A kept copy in another folder is fine. | `Tools` names it. There is no run, or it stays as it was. |
+| Before preparing a sandbox | Device, inode, length and change time. Only a file with a difference is hashed again. The same bytes are still the approved tool, for example after a repeated installation. | `Tools` names it. The place stays free. |
+| Right before the launch | The same. | `not_started`, and the detail names the tool. The place stays free. |
+| After stopping the worker | Device, inode, length and change time only. | `interrupted` in every arm, even for the same bytes, because nobody knows what the worker saw in between. |
+
+The checks hash hundreds of megabytes once per run and read only metadata after that. They assume a trusted installation. Update a toolchain between runs, or keep a copy of the old one until the run is closed.
+
+The worker can see the host path of each mounted tool in `/proc/self/mountinfo`. A toolchain in a home folder [reveals the login name](https://github.com/IvanDuran02/ModernFlowBench/issues/140) this way. See the advice for [installed programs](#private-executable-protocol-v3).
 
 ## How a trial ends
 
@@ -57,7 +85,7 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | `refused` | The worker asked for inference without an approval, for more than was approved, or more times than the run allows. An installed program sent an unapproved request, or exceeded the request or provider context limit. Nothing is open at the provider. | `failed` |
 | `timeout` | No answer before the deadline of the plan. The clock starts just before sending the first line to the worker. It excludes the wait for the pool and includes inference time. A worker that only closes its output ends here too, and so does one that gives up while a provider is busy for too long. | `failed` |
 | `unsettled` | A request may have used allowance, and no receipt came back, also if the time was over by then. [Reconcile it](broker.md) before the allowance is free again. | `uncertain` |
-| `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The worker gave no answer, and for a second or more nobody listened to it, because the computer slept, the coordinator was paused or another program blocked a journal. The time of a provider does not count as that. It ended by a signal, and nobody knows who sent it. Nobody could tell whether the kernel killed something for lack of memory. Its status was 126 or 127, which can mean that it never started, for example because its interpreter is not in `/usr`. The [exchange with an installed program](#private-executable-protocol-v3) broke while the program went on. A reply contained a grader marker, or a message from the worker that is not its answer, also one that was too long or not finished. The approval ended early, the broker failed before it sent a request, or the provider returned a text that the protocol cannot carry. The `detail` of the record says which it was, except after a lost coordinator. | `uncertain` |
+| `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The worker gave no answer, and for a second or more nobody listened to it, because the computer slept, the coordinator was paused or another program blocked a journal. The time of a provider does not count as that. It ended by a signal, and nobody knows who sent it. Nobody could tell whether the kernel killed something for lack of memory. Somebody wrote the installed program or a [tool of the prepared project](#tools-of-a-prepared-project) in the meantime. Its status was 126 or 127, which can mean that it never started, for example because its interpreter is not in `/usr`. The [exchange with an installed program](#private-executable-protocol-v3) broke while the program went on. A reply contained a grader marker, or a message from the worker that is not its answer, also one that was too long or not finished. The approval ended early, the broker failed before it sent a request, or the provider returned a text that the protocol cannot carry. The `detail` of the record says which it was, except after a lost coordinator. | `uncertain` |
 | `cancelled` | The coordinator saw a cancellation after launch or at its final check after stopping the worker. An unsettled dispatch still counts as `unsettled`. | `cancelled` |
 | `not_started` | No launch was recorded. The place stays free for the next turn. | `cancelled` |
 
@@ -202,6 +230,7 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 | `Busy` | Another process has this run open. |
 | `Space` | Free at least 128 MiB where the run is stored. |
 | `Sandbox` | This computer cannot start a sandbox, so this place is still free. A text with `needs` names what is [missing](#requirements). `needs a user session` means that the service manager of the user does not answer. Log in as that user, or run `loginctl enable-linger`. `did not start` can mean that user namespaces are forbidden, or that the memory limit is too low. If opening a run gives this, the last attempt has no result yet. It gets one as soon as opening works again. |
+| `Tools` | The named tool is missing, has other bytes than in the approved preparation, or was not part of it. No worker started. Supply the toolchain of the preparation, or prepare the project again and start a new run. |
 | `Stuck` | Look at the named service with `systemctl --user status`. End it, then open the run again. |
 | `Provider` | No worker started. Show the plan or window stop message. The remaining places stay open. |
 | `Cancelled` | The user cancelled before lease issue. The turn stays open. |
@@ -220,7 +249,7 @@ The conventions are those of the [suite formats](suite.md#private-formats), and 
 | `run-setup-2` | `plan_digest` | The confirmed plan. |
 | | `setup.stamp` | `namespace` is random and names the run. `created_ms` is its start in Unix milliseconds. |
 | | `setup.worker_digest` | The bytes of the worker. |
-| | `setup.sandbox_digest` | How the sandbox is set up, without the limits. Only the explicitly pinned programs in `/usr` are covered for installed workers. |
+| | `setup.sandbox_digest` | How the sandbox is set up, without the limits. With tools of a prepared project below `/tools` it also covers their places and digests and the [variables](#tools-of-a-prepared-project). Of the programs in `/usr` it covers only those pinned for an installed worker. |
 | | `setup.limits` | `memory_bytes` for everything together. `project_bytes` and `home_bytes`, which a worker can add to the files of its arm. `scratch_bytes` for `/tmp`, and again for `/dev/shm`. `cpu_percent`, where 100 is one processor. `tasks`, a count of processes and threads. All sizes are multiples of the memory page. |
 | | `setup.limits.inference` | `null` disables inference. Otherwise `requests` allows 1 to 10,000 calls per trial. `units` is the total subscription allowance per trial. Each call needs at least `units_per_request` remaining, from 1 to `units`. |
 | `trial-2` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |
@@ -295,6 +324,16 @@ Earlier trials could list the same change under both `managed` and `protected`. 
 
 Version 2 of the run journal adds one append-only table. Its `activity.record` names the frozen attempt digest and `activity.digest` names the private activity object. These rows are committed with the result. Version 1 journals reopen without migration. The receipt and trial fields do not change.
 
+New runs of either kind use [version 4](../crates/bench-cli/src/trial/v4.sql). It adds the append-only table `computer` to the tables of version 2, or of version 3 for a subscription. The first row is from the start of the run. Another one follows before a launch if anything differs from the last row. It never stops a run. Read the rows with `Grades::computers`. Versions 1 to 3 continue without migration and have no such rows.
+
+| Field | Meaning |
+| --- | --- |
+| `cell` | Zero-based place in the schedule whose launch came next. |
+| `kernel` | Release of the running kernel, as in `uname -r`. |
+| `bin_ns`, `lib_ns` | When `/usr/bin` and `/usr/lib` last changed (`ctime`), in nanoseconds since 1970. |
+
+A new row is a sign and no proof. Most system updates replace files in these two folders, but so does the installation of an unrelated program. A file rewritten in place or changed in a subfolder leaves no sign.
+
 A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
 
 ## Requirements
@@ -304,7 +343,7 @@ Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user s
 ## Limits
 
 - **Trust.** The kernel, systemd, Bubblewrap and the user account of the coordinator are trusted. A bug in the kernel could let a worker out. For projects that you do not trust, a [virtual machine](vm-lab.md) is the stronger boundary, and it is not connected yet.
-- **Visible.** A worker can see which programs are installed in `/usr`, and what the kernel tells everyone about the computer. An update of the system between two trials changes the tools of the later one. Nothing notices that yet.
+- **Visible.** A worker can see which programs are installed in `/usr`, and what the kernel tells everyone about the computer. An update of the system between two trials changes the tools of the later one. The checks cover only the [tools of the preparation](#tools-of-a-prepared-project) and the pinned files of an installed worker. For everything else in `/usr` the [run journal](#earlier-formats-and-edits) keeps signs of a change.
 - **Memory.** All files count towards the memory limit. A dependency cache or a large build can need more than fits.
 - **Capture.** The worker can add 50,000 files and folders, including the roots of output directories. Inside those directories, new plans allow another 100,000 entries in total. The entire walk allows 64 levels of directories and counters up to 2^53 − 1. The [project size limits](suite.md#limits) include managed files, so an arm with more context can reach a file count or byte limit slightly earlier. A larger source tree can still exceed the [verifier's limits](grading.md#isolated-verifier) and give `invalid/grader`. For larger caches, point the tool directly at scratch space. A symbolic link from `target` to `/tmp/target` makes the trial `unusable`.
 - **Disk.** One trial adds at most the changed files, up to 96 MiB, and its records. Nothing is deleted during a run.

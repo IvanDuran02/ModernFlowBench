@@ -508,12 +508,12 @@ def subscription_journal(run):
     def fresh():
         db = sqlite3.connect(":memory:", isolation_level=None)
         db.executescript("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA recursive_triggers=ON;")
-        for version in range(1, 4):
+        for version in range(1, 5):
             db.executescript((ROOT / f"crates/bench-cli/src/trial/v{version}.sql").read_text())
         return db
 
     db = fresh()
-    assert db.execute("PRAGMA user_version").fetchone() == (3,)
+    assert db.execute("PRAGMA user_version").fetchone() == (4,)
 
     def store(objects):
         db.executemany("INSERT INTO object VALUES(?,?)", [(id, txt.encode()) for id, txt in objects.items()])

@@ -5,6 +5,7 @@ use super::{
     Error, Result, Watch,
     extra::Extra,
     files::{entries, path},
+    journal::computer::Computer,
     wire,
 };
 use crate::{broker::boot_ms, suite::write};
@@ -66,6 +67,10 @@ pub(super) trait Host {
     fn ready(&self) -> Result<()>;
     /// Changes with everything that a worker could notice, except for limits.
     fn digest(&self) -> String;
+    /// Signs of a change that no digest covers.
+    fn computer(&self) -> Result<Computer> {
+        Computer::read()
+    }
     /// Prepare a sandbox. The worker does not run before it gets a line. An
     /// error can leave something behind for [`Host::clear`].
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>>;

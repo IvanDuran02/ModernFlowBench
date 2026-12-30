@@ -28,10 +28,11 @@ appear in a command result. Keep every field out of reports.
 | `digest` | Lowercase SHA-256 of `record` as compact UTF-8 JSON with sorted keys and no final newline. Detects accidental changes. Anyone who controls private state could replace both values. |
 
 Both reads and writes take a short exclusive lock on private state. The
-record and manifest each have a 24 KiB limit. The writer syncs a new file
-with mode 0600, renames it without replacing an existing entry and syncs
-the directory. A crash before the rename leaves no visible binding. A later
-discovery uses a fresh ID. A reader refuses links, shared files, duplicate
+record and manifest each have a 24 KiB limit. The writer syncs an unnamed
+file with mode 0600, links it under the final name without replacing any
+existing file and syncs the directory. The Linux filesystem must support
+`O_TMPFILE` and hard links. A crash before publication leaves no file
+to block a retry. A reader refuses symbolic links, shared files, duplicate
 fields, extra fields and damaged data.
 
 See the [schema](../crates/bench-cli/src/stages/schema.json) and
@@ -60,9 +61,16 @@ in a command result.
 The controller commits the objects before publishing the index. A missing
 index never selects a store by guesswork. Repeating a save with the same
 object checks that all its data are still readable. A different object with
-that ID is refused. When reading or saving a plan, the controller also
-checks its suite digest against the registered suite. A plan by itself
-cannot authorize a build or a provider call.
+that ID is refused. When reading or saving a plan, the controller checks
+that the suite is registered as a suite in that database and that the
+plan names its exact digest. Reopening a plan still checks the suite's
+contents. This applies to both ordinary and subscription plans. Neither
+authorizes a build or a provider call.
+
+If the index exists but the suite database is missing, damaged or lacks
+the registration, check storage permissions and free space. Restore the
+complete store from a trusted backup or freeze a new suite. If the database
+format has changed, try the version that saved it.
 
 An older suite store stays readable by digest. Registration needs the
 checked suite or plan. No object or manifest is rewritten. See the

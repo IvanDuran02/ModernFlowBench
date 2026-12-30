@@ -6,18 +6,18 @@ use modernflowbench_core::{
     inventory::digest,
     suite::{Namespace, Sha},
 };
-use rustix::fs::{RenameFlags, renameat_with};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, openat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
         unix::{
             ffi::{OsStrExt, OsStringExt},
-            fs::{MetadataExt, OpenOptionsExt},
+            fs::MetadataExt,
         },
     },
     path::{Component, Path, PathBuf},
@@ -34,8 +34,25 @@ pub enum Error {
     Busy,
     Version,
     Storage,
+    SuiteStorage,
+    SuiteVersion,
 }
 type Result<T> = std::result::Result<T, Error>;
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidId => "Use the exact ID returned by the previous stage.",
+            Self::Unknown => "No saved stage has this ID. Check the ID or repeat that stage.",
+            Self::Conflict => "This ID already refers to different data. Use a fresh ID.",
+            Self::Busy => "Another command is using the store. Try again when it finishes.",
+            Self::Version => "This stage needs a different version of ModernFlowBench. Use the version that saved it.",
+            Self::Storage => "Cannot save or verify the stage. Check private storage permissions and free space, then repeat the stage.",
+            Self::SuiteStorage => "Cannot open or verify the saved suite database. Check permissions and free space. Restore the complete store from backup or freeze a new suite.",
+            Self::SuiteVersion => "The saved suite database has an unexpected format. Use the version that saved it or restore the complete store from backup.",
+        })
+    }
+}
 
 impl From<io::Error> for Error {
     fn from(_: io::Error) -> Self {
@@ -141,24 +158,26 @@ fn publish<T: Serialize>(lock: &storage::DirectoryLock, name: &str, record: T) -
         record,
     };
     let bytes = serde_json::to_vec(&entry).map_err(|_| Error::Storage)?;
-    let tmp = format!(".{name}.tmp");
-    let path = lock.path().join(&tmp);
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)?;
-    let published = file
-        .write_all(&bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| {
-            renameat_with(dir, tmp.as_str(), dir, name, RenameFlags::NOREPLACE)
-                .map_err(io::Error::from)
-        });
-    if published.is_err() {
-        let _ = fs::remove_file(path);
-        return Err(Error::Storage);
-    }
+    // A stop before publication leaves no temporary name to block a retry.
+    let mut file = File::from(
+        openat(
+            dir,
+            ".",
+            OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(io::Error::from)?,
+    );
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    linkat(
+        CWD,
+        format!("/proc/self/fd/{}", file.as_raw_fd()),
+        dir,
+        name,
+        AtFlags::SYMLINK_FOLLOW,
+    )
+    .map_err(io::Error::from)?;
     Ok(dir.sync_all()?)
 }
 

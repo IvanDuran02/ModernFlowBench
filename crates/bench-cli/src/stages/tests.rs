@@ -2,10 +2,13 @@ use super::*;
 use crate::broker::tests::Scratch;
 use modernflowbench_core::suite::{
     Locked,
-    fixture::{Fixture, Parcel, locked, request},
+    fixture::{Fixture, Parcel, locked, request, subscription_plan},
 };
 use serde_json::{Value, json};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::{
+    fs::OpenOptions,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
+};
 
 const ID: &str = "inventory_0123456789abcdef0123456789abcdef";
 const OTHER: &str = "inventory_1123456789abcdef0123456789abcdef";
@@ -124,14 +127,12 @@ fn the_inventory_binding_is_immutable_and_partial_writes_are_invisible() {
     let tmp = state
         .0
         .join(format!(".{}.tmp", name(ID, "inventory_").unwrap()));
-    fs::rename(path, &tmp).unwrap();
+    fs::remove_file(path).unwrap();
+    fs::write(&tmp, b"partial").unwrap();
     assert_eq!(inventory(&state.0, ID).err(), Some(Error::Unknown));
-    let before = fs::read(&tmp).unwrap();
-    assert_eq!(
-        save_inventory(&state.0, ID, other, SHA),
-        Err(Error::Storage)
-    );
-    assert_eq!(fs::read(tmp).unwrap(), before);
+    save_inventory(&state.0, ID, other, SHA).unwrap();
+    assert_eq!(inventory(&state.0, ID).unwrap().root, other);
+    assert_eq!(fs::read(tmp).unwrap(), b"partial");
     save_inventory(&state.0, OTHER, root(), SHA).unwrap();
 }
 
@@ -245,6 +246,21 @@ fn two_locked_plans_share_one_suite_and_keep_their_own_schedules() {
 }
 
 #[test]
+fn a_saved_subscription_plan_keeps_its_call_and_repeat_limits() {
+    let state = Scratch::new();
+    let dir = state.0.as_path();
+    let frozen = Fixture::load().suite(&mut Parcel).unwrap();
+    let original = subscription_plan();
+    save_suite(dir, &frozen).unwrap();
+    let id = save_plan(dir, &original).unwrap();
+    let reopened = plan(dir, &id).unwrap();
+    let terms = reopened.subscription().unwrap();
+    assert_eq!(terms.calls_per_attempt, 3);
+    assert_eq!(terms.max_retries, 1);
+    assert!(reopened.objects() == original.objects());
+}
+
+#[test]
 fn a_frozen_stage_cannot_rebind_an_id_or_change_its_parent() {
     let state = Scratch::new();
     let dir = state.0.as_path();
@@ -259,7 +275,7 @@ fn a_frozen_stage_cannot_rebind_an_id_or_change_its_parent() {
     assert_eq!(save_suite(dir, &changed), Err(Error::Conflict));
     save_plan(dir, &first).unwrap();
     assert_eq!(save_plan(dir, &collision), Err(Error::Conflict));
-    let store = suite::Store::open(&dir.join(SUITE)).unwrap();
+    let mut store = suite::Store::open(&dir.join(SUITE)).unwrap();
     assert_eq!(
         store.suite(changed.digest()).err(),
         Some(suite::Error::Unknown)
@@ -268,6 +284,8 @@ fn a_frozen_stage_cannot_rebind_an_id_or_change_its_parent() {
         store.plan(collision.draft().digest()).err(),
         Some(suite::Error::Unknown)
     );
+    // Even a registered replacement cannot become an existing plan's parent.
+    store.save_suite(&changed).unwrap();
     drop(store);
     change_binding(dir, SUITE, "object_digest", changed.digest());
     assert_eq!(plan(dir, PLAN).err(), Some(Error::Storage));
@@ -301,8 +319,74 @@ fn only_a_committed_store_with_an_index_can_be_reopened() {
     // Both indexes survive but their objects are missing.
     fs::rename(&path, dir.join("old")).unwrap();
     suite::Store::create(&path).unwrap();
-    assert_eq!(save_suite(dir, &frozen), Err(Error::Storage));
-    assert_eq!(save_plan(dir, &first), Err(Error::Storage));
+    assert_eq!(save_suite(dir, &frozen), Err(Error::SuiteStorage));
+    suite::Store::open(&path)
+        .unwrap()
+        .save_suite(&frozen)
+        .unwrap();
+    assert_eq!(save_plan(dir, &first), Err(Error::SuiteStorage));
+}
+
+#[test]
+fn a_plan_alone_cannot_register_its_suite() {
+    let state = Scratch::new();
+    let dir = state.0.as_path();
+    let path = dir.join(SUITE);
+    let frozen = Fixture::load().suite(&mut Parcel).unwrap();
+    let first = locked();
+    let second = second_plan('c');
+    save_suite(dir, &frozen).unwrap();
+    save_plan(dir, &first).unwrap();
+    // Restore a database with a complete, replayable plan but no suite root.
+    fs::rename(&path, dir.join("old")).unwrap();
+    let mut store = suite::Store::create(&path).unwrap();
+    store.save_plan(&first).unwrap();
+    assert!(store.plan(first.draft().digest()).is_ok());
+    assert!(!store.has_suite(frozen.digest()).unwrap());
+    assert!(!store.has_suite(first.draft().digest()).unwrap());
+    drop(store);
+    assert_eq!(plan(dir, PLAN).err(), Some(Error::SuiteStorage));
+    assert_eq!(save_plan(dir, &first), Err(Error::SuiteStorage));
+    assert_eq!(save_plan(dir, &second), Err(Error::SuiteStorage));
+    let store = suite::Store::open(&path).unwrap();
+    assert_eq!(
+        store.plan(second.draft().digest()).err(),
+        Some(suite::Error::Unknown)
+    );
+    drop(store);
+    change_binding(dir, SUITE, "object_digest", first.draft().digest());
+    assert_eq!(plan(dir, PLAN).err(), Some(Error::SuiteStorage));
+}
+
+#[test]
+fn a_damaged_suite_database_calls_for_recovery() {
+    let state = Scratch::new();
+    let dir = state.0.as_path();
+    let frozen = Fixture::load().suite(&mut Parcel).unwrap();
+    save_suite(dir, &frozen).unwrap();
+    save_plan(dir, &locked()).unwrap();
+    let path = dir.join(SUITE).join("suites.sqlite3");
+    let db = storage::connect(&path).unwrap();
+    db.execute_batch("PRAGMA user_version=2").unwrap();
+    drop(db);
+    let error = plan(dir, PLAN).err().unwrap();
+    assert_eq!(error, Error::SuiteVersion);
+    assert!(error.to_string().contains("suite database"));
+    assert!(error.to_string().contains("restore"));
+
+    fs::remove_file(&path).unwrap();
+    let error = suite(dir, SUITE).err().unwrap();
+    assert_eq!(error, Error::SuiteStorage);
+    assert!(error.to_string().contains("suite database"));
+    assert!(error.to_string().contains("Restore"));
+    assert_eq!(plan(dir, PLAN).err(), Some(Error::SuiteStorage));
+    assert_eq!(save_suite(dir, &frozen), Err(Error::SuiteStorage));
+    assert_eq!(save_plan(dir, &second_plan('d')), Err(Error::SuiteStorage));
+    assert_eq!(
+        plan(dir, &format!("plan_{}", "d".repeat(32))).err(),
+        Some(Error::Unknown)
+    );
+    assert!(!path.exists());
 }
 
 #[test]
@@ -315,12 +399,20 @@ fn an_index_is_not_proof_of_the_stored_objects() {
     save_suite(dir, &frozen).unwrap();
     save_plan(dir, &first).unwrap();
     let other = save_plan(dir, &second).unwrap();
+    let index = dir.join(format!("stage_{PLAN}.json"));
+    let original = fs::read(&index).unwrap();
+    let mut entry: Value = serde_json::from_slice(&original).unwrap();
+    entry["record"]["approval"] = json!(true);
+    fs::write(&index, entry.to_string()).unwrap();
+    assert_eq!(plan(dir, PLAN).err(), Some(Error::Storage));
+    fs::write(index, original).unwrap();
     change_binding(dir, PLAN, "object_digest", second.draft().digest());
     assert_eq!(plan(dir, PLAN).err(), Some(Error::Storage));
     change_binding(dir, PLAN, "id", &other);
     assert_eq!(plan(dir, PLAN).err(), Some(Error::Storage));
     change_binding(dir, &other, "format", "frozen-stage-2");
     assert_eq!(plan(dir, &other).err(), Some(Error::Version));
+    assert_eq!(save_plan(dir, &second), Err(Error::Version));
     let alias = format!("suite_{}", "d".repeat(32));
     suite::Store::create(&dir.join(&alias))
         .unwrap()
@@ -334,12 +426,4 @@ fn an_index_is_not_proof_of_the_stored_objects() {
     change_binding(dir, &alias, "id", &alias);
     change_binding(dir, &alias, "suite_id", &alias);
     assert_eq!(suite(dir, &alias).err(), Some(Error::Storage));
-    let path = dir.join(SUITE).join("suites.sqlite3");
-    fs::remove_file(path).unwrap();
-    assert_eq!(save_suite(dir, &frozen), Err(Error::Storage));
-    assert_eq!(save_plan(dir, &second_plan('d')), Err(Error::Storage));
-    assert_eq!(
-        plan(dir, &format!("plan_{}", "d".repeat(32))).err(),
-        Some(Error::Unknown)
-    );
 }

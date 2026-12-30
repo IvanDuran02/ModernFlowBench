@@ -1,10 +1,11 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader},
-    process::{Command, Stdio},
+    os::fd::OwnedFd,
+    process::{Child, Command, Stdio},
 };
 
-fn plan(model: &str) -> Locked {
+pub(in crate::trial) fn plan(model: &str) -> Locked {
     let mut r = request();
     r.expected.model_id = Some(model.to_owned().try_into().unwrap());
     r.expected.effort = Some("high".to_owned().try_into().unwrap());
@@ -41,15 +42,297 @@ fn local_relay(agent: &Installed, path: &Path) -> String {
         .replace("/tools/agent", path.to_str().unwrap())
 }
 
-fn launch(relay: &str, dir: &Path) -> std::process::Child {
-    Command::new("/usr/bin/python3")
-        .env_clear()
-        .current_dir(dir)
-        .args(["-IS", "-c", relay, "--mfb-v3"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap()
+fn command(relay: &str, dir: &Path) -> Command {
+    let mut command = Command::new("/usr/bin/python3");
+    command.env_clear().current_dir(dir);
+    command.args(["-IS", "-c", relay, "--mfb-v3"]);
+    command
+}
+
+fn launch(relay: &str, dir: &Path) -> Child {
+    let mut command = command(relay, dir);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    command.spawn().unwrap()
+}
+
+/// Where a program is when it ends. The first half of a request can stop
+/// before or after the length of its body.
+pub(in crate::trial) const STATES: [&str; 6] =
+    ["none", "header", "body", "open", "second", "reply"];
+/// How it ends. Some close their connection first, and one of them goes on.
+pub(in crate::trial) const ENDS: [&str; 6] =
+    ["exit", "kill", "done", "close-exit", "close-done", "stay"];
+
+/// Without a connection there is nothing to close. A reply counts as delivered
+/// once the connection has taken all of it, so nothing is broken after that.
+pub(in crate::trial) fn possible(state: &str, end: &str) -> bool {
+    match state {
+        "none" => !end.starts_with("close") && end != "stay",
+        "reply" => end != "stay",
+        _ => true,
+    }
+}
+
+pub(in crate::trial) fn ending(state: &str, end: &str, patience: f32) -> String {
+    let case = format!("({state:?}, {end:?}, {patience})");
+    include_str!("../fixtures/endings.py").replace("CASE", &case)
+}
+
+/// More than a program reads at once, but not more than a line can carry.
+pub(in crate::trial) fn long_reply() -> String {
+    let message = json!({"role":"assistant","content":"x".repeat(400_000)});
+    json!({"choices":[{"message":message,"finish_reason":"stop"}]}).to_string()
+}
+
+/// A relay on this computer, with the test as its coordinator. Both share one
+/// socket as in the sandbox.
+struct Relay {
+    child: Child,
+    lines: BufReader<UnixStream>,
+    scratch: Scratch,
+}
+
+const SESSION: &str = "00000000000000000000000000000001";
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Relay {
+    fn start(program: &str) -> Self {
+        Self::changed(program, "", "")
+    }
+    /// With another text in one place of the relay.
+    fn changed(program: &str, from: &str, to: &str) -> Self {
+        let plan = plan("gpt-5");
+        let scratch = Scratch::new();
+        let path = scratch.0.join("program");
+        executable(&path, program.as_bytes());
+        let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
+        let (stream, inside) = UnixStream::pair().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let relay = local_relay(&agent, &path);
+        assert!(relay.contains(from));
+        let child = command(&relay.replacen(from, to, 1), &scratch.0)
+            .stdin(OwnedFd::from(inside.try_clone().unwrap()))
+            .stdout(OwnedFd::from(inside))
+            .spawn()
+            .unwrap();
+        let mut relay = Self {
+            child,
+            lines: BufReader::new(stream),
+            scratch,
+        };
+        relay.send(&wire::task(3, SESSION, Some("gpt-5"), "prompt").unwrap());
+        relay
+    }
+    fn send(&mut self, line: &[u8]) {
+        self.lines.get_mut().write_all(line).unwrap();
+    }
+    fn reply(&mut self, id: u64, text: &str) {
+        self.send(&wire::output(3, SESSION, id, text).unwrap());
+    }
+    fn line(&mut self) -> Option<Vec<u8>> {
+        let mut line = Vec::new();
+        self.lines.read_until(b'\n', &mut line).unwrap();
+        (line.pop() == Some(b'\n')).then_some(line)
+    }
+    fn message(&mut self) -> Option<wire::Message> {
+        let line = self.line()?;
+        Some(wire::message(3, SESSION, &line).unwrap())
+    }
+    fn asks(&mut self, number: u64) {
+        let message = self.message();
+        assert!(
+            matches!(message, Some(wire::Message::Infer { id, .. }) if id == number),
+            "{message:?}"
+        );
+    }
+    /// The program goes on when it sees this file.
+    fn mark(&self, name: &str) {
+        fs::write(self.scratch.0.join(name), "").unwrap();
+    }
+    fn wait_for(&self, name: &str) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !self.scratch.0.join(name).exists() {
+            assert!(Instant::now() < end, "{name}");
+            sleep(Duration::from_millis(5));
+        }
+    }
+    /// Give it time for something that it must not do.
+    fn stays(&mut self) {
+        sleep(Duration::from_millis(200));
+        assert_eq!(self.child.try_wait().unwrap(), None);
+    }
+    /// The coordinator goes away.
+    fn hang_up(&mut self) {
+        let stream = self.lines.get_ref();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+    /// Nothing comes any more, and this is the status.
+    fn ends(mut self, code: i32) {
+        assert_eq!(self.line(), None);
+        assert_eq!(self.child.wait().unwrap().code(), Some(code));
+    }
+}
+
+#[test]
+fn installed_relay_ends_like_its_program() {
+    let check = |state: &str, end: &str| {
+        let mut relay = Relay::start(&ending(state, end, 60.));
+        let calls = match state {
+            "none" | "header" | "body" => 0,
+            "second" => 2,
+            _ => 1,
+        };
+        let open = matches!(state, "open" | "second");
+        for number in 1..=calls {
+            relay.asks(number);
+            if number < calls || !open {
+                relay.reply(number, &long_reply());
+            }
+        }
+        relay.mark("go");
+        match end {
+            "exit" | "close-exit" => relay.ends(3),
+            "kill" => relay.ends(137),
+            "stay" => {
+                relay.wait_for("closed");
+                if open {
+                    // Short enough for a single write.
+                    let text = r#"{"choices":[{"message":{},"finish_reason":"stop"}]}"#;
+                    relay.reply(calls, text);
+                }
+                assert_eq!(relay.message(), Some(wire::Message::BrokenExchange));
+                // Its answer comes too late, and its status counts no more.
+                relay.mark("leave");
+                relay.stays();
+                relay.hang_up();
+                relay.ends(1);
+            }
+            _ => {
+                assert_eq!(relay.message(), Some(wire::Message::Answer("done".into())));
+                if open {
+                    relay.stays();
+                    match state {
+                        "open" => relay.reply(calls, &long_reply()),
+                        _ => relay.hang_up(),
+                    }
+                }
+                relay.ends(0);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for state in STATES {
+            scope.spawn(move || {
+                for end in ENDS.into_iter().filter(|end| possible(state, end)) {
+                    let case = std::panic::AssertUnwindSafe(|| check(state, end));
+                    assert!(std::panic::catch_unwind(case).is_ok(), "{state}, {end}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn installed_relay_never_reports_its_own_fault_as_an_exit() {
+    // Before the program starts it counts as not started, afterwards as broken.
+    Relay::changed(&ending("none", "done", 0.), "\"--mfb-v3\"", "\"--other\"").ends(127);
+    let fault = "raise MemoryError";
+    let mut relay = Relay::changed(
+        &ending("none", "exit", 0.),
+        "process = os.pidfd_open(child.pid)",
+        fault,
+    );
+    assert_eq!(relay.message(), Some(wire::Message::BrokenExchange));
+    relay.stays();
+}
+
+#[test]
+fn installed_relay_does_not_outlive_its_coordinator() {
+    let mut relay = Relay::start(&ending("open", "done", 60.));
+    relay.asks(1);
+    relay.mark("go");
+    // Leave the answer unread, so the relay sees an error instead of the end.
+    relay.stays();
+    let (other, _) = UnixStream::pair().unwrap();
+    relay.lines = BufReader::new(other);
+    let end = Instant::now() + Duration::from_secs(10);
+    while relay.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end);
+        sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn installed_relay_refuses_requests_that_it_does_not_know() {
+    // The program ends with status 3 soon after its request. The connection is
+    // still open, so the relay does not wait for that.
+    let program = |request: &str| {
+        let send = "peer = send(head + body)";
+        let program = ending("open", "exit", 0.7);
+        assert!(program.contains(send));
+        program.replace(send, &format!("peer = send({request})"))
+    };
+    for request in [
+        "b'GET /v1/chat/completions HTTP/1.1\\r\\n\\r\\n'",
+        "b'\\r\\n'",
+        "b'nonsense\\r\\n\\r\\n'",
+        "head.replace(b'chat', b'text') + body",
+        "head.replace(b'Length', b'Size') + body",
+        "head.replace(b'Host', b'Transfer-Encoding') + body",
+        "head + b'\\xff' * len(body)",
+    ] {
+        let mut relay = Relay::start(&program(request));
+        assert_eq!(
+            relay.message(),
+            Some(wire::Message::BrokenExchange),
+            "{request}"
+        );
+        // If the program ends before the coordinator stops it, that is its own.
+        relay.ends(3);
+    }
+}
+
+#[test]
+fn installed_relay_sends_nothing_after_the_answer() {
+    // The answer fills the socket. While the relay still writes it, a process
+    // that the program has left behind sends a request.
+    let program = ending("none", "done", 0.).replace(
+        "os.write(1, b\"done\")",
+        r#"parent = os.getpid()
+if os.fork() == 0:
+    while os.getppid() == parent:
+        time.sleep(0.01)
+    peer = send(head + body)
+    open("sent", "w").close()
+    peer.recv(1)
+    os._exit(0)
+print("x" * 500_000, end="", flush=True)"#,
+    );
+    let mut relay = Relay::start(&program);
+    relay.wait_for("sent");
+    sleep(Duration::from_millis(200));
+    let answer = wire::Message::Answer("x".repeat(500_000));
+    assert_eq!(relay.message(), Some(answer));
+    relay.ends(0);
+}
+
+#[test]
+fn installed_answer_is_judged_like_the_line_of_a_script() {
+    for text in ["", "\\0", "\\xff"] {
+        let program = ending("none", "done", 0.).replace("b\"done\"", &format!("b\"{text}\""));
+        let mut relay = Relay::start(&program);
+        let line = relay.line().unwrap();
+        assert_eq!(wire::message(3, SESSION, &line), None, "{text}");
+        relay.ends(0);
+    }
 }
 
 #[test]
@@ -269,6 +552,7 @@ fn installed_rejects_changes_before_dispatch() {
     for (case, detail) in [
         ("changed", "unapproved model request"),
         ("declared", "model request exceeds 2 MiB"),
+        ("broken", "the exchange with the installed program broke"),
         ("large", "model request exceeds 2 MiB"),
         ("limit", "provider context length exceeded"),
     ] {
@@ -280,6 +564,8 @@ fn installed_rejects_changes_before_dispatch() {
             let mut line = json!({"version":3,"session":inside.session});
             if case == "declared" {
                 line["error"] = json!("request_too_large");
+            } else if case == "broken" {
+                line["error"] = json!("broken_exchange");
             } else {
                 line["infer"] = json!({"id":1,"input":body.to_string()});
             }
@@ -301,7 +587,11 @@ fn installed_rejects_changes_before_dispatch() {
         let inference = account.inference(&turn, &mut provider).unwrap();
         let trial = runner.run(turn, Some(inference), &never()).unwrap();
         let report = trial.report();
-        assert_eq!(report.end, End::Refused, "{case}");
+        let end = match case {
+            "broken" => End::Interrupted,
+            _ => End::Refused,
+        };
+        assert_eq!(report.end, end, "{case}");
         assert_eq!(report.detail.as_deref(), Some(detail));
         assert_eq!(report.operations.len(), usize::from(case == "limit"));
     }
@@ -472,11 +762,16 @@ print("unexpected answer")
         input.write_all(&response).unwrap();
         let result = child.wait_with_output().unwrap();
         assert!(!result.status.success());
-        let message: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let mut lines = result.stdout.lines().map(|line| {
+            let line = line.unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        });
         if test == "large" {
-            assert_eq!(message["error"], "request_too_large");
+            assert_eq!(lines.next().unwrap()["error"], "request_too_large");
         } else {
-            assert_eq!(message["infer"]["id"], 1);
+            assert_eq!(lines.next().unwrap()["infer"]["id"], 1);
+            assert_eq!(lines.next().unwrap()["error"], "broken_exchange");
         }
+        assert_eq!(lines.next(), None);
     }
 }

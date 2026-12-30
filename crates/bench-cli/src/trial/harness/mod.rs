@@ -127,6 +127,12 @@ pub(super) fn too_large() -> (End, String) {
     (End::Refused, "model request exceeds 2 MiB".into())
 }
 
+/// Nobody knows what the program would have done with a working connection.
+pub(super) fn broken_exchange() -> (End, String) {
+    let detail = "the exchange with the installed program broke";
+    (End::Interrupted, detail.into())
+}
+
 impl<'p> Runner<'p> {
     pub fn create_installed(
         dir: &Path,

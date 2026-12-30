@@ -65,7 +65,7 @@
       "properties": {
         "version": { "$ref": "#/$defs/version" },
         "session": { "$ref": "#/$defs/session" },
-        "error": { "const": "request_too_large" }
+        "error": { "enum": ["request_too_large", "broken_exchange"] }
       }
     },
     "answer": {

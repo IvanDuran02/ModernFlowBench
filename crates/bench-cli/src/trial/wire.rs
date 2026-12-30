@@ -64,6 +64,7 @@ pub(super) enum Message {
     /// The worker is done. Nothing after this is read.
     Answer(String),
     TooLarge,
+    BrokenExchange,
 }
 
 fn text(text: &str) -> bool {
@@ -113,7 +114,11 @@ pub(super) fn message(version: u8, session: &str, line: &[u8]) -> Option<Message
         return None;
     }
     match (frame.infer, frame.answer, frame.error.as_deref()) {
-        (None, None, Some("request_too_large")) if version == INSTALLED => Some(Message::TooLarge),
+        (None, None, Some(error)) if version == INSTALLED => match error {
+            "request_too_large" => Some(Message::TooLarge),
+            "broken_exchange" => Some(Message::BrokenExchange),
+            _ => None,
+        },
         (Some(Infer { id, input }), None, None) if text(&input) => {
             Some(Message::Infer { id, input })
         }
@@ -180,7 +185,7 @@ fn executable_v2_is_closed() {
 fn installed_version_has_no_implicit_upgrade() {
     const SESSION: &str = "00000000000000000000000000000001";
     let mut messages = include_str!("fixtures/installed.jsonl").lines();
-    let [task_line, infer, reply, answer, error] =
+    let [task_line, infer, reply, answer, error, broken] =
         std::array::from_fn(|_| messages.next().unwrap());
     let read = |s: &str| message(INSTALLED, SESSION, s.as_bytes());
     let bytes = |s: &str| Some(format!("{s}\n").into_bytes());
@@ -193,19 +198,23 @@ fn installed_version_has_no_implicit_upgrade() {
     assert!(matches!(read(infer), Some(Message::Infer { id: 1, .. })));
     assert_eq!(read(answer), Some(Message::Answer("Done.".into())));
     assert_eq!(read(error), Some(Message::TooLarge));
+    assert_eq!(read(broken), Some(Message::BrokenExchange));
+    assert_eq!(messages.next(), None);
     assert_eq!(read(&error.replace("request_too_large", "other")), None);
-    assert_eq!(
-        read(&error.replace("\"error\"", "\"answer\":\"mixed\",\"error\"")),
-        None
-    );
     assert_eq!(read(&answer.replace("Done.", &"x".repeat(MAX_FRAME))), None);
-    for s in [infer, answer, error] {
+    for s in [infer, answer, error, broken] {
         assert_eq!(message(SCRIPT, SESSION, s.as_bytes()), None);
         assert_eq!(read(&s.replace(":3,", ":2,")), None);
         assert_eq!(read(&s.replace(":3,", ":4,")), None);
     }
-    assert_eq!(
-        message(SCRIPT, SESSION, error.replace(":3,", ":2,").as_bytes()),
-        None
-    );
+    for s in [error, broken] {
+        assert_eq!(
+            message(SCRIPT, SESSION, s.replace(":3,", ":2,").as_bytes()),
+            None
+        );
+        assert_eq!(
+            read(&s.replace("\"error\"", "\"answer\":\"mixed\",\"error\"")),
+            None
+        );
+    }
 }

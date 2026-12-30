@@ -56,7 +56,7 @@ installed = load("executable-v3.schema.json", folder)
 Draft202012Validator.check_schema(installed)
 v3 = Draft202012Validator(installed)
 messages = [json.loads(line) for line in (folder / "installed.jsonl").read_text(encoding="utf-8").splitlines()]
-if [message.keys() - {"version", "session"} for message in messages] != kinds + [{"error"}]:
+if [message.keys() - {"version", "session"} for message in messages] != kinds + [{"error"}] * 2:
     raise ValueError("a message of version 3 has no example")
 for message in messages:
     v3.validate(message)

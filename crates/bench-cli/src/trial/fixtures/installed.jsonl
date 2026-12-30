@@ -3,3 +3,4 @@
 {"version":3,"session":"00000000000000000000000000000001","output":{"id":1,"text":"{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}"}}
 {"version":3,"session":"00000000000000000000000000000001","answer":"Done."}
 {"version":3,"session":"00000000000000000000000000000001","error":"request_too_large"}
+{"version":3,"session":"00000000000000000000000000000001","error":"broken_exchange"}

@@ -534,6 +534,107 @@ fn installed_program_endings_reach_the_coordinator() {
     }
 }
 
+/// A script with the same endings as `fixtures/endings.py`.
+fn scripted_ending(state: &str, end: &str) -> Vec<u8> {
+    let state = match state {
+        "none" => "",
+        "body" => "os.write(1, b'{\"version\":2,')",
+        "open" => "send(infer={'id': 1, 'input': 'text'})",
+        "second" => "infer(1, 'text'); send(infer={'id': 2, 'input': 'text'})",
+        "reply" => "send(infer={'id': 1, 'input': 'text'}); os.read(0, 1)",
+        _ => unreachable!(),
+    };
+    let end = match end {
+        "exit" => "os._exit(3)",
+        "kill" => "os.kill(os.getpid(), signal.SIGKILL)",
+        // A script has to read its own reply before it can go.
+        _ => "send(answer='done'); sys.stdin.buffer.readline()",
+    };
+    worker(&format!("{state}\ntime.sleep(0.3)\n{end}\n"))
+}
+
+#[test]
+#[ignore = "requires a dedicated Linux lab with user systemd, cgroups, Bubblewrap and Python 3"]
+fn installed_program_ends_like_a_script_during_a_call() {
+    use tests::installed::{ENDS, STATES, ending, executable, long_reply, plan, possible};
+
+    let plan = plan("gpt-5");
+    let run = |installed: Option<String>, script: &[u8]| {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("run");
+        let account = Account::new(2, 2);
+        let (stamp, limits) = (setup().stamp, account.limits());
+        let mut runner = match installed {
+            Some(program) => {
+                let path = scratch.0.join("program");
+                executable(&path, program.as_bytes());
+                let program = Installed::inspect(&path, plan.expected(), None).unwrap();
+                Runner::create_installed(&dir, &plan, stamp, program, limits)
+            }
+            None => Runner::create(&dir, &plan, stamp, script, limits),
+        }
+        .unwrap();
+        let turn = runner.turn().unwrap().unwrap();
+        // Longer than the program needs to end or to close its connection.
+        let mut provider = |_: &str| {
+            sleep(Duration::from_millis(600));
+            (demand(), long_reply())
+        };
+        let inference = account.inference(&turn, &mut provider).unwrap();
+        let trial = runner.run(turn, Some(inference), &NEVER).unwrap();
+        (trial, account.broker.calls().unwrap())
+    };
+    let check = |state: &str| {
+        for end in ENDS.into_iter().filter(|end| possible(state, end)) {
+            let (trial, calls) = run(Some(ending(state, end, 0.3)), b"");
+            let report = trial.report();
+            let case = format!("{state}, {end}: {report:?}");
+            let expected = match end {
+                "exit" | "close-exit" => (End::Exited, Some(3)),
+                "kill" => (End::Interrupted, Some(137)),
+                "stay" => (End::Interrupted, None),
+                // The coordinator can stop it before it is gone.
+                _ => (End::Collected, report.exit_code.filter(|code| *code == 0)),
+            };
+            assert_eq!((report.end, report.exit_code), expected, "{case}");
+            let done = report.end == End::Collected;
+            assert_eq!(report.answer.as_deref(), done.then_some("done"), "{case}");
+            assert_eq!(trial.edit().is_some(), done, "{case}");
+            let broke = report.detail.as_deref() == Some(&harness::broken_exchange().1);
+            assert_eq!(broke, end == "stay", "{case}");
+            let asked = match state {
+                "none" | "header" | "body" => 0,
+                "second" => 2,
+                _ => 1,
+            };
+            assert_eq!(
+                (report.operations.len(), calls),
+                (asked, asked as u64),
+                "{case}"
+            );
+
+            // A script has no headers and no connection to close. Half a line
+            // before an answer spoils that answer.
+            let same = matches!(end, "exit" | "kill") || (end == "done" && state != "body");
+            if same && state != "header" {
+                let (script, _) = run(None, &scripted_ending(state, end));
+                let script = script.report();
+                let both = |report: &Report| (report.end, report.answer.clone());
+                assert_eq!(both(script), both(report), "{case}, {script:?}");
+                if !done {
+                    assert_eq!(script.exit_code, report.exit_code, "{case}");
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for state in STATES {
+            let check = &check;
+            scope.spawn(move || check(state));
+        }
+    });
+}
+
 /// Give a worker its task, wait for its answer, and return its folder.
 fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
     let (db, cancel) = (rusqlite::Connection::open_in_memory().unwrap(), never());

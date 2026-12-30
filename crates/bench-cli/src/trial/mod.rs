@@ -868,7 +868,11 @@ impl Talk<'_> {
             // Whoever knows a marker has seen something that it must not see.
             // That matters more than anything else about a request.
             let request = match &message {
-                Some(wire::Message::Answer(_) | wire::Message::TooLarge) => &[],
+                Some(
+                    wire::Message::Answer(_)
+                    | wire::Message::TooLarge
+                    | wire::Message::BrokenExchange,
+                ) => &[],
                 Some(wire::Message::Infer { input, .. }) => input.as_bytes(),
                 None => &line,
             };
@@ -878,6 +882,7 @@ impl Talk<'_> {
             let wrong = || (End::Protocol, format!("message {number}"));
             let (id, input) = match message.ok_or_else(wrong)? {
                 wire::Message::TooLarge => return Err(harness::too_large()),
+                wire::Message::BrokenExchange => return Err(harness::broken_exchange()),
                 wire::Message::Answer(answer) => return Ok(answer),
                 wire::Message::Infer { id, input } => (id, input),
             };

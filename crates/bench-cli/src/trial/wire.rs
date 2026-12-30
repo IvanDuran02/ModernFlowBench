@@ -1,13 +1,12 @@
-//! `executable-2`, the only channel between a confined worker and the
-//! coordinator. One JSON object per line. Everything that a worker sends is
-//! untrusted and private.
+//! Private executable protocols. Scripts use v2 and installed agents use v3.
+//! Each line from the worker is an untrusted JSON object.
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Longest line. A prompt of 64 KiB fits even if JSON escapes all of it.
 pub(super) const MAX_FRAME: usize = 512 << 10;
-/// The one argument of a worker.
-pub(super) const ARGUMENT: &str = "--mfb-v2";
-const VERSION: u8 = 2;
+pub(super) const MAX_REQUEST: usize = 2 << 20;
+pub(super) const SCRIPT: u8 = 2;
+pub(super) const INSTALLED: u8 = 3;
 
 #[derive(Serialize)]
 struct Task<'a> {
@@ -38,6 +37,8 @@ struct Frame {
     infer: Option<Infer>,
     #[serde(default, deserialize_with = "present")]
     answer: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    error: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,9 +57,13 @@ fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Message {
     /// The only thing that a worker may ask for.
-    Infer { id: u64, input: String },
+    Infer {
+        id: u64,
+        input: String,
+    },
     /// The worker is done. Nothing after this is read.
     Answer(String),
+    TooLarge,
 }
 
 fn text(text: &str) -> bool {
@@ -72,9 +77,14 @@ fn line(frame: impl Serialize) -> Option<Vec<u8>> {
 }
 
 /// The first message to a worker.
-pub(super) fn task(session: &str, model: Option<&str>, prompt: &str) -> Option<Vec<u8>> {
+pub(super) fn task(
+    version: u8,
+    session: &str,
+    model: Option<&str>,
+    prompt: &str,
+) -> Option<Vec<u8>> {
     let task = Task {
-        version: VERSION,
+        version,
         session,
         model,
         prompt,
@@ -83,9 +93,9 @@ pub(super) fn task(session: &str, model: Option<&str>, prompt: &str) -> Option<V
 }
 
 /// The result of one inference request.
-pub(super) fn output(session: &str, id: u64, answer: &str) -> Option<Vec<u8>> {
+pub(super) fn output(version: u8, session: &str, id: u64, answer: &str) -> Option<Vec<u8>> {
     let reply = Reply {
-        version: VERSION,
+        version,
         session,
         output: Output { id, text: answer },
     };
@@ -93,18 +103,23 @@ pub(super) fn output(session: &str, id: u64, answer: &str) -> Option<Vec<u8>> {
 }
 
 /// Read one line without its line feed. `None` if it breaks the protocol.
-pub(super) fn message(session: &str, line: &[u8]) -> Option<Message> {
+pub(super) fn message(version: u8, session: &str, line: &[u8]) -> Option<Message> {
     // Derived structs also accept arrays. Look at the shape first, then decode
     // the original bytes, so that repeated fields are still there.
     let shape: serde_json::Value = serde_json::from_slice(line).ok()?;
     let objects = shape.is_object() && shape.get("infer").is_none_or(|infer| infer.is_object());
     let frame: Frame = objects.then(|| serde_json::from_slice(line).ok())??;
-    if frame.version != VERSION || frame.session != session {
+    if frame.version != version || frame.session != session {
         return None;
     }
-    match (frame.infer, frame.answer) {
-        (Some(Infer { id, input }), None) if text(&input) => Some(Message::Infer { id, input }),
-        (None, Some(answer)) if text(&answer) => Some(Message::Answer(answer)),
+    match (frame.infer, frame.answer, frame.error.as_deref()) {
+        (None, None, Some("request_too_large")) if version == INSTALLED => Some(Message::TooLarge),
+        (Some(Infer { id, input }), None, None) if text(&input) => {
+            Some(Message::Infer { id, input })
+        }
+        (None, Some(answer), None) if text(&answer) && line.len() < MAX_FRAME => {
+            Some(Message::Answer(answer))
+        }
         _ => None,
     }
 }
@@ -117,18 +132,18 @@ fn executable_v2_is_closed() {
     assert_eq!(examples.next(), None);
     let bytes = |line: &str| Some(line.as_bytes().to_vec());
     let prompt = "Return one line.\nStay offline.";
-    assert_eq!(task(SESSION, Some("example"), prompt), bytes(first));
+    assert_eq!(task(SCRIPT, SESSION, Some("example"), prompt), bytes(first));
     let input = "What is left?".to_owned();
-    let read = |line: &str| message(SESSION, line.trim_end().as_bytes());
+    let read = |line: &str| message(SCRIPT, SESSION, line.trim_end().as_bytes());
     assert_eq!(read(second), Some(Message::Infer { id: 1, input }));
-    assert_eq!(output(SESSION, 1, "Nothing."), bytes(third));
+    assert_eq!(output(SCRIPT, SESSION, 1, "Nothing."), bytes(third));
     assert_eq!(read(fourth), Some(Message::Answer("done".into())));
 
     let invalid = include_bytes!("fixtures/invalid.json");
     let invalid: Vec<serde_json::Value> = serde_json::from_slice(invalid).unwrap();
     for value in invalid {
         assert_eq!(
-            message(SESSION, value.to_string().as_bytes()),
+            message(SCRIPT, SESSION, value.to_string().as_bytes()),
             None,
             "{value}"
         );
@@ -148,15 +163,49 @@ fn executable_v2_is_closed() {
     let (before, after) = fourth.trim_end().split_once("done").unwrap();
     for (byte, valid) in [(b'x', true), (b'\xff', false)] {
         let line = [before.as_bytes(), &[byte], after.as_bytes()].concat();
-        assert_eq!(message(SESSION, &line).is_some(), valid);
+        assert_eq!(message(SCRIPT, SESSION, &line).is_some(), valid);
     }
 
     for wrong in ["", "a\0b"] {
-        assert_eq!(task(SESSION, None, wrong), None);
-        assert_eq!(output(SESSION, 1, wrong), None);
+        assert_eq!(task(SCRIPT, SESSION, None, wrong), None);
+        assert_eq!(output(SCRIPT, SESSION, 1, wrong), None);
     }
     // The longest prompt always fits. An answer may not.
     let longest = "\u{1}".repeat(65_536);
-    assert!(task(SESSION, None, &longest).is_some());
-    assert_eq!(output(SESSION, 1, &longest.repeat(2)), None);
+    assert!(task(SCRIPT, SESSION, None, &longest).is_some());
+    assert_eq!(output(SCRIPT, SESSION, 1, &longest.repeat(2)), None);
+}
+
+#[test]
+fn installed_version_has_no_implicit_upgrade() {
+    const SESSION: &str = "00000000000000000000000000000001";
+    let mut messages = include_str!("fixtures/installed.jsonl").lines();
+    let [task_line, infer, reply, answer, error] =
+        std::array::from_fn(|_| messages.next().unwrap());
+    let read = |s: &str| message(INSTALLED, SESSION, s.as_bytes());
+    let bytes = |s: &str| Some(format!("{s}\n").into_bytes());
+    assert_eq!(
+        task(INSTALLED, SESSION, Some("gpt-5"), "Return one line."),
+        bytes(task_line)
+    );
+    let text = r#"{"choices":[{"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}]}"#;
+    assert_eq!(output(INSTALLED, SESSION, 1, text), bytes(reply));
+    assert!(matches!(read(infer), Some(Message::Infer { id: 1, .. })));
+    assert_eq!(read(answer), Some(Message::Answer("Done.".into())));
+    assert_eq!(read(error), Some(Message::TooLarge));
+    assert_eq!(read(&error.replace("request_too_large", "other")), None);
+    assert_eq!(
+        read(&error.replace("\"error\"", "\"answer\":\"mixed\",\"error\"")),
+        None
+    );
+    assert_eq!(read(&answer.replace("Done.", &"x".repeat(MAX_FRAME))), None);
+    for s in [infer, answer, error] {
+        assert_eq!(message(SCRIPT, SESSION, s.as_bytes()), None);
+        assert_eq!(read(&s.replace(":3,", ":2,")), None);
+        assert_eq!(read(&s.replace(":3,", ":4,")), None);
+    }
+    assert_eq!(
+        message(SCRIPT, SESSION, error.replace(":3,", ":2,").as_bytes()),
+        None
+    );
 }

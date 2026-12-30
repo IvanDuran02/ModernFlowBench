@@ -1,5 +1,6 @@
 //! The coordinator against a sandbox in this process. Its workers are threads,
 //! and every event is noted together with what the journal says at that time.
+mod installed;
 use super::{
     sandbox::{Room, Stopped},
     *,
@@ -174,7 +175,9 @@ impl Host for Fake {
     }
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
         self.0.note("open");
-        assert_eq!(spec.worker, WORKER);
+        if spec.program.is_none() {
+            assert_eq!(spec.worker, WORKER);
+        }
         self.0.memory.lock().unwrap().push(spec.memory);
         if self.0.broken.swap(false, Ordering::Relaxed) {
             return Err(Error::Sandbox("did not start"));
@@ -1332,6 +1335,7 @@ fn a_pause_during_the_final_read_is_seen() {
         sleep(Duration::from_millis(ABSENT_MS as u64 + 200));
     });
     let mut talk = Talk {
+        program: None,
         pool: None,
         db: &db,
         plan: &plan,

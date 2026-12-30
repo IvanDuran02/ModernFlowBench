@@ -1,0 +1,5 @@
+{"version":3,"session":"00000000000000000000000000000001","model":"gpt-5","prompt":"Return one line."}
+{"version":3,"session":"00000000000000000000000000000001","infer":{"id":1,"input":"{\"model\":\"gpt-5\",\"max_completion_tokens\":32000,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"Return one line.\"}],\"tools\":[]}"}}
+{"version":3,"session":"00000000000000000000000000000001","output":{"id":1,"text":"{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}"}}
+{"version":3,"session":"00000000000000000000000000000001","answer":"Done."}
+{"version":3,"session":"00000000000000000000000000000001","error":"request_too_large"}

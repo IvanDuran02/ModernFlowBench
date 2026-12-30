@@ -309,6 +309,7 @@ fn nobody_writes_after_the_end() {
     let start = plan.start(&plan.schedule()[0].arm_id).unwrap();
     let limits = &setup().limits;
     let spec = Spec {
+        program: None,
         name: &name,
         worker: &worker,
         start,
@@ -367,6 +368,7 @@ time.sleep(60)
         let memory = (96 << 20) - sandbox::memory(&start);
         let name = unused();
         let room = Systemd.open(&Spec {
+            program: None,
             name: &name,
             worker: &worker(body),
             start: &start,
@@ -504,6 +506,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
     let session = name.strip_prefix("mfb-trial-").unwrap();
     let session = session.strip_suffix(".service").unwrap();
     let mut talk = Talk {
+        program: None,
         pool: None,
         db: &db,
         plan: &locked(),
@@ -515,7 +518,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         recorder: None,
         watch: Watch::new(Reading::now()),
     };
-    let task = wire::task(session, None, "prompt").unwrap();
+    let task = wire::task(wire::SCRIPT, session, None, "prompt").unwrap();
     assert_eq!(talk.run(&task, None), Ok("done".into()));
     let ours = |entry: &fs::DirEntry| {
         let group = fs::read_to_string(entry.path().join("cgroup"));
@@ -778,6 +781,7 @@ fn a_sandbox_without_a_coordinator_ends_in_time() {
     );
     let name = unused();
     let room = Systemd.open(&Spec {
+        program: None,
         name: &name,
         worker: &worker,
         start: plan.start(&plan.schedule()[0].arm_id).unwrap(),
@@ -1052,6 +1056,7 @@ sys.stdin.readline()
         let room = runner
             .host
             .open(&Spec {
+                program: None,
                 name: &service(&turn.attempt),
                 worker: script,
                 start: &start,
@@ -1110,6 +1115,7 @@ fn a_conflicting_service_is_never_stopped() {
     let name = service(&turn.attempt);
     let sentinel = Systemd
         .open(&Spec {
+            program: None,
             name: &name,
             worker: &worker,
             start: runner.visible(&turn.place).unwrap().1,

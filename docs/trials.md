@@ -4,7 +4,7 @@
 
 A [locked plan](suite.md) says which task runs in which arm, and in which order. This library carries it out, one worker at a time. Each worker gets the prompt and the files of its arm in a sandbox of its own. The coordinator answers its requests, stops everything in the sandbox and then keeps what the worker changed.
 
-This is a library for trusted Rust callers. No command starts a worker yet. Workers are scripts, projects are synthetic and inference comes from the [synthetic broker](broker.md). No account is used.
+This is a library for trusted Rust callers. No command starts a worker yet. Workers are scripts or pinned installed programs, projects are synthetic and inference comes from the [synthetic broker](broker.md). No account is used.
 
 Use [shared admission](admission.md) to run independent plans concurrently. Call `Runner::create_pooled` and `Runner::open_pooled` with the same pool. The sandbox digest binds the pool and launcher. Ordinary runs keep their original digest. Reopening in a different mode fails with `Version`. A pooled run can also return `Admission` with a [pool refusal](admission.md#refusals). `Cleanup` preserves both a trial error and an error returning its reservation. Restore the pool and reopen the run before continuing.
 
@@ -44,7 +44,7 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 | `exited` | The worker ended without an answer, with a status that only it can have chosen. | `failed` |
 | `out_of_memory` | The worker ended without an answer or was too late, and the kernel killed something in the sandbox for lack of memory. The worker, the limit or other programs on this computer can be the reason. | `uncertain` |
 | `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow, or a worker that shut the connection down and went on. | `failed` |
-| `refused` | The worker asked for inference without an approval, for more than was approved, or more times than the run allows. Nothing is open at the provider. | `failed` |
+| `refused` | The worker asked for inference without an approval, for more than was approved, or more times than the run allows. An installed program sent an unapproved request, or exceeded the request or provider context limit. Nothing is open at the provider. | `failed` |
 | `timeout` | No answer before the deadline of the plan. The clock starts just before sending the first line to the worker. It excludes the wait for the pool and includes inference time. A worker that only closes its output ends here too, and so does one that gives up while a provider is busy for too long. | `failed` |
 | `unsettled` | A request may have used allowance, and no receipt came back, also if the time was over by then. [Reconcile it](broker.md) before the allowance is free again. | `uncertain` |
 | `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The worker gave no answer, and for a second or more nobody listened to it, because the computer slept, the coordinator was paused or another program blocked a journal. The time of a provider does not count as that. It ended by a signal, and nobody knows who sent it. Nobody could tell whether the kernel killed something for lack of memory. Its status was 126 or 127, which can mean that it never started, for example because its interpreter is not in `/usr`. A reply contained a grader marker, or a message from the worker that is not its answer, also one that was too long or not finished. The approval ended early, the broker failed before it sent a request, or the provider returned a text that the protocol cannot carry. The `detail` of the record says which it was, except after a lost coordinator. | `uncertain` |
@@ -118,6 +118,32 @@ Every message is one JSON object in UTF-8 on a line of its own, at most 524,288 
 
 Everything from the worker is untrusted, and so is every file that it leaves. All fields are private. None may appear in a report, telemetry or publication.
 
+## Private executable protocol v3
+
+[Schema](../crates/bench-cli/src/trial/fixtures/executable-v3.schema.json) · [Example with two possible endings](../crates/bench-cli/src/trial/fixtures/installed.jsonl) · [Negative cases](../crates/bench-cli/src/trial/wire.rs) · [Stand-in](../crates/bench-cli/src/trial/fixtures/standin.py)
+
+Use `Installed::inspect` on a trusted executable before each `Runner::create_installed` or `Runner::open_installed`. The program and Python together may be up to 2 GiB. Inspection hashes the program without keeping a copy and refuses even a grader marker prefix. The launch binds it read-only at `/tools/agent`. The kernel can share its file pages. Only the small relay is copied per trial. Neither the host path nor the installed file goes in the journal. Keep the installation available to resume.
+
+The controller checks device, inode, byte length and change time before launch and after stopping. A change detected before launch leaves the turn free. A change during a trial invalidates its result. This assumes a trusted installation and does not defend against a hostile host. The worker digest is the SHA-256 of the installed program. The settings digest binds the installed files, relay, model, effort, tools, output limit in tokens, disabled header and chunk timeouts and both line limits. It enters the sandbox digest and the approval scope. Opening with changed settings or the other protocol fails. Existing scripts and stored runs keep v2 unchanged. There is no automatic conversion.
+
+The [relay](../crates/bench-cli/src/trial/harness/relay.py) starts as `/adapter --mfb-v3`. It gives the program a loopback URL and JSON settings as arguments and writes the prompt to standard input. The stand-in posts one request at a time to `/v1/chat/completions` and writes the answer to standard output. Only the coordinator may dispatch. No HTTP headers, destination or authority cross this interface. A broken exchange ends the relay. The coordinator owns the deadline and cancellation.
+
+The v2 dictionary and privacy rules apply with these changes. Request bodies and replies stay in memory. Both journals retain operation identifiers based on digests. The worker's final answer and edits remain private evidence and may themselves repeat input.
+
+| Message | Field | Meaning |
+| --- | --- | --- |
+| All | `version` | Integer 3. Either side rejects any other version. |
+| Task | `model` | Required plan model ID. |
+| Request | `infer.input` | UTF-8 text containing a JSON Chat Completions request. The entire protocol line, including escaping and line feed, fits in 2,097,152 bytes. |
+| Reply | `output.text` | A complete JSON Chat Completions reply as text. The relay emits server-sent events, preserving reasoning, tool calls, usage and `finish_reason`, including `length`. |
+| Alternative last message from worker | `error` | Only `request_too_large`. The relay can signal this before writing an oversized line. |
+
+Tasks, replies and answers still have a 524,288-byte line limit. The output token budget is the supplied model limit, defaulting to 32,000. Tokens do not guarantee a byte length. A provider reply that cannot fit interrupts the trial. A request over 2 MiB is refused before dispatch and counts as a failure, as does a provider `context_length_exceeded` error after dispatch.
+
+The [coordinator](../crates/bench-cli/src/trial/harness/request.rs) requires the exact model, `reasoning_effort` when set, and `max_tokens` for DeepSeek or `max_completion_tokens` otherwise. It accepts only `stream: true` with usage enabled from the program and asks the synthetic provider for a complete reply with `stream: false`. No other top-level fields beyond these controls, `messages` and `tools` are allowed. JSON must have unique keys, safe integers, at most 32 levels of containers and 250,000 values.
+
+Messages contain a role and text. An assistant may include `reasoning_content` and function calls with IDs, names and argument strings, with null content allowed for calls. Tool results carry `tool_call_id`. Only function tools with name, description, parameter schema and optional `strict: false` are supported. The allowed names are `read`, `glob`, `grep`, `shell`, `opencode_worktree_remove` and either `patch` for GPT-5 style IDs or `edit` and `write` otherwise. Tool descriptions, schemas and results are untrusted. The coordinator never executes them.
+
 ## Approve inference
 
 A scope names one attempt, one plan, one route and what leaves the computer. The data is the same for all attempts of a plan, because the broker binds each plan to one. It covers every prompt and every file of the plan and the program that reads them. With another worker it has to be decided again.
@@ -157,7 +183,7 @@ The conventions are those of the [suite formats](suite.md#private-formats), and 
 | `run-setup-2` | `plan_digest` | The confirmed plan. |
 | | `setup.stamp` | `namespace` is random and names the run. `created_ms` is its start in Unix milliseconds. |
 | | `setup.worker_digest` | The bytes of the worker. |
-| | `setup.sandbox_digest` | How the sandbox is set up, without the limits. It does not cover the programs in `/usr`. |
+| | `setup.sandbox_digest` | How the sandbox is set up, without the limits. Only the explicitly pinned programs in `/usr` are covered for installed workers. |
 | | `setup.limits` | `memory_bytes` for everything together. `project_bytes` and `home_bytes`, which a worker can add to the files of its arm. `scratch_bytes` for `/tmp`, and again for `/dev/shm`. `cpu_percent`, where 100 is one processor. `tasks`, a count of processes and threads. All sizes are multiples of the memory page. |
 | | `setup.limits.inference` | `null` disables inference. Otherwise `requests` allows 1 to 10,000 calls per trial. `units` is the total subscription allowance per trial. Each call needs at least `units_per_request` remaining, from 1 to `units`. |
 | `trial-2` | `setup_digest`, `attempt`, `cell` | The run, the random attempt and its zero-based place in the schedule. |

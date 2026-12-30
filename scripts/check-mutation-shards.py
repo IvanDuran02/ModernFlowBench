@@ -521,15 +521,18 @@ for listed, ignored in [("tests_a: test\n", "tests_a: test\n"), ("tests_other: t
 
 workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
 assert workflow.get("concurrency") == {
-    "group": "ci-${{ github.event_name }}-${{ github.event.pull_request.number || "
-             "(github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}",
+    "group": "ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",
     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
-}, "only queue main pushes together and supersede earlier runs of the same PR"
+}, "supersede only earlier runs of the same PR"
+# YAML 1.1 reads the word on as true.
+assert workflow[True] == {
+    "schedule": [{"cron": "17 10,22 * * *"}], "pull_request": None, "workflow_dispatch": None, "workflow_call": None,
+}, "run the full list on main twice a day and by hand, not after every merge"
 jobs = workflow["jobs"]
 assert jobs["setup"] == {
-    "if": "github.event_name != 'push' || github.ref != 'refs/heads/main'",
+    "if": "github.event_name != 'schedule'",
     "uses": "./.github/workflows/setup.yml",
-}, "include setup unless it runs separately on main"
+}, "include setup unless every merge has run it"
 setup = yaml.load((ROOT / ".github/workflows/setup.yml").read_text(), Loader=yaml.BaseLoader)
 assert setup["on"] == {"push": {"branches": ["main"]}, "workflow_call": ""}, "run setup on every merge"
 assert "concurrency" not in setup and "concurrency" not in setup["jobs"]["setup"], "never coalesce setup"
@@ -567,7 +570,7 @@ assert step["env"]["MUTATION_SELECTION"] == "${{ needs.selection.result }}", "re
 assert "if" not in step, "the final command must run"
 assert not step.get("continue-on-error") and not gate.get("continue-on-error"), "failures must fail CI"
 covers = gate["steps"][-2]
-assert covers["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'", "only main has earlier full runs"
+assert covers["if"] == "github.ref == 'refs/heads/main'", "only main has earlier full runs"
 assert covers["continue-on-error"] is True, "an unavailable list of merges says nothing about the mistakes"
 assert covers["env"] == {"GH_TOKEN": "${{ github.token }}"}, "read earlier runs"
 assert cases[-len(runner["GRADING"]):] == runner["GRADING"], "include grading in the full list"
@@ -652,8 +655,10 @@ exec python3 "$@"
     program.parent.mkdir()
     program.write_text(r"""#!/bin/sh
 case "$1 $2" in
-    "api repos/some/project/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1")
-        printf '%s\n' '{"workflow_runs": [{"head_sha": "0123456789"}]}' ;;
+    "api repos/some/project/actions/workflows/ci.yml/runs?branch=main&event=$NEWER&status=success&per_page=1")
+        printf '%s\n' '{"workflow_runs": [{"head_sha": "0123456789", "created_at": "2026-12-30T22:17:00Z"}]}' ;;
+    "api repos/some/project/actions/workflows/ci.yml/runs?branch=main&event=$OLDER&status=success&per_page=1")
+        printf '%s\n' "{\"workflow_runs\": [$RUN]}" ;;
     "api repos/some/project/compare/0123456789...abcdef")
         printf '%s\n' '{"commits": [{"commit": {"message": "Use 100% (#1)\n\nDetails"}}, {"commit": {"message": "Next (#2)"}}]}' ;;
     *) exit 1 ;;
@@ -662,8 +667,13 @@ esac
     program.chmod(0o700)
     env = {"GITHUB_REPOSITORY": "some/project", "GITHUB_SHA": "abcdef",
            "PATH": f"{program.parent}{os.pathsep}{os.environ['PATH']}"}
-    result = subprocess.run(covers["run"].split(), cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
-    assert result.stdout == ("::notice title=Merges since the last full run that passed (0123456)::"
-                             "Use 100%25 (#1)%0ANext (#2)\n"), result
+    # The last full run can be a scheduled or a manual one. There may be none of the other kind.
+    earlier = '{"head_sha": "9876543210", "created_at": "2026-12-30T10:17:00Z"}'
+    for newer, older, run in [("schedule", "workflow_dispatch", earlier), ("workflow_dispatch", "schedule", earlier),
+                              ("schedule", "workflow_dispatch", "")]:
+        result = subprocess.run(covers["run"].split(), cwd=ROOT, env={**env, "NEWER": newer, "OLDER": older, "RUN": run},
+                                capture_output=True, text=True, timeout=10)
+        assert result.stdout == ("::notice title=Merges since the last full run that passed (0123456)::"
+                                 "Use 100%25 (#1)%0ANext (#2)\n"), result
 
 print(f"All {len(cases)} mutations covered exactly once in shares of {list(map(len, parts))}.")

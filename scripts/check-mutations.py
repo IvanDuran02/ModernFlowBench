@@ -3057,9 +3057,13 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "${{ github.event_name == 'pull_request' }}", "true",
      "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "&& github.ref == 'refs/heads/main' &&", "&&", "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "if: github.event_name != 'push' || github.ref != 'refs/heads/main'",
-     "if: github.event_name != 'push'", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "17 10,22 * * *", "17 10 * * *", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "  pull_request:\n", "  pull_request:\n  push:\n    branches: [main]\n",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "if: github.event_name != 'schedule'", "if: github.event_name == 'pull_request'",
+     "check-mutation-shards.py"),
+    ("repo", ".github/workflows/ci.yml", "if: github.ref == 'refs/heads/main'", "if: github.event_name == 'schedule'",
+     "check-mutation-shards.py"),
     ("repo", ".github/workflows/setup.yml", "branches: [main]", "branches: [other]", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "shard: ${{ fromJSON(needs.selection.outputs.shards) }}",
      "shard: [1]", "check-mutation-shards.py"),
@@ -3081,7 +3085,13 @@ CASES = [
     ("repo", ".github/workflows/ci.yml", "toJSON(needs.shards)", "toJSON(needs)", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "run: python3 -I scripts/check-mutations.py --verify-shards",
      "continue-on-error: true\n        run: python3 -I scripts/check-mutations.py --verify-shards", "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", '&event=push' '&status=success', '&event=push', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '&event={event}' '&status=success', '&event={event}', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'for event in ("schedule", ' '"workflow_dispatch"):',
+     'for event in ("schedule",):', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'for event in ("schedule", ' '"workflow_dispatch"):',
+     'for event in ("workflow_dispatch",):', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'max(runs, ' 'key=lambda run: run["created_at"])', 'runs[0]',
+     "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'annotate("error", ' '"Known mistakes"', 'annotate("notice", "Known mistakes"',
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "continue-on-error: true", "continue-on-error: false", "check-mutation-shards.py"),
@@ -6418,8 +6428,12 @@ def merges(repository, head):
     def read(path):
         return json.loads(subprocess.check_output(["gh", "api", f"repos/{repository}/{path}"], timeout=60))
 
-    query = "branch=main&event=push&status=success&per_page=1"
-    passed = read(f"actions/workflows/ci.yml/runs?{query}")["workflow_runs"][0]["head_sha"]
+    runs = []
+    # A run of a pull request can have a branch of this name too, but not the full list.
+    for event in ("schedule", "workflow_dispatch"):
+        query = f"branch=main&event={event}&status=success&per_page=1"
+        runs += read(f"actions/workflows/ci.yml/runs?{query}")["workflow_runs"]
+    passed = max(runs, key=lambda run: run["created_at"])["head_sha"]
     commits = read(f"compare/{passed}...{head}")["commits"]
     return passed, [commit["commit"]["message"].partition("\n")[0] for commit in commits]
 

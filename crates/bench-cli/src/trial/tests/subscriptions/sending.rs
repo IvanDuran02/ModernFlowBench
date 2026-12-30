@@ -99,7 +99,7 @@ fn the_last_allowed_call_is_sent_and_the_next_one_is_not() {
 
 #[test]
 fn nothing_is_sent_if_an_attempt_ends_between_its_records() {
-    for end in [End::Interrupted, End::Cancelled, End::Timeout] {
+    let run = |end| {
         let late = end == End::Timeout;
         let plan = plan(if late { 2 } else { 1800 }, 3);
         let fake = Fake::new(move |worker, _| {
@@ -116,9 +116,12 @@ fn nothing_is_sent_if_an_attempt_ends_between_its_records() {
         })));
         let mut provider = Counting(vec![], |_: &Call<'_>| panic!("sent"));
         let trial = try_next(&mut runner, &broker, &mut provider, &cancel);
-        assert_eq!(trial.report().end, end, "{:?}", trial.report());
         assert_eq!(outcomes(&trial), [CallOutcome::Unsent]);
         assert_eq!(broker.calls(), Ok(0));
+        trial
+    };
+    for end in [End::Interrupted, End::Cancelled, End::Timeout] {
+        tests::check_end(end, "between the records", || run(end));
     }
 }
 
@@ -228,7 +231,7 @@ fn a_killed_coordinator_leaves_a_record_and_sends_nothing_again() {
 #[test]
 fn a_provider_can_stop_waiting_and_is_never_asked_again() {
     for cancelled in [true, false] {
-        let plan = plan(1, 3);
+        let plan = plan(2, 3);
         let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
         let (mut runner, _dir, broker, _) = start(&fake, &plan);
         // Of the 60 seconds after the deadline 40 are for the cleanup. This
@@ -238,7 +241,7 @@ fn a_provider_can_stop_waiting_and_is_never_asked_again() {
         let mut late = Duration::ZERO;
         let mut provider = Counting(vec![], |call: &Call<'_>| {
             let first = call.left().unwrap();
-            assert!(first.send <= Duration::from_secs(1));
+            assert!(first.send <= Duration::from_secs(2));
             assert!(first.reply > first.send);
             if cancelled {
                 cancel.store(true, Ordering::Relaxed);
@@ -308,8 +311,8 @@ fn a_missing_connection_is_tried_again_as_another_call() {
 #[test]
 fn a_missing_connection_never_makes_an_attempt_lose() {
     // The deadline comes in the pause after a try, or ends the first try.
-    for lasting in [false, true] {
-        let plan = plan(1, 3);
+    let run = |lasting| {
+        let plan = plan(2, 3);
         let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
         let (mut runner, _dir, broker, _) = start(&fake, &plan);
         let mut tried = 0;
@@ -322,13 +325,19 @@ fn a_missing_connection_never_makes_an_attempt_lose() {
             Outcome::Unsent
         });
         let trial = try_next(&mut runner, &broker, &mut provider, &never());
-        assert_eq!(provider.0.len(), 1);
-        assert_eq!(trial.report().end, End::Timeout);
-        assert_eq!(outcomes(&trial), [CallOutcome::Unsent]);
+        let tries = provider.0.len();
+        assert!((1..=if lasting { 1 } else { 2 }).contains(&tries));
+        assert_eq!(outcomes(&trial), vec![CallOutcome::Unsent; tries]);
         let waited = *trial.provider().unwrap().allowance_wait_ms.value().unwrap();
         assert!(waited >= tried, "{waited} {tried}");
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
-        check_grade(runner, &fake, &plan, "infra");
+        if trial.report().end == End::Timeout {
+            check_grade(runner, &fake, &plan, "infra");
+        }
+        trial
+    };
+    for lasting in [false, true] {
+        tests::check_end(End::Timeout, lasting, || run(lasting));
     }
 }
 

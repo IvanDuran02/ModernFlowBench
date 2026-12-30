@@ -150,7 +150,8 @@ pub fn build(state: &Path, selection: &Selection) -> Result<Vec<Candidate>, Stop
     Ok(authored.tasks().map(saved).collect())
 }
 
-fn read(path: &Path, project: &Path) -> Result<Vec<u8>, Stop> {
+/// A file that a person wrote, from outside of the project.
+pub(super) fn read(path: &Path, project: &Path) -> Result<Vec<u8>, Stop> {
     // Never wait for a pipe. Nothing else than a file has a stable content.
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = openat(CWD, path, flags, Mode::empty()).map_err(|_| Stop::Unreadable)?;

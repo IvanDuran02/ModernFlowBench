@@ -4,7 +4,7 @@
 
 A comparison is only as good as its tasks. Before any agent runs, this library asks two questions. Can each grader tell a correct change from an incomplete or harmful one? Does every task work in every arm? Tasks that fail either question stay out, with a visible reason.
 
-This is a library for trusted Rust callers. It takes a synthetic project, or a [discovered and prepared one](#use-a-prepared-project). For a prepared Rust project, [`bench suite build`](commands.md#save-cases-for-a-prepared-project) checks and saves cases from one file, [`bench suite validate`](commands.md#try-the-cases) tries them and [`bench suite freeze`](commands.md#freeze-the-suite) makes the suite. `bench plan` still returns `2 unsupported`. The planner runs nothing itself. A trusted driver builds the project and reports what it saw. The default tests use an in-process driver. The optional [lab](#reproduce) repeats their decisions with GCC in a sandbox.
+This is a library for trusted Rust callers. It takes a synthetic project, or a [discovered and prepared one](#use-a-prepared-project). For a prepared Rust project, [`bench suite build`](commands.md#save-cases-for-a-prepared-project) checks and saves cases from one file, [`bench suite validate`](commands.md#try-the-cases) tries them and [`bench suite freeze`](commands.md#freeze-the-suite) makes the suite. [`bench plan`](commands.md#plan-the-comparison) makes a [subscription plan](#subscription-plans) from it. The planner runs nothing itself. A trusted driver builds the project and reports what it saw. The default tests use an in-process driver. The optional [lab](#reproduce) repeats their decisions with GCC in a sandbox.
 
 ## From project to locked plan
 

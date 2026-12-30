@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Plan command result 2.0",
+  "description": "Only a person in a terminal can lock a plan, so this result is always a refusal.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "schema_version",
+    "command",
+    "exit_code",
+    "reason",
+    "message",
+    "refs",
+    "files",
+    "next"
+  ],
+  "properties": {
+    "kind": {
+      "const": "cli_result"
+    },
+    "schema_version": {
+      "const": "2.0"
+    },
+    "command": {
+      "const": "plan"
+    },
+    "exit_code": {
+      "enum": [
+        2,
+        3,
+        4
+      ]
+    },
+    "reason": {
+      "type": "string"
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "refs": {
+      "const": {}
+    },
+    "faults": {
+      "type": "array",
+      "description": "What to change in the file given with this option. The names stay in the person's own terminal.",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "file",
+          "reason"
+        ],
+        "properties": {
+          "file": {
+            "enum": [
+              "agent",
+              "setup"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "pattern": "^[a-z_]{1,32}$",
+            "maxLength": 32
+          }
+        }
+      }
+    },
+    "files": {
+      "const": []
+    },
+    "next": {
+      "enum": [
+        [],
+        [
+          "check_config"
+        ],
+        [
+          "authorize"
+        ],
+        [
+          "review_dependencies"
+        ]
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "exit_code": {
+          "const": 2
+        },
+        "reason": {
+          "const": "config"
+        },
+        "next": {
+          "const": [
+            "check_config"
+          ]
+        }
+      }
+    },
+    {
+      "properties": {
+        "exit_code": {
+          "const": 2
+        },
+        "reason": {
+          "const": "missing_dependency"
+        },
+        "next": {
+          "const": [
+            "review_dependencies"
+          ]
+        }
+      }
+    },
+    {
+      "properties": {
+        "exit_code": {
+          "const": 2
+        },
+        "reason": {
+          "const": "approval_required"
+        },
+        "next": {
+          "const": [
+            "authorize"
+          ]
+        }
+      },
+      "not": {
+        "required": [
+          "faults"
+        ]
+      }
+    },
+    {
+      "properties": {
+        "exit_code": {
+          "const": 2
+        },
+        "reason": {
+          "enum": [
+            "usage",
+            "unsupported",
+            "busy",
+            "invalid_artifact"
+          ]
+        },
+        "next": {
+          "const": []
+        }
+      },
+      "not": {
+        "required": [
+          "faults"
+        ]
+      }
+    },
+    {
+      "properties": {
+        "exit_code": {
+          "const": 3
+        },
+        "reason": {
+          "const": "incomplete"
+        },
+        "next": {
+          "const": []
+        }
+      },
+      "not": {
+        "required": [
+          "faults"
+        ]
+      }
+    },
+    {
+      "properties": {
+        "exit_code": {
+          "const": 4
+        },
+        "reason": {
+          "const": "internal"
+        },
+        "next": {
+          "const": []
+        }
+      },
+      "not": {
+        "required": [
+          "faults"
+        ]
+      }
+    }
+  ]
+}

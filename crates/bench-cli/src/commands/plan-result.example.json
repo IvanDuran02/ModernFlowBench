@@ -1,0 +1,23 @@
+{
+  "kind": "cli_result",
+  "schema_version": "2.0",
+  "command": "plan",
+  "exit_code": 2,
+  "reason": "config",
+  "message": "The files or options need changes. Run the command in a terminal to see them. No plan was saved.",
+  "refs": {},
+  "faults": [
+    {
+      "file": "agent",
+      "reason": "max_retries"
+    },
+    {
+      "file": "setup",
+      "reason": "unreviewed"
+    }
+  ],
+  "files": [],
+  "next": [
+    "check_config"
+  ]
+}

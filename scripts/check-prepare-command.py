@@ -3,8 +3,9 @@
 
 The question needs an installed Bubblewrap, although nothing starts it before
 a yes. Without it only the refusals run. With --lab this also answers yes and
-builds twice in the sandbox, up to a frozen suite for a Rust library. That
-needs a systemd user session as well."""
+builds twice in the sandbox, up to a locked plan for a Rust library. That
+needs a systemd user session as well. The plan names the OpenCode in
+BENCH_TEST_OPENCODE, or /usr/bin/opencode. Nothing starts it."""
 import fcntl
 import json
 import os
@@ -46,6 +47,7 @@ else:
     bench = (ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "debug/bench").resolve()
 QUESTION = b"Build this source with these tools? [y/N] "
 CHECK = b"Run these example edits and checks? [y/N] "
+LOCK = b"Lock this plan? [y/N] "
 asks = os.access("/usr/bin/bwrap", os.X_OK)
 assert asks or not lab, "the lab needs Bubblewrap"
 
@@ -308,6 +310,8 @@ fn main() {
         (rust / "build.rs").unlink()
         library = rust / "src/lib.rs"
         library.write_text("pub fn cost(n: usize) -> usize {\n    n * 7\n}\n")
+        (rust / "README.md").write_text("# Prices\n")
+        (rust / "AGENTS.md").write_text("Run cargo test before you finish.\n")
         cases = json.loads(example.read_text())
         # Its alternative edit misses one check, so the real verifier has to refuse it.
         wrong = dict(cases["cases"][1], task_id="wrong_cap", canary="mfb-canary-" + "1" * 32)
@@ -321,14 +325,15 @@ fn main() {
             assert printed[:2] == ["Next", "bench"], printed
             return printed[2:]
 
-        def suite(command, code=0, reason="ok"):
+        def suite(command, code=0, reason=None):
             """The same command with JSON, where nobody can answer."""
             out = subprocess.run([bench, "--ci", "--format", "json", *command], env=env, cwd=tmp,
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
             assert out.returncode == code, out
             data = json.loads(out.stdout)
-            Validator(json.loads((commands / f"suite-{command[1]}-result.schema.json").read_text())).validate(data)
-            assert data["reason"] == reason and b"_cap" not in out.stdout + out.stderr, "keep names out of logs"
+            name = "plan" if command[0] == "plan" else f"suite-{command[1]}"
+            Validator(json.loads((commands / f"{name}-result.schema.json").read_text())).validate(data)
+            assert reason in (None, data["reason"]) and b"_cap" not in out.stdout + out.stderr, "keep names out of logs"
             return data
 
         code, screen, out, _ = person("--inventory", discover(rust), "--toolchain", toolchain, keys=b"y\n")
@@ -361,6 +366,47 @@ fn main() {
         frozen = suite(freeze)
         assert frozen == suite(freeze), "the same suite again"
         assert (home / f"stage_{frozen['refs']['suite_id']}.json").is_file(), frozen
+
+        # The suite, an agent and a setup lead to a plan. The agent never starts.
+        code, screen, out, asked = person(keys=b"", step=freeze)
+        assert code == 0 and not asked, screen
+        printed = follow(out)
+        assert printed == ["plan", "--suite", frozen["refs"]["suite_id"], "--agent", "FILE", "--setup", "FILE"], printed
+        agent, setup = tmp / "agent.json", tmp / "setup.json"
+        plan = [*printed[:4], str(agent), "--setup", str(setup)]
+        preset = json.loads((sources / "src/preset.example.json").read_text())
+        preset["program"] = os.environ.get("BENCH_TEST_OPENCODE", "/usr/bin/opencode")
+        agent.write_text(json.dumps(dict(preset, max_retries=2)))
+        part = lambda name, kind, path: dict(component_id=name, kind=kind, state="available", material=True, paths=[path], files={})
+        parts = [part("readme", "documentation", "README.md"), part("rules", "instructions", "AGENTS.md")]
+        setup.write_text(json.dumps(dict(format="profile-components-1", components=parts[:1])))
+        faults = suite(plan, 2, "config")["faults"]
+        assert faults == [dict(file="agent", reason="max_retries"), dict(file="setup", reason="unreviewed")], faults
+        code, screen, _, asked = person(keys=b"y\n", step=plan, when=LOCK)
+        assert code == 2 and not asked and b"An agent may read AGENTS.md" in screen, screen
+        setup.write_text(json.dumps(dict(format="profile-components-1", components=parts)))
+        agent.write_text(json.dumps(preset))
+        installed = suite(plan, 2)["reason"] != "missing_dependency"
+        locked = lambda: sorted(path.name for path in home.glob("stage_*") if "plan" in path.name or "launch" in path.name)
+        if installed:
+            suite(plan, 2, "approval_required")
+            later = lambda: agent.write_text(json.dumps(dict(preset, model="example/Model-1-5")))
+            few = [*plan, "--profiles", "ordinary,current"]
+            for keys, during, text in [(b"n\n", lambda: None, b"No plan was saved, no agent has started"),
+                                       (b"y\n", later, b"changed while the question was open")]:
+                code, screen, out, asked = person(keys=keys, step=few, when=LOCK, during=during)
+                assert asked and code == 2 and text in screen and not out and not locked(), screen
+            agent.write_text(json.dumps(preset))
+            code, screen, out, asked = person(keys=b"y\n", step=plan, when=LOCK)
+            assert asked and code == 0, screen
+            for text in [b"Trying every task in every arm, at most 24 builds in ", b"Tasks      free_tenth\n           price_cap\n",
+                         b"Model      example/Model-1.5, effort high", b"At most    480 calls to the model in 3 h",
+                         b"Nothing was sent, and no agent has started."]:
+                assert text in screen, screen
+            name = out.split()[1].decode()
+            assert name.startswith("plan_") and locked() == [f"stage_{name.replace('plan', 'launch')}.json", f"stage_{name}.json"], out
+        else:
+            print("No plan was locked, because the tested version of OpenCode is not installed.")
 
         # An edit that a limit stops shows nothing. Without that rule the hanging
         # one would count as incomplete, and the case as eligible.

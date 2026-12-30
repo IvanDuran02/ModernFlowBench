@@ -120,7 +120,7 @@ Everything from the worker is untrusted, and so is every file that it leaves. Al
 
 ## Private executable protocol v3
 
-[Schema](../crates/bench-cli/src/trial/fixtures/executable-v3.schema.json) · [Example with three possible endings](../crates/bench-cli/src/trial/fixtures/installed.jsonl) · [Negative cases](../crates/bench-cli/src/trial/wire.rs) · [Stand-in](../crates/bench-cli/src/trial/fixtures/standin.py)
+[Schema](../crates/bench-cli/src/trial/fixtures/executable-v3.schema.json) · [Example with four possible endings](../crates/bench-cli/src/trial/fixtures/installed.jsonl) · [Negative cases](../crates/bench-cli/src/trial/wire.rs) · [Stand-in](../crates/bench-cli/src/trial/fixtures/standin.py)
 
 OpenCode has [its own page](opencode.md). For any other program that takes the relay's address, use `Installed::inspect` on a trusted executable before each `Runner::create_installed` or `Runner::open_installed`. The program and Python together may be up to 2 GiB. Inspection hashes the program without keeping a copy and refuses even a grader marker prefix. The launch binds it read-only at `/tools/agent`. The kernel can share its file pages. Only the small relay is copied per trial. Neither the host path nor the installed file goes in the journal. Keep the installation available to resume.
 
@@ -136,15 +136,17 @@ The way the program ends decides how the relay ends, also during a call.
 | --- | --- |
 | Exits with another status than 0, ends by a signal or cannot start | Ends without an answer, also during a call. Its status is that of the program, 128 plus the number of the signal, or 127 if the program could not start. Before that it passes on what it would drop, see below. |
 | Exits 0 | Writes the answer and exits 0. If a request still waits for its reply, the relay writes the answer first and exits when it has read the reply or its input closes. |
-| The same, but it had sent only a part of a request body | Reports `broken_exchange`, because nobody can check that part. |
+| The same, but a request was not complete or not passed on yet | The same. That request is never sent and costs nothing. Its text goes along with the answer in `dropped`, see below. |
 | Closes its connection during a request or before the reply, then ends within a second | As above. The second starts when the connection closes. |
 | The same, but still runs after that second | Reports `broken_exchange`. |
-| Sends an HTTP request that the relay does not support | Reports `broken_exchange` at once. This also covers a fault in the relay or in a reply that it reads. |
+| Sends an HTTP request that the relay does not support | Reports `broken_exchange` at once. This also covers a fault in the relay or in a reply that it reads. What still arrives after the end of the program cannot cause this any more, and no `request_too_large` either. |
 | Prints more than an answer may contain | Ends with status 1 and passes on the text. |
 
 The [usual rules](#how-a-trial-ends) then apply to the status, including the check for an out-of-memory kill. A program that prints partial text and exits 3 counts as `exited`, just like a script. `broken_exchange` ends the trial as `interrupted`, without an edit, because the program did not choose to end. After an `error` the relay waits until the coordinator stops it, so the record has no exit code that could be taken for one of the program. Nothing follows an answer or an `error`, not even a request from a background process. A reply counts as delivered once the connection has taken all of it. The relay passes the printed bytes on unchanged, and the coordinator refuses an empty answer, a NUL or invalid UTF-8 as `protocol`.
 
 **Text without an answer.** A program that fails can have printed something, or sent a part of a request. The relay sends up to 1 MiB of that as the beginning of a line that never ends, and only as much as the socket takes at once, so it cannot delay the end. The coordinator looks for grader markers in it, as in the [unfinished line](#how-a-trial-ends) of a script. A marker makes the trial `interrupted` instead of `exited`. The text itself is never stored. Two texts stay unchecked: what a program has printed when the coordinator stops it, for example at the deadline, and a request over 2 MiB, which is refused unread.
+
+**Requests behind an answer.** A program can end well while something in the background still talks to the model. The relay asks the kernel whether the program is still there before it passes a request on, so nothing is sent or counted after the end. If a request is not complete, for example because a process left behind still holds the connection, it waits up to a second for the rest. Then it puts the text of these requests in the field `dropped` next to the answer. The coordinator checks it like a complete request, including letters that JSON writes as `\u006d`. A marker makes the trial `interrupted`. Without one the trial counts exactly as if the field were not there, and nothing of it is stored. The field has room for 1 MiB in JSON, or less if the answer needs the space. Bytes beyond that are not checked, and neither is a request that waits behind an open call. None of this can refuse an answer.
 
 The relay [watches the program itself](https://man7.org/linux/man-pages/man2/pidfd_open.2.html) and drains queued output when it exits. A background process holding the pipe open cannot delay the answer. The same byte limit applies while draining. The relay serves one connection at a time. A connection without a request holds up the next request until it closes, or until the deadline, but no request is lost or sent twice. The coordinator reads an answer only after the reply to an open request, so a slow provider can still make it [too late](https://github.com/IvanDuran02/ModernFlowBench/issues/108).
 
@@ -156,6 +158,7 @@ The v2 dictionary and privacy rules apply with these changes. Request bodies and
 | Task | `model` | Required plan model ID. |
 | Request | `infer.input` | UTF-8 text containing a JSON Chat Completions request. The entire protocol line, including escaping and line feed, fits in 2,097,152 bytes. |
 | Reply | `output.text` | A complete JSON Chat Completions reply as text. The relay emits server-sent events, preserving reasoning, tool calls, usage and `finish_reason`, including `length`. |
+| Answer | `dropped` | Optional and never empty. The beginning of requests that nobody sent, as text, for the marker check only. Bytes that are not UTF-8 are replaced. It does not count for the limit of the answer, but the whole line fits in 2,097,152 bytes. |
 | Alternative last message from worker | `error` | `request_too_large` before the relay would write an oversized line, which counts as `refused`. `broken_exchange` for the cases above, which counts as `interrupted`. |
 
 Tasks, replies and answers still have a 524,288-byte line limit. The output token budget is the supplied model limit, defaulting to 32,000. Tokens do not guarantee a byte length. A provider reply that cannot fit interrupts the trial. A request over 2 MiB is refused before dispatch and counts as a failure, as does a provider `context_length_exceeded` error after dispatch.

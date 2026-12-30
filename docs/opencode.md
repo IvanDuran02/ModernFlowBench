@@ -38,7 +38,9 @@ The answer is the text of the last step, after all work in the background. OpenC
 | Starts a command that takes longer than its limit | Moves it to the background, waits for it before it exits and tells the model the result |
 | Leaves a process behind | Does not wait for it, even if the process holds the output open |
 
-Each of these calls counts like any other. The coordinator approves the names of tools that OpenCode offers. A name in the history is only a report, so any name of 1 to 64 letters, digits, `_` and `-` may stand there.
+OpenCode does not wait for a call in the background, such as the one for a title. With the settings above it makes none. If one is open at the end, the answer [still counts](trials.md#private-executable-protocol-v3), and a call that was not passed on by then is not made.
+
+Each call that is made counts like any other. The coordinator approves the names of tools that OpenCode offers. A name in the history is only a report, so any name of 1 to 64 letters, digits, `_` and `-` may stand there.
 
 ## Needs
 
@@ -54,4 +56,4 @@ The ordinary tests use a stand-in that prints the events of OpenCode. The lab ne
 cargo test --locked --release -p modernflowbench --lib -- --ignored --test-threads=4 harness::opencode::lab
 ```
 
-Set `BENCH_TEST_OPENCODE` if the program is not `/usr/bin/opencode`. The lab edits with both kinds of tools, runs a failing command and answers. It also covers unknown tools, processes left behind, an idle connection, a deadline, a cancellation, three signals during an open call, and replies that OpenCode cannot use.
+Set `BENCH_TEST_OPENCODE` if the program is not `/usr/bin/opencode`. The lab edits with both kinds of tools, runs a failing command and answers. It also covers unknown tools, processes left behind, an idle connection, a deadline, a cancellation, three signals during an open call, replies that OpenCode cannot use, and an end while the call for a title is open, late or only half sent.

@@ -252,6 +252,7 @@ impl Talk<'_> {
                 result,
                 text,
                 unknown,
+                late,
             } = self.dispatch(to, request, input)?;
             if !matches!(result, Err(Limit::Unreachable)) {
                 self.offline = None;
@@ -297,10 +298,20 @@ impl Talk<'_> {
             }
             journal::provider::call(self.db, &call).map_err(storage)?;
             if outcome == CallOutcome::Uncertain {
-                return Err((
-                    End::Unsettled,
-                    "Provider outcome unknown. Reconcile this call before continuing.".into(),
-                ));
+                // What the call has used stays open in each case. Only a proof
+                // that the model was too slow can count against this attempt.
+                self.timing.late = late;
+                return Err(match self.valid() {
+                    Err(end @ (End::Cancelled, _)) => end,
+                    _ if late => (
+                        End::Timeout,
+                        "The model was still busy at the deadline. Nobody knows what the last request has used.".into(),
+                    ),
+                    _ => (
+                        End::Unsettled,
+                        "Provider outcome unknown. Reconcile this call before continuing.".into(),
+                    ),
+                });
             }
             if unknown == Some(Missing::Disputed) {
                 return Err((End::Interrupted, notice(Limit::Quarantined, self.remaining)));

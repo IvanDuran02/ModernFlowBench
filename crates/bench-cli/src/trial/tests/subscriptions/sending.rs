@@ -258,7 +258,8 @@ fn a_provider_can_stop_waiting_and_is_never_asked_again() {
         let trial = try_next(&mut runner, &broker, &mut provider, &cancel);
         assert_eq!(provider.0.len(), 1);
         let (sent, provider) = (provider.0, trial.provider().unwrap());
-        assert_eq!(trial.report().end, End::Unsettled);
+        let end = [End::Unsettled, End::Cancelled][usize::from(cancelled)];
+        assert_eq!(trial.report().end, end);
         assert_eq!(provider.calls[0].outcome, CallOutcome::Uncertain);
         assert_eq!(*provider.calls[0].operation, *sent[0]);
         let entry = &broker.journal(None).unwrap()[0];
@@ -267,6 +268,167 @@ fn a_provider_can_stop_waiting_and_is_never_asked_again() {
         assert!(late <= Duration::from_millis(1500));
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
         check_grade(runner, &fake, &plan, "uncertain");
+    }
+}
+
+/// Until nothing more can be sent, as at the deadline.
+fn sending_ends(call: &Call<'_>) {
+    while call.left().is_some_and(|left| !left.send.is_zero()) {
+        sleep(Duration::from_millis(5));
+    }
+}
+
+/// Whether the call was paid is one question. Who lost is another.
+#[test]
+fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
+    struct Case {
+        name: &'static str,
+        /// The provider returns only after the deadline.
+        after: bool,
+        /// It says that the model was still busy.
+        proof: bool,
+        cancelled: bool,
+        waited: bool,
+        killed: bool,
+        end: End,
+        reason: &'static str,
+    }
+    let usual = |name| Case {
+        name,
+        after: true,
+        proof: true,
+        cancelled: false,
+        waited: false,
+        killed: false,
+        end: End::Unsettled,
+        reason: "uncertain",
+    };
+    let cases = [
+        Case {
+            end: End::Timeout,
+            reason: "task_timeout",
+            ..usual("a busy model")
+        },
+        Case {
+            waited: true,
+            end: End::Timeout,
+            reason: "infra",
+            ..usual("a busy model after a pause of the provider")
+        },
+        Case {
+            proof: false,
+            ..usual("a broken connection, or no proof")
+        },
+        Case {
+            after: false,
+            ..usual("a proof before the deadline")
+        },
+        Case {
+            cancelled: true,
+            end: End::Cancelled,
+            ..usual("a busy model and a cancellation")
+        },
+        Case {
+            proof: false,
+            after: false,
+            cancelled: true,
+            end: End::Cancelled,
+            ..usual("a cancellation")
+        },
+        Case {
+            killed: true,
+            ..usual("a busy model and a worker without memory")
+        },
+    ];
+    let run = |case: &Case| {
+        let plan = plan(3, 3);
+        let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        *fake.0.exit.lock().unwrap() = (None, Some(u64::from(case.killed)));
+        if !case.after {
+            // The records after the call can take until the deadline.
+            let wait = || sleep(Duration::from_millis(3100));
+            broker::tests::concurrent::before_reply(&broker, wait);
+        }
+        let cancel = never();
+        let mut pause = case.waited;
+        let mut provider = Counting(vec![], |call: &Call<'_>| {
+            if std::mem::take(&mut pause) {
+                return Outcome::Refused(Declined::Rate {
+                    retry_at_boot_ms: None,
+                });
+            }
+            if case.after {
+                sending_ends(call);
+            }
+            cancel.store(case.cancelled, Ordering::Relaxed);
+            if case.proof { Outcome::Late } else { unclear() }
+        });
+        let turn = runner.turn().unwrap().unwrap();
+        let trial = runner
+            .run_subscription(turn, &broker, principal(), &mut provider, &cancel, |_| ())
+            .unwrap();
+        let sent = 1 + usize::from(case.waited);
+        assert_eq!(trial.report().end, case.end, "{}", case.name);
+        assert_eq!(provider.0.len(), sent, "{}", case.name);
+        // The account does not know what it paid for in any of them.
+        let last = trial.provider().unwrap().calls.last().unwrap();
+        assert_eq!(last.outcome, CallOutcome::Uncertain, "{}", case.name);
+        let entry = broker.journal(None).unwrap().pop().unwrap();
+        assert_eq!(entry.status, Status::Uncertain, "{}", case.name);
+        check_grade(runner, &fake, &plan, case.reason);
+    };
+    std::thread::scope(|scope| {
+        for case in &cases {
+            let run = &run;
+            scope.spawn(move || run(case));
+        }
+    });
+}
+
+/// Nobody can look up a single call at some providers, so it stays open.
+#[test]
+fn a_run_goes_on_after_a_call_that_stays_open() {
+    for end in [End::Timeout, End::Unsettled] {
+        let mut request = fixture::subscription_request();
+        request.config.timeout_seconds = 2;
+        let terms = request.config.subscription.as_mut().unwrap();
+        (terms.calls_per_attempt, terms.max_retries) = (2, 0);
+        let plan = lock_plan(request);
+        let places = plan.schedule().len();
+        let fake = asking(2);
+        let (mut runner, _dir, broker, terms) = start(&fake, &plan);
+        assert_eq!(terms.plan_calls, 2 * places as i64);
+        let mut calls = 0;
+        let mut provider = Counting(vec![], |call: &Call<'_>| {
+            calls += 1;
+            match (calls, end) {
+                (1, End::Timeout) => {
+                    sending_ends(call);
+                    Outcome::Late
+                }
+                (1, _) => unclear(),
+                _ => reply(calls),
+            }
+        });
+        for place in 0..places {
+            let trial = try_next(&mut runner, &broker, &mut provider, &never());
+            let expected = if place == 0 { end } else { End::Collected };
+            assert_eq!((trial.report().cell, trial.report().end), (place, expected));
+        }
+        assert_eq!(runner.turn(), Ok(None));
+        // One request of the first attempt, and all of the others.
+        assert_eq!(provider.0.len(), 2 * places - 1);
+        let entries = broker.journal(None).unwrap();
+        let open: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.status == Status::Uncertain)
+            .map(|entry| entry.operation.hex())
+            .collect();
+        assert_eq!(open, provider.0[..1]);
+        // Its attempt keeps what it reserved, so the plan has no calls left.
+        let another = broker.reserve_subscription(terms, Id::of(b"another"));
+        assert_eq!(another.err(), Some(Limit::Exhausted));
     }
 }
 
@@ -389,6 +551,7 @@ fn an_older_plan_takes_no_missing_connection_for_a_loss() {
     for (outcome, end, detail) in [
         (Outcome::Unsent, End::Interrupted, "No connection"),
         (unclear(), End::Unsettled, "Uncertain"),
+        (Outcome::Late, End::Unsettled, "Uncertain"),
         (reply(1), End::Unsettled, "Uncertain"),
     ] {
         let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));

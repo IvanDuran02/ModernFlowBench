@@ -69,6 +69,12 @@ pub enum Outcome {
     Refused(Refusal),
     /// No part of the request has left, for example without a connection.
     Unsent,
+    /// The whole request has left, and the connection was provably alive after
+    /// the deadline, because something from the provider arrived once
+    /// `Left::send` was zero. It never broke. Only the complete reply is
+    /// missing, so the model was too slow. What the call has used is as open
+    /// as below. Report it when nobody waits any more, and never in doubt.
+    Late,
     /// Everything else. With a time, nobody uses this account window before.
     Uncertain { retry_at_boot_ms: Option<i64> },
 }

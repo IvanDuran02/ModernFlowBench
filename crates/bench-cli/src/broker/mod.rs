@@ -598,9 +598,10 @@ impl Broker {
                 Err(Error::Throttled(until))
             }
             // Without a contract for it, nobody knows what this cost.
-            Outcome::Accepted { .. } | Outcome::Refused(_) | Outcome::Uncertain { .. } => {
-                Err(Error::Uncertain)
-            }
+            Outcome::Accepted { .. }
+            | Outcome::Refused(_)
+            | Outcome::Late
+            | Outcome::Uncertain { .. } => Err(Error::Uncertain),
         }
     }
     /// While a call is running only its own reply may settle it. Otherwise

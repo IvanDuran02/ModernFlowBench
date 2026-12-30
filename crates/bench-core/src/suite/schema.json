@@ -879,6 +879,10 @@
           } }
         },
         {
+          "if": { "properties": { "calls": { "contains": { "properties": { "outcome": { "const": "uncertain" } } } } } },
+          "then": { "properties": { "end": { "enum": ["unsettled", "timeout", "cancelled", "interrupted"] } } }
+        },
+        {
           "if": { "properties": { "retry_of": { "type": "null" } } },
           "then": { "properties": { "gap_ms": { "const": { "value": null, "reason": "not_applicable" } } } },
           "else": { "properties": { "gap_ms": { "properties": { "reason": { "enum": [null, "missing"] } } } } }

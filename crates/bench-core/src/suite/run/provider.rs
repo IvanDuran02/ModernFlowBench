@@ -221,10 +221,12 @@ impl ProviderReport {
                 && !uncertain
                 && accepted < route.calls_per_attempt;
         }
+        // A timeout with an open call says that the coordinator has proof of a
+        // model that was still busy. What the call used is another question.
         !uncertain
             || matches!(
                 report.end,
-                End::Unsettled | End::Cancelled | End::Interrupted
+                End::Unsettled | End::Timeout | End::Cancelled | End::Interrupted
             )
     }
 

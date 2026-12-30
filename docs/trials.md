@@ -337,7 +337,7 @@ A measurement has a `value` and a `reason`. Exactly one is null. A missing value
 | `window_digest` | Digest of the account allowance window at lease issue. A reset can change this between attempts. |
 | `retry_of` | Null on the original attempt. On a repeat, the original attempt's 32 hex digits. The frozen attempt adds the usual `attempt_` prefix. |
 | `gap_ms` | Milliseconds from the end of the first attempt to handoff of its repeat on Linux `CLOCK_BOOTTIME`. Use `missing` across a reboot or when the clock readings are unavailable and `not_applicable` on the first attempt. |
-| `allowance_wait_ms` | Milliseconds of this attempt spent waiting until the provider could take a request, already inside `duration_ms`. This covers pauses after its limits and [time without a connection](#running-a-declared-subscription) to it. In the second case the `calls` have `unsent` rows. Use `missing` for lost timing and `not_applicable` before launch. |
+| `allowance_wait_ms` | Milliseconds of this attempt spent waiting until the provider could take a request, already inside `duration_ms`. This covers pauses after its limits and [time without a connection](#running-a-declared-subscription) to it. In the second case the `calls` have `unsent` rows. It also covers calls whose [reply broke off](#a-reply-that-breaks-off), with the pause after them. Use `missing` for lost timing and `not_applicable` before launch. |
 | `provider_limit` | `rate` or `allowance` only if the coordinator saw that limit end the attempt. Requires `exit_code` null and `oom_kills` zero. Otherwise null, including a timeout after a completed wait. |
 | `observed` | Separate measurements of `harness_build_digest`, `settings_digest`, `model_id`, `model_release` and `effort`. [What is known](#reported-usage) about an installed program, otherwise `unsupported`. Never substitute the requested model. A reported model name alone leaves provenance unknown. |
 | `calls` | One row per journalled operation in order. `operation` is its unique digest. The broker supplies the `outcome` of `accepted`, `refused`, `unsent`, `broken` or `uncertain`. At most ten calls are `broken`, and at most three between two accepted ones. A `timeout` has a later call that was sent. Nothing follows an uncertain send, and the trial then ends as `unsettled`, `timeout`, `cancelled` or `interrupted`. |
@@ -362,6 +362,17 @@ For an [installed program](#private-executable-protocol-v3) the coordinator read
 A field that is absent or `null` is `missing` and never 0. A number of tokens that is not a whole number below 2³² is `disputed`. If a part is larger than its total, nobody knows which of the two is wrong, so both are `disputed`. If a reported total is not exactly input plus output, the same holds for all four numbers, for example because the provider counts reasoning outside its output. None of this ends a trial. Another protocol needs only its own parser in [usage.rs](../crates/bench-cli/src/trial/harness/usage.rs).
 
 `observed` states what the coordinator has checked itself. `harness_build_digest` and `settings_digest` are those of the installed program. They were compared with the plan before the launch, and its files were still the same after the stop. `effort` is the one in every request that the coordinator approves, once a provider has accepted such a request. Until then, and if the plan names none, it is `missing`. `model_id` and `model_release` stay `unsupported`, whatever name the provider gives. An attempt whose coordinator was lost has only its calls. A reader accepts either no observation or exactly these values for the plan.
+
+#### Another model
+
+A provider can answer with another model than the one that was asked for. If the plan has the exact name of its model, each grade compares it with the names in the answers of its own attempt and sets `drift` in the outcome:
+
+- **`mismatch`** if one answer names another model, even if other answers have the right name or none.
+- **`unknown`** in every other case. A matching name does not show which release worked, so a name alone never leads to `matched`.
+
+Upper and lower case and everything up to the last `/` make no difference, because routes add their own words there. A date at the end, like `-20261120`, `-2026-11-20` or `-1120`, can be the release behind an alias. If only one of the two names has one, or both have the same, they fit. Without a year only month and day count, so `-1120` fits `-20261120`. Two different dates and any other addition, like `-lite`, `-fast`, `-1` or `-2048`, are another model. Four digits that happen to be a month and a day, like `-1024`, count as a date even if they mean a size. The report shows both names, so you can tell. [These examples](../crates/bench-core/src/suite/run/names.json) were written by hand. An answer with an unknown end counts if it has a name. Refused and unsent calls have no answer.
+
+The verdict of the attempt stays as it is. `bench run` [starts no further attempt](commands.md#run-the-comparison) after a `mismatch`.
 
 #### Limits of a record
 

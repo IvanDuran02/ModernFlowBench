@@ -1,0 +1,179 @@
+//! The report of a run whose third place needed a second attempt.
+use super::*;
+use crate::report::Report;
+
+/// Two calls for each task, so that a limit can end an attempt that has
+/// already used tokens.
+fn twice(worker: &mut Worker<'_>, _: &str) {
+    if worker.ask(1, &body()).is_none() {
+        return;
+    }
+    worker.write("src/lib.rs", SOLVED);
+    if worker.ask(2, &body()).is_some() {
+        worker.answer();
+    }
+}
+
+pub(super) fn counted(n: usize, model: &str) -> (Simulated, String) {
+    let (demand, text) = accepted(n);
+    let mut reply: Value = serde_json::from_str(&text).unwrap();
+    reply["model"] = json!(model);
+    reply["usage"] = json!({"prompt_tokens":100 * n,"completion_tokens":10,
+        "prompt_tokens_details":{"cached_tokens":n},
+        "completion_tokens_details":{"reasoning_tokens":3}});
+    (demand, reply.to_string())
+}
+
+/// Read it as `bench report` does.
+pub(super) fn read(bench: &Bench, arm: Option<&str>) -> Report {
+    let id = format!("plan_{}", &*bench.id);
+    let (plan, launch) = stages::launch(bench.state(), &id).unwrap();
+    let grades = Grades::open_existing(&bench.dir(), &plan).unwrap();
+    let grades = grades.unwrap();
+    // Without the names behind it nobody could read such a report.
+    let unnamed = Report::read(&grades, None, arm).err();
+    assert_eq!(unnamed, Some(trial::Error::Version));
+    Report::read_subscription(&grades, &launch.agent, None, arm).unwrap()
+}
+
+pub(super) fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        let to = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy(&entry.path(), &to);
+        } else if kind.is_file() {
+            fs::copy(entry.path(), to).unwrap();
+        }
+    }
+    fs::set_permissions(to, fs::metadata(from).unwrap().permissions()).unwrap();
+}
+
+#[test]
+fn a_report_counts_both_attempts_and_names_both_models() {
+    let Some(bench) = Bench::with(twice) else {
+        return;
+    };
+    let id = format!("plan_{}", &*bench.id);
+    let plan = stages::plan(bench.state(), &id).unwrap();
+    // Each plan has its own order, but the next place has the same arm.
+    let arm = plan.schedule()[2].arm_id.clone();
+    // The scripts that calculate the report again keep all of this.
+    let scratch = bench.desk.lab.case.dir.0.join("kept");
+    let kept = std::env::var_os("MFB_SUBSCRIPTION_EXAMPLE").map(PathBuf::from);
+    let root = kept.unwrap_or(scratch);
+    fs::create_dir_all(&root).unwrap();
+    let export = |name: &str, arm| {
+        let report = read(&bench, arm);
+        report.export(&root.join(name)).unwrap();
+        let json = fs::read(root.join(name).join("report.json")).unwrap();
+        let json: Value = serde_json::from_slice(&json).unwrap();
+        (report.text(), json)
+    };
+
+    let mut visit = Visit::saying(true);
+    visit.model.reply = Box::new(|n| match n {
+        6 => used_up(),
+        // One arm gets a release that no other has.
+        1 => counted(n, "Model-1.5-20261101"),
+        _ => counted(n, "Model-1.5-20261102"),
+    });
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert!(text(&shown).contains("allowance used up"));
+    copy(&bench.dir(), &root.join("stopped"));
+    let (text, open) = export("open", None);
+    assert_eq!(open["format"], "private-report-2");
+    assert_eq!(open["evaluation_exit_code"], 3);
+    for line in [
+        "Open run. The original evaluation is incomplete (exit 3).",
+        "Every request asks for the model example/Model-1.5, effort high. The agent is opencode, version unknown.",
+        "Provider Example Provider, account personal, as you named them. Nobody has checked the account.",
+        "  Trial ended interrupted. The allowance was used up.",
+        "  Calls to the model   1 accepted, 1 refused   model in the answers Model-1.5-20261102 (1 call)",
+        "  Used   tokens in 500, cached 5, out 10, reasoning 3",
+    ] {
+        assert!(text.lines().any(|found| found == line), "{line}\n{text}");
+    }
+
+    let mut visit = Visit::alone();
+    visit.model.window = 2;
+    // The same request is sent again.
+    visit.model.breaks = Some(4);
+    visit.model.reply = Box::new(|n| match n {
+        // Neither a name nor a number.
+        5 => accepted(n),
+        _ => counted(n, "Model-1.5-20261103"),
+    });
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    export("closed", None);
+    export("secondary", Some("bare"));
+    let (text, closed) = export("limited", Some(&*arm).filter(|arm| *arm != "ordinary"));
+    let find = |rows: &Value, key: &str, value: &Value| {
+        let mut rows = rows.as_array().unwrap().iter();
+        rows.find(|row| row[key] == *value).unwrap().clone()
+    };
+    let place = find(&closed["places"], "position", &json!(3));
+    let [first, second] = [0, 1].map(|n| &place["attempts"][n]["provider"]);
+    assert_eq!(first["limit"], "allowance");
+    assert_eq!(second["limit"], Value::Null);
+    assert_eq!(first["gap_ms"]["reason"], "not_applicable");
+    assert!(second["gap_ms"]["value"].is_u64());
+    let ms = |time: &Value| time["elapsed"]["ms"].as_u64().unwrap();
+    assert_eq!(ms(&place), ms(first) + ms(second));
+    assert_eq!(place["tokens"]["input_tokens"]["value"], 500 + 100 + 200);
+    let used = find(&closed["arms"], "name", &json!(arm));
+    assert_eq!(used["provider"]["second_attempts"], 1);
+    let models =
+        json!([{"name":"Model-1.5-20261102","calls":1},{"name":"Model-1.5-20261103","calls":3}]);
+    assert_eq!(used["provider"]["models"], models);
+    assert_eq!(used["provider"]["unnamed_calls"], 2);
+    let calls = json!({"accepted":5,"refused":1,"unsent":0,"broken":1,"uncertain":0});
+    assert_eq!(used["provider"]["calls"], calls);
+    // The pause before the second request.
+    let waited = used["provider"]["waiting_ms"]["value"].as_u64().unwrap();
+    assert!((1000..60_000).contains(&waited), "{waited}");
+    let models = "Model-1.5-20261102 (1 call), Model-1.5-20261103 (3 calls), no name (2 calls)";
+    let models = format!("{arm}   model in the answers {models}");
+    let partial = format!("{arm}   tokens unknown (partial)   waiting for the provider ");
+    let found = |line: &&str| line.starts_with(&partial) && line.ends_with("   1 second attempt");
+    assert_eq!(text.lines().filter(found).count(), 1, "{text}");
+    for line in [
+        &*models,
+        "  Calls to the model   2 accepted, 1 with a reply that broke off   model in the answers Model-1.5-20261103 (1 call), no name (2 calls)",
+        "  Attempt 1 of 2 ended interrupted. The allowance was used up. The next attempt decides the result.",
+        "  Attempt 2 of 2 ended collected.",
+        "  Both attempts   tokens in 800, cached 8, out 30, reasoning 9",
+    ] {
+        assert!(text.lines().any(|found| found == line), "{line}\n{text}");
+    }
+    // The arms that are not compared are there as well.
+    let count = |end: &str| text.lines().filter(|line| line.ends_with(end)).count();
+    let models = "Model-1.5-20261102 (2 calls), Model-1.5-20261103 (2 calls)";
+    assert_eq!(
+        count(&format!("model in the answers {models}")),
+        1,
+        "{text}"
+    );
+    let models =
+        "Model-1.5-20261101 (1 call), Model-1.5-20261102 (1 call), Model-1.5-20261103 (2 calls)";
+    assert_eq!(
+        count(&format!("model in the answers {models}")),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        count("A difference between the arms can come from that."),
+        1
+    );
+    let tokens = "tokens in 2000, cached 20, out 40, reasoning 12";
+    let rest = "waiting for the provider 0 ms   0 second attempts";
+    assert_eq!(count(&format!("{tokens}   {rest}")), 2, "{text}");
+    assert!(!text.contains("Synthetic run"));
+
+    let record = plan.objects().get(plan.draft().digest()).unwrap().to_vec();
+    fs::write(root.join("plan.json"), record).unwrap();
+    copy(bench.state(), &root.join("state"));
+}

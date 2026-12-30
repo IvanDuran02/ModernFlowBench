@@ -28,7 +28,7 @@ impl Worker<'_> {
 }
 
 #[derive(Clone)]
-pub(crate) struct Agents(Fake);
+pub(crate) struct Agents(Fake, Arc<Mutex<Option<&'static str>>>);
 
 impl Agents {
     pub(crate) fn new(work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static) -> Self {
@@ -37,7 +37,11 @@ impl Agents {
         });
         // A worker blocked on inference normally has to be stopped.
         *fake.0.exit.lock().unwrap() = (None, Some(0));
-        Self(fake)
+        Self(fake, Arc::default())
+    }
+    /// The next runner loses its coordinator at this step.
+    pub(crate) fn crash_next(&self, step: &'static str) {
+        *self.1.lock().unwrap() = Some(step);
     }
     /// The next sandbox does not start.
     pub(crate) fn break_next(&self) {
@@ -64,6 +68,9 @@ impl Agents {
         tools: Installation,
     ) -> Result<Runner<'p>> {
         *self.0.0.place.lock().unwrap() = Some(dir.into());
-        Runner::open_worker(Box::new(self.0.clone()), dir, plan, Some(agent), tools)
+        let host = Box::new(self.0.clone());
+        let mut runner = Runner::open_worker(host, dir, plan, Some(agent), tools)?;
+        runner.crash = self.1.lock().unwrap().take();
+        Ok(runner)
     }
 }

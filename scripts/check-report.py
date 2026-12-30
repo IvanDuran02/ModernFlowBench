@@ -2,11 +2,13 @@
 """Recalculate the private reports from synthetic SQLite journals, without the Rust reader."""
 from collections import Counter
 from copy import deepcopy
+from datetime import date
 from fractions import Fraction
 from hashlib import sha256
 import json
 from pathlib import Path
 import os
+import re
 import runpy
 import sqlite3
 import stat
@@ -15,15 +17,25 @@ import tempfile
 from xml.etree import ElementTree
 
 from jsonschema import Draft202012Validator as Validator
+from referencing import Registry, Resource
 
 if not __debug__:
     raise SystemExit("Run without -O so assertions are checked.")
 
 ROOT = Path(__file__).resolve().parents[1]
 activity_summary = runpy.run_path(str(ROOT / "scripts/check-activity.py"))["summary"]
-schema = json.loads((ROOT / "crates/bench-cli/src/report/schema.json").read_text())
+schema, extended = [json.loads((ROOT / "crates/bench-cli/src/report" / name).read_text())
+                    for name in ["schema.json", "subscription.schema.json"]]
 Validator.check_schema(schema)
+Validator.check_schema(extended)
 validate = Validator(schema)
+registry = Registry().with_resource(schema["$id"], Resource.from_contents(schema))
+validate_subscription = Validator(extended, registry=registry)
+NAMES = json.loads((ROOT / "crates/bench-core/src/suite/run/names.json").read_text())
+DATED = re.compile(r"(.*)-(?:(20\d\d)(-?)(\d\d)\3(\d\d)|(\d\d)(\d\d))", re.ASCII)
+# Calls that may have used something.
+WORKED = ("accepted", "broken", "uncertain")
+TOKENS = ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens"]
 
 
 def get(db, key):
@@ -45,42 +57,119 @@ def activity(doc):
     })
 
 
-def schedule(plan, run, grades, sealed, key):
+def dated(name):
+    # The name without a date after it, the year if there is one, and the day.
+    name = name.lower().split("/")[-1]
+    if not (match := DATED.fullmatch(name)):
+        return name, None, None
+    bare, year, _, *days = match.groups()
+    try:
+        # A leap year, because a build without a year can be from one.
+        return bare, year, date(2024, *(int(n) for n in days if n))
+    except ValueError:
+        return name, None, None
+
+
+def drift(asked, named):
+    # A name fits if only a route before it or one date after it is different.
+    # A missing year says nothing about the build, so it fits every year.
+    bare, years, days = ({part, other} - {None} for part, other in zip(dated(asked), dated(named)))
+    return "unknown" if len(bare) == 1 and len(years) < 2 and len(days) < 2 else "mismatch"
+
+
+for asked, named, result in NAMES:
+    assert drift(asked, named) == drift(named, asked) == result, (asked, named)
+
+
+def total(measures):
+    # One rule for any number of attempts and places, over the single calls.
+    values = [m["value"] for m in measures if m["value"] is not None]
+    reasons = {m["reason"] for m in measures if m["value"] is None}
+    if not reasons:
+        return dict(value=sum(values), reason=None)
+    reason = "partial" if values else reasons.pop() if len(reasons) == 1 else "missing"
+    return dict(value=None, reason=reason)
+
+
+def tokens(calls):
+    worked = [c for c in calls if c["outcome"] in WORKED]
+    return {key: total([c[key] for c in worked]) for key in TOKENS}
+
+
+def answers(calls):
+    outcomes = Counter(c["outcome"] for c in calls)
+    names = Counter(c["model"]["value"] for c in calls if c["outcome"] in WORKED)
+    unnamed = names.pop(None, 0)
+    return dict(calls={k: outcomes[k] for k in ["accepted", "refused", "unsent", "broken", "uncertain"]},
+                models=[dict(name=k, calls=names[k]) for k in sorted(names)], unnamed_calls=unnamed)
+
+
+def used(rows):
+    # Everything that one arm asked for, from the raw records of its attempts.
+    raw = [record for row in rows for record in row["raw"]]
+    calls = [call for record in raw for call in record["calls"]]
+    return dict(second_attempts=sum(record["retry_of"] is not None for record in raw),
+                waiting_ms=total([record["allowance_wait_ms"] for record in raw]), **tokens(calls), **answers(calls))
+
+
+def elapsed_time(evidence):
+    ms = [e["duration_ms"] for e in evidence]
+    paused = [e["paused_ms"] for e in evidence]
+    return dict(ms=None if None in ms else sum(ms), reason="coordinator_lost" if None in ms else None,
+                paused_ms=None if None in paused else sum(paused), pause_reason=evidence[-1]["pause_reason"])
+
+
+def schedule(plan, run, grades, sealed, key, agent=None):
     # Start from the plan, not the selected cells in the grade journal.
+    subscription = plan["schema_version"] == "subscription-1"
     tasks = {t["task_id"]: (i, t["weight"]) for i, t in enumerate(plan["tasks"], 1)}
     rows = []
     for i, place in enumerate(plan["schedule"]):
         task, weight = tasks[place["task_id"]]
         row = dict(position=i+1, task=task, weight=weight, round=place["repetition"],
-                   arm=place["arm_id"], attempts=[])
+                   arm=place["arm_id"], attempts=[], raw=[])
         rows.append(row)
-        launch = run.execute("SELECT record,digest FROM launch JOIN result USING(attempt) "
-                             "JOIN activity USING(record) WHERE cell=?", (i,)).fetchone()
-        if not launch:
+        launches = run.execute("SELECT record,digest FROM launch JOIN result USING(attempt) "
+                               "JOIN activity USING(record) WHERE cell=? ORDER BY result.rowid", (i,)).fetchall()
+        assert len(launches) <= 1 + subscription
+        if subscription:
+            row["tokens"] = tokens([])
+        if not launches:
             row.update(status="unrun" if sealed else "not_run_yet", reason="cancelled" if sealed else "pending",
                        drift="unknown", regression="unknown", cost_usd_micros=dict(value=0, reason=None),
                        elapsed=dict(ms=None, reason="not_applicable", paused_ms=None, pause_reason="not_applicable"))
             continue
-        record, timeline = launch
-        attempt = get(run, record)
-        assert attempt["cell"] == place
-        evidence = get(run, attempt["evidence_digest"])
-        doc = get(run, timeline)
-        assert doc["attempt_digest"] == record
-        digest, = run_grade(grades, record, key)
-        grade = get(grades, digest)
-        assert grade["attempt_id"] == attempt["attempt_id"]
-        row.update({k: grade["outcome"][k] for k in ["status", "reason", "regression", "drift"]})
-        assert attempt["usage"]["basis"] == "synthetic"
-        row["cost_usd_micros"] = attempt["usage"]["cost_usd_micros"]
-        ms = evidence["duration_ms"]
-        row["elapsed"] = dict(ms=ms, reason=None if ms is not None else "coordinator_lost",
-                              paused_ms=evidence["paused_ms"], pause_reason=evidence["pause_reason"])
-        checks = [{k: c[k] for k in ["result", "assurance"]} for c in grade["checks"]]
-        row["attempts"].append(dict(end=evidence["end"], operations=len(evidence["operations"]),
-                                    build=grade["build"], completion_ppm=grade["completion_ppm"],
-                                    checks=checks, cargo_manifests=None, cargo_manifests_reason="not_recorded",
-                                    activity=activity(doc), activity_reason=None))
+        for record, timeline in launches:
+            attempt = get(run, record)
+            assert attempt["cell"] == place
+            evidence = get(run, attempt["evidence_digest"])
+            doc = get(run, timeline)
+            assert doc["attempt_digest"] == record
+            digest, = run_grade(grades, record, key)
+            grade = get(grades, digest)
+            assert grade["attempt_id"] == attempt["attempt_id"]
+            # The last attempt decides.
+            row.update({k: grade["outcome"][k] for k in ["status", "reason", "regression", "drift"]})
+            assert attempt["usage"]["basis"] == ("subscription" if subscription else "synthetic")
+            row["cost_usd_micros"] = attempt["usage"]["cost_usd_micros"]
+            checks = [{k: c[k] for k in ["result", "assurance"]} for c in grade["checks"]]
+            shown = dict(end=evidence["end"], operations=len(evidence["calls" if subscription else "operations"]),
+                         build=grade["build"], completion_ppm=grade["completion_ppm"],
+                         checks=checks, cargo_manifests=None, cargo_manifests_reason="not_recorded",
+                         activity=activity(doc), activity_reason=None)
+            if subscription:
+                named = answers(evidence["calls"])["models"]
+                found = {drift(agent["model"], model["name"]) for model in named}
+                assert grade["outcome"]["drift"] == min(found, default="unknown"), found
+                shown["provider"] = dict(elapsed=elapsed_time([evidence]), gap_ms=evidence["gap_ms"],
+                                         waiting_ms=evidence["allowance_wait_ms"], limit=evidence["provider_limit"],
+                                         **answers(evidence["calls"]))
+            row["attempts"].append(shown)
+            row["raw"].append(evidence)
+        row["elapsed"] = elapsed_time(row["raw"])
+        if subscription:
+            row["tokens"] = tokens([call for evidence in row["raw"] for call in evidence["calls"]])
+            assert [e["retry_of"] is not None for e in row["raw"]] == [False, True][:len(launches)]
     return rows
 
 
@@ -98,7 +187,7 @@ def ppm(n, d):
 def checks(row):
     if not row["attempts"]:
         return None
-    return row["attempts"][0]["activity"]["checks"]["value"]
+    return row["attempts"][-1]["activity"]["checks"]["value"]
 
 
 def share(row):
@@ -143,7 +232,7 @@ def arm(name, rows, paired, reported):
                   includes_pause=any(r["elapsed"]["paused_ms"] for r in paired) if paired else None,
                   reported_share_ppm=ppm(n, d), share_reason=None if d else "no_paired_reports")
     # The pilot has unknown identity in every arm and no priced launches.
-    assert all(r["drift"] == "unknown" for r in rows)
+    assert all(r["drift"] in ("unknown", "mismatch") for r in rows)
     return dict(name=name, scheduled=len(rows), passed=good, failed=bad, invalid=counts["invalid"],
                 unrun=counts["unrun"], not_run_yet=counts["not_run_yet"], valid_rate_ppm=ppm(good, good+bad),
                 scheduled_rate_ppm=ppm(good, len(rows)), weighted_rate_ppm=None,
@@ -152,10 +241,10 @@ def arm(name, rows, paired, reported):
                 p50=percentile(50), p95=percentile(95), paired=timing, final_checks=final)
 
 
-def expected(plan, run, grades, mode):
+def expected(plan, run, grades, mode, agent):
     setup = get(run, run.execute("SELECT setup FROM run").fetchone()[0])
     sealed = mode != "open"
-    original = schedule(plan, run, grades, sealed, None)
+    original = schedule(plan, run, grades, sealed, None, agent)
     verdicts = all(r["status"] in ("pass", "fail") for r in original)
     regressions = {r["regression"] for r in original} if plan["fail_on_new_regression"] else set()
     code = 0 if sealed and verdicts and "unknown" not in regressions else 3
@@ -164,7 +253,7 @@ def expected(plan, run, grades, mode):
     key = None
     if mode == "regrade":
         (key,), = grades.execute("SELECT DISTINCT driver FROM grade WHERE original IS NOT NULL")
-    rows = schedule(plan, run, grades, sealed, key) if key else original
+    rows = schedule(plan, run, grades, sealed, key, agent) if key else original
     names = [plan["primary"]["baseline"], "bare" if mode == "secondary" else plan["primary"]["treatment"]]
     places = [r for r in rows if r["arm"] in names]
     by_arm = [[r for r in places if r["arm"] == name] for name in names]
@@ -173,9 +262,17 @@ def expected(plan, run, grades, mode):
     shared = pairs - {(r["task"], r["round"]) for r in places if share(r) is None}
     select = lambda arm, keys: [r for r in arm if (r["task"], r["round"]) in keys]
     arms = [arm(name, values, select(values, pairs), select(values, shared)) for name, values in zip(names, by_arm)]
-    return dict(format="private-report-1", reducer=plan["reducer"], run_id="run_"+setup["setup"]["stamp"]["namespace"],
+    if agent:
+        for shown, values in zip(arms, by_arm):
+            shown["provider"] = used(values)
+    for row in rows:
+        del row["raw"]
+    more = dict(agent=dict(harness_id=agent["harness"], harness_version=None, model=agent["model"],
+                           effort=agent["effort"], provider=agent["subscription"]["provider"],
+                           account=agent["subscription"]["account"])) if agent else {}
+    return dict(more, format="private-report-2" if agent else "private-report-1", reducer=plan["reducer"], run_id="run_"+setup["setup"]["stamp"]["namespace"],
                 plan_digest=setup["plan_digest"], sealed=sealed, secondary=mode == "secondary", regrade=key,
-                basis="synthetic", evaluation_exit_code=code, arms=arms, places=places, delta_ppm=None,
+                basis="subscription" if agent else "synthetic", evaluation_exit_code=code, arms=arms, places=places, delta_ppm=None,
                 lower_ppm=-1_000_000, upper_ppm=1_000_000, paired_tasks=len({t for t, _ in pairs}),
                 paired_rounds=len(pairs), reported_rounds=len(shared)), rows
 
@@ -191,10 +288,12 @@ def elapsed_property(elapsed):
     return value
 
 
-def check(folder, run, grades, plan):
+def check(folder, run, grades, plan, agent=None):
     report = json.loads((folder / "report.json").read_text())
-    validate.validate(report)
-    wanted, rows = expected(plan, run, grades, folder.name)
+    reader, other = (validate_subscription, validate) if agent else (validate, validate_subscription)
+    reader.validate(report)
+    assert not other.is_valid(report), "each format has its own reader"
+    wanted, rows = expected(plan, run, grades, folder.name, agent)
     for key, value in wanted.items():
         assert report[key] == value, (folder.name, key, report[key], value)
     assert report == wanted
@@ -223,18 +322,29 @@ def check(folder, run, grades, plan):
         assert metadata["verdict"] == verdict
         assert (case.find("error") is not None) == (row["status"] not in ("pass", "fail"))
         assert (case.find("failure") is not None) == (row["status"] == "fail")
-    for change in [dict(format="private-report-2"), dict(arms=[]), dict(reducer="unknown"), dict(basis="actual"),
+    for change in [dict(format="private-report-3"), dict(arms=[]), dict(reducer="unknown"), dict(basis="actual"),
                    dict(probe="hidden")]:
-        assert not validate.is_valid({**report, **change})
+        assert not reader.is_valid({**report, **change})
     wrong = deepcopy(report)
     del wrong["places"][0]["elapsed"]["paused_ms"]
-    assert not validate.is_valid(wrong)
+    assert not reader.is_valid(wrong)
+    if agent:
+        attempts = max((place["attempts"] for place in report["places"]), key=len)
+        for change in [lambda p: p.pop("tokens"), lambda p: p["attempts"][0].pop("provider"),
+                       lambda p: p["attempts"].extend(attempts * 2), lambda p: p["tokens"].update(cost=1),
+                       lambda p: p["tokens"]["input_tokens"].update(value=1, reason="partial")]:
+            wrong = deepcopy(report)
+            change(wrong["places"][0])
+            assert not reader.is_valid(wrong)
 
 
 with tempfile.TemporaryDirectory() as tmp:
-    subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "modernflowbench", "--lib",
-                    "trial::grading::cells::tests::report_"],
-                   env={**os.environ, "MFB_REPORT_EXAMPLES": tmp}, cwd=ROOT, check=True)
+    subscription = Path(tmp) / "subscription"
+    subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "modernflowbench", "--lib", "--",
+                    "trial::grading::cells::tests::report_", "workflow::run::tests::report::a_report_counts_",
+                    "workflow::run::tests::other::a_report_says_"],
+                   env={**os.environ, "MFB_REPORT_EXAMPLES": tmp, "MFB_SUBSCRIPTION_EXAMPLE": str(subscription)},
+                   cwd=ROOT, check=True)
     examples = Path(tmp) / "examples"
     for name, modes in {
         "full": ["open", "closed", "secondary", "regrade"], "partial": ["open", "closed"], "empty": ["open", "closed"],
@@ -248,5 +358,22 @@ with tempfile.TemporaryDirectory() as tmp:
         with sqlite3.connect(directory / "run.sqlite3") as run, sqlite3.connect(directory / "grades.sqlite3") as grades:
             for mode in modes:
                 check(directory / mode, run, grades, plan)
+    # Two runs through a subscription. The third place of the first one got a
+    # second attempt. Another model answered at the last place of the other.
+    for root, before, last in [(subscription, ["open"], ["closed", "secondary"]), (subscription / "other", [], ["open"])]:
+        plan = json.loads((root / "plan.json").read_bytes())
+        launch, = (root / "state").glob("stage_launch_*.json")
+        agent = json.loads(launch.read_bytes())["record"]["agent"]
+        closed, = (root / "state/runs").iterdir()
+        for directory, modes in [(root / "stopped", before), (closed, last)]:
+            if not modes:
+                continue
+            with (sqlite3.connect(directory / "run.sqlite3") as run,
+                  sqlite3.connect(directory / "grades.sqlite3") as grades):
+                for mode in modes:
+                    check(root / mode, run, grades, plan, agent)
+    places = json.loads((subscription / "other/open/report.json").read_text())["places"]
+    used = [p["drift"] for p in places if p["attempts"]]
+    assert used.count("mismatch") == 1 and used[-1] == "mismatch", used
 assert not validate.is_valid(json.loads((ROOT / "plan/m0/examples/report.json").read_text()))
-print("All fifteen reports agree with an independent calculation from the stored grades.")
+print("All nineteen reports agree with an independent calculation from the stored grades.")

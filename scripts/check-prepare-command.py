@@ -418,6 +418,11 @@ fn main() {
             subprocess.run(["cargo", "test", "--release", "--quiet", "--offline", "--locked", "-p", "modernflowbench", "--lib",
                             "--", "--ignored", "--exact", test],
                            cwd=ROOT, env={**os.environ, "BENCH_TEST_STATE": str(home), "BENCH_TEST_PLAN": name}, check=True, timeout=900)
+            shown = subprocess.run([bench, "report", "--run", name.replace("plan", "run")], env=env, cwd=tmp, capture_output=True, timeout=120)
+            assert shown.returncode == 0, shown
+            for text in [b"The original evaluation is incomplete (exit 3) because a verdict is missing.", b"  Trial ended cancelled.",
+                         b"Every request asks for the model example/Model-1.5, effort high. The agent is opencode, version unknown."]:
+                assert text in shown.stdout, shown.stdout
             assert name.startswith("plan_") and locked() == [f"stage_{name.replace('plan', 'launch')}.json", f"stage_{name}.json"], out
         else:
             print("No plan was locked, because the tested version of OpenCode is not installed.")

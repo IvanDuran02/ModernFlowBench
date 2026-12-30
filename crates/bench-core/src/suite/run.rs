@@ -13,7 +13,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Requests for inference in one trial, so that its record always fits.
 pub const MAX_OPERATIONS: usize = 10_000;
@@ -21,6 +21,7 @@ pub const MAX_OPERATIONS: usize = 10_000;
 mod output;
 mod provider;
 pub use output::OutputRoots;
+pub(super) use provider::spelled;
 pub use provider::{
     CallOutcome, MAX_BROKEN_REPLIES, MAX_RESENDS, Measure, Missing, ObservedControls, ProviderCall,
     ProviderLimit, ProviderReport,
@@ -911,6 +912,21 @@ impl Trial {
     #[must_use]
     pub fn provider(&self) -> Option<&ProviderReport> {
         self.provider.as_deref()
+    }
+
+    /// Names in the answers that cannot mean the model of the plan. There are
+    /// none if the plan or the answers do not name it, which proves nothing.
+    #[must_use]
+    pub fn other_models(&self, plan: &Locked) -> BTreeSet<&str> {
+        let asked = plan.subscription().and_then(|route| route.model.as_deref());
+        let calls = self.provider().zip(asked).into_iter();
+        calls
+            .flat_map(|(provider, asked)| {
+                let names = provider.work().filter_map(|call| call.model.value());
+                names.filter(move |name| !provider::may_be(asked, name))
+            })
+            .map(String::as_str)
+            .collect()
     }
     #[must_use]
     pub fn report(&self) -> &Report {

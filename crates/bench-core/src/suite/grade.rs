@@ -609,7 +609,10 @@ fn derive(
     };
     let evidence = objects.keep(&json!({"format":format,"attempt_digest":trial.attempt(),
         "recheck_digest":checked.digest(),"original_digest":original,"calls":calls}));
-    let outcome = decision.outcome();
+    let mut outcome = decision.outcome();
+    if !trial.other_models(plan).is_empty() {
+        outcome["drift"] = json!("mismatch");
+    }
     let explanation = decision.explanation;
     let mut checks = decision.checks;
     for check in &mut checks {

@@ -105,9 +105,8 @@ fn read(state: &Path, run: &str, selection: &Selection) -> Result<Report, Proble
         return Err(UNKNOWN);
     }
     let plan_id = format!("plan_{}", &*selection.namespace);
-    let plan = stages::plan(state, &plan_id).map_err(|error| match error {
+    let refuse = |error| match error {
         stages::Error::Busy => BUSY,
-        stages::Error::Unknown => UNKNOWN,
         stages::Error::SuiteStorage | stages::Error::SuiteVersion => (
             4,
             "internal",
@@ -118,6 +117,10 @@ fn read(state: &Path, run: &str, selection: &Selection) -> Result<Report, Proble
             "internal",
             "Cannot verify the plan. Check permissions and restore the complete store from backup.",
         ),
+    };
+    let plan = stages::plan(state, &plan_id).map_err(|error| match error {
+        stages::Error::Unknown => UNKNOWN,
+        other => refuse(other),
     })?;
     let dir = state.join("runs").join(run);
     if let Err(e) = dir.symlink_metadata()
@@ -125,17 +128,19 @@ fn read(state: &Path, run: &str, selection: &Selection) -> Result<Report, Proble
     {
         return Err(UNKNOWN);
     }
-    if plan.subscription().is_some() {
-        return Err((
-            2,
-            "unsupported",
-            "This version cannot yet report a subscription run.",
-        ));
-    }
+    let agent = match plan.subscription() {
+        Some(_) => Some(stages::launch(state, &plan_id).map_err(refuse)?.1.agent),
+        None => None,
+    };
     let grades = Grades::open_existing(&dir, &plan)
         .map_err(journal)?
         .ok_or(INCOMPLETE)?;
-    let report = Report::read(&grades, None, selection.treatment.as_deref()).map_err(journal)?;
+    let arm = selection.treatment.as_deref();
+    let report = match &agent {
+        Some(agent) => Report::read_subscription(&grades, agent, None, arm),
+        None => Report::read(&grades, None, arm),
+    };
+    let report = report.map_err(journal)?;
     if report.run_id() != run {
         return Err(DAMAGED);
     }

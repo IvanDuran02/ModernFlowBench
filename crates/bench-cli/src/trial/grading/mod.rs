@@ -256,6 +256,16 @@ impl<'p> Grades<'p> {
         })
     }
 
+    /// Names in the answers so far that cannot mean the model of the plan.
+    pub fn other_models(&self) -> Result<BTreeSet<String>> {
+        let mut names = BTreeSet::new();
+        for receipt in self.receipts()? {
+            let trial = self.trial(&receipt)?;
+            names.extend(trial.other_models(self.plan).into_iter().map(str::to_owned));
+        }
+        Ok(names)
+    }
+
     // A valid grade alone cannot justify selecting it after a conclusive
     // result. Check the entire indexed retry chain, newest first.
     fn history(&self, digest: &str) -> Result<(Trial, Grade, BTreeSet<String>)> {

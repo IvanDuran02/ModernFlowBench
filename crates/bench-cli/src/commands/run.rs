@@ -135,7 +135,7 @@ fn say(
     result["progress"] =
         json!({"places":places,"launched":progress.launched,"graded":progress.graded});
     let next = match (code, halt) {
-        (Some(_), _) => Some(("inspect_report", "report")),
+        (Some(_), _) | (_, Some(Halt::Model { .. })) => Some(("inspect_report", "report")),
         // Going on needs another plan or other files.
         (_, Some(Halt::Withdrawn | Halt::Storage)) => None,
         _ => Some(("resume", "resume")),
@@ -182,6 +182,10 @@ mod tests {
             halt,
         };
         let limit = Halt::Provider("The weekly limit\nis used up.".into());
+        let other = Halt::Model {
+            asked: "Model-5".into(),
+            named: ["Model-4".into()].into(),
+        };
         for (ran, code, next, line) in [
             (shown(Some(0), None), 0, json!(["inspect_report"]), "Every"),
             (shown(Some(1), None), 1, json!(["inspect_report"]), "Every"),
@@ -191,6 +195,12 @@ mod tests {
                 3,
                 json!(["resume"]),
                 "The weekly limit is used up.",
+            ),
+            (
+                shown(None, Some(other)),
+                3,
+                json!(["inspect_report"]),
+                "Asked for: Model-5. Named in the answers: Model-4.",
             ),
             (shown(None, Some(Halt::Withdrawn)), 3, json!([]), "Somebody"),
             (shown(None, Some(Halt::Storage)), 4, json!([]), "The files"),

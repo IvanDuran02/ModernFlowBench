@@ -1,4 +1,5 @@
 //! Offline commands for private, registered runs.
+pub mod prepare;
 use modernflowbench::{
     output,
     report::Report,

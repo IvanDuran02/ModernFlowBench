@@ -2,7 +2,7 @@
 
 [Controller](../crates/bench-cli/src/prepare/mod.rs) · [Record](../crates/bench-core/src/suite/prepared/mod.rs) · [Schema](../crates/bench-core/src/suite/prepared/schema.json) · [Example](../crates/bench-core/src/suite/prepared/example.json) · [Independent check](../scripts/check-prepared.py)
 
-The preparation library builds a Rust library, Rust program or [Python API with SQLite](#python-api-with-sqlite) twice in separate sandboxes. The examples use synthetic projects only. No model or harness participates. A Rust result can go [into a suite](#hand-the-result-to-a-suite). The command is still open.
+The preparation library builds a Rust library, Rust program or [Python API with SQLite](#python-api-with-sqlite) twice in separate sandboxes. The examples use synthetic projects only. No model or harness participates. The [`bench prepare` command](commands.md#prepare-a-discovered-project) does the steps below for projects without registry packages. A Rust result can go [into a suite](#hand-the-result-to-a-suite), but no command does that yet.
 
 ## Start with discovery
 

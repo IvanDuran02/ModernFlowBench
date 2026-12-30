@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Exercise the prepare command and its question against a synthetic project.
+
+The question needs an installed Bubblewrap, although nothing starts it before
+a yes. Without it only the refusals run. With --lab this also answers yes and
+builds twice in the sandbox. That needs a systemd user session as well."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+from jsonschema import Draft202012Validator as Validator
+
+if not __debug__:
+    raise SystemExit("Run without -O so assertions are checked.")
+
+ROOT = Path(__file__).resolve().parents[1]
+sources = ROOT / "crates/bench-cli"
+commands = sources / "src/commands"
+schema = json.loads((commands / "prepare-result.schema.json").read_text())
+Validator.check_schema(schema)
+validator = Validator(schema)
+example = json.loads((commands / "prepare-result.example.json").read_text())
+assert validator.is_valid(example), "schema and example disagree"
+for change in [dict(schema_version="1.0"), dict(next=["authorize"]), dict(files=["report.json"]), dict(open=["target"]),
+               dict(refs={"environment_id": example["refs"]["environment_id"]}), dict(exit_code=1), dict(path="/home")]:
+    assert not validator.is_valid({**example, **change}), change
+args = sys.argv[1:]
+lab = "--lab" in args
+args = [arg for arg in args if arg != "--lab"]
+if args:
+    bench = Path(args[0]).resolve()
+else:
+    subprocess.run(["cargo", "build", "--offline", "--locked", "--bin", "bench"], cwd=ROOT, check=True)
+    bench = (ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "debug/bench").resolve()
+QUESTION = b"Build this source with these tools? [y/N] "
+asks = os.access("/usr/bin/bwrap", os.X_OK)
+assert asks or not lab, "the lab needs Bubblewrap"
+
+
+def snapshot():
+    return {path.relative_to(home): path.read_bytes() for path in home.rglob("*") if path.is_file()}
+
+
+def answer(out, code, reason):
+    assert out.returncode == code, (out.returncode, out.stdout, out.stderr)
+    data = json.loads(out.stdout)
+    assert validator.is_valid(data), data
+    assert (data["exit_code"], data["reason"]) == (code, reason), data
+    for private in (bytes(home), bytes(project), b"api/app.py", b"/usr/bin"):
+        assert private not in out.stdout + out.stderr, "keep paths out of logs"
+    return data
+
+
+def call(*args, code=2, reason, **options):
+    """Without a person nothing may be asked, run or written."""
+    before = snapshot()
+    out = subprocess.run([bench, "--ci", "--format", "json", "prepare", *args], env=env, cwd=tmp,
+                         stdin=subprocess.DEVNULL, capture_output=True, timeout=60, **options)
+    data = answer(out, code, reason)
+    if code:
+        assert snapshot() == before, "a refused command wrote something"
+    return data
+
+
+def own_terminal():
+    # A background job may have been started with Ctrl+C ignored.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+def person(*args, keys, early=b"", during=lambda: None, flags=(), extra={}, when=QUESTION):
+    """Type in a real terminal, but only after this text is visible."""
+    master, slave = pty.openpty()
+    try:
+        # Wide enough for each line, wherever the temporary folder is.
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4000, 0, 0))
+        mode = termios.tcgetattr(slave)
+        os.write(master, early)
+        child = subprocess.Popen([bench, *flags, "prepare", *args], env={**env, **extra}, cwd=tmp, stdin=slave,
+                                 stdout=subprocess.PIPE, stderr=slave, start_new_session=True,
+                                 preexec_fn=own_terminal)
+        screen, typed, limit = b"", False, time.monotonic() + (90 if lab else 20)
+        while time.monotonic() < limit:
+            if select.select([master], [], [], 0.05)[0]:
+                screen += os.read(master, 65536)
+            elif child.poll() is not None:
+                break
+            if not typed and when in screen:
+                typed = True
+                time.sleep(0.2)
+                assert child.poll() is None, "it did not wait for an answer"
+                during()
+                os.write(master, keys)
+        assert child.poll() is not None, "still running"
+        assert termios.tcgetattr(slave) == mode, "the terminal is not as it was"
+        return child.returncode, screen.replace(b"\r\n", b"\n"), child.stdout.read(), QUESTION in screen
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
+    tmp = Path(folder)
+    home, project = tmp / "modernflowbench", tmp / "source"
+    env = {"XDG_STATE_HOME": folder, "PATH": "", "RUSTUP_HOME": str(tmp / "none")}
+    if lab:
+        env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
+    for part in ["api", "db", "shared"]:
+        shutil.copytree(sources / "tests/http" / part, project / part)
+
+    def discover(project=project):
+        out = subprocess.run([bench, "discover", "--repo", project, "--working-tree"], env=env,
+                             capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out
+        last = out.stdout.splitlines()[-1]
+        assert last.startswith("Next        bench prepare --inventory inventory_"), out.stdout
+        assert str(project) not in out.stdout + out.stderr, "keep the project path private"
+        return last.split()[-1]
+
+    inventory = discover()
+    use = ["--inventory", inventory]
+    record = home / f"stage_{inventory}.json"
+    assert record.is_file(), "discovery keeps the project's path for the next command"
+    binding = json.loads(record.read_text())["record"]
+    assert bytes(binding["root"]) == bytes(project), "prepare finds the project by its ID"
+
+    for wrong in [[], ["--inventory"], ["--inventory", "inventory_1"], use * 2, [*use, "--memory-mib", "63"],
+                  [*use, "--memory-mib", "99999999999999"], [*use, "--timeout-seconds", "0"], [*use, "--yes", "y"],
+                  [*use, "--entry", ""], [*use, "--entry", "--target"]]:
+        assert call(*wrong, reason="usage")["refs"] == {}, "use of an invalid argument"
+    call(*use, "--packages", "/tmp", reason="unsupported")
+    assert call("--inventory", "inventory_" + "0" * 32, reason="invalid_artifact")["refs"] == {}, "no reference"
+    if asks:
+        data = call(*use, reason="approval_required")
+        assert data["refs"] == {"inventory_id": inventory} and data["next"] == ["authorize"], data
+    else:
+        data = call(*use, reason="missing_dependency")
+        assert "Bubblewrap" in data["message"], data
+        code, screen, _, asked = person(*use, keys=b"y\n")
+        assert not asked and code == 2 and b"found   /usr/bin/bwrap\n" in screen, screen
+    wrong = [*use, "--entry", "db/seed.sql"]
+    assert call(*wrong, reason="config")["open"] == ["project_root"], "list the open choice"
+    code, screen, _, asked = person(*wrong, keys=b"y\n")
+    assert not asked and code == 2 and b"Add --entry PATH" in screen and b"found   api/app.py" in screen, screen
+    assert b"in a terminal" not in screen, "this is one"
+    # Whoever cannot answer gets no question and no private details either.
+    alone = [(["--ci"], {}), (["--format", "json"], {}), ([], {"CI": "true"})]
+    for flags, extra in alone:
+        code, screen, _, asked = person(*wrong, keys=b"y\n", flags=flags, extra=extra)
+        assert not asked and code == 2 and b"api/app.py" not in screen, (flags, extra, screen)
+
+    # Every refusal names something that the person can do.
+    copy = tmp / "copy"
+    shutil.copytree(project, copy)
+    (copy / "db/migrations").mkdir()
+    (copy / "db/migrations/1.sql").write_text("CREATE TABLE notes (id INTEGER);")
+    both = ["--inventory", discover(copy)]
+    code, screen, _, asked = person(*both, keys=b"y\n")
+    assert not asked and code == 2 and b"Keep only one of these" in screen, screen
+    copy.rename(tmp / "moved")
+    data = call(*both, reason="config")
+    assert "new folder" in data["message"], data
+
+    # A library that cannot be built is never left out without a word.
+    rust = tmp / "rust"
+    (rust / "src").mkdir(parents=True)
+    (rust / "Cargo.toml").write_text('[package]\nname = "unit"\nedition = "2024"\n[lib]\ncrate-type = ["cdylib"]\n')
+    (rust / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "unit"\nversion = "0.0.0"\n')
+    (rust / "src/lib.rs").write_text("")
+    for program in [True, False]:
+        if program:
+            (rust / "src/main.rs").write_text("fn main() {}\n")
+        else:
+            (rust / "src/main.rs").unlink()
+        other = ["--inventory", discover(rust)]
+        assert "rust_target" in call(*other, reason="config")["open"], "ask for the target"
+        before = snapshot()
+        code, screen, _, asked = person(*other, keys=b"y\n")
+        assert not asked and code == 2 and snapshot() == before, screen
+        assert b"--target lib:" not in screen, "advise only what can work"
+        assert (b"Add one of these with --target\n    found   bin:unit\n" in screen) == program, screen
+        assert (b"declare a [[bin]] program\n    found   Cargo.toml\n" in screen) != program, screen
+
+    if asks:
+        before = snapshot()
+        for keys in [b"n\n", b"\n", b"Y es\n", b"\x04"]:
+            code, screen, out, asked = person(*use, keys=keys)
+            assert asked and code == 2 and not out, (code, screen)
+            assert b"approval_required: Nothing was built or stored." in screen, screen
+        code, screen, _, asked = person(*use, keys=b"n\n", early=b"y\nyes\n")
+        assert asked and code == 2, "keys from before the question are no answer"
+        for part in [f"Project    {project} from the working tree", "Runs       /usr/bin/python3 -I -S -B -c",
+                     "           in /work/api, twice, for app.pyc", "No network, no access to your home folder"]:
+            assert part.encode() in screen, screen
+        for when in [b"No network", QUESTION]:
+            code, screen, _, asked = person(*use, keys=b"\x03", when=when)
+            assert asked == (when == QUESTION) and code == -signal.SIGINT, ("Ctrl+C is no", screen)
+        for flags, extra in alone:
+            code, screen, _, asked = person(*use, keys=b"y\n", flags=flags, extra=extra)
+            assert not asked and code == 2, (flags, extra, screen)
+        assert snapshot() == before, "nothing is stored without a yes"
+
+        source = project / "shared/rates.py"
+        original = source.read_bytes()
+        change = lambda: source.write_bytes(original + b"\n# later\n")
+        code, screen, _, asked = person(*use, keys=b"y\n", during=change)
+        assert asked and code == 2 and b"The project changed after discovery" in screen, screen
+        assert snapshot() == before, "a yes to something else is no yes"
+        source.write_bytes(original)
+
+    if lab:
+        code, screen, out, asked = person(*use, keys=b"y\n")
+        assert asked and code == 0, screen
+        lines = out.splitlines()
+        assert lines[0] == b"Both offline builds gave the same result." and b"cannot freeze" in lines[2], out
+        first = call(*use, code=0, reason="ok")
+        second = call(*use, code=0, reason="ok")
+        assert first["next"] == [] and "Python API" in first["message"], "an API has no next step yet"
+        assert first["refs"]["environment_id"] != second["refs"]["environment_id"], "each build is a new environment"
+        record = json.loads((home / f"stage_{first['refs']['environment_id']}.json").read_text())["record"]
+        environment = json.loads((sources / "src/stages/environment.schema.json").read_text())["properties"]["record"]
+        environment["$defs"] = {"sha256": {"pattern": "^[0-9a-f]{64}$"}}
+        Validator(environment).validate(record)
+        assert record["inventory_id"] == inventory and record["service"]["format"] == "http-sqlite-1", record
+        assert len(list(home.glob("grant_*.json"))) == 1, "asked once"
+        assert not list((home / "work/copies").iterdir()), "no build copy stays"
+        call(*use, "--timeout-seconds", "31", reason="approval_required")
+        seed = project / "db/seed.sql"
+        seed.write_text("not sql")
+        broken = ["--inventory", discover()]
+        code, screen, _, asked = person(*broken, keys=b"y\n")
+        assert asked and code == 2 and b"The service did not start in the sandbox" in screen, screen
+
+        # A Rust library with the installed toolchain.
+        toolchain = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+        (rust / "Cargo.toml").write_text('[package]\nname = "unit"\nedition = "2024"\n')
+        for threads, reason in [(1, "ok"), (200, "config")]:
+            (rust / "build.rs").write_text(f"""fn main() {{
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(500));
+    let all: Vec<_> = (0..{threads}).map(|_| std::thread::spawn(wait)).collect();
+    all.into_iter().for_each(|one| one.join().unwrap());
+}}""")
+            other = ["--inventory", discover(rust), "--toolchain", toolchain]
+            code, screen, out, asked = person(*other, keys=b"y\n")
+            assert asked and b"Also uses  build.rs" in screen and code == (0 if reason == "ok" else 2), screen
+            data = call(*other, code=code, reason=reason)
+            if code:
+                assert "processes and threads" in data["message"], data
+                continue
+            assert data["next"] == ["build_suite"], data
+            record = json.loads((home / f"stage_{data['refs']['environment_id']}.json").read_text())["record"]
+            assert bytes(record["toolchain"]) == toolchain.encode(), record
+        print("Two offline builds each of an API and a Rust library, one question for each source.")
+print("The prepare command asks once, stores nothing without a yes and keeps paths private.")
+if not asks:
+    print("Only the refusals ran, because Bubblewrap is not installed.")

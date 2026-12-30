@@ -3,7 +3,7 @@
 
 Only what is listed here is allowed. A pull request can change a workflow and this
 file too, so this makes a change visible and is no barrier. The barrier is that
-GitHub holds no key and no runner of ours."""
+GitHub holds no key and that none of our own computers is a runner."""
 
 import re
 from pathlib import Path
@@ -14,6 +14,8 @@ FOLDER = Path(__file__).resolve().parents[1] / ".github/workflows"
 EVENTS = {"push", "pull_request", "schedule", "workflow_dispatch", "workflow_call"}
 READ = {"contents": "read", "actions": "read"}
 LOCAL = "./.github/workflows/"
+# The only job on rented machines, and the only label it may use.
+RENTED = {("ci.yml", "shards"): "namespace-profile-modernflowbench"}
 
 
 def problems(sources):
@@ -41,8 +43,10 @@ def problems(sources):
         if flow.get("permissions") != {"contents": "read"}:
             found.append(f"{name}: permissions of the whole workflow")
         for title, job in flow["jobs"].items():
-            if "uses" not in job and not re.fullmatch(r"ubuntu-\d\d\.\d\d", str(job.get("runs-on"))):
-                found.append(f"{name}: {title} runs on {job.get('runs-on')}")
+            runner, rented = job.get("runs-on"), RENTED.get((name, title))
+            allowed = re.fullmatch(r"ubuntu-\d\d\.\d\d", str(runner)) or rented and runner == rented
+            if "uses" not in job and not allowed:
+                found.append(f"{name}: {title} runs on {runner}")
             if "environment" in job:
                 found.append(f"{name}: {title} uses an environment")
             rights = job.get("permissions", {})
@@ -55,6 +59,14 @@ def check():
     sources = {path.name: path.read_text() for path in sorted(FOLDER.iterdir())}
     assert problems(sources) == [], problems(sources)
     hosted = "    runs-on: ubuntu-24.04\n"
+    rented = "    runs-on: namespace-profile-modernflowbench\n"
+    # The shares may use either line, so that going back to GitHub changes nothing else.
+    # The examples start from the rented one, whichever the workflow has now.
+    assert sources["ci.yml"].count(rented) <= 1, "More than one job on rented machines"
+    head, shares = sources["ci.yml"].replace(rented, hosted).split("\n  shards:\n")
+    assert problems(sources | {"ci.yml": f"{head}\n  shards:\n{shares}"}) == []
+    sources["ci.yml"] = f"{head}\n  shards:\n{shares.replace(hosted, rented, 1)}"
+    assert problems(sources) == []
     # One change each, and a part of the only answer.
     for name, old, new, answer in [
         ("ci.yml", "  pull_request:\n", "  pull_request_target:\n", "event pull_request_target"),
@@ -72,6 +84,20 @@ def check():
         ("setup.yml", hosted, "    runs-on: [self-hosted, linux]\n", "runs on ['self-hosted', 'linux']"),
         ("setup.yml", hosted, "    runs-on: {group: ours}\n", "runs on {'group': 'ours'}"),
         ("setup.yml", hosted, "    runs-on: ${{ vars.RUNNER }}\n", "runs on ${{ vars.RUNNER }}"),
+        ("setup.yml", hosted, "", "setup runs on None"),
+        # The rented machines are for one job, with one label.
+        ("setup.yml", hosted, rented, "setup runs on namespace-profile-modernflowbench"),
+        ("ci.yml", hosted, rented, "selection runs on namespace-profile-modernflowbench"),
+        ("setup.yml", "  setup:\n    name: Rust, frozen contracts and offline demo\n" + hosted,
+         "  shards:\n" + rented, "shards runs on namespace-profile-modernflowbench"),
+        ("ci.yml", rented, "    runs-on: namespace-profile-modernflowbench-2\n",
+         "shards runs on namespace-profile-modernflowbench-2"),
+        ("ci.yml", rented, "    runs-on: namespace-profile-modernflowbench;container.privileged=true\n",
+         "shards runs on namespace-profile-modernflowbench;container.privileged=true"),
+        ("ci.yml", rented, "    runs-on: nscloud-ubuntu-24.04-amd64-32x64\n", "shards runs on nscloud"),
+        ("ci.yml", rented, "    runs-on: [namespace-profile-modernflowbench, self-hosted]\n",
+         "shards runs on ['namespace-profile-modernflowbench', 'self-hosted']"),
+        ("ci.yml", rented, "    runs-on: self-hosted\n", "shards runs on self-hosted"),
         ("setup.yml", hosted, hosted + "    environment: live\n", "uses an environment"),
         # Reached only through ci.yml.
         ("setup.yml", hosted, hosted + "    permissions:\n      contents: write\n", "setup can write"),
@@ -84,7 +110,7 @@ def check():
         assert old in sources[name], f"Update the example for {name}: {answer}"
         found = problems(sources | {name: sources[name].replace(old, new, 1)})
         assert len(found) == 1 and answer in found[0], f"{answer}: {found}"
-    print(f"No pull request can reach a secret, write access or a runner of ours in {len(sources)} workflows.")
+    print(f"No pull request can reach a secret, write access or a computer of ours in {len(sources)} workflows.")
 
 
 if __name__ == "__main__":

@@ -42,7 +42,8 @@ jobs:
     needs: selection
     if: needs.selection.outputs.shards != '[]'
     name: Known mistakes, share ${{ matrix.shard }}
-    runs-on: ubuntu-24.04
+    # This label rents from Namespace. ubuntu-24.04 goes back to GitHub's machines.
+    runs-on: namespace-profile-modernflowbench
     timeout-minutes: 40
     strategy:
       fail-fast: false

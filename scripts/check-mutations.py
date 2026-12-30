@@ -6056,6 +6056,10 @@ CASES += [
     ('cli', 'commands/suite/check.rs', 'if freezing { validation } else { cases }',
      'if freezing { cases } else { validation }',
      'check-suite-command.py'),
+    ("repo", "scripts/check-workflows.py", "RENTED.get((name, title))", "next(iter(RENTED.values()))",
+     "check-workflows.py"),
+    ("repo", "scripts/check-workflows.py", "or rented and runner == rented", "or runner == rented",
+     "check-workflows.py"),
 ]
 
 

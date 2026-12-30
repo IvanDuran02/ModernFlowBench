@@ -131,6 +131,18 @@ impl Relay {
         relay.send(&wire::task(3, SESSION, Some("gpt-5"), "prompt").unwrap());
         relay
     }
+    /// The relay gives its program one second to end. Here a busy computer must
+    /// not decide what comes first.
+    fn patient(program: &str) -> Self {
+        let relay = include_str!("../harness/relay.py");
+        let from = "ended.wait(1)";
+        // A known mistake can lack it.
+        if relay.contains(from) {
+            Self::changed(program, from, "ended.wait(60)")
+        } else {
+            Self::start(program)
+        }
+    }
     fn send(&mut self, line: &[u8]) {
         self.lines.get_mut().write_all(line).unwrap();
     }
@@ -184,7 +196,11 @@ impl Relay {
 #[test]
 fn installed_relay_ends_like_its_program() {
     let check = |state: &str, end: &str| {
-        let mut relay = Relay::start(&ending(state, end, 60.));
+        let program = ending(state, end, 60.);
+        let mut relay = match end {
+            "stay" => Relay::start(&program),
+            _ => Relay::patient(&program),
+        };
         let calls = match state {
             "none" | "header" | "body" => 0,
             "second" => 2,
@@ -272,11 +288,11 @@ fn installed_relay_does_not_outlive_its_coordinator() {
 
 #[test]
 fn installed_relay_refuses_requests_that_it_does_not_know() {
-    // The program ends with status 3 soon after its request. The connection is
-    // still open, so the relay does not wait for that.
+    // The connection stays open, so the relay does not wait for the end of the
+    // program.
     let program = |request: &str| {
         let send = "peer = send(head + body)";
-        let program = ending("open", "exit", 0.7);
+        let program = ending("open", "exit", 60.);
         assert!(program.contains(send));
         program.replace(send, &format!("peer = send({request})"))
     };
@@ -289,13 +305,14 @@ fn installed_relay_refuses_requests_that_it_does_not_know() {
         "head.replace(b'Host', b'Transfer-Encoding') + body",
         "head + b'\\xff' * len(body)",
     ] {
-        let mut relay = Relay::start(&program(request));
+        let mut relay = Relay::patient(&program(request));
         assert_eq!(
             relay.message(),
             Some(wire::Message::BrokenExchange),
             "{request}"
         );
         // If the program ends before the coordinator stops it, that is its own.
+        relay.mark("go");
         relay.ends(3);
     }
 }
@@ -304,12 +321,10 @@ fn installed_relay_refuses_requests_that_it_does_not_know() {
 fn installed_relay_sends_nothing_after_the_answer() {
     // The answer fills the socket. While the relay still writes it, a process
     // that the program has left behind sends a request.
-    let program = ending("none", "done", 0.).replace(
+    let program = ending("none", "done", 60.).replace(
         "os.write(1, b\"done\")",
-        r#"parent = os.getpid()
-if os.fork() == 0:
-    while os.getppid() == parent:
-        time.sleep(0.01)
+        r#"if os.fork() == 0:
+    wait("go")
     peer = send(head + body)
     open("sent", "w").close()
     peer.recv(1)
@@ -317,6 +332,9 @@ if os.fork() == 0:
 print("x" * 500_000, end="", flush=True)"#,
     );
     let mut relay = Relay::start(&program);
+    // Before the answer that request would be fine. This keeps what it reads.
+    assert!(!relay.lines.fill_buf().unwrap().is_empty());
+    relay.mark("go");
     relay.wait_for("sent");
     sleep(Duration::from_millis(200));
     let answer = wire::Message::Answer("x".repeat(500_000));

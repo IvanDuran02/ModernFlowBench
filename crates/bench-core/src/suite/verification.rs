@@ -145,15 +145,15 @@ impl Verification {
     }
 
     pub(super) fn bind(&self, markers: &BTreeSet<String>, cases: &[Case]) -> Result<()> {
+        for case in cases {
+            case.check_project_tests(self.regression.is_some())?;
+        }
         // Include the same literal marker as an oracle, so all existing
         // project, prompt, overlay, capture and answer checks cover the probe.
         if let Probe::RustSource(text) = &self.probe
             && leak(markers, [("probe", text.as_bytes())].into_iter()).is_none()
         {
             return Err(Refusal::Config("probe marker"));
-        }
-        for case in cases {
-            case.check_project_tests(self.regression.is_some())?;
         }
         Ok(())
     }

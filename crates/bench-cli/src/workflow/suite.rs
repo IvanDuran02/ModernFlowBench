@@ -1,19 +1,23 @@
 //! From a saved environment and a file of cases to candidates. Nothing of the
-//! project runs here, so nothing is asked.
+//! project runs here, so nothing is asked. [`check`] tries them.
+pub mod answer;
+pub mod check;
 use crate::{
-    preflight,
+    preflight::{self, Snapshot},
     prepare::{self, Error},
     stages,
     verifier::project,
 };
+use check::Rejected;
 use modernflowbench_core::suite::{
     MAX_JSON, Refusal, Tree,
     authored::{Authored, Fault, candidate},
-    prepared::Record,
+    prepared::{Preparation, Record},
     verification::{Probe, Verification},
 };
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::Read,
     os::fd::AsRawFd,
@@ -39,6 +43,31 @@ pub enum Stop {
     /// The preparation does not fit, and what to do about it. Not private.
     Environment(&'static str),
     Faults(Vec<Fault>),
+    /// A case of the file that the others need was left out.
+    Together,
+    /// The verifier cannot use these settings, and why. Not private.
+    Unsupported(&'static str),
+    Unattended,
+    Declined,
+    Changed,
+    Busy,
+    /// The folder for build copies is unusable. It never holds results.
+    Work,
+    Unmeasured,
+    Room,
+    /// A tool is missing or not the prepared one.
+    Tool(Option<String>),
+    /// The unchanged project did not build twice.
+    Unhealthy,
+    /// No usable answer from the verifier, for these cases if it is known.
+    Lost(Vec<Rejected>),
+    NoneEligible(Vec<Rejected>),
+    /// The answers of the project need too much space.
+    Large,
+    /// Other validations than these, which belong together.
+    Part(BTreeSet<String>),
+    /// Something is no longer what was tried.
+    Stale,
 }
 
 impl From<stages::Error> for Stop {
@@ -61,32 +90,57 @@ fn stop(faults: Vec<Fault>) -> Stop {
     }
 }
 
-/// Check the file against the prepared project and save it.
-pub fn build(state: &Path, selection: &Selection) -> Result<Vec<Candidate>, Stop> {
-    let environment = stages::environment(state, &selection.environment)?;
+/// A prepared project that this version can grade.
+struct Source {
+    record: Record,
+    toolchain: Option<PathBuf>,
+    inventory: preflight::Inventory,
+}
+
+fn open(state: &Path, environment: &str) -> Result<Source, Stop> {
+    let environment = stages::environment(state, environment)?;
     let source = stages::inventory(state, &environment.inventory_id)?;
-    let record = &environment.prepared;
+    let record = environment.prepared;
     if record.recipe.services_digest.is_some() || record.recipe.packages_digest.is_some() {
         return Err(Stop::Ungradable);
     }
-    let bytes = read(&selection.cases, &source.root)?;
+    Ok(Source {
+        record,
+        toolchain: environment.toolchain,
+        inventory: preflight::Inventory {
+            root: source.root,
+            id: environment.inventory_id,
+            manifest_digest: source.manifest_digest.to_string(),
+        },
+    })
+}
+
+/// Read the project again and compare the cases with it.
+fn examine(
+    source: &Source,
+    authored: &Authored,
+    pin: &Verification,
+) -> Result<(Snapshot, Preparation), Stop> {
+    let project = source.inventory.recapture();
+    let project = project.map_err(|problem| Stop::Source(problem.0))?;
+    let parts = prepare::preparation(source.record.clone(), None, Tree::default(), &project);
+    let parts = parts.map_err(|_| Stop::Ungradable)?;
+    let found = authored.examine(project.tree.clone(), parts.clone(), pin);
+    found.map_err(stop)?;
+    Ok((project, parts))
+}
+
+/// Check the file against the prepared project and save it.
+pub fn build(state: &Path, selection: &Selection) -> Result<Vec<Candidate>, Stop> {
+    let source = open(state, &selection.environment)?;
+    let bytes = read(&selection.cases, &source.inventory.root)?;
     let authored = Authored::read(&bytes).map_err(Stop::Faults)?;
-    let pin = pin(&authored, record).map_err(|why| {
+    let pin = pin(&authored, &source.record).map_err(|why| {
         let mut faults = vec![Fault::file(why)];
         faults.extend_from_slice(authored.faults());
         stop(faults)
     })?;
-    let inventory = preflight::Inventory {
-        root: source.root,
-        id: environment.inventory_id.clone(),
-        manifest_digest: source.manifest_digest.to_string(),
-    };
-    let project = inventory
-        .recapture()
-        .map_err(|problem| Stop::Source(problem.0))?;
-    let parts = prepare::preparation(record.clone(), None, Tree::default(), &project);
-    let parts = parts.map_err(|_| Stop::Ungradable)?;
-    authored.examine(project.tree, parts, &pin).map_err(stop)?;
+    examine(&source, &authored, &pin)?;
     let save = || stages::save_cases(state, &selection.environment, &authored);
     let set = stages::patient(save)?;
     let saved = |(position, task): (usize, &str)| Candidate {

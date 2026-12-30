@@ -226,7 +226,9 @@ fn a_program_that_nobody_checked_after_its_stop_was_not_observed() {
     let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
     let runner = start_installed(&fake, &plan, agent, quota(&plan));
     let (mut runner, _dir, broker, _) = signed_in(runner);
-    let change = move || tests::installed::executable(&path, b"another");
+    // The run has its own copy of the program.
+    let copy = PathBuf::from(&runner.extra.arguments()[1][1]);
+    let change = move || tests::prepared::rewrite(&copy, b"another");
     *fake.0.stopping.lock().unwrap() = Some(Box::new(change));
     let trial = next(&mut runner, &broker, |_| reply()).unwrap();
     assert_eq!(trial.report().detail.as_deref(), Some(harness::CHANGED));

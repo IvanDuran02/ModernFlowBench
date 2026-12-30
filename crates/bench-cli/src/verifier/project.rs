@@ -65,6 +65,31 @@ pub fn review(
     .map_err(Error::Invalid)
 }
 
+/// What one build and its questions need, with the copy of the source.
+#[must_use]
+pub fn claim(pin: &Verification, tree: &Tree) -> Limits {
+    let limits = &pin.limits;
+    Limits {
+        cpu_millis: limits.cpu_percent * 10,
+        ram_bytes: limits.memory_bytes,
+        processes: limits.tasks,
+        scratch_bytes: limits.scratch_bytes,
+        files: tree.files().len() as u64 + 1,
+    }
+}
+
+/// The longest that one build with this many questions can take, in seconds.
+#[must_use]
+pub fn longest(pin: &Verification, questions: usize) -> u64 {
+    // The observer shares the CPU quota. After a busy question times out
+    // it can be throttled while killing and reaping the sandbox. Allow five
+    // seconds per cleanup without extending any individual question.
+    // systemd starts its clock before the observer. Reserve five seconds
+    // for startup and five for cleanup, even for a regression with no
+    // external questions. The observer still uses the pinned deadlines.
+    pin.limits.timeout_seconds + questions as u64 * (pin.question_timeout_seconds + 5) + 10
+}
+
 /// A single read-only source copy is live at any one time. Reserve capacity
 /// for that copy outside the service, as for preparation.
 pub struct Project<'a> {
@@ -75,6 +100,7 @@ pub struct Project<'a> {
     pin: Verification,
     identity: String,
     capacity: Capacity,
+    pub(crate) strict: bool,
 }
 
 impl<'a> Project<'a> {
@@ -110,27 +136,28 @@ impl<'a> Project<'a> {
             pin,
             identity,
             capacity,
+            strict: false,
         };
         qualify(project.pin.regression.as_ref(), |target| {
             let job = json!({"recipe":project.recipe,"qualify":target});
             project.run(base, |path| {
-                service(&project.tools, path, &project.pin, job)
+                service(&project.tools, path, &project.pin, true, job)
             })
         })?;
         Ok(project)
     }
 
+    /// For edits that show what the checks can do. A limit on time, memory or
+    /// processes that stops one of them says nothing about it, so the whole
+    /// observation is lost. In a grade it is a missing answer.
+    #[must_use]
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
+    }
+
     fn run(&self, tree: &Tree, launch: impl FnOnce(&Path) -> Option<Response>) -> Option<Response> {
-        let limits = &self.pin.limits;
-        self.capacity
-            .admit(Limits {
-                cpu_millis: limits.cpu_percent * 10,
-                ram_bytes: limits.memory_bytes,
-                processes: limits.tasks,
-                scratch_bytes: limits.scratch_bytes,
-                files: tree.files().len() as u64 + 1,
-            })
-            .ok()?;
+        self.capacity.admit(claim(&self.pin, tree)).ok()?;
         self.tools.check().ok()?;
         let files = self
             .store
@@ -250,7 +277,11 @@ impl Driver for Project<'_> {
             &self.pin,
             tree,
             queries,
-            |source, job| self.run(source, |path| service(&self.tools, path, &self.pin, job)),
+            |source, job| {
+                self.run(source, |path| {
+                    service(&self.tools, path, &self.pin, self.strict, job)
+                })
+            },
         )
         .unwrap_or(Observation::Lost)
     }
@@ -283,14 +314,7 @@ fn command(
     );
     let mut run = Command::new(linux::TIMEOUT);
     let mut service_limits = pin.limits.clone();
-    // The observer shares the CPU quota. After a busy question times out
-    // it can be throttled while killing and reaping the sandbox. Allow five
-    // seconds per cleanup without extending any individual question.
-    service_limits.timeout_seconds += questions as u64 * (pin.question_timeout_seconds + 5);
-    // systemd starts its clock before the observer. Reserve five seconds
-    // for startup and five for cleanup, even for a regression with no
-    // external questions. The observer still uses the pinned deadlines.
-    service_limits.timeout_seconds += 10;
+    service_limits.timeout_seconds = longest(pin, questions);
     linux::service(
         &mut run,
         tools,
@@ -303,7 +327,13 @@ fn command(
     run
 }
 
-fn service(tools: &Tools, source: &Path, pin: &Verification, mut job: Value) -> Option<Response> {
+fn service(
+    tools: &Tools,
+    source: &Path,
+    pin: &Verification,
+    strict: bool,
+    mut job: Value,
+) -> Option<Response> {
     let mut random = [0; 16];
     File::open("/dev/urandom")
         .ok()?
@@ -312,6 +342,7 @@ fn service(tools: &Tools, source: &Path, pin: &Verification, mut job: Value) -> 
     let questions = job["inputs"].as_array().map_or(0, Vec::len);
     job["stage_seconds"] = json!(pin.limits.timeout_seconds);
     job["question_seconds"] = json!(pin.question_timeout_seconds);
+    job["strict"] = json!(strict);
     let mut child = command(tools, source, pin, questions, u128::from_be_bytes(random))
         .env("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")?)
         .spawn()

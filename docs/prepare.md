@@ -2,7 +2,7 @@
 
 [Controller](../crates/bench-cli/src/prepare/mod.rs) · [Record](../crates/bench-core/src/suite/prepared/mod.rs) · [Schema](../crates/bench-core/src/suite/prepared/schema.json) · [Example](../crates/bench-core/src/suite/prepared/example.json) · [Independent check](../scripts/check-prepared.py)
 
-The preparation library builds a Rust library, Rust program or [Python API with SQLite](#python-api-with-sqlite) twice in separate sandboxes. The examples use synthetic projects only. No model or harness participates. The [`bench prepare` command](commands.md#prepare-a-discovered-project) does the steps below for projects without registry packages. [`bench suite build`](commands.md#save-cases-for-a-prepared-project) then checks and saves cases for a Rust result. It can also go [into a suite](#hand-the-result-to-a-suite), but no command does that yet.
+The preparation library builds a Rust library, Rust program or [Python API with SQLite](#python-api-with-sqlite) twice in separate sandboxes. The examples use synthetic projects only. No model or harness participates. The [`bench prepare` command](commands.md#prepare-a-discovered-project) does the steps below for projects without registry packages. [`bench suite build`](commands.md#save-cases-for-a-prepared-project) then checks and saves cases for a Rust result, and [`bench suite validate`](commands.md#try-the-cases) and [`freeze`](commands.md#freeze-the-suite) hand it [to a suite](#hand-the-result-to-a-suite).
 
 ## Start with discovery
 
@@ -101,7 +101,7 @@ For Python the isolated system interpreter reports the locations of its SQLite e
 
 The [launcher](../crates/bench-cli/src/prepare/linux.rs) also uses pinned system tools, the loader and selected runtime libraries. See `tools` for the exact list. All other files under `/usr` remain visible and unpinned, including additional programs, Python modules and shared libraries. The kernel and service manager are trusted.
 
-Preparation streams at most 2 GiB of tools through SHA-256. `Installation::verify` checks the full list again from a supplied installation. A different host directory works if the same sandbox paths have the same contents and executable status. Within a session `Tools::check` checks device, inode, length and change time before and after each build. A missing or changed file stops preparation. The trusted installation must remain stable during use. The trial runner [repeats these checks](trials.md#tools-of-a-prepared-project) around every launch.
+Preparation streams at most 2 GiB of tools through SHA-256. `Installation::verify` checks the full list again from a supplied installation. A different host directory works if the same sandbox paths have the same contents and executable status. Within a session `Tools::check` checks device, inode, length and change time before and after each build. A missing or changed file stops preparation. The trusted installation must remain stable during use. The trial runner [repeats these checks](trials.md#tools-of-a-prepared-project) around every launch. It gives agents a [copy](trials.md#copies-of-tools) that does not show the login name. The build sandbox uses the installation itself. A build can read that path, the name of the computer and the name of the disk, but it has no network to send them.
 
 ## What the lab measured
 

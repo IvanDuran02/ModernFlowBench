@@ -2,6 +2,7 @@
 mod cases;
 mod environment;
 mod frozen;
+mod validation;
 use crate::{broker, broker::storage, suite};
 pub use cases::{Cases, cases, save_cases};
 pub use environment::{Environment, environment, save_environment};
@@ -27,6 +28,7 @@ use std::{
     path::{Component, Path, PathBuf},
     time::Duration,
 };
+pub use validation::{Tried, save_validation, validation};
 
 /// The most that is ever read. A newer format may need more than the limit of
 /// this version, and still has to be told apart from a damaged record.

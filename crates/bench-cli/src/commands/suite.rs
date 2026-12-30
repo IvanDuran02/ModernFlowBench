@@ -1,4 +1,5 @@
 //! `bench suite build`: read the arguments, list what is wrong, print the IDs.
+pub mod check;
 use super::Problem;
 use modernflowbench::{
     output, permission, stages,
@@ -13,8 +14,10 @@ use std::path::PathBuf;
 
 pub struct Request {
     selection: Selection,
-    /// The author reads the answer in a terminal of their own.
+    /// The author reads the list of faults in a terminal of their own.
     attended: bool,
+    /// The author reads the IDs there as well.
+    private: bool,
     json: bool,
 }
 
@@ -45,6 +48,7 @@ pub fn parse(args: &[String], ci: bool, json: bool) -> Result<Request, &'static 
             cases: PathBuf::from(cases.ok_or("usage")?),
         },
         attended: !ci && !json && permission::attended(),
+        private: !ci && !json && permission::private(),
         json,
     })
 }
@@ -262,6 +266,8 @@ fn problem(stop: &Stop, attended: bool) -> Problem {
             CONFIG,
             "The cases file needs changes. Run the command in a terminal to see them. Nothing was saved.",
         ),
+        // Only the commands in `check` can stop in another way.
+        _ => stage(&stages::Error::Storage),
     }
 }
 
@@ -270,6 +276,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
     let Request {
         selection,
         attended,
+        private,
         json,
     } = request;
     let state = output::state_root().map_err(|_| stage(&stages::Error::Storage))?;
@@ -304,12 +311,14 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
     )];
     lines.extend(candidates.iter().map(|saved| {
         // The name of a task can tell what an agent has to do.
-        let task = if *attended { &*saved.task } else { "" };
+        let task = if *private { &*saved.task } else { "" };
         format!("Candidate   {}   {task}", saved.id)
             .trim_end()
             .into()
     }));
-    lines.push("Next        nothing yet. This version cannot check the cases".into());
+    let next = ids.iter().map(|id| format!(" --candidate {id}"));
+    let next = next.collect::<String>();
+    lines.push(format!("Next        bench suite validate{next}"));
     Ok((
         "Cases saved. Nothing has run, so nothing shows yet that they work.",
         lines.join("\n"),

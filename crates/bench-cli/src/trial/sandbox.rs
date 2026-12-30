@@ -8,7 +8,7 @@ use super::{
     journal::computer::Computer,
     wire,
 };
-use crate::{broker::boot_ms, suite::write};
+use crate::{broker::boot_ms, prepare::Copies, suite::write};
 use modernflowbench_core::{
     inventory::digest,
     suite::{Limits, Proof, Start, Tree},
@@ -70,6 +70,10 @@ pub(super) trait Host {
     /// Signs of a change that no digest covers.
     fn computer(&self) -> Result<Computer> {
         Computer::read()
+    }
+    /// Where tools from outside `/usr` get a path that names nobody.
+    fn copies(&self) -> Copies {
+        Copies::default()
     }
     /// Prepare a sandbox. The worker does not run before it gets a line. An
     /// error can leave something behind for [`Host::clear`].
@@ -140,6 +144,110 @@ IFS=: read -r _ _ group </proc/self/cgroup && exec /usr/bin/cat \"/sys/fs/cgroup
 /// The worker takes the place of this shell when the first line arrives.
 const WAIT: &str = "echo ready && read -r _ && exec \"$@\"";
 
+/// What a worker can read in these folders of `/proc`. Builds, tests and
+/// runtimes use it, and it has only numbers and names that the kernel itself
+/// gives out.
+///
+/// Drivers can add anything else there, such as the names of devices, servers
+/// and data sets. People often name those after themselves. They can also
+/// choose some paths, such as the one for memory dumps in `core_pattern`.
+pub(super) const KNOWN: [(&str, &[&str]); 4] = [
+    (
+        "",
+        &[
+            "cgroups",
+            "cpuinfo",
+            // Leads to `/sys`, which a worker does not have. Bubblewrap cannot
+            // cover a link.
+            "device-tree",
+            "devices",
+            "filesystems",
+            "loadavg",
+            "meminfo",
+            "mounts",
+            "net",
+            "pressure",
+            "self",
+            "stat",
+            "sys",
+            "sysvipc",
+            "thread-self",
+            "tty",
+            "uptime",
+            "vmstat",
+            "zoneinfo",
+        ],
+    ),
+    ("sys/", &["crypto", "fs", "kernel", "net", "user", "vm"]),
+    (
+        "sys/fs/",
+        &[
+            "aio-max-nr",
+            "aio-nr",
+            "epoll",
+            "file-max",
+            "file-nr",
+            "inotify",
+            "mqueue",
+            "nr_open",
+            "pipe-max-size",
+            "pipe-user-pages-hard",
+            "pipe-user-pages-soft",
+            "protected_hardlinks",
+            "protected_symlinks",
+        ],
+    ),
+    (
+        "sys/kernel/",
+        &[
+            "cap_last_cap",
+            "hostname",
+            "io_uring_disabled",
+            "msgmax",
+            "msgmnb",
+            "msgmni",
+            "ngroups_max",
+            "osrelease",
+            "ostype",
+            "overflowgid",
+            "overflowuid",
+            "perf_event_paranoid",
+            "pid_max",
+            "random",
+            "randomize_va_space",
+            "seccomp",
+            "sem",
+            "shmall",
+            "shmmax",
+            "shmmni",
+            "threads-max",
+            "version",
+            "yama",
+        ],
+    ),
+];
+
+/// Everything else in these folders, and whether it is a folder. A worker gets
+/// a new `/proc`, so this one has to show as much.
+fn unknown(proc: &Path) -> Result<Vec<(String, bool)>> {
+    if !proc.join("stat").exists() {
+        return Err(Error::Sandbox("needs all of /proc, not only processes"));
+    }
+    let mut found = Vec::new();
+    for (folder, known) in KNOWN {
+        for entry in fs::read_dir(proc.join(folder))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let process = folder.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
+            if !process && !known.contains(&&*name) {
+                found.push((format!("/proc/{folder}{name}"), entry.file_type()?.is_dir()));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// The kernel only gives out memory in these.
 pub(super) fn page() -> u64 {
     rustix::param::page_size() as u64
@@ -191,6 +299,7 @@ fn arguments(
     limits: &Limits,
     seconds: u64,
     (extra, version): (&Extra, u8),
+    hidden: &[(String, bool)],
 ) -> Vec<String> {
     let [env, files] = extra.arguments();
     let text = |rows: &[&str]| rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>();
@@ -209,7 +318,9 @@ fn arguments(
         "LimitCORE=0",
         // Keys of the user belong to the kernel and not to any file.
         "KeyringMode=private",
-        "SystemCallFilter=~@keyring",
+        // Some computers let everybody read the log of the kernel, which names
+        // devices, or see which files all other programs run.
+        "SystemCallFilter=~@keyring syslog perf_event_open",
         "SystemCallErrorNumber=EPERM",
         "SystemCallArchitectures=native",
     ] {
@@ -246,14 +357,15 @@ fn arguments(
     ] {
         args.extend(text(&["--symlink", target, link]));
     }
-    // Names of keys are private too.
-    args.extend(text(&[
-        "--proc",
-        "/proc",
-        "--ro-bind",
-        "/dev/null",
-        "/proc/keys",
-    ]));
+    args.extend(text(&["--proc", "/proc"]));
+    for (path, folder) in hidden {
+        if *folder {
+            args.extend(text(&["--perms", "0555", "--tmpfs", path]));
+            args.extend(text(&["--remount-ro", path]));
+        } else {
+            args.extend(text(&["--ro-bind", "/dev/null", path]));
+        }
+    }
     args.extend(text(&["--dev", "/dev"]));
     for (size, place) in [
         (limits.project_bytes, "/work"),
@@ -330,7 +442,11 @@ impl Host for Systemd {
         };
         // Neither do they contain what only some runs supply.
         let none = (&Extra::default(), wire::SCRIPT);
-        digest(&json!(["sandbox-1", arguments("", "", &limits, 0, none)]))
+        // A computer can load a driver later, and no worker notices it. So the
+        // rule counts, and not what it hides today.
+        let hidden = [(String::new(), false), (String::new(), true)];
+        let arguments = arguments("", "", &limits, 0, none, &hidden);
+        digest(&json!(["sandbox-1", arguments, KNOWN]))
     }
 
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
@@ -396,7 +512,8 @@ impl Systemd {
             socket.set_write_timeout(Some(TICK))?;
         }
         let kind = (spec.extra, spec.version);
-        let mut args = arguments(spec.name, &handle, &limits, spec.seconds, kind);
+        let hidden = unknown(Path::new("/proc"))?;
+        let mut args = arguments(spec.name, &handle, &limits, spec.seconds, kind, &hidden);
         let stdin = match &pin {
             Some((file, _)) => {
                 let start = args
@@ -857,22 +974,92 @@ fn whatever_is_missing_has_a_name() {
 fn installed_launch_binds_the_program_read_only() {
     let file = "/usr/bin/true";
     let expected = modernflowbench_core::suite::fixture::request().expected;
-    let agent = super::Installed::labelled(Path::new(file), &expected, None).unwrap();
-    let (_, extra) = Extra::check(
-        &modernflowbench_core::suite::fixture::locked(),
-        Some(&agent),
-        Default::default(),
-    )
-    .unwrap();
+    let mut agent = super::Installed::labelled(Path::new(file), &expected, None).unwrap();
+    let plan = modernflowbench_core::suite::fixture::locked();
+    let mut extra = Extra::new(&plan).unwrap();
+    let (copies, none) = (Copies::default(), Default::default());
+    extra
+        .supply(&copies, &plan, Some(&mut agent), &none)
+        .unwrap();
     let limits = super::tests::setup().limits;
-    let args = arguments("unit", "worker", &limits, 1, (&extra, wire::INSTALLED));
+    let installed = (&extra, wire::INSTALLED);
+    let args = arguments("unit", "worker", &limits, 1, installed, &[]);
     assert!(
         args.windows(3)
             .any(|w| w == ["--ro-bind", file, "/tools/agent"])
     );
     assert!(args.ends_with(&["/adapter".to_owned(), "--mfb-v3".to_owned()]));
     let none = (&Extra::default(), wire::SCRIPT);
-    let args = arguments("unit", "worker", &limits, 1, none);
+    let args = arguments("unit", "worker", &limits, 1, none, &[]);
     assert!(!args.iter().any(|s| s == file));
     assert_eq!(args.last().unwrap(), "--mfb-v2");
+}
+
+#[test]
+fn only_known_places_in_proc_stay_visible() {
+    let scratch = crate::broker::tests::Scratch::new();
+    // Nobody knows the last one yet.
+    for folder in ["42", "tty", "asound", "spl", "new driver"] {
+        fs::create_dir(scratch.0.join(folder)).unwrap();
+    }
+    for folder in ["kernel/random", "kernel/spl", "fs/epoll", "vm", "dev"] {
+        fs::create_dir_all(scratch.0.join("sys").join(folder)).unwrap();
+    }
+    for file in ["cpuinfo", "version", "cmdline", "42nd", "partitions"] {
+        fs::write(scratch.0.join(file), "Ann").unwrap();
+    }
+    // Only a process can have a number as its name.
+    for file in [
+        "kernel/core_pattern",
+        "kernel/pid_max",
+        "kernel/42",
+        "fs/ann",
+    ] {
+        fs::write(scratch.0.join("sys").join(file), "/home/ann").unwrap();
+    }
+    for (target, link) in [("42", "self"), ("/sys/firmware", "device-tree")] {
+        std::os::unix::fs::symlink(target, scratch.0.join(link)).unwrap();
+    }
+    // A service can get a folder with nothing but processes. The worker would
+    // see everything else, and nobody would know what to hide.
+    let incomplete = Error::Sandbox("needs all of /proc, not only processes");
+    assert_eq!(unknown(&scratch.0), Err(incomplete));
+    fs::write(scratch.0.join("stat"), "cpu").unwrap();
+    let hidden = unknown(&scratch.0).unwrap();
+    let expected = [
+        ("/proc/42nd", false),
+        ("/proc/asound", true),
+        ("/proc/cmdline", false),
+        ("/proc/new driver", true),
+        ("/proc/partitions", false),
+        ("/proc/spl", true),
+        ("/proc/sys/dev", true),
+        ("/proc/sys/fs/ann", false),
+        ("/proc/sys/kernel/42", false),
+        ("/proc/sys/kernel/core_pattern", false),
+        ("/proc/sys/kernel/spl", true),
+        ("/proc/version", false),
+    ];
+    assert_eq!(
+        hidden,
+        expected.map(|(path, folder)| (path.to_owned(), folder))
+    );
+    // The same if one of the folders cannot be listed.
+    fs::rename(scratch.0.join("sys"), scratch.0.join("moved")).unwrap();
+    assert!(unknown(&scratch.0).is_err());
+
+    let limits = super::tests::setup().limits;
+    let none = (&Extra::default(), wire::SCRIPT);
+    let args = arguments("unit", "worker", &limits, 1, none, &hidden);
+    let at = |rows: &[&str]| args.windows(rows.len()).position(|args| args == rows);
+    let proc = at(&["--proc", "/proc"]).unwrap();
+    for (path, folder) in expected {
+        let empty = ["--perms", "0555", "--tmpfs", path, "--remount-ro", path];
+        let closed = ["--ro-bind", "/dev/null", path];
+        let found = at(if folder { &empty } else { &closed });
+        assert!(found.is_some_and(|n| n > proc), "{path}");
+    }
+    // The same names without any file.
+    let calls = "SystemCallFilter=~@keyring syslog perf_event_open";
+    assert!(at(&["-p", calls]).is_some());
 }

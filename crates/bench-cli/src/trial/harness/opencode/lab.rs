@@ -11,6 +11,8 @@ use crate::{
 };
 use modernflowbench_core::suite::fixture::subscription_request;
 use std::{
+    ffi::OsString,
+    fs,
     sync::atomic::{AtomicBool, Ordering},
     thread::sleep,
     time::{Duration, Instant},
@@ -36,10 +38,13 @@ fn plan(model: &str, seconds: u64) -> Locked {
     plans.find(ruled).unwrap()
 }
 
-fn program(expected: &Identity, model: &str) -> Installed {
+fn installed() -> OsString {
     let path = std::env::var_os("BENCH_TEST_OPENCODE");
-    let path = path.unwrap_or_else(|| "/usr/bin/opencode".into());
-    Installed::opencode(Path::new(&path), expected, model, None).unwrap()
+    path.unwrap_or_else(|| "/usr/bin/opencode".into())
+}
+
+fn program(expected: &Identity, model: &str) -> Installed {
+    Installed::opencode(installed().as_ref(), expected, model, None).unwrap()
 }
 
 /// With one of the two models of these tests.
@@ -91,7 +96,7 @@ fn run(
     run_with(agent(plan), plan, &str::to_owned, cancel, reply)
 }
 
-/// The same, with a change to the text of the relay.
+/// The same with this OpenCode, and with a change to the text of the relay.
 fn run_with(
     program: Installed,
     plan: &Locked,
@@ -193,6 +198,29 @@ fn opencode_edits_checks_and_answers() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_from_a_home_folder_runs_as_a_neutral_copy() {
+    let home = Scratch::new();
+    let path = home.0.join("ann-lee-opencode");
+    fs::copy(installed(), &path).unwrap();
+    let look = "sha256sum < /tools/agent; grep ' /tools/agent ' /proc/self/mountinfo";
+    let script = [shell(look), says("ok")];
+    let plan = plan(MODEL, 60);
+    let agent = Installed::opencode(&path, plan.expected(), MODEL, None).unwrap();
+    let same = str::to_owned;
+    let (trial, seen) = run_with(agent, &plan, &same, &NEVER, &mut |n| script[n].clone());
+    let report = trial.report();
+    assert_eq!(report.end, End::Collected, "{report:?}");
+    // The worker sees the tested build, but not where it is installed.
+    let [text] = results(&seen[1])[..] else {
+        panic!("{seen:?}")
+    };
+    assert!(text.starts_with(BUILD), "{text}");
+    assert!(text.contains("/modernflowbench-"), "{text}");
+    assert!(!text.contains("ann-lee"), "{text}");
 }
 
 #[test]

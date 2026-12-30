@@ -6,10 +6,13 @@ use super::{
     harness::{self, Installed},
     sandbox::Host,
 };
-use crate::prepare::{self, Installation, Tools};
+use crate::prepare::{self, Copies, Installation, Tools};
 use modernflowbench_core::{
     inventory::digest,
-    suite::{Locked, prepared::Preparation},
+    suite::{
+        Locked, Sha,
+        prepared::{Preparation, Tool},
+    },
 };
 use serde_json::json;
 use std::{collections::BTreeMap, path::Path};
@@ -20,6 +23,8 @@ const LINKER: &str = "target.x86_64-unknown-linux-gnu.linker=";
 
 #[derive(Default)]
 pub(super) struct Extra {
+    /// Tools of the project outside `/usr`, as the plan pins them.
+    tools: BTreeMap<String, Tool>,
     /// Places in the sandbox, and the checked files behind them.
     mounts: BTreeMap<String, String>,
     /// Folders with programs. They come before `/usr/bin`.
@@ -28,33 +33,44 @@ pub(super) struct Extra {
 }
 
 impl Extra {
-    /// Check the tools of the project and collect everything for its workers.
-    /// Without a preparation there is nothing to supply.
-    pub fn check(
-        plan: &Locked,
-        program: Option<&Installed>,
-        installation: Installation,
-    ) -> Result<(Tools, Self)> {
-        let prepared = plan.preparation();
-        if prepared.is_some_and(|p| !p.packages.files().is_empty()) {
-            return Err(Error::Sandbox("cannot supply registry packages yet"));
-        }
-        let none = BTreeMap::new();
-        let expected = prepared.map_or(&none, |p| &p.record.tools);
-        let tools = installation.verify(expected).map_err(Error::Tools)?;
+    /// Everything that the plan alone decides. This reads no tool.
+    pub fn new(plan: &Locked) -> Result<Self> {
         let mut extra = Self::default();
-        if let Some(program) = program {
-            extra.mount(&program.tools)?;
-        }
-        extra.mount(&tools)?;
-        if let Some(prepared) = prepared {
+        if let Some(prepared) = plan.preparation() {
+            if !prepared.packages.files().is_empty() {
+                return Err(Error::Sandbox("cannot supply registry packages yet"));
+            }
             extra.configure(prepared);
         }
-        Ok((tools, extra))
+        Ok(extra)
+    }
+
+    /// Check the tools of the project and the program, and mount them for its
+    /// workers. Without a preparation there are no tools to supply.
+    pub fn supply(
+        &mut self,
+        copies: &Copies,
+        plan: &Locked,
+        program: Option<&mut Installed>,
+        installation: &Installation,
+    ) -> Result<Tools> {
+        let none = BTreeMap::new();
+        let approved = plan.preparation().map_or(&none, |p| &p.record.tools);
+        let tools = copies.supply(approved, installation);
+        let tools = tools.map_err(Error::Tools)?;
+        if let Some(program) = program {
+            program.tools = copies.keep(&program.tools).map_err(Error::Tools)?;
+            self.mount(&program.tools)?;
+        }
+        self.mount(&tools)?;
+        Ok(tools)
     }
 
     /// One place cannot hold two files. The record names its own places.
-    fn mount(&mut self, tools: &Tools) -> Result<()> {
+    pub(super) fn mount(&mut self, tools: &Tools) -> Result<()> {
+        if !tools.neutral() {
+            return Err(Error::Sandbox("would show where a tool is installed"));
+        }
         for (place, file) in tools.mounts() {
             let refused = || Error::Tools(prepare::Error::Tool(place.into()));
             let file = file.to_str().ok_or_else(refused)?;
@@ -67,14 +83,17 @@ impl Extra {
 
     /// An ordinary `cargo test` has to work like the approved build.
     fn configure(&mut self, prepared: &Preparation) {
+        let mounted = prepared.record.tools.iter();
+        let mounted = mounted.filter(|(place, _)| place.starts_with("/tools/"));
+        self.tools = mounted.map(|(p, tool)| (p.clone(), tool.clone())).collect();
         if self
-            .mounts
+            .tools
             .keys()
             .any(|place| Path::new(place).starts_with(BIN))
         {
             self.path.push(BIN);
         }
-        if !self.mounts.contains_key(CARGO) {
+        if !self.tools.contains_key(CARGO) {
             return;
         }
         // The home folder of an arm is not a place for downloads and locks.
@@ -89,19 +108,16 @@ impl Extra {
         }
     }
 
-    /// Whatever a worker could notice of its surroundings. Without mounted
-    /// tools it notices nothing of a preparation.
-    pub fn sandbox(&self, host: &dyn Host, program: Option<&Installed>, tools: &Tools) -> String {
-        let host = harness::sandbox(host.digest(), program);
-        let mounted: BTreeMap<_, _> = tools
-            .mounts()
-            .map(|(place, _)| (place, &tools.pins()[place]))
-            .collect();
-        if mounted.is_empty() {
+    /// Whatever a worker could notice of its surroundings, except for where
+    /// its tools come from. Without mounted tools it notices nothing of a
+    /// preparation. `settings` are those of an installed program.
+    pub fn sandbox(&self, host: &dyn Host, settings: Option<&Sha>) -> String {
+        let host = harness::sandbox(host.digest(), settings);
+        if self.tools.is_empty() {
             return host;
         }
         let [env, _] = self.arguments();
-        digest(&json!(["prepared-1", host, "--ro-bind", mounted, env]))
+        digest(&json!(["prepared-1", host, "--ro-bind", self.tools, env]))
     }
 
     /// Arguments for Bubblewrap, for the environment and for the files.

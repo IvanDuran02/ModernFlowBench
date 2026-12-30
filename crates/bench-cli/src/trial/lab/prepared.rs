@@ -86,7 +86,7 @@ fn answers(root: &Path) -> Value {
     (limits.memory_bytes, limits.tasks) = (1 << 30, 128);
     (limits.project_bytes, limits.scratch_bytes) = (128 << 20, 128 << 20);
     let mut runner = create(
-        Box::new(Systemd),
+        Box::new(neutral::In(scratch.0.clone())),
         &scratch.0.join("run"),
         &plan,
         &worker(BODY),

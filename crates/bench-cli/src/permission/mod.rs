@@ -190,6 +190,13 @@ pub fn attended() -> bool {
         && io::stderr().is_terminal()
 }
 
+/// Whether what a command prints reaches only the person who could answer.
+/// The output can go to a file or another program, even in a terminal.
+#[must_use]
+pub fn private() -> bool {
+    attended() && io::stdout().is_terminal()
+}
+
 /// Ask in the terminal. Nothing in the screen or the question can hide or
 /// replace a line. The question itself follows only after a second without any
 /// key. What was typed or pasted before is not an answer to it.

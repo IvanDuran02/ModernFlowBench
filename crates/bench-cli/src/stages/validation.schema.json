@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Private validation stage, version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "record",
+    "digest"
+  ],
+  "properties": {
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "id",
+        "environment_id",
+        "cases_id",
+        "positions",
+        "subject",
+        "object_digest"
+      ],
+      "properties": {
+        "format": {
+          "const": "validation-stage-1"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^validation_[0-9a-f]{32}$",
+          "maxLength": 43
+        },
+        "environment_id": {
+          "type": "string",
+          "pattern": "^environment_[0-9a-f]{32}$",
+          "maxLength": 44
+        },
+        "cases_id": {
+          "type": "string",
+          "pattern": "^cases_[0-9a-f]{32}$",
+          "maxLength": 38
+        },
+        "positions": {
+          "type": "array",
+          "description": "The cases of the saved file that were tried, in ascending order from 1.",
+          "minItems": 1,
+          "maxItems": 1000,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          }
+        },
+        "subject": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "description": "Names the verifier document and the content of the cases, like the permission to run them."
+        },
+        "object_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
+          "description": "The suite object in the store suite_<n>, which no command uses before it is frozen."
+        }
+      }
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    }
+  }
+}

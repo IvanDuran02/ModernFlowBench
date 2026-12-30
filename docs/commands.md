@@ -86,6 +86,12 @@ existing file and syncs the directory. The Linux filesystem must support
 to block a retry. A reader refuses symbolic links, shared files, duplicate
 fields, extra fields and damaged data.
 
+Every discovery gets an ID of its own. Saving the same ID a second time is
+refused as already in use, even with the same values. An intact record in
+another format asks for the version that saved it, even if it has fields that
+this version does not know. Repeating a command does not repair a damaged
+record. Restore it from a trusted backup or repeat the stage that made it.
+
 See the [schema](../crates/bench-cli/src/stages/schema.json) and
 [example](../crates/bench-cli/src/stages/example.json). The
 [independent check](../scripts/check-stages.py) uses a synthetic manifest

@@ -56,7 +56,7 @@ fn a_stage_selects_the_exact_source_even_with_non_utf8_names() {
     // An inventory from v1 has no saved path. Never guess one from another ID.
     assert_eq!(inventory(&state.0, OTHER).err(), Some(Error::Unknown));
     fs::rename(path, state.0.join(name(OTHER, "inventory_").unwrap())).unwrap();
-    assert_eq!(inventory(&state.0, OTHER).err(), Some(Error::Storage));
+    assert_eq!(inventory(&state.0, OTHER).err(), Some(Error::Damaged));
 }
 
 #[test]
@@ -84,7 +84,7 @@ fn a_stage_never_uses_paths_as_ids_or_shares_storage_with_the_project() {
         &state.0.join("project"),
         state.0.parent().unwrap(),
     ] {
-        assert_eq!(save_inventory(&state.0, ID, path, SHA), Err(Error::Storage));
+        assert_eq!(save_inventory(&state.0, ID, path, SHA), Err(Error::Damaged));
     }
     assert!(!state.0.join(name(ID, "inventory_").unwrap()).exists());
 }
@@ -97,12 +97,12 @@ fn both_commands_check_the_exact_manifest_bytes() {
     fs::write(&manifest, changed).unwrap();
     assert_eq!(
         save_inventory(&state.0, ID, root(), SHA),
-        Err(Error::Storage)
+        Err(Error::Damaged)
     );
     fs::write(&manifest, MANIFEST).unwrap();
     save_inventory(&state.0, ID, root(), SHA).unwrap();
     fs::write(&manifest, changed).unwrap();
-    assert_eq!(inventory(&state.0, ID).err(), Some(Error::Storage));
+    assert_eq!(inventory(&state.0, ID).err(), Some(Error::Damaged));
     fs::remove_file(&manifest).unwrap();
     symlink(state.0.join(OTHER).join("manifest.json"), manifest).unwrap();
     assert_eq!(inventory(&state.0, ID).err(), Some(Error::Storage));
@@ -119,10 +119,15 @@ fn the_inventory_binding_is_immutable_and_partial_writes_are_invisible() {
     );
     drop(lock);
     let other = Path::new("/elsewhere");
-    assert_eq!(
-        save_inventory(&state.0, ID, other, SHA),
-        Err(Error::Storage)
-    );
+    for again in [root(), other] {
+        let refused = save_inventory(&state.0, ID, again, SHA);
+        assert_eq!(refused, Err(Error::Conflict));
+    }
+    // Publishing itself never replaces a file either.
+    let held = super::lock(&state.0).unwrap();
+    let file = name(ID, "inventory_").unwrap();
+    assert_eq!(publish(&held, &file, "other"), Err(Error::Storage));
+    drop(held);
     assert_eq!(inventory(&state.0, ID).unwrap().root, root());
     let tmp = state
         .0
@@ -162,30 +167,44 @@ fn changed_and_unsupported_inventory_bindings_are_refused() {
     let mut entry: Value = serde_json::from_slice(&original).unwrap();
     entry["record"]["root"] = json!(b"/elsewhere");
     write(&entry);
-    assert_eq!(inventory(&state.0, ID).err(), Some(Error::Storage));
+    assert_eq!(inventory(&state.0, ID).err(), Some(Error::Damaged));
+    // The next format may hold more. It is not damaged, but too new to read.
     entry["record"]["format"] = json!("inventory-stage-2");
+    entry["record"]["branch"] = json!("main");
     entry["digest"] = json!(digest(&entry["record"]));
     write(&entry);
     assert_eq!(inventory(&state.0, ID).err(), Some(Error::Version));
+    assert_eq!(
+        save_inventory(&state.0, ID, root(), SHA),
+        Err(Error::Version)
+    );
+    // Without a matching digest nothing in the record can be believed.
+    entry["digest"] = json!(SHA);
+    write(&entry);
+    let error = inventory(&state.0, ID).err().unwrap();
+    assert_eq!(error, Error::Damaged);
+    assert!(error.to_string().contains("trusted backup"));
+    assert!(!error.to_string().contains("free space"));
     let mut entry: Value = serde_json::from_slice(&original).unwrap();
     entry["permission"] = json!(true);
     write(&entry);
-    assert_eq!(inventory(&state.0, ID).err(), Some(Error::Storage));
+    assert_eq!(inventory(&state.0, ID).err(), Some(Error::Damaged));
     let mut entry: Value = serde_json::from_slice(&original).unwrap();
     entry["record"]["permission"] = json!(true);
+    entry["digest"] = json!(digest(&entry["record"]));
     write(&entry);
-    assert_eq!(inventory(&state.0, ID).err(), Some(Error::Storage));
+    assert_eq!(inventory(&state.0, ID).err(), Some(Error::Damaged));
     let duplicate = String::from_utf8(original.clone()).unwrap().replacen(
         "\"root\":",
         "\"root\":[],\"root\":",
         1,
     );
     fs::write(&path, duplicate).unwrap();
-    assert_eq!(inventory(&state.0, ID).err(), Some(Error::Storage));
+    assert_eq!(inventory(&state.0, ID).err(), Some(Error::Damaged));
     let mut padded = original;
     padded.resize(LIMIT + 1, b' ');
     fs::write(path, padded).unwrap();
-    assert_eq!(inventory(&state.0, ID).err(), Some(Error::Storage));
+    assert_eq!(inventory(&state.0, ID).err(), Some(Error::Damaged));
 }
 
 const SUITE: &str = "suite_0000000000000000000000000000000a";
@@ -288,14 +307,14 @@ fn a_frozen_stage_cannot_rebind_an_id_or_change_its_parent() {
     store.save_suite(&changed).unwrap();
     drop(store);
     change_binding(dir, SUITE, "object_digest", changed.digest());
-    assert_eq!(plan(dir, PLAN).err(), Some(Error::Storage));
-    assert_eq!(save_plan(dir, &second_plan('c')), Err(Error::Storage));
+    assert_eq!(plan(dir, PLAN).err(), Some(Error::Damaged));
+    assert_eq!(save_plan(dir, &second_plan('c')), Err(Error::Damaged));
     change_binding(dir, SUITE, "object_digest", frozen.digest());
     change_binding(dir, SUITE, "suite_id", "../other");
-    assert_eq!(plan(dir, PLAN).err(), Some(Error::Storage));
+    assert_eq!(plan(dir, PLAN).err(), Some(Error::Damaged));
     change_binding(dir, SUITE, "suite_id", SUITE);
     change_binding(dir, SUITE, "id", "another");
-    assert_eq!(plan(dir, PLAN).err(), Some(Error::Storage));
+    assert_eq!(plan(dir, PLAN).err(), Some(Error::Damaged));
 }
 
 #[test]
@@ -325,6 +344,32 @@ fn only_a_committed_store_with_an_index_can_be_reopened() {
         .save_suite(&frozen)
         .unwrap();
     assert_eq!(save_plan(dir, &first), Err(Error::SuiteStorage));
+}
+
+#[test]
+fn an_id_is_published_only_after_all_its_objects_are_stored() {
+    let state = Scratch::new();
+    let dir = state.0.as_path();
+    let path = dir.join(SUITE);
+    let frozen = Fixture::load().suite(&mut Parcel).unwrap();
+    let first = locked();
+    let index = |id: &str| dir.join(format!("stage_{id}.json"));
+    // Wrong bytes under the right digest make the commit fail.
+    let plant = |digest: &str| {
+        let db = storage::connect(&path.join("suites.sqlite3")).unwrap();
+        db.execute("INSERT INTO object VALUES(?,x'00')", [digest])
+            .unwrap();
+    };
+    suite::Store::create(&path).unwrap();
+    plant(frozen.digest());
+    assert_eq!(save_suite(dir, &frozen), Err(Error::SuiteStorage));
+    assert!(!index(SUITE).exists());
+
+    fs::rename(&path, dir.join("old")).unwrap();
+    save_suite(dir, &frozen).unwrap();
+    plant(first.draft().digest());
+    assert_eq!(save_plan(dir, &first), Err(Error::SuiteStorage));
+    assert!(!index(PLAN).exists());
 }
 
 #[test]
@@ -403,14 +448,16 @@ fn an_index_is_not_proof_of_the_stored_objects() {
     let original = fs::read(&index).unwrap();
     let mut entry: Value = serde_json::from_slice(&original).unwrap();
     entry["record"]["approval"] = json!(true);
+    entry["digest"] = json!(digest(&entry["record"]));
     fs::write(&index, entry.to_string()).unwrap();
-    assert_eq!(plan(dir, PLAN).err(), Some(Error::Storage));
+    assert_eq!(plan(dir, PLAN).err(), Some(Error::Damaged));
     fs::write(index, original).unwrap();
     change_binding(dir, PLAN, "object_digest", second.draft().digest());
-    assert_eq!(plan(dir, PLAN).err(), Some(Error::Storage));
+    assert_eq!(plan(dir, PLAN).err(), Some(Error::Damaged));
     change_binding(dir, PLAN, "id", &other);
-    assert_eq!(plan(dir, PLAN).err(), Some(Error::Storage));
+    assert_eq!(plan(dir, PLAN).err(), Some(Error::Damaged));
     change_binding(dir, &other, "format", "frozen-stage-2");
+    change_binding(dir, &other, "parent", PLAN);
     assert_eq!(plan(dir, &other).err(), Some(Error::Version));
     assert_eq!(save_plan(dir, &second), Err(Error::Version));
     let alias = format!("suite_{}", "d".repeat(32));
@@ -425,5 +472,5 @@ fn an_index_is_not_proof_of_the_stored_objects() {
     .unwrap();
     change_binding(dir, &alias, "id", &alias);
     change_binding(dir, &alias, "suite_id", &alias);
-    assert_eq!(suite(dir, &alias).err(), Some(Error::Storage));
+    assert_eq!(suite(dir, &alias).err(), Some(Error::Damaged));
 }

@@ -59,20 +59,16 @@ impl Binding {
     }
 
     fn get(lock: &DirectoryLock, id: &str, prefix: &str) -> Result<Self> {
-        let binding: Self = load(lock, &name(id, prefix)?)?;
-        if binding.format != FORMAT {
-            return Err(Error::Version);
-        }
+        let binding: Self = load(lock, &name(id, prefix)?, FORMAT)?;
         if binding.id != id || (prefix == "suite_" && binding.suite_id != id) {
-            return Err(Error::Storage);
+            return Err(Error::Damaged);
         }
         Ok(binding)
     }
 
     fn already_saved(&self, lock: &DirectoryLock, file: &str) -> Result<bool> {
-        match load::<Self>(lock, file) {
+        match load::<Self>(lock, file, FORMAT) {
             Err(Error::Unknown) => Ok(false),
-            Ok(previous) if previous.format != FORMAT => Err(Error::Version),
             Ok(previous) if previous == *self => Ok(true),
             Ok(_) => Err(Error::Conflict),
             Err(other) => Err(other),
@@ -89,7 +85,7 @@ impl Binding {
 
     fn check_parent(parent: &Self, plan: &Locked) -> Result<()> {
         if &*parent.object_digest != plan.draft().suite_digest() {
-            return Err(Error::Storage);
+            return Err(Error::Damaged);
         }
         Ok(())
     }
@@ -121,7 +117,7 @@ pub fn suite(state: &Path, id: &str) -> Result<Suite> {
     let binding = Binding::get(&lock, id, "suite_")?;
     let suite = Store::open(&state.join(id))?.suite(&binding.object_digest)?;
     if Binding::for_suite(&suite)? != binding {
-        return Err(Error::Storage);
+        return Err(Error::Damaged);
     }
     Ok(suite)
 }
@@ -151,7 +147,7 @@ pub fn plan(state: &Path, id: &str) -> Result<Locked> {
     let parent = Binding::get(&lock, &binding.suite_id, "suite_")?;
     let plan = parent.open_store(state)?.plan(&binding.object_digest)?;
     if Binding::for_plan(&plan)? != binding {
-        return Err(Error::Storage);
+        return Err(Error::Damaged);
     }
     Binding::check_parent(&parent, &plan)?;
     Ok(plan)

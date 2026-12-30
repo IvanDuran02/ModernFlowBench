@@ -33,6 +33,8 @@ pub enum Error {
     Conflict,
     Busy,
     Version,
+    /// The bytes are readable and private but cannot be right.
+    Damaged,
     Storage,
     SuiteStorage,
     SuiteVersion,
@@ -44,9 +46,10 @@ impl std::fmt::Display for Error {
         f.write_str(match self {
             Self::InvalidId => "Use the exact ID returned by the previous stage.",
             Self::Unknown => "No saved stage has this ID. Check the ID or repeat that stage.",
-            Self::Conflict => "This ID already refers to different data. Use a fresh ID.",
+            Self::Conflict => "This ID is already in use. Use the saved stage, or repeat the stage to get a fresh ID.",
             Self::Busy => "Another command is using the store. Try again when it finishes.",
             Self::Version => "This stage needs a different version of ModernFlowBench. Use the version that saved it.",
+            Self::Damaged => "The saved data for this ID are damaged or do not belong together. Repeating this command cannot help. Restore them from a trusted backup, or repeat the stage that made them to get a fresh ID.",
             Self::Storage => "Cannot save or verify the stage. Check private storage permissions and free space, then repeat the stage.",
             Self::SuiteStorage => "Cannot open or verify the saved suite database. Check permissions and free space. Restore the complete store from backup or freeze a new suite.",
             Self::SuiteVersion => "The saved suite database has an unexpected format. Use the version that saved it or restore the complete store from backup.",
@@ -106,16 +109,13 @@ fn read(dir: &File, name: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > LIMIT {
-        return Err(Error::Storage);
+        return Err(Error::Damaged);
     }
     Ok(bytes)
 }
 
 impl Record {
     fn check(&self, state: &Path, dir: &File, id: &str) -> Result<()> {
-        if self.format != FORMAT {
-            return Err(Error::Version);
-        }
         let root = Path::new(std::ffi::OsStr::from_bytes(&self.root));
         if self.inventory_id != id
             || self.root.len() > 4095
@@ -125,18 +125,19 @@ impl Record {
             || root.starts_with(state)
             || state.starts_with(root)
         {
-            return Err(Error::Storage);
+            return Err(Error::Damaged);
         }
         let manifest = read(dir, &format!("{id}/manifest.json"))?;
         if format!("{:x}", Sha256::digest(&manifest)) != *self.manifest_digest {
-            return Err(Error::Storage);
+            return Err(Error::Damaged);
         }
         Ok(())
     }
 }
 
 /// Bind the exact results of discovery before returning the ID to the caller.
-/// Leave the published inventory itself unchanged.
+/// Leave the published inventory itself unchanged. Every discovery has an ID
+/// of its own, so a second save is a conflict even with the same values.
 pub fn save_inventory(state: &Path, id: &str, root: &Path, manifest_digest: &str) -> Result<()> {
     let name = name(id, "inventory_")?;
     let lock = lock(state)?;
@@ -148,7 +149,11 @@ pub fn save_inventory(state: &Path, id: &str, root: &Path, manifest_digest: &str
         manifest_digest: Sha::try_from(manifest_digest.to_owned()).map_err(|_| Error::Storage)?,
     };
     record.check(state, dir, id)?;
-    publish(&lock, &name, record)
+    match load::<Record>(&lock, &name, FORMAT) {
+        Err(Error::Unknown) => publish(&lock, &name, record),
+        Ok(_) => Err(Error::Conflict),
+        Err(error) => Err(error),
+    }
 }
 
 fn publish<T: Serialize>(lock: &storage::DirectoryLock, name: &str, record: T) -> Result<()> {
@@ -181,9 +186,12 @@ fn publish<T: Serialize>(lock: &storage::DirectoryLock, name: &str, record: T) -
     Ok(dir.sync_all()?)
 }
 
-fn load<T: serde::de::DeserializeOwned + Serialize>(
+/// An intact record of another format needs another version. Only the fields
+/// of this exact format are read, and none may be added to it.
+fn load<T: serde::de::DeserializeOwned>(
     lock: &storage::DirectoryLock,
     name: &str,
+    format: &str,
 ) -> Result<T> {
     if let Err(error) = fs::symlink_metadata(lock.path().join(name))
         && error.kind() == io::ErrorKind::NotFound
@@ -191,10 +199,16 @@ fn load<T: serde::de::DeserializeOwned + Serialize>(
         return Err(Error::Unknown);
     }
     let bytes = read(lock.folder(), name)?;
-    let entry: Entry<T> = serde_json::from_slice(&bytes).map_err(|_| Error::Storage)?;
-    if entry.digest != digest(&serde_json::json!(entry.record)) {
-        return Err(Error::Storage);
+    let entry: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Error::Damaged)?;
+    let record = &entry["record"];
+    if entry["digest"] != digest(record) {
+        return Err(Error::Damaged);
     }
+    if record["format"].as_str().ok_or(Error::Damaged)? != format {
+        return Err(Error::Version);
+    }
+    // Read the bytes again. The first pass accepts repeated and extra fields.
+    let entry: Entry<T> = serde_json::from_slice(&bytes).map_err(|_| Error::Damaged)?;
     Ok(entry.record)
 }
 
@@ -203,7 +217,7 @@ fn load<T: serde::de::DeserializeOwned + Serialize>(
 pub fn inventory(state: &Path, id: &str) -> Result<Source> {
     let name = name(id, "inventory_")?;
     let lock = lock(state)?;
-    let record: Record = load(&lock, &name)?;
+    let record: Record = load(&lock, &name, FORMAT)?;
     record.check(state, lock.folder(), id)?;
     Ok(Source {
         root: OsString::from_vec(record.root).into(),

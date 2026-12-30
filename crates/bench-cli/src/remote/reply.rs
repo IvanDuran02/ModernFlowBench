@@ -96,7 +96,7 @@ fn pieces(text: &str) -> impl Iterator<Item = String> {
     text.lines().chain([""]).filter_map(move |line| {
         if line.is_empty() {
             let event = std::mem::take(&mut data).join("\n");
-            let silent = event.is_empty() || event == "null" || event.starts_with(':');
+            let silent = event.is_empty() || event.starts_with(':');
             return (!silent).then_some(event);
         }
         data.extend(

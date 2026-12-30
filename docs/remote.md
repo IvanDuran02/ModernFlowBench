@@ -1,8 +1,8 @@
 # Sending to a real provider
 
-[Sender](../crates/bench-cli/src/remote/curl.rs) · [Sign of life](../crates/bench-cli/src/remote/alive.rs) · [Key](../crates/bench-cli/src/remote/key.rs) · [Tests](../crates/bench-cli/src/remote/tests.rs) · [Lab](../crates/bench-cli/src/remote/lab.rs)
+[Sender](../crates/bench-cli/src/remote/curl.rs) · [Sign of life](../crates/bench-cli/src/remote/alive.rs) · [Reply](../crates/bench-cli/src/remote/reply.rs) · [Meaning](../crates/bench-cli/src/remote/go.rs) · [Key](../crates/bench-cli/src/remote/key.rs) · [Tests](../crates/bench-cli/src/remote/tests.rs) · [Lab](../crates/bench-cli/src/remote/lab.rs)
 
-This part of M3.6 sends one request to OpenCode Go and says what is certain afterwards. **No command uses it yet.** So far it has only talked to a fake provider in a sandbox without a way out. What a reply means for the allowance, the question for the key and the connection to the [broker](broker.md) come next.
+This part of M3.6 sends one request to OpenCode Go, says what is certain afterwards and what the answer means for the [broker](broker.md). **No command uses it yet.** So far it has only talked to a fake provider in a sandbox without a way out. The question for the key and the connection to `bench run` come next.
 
 ## One call
 
@@ -36,6 +36,35 @@ If the time runs out during a model call, a slow model is a loss and a dead conn
 A connection without any answer for about 30 seconds ends with an error.
 
 **After a sleep:** curl does not count the time in which the computer sleeps, so it would go on connecting after the deadline and then send the request. If the deadline passes while curl's own time for connecting is not over, and nothing of the reply has come, the coordinator stops curl at once. The result is `Unknown`, because the request may have left before the sleep.
+
+## What an answer means
+
+**No real answer has been seen yet.** Everything here follows the provider's [public documentation](https://opencode.ai/docs/console/api/inference/) and the [code of its own client](https://github.com/anomalyco/opencode/blob/c4c5d9bcbe1298472b988e47d0a30b73c7fc9da9/packages/ai/src/protocols/openai-chat.ts), read on 2026-12-30. The first real call has to confirm it.
+
+The approved request is sent with two changes: the reply comes in pieces, and the last piece says what it cost. The worker still gets one complete reply, without the cost.
+
+| Answer | [Outcome](broker.md) | Run |
+| --- | --- | --- |
+| 200, complete, `billing_source` is `go` or `go-plus` and `cost` is 0 | `Accepted`, with `allowance` in millionths of a dollar | goes on |
+| 200 with any other `billing_source` or a `cost` above 0, even if the reply is not complete | `Billed` | **stops** |
+| 200, complete, but it does not say who paid, has an unknown form or contains the key | `Uncertain` | **stops** |
+| 200 without `finish_reason` or `[DONE]`, or with an error in the middle | `Broken` | goes on |
+| 429 with `GoUsageLimitError` or `BudgetLimitError`, 402 with `CreditLimitExceeded` | `Refused`, the allowance is used up | waits for the next window |
+| Any other 429, any 5xx | `Broken`, with the time from `Retry-After` | goes on |
+| 400, 401, 402, 403, 404, 410, 413, 422, a redirect or anything unknown | `Uncertain` | **stops** |
+| Connection closed or reset after sending, or dead for about 30 seconds | `Broken` | goes on |
+| [`Late`](#too-slow-or-disconnected) | `Late`, and whether a part of the reply itself had come | goes on |
+| Stopped at the end of the time without such a proof | `Uncertain` | goes on |
+| curl failed, the reply is too large | `Uncertain` | **stops** |
+| `Unsent` | `Unsent` | goes on, unless a program has changed or the request does not fit |
+
+- **Stops** means that no other attempt starts, because the next call would most likely end in the same way or could cost money.
+- `[DONE]` alone is not the end. The bill can follow it, so curl reads until the connection ends.
+- The key can be split over two pieces or written with an escape. So it is searched again in the joined reply and in the decoded arguments of each call.
+- Pieces are joined as the provider's client does it. Thoughts that come only as `reasoning_details` are left out, because a later request with them would be refused.
+- After each attempt the connection says how its calls ended, counted by our own names for each case. A connection that broke and one that stayed silent are always counted apart.
+
+The [usage page](https://opencode.ai/docs/console/go/#usage) says before a launch whether one of the three limits is used up. It is not a model call. If it can't be read or says anything unknown, nothing starts.
 
 ## The key
 

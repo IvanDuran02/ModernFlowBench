@@ -33,6 +33,7 @@ PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
 .venv/bin/python -I scripts/check-activity.py
 .venv/bin/python -I scripts/check-report.py
 .venv/bin/python -I scripts/check-report-command.py
+.venv/bin/python -I scripts/check-prepare-command.py
 .venv/bin/python -I scripts/check-demo.py
 .venv/bin/python -I scripts/check-routes.py
 .venv/bin/python -I scripts/check-ledger.py

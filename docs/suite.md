@@ -4,7 +4,7 @@
 
 A comparison is only as good as its tasks. Before any agent runs, this library asks two questions. Can each grader tell a correct change from an incomplete or harmful one? Does every task work in every arm? Tasks that fail either question stay out, with a visible reason.
 
-This is a library for trusted Rust callers. It takes a synthetic project, or a [discovered and prepared one](#use-a-prepared-project). For a prepared Rust project, [`bench suite build`](commands.md#save-cases-for-a-prepared-project) checks and saves cases from one file, [`bench suite validate`](commands.md#try-the-cases) tries them and [`bench suite freeze`](commands.md#freeze-the-suite) makes the suite. `bench plan` still returns `2 unsupported`. The planner runs nothing itself. A trusted driver builds the project and reports what it saw. The default tests use an in-process driver. The optional [lab](#reproduce) repeats their decisions with GCC in a sandbox.
+This is a library for trusted Rust callers. It takes a synthetic project, or a [discovered and prepared one](#use-a-prepared-project). For a prepared Rust project, [`bench suite build`](commands.md#save-cases-for-a-prepared-project) checks and saves cases from one file, [`bench suite validate`](commands.md#try-the-cases) tries them and [`bench suite freeze`](commands.md#freeze-the-suite) makes the suite. [`bench plan`](commands.md#plan-the-comparison) makes a [subscription plan](#subscription-plans) from it. The planner runs nothing itself. A trusted driver builds the project and reports what it saw. The default tests use an in-process driver. The optional [lab](#reproduce) repeats their decisions with GCC in a sandbox.
 
 ## From project to locked plan
 
@@ -247,6 +247,7 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 | Format | Field | Meaning and units |
 | --- | --- | --- |
 | `observation-1` | `seen` | What the driver saw. `{"answers":[[check_id,text],…]}` with `null` for a missing answer, `"broken"` if the project did not build or `"lost"` if the driver failed. Equal observations share one document. |
+| `observation-2` | `seen` | Why there are no answers. Only in the evidence of a [grade](grading.md#say-why-there-are-no-answers), never in a suite or plan. `{"unresolved":name}` if the project did not build and Cargo could not get the package `name`, 1 to 64 ASCII letters, digits, hyphens and underscores, starting with a letter. It decides like `"broken"`. `"unlinked"` if the project built but the verifier cannot run a separate program with the result. It decides like `"lost"`. A reader refuses these two in `observation-1` and all others here. |
 | `health-1` | `driver_digest`, `tree_digest` | Which driver built which files. |
 | | `runs` | Digests of two observations without questions. |
 | `control-evidence-1` | `candidate_id`, `control_id`, `seed`, `driver_digest`, `tree_digest` | Which edit ran, and how. |

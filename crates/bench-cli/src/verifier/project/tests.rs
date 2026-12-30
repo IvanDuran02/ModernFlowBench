@@ -127,11 +127,15 @@ fn example() -> (Record, Tree) {
         "../../../../bench-core/src/suite/prepared/example.json"
     ))
     .unwrap();
-    let record = Record::read(
+    let mut record = Record::read(
         example["record"].to_string().as_bytes(),
         example["digest"].as_str().unwrap(),
     )
     .unwrap();
+    // The example has no recipe of a real project.
+    record.recipe = rust::recipe("units", "/usr/bin/gcc");
+    let tool = record.tools["/tools/bin/cargo"].clone();
+    record.tools.insert("/usr/bin/gcc".into(), tool);
     let files = example["source"]
         .as_object()
         .unwrap()
@@ -161,15 +165,12 @@ fn the_observer_needs_its_own_time_and_survives_an_oom_kill() {
     }
 }
 
-#[test]
-fn every_service_needs_capacity_for_its_actual_source_tree() {
-    let (record, base) = example();
-    let pin = review(&record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
-    let dir = crate::broker::tests::Scratch::new();
-    let store = Store::create(&dir.0.join("store")).unwrap();
-    let mut driver = Project {
-        store: &store,
-        base: &base,
+/// A project whose tools are never started.
+fn idle<'a>(store: &'a Store, base: &'a Tree, record: &'a Record) -> Project<'a> {
+    let pin = review(record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
+    Project {
+        store,
+        base,
         recipe: &record.recipe,
         tools: Installation::default().verify(&Default::default()).unwrap(),
         identity: pin.digest(),
@@ -187,7 +188,36 @@ fn every_service_needs_capacity_for_its_actual_source_tree() {
             enforced: true,
         },
         strict: false,
-    };
+    }
+}
+
+#[test]
+fn only_a_grade_counts_a_limit_as_a_missing_answer() {
+    let (record, base) = example();
+    let dir = crate::broker::tests::Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let grade = idle(&store, &base, &record);
+    let ask = json!({"recipe":record.recipe,"inputs":["1"]});
+    let mut sent = ask.clone();
+    sent["stage_seconds"] = json!(30);
+    sent["question_seconds"] = json!(2);
+    sent["strict"] = json!(false);
+    assert_eq!(grade.job(ask.clone()), sent);
+    let qualify = json!({"recipe":record.recipe,"qualify":"rates"});
+    assert_eq!(grade.job(qualify)["strict"], true, "no grade yet");
+    assert_eq!(
+        grade.strict().job(ask)["strict"],
+        true,
+        "the author's edits"
+    );
+}
+
+#[test]
+fn every_service_needs_capacity_for_its_actual_source_tree() {
+    let (record, base) = example();
+    let dir = crate::broker::tests::Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let mut driver = idle(&store, &base, &record);
     let mut files = base.files().clone();
     files.insert("extra".into(), File::new(false, b"x"));
     let bigger = Tree::new(files).unwrap();
@@ -199,7 +229,7 @@ fn every_service_needs_capacity_for_its_actual_source_tree() {
 
 #[test]
 fn both_the_review_and_original_snapshot_are_required_before_installation() {
-    let (mut record, base) = example();
+    let (record, base) = example();
     let pin = review(&record, Probe::Executable, None, prepared::LIMITS, 2).unwrap();
     let dir = crate::broker::tests::Scratch::new();
     let store = Store::create(&dir.0.join("store")).unwrap();
@@ -251,10 +281,132 @@ fn both_the_review_and_original_snapshot_are_required_before_installation() {
         )
         .is_err()
     );
-    record.recipe.packages_digest = Some("a".repeat(64).try_into().unwrap());
-    assert!(review(&record, Probe::Executable, None, prepared::LIMITS, 2).is_err());
-    record.recipe.services_digest = record.recipe.packages_digest.take();
-    assert!(review(&record, Probe::Executable, None, prepared::LIMITS, 2).is_err());
+}
+
+/// With any other recipe an edit could have another program graded, or lose
+/// although it is correct, because the verifier looks for the file elsewhere.
+#[test]
+fn only_the_recipes_of_bench_prepare_are_graded() {
+    let (mut record, base) = example();
+    // Every installation has more programs that a recipe could start.
+    let tool = record.tools["/tools/bin/cargo"].clone();
+    let other = "/usr/bin/x86_64-linux-gnu-gcc-15";
+    for name in ["/usr/bin/env", "/usr/bin/make", other] {
+        record.tools.insert(name.into(), tool.clone());
+    }
+    let named = |record: &Record| review(record, Probe::Executable, None, prepared::LIMITS, 2);
+    let changed = |change: &dyn Fn(&mut Recipe)| {
+        let mut record = record.clone();
+        change(&mut record.recipe);
+        record
+    };
+    let program = |recipe: &mut Recipe, name: &str| {
+        recipe.argv.splice(3..4, ["--bin".into(), name.into()]);
+        recipe.artifact = format!("debug/{name}");
+    };
+    let accepted: [&dyn Fn(&mut Recipe); 4] = [
+        &|_| (),
+        &|r| r.root = "crates/units".into(),
+        &|r| program(r, "tool-x"),
+        &|r| *r = rust::recipe("my-unit", other),
+    ];
+    for (number, change) in accepted.into_iter().enumerate() {
+        assert!(named(&changed(change)).is_ok(), "{number}");
+    }
+    let add = |options: &'static [&'static str]| {
+        move |r: &mut Recipe| r.argv.extend(options.iter().map(|&option| option.into()))
+    };
+    let start = |command: &'static [&'static str]| {
+        move |r: &mut Recipe| {
+            r.argv.splice(0..2, command.iter().map(|&arg| arg.into()));
+        }
+    };
+    let artifact = |path: &'static str| move |r: &mut Recipe| r.artifact = path.into();
+    let output = |folder: &'static str, path: &'static str| {
+        move |r: &mut Recipe| {
+            *r.argv.last_mut().unwrap() = folder.into();
+            r.artifact = path.into();
+        }
+    };
+    let pin = || Some("a".repeat(64).try_into().unwrap());
+    let refused: [&dyn Fn(&mut Recipe); 31] = [
+        // An alias or another program that starts Cargo.
+        &start(&["/tools/bin/cargo", "graded"]),
+        &start(&["/tools/bin/cargo", "b"]),
+        &start(&["/tools/bin/cargo", "run", "--package", "xtask"]),
+        &start(&["/usr/bin/env", "/tools/bin/cargo", "build"]),
+        &start(&["/usr/bin/make", "build"]),
+        &|r| r.argv = vec!["/usr/bin/make".into()],
+        // Another output folder, profile or target.
+        &output("/tmp/out/x", "x/debug/libunits.rlib"),
+        &output("/tmp/out/debug", "debug/debug/libunits.rlib"),
+        &add(&["--target-dir=/tmp/out/x"]),
+        &add(&["--release"]),
+        &add(&["--features", "more"]),
+        &|r| {
+            add(&["--profile", "examples"])(r);
+            r.artifact = "examples/libunits.rlib".into();
+        },
+        &|r| {
+            add(&["--target", "x86_64-unknown-linux-gnu"])(r);
+            r.artifact = "x86_64-unknown-linux-gnu/debug/libunits.rlib".into();
+        },
+        &artifact("x86_64-unknown-linux-gnu/debug/libunits.rlib"),
+        // Another file than the one that this command builds.
+        &artifact("debug/units"),
+        &artifact("debug/libunits.so"),
+        &artifact("debug/deps/libunits.rlib"),
+        &artifact("debug/libmy-unit.rlib"),
+        &artifact("debug/liba/b.rlib"),
+        &artifact("examples/examples/tool"),
+        &|r| {
+            program(r, "tool");
+            r.artifact = "debug/other".into();
+        },
+        &|r| {
+            r.argv.splice(3..4, ["--example".into(), "tool".into()]);
+            r.artifact = "debug/examples/tool".into();
+        },
+        &|r| program(r, "examples/tool"),
+        // Less than the whole command.
+        &|r| r.argv.truncate(4),
+        &|r| drop(r.argv.remove(2)),
+        &|r| r.argv[7] = "target.x86_64-unknown-linux-gnu.linker=cc".into(),
+        // A linker that the approval does not name, such as one of the project.
+        &|r| *r = rust::recipe("units", "/work/cc"),
+        &|r| *r = rust::recipe("units", "/usr/bin/cc"),
+        &|r| *r = rust::recipe("units", "gcc"),
+        &|r| r.packages_digest = pin(),
+        &|r| r.services_digest = pin(),
+    ];
+    for (number, change) in refused.into_iter().enumerate() {
+        let refused = changed(change);
+        let Err(Error::Unsupported(message)) = named(&refused) else {
+            panic!("accepted {number}: {:?}", refused.recipe);
+        };
+        assert!(message.contains("bench prepare"), "{message}");
+        // Nobody can approve it with a document from elsewhere either.
+        let mut pin = named(&record).unwrap();
+        pin.prepared_digest = refused.digest().try_into().unwrap();
+        assert_eq!(
+            opened(&base, &refused, pin),
+            Err(Error::Unsupported(message))
+        );
+    }
+}
+
+/// Open the project with a document that names this record.
+fn opened(base: &Tree, record: &Record, pin: Verification) -> Result<()> {
+    let dir = crate::broker::tests::Scratch::new();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let capacity = Capacity {
+        available: Limits::FIXTURE,
+        committed: Limits::default(),
+        emergency: Limits::default(),
+        enforced: true,
+    };
+    let (tools, approved) = (Installation::default(), pin.digest());
+    Project::open(&store, base, record, tools, pin, &approved, capacity).map(|_| ())
 }
 
 #[test]
@@ -368,6 +520,20 @@ fn collector_keeps_check_names_private_and_never_trusts_a_report() {
                 ("private".into(), Some("PASS".into())),
             ]))
         );
+    }
+    for (reply, expected) in [
+        (json!("broken"), Observation::Broken),
+        (
+            json!({"unresolved":"ghost"}),
+            Observation::Unresolved("ghost".into()),
+        ),
+        (json!("unlinked"), Observation::Unlinked),
+    ] {
+        let mut replies = vec![serde_json::from_value(reply).unwrap()];
+        let seen = collect(&base, &record.recipe, &pin, &edited, &questions, |_, _| {
+            replies.pop()
+        });
+        assert_eq!(seen, Some(expected));
     }
     for response in [
         None,

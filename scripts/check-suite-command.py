@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Give the suite commands good and bad input for a synthetic library.
+"""Give the suite commands and plan good and bad input for a synthetic library.
 
 The saved environment is written here, independently of the prepare command.
-Nothing is built, so no sandbox or toolchain is needed. Validate and freeze
-only refuse here. check-prepare-command.py --lab runs the whole sequence."""
+Nothing is built, so no sandbox or toolchain is needed. Validate, freeze and
+plan only refuse here. check-prepare-command.py --lab runs the whole sequence."""
 import copy
 from hashlib import sha256
 import json
@@ -100,6 +100,21 @@ validators["validate"].validate(refusal)
 for change in [dict(reason="config"), dict(reason="ok"), dict(refs=IDS), dict(next=["freeze_suite"])]:
     assert not validators["validate"].is_valid({**refusal, **change}), f"a refusal accepts {change}"
 
+# Only a person can lock a plan, so its result is always a refusal.
+schema = load(commands / "plan-result.schema.json")
+Validator.check_schema(schema)
+validators["plan"] = Validator(schema)
+refusal = load(commands / "plan-result.example.json")
+validators["plan"].validate(refusal)
+FAULT = dict(file="agent", reason="model")
+for change in [dict(exit_code=0, reason="ok"), dict(refs={"plan_id": "plan_" + "d" * 32}), dict(next=[]), dict(reason="incomplete"),
+               dict(faults=[]), dict(faults=[FAULT, FAULT]), dict(faults=[dict(FAULT, detail="secret")]),
+               dict(faults=[dict(FAULT, file="cases")]), dict(command="run"), dict(schema_version="1.0")]:
+    assert not validators["plan"].is_valid({**refusal, **change}), f"the result of plan accepts {change}"
+alone = dict(refusal, reason="approval_required", next=["authorize"])
+assert not validators["plan"].is_valid(alone), "a question has no faults"
+validators["plan"].validate({name: value for name, value in alone.items() if name != "faults"})
+
 if len(sys.argv) > 1:
     bench = Path(sys.argv[1]).resolve()
 else:
@@ -128,17 +143,21 @@ with tempfile.TemporaryDirectory() as folder:
         path.write_bytes(compact(dict(record=record, digest=digest(record))))
         path.chmod(0o600)
 
-    def prepare(number, target="--lib", toolchain=None, **change):
-        """What bench prepare saves for this library, without building it."""
+    def prepare(number, program=None, toolchain=None, **change):
+        """What bench prepare saves for the library or this program, without building it."""
         inventory = discover()
         manifest = (home / inventory / "manifest.json").read_bytes()
         snapshot = load(home / inventory / "inventory.json")["snapshot_digest"]
         prepared = load(suite / "prepared/example.json")["record"]
         prepared.update(manifest_digest=digest(manifest), snapshot_digest=snapshot,
                         lockfiles={"Cargo.lock": digest((project / "Cargo.lock").read_bytes())})
-        prepared["recipe"].update(argv=["/tools/bin/cargo", "build", "--frozen", target])
-        prepared["tools"].update({f"/tools/bin/{tool}": prepared["tools"]["/tools/bin/cargo"]
-                                  for tool in ["rustc", "rustdoc"]})
+        prepared["recipe"].update(
+            argv=["/tools/bin/cargo", "build", "--frozen", *(["--bin", program] if program else ["--lib"]),
+                  "--config", "profile.dev.incremental=false", "--config",
+                  'target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc"', "--jobs", "1", "--target-dir", "/tmp/out"],
+            artifact="debug/" + (program or "libprices.rlib"))
+        prepared["tools"].update({tool: prepared["tools"]["/tools/bin/cargo"]
+                                  for tool in ["/tools/bin/rustc", "/tools/bin/rustdoc", "/usr/bin/gcc"]})
         service = change.pop("service", None)
         if service:
             prepared["recipe"]["services_digest"] = digest(service)
@@ -146,6 +165,7 @@ with tempfile.TemporaryDirectory() as folder:
             prepared["recipe"]["packages_digest"] = "c" * 64
         for tool in change.pop("without", []):
             del prepared["tools"][f"/tools/bin/{tool}"]
+        prepared["recipe"].update(change.pop("recipe", {}))
         prepared.update(change)
         name = "environment_" + format(number, "032x")
         store(name, dict(format="environment-stage-1", id=name, inventory_id=inventory, prepared_digest=digest(prepared),
@@ -169,7 +189,8 @@ with tempfile.TemporaryDirectory() as folder:
     def call(*args, code=2, reason, step="build"):
         before = snapshot()
         try:
-            out = subprocess.run([bench, "--ci", "--format", "json", "suite", step, *args], env=env, cwd=tmp,
+            command = [step] if step == "plan" else ["suite", step]
+            out = subprocess.run([bench, "--ci", "--format", "json", *command, *args], env=env, cwd=tmp,
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
         except subprocess.TimeoutExpired:
             raise AssertionError(f"still waiting: {args}") from None
@@ -341,17 +362,22 @@ with tempfile.TemporaryDirectory() as folder:
 
     # An environment that cannot be used says what to do.
     for number, options, reason, text in [
-        (3, dict(target="--bin"), "config", "The cases file needs changes"),
+        (3, dict(program="prices"), "config", "The cases file needs changes"),
         (4, dict(service={"format": "http-sqlite-1"}), "unsupported", "only grade Rust projects"),
         (5, dict(packages=True), "unsupported", "without registry packages"),
         (6, dict(without=["rustdoc"]), "config", "prepared without rustdoc"),
         (7, dict(lockfiles={"Cargo.lock": "b" * 64}), "config", "Prepare it again."),
+        # The probe does not fit this build either. Changing it would not help.
+        (9, dict(recipe=dict(argv=["/tools/bin/rustc", "src/lib.rs"])), "config", "Run bench prepare for the project again"),
     ]:
         other = ["--environment", prepare(number, **options), *use[2:]]
         data = call(*other, reason=reason)
         assert text in data["message"], data
         if number > 3:
             assert "faults" not in data and "The file" not in person(*other)[1], "the cases are not at fault"
+        else:
+            assert data["faults"] == [dict(reason="probe")], data
+            assert "This environment builds a program." in person(*other)[1], "say which probe fits"
 
     # Validate and freeze. They never run anything here, because no tool is the prepared one.
     def flags(kind, *names):
@@ -366,6 +392,19 @@ with tempfile.TemporaryDirectory() as folder:
             assert call(*wrong, step=step, reason="usage")["refs"] == {}, "use of an invalid argument"
         message = call(*flags(kind, one, two), step=step, reason="invalid_artifact")["message"]
         assert ("bench suite build" if step == "validate" else "bench suite validate") in message, message
+    # Plan. Without a frozen suite it reads no other file.
+    plan = ["--suite", f"suite_{absent}", "--agent", "agent.json", "--setup", "setup.json"]
+    for wrong in [[], plan[:4], plan[2:], plan + plan[:2], [*plan, "--yes", "y"], [*plan[:5], ""], ["--suite", absent, *plan[2:]],
+                  ["--suite", f"suite_{absent[1:]}", *plan[2:]],
+                  *([*plan, "--profiles", names] for names in ["ordinary", "bare,current", "ordinary,ordinary", "ordinary,best", "ordinary,"]),
+                  *([*plan, flag, number] for flag, number in [("--repetitions", "0"), ("--repetitions", "101"), ("--repetitions", "x"),
+                                                               ("--timeout-seconds", "0"), ("--timeout-seconds", "86341")])]:
+        call(*wrong, step="plan", reason="usage")
+    for flag in ["--config", "--max-workers", "--max-spend-usd-micros", "--fail-on-new-regression"]:
+        call(*plan, flag, "1", step="plan", reason="unsupported")
+    for more in [[], ["--profiles", "current,ordinary", "--repetitions", "100", "--timeout-seconds", "86340"]]:
+        message = call(*plan, *more, step="plan", reason="invalid_artifact")["message"]
+        assert "bench suite freeze" in message, message
     other = ["--environment", prepare(8, toolchain=list(b"/nowhere")), *use[2:]]
     ids, more = (call(*other, code=0, reason="ok")["refs"]["candidate_ids"] for _ in range(2))
     message = call(*flags("candidate", ids[0], more[1]), step="validate", reason="config")["message"]

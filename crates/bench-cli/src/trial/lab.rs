@@ -208,6 +208,12 @@ def connect(family, address):
         client.settimeout(1)
         client.connect(address)
 
+def missing(family):
+    try:
+        socket.socket(family, socket.SOCK_DGRAM).close()
+    except OSError as error:
+        return error.errno == 97  # EAFNOSUPPORT
+
 with open("/proc/net/unix") as file:
     names = [line.split()[7] for line in file.readlines()[1:] if len(line.split()) > 7]
 answer({
@@ -222,12 +228,14 @@ answer({
     "capabilities": [l.split()[1] for l in open("/proc/self/status") if l.startswith("CapEff")],
     "links": [name for _, name in socket.if_nameindex()],
     "sockets": names,
+    "families": [n for n in (1, 2, 16, 17, 38, 40) if not missing(n)],
     "internet": errno(lambda: connect(socket.AF_INET, ("192.0.2.1", 443))),
     "manager": errno(lambda: connect(socket.AF_UNIX, "/run/user/1000/bus")),
     "usr": errno(lambda: open("/usr/new", "w")),
     "slash": errno(lambda: open("/new", "w")),
     "adapter": errno(lambda: open("/adapter", "a")),
     "keys": errno(lambda: syscall(250, 0, -4, 0)),
+    "ring": errno(lambda: syscall(425, 1, None)),
     "key names": errno(lambda: open("/proc/keys")),
     "boot options": errno(lambda: open("/proc/cmdline")),
     "namespace": errno(lambda: syscall(272, 0x10000000)) is not None,
@@ -267,11 +275,16 @@ answer({
         "capabilities": ["0000000000000000"],
         "links": ["lo"],
         "sockets": [],
+        // Local sockets, IPv4, and questions about the empty network. No raw
+        // packets, kernel ciphers or vsock.
+        "families": [1, 2, 16],
         "internet": "Network is unreachable",
         "manager": "No such file or directory",
         "usr": "Read-only file system",
         "slash": "Read-only file system",
         "keys": denied,
+        // It opens sockets too. The kernel itself would miss an address.
+        "ring": denied,
         "key names": "Permission denied",
         "boot options": "Permission denied",
         "namespace": true,
@@ -1387,7 +1400,7 @@ fn a_conflicting_service_is_never_stopped() {
             worker: &worker,
             start: runner.visible(&turn.place).unwrap().1,
             limits: &limits,
-            memory: memory(&plan, &limits, &worker).unwrap(),
+            memory: memory(plan.draft().starts(), &limits, &worker).unwrap(),
             seconds: 30,
         })
         .unwrap();

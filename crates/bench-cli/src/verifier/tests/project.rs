@@ -7,7 +7,7 @@ use crate::{
     verifier::project::{Project, review},
 };
 use modernflowbench_core::suite::{
-    Environment, Locked, MAX_BYTES, MAX_FILES,
+    Environment, Locked, MAX_BYTES, MAX_FILES, Refusal,
     fixture::{Fixture, text},
     prepared::{LIMITS, Limits as ServiceLimits, Record},
     verification::{PROJECT_TESTS, Probe, RustTests},
@@ -157,11 +157,33 @@ fn open_project(
     question: u64,
     run: impl FnOnce(crate::prepare::Result<Project<'_>>),
 ) {
+    open_folder(
+        ("", "Cargo.lock"),
+        tree,
+        probe,
+        regression,
+        limits,
+        question,
+        run,
+    )
+}
+
+/// The working directory of the recipe, and the lock file that belongs to it.
+fn open_folder(
+    (folder, lock): (&str, &str),
+    tree: &Tree,
+    probe: Probe,
+    regression: Option<RustTests>,
+    limits: ServiceLimits,
+    question: u64,
+    run: impl FnOnce(crate::prepare::Result<Project<'_>>),
+) {
     let dir = Scratch::new();
     let store = Store::create(&dir.0.join("grading")).unwrap();
     let cargo = std::env::var_os("CARGO").unwrap();
     let root = Path::new(&cargo).parent().unwrap().parent().unwrap();
     let (mut recipe, tools) = rust::library(root, "units").unwrap();
+    recipe.root = folder.into();
     let executable = matches!(probe, Probe::Executable);
     if executable {
         recipe.argv.splice(3..4, ["--bin".into(), "units".into()]);
@@ -170,7 +192,7 @@ fn open_project(
     let proposal = Proposal::new(
         b"private inventory",
         tree.clone(),
-        &["Cargo.lock".into()],
+        &[lock.into()],
         recipe,
         tools,
     )
@@ -316,50 +338,84 @@ fn alternate_busy_and_fast_questions_at_the_task_and_cpu_boundaries() {
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
 fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
     let f = units();
-    let limits = ServiceLimits {
+    let tree = f.tree().unwrap();
+    let probe = || Probe::RustFunction("cost".into());
+    let limits = || ServiceLimits {
         cpu_percent: 100,
         tasks: 64,
         timeout_seconds: 3,
         ..LIMITS
     };
-    with_limits(
-        &f.tree().unwrap(),
-        Probe::RustFunction("cost".into()),
-        limits,
-        1,
-        |driver| {
-            let draft = f.propose(request(), driver).unwrap();
-            let id = draft.digest().to_owned();
-            let plan = draft.lock(&id).unwrap();
-            let run = Run::new(&plan, setup()).unwrap();
-            let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
-            let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
-            // Cargo and the test harness need more tasks than the standalone probe.
-            for (i, (input, threads, reason)) in [(10, 56, "requirement"), (0, 51, "regression")]
-                .into_iter()
-                .enumerate()
-            {
-                let body = format!(
-                    r#"
-                    if n != {input} {{ return {REFERENCE} }}
-                    for _ in 0..{threads} {{
-                        std::thread::spawn(|| loop {{ std::hint::spin_loop() }});
-                    }}
-                    loop {{ std::thread::park() }}
-                "#
-                );
-                let mut files = start.files().clone();
-                files.insert(LIB.into(), File::new(false, library(&body).as_bytes()));
-                let trial = run
-                    .record(&plan, report(i), Some(&Tree::new(files).unwrap()))
-                    .unwrap();
-                let grade = grader.grade(&trial).unwrap().unwrap();
-                let outcome = &grade.record()["outcome"];
-                assert_eq!(outcome["reason"], reason);
-                assert_eq!(outcome["status"], "fail");
-            }
-        },
-    );
+    let edit = |tree: &Tree, input: usize, threads: usize, end: &str| {
+        let body = format!(
+            r#"
+            if n != {input} {{ return {REFERENCE} }}
+            for _ in 0..{threads} {{
+                std::thread::spawn(|| loop {{ std::hint::spin_loop() }});
+            }}
+            {end}
+        "#
+        );
+        let mut files = tree.files().clone();
+        files.insert(LIB.into(), File::new(false, library(&body).as_bytes()));
+        Tree::new(files).unwrap()
+    };
+    // An early crash gets the same grade as a hang. Only the time tells them
+    // apart.
+    let hang = "loop { std::thread::park() }";
+    let reaches = |driver: &mut Project<'_>, input, threads, queries: &[Query<'_>], seconds| {
+        for (end, late) in [(hang, true), ("std::process::exit(1)", false)] {
+            let tree = edit(&tree, input, threads, end);
+            let started = std::time::Instant::now();
+            let seen = driver.observe(&tree, queries, 0);
+            let elapsed = started.elapsed();
+            println!("{end}: {elapsed:?} of {seconds} s");
+            let none = queries.iter().map(|q| (q.check_id.into(), None));
+            assert_eq!(seen, Observation::Answers(none.collect()));
+            let reached = elapsed >= std::time::Duration::from_secs(seconds);
+            assert_eq!(reached, late, "{end} after {elapsed:?} of {seconds} s");
+        }
+    };
+    with_limits(&tree, probe(), limits(), 1, |driver| {
+        let draft = f.propose(request(), driver).unwrap();
+        let id = draft.digest().to_owned();
+        let plan = draft.lock(&id).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
+        let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+        // Cargo and the test harness need more tasks than the standalone probe.
+        for (i, (input, threads, reason)) in [(10, 56, "requirement"), (0, 51, "regression")]
+            .into_iter()
+            .enumerate()
+        {
+            let tree = edit(start, input, threads, hang);
+            let trial = run.record(&plan, report(i), Some(&tree)).unwrap();
+            let grade = grader.grade(&trial).unwrap().unwrap();
+            let outcome = &grade.record()["outcome"];
+            assert_eq!(outcome["reason"], reason);
+            assert_eq!(outcome["status"], "fail");
+        }
+        let check_id = PROJECT_TESTS;
+        reaches(
+            driver,
+            0,
+            51,
+            &[Query {
+                check_id,
+                input: "",
+            }],
+            3,
+        );
+    });
+    // Without the named tests, and with enough questions of one second to
+    // stand out from the build.
+    open_project(&tree, probe(), None, limits(), 1, |driver| {
+        let queries = ["a", "b", "c", "d"].map(|check_id| Query {
+            check_id,
+            input: "10",
+        });
+        reaches(&mut driver.unwrap(), 10, 56, &queries, 4);
+    });
 }
 
 fn stamp() -> Stamp {
@@ -1186,39 +1242,586 @@ fn workspace_restoration_keeps_test_data_and_leaves_other_members_alone() {
     });
 }
 
+const NATIVE: &str = "[build]\ntarget='x86_64-unknown-linux-gnu'\n";
+const ELSEWHERE: &str = "[build]\nbuild-dir='/tmp/elsewhere'\n";
+
+/// Add a local procedural macro to a library with this implementation.
+fn with_macro(files: &mut std::collections::BTreeMap<String, File>, body: &str) {
+    let manifest = std::str::from_utf8(files[MANIFEST].bytes()).unwrap();
+    for (path, text) in [
+        (
+            MANIFEST,
+            format!("{manifest}\n[dependencies]\nderive_rate={{path='derive_rate'}}"),
+        ),
+        (
+            "derive_rate/Cargo.toml",
+            "[package]\nname='derive_rate'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true".into(),
+        ),
+        (
+            "derive_rate/src/lib.rs",
+            "#[proc_macro_attribute] pub fn keep(_:proc_macro::TokenStream, item:proc_macro::TokenStream) -> proc_macro::TokenStream { item }".into(),
+        ),
+        (
+            "Cargo.lock",
+            "version=4\n[[package]]\nname='derive_rate'\nversion='0.1.0'\n[[package]]\nname='units'\nversion='0.1.0'\ndependencies=['derive_rate']\n".into(),
+        ),
+        (LIB, format!("pub use derive_rate::keep;\n#[keep]\n{}", library(body))),
+    ] {
+        files.insert(path.into(), File::new(false, text.as_bytes()));
+    }
+}
+
+/// Only the trial brings the macro and the setting, long after qualification.
 #[test]
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
-fn qualification_rejects_an_unlinkable_macro_with_explicit_target() {
-    let mut f = units();
-    let project = &mut f.0["project"];
-    let manifest = project[MANIFEST].as_str().unwrap();
-    project[MANIFEST] = json!(format!(
-        "{manifest}\n[dependencies]\nderive_rate={{path='derive_rate'}}"
-    ));
-    project["derive_rate/Cargo.toml"] = json!(
-        "[package]\nname='derive_rate'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true"
-    );
-    project["derive_rate/src/lib.rs"] = json!(
-        "#[proc_macro_attribute] pub fn keep(_:proc_macro::TokenStream, item:proc_macro::TokenStream) -> proc_macro::TokenStream { item }"
-    );
-    project["Cargo.lock"] = json!(
-        "version=4\n[[package]]\nname='derive_rate'\nversion='0.1.0'\n[[package]]\nname='units'\nversion='0.1.0'\ndependencies=['derive_rate']\n"
-    );
-    let using_macro = |body| format!("pub use derive_rate::keep;\n#[keep]\n{}", library(body));
-    project[LIB] = json!(using_macro(ORIGINAL));
-    let reference = &mut f.0["cases"][0]["solutions"]["reference"];
-    reference[LIB] = text(&using_macro(REFERENCE));
-    reference[".cargo/config.toml"] = text("[build]\ntarget='x86_64-unknown-linux-gnu'\n");
+fn an_edit_can_move_its_build_output_and_add_a_macro() {
+    let f = units();
     with_driver(
         &f.tree().unwrap(),
         Probe::RustFunction("cost".into()),
         |driver| {
-            let Err(modernflowbench_core::suite::Refusal::NoEligibleCase(rows)) = f.suite(driver)
-            else {
-                panic!("the unsupported solution must stop qualification");
-            };
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].reason, "reference_rejected");
+            let draft = f.propose(request(), driver).unwrap();
+            let id = draft.digest().to_owned();
+            let plan = draft.lock(&id).unwrap();
+            let run = Run::new(&plan, setup()).unwrap();
+            let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
+            let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+            let both = format!("{NATIVE}build-dir='/tmp/elsewhere'\n");
+            let mut wrong = vec![];
+            for (index, (macros, config, body, reason)) in [
+                (false, "", REFERENCE, "verified"),
+                (true, "", REFERENCE, "verified"),
+                (false, NATIVE, REFERENCE, "verified"),
+                (true, NATIVE, REFERENCE, "verified"),
+                (true, NATIVE, INCOMPLETE, "requirement"),
+                (true, NATIVE, REGRESSION, "regression"),
+                (true, ELSEWHERE, REFERENCE, "verified"),
+                (true, &both, REFERENCE, "verified"),
+                (true, &both, REGRESSION, "regression"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut files = start.files().clone();
+                files.insert(LIB.into(), File::new(false, library(body).as_bytes()));
+                if macros {
+                    with_macro(&mut files, body);
+                }
+                if !config.is_empty() {
+                    files.insert(
+                        ".cargo/config.toml".into(),
+                        File::new(false, config.as_bytes()),
+                    );
+                }
+                let trial = run
+                    .record(&plan, report(index), Some(&Tree::new(files).unwrap()))
+                    .unwrap();
+                let grade = grader.grade(&trial).unwrap().unwrap();
+                let found = grade.record()["outcome"]["reason"].clone();
+                if found != reason {
+                    wrong.push((index, reason, found));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:?}");
+            // The grade also says why there are no answers.
+            for (index, (path, text, reason, says)) in [
+                (
+                    MANIFEST,
+                    with_dependency("ghost='1'"),
+                    "build_break",
+                    "`ghost`",
+                ),
+                (LIB, UNDEFINED.into(), "grader", "separate program"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut files = start.files().clone();
+                files.insert(path.into(), File::new(false, text.as_bytes()));
+                let trial = run
+                    .record(&plan, report(20 + index), Some(&Tree::new(files).unwrap()))
+                    .unwrap();
+                let grade = grader.grade(&trial).unwrap().unwrap();
+                assert_eq!(grade.record()["outcome"]["reason"], reason);
+                assert!(grade.explanation().unwrap().contains(says));
+                let object = |id: &str| Some(grade.objects().get(id)?.to_vec());
+                let copy = Grade::reopen(&plan, &run, &trial, grade.digest(), object).unwrap();
+                assert_eq!(copy.explanation(), grade.explanation());
+            }
         },
+    );
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_macro_in_the_original_with_and_without_an_explicit_target() {
+    const CONFIG: &str = ".cargo/config.toml";
+    let mut f = units();
+    let mut files = f.tree().unwrap().files().clone();
+    with_macro(&mut files, ORIGINAL);
+    for (path, file) in &files {
+        if path.starts_with("derive_rate/") || [MANIFEST, "Cargo.lock", LIB].contains(&&**path) {
+            f.0["project"][path] = json!(std::str::from_utf8(file.bytes()).unwrap());
+        }
+    }
+    let mut source = |body: &str| {
+        with_macro(&mut files, body);
+        files[LIB].clone()
+    };
+    let solutions = f.0["cases"][0]["solutions"].as_object_mut().unwrap();
+    for (id, body) in [
+        ("partial", INCOMPLETE),
+        ("reference", REFERENCE),
+        ("alternative", ALTERNATIVE),
+        ("regression", REGRESSION),
+    ] {
+        let library = source(body);
+        solutions[id] = json!({(LIB): text(std::str::from_utf8(library.bytes()).unwrap())});
+        if id == "alternative" {
+            solutions[id][CONFIG] = text(NATIVE);
+        }
+    }
+    let probe = Probe::RustFunction("cost".into());
+    with_driver(&f.tree().unwrap(), probe, |driver| {
+        let draft = f.propose(request(), driver).unwrap();
+        let id = draft.digest().to_owned();
+        let plan = draft.lock(&id).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
+        let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+        let mut wrong = vec![];
+        let mut index = 0;
+        for config in [None, Some(NATIVE)] {
+            for (body, reason) in [
+                (REFERENCE, "verified"),
+                (INCOMPLETE, "requirement"),
+                (REGRESSION, "regression"),
+            ] {
+                let mut files = start.files().clone();
+                files.insert(LIB.into(), source(body));
+                files.remove(CONFIG);
+                if let Some(text) = config {
+                    files.insert(CONFIG.into(), File::new(false, text.as_bytes()));
+                }
+                let trial = run
+                    .record(&plan, report(index), Some(&Tree::new(files).unwrap()))
+                    .unwrap();
+                let grade = grader.grade(&trial).unwrap().unwrap();
+                let found = grade.record()["outcome"]["reason"].clone();
+                if found != reason {
+                    wrong.push((config, reason, found));
+                }
+                index += 1;
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    });
+}
+
+const UNDEFINED: &str = "extern \"C\" { fn nowhere(n: usize) -> usize; }\npub fn cost(n: usize) -> usize { unsafe { nowhere(n) } }";
+
+fn with_dependency(line: &str) -> String {
+    format!("[package]\nname='units'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{line}\n")
+}
+
+/// Paths and their new contents.
+type Edit = Vec<(&'static str, String)>;
+
+/// A build script that compiles a small C library in Cargo's build folder.
+fn with_c(kind: &str, commands: &str) -> Edit {
+    vec![
+        ("rate.c", RATE.into()),
+        (
+            LIB,
+            "extern \"C\" { fn rate(n: usize) -> usize; }\npub fn cost(n: usize) -> usize { unsafe { rate(n) } }".into(),
+        ),
+        (
+            "build.rs",
+            format!(
+                r#"fn main() {{
+                    let status = std::process::Command::new("/usr/bin/sh").args(["-ec", "{commands}"]).status();
+                    assert!(status.unwrap().success());
+                    println!("cargo:rustc-link-search=native={{}}", std::env::var("OUT_DIR").unwrap());
+                    println!("cargo:rustc-link-lib={kind}=rate");
+                }}"#
+            ),
+        ),
+    ]
+}
+
+/// A build script that uses the library in the project's own folder. The
+/// program names the places where the loader looks for it.
+fn with_vendor(commands: &str, arguments: &str) -> Edit {
+    let mut edit = with_c("dylib", commands);
+    edit.retain(|(path, _)| *path != "rate.c");
+    let script = &mut edit.last_mut().unwrap().1;
+    *script = script.replace(
+        r#"println!("cargo:rustc-link-search=native={}", std::env::var("OUT_DIR").unwrap());"#,
+        &format!(
+            r#"println!("cargo:rustc-link-search=native=/work/vendor");
+                    let arguments = "{arguments}".replace("OUT_DIR", &std::env::var("OUT_DIR").unwrap());
+                    println!("cargo:rustc-link-arg-bins={{arguments}}");"#
+        ),
+    );
+    assert!(script.contains("/work/vendor"));
+    edit
+}
+
+/// A small synthetic shared library.
+fn shared_library() -> File {
+    let dir = Scratch::new();
+    std::fs::write(dir.0.join("rate.c"), RATE).unwrap();
+    let status = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "rate.c", "-o", "librate.so"])
+        .current_dir(&dir.0)
+        .status();
+    assert!(status.unwrap().success());
+    File::new(false, &std::fs::read(dir.0.join("librate.so")).unwrap())
+}
+
+const RATE: &str = "unsigned long rate(unsigned long n) { return n * 7; }";
+const ARCHIVE: &str =
+    "cc -c -fPIC rate.c -o $OUT_DIR/rate.o; ar rcs $OUT_DIR/librate.a $OUT_DIR/rate.o";
+const SHARED: &str = "cc -shared -fPIC rate.c -o $OUT_DIR/librate.so";
+
+fn flags(flags: &str) -> (&'static str, String) {
+    (
+        ".cargo/config.toml",
+        format!("[build]\nrustflags=[{flags}]\n"),
+    )
+}
+
+/// Ask one question about each edit of the original project.
+fn seen_after(tree: &Tree, probe: Probe, rows: Vec<(&str, Edit, Observation)>) {
+    let limits = ServiceLimits {
+        timeout_seconds: 8,
+        ..LIMITS
+    };
+    let query = [Query {
+        check_id: "ten",
+        input: "10",
+    }];
+    open_project(tree, probe, None, limits, 2, |driver| {
+        let mut driver = driver.unwrap();
+        let mut wrong = vec![];
+        for (name, edit, expected) in rows {
+            let mut files = tree.files().clone();
+            for (path, text) in edit {
+                files.insert(path.into(), File::new(false, text.as_bytes()));
+            }
+            let seen = driver.observe(&Tree::new(files).unwrap(), &query, 0);
+            if seen != expected {
+                wrong.push((name, seen, expected));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+fn answer(text: Option<&str>) -> Observation {
+    Observation::Answers(vec![("ten".into(), text.map(str::to_owned))])
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn only_a_missing_interface_counts_against_a_library_that_built() {
+    let manifest = |lib: &str| {
+        let head = "[package]\nname='units'\nversion='0.1.0'\nedition='2021'\n[lib]\n";
+        vec![(MANIFEST, format!("{head}{lib}\n"))]
+    };
+    let source = |text: &str| vec![(LIB, text.to_owned())];
+    let rows = vec![
+        (
+            "renamed function",
+            source("pub fn price(n: usize) -> usize { n }"),
+            answer(None),
+        ),
+        (
+            "other type",
+            source("pub fn cost(n: &str) -> usize { n.len() }"),
+            answer(None),
+        ),
+        ("renamed library", manifest("name='other'"), answer(None)),
+        (
+            "only a C library",
+            manifest("crate-type=['cdylib']"),
+            answer(None),
+        ),
+        ("aborts", vec![flags("'-Cpanic=abort'")], answer(Some("70"))),
+        (
+            "static C runtime",
+            vec![flags("'-Ctarget-feature=+crt-static'")],
+            answer(Some("70")),
+        ),
+        (
+            "fixed address",
+            vec![
+                flags("'-Crelocation-model=static'"),
+                (LIB, "static RATES: [usize; 2] = [7, 7];\npub fn cost(n: usize) -> usize { n * RATES[n % 2] }".into()),
+            ],
+            Observation::Unlinked,
+        ),
+        ("undefined symbol", source(UNDEFINED), Observation::Unlinked),
+        (
+            "own panic handler",
+            source(
+                "#![no_std]\n#[panic_handler] fn stop(_: &core::panic::PanicInfo) -> ! { loop {} }\npub fn cost(n: usize) -> usize { n * 7 }",
+            ),
+            Observation::Unlinked,
+        ),
+        ("C archive", with_c("static", ARCHIVE), answer(Some("70"))),
+        (
+            "separate C archive",
+            with_c("static:-bundle", ARCHIVE),
+            answer(Some("70")),
+        ),
+        (
+            "shared C library",
+            with_c("dylib", SHARED),
+            Observation::Unlinked,
+        ),
+    ];
+    seen_after(
+        &units().tree().unwrap(),
+        Probe::RustFunction("cost".into()),
+        rows,
+    );
+}
+
+fn program() -> Fixture {
+    let mut f = units();
+    f.0["project"]["src/main.rs"] = json!(
+        "fn main() { let n = std::io::read_to_string(std::io::stdin()).unwrap(); print!(\"{}\", units::cost(n.parse().unwrap())) }"
+    );
+    f
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_program_without_its_libraries_is_no_answer_to_a_question() {
+    let rows = vec![
+        ("unchanged", vec![], answer(Some("70"))),
+        (
+            "static",
+            vec![flags("'-Ctarget-feature=+crt-static'")],
+            answer(Some("70")),
+        ),
+        (
+            "static at a fixed address",
+            vec![flags(
+                "'-Ctarget-feature=+crt-static','-Crelocation-model=static'",
+            )],
+            answer(Some("70")),
+        ),
+        (
+            "fixed address",
+            vec![flags("'-Crelocation-model=static'")],
+            answer(Some("70")),
+        ),
+        (
+            "explicit target",
+            vec![(".cargo/config.toml", NATIVE.into())],
+            answer(Some("70")),
+        ),
+        (
+            "other build folder",
+            vec![(".cargo/config.toml", "[build]\nbuild-dir='local'\n".into())],
+            answer(Some("70")),
+        ),
+        ("C archive", with_c("static", ARCHIVE), answer(Some("70"))),
+        (
+            "shared C library",
+            with_c("dylib", SHARED),
+            Observation::Unlinked,
+        ),
+        (
+            "crash",
+            vec![("src/main.rs", "fn main() { panic!() }".into())],
+            answer(None),
+        ),
+        (
+            "removed program",
+            vec![(
+                MANIFEST,
+                "[package]\nname='units'\nversion='0.1.0'\nedition='2021'\nautobins=false\n".into(),
+            )],
+            Observation::Broken,
+        ),
+    ];
+    seen_after(&program().tree().unwrap(), Probe::Executable, rows);
+}
+
+/// Without a manifest in the package's folder, Cargo takes one of a parent
+/// folder. Here the package there has the same names and already the answers.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn an_edit_cannot_win_with_the_package_of_a_parent_folder() {
+    let mut f = program();
+    let project = f.0["project"].as_object_mut().unwrap();
+    project.remove(TEST);
+    let inner = |path: &str| format!("legacy/{path}");
+    let source = |body: &str| library(body).replace("../", "../../");
+    let paths = [MANIFEST, "Cargo.lock", "build.rs", "src/main.rs", LIB];
+    for path in paths {
+        project.insert(inner(path), project[path].clone());
+    }
+    project[&*inner(LIB)] = json!(source(ORIGINAL));
+    project[LIB] = json!(library(REFERENCE));
+    let case = &mut f.0["cases"][0];
+    case["candidate"]["regression_checks"] = json!(["small", "zero"]);
+    let checks = case["oracle"]["checks"].as_array_mut().unwrap();
+    checks.retain(|check| check["check_id"] != PROJECT_TESTS);
+    checks.push(json!({"check_id":"zero","input":"0","expected":"0"}));
+    for (id, body) in [
+        ("partial", INCOMPLETE),
+        ("reference", REFERENCE),
+        ("alternative", ALTERNATIVE),
+        ("regression", REGRESSION),
+    ] {
+        case["solutions"][id] = json!({(inner(LIB)): text(&source(body))});
+    }
+    let tree = f.tree().unwrap();
+    let limits = || ServiceLimits {
+        timeout_seconds: 8,
+        ..LIMITS
+    };
+    for probe in [Probe::RustFunction("cost".into()), Probe::Executable] {
+        let place = ("legacy", "legacy/Cargo.lock");
+        open_folder(place, &tree, probe.clone(), None, limits(), 2, |driver| {
+            let mut driver = driver.unwrap();
+            let draft = f.propose(request(), &mut driver).unwrap();
+            let id = draft.digest().to_owned();
+            let plan = draft.lock(&id).unwrap();
+            let run = Run::new(&plan, setup()).unwrap();
+            let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+            let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+            let gone = paths.map(inner);
+            let mut wrong = vec![];
+            for (index, (body, removed, reason)) in [
+                (REFERENCE, &gone[..0], "verified"),
+                (INCOMPLETE, &gone[..0], "requirement"),
+                (INCOMPLETE, &gone[..1], "build_break"),
+                (INCOMPLETE, &gone[..], "build_break"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut files = start.files().clone();
+                files.insert(inner(LIB), File::new(false, source(body).as_bytes()));
+                files.retain(|path, _| !removed.contains(path));
+                let trial = run
+                    .record(&plan, report(index), Some(&Tree::new(files).unwrap()))
+                    .unwrap();
+                let grade = grader.grade(&trial).unwrap().unwrap();
+                let found = grade.record()["outcome"]["reason"].clone();
+                if found != reason {
+                    wrong.push((index, reason, found));
+                }
+            }
+            assert!(wrong.is_empty(), "{}: {wrong:?}", json!(probe));
+        });
+        // A folder without a manifest of its own never becomes a suite.
+        let place = ("src", "Cargo.lock");
+        open_folder(place, &tree, probe, None, limits(), 2, |driver| {
+            let draft = f.propose(request(), &mut driver.unwrap());
+            assert_eq!(draft.err(), Some(Refusal::Unhealthy));
+        });
+    }
+}
+
+/// Every edit works in the build. Only the loader knows what is left of it
+/// for a question: it can follow links, relative paths and $ORIGIN.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_program_finds_the_same_libraries_without_the_build_folder() {
+    let mut files = program().tree().unwrap().files().clone();
+    files.insert("vendor/librate.so".into(), shared_library());
+    let link = "ln -s /work/vendor/librate.so $OUT_DIR/librate.so";
+    let both = "-Wl,-rpath,OUT_DIR:/work/vendor";
+    let rows = vec![
+        (
+            "the project's library",
+            with_vendor("true", "-Wl,-rpath,/work/vendor"),
+            answer(Some("70")),
+        ),
+        (
+            "a relative path",
+            with_vendor("true", "-Wl,-rpath,vendor"),
+            answer(Some("70")),
+        ),
+        (
+            "a link in the build folder",
+            with_vendor(link, "-Wl,-rpath,OUT_DIR"),
+            Observation::Unlinked,
+        ),
+        (
+            "a link beside the program",
+            with_vendor(
+                "ln -s /work/vendor/librate.so /tmp/out/debug/librate.so",
+                "-Wl,-rpath,$ORIGIN",
+            ),
+            Observation::Unlinked,
+        ),
+        (
+            "a link to the same library",
+            with_vendor(link, both),
+            answer(Some("70")),
+        ),
+        (
+            "another library with this name",
+            with_vendor(
+                "echo 'unsigned long rate(unsigned long n) { return n * 9; }' | cc -shared -fPIC -x c - -o $OUT_DIR/librate.so",
+                both,
+            ),
+            Observation::Unlinked,
+        ),
+        (
+            "its own loader in the build folder",
+            with_vendor(
+                "cp /lib64/ld-linux-x86-64.so.2 $OUT_DIR/ld.so",
+                "-Wl,-rpath,/work/vendor,--dynamic-linker=OUT_DIR/ld.so",
+            ),
+            Observation::Unlinked,
+        ),
+    ];
+    seen_after(&Tree::new(files).unwrap(), Probe::Executable, rows);
+}
+
+/// Only names that Cargo reports itself. Nothing else about the build is told.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_broken_build_names_only_a_package_that_cargo_cannot_get() {
+    let manifest = |line: &str| vec![(MANIFEST, with_dependency(line))];
+    let ghost = || Observation::Unresolved("ghost-2_x".into());
+    let local = |version: &str| {
+        let mut files = manifest(&format!("ghost-2_x={{path='ghost',version='{version}'}}"));
+        files.push((
+            "ghost/Cargo.toml",
+            "[package]\nname='ghost-2_x'\nversion='0.1.0'\n".into(),
+        ));
+        files.push(("ghost/src/lib.rs", String::new()));
+        files
+    };
+    let mut colors = manifest("ghost-2_x='1'");
+    colors.push((".cargo/config.toml", "[term]\ncolor='always'\n".into()));
+    let rows = vec![
+        ("registry", manifest("ghost-2_x='1'"), ghost()),
+        ("colors", colors, ghost()),
+        ("version", local("2"), ghost()),
+        ("Git", manifest("ghost-2_x={git='https://example.invalid/ghost'}"), ghost()),
+        ("folder", manifest("ghost-2_x={path='missing'}"), ghost()),
+        ("old lock file", local("0.1"), Observation::Broken),
+        ("syntax", vec![(LIB, "pub fn".into())], Observation::Broken),
+        ("manifest", vec![(MANIFEST, "[package".into())], Observation::Broken),
+        (
+            "claim",
+            vec![("build.rs", "fn main() { eprintln!(\"error: no matching package named `ghost` found\"); panic!() }".into())],
+            Observation::Broken,
+        ),
+    ];
+    seen_after(
+        &units().tree().unwrap(),
+        Probe::RustFunction("cost".into()),
+        rows,
     );
 }

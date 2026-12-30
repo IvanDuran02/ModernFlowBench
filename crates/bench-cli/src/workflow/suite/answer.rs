@@ -72,7 +72,7 @@ pub fn failed(stop: &Stop) -> Option<(u8, &'static str, &'static str)> {
         Stop::Lost(_) => (
             3,
             INCOMPLETE,
-            "Not every case has a usable result. Nothing was saved, because a limit that stops a build or an answer must not decide which cases a suite has. Try again when the computer is less busy. If the same case has no result again, change its edits, raise question_timeout_seconds, timeout_seconds or memory_mib in the cases file and run bench suite build again, or leave the case out.",
+            "Not every case has a usable result. Nothing was saved, because a limit that stops a build or an answer must not decide which cases a suite has. Try again when the computer is less busy. If the same case has no result again, change its edits, raise question_timeout_seconds, timeout_seconds or memory_mib in the cases file and run bench suite build again, or leave the case out. A project that hangs or runs out of memory on a check before anyone changed it cannot be a case for that check.",
         ),
         Stop::NoneEligible(_) => (
             2,

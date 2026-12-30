@@ -39,7 +39,7 @@ A lost reply ends the attempt as `unsettled`. Recovery never sends an open opera
 | | |
 | --- | --- |
 | Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, the [tools of a prepared project](#tools-of-a-prepared-project) and, for an installed worker, `/tools/agent` are read-only. No other folder takes files. |
-| Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, and no variable except `HOME`, `LANG`, `PATH`, those for a [supplied Cargo](#tools-of-a-prepared-project) and what a shell adds. |
+| Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, no kind of socket except Unix, IPv4, IPv6 and Netlink, no [io_uring](prepare.md#review-a-rust-build), and no variable except `HOME`, `LANG`, `PATH`, those for a [supplied Cargo](#tools-of-a-prepared-project) and what a shell adds. |
 | Rights | No capabilities, no new user namespaces, and no access to processes outside. |
 | Limits | Memory including all files, free space in each folder, processor time, processes and time. The same for all trials of a run and for every arm. The files of the largest arm are taken off the memory of all of them, so that no arm has less for its work because it starts with more. This stays so even if a worker deletes them. |
 
@@ -91,7 +91,7 @@ The [lab](#reproduce) installs a toolchain and a program below an invented login
 
 At the top of `/proc`, a worker can only read [a short list](../crates/bench-cli/src/trial/sandbox.rs) of files and folders that builds and tests use, such as `cpuinfo`, `meminfo` and `sys`. Every other file is unreadable and every other folder is empty, whichever drivers a computer has. The same holds for `/proc/sys` and its folders `fs` and `kernel`, where somebody can choose paths such as the one for memory dumps. For example, `asound` shows the name of the computer, `bus` those of input devices, and with ZFS `spl` shows data sets, which often have the login name. Something that a driver adds during a trial stays visible until that trial ends. A worker also cannot read the log of the kernel or watch other programs with `perf`, even on computers that let every user do that.
 
-The number of the user stays visible in the options of mounts, for example `uid=1000`. So do the NIS domain of a computer that has one, the name of its kernel, which somebody who builds one can choose, and the label of the file system with `/usr`. The lab does not search the installed program itself, which can contain the path where somebody built it.
+The number of the user stays visible in the options of mounts, for example `uid=1000`. So do the NIS domain of a computer that has one, the name of its kernel, which somebody who builds one can choose, and the labels and UUIDs of the file systems with `/usr` and the copies. The lab does not search the installed program itself, which can contain the path where somebody built it.
 
 **The name of the disk stays visible.** Bubblewrap shows where `/usr` and the copies are stored, for example `/dev/mapper/ann--laptop-root`. `trial::disks` returns these names. [Before a run with a real provider](https://github.com/IvanDuran02/ModernFlowBench/issues/145) the user has to see and approve them, because an agent can send them.
 

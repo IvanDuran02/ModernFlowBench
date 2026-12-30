@@ -144,6 +144,16 @@ impl Component {
     }
 }
 
+/// Every file that an agent might load and that no component owns. Decoding
+/// stops at the first one, but a person has to decide about all of them.
+pub fn unreviewed(components: &[u8], tree: &Tree) -> Result<Vec<String>> {
+    let document: Document = strict::typed(&strict::import(components)?, "components")?;
+    let rules: Vec<_> = document.components.iter().flat_map(|c| &c.paths).collect();
+    let open =
+        |path: &&String| classify(path).is_some() && !rules.iter().any(|rule| covers(rule, path));
+    Ok(tree.files().keys().filter(open).cloned().collect())
+}
+
 /// The kind of component that a file for the home directory belongs to. Only
 /// Markdown in the folder of a known agent is accepted. Discovery reports more
 /// names, because a person decides about those.

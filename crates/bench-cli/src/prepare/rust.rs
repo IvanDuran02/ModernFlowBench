@@ -11,6 +11,7 @@ use std::{
 
 pub(super) const TARGET: &str = "lib/rustlib/x86_64-unknown-linux-gnu";
 const PLUGIN: &str = "liblto_plugin.so";
+const LINKER: &str = "target.x86_64-unknown-linux-gnu.linker=";
 /// Commands that many projects ask for, although some toolchains lack them.
 /// Each needs both of its programs.
 const OPTIONAL: [(&str, [&str; 2]); 2] = [
@@ -33,11 +34,38 @@ pub fn library(root: &Path, name: &str) -> Result<(Recipe, Installation)> {
     with_support(root, name, Path::new("/usr"), gcc_support)
 }
 
-pub(super) fn recipe(name: &str, compiler: &str) -> Recipe {
-    let linker = format!(
-        "target.x86_64-unknown-linux-gnu.linker={}",
-        serde_json::json!(compiler)
-    );
+/// Change the recipe of a library into the one for a program of its package.
+pub(super) fn program(recipe: &mut Recipe, name: &str) {
+    recipe.argv.splice(3..4, ["--bin".into(), name.into()]);
+    recipe.artifact = format!("debug/{name}");
+}
+
+/// Whether `bench prepare` creates this recipe for a Rust library or program.
+/// Only the working directory, the name and the linker are free, and the linker
+/// has to be a pinned tool. With any other recipe an edit could move the file
+/// to a place that the verifier does not know, or put another one there.
+pub(crate) fn proposed(record: &Record) -> bool {
+    let recipe = &record.recipe;
+    let linker = recipe.argv.iter().find_map(|arg| arg.strip_prefix(LINKER));
+    let Some(Ok(linker)) = linker.map(serde_json::from_str::<String>) else {
+        return false;
+    };
+    let name = recipe.artifact.strip_prefix("debug/lib");
+    let name = name.and_then(|name| name.strip_suffix(".rlib"));
+    let mut expected = self::recipe(name.unwrap_or_default(), &linker);
+    if let Some([option, name]) = recipe.argv.get(3..5)
+        && option == "--bin"
+    {
+        program(&mut expected, name);
+    }
+    expected.root.clone_from(&recipe.root);
+    *recipe == expected
+        && record.tools.contains_key(&linker)
+        && recipe.artifact.matches('/').count() == 1
+}
+
+pub(crate) fn recipe(name: &str, compiler: &str) -> Recipe {
+    let linker = format!("{LINKER}{}", serde_json::json!(compiler));
     let argv = [
         "/tools/bin/cargo",
         "build",

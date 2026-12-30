@@ -293,8 +293,7 @@ fn select(
         let (kind, name) = target.split_once(':').unwrap();
         let (mut recipe, tools) = rust::library(&roots[0], name).map_err(failed)?;
         if kind == "bin" {
-            recipe.argv.splice(3..4, ["--bin".into(), name.into()]);
-            recipe.artifact = format!("debug/{name}");
+            rust::program(&mut recipe, name);
         }
         toolchain = roots.into_iter().next();
         locks.push(lock);

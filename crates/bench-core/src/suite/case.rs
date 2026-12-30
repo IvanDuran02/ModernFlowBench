@@ -360,10 +360,17 @@ impl Case {
         let mut runs = BTreeMap::new();
         let mut calibrated = BTreeMap::new();
         let mut rows = Vec::new();
+        let mut detail = None;
         for control in &self.controls {
             let tree = control.patch.apply(base)?;
-            let mut run = || session.observe(base, &tree, &queries, seed);
-            let seen = [self.shown(&run()?), self.shown(&run()?)];
+            let mut run = || -> Result<_> {
+                let seen = session.observe(base, &tree, &queries, seed)?;
+                if let (None, Some(reason)) = (&detail, &seen.reason) {
+                    detail = Some(format!("{}: {reason}", control.id));
+                }
+                Ok(self.shown(&seen))
+            };
+            let seen = [run()?, run()?];
             let tree_digest = tree.digest();
             calibrated.insert(tree_digest.to_owned(), seen[0].digest.clone());
             let evidence = session.objects.keep(&json!({"format":"control-evidence-1",
@@ -378,6 +385,7 @@ impl Case {
         }
         Ok(Proof {
             reason: self.rejection(&runs),
+            detail,
             calibrated,
             missing: runs["noop"][0].missing,
             noop: runs["noop"][0].digest.clone(),
@@ -446,6 +454,7 @@ pub(super) struct Proof {
     pub(super) rows: Vec<Value>,
     /// Why the case has to stay out. `None` makes it eligible.
     pub(super) reason: Option<&'static str>,
+    pub(super) detail: Option<String>,
     pub(super) calibrated: BTreeMap<String, String>,
     pub(super) missing: bool,
     /// Digests of what the preflight has to see again.

@@ -1,6 +1,6 @@
 //! Grading on a dedicated Linux host with the tools of an approved build.
 use crate::{
-    prepare::{Error, Installation, Result, Tools, linux},
+    prepare::{Error, Installation, Result, Tools, linux, rust},
     suite::Store,
     supervisor::{Capacity, Limits},
 };
@@ -37,14 +37,15 @@ pub fn review(
     question_timeout_seconds: u64,
 ) -> Result<Verification> {
     Record::read(&prepared.bytes(), &prepared.digest()).map_err(Error::Invalid)?;
-    if prepared.recipe.packages_digest.is_some() || prepared.recipe.services_digest.is_some() {
-        return Err(Error::Unsupported("standalone builds only"));
+    if !rust::proposed(prepared) {
+        return Err(Error::Unsupported(
+            "this version grades only Rust recipes as bench prepare creates them, without packages or services. Issue #153 is the place for more",
+        ));
     }
     if (!matches!(probe, Probe::Executable) || regression.is_some())
-        && (prepared.recipe.argv[0] != "/tools/bin/cargo"
-            || !prepared.tools.contains_key("/tools/bin/rustc"))
+        && !prepared.tools.contains_key("/tools/bin/rustc")
     {
-        return Err(Error::Unsupported("prepared Cargo project required"));
+        return Err(Error::Unsupported("a preparation without rustc"));
     }
     let script = digest(&json!([
         linux::identity(),
@@ -141,7 +142,7 @@ impl<'a> Project<'a> {
         qualify(project.pin.regression.as_ref(), |target| {
             let job = json!({"recipe":project.recipe,"qualify":target});
             project.run(base, |path| {
-                service(&project.tools, path, &project.pin, true, job)
+                service(&project.tools, path, &project.pin, project.job(job))
             })
         })?;
         Ok(project)
@@ -154,6 +155,15 @@ impl<'a> Project<'a> {
     pub fn strict(mut self) -> Self {
         self.strict = true;
         self
+    }
+
+    /// What the service gets. A question about the project itself is no grade,
+    /// so a limit that stops it is never an answer.
+    fn job(&self, mut job: Value) -> Value {
+        job["strict"] = json!(self.strict || !job["qualify"].is_null());
+        job["stage_seconds"] = json!(self.pin.limits.timeout_seconds);
+        job["question_seconds"] = json!(self.pin.question_timeout_seconds);
+        job
     }
 
     fn run(&self, tree: &Tree, launch: impl FnOnce(&Path) -> Option<Response>) -> Option<Response> {
@@ -223,6 +233,8 @@ fn collect(
     let job = json!({"recipe":recipe,"probe":pin.probe,"inputs":inputs});
     let answers = match run(tree, job)? {
         Response::Broken => return Some(Observation::Broken),
+        Response::Unresolved(name) => return Some(Observation::Unresolved(name)),
+        Response::Unlinked => return Some(Observation::Unlinked),
         Response::Answers(rows) if rows.len() == inputs.len() => rows,
         _ => return None,
     };
@@ -279,7 +291,7 @@ impl Driver for Project<'_> {
             queries,
             |source, job| {
                 self.run(source, |path| {
-                    service(&self.tools, path, &self.pin, self.strict, job)
+                    service(&self.tools, path, &self.pin, self.job(job))
                 })
             },
         )
@@ -295,6 +307,8 @@ enum Response {
     ManifestSyntax,
     TestTarget,
     Broken,
+    Unresolved(String),
+    Unlinked,
     Answers(Vec<Option<String>>),
     Tests(bool),
 }
@@ -327,22 +341,13 @@ fn command(
     run
 }
 
-fn service(
-    tools: &Tools,
-    source: &Path,
-    pin: &Verification,
-    strict: bool,
-    mut job: Value,
-) -> Option<Response> {
+fn service(tools: &Tools, source: &Path, pin: &Verification, job: Value) -> Option<Response> {
     let mut random = [0; 16];
     File::open("/dev/urandom")
         .ok()?
         .read_exact(&mut random)
         .ok()?;
     let questions = job["inputs"].as_array().map_or(0, Vec::len);
-    job["stage_seconds"] = json!(pin.limits.timeout_seconds);
-    job["question_seconds"] = json!(pin.question_timeout_seconds);
-    job["strict"] = json!(strict);
     let mut child = command(tools, source, pin, questions, u128::from_be_bytes(random))
         .env("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")?)
         .spawn()

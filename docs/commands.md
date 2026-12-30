@@ -283,22 +283,35 @@ everything is read again, and any difference stops the command.
 
 A case without a usable result is `unverified`. Then nothing is saved, not even
 for the other cases, and the exit code is 3. The yes is kept, so a repeat asks
-nothing. There are three causes:
+nothing. These are the causes:
 
 - **A limit on time, memory or processes** stopped a build or an answer. That can
   happen because the computer is busy, so it never counts for or against an
   edit. Try again. An edit that needs more every time cannot be tried: make it
   faster, raise `question_timeout_seconds`, `timeout_seconds` or `memory_mib`,
   or leave the case out.
-- **An example edit adds a Cargo package below `tests/`** and the file has
-  `project_tests`. The verifier restores that folder, so the edit cannot load.
-  Trying again does not help. Put the package elsewhere or leave the case out.
+- **The unchanged project hangs or runs out of memory on a check.** It hits the
+  same limit each time, so a repair of this cannot be a case. Ask something that
+  the unchanged project answers wrongly within the limits.
+- **An example edit cannot load with the original tests.** Only with
+  `project_tests`, because the verifier restores the folder `tests/`. Examples
+  are a new Cargo package below `tests/`, a helper program moved out of it and a
+  `Cargo.toml` that Python's `tomllib` cannot read. Trying again does not help.
+  [Grading](grading.md#add-the-projects-tests) describes what is restored. Change
+  the edit or leave the case out.
 - **The verifier itself failed.** Try again.
 
 An answer that depends on time in another way, for example because the program
 gives up early by itself, can still change on a busy computer. If both runs of an
 edit differ, the case is `unstable`. If both change in the same way, nothing
 notices it, so keep time out of what the checks read.
+
+The same holds for a program that something else on the computer kills, such as
+a memory guard like `earlyoom`. The verifier sees only what its own limits stop.
+A killed compiler looks like an edit that does not build, and a killed program
+like one that gives no answer. It has to happen at the same place in both runs to
+change a result. Do not run `suite validate` or `bench plan` while such a guard
+is stopping programs.
 
 ### What the result does not show
 
@@ -345,15 +358,112 @@ restore the old state or run `suite validate` again.
 To leave out an eligible case, validate the others alone. With only a part of
 the validation IDs the command stops and `refs.validation_ids` names all of
 them. Freezing the same validation twice gives the same suite. Rejected cases
-stay listed in the suite with their reason. No command can plan a comparison
-from it yet.
+stay listed in the suite with their reason. The command prints the next one,
+[`bench plan`](#plan-the-comparison).
 
 Codes and reasons are those of `suite validate` without 3 and
 `approval_required`. JSON output follows the
 [result schema 2.0](../crates/bench-cli/src/commands/suite-freeze-result.schema.json)
 ([example](../crates/bench-cli/src/commands/suite-freeze-result.example.json)).
 [`check-prepare-command.py`](../scripts/check-prepare-command.py) with `--lab`
-follows every printed command from a synthetic Rust library to a frozen suite.
+follows every printed command from a synthetic Rust library to a locked plan.
+
+## Plan the comparison
+
+```sh
+bench plan --suite suite_0123456789abcdef0123456789abcdef --agent agent.json --setup setup.json
+```
+
+The command tries every task in every arm, shows the complete comparison and
+asks whether to lock it. **It sends nothing and starts no agent.** `bench run`
+will ask again before it does. This version cannot run a plan yet.
+
+| Option | Meaning |
+| --- | --- |
+| `--suite ID` | A frozen suite. |
+| `--agent FILE` | [Which agent works, and through which subscription](#the-agent-file-agent-preset-1). |
+| `--setup FILE` | [What each arm keeps of your setup](suite.md#describe-the-current-setup), a file `profile-components-1`. |
+| `--profiles LIST` | `ordinary` with `bare`, `current` or both, separated by commas. Default `bare,ordinary,current`. |
+| `--repetitions N` | Runs of each task in each arm, 1 to 100, default 1. |
+| `--timeout-seconds N` | Time of each run of the agent, 1 to 86,340, default 900. |
+
+Keep both files outside of the project, so that the project cannot choose who
+does the work or what is compared. A project with a `README.md` and an
+`AGENTS.md` can use this setup:
+
+```json
+{
+  "format": "profile-components-1",
+  "components": [
+    {"component_id": "readme", "kind": "documentation", "state": "available",
+     "material": true, "paths": ["README.md"], "files": {}},
+    {"component_id": "rules", "kind": "instructions", "state": "available",
+     "material": true, "paths": ["AGENTS.md"], "files": {}}
+  ]
+}
+```
+
+1. The command reads the suite and both files. It lists every wrong field of the
+   agent file together with every file that an agent might load and that has no
+   owner in the setup. Mistakes within the parts of the setup come one at a time.
+2. It builds the unchanged project and the reference edit of each task in every
+   arm, in the same offline sandbox as `suite validate`. The yes to that command
+   covers these builds. A task that does not work in every arm is left out of
+   all of them, with its reason. If the project needs a file such as `README.md`
+   in order to build, declare it as `essential`.
+3. The screen shows the tasks, the arms and what each keeps, the agent, the
+   provider's own name for the model, the account, the limits of each run, and
+   the most runs, calls and time. It also names what nobody knows, such as the
+   exact release of the model, and which `--profiles` need fewer runs.
+4. After a yes it reads the suite, both files and the agent's program again. If
+   anything differs, it saves nothing. Otherwise it saves the plan with a
+   [launch record](#launch-record) and prints its ID.
+
+If an arm would start with the same files as `ordinary`, or if `current` would
+lack a part that you marked as material, the command stops before the first
+build and names the `--profiles` that work. There is no option that locks a plan
+without a person, so `--ci` and `--format json` only check the files.
+`--config`, `--max-workers`, `--max-spend-usd-micros` and
+`--fail-on-new-regression` are refused for now.
+
+### The agent file `agent-preset-1`
+
+This file has no place for a key and allows no request. This version supports
+[OpenCode](opencode.md) with a subscription.
+
+| Field | Meaning |
+| --- | --- |
+| `format`, `harness` | Exactly `agent-preset-1` and `opencode`. |
+| `program` | Absolute path of the installed program. The plan fixes its content. |
+| `model` | The provider's own name for the model. Starts with a letter, at most 64 letters, digits, `.`, `_`, `-`, `/` or `:`. |
+| `effort` | A setting of the model such as `high`, or `null` if it has none. Then nothing is sent and the provider decides. |
+| `output_tokens` | The most tokens of one answer. Use what the provider allows for this model. |
+| `subscription.provider`, `subscription.account` | Your names for the provider and the account, 1 to 64 characters. **Use exactly the same names in every file for one account.** They decide which plans share its usage window. With another spelling, one plan does not notice that another has used up the allowance. |
+| `subscription.destination` | Address of the requests, with `https://` and without a user name, password, `?` or `#`. |
+| `calls_per_attempt` | The most calls to the model in one run, 1 to 10,000. |
+| `max_retries` | 0, or 1 to repeat a run once after a limit of the provider ended it. |
+| `limits` | `memory_mib` for everything in one run, including files. `project_mib`, `home_mib` and `scratch_mib` for new files. Each 1 to 65,536. `cpu_percent`, where 100 is one core, and `processes`. |
+
+You declare that the account is a subscription. ModernFlowBench cannot check it.
+It can still cost extra, for example when the included usage is used up. See the
+[schema](../crates/bench-cli/src/preset.schema.json) and
+[example](../crates/bench-cli/src/preset.example.json).
+
+| Code | Reason | What happened |
+| --- | --- | --- |
+| 0 | `ok` | The plan is locked. |
+| 2 | `approval_required` | Nobody could answer, the answer was no, or the yes of `suite validate` is gone. |
+| 2 | `config` | A file or an option needs a change, no task works in every arm, or something changed while the question was open. |
+| 2 | `missing_dependency` | The agent's program or a tool of the project is missing or not the expected one. |
+| 2 | `usage`, `busy`, `invalid_artifact`, `unsupported` | The message names the next step. |
+| 3 | `incomplete` | Too little free memory, disk space or processes, or no usable answer for a task. Nothing is saved. |
+| 4 | `internal` | Private state is damaged or cannot be written. |
+
+JSON output follows the
+[result schema 2.0](../crates/bench-cli/src/commands/plan-result.schema.json)
+([example](../crates/bench-cli/src/commands/plan-result.example.json)).
+`faults` names the file and one word for each kind of fault. Names of tasks,
+files and parts appear only in your own terminal.
 
 ## Permissions
 
@@ -507,3 +617,23 @@ checked suite or plan. No object or manifest is rewritten. See the
 [schema](../crates/bench-cli/src/stages/frozen.schema.json) and
 [two examples](../crates/bench-cli/src/stages/frozen.example.json) from
 the one-round synthetic Parcel plan.
+
+## Launch record
+
+The file `stage_launch_<32 hex digits>.json` belongs to the plan with the same
+digits. A plan only has digests of the provider, account and address, and a
+short name of the model. This record keeps the real names, so that a person can
+read them before a run and in its report. It is written before the plan and
+allows nothing.
+
+| Field | Meaning |
+| --- | --- |
+| `record.format` | Exactly `launch-stage-1`. |
+| `record.id` | `launch_` and the digits of the plan. |
+| `record.environment_id` | The saved environment whose tools grade the work. |
+| `record.plan_digest` | SHA-256 of the stored plan. |
+| `record.agent` | The complete [agent file](#the-agent-file-agent-preset-1). Everything that the plan fixes by digest has to match it. |
+| `digest` | SHA-256 of `record` as above. |
+
+See the [schema](../crates/bench-cli/src/stages/launch.schema.json) and
+[example](../crates/bench-cli/src/stages/launch.example.json).

@@ -28,6 +28,8 @@ Usage: bench [--ci] [--format text|json] demo --fixture inventory-v1 [--out DIR]
        bench [--ci] [--format text|json] suite build --environment ID --cases FILE
        bench [--ci] [--format text|json] suite validate --candidate ID [--candidate ID ...]
        bench [--ci] [--format text|json] suite freeze --validation ID [--validation ID ...]
+       bench [--ci] [--format text|json] plan --suite ID --agent FILE --setup FILE
+             [--profiles LIST] [--repetitions N] [--timeout-seconds N]
        bench [--ci] [--format text|json] report --run RUN_ID [--treatment ARM]
 
   Git defaults to HEAD. Plain folders require --working-tree (includes ignored files).
@@ -40,16 +42,21 @@ Usage: bench [--ci] [--format text|json] demo --fixture inventory-v1 [--out DIR]
   --target       lib:NAME or bin:NAME, if there are several
   --toolchain    Installed Rust toolchain, if there are several
   --memory-mib, --timeout-seconds   Limits of each build (default 512 and 30)
+                 For plan, the time of each run of the agent (default 900)
   --environment, --cases   Check a file of tasks against a prepared project and save it
   --candidate    Try the example edits of saved cases in an offline sandbox, after asking once
   --validation   Freeze all cases that one validation accepted. Runs nothing
+  --suite        Try a frozen suite in every arm, show the comparison and lock it after a yes
+  --agent, --setup   Files that name the agent, and what each arm keeps of your setup
+  --profiles     ordinary with bare, current or both (default bare,ordinary,current)
+  --repetitions  Runs of each task in each arm (default 1)
   --run RUN_ID   Read the grades of a saved project run and export a new private report
   --treatment    Compare a planned arm with ordinary (defaults to the primary arm)
   --help         Show usage
   --version      Show the CLI version
 
 No model or provider account is needed. Nothing is installed.
-Only prepare and suite validate run project code.";
+Only prepare, suite validate and plan run project code.";
 
 fn launch(request: &[u8]) -> Result<Vec<u8>> {
     let mut child = Command::new(env::current_exe()?)
@@ -90,6 +97,7 @@ enum Action {
     Prepare(commands::prepare::Request),
     SuiteBuild(commands::suite::Request),
     SuiteCheck(commands::suite::check::Request),
+    Plan(commands::plan::Request),
 }
 
 fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Action, &'static str> {
@@ -157,6 +165,9 @@ fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Actio
     if let Some(step @ ("validate" | "freeze")) = command.strip_prefix("suite ") {
         return commands::suite::check::parse(step, args, ci, format == Some("json"))
             .map(Action::SuiteCheck);
+    }
+    if first == "plan" {
+        return commands::plan::parse(args, ci, format == Some("json")).map(Action::Plan);
     }
     if first != "demo" {
         return Err("unsupported");
@@ -327,6 +338,13 @@ fn main() -> ExitCode {
                 Err(problem) => problem,
             }
         }
+        Ok(Action::Plan(request)) => match commands::plan::execute(&request, &mut result) {
+            Ok((message, text)) => {
+                summary = Some(text);
+                (0, "ok", message)
+            }
+            Err(problem) => problem,
+        },
         Ok(Action::Demo(out)) => {
             let mut random = [0; 16];
             match File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)) {
@@ -379,7 +397,7 @@ fn main() -> ExitCode {
     if machine {
         if matches!(
             command.as_str(),
-            "report" | "prepare" | "suite build" | "suite validate" | "suite freeze"
+            "report" | "prepare" | "suite build" | "suite validate" | "suite freeze" | "plan"
         ) {
             result["schema_version"] = json!("2.0");
         }

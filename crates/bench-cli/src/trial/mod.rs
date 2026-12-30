@@ -4,6 +4,7 @@
 //! The coordinator writes down what it is about to do, starts a worker in a
 //! disposable sandbox, answers its requests, stops everything in the sandbox,
 //! and only then reads what the worker left.
+mod disks;
 mod extra;
 mod files;
 pub mod grading;
@@ -46,6 +47,7 @@ use std::{
 };
 use watch::{Reading, Watch};
 
+pub use disks::disks;
 pub use journal::{Receipt, computer::Computer};
 
 /// Memory that a worker needs at least, besides its own file and those of its
@@ -247,7 +249,7 @@ impl<'p> Runner<'p> {
         dir: &Path,
         plan: &'p Locked,
         stamp: Stamp,
-        (worker, program): (&[u8], Option<Installed>),
+        (worker, mut program): (&[u8], Option<Installed>),
         tools: Installation,
         limits: Limits,
     ) -> Result<Self> {
@@ -256,17 +258,19 @@ impl<'p> Runner<'p> {
         }
         clean(plan, worker)?;
         host.ready()?;
-        let (tools, extra) = Extra::check(plan, program.as_ref(), tools)?;
+        let mut extra = Extra::new(plan)?;
         let sha = |hex: String| Sha::try_from(hex).map_err(Refusal::from);
+        let settings = program.as_ref().map(Installed::settings_digest);
         let setup = Setup {
             stamp,
             worker_digest: match &program {
                 Some(program) => program.verify(plan)?,
                 None => sha(format!("{:x}", Sha256::digest(worker)))?,
             },
-            sandbox_digest: sha(extra.sandbox(&*host, program.as_ref(), &tools))?,
+            sandbox_digest: sha(extra.sandbox(&*host, settings))?,
             limits,
         };
+        let tools = extra.supply(&host.copies(), plan, program.as_mut(), &tools)?;
         let computer = host.computer()?;
         let run = Run::new(plan, setup)?;
         memory(plan, &run.setup().limits, worker)?;
@@ -310,7 +314,7 @@ impl<'p> Runner<'p> {
         host: Box<dyn Host>,
         dir: &Path,
         plan: &'p Locked,
-        program: Option<Installed>,
+        mut program: Option<Installed>,
         tools: Installation,
     ) -> Result<Self> {
         let lock = lock(dir)?;
@@ -318,22 +322,26 @@ impl<'p> Runner<'p> {
         let object = |id: &str| journal::object(&db, id);
         let run = Run::reopen(plan, &journal::setup(&db)?, object)?;
         grading::require_open(dir, &run)?;
-        let (tools, extra) = Extra::check(plan, program.as_ref(), tools)?;
+        let extra = Extra::new(plan)?;
+        let digest = run.setup().worker_digest.clone();
+        let script = object(&digest).filter(|b| format!("{:x}", Sha256::digest(b)) == *digest);
         // Later trials would not be comparable with the earlier ones.
-        if extra.sandbox(&*host, program.as_ref(), &tools) != *run.setup().sandbox_digest {
+        let settings = program.as_ref().map(|agent| match plan.subscription() {
+            Some(route) => &route.settings_digest,
+            None => agent.settings_digest(),
+        });
+        let same = extra.sandbox(&*host, settings) == *run.setup().sandbox_digest;
+        // An ordinary plan does not pin its installed program, so an update of
+        // that looks like another sandbox. The journal has only scripts, and
+        // only they run in a pool, which stops a sandbox in its own way.
+        if !same && (script.is_some() || host.pool().is_some()) {
             return Err(Error::Version);
         }
-        let digest = &run.setup().worker_digest;
-        let worker = match &program {
-            Some(agent) if agent.verify(plan)? == *digest => Some(agent.relay()),
-            Some(_) => return Err(Error::Version),
-            None => object(digest).filter(|b| format!("{:x}", Sha256::digest(b)) == **digest),
-        };
-        let runner = Self {
-            program,
-            tools: tools.into(),
+        let mut runner = Self {
+            program: None,
+            tools: RefCell::default(),
             extra,
-            worker: worker.ok_or_else(|| Refusal::Blob(digest.to_string()))?,
+            worker: Vec::new(),
             dir: dir.into(),
             plan,
             run,
@@ -342,7 +350,24 @@ impl<'p> Runner<'p> {
             crash: None,
             lock,
         };
+        // What an earlier coordinator left has to end and be recorded, even if
+        // no other worker can start with the files of today.
         runner.recover()?;
+        if !same {
+            return Err(Error::Version);
+        }
+        let worker = program.as_ref().map(Installed::relay).or(script);
+        runner.worker = worker.ok_or_else(|| Refusal::Blob(digest.to_string()))?;
+        if let Some(agent) = &program
+            && agent.verify(plan)? != digest
+        {
+            return Err(Error::Version);
+        }
+        let copies = runner.host.copies();
+        let tools = runner
+            .extra
+            .supply(&copies, plan, program.as_mut(), &tools)?;
+        (runner.program, runner.tools) = (program, tools.into());
         Ok(runner)
     }
 

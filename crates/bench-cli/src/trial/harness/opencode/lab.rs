@@ -9,6 +9,8 @@ use crate::{
     },
 };
 use std::{
+    ffi::OsString,
+    fs,
     sync::atomic::{AtomicBool, Ordering},
     thread::sleep,
     time::{Duration, Instant},
@@ -32,10 +34,9 @@ fn plan(model: &str, seconds: u64) -> Locked {
     plans.find(ruled).unwrap()
 }
 
-fn program(plan: &Locked) -> Installed {
+fn installed() -> OsString {
     let path = std::env::var_os("BENCH_TEST_OPENCODE");
-    let path = path.unwrap_or_else(|| "/usr/bin/opencode".into());
-    Installed::opencode(Path::new(&path), plan.expected(), None).unwrap()
+    path.unwrap_or_else(|| "/usr/bin/opencode".into())
 }
 
 fn says(text: &str) -> Value {
@@ -66,12 +67,13 @@ fn run(
     cancel: &AtomicBool,
     reply: &mut dyn FnMut(usize) -> Value,
 ) -> (Trial, Vec<Value>) {
-    run_with(plan, &str::to_owned, cancel, reply)
+    run_with(plan, installed().as_ref(), &str::to_owned, cancel, reply)
 }
 
-/// The same, with a change to the text of the relay.
+/// The same with this OpenCode, and with a change to the text of the relay.
 fn run_with(
     plan: &Locked,
+    path: &Path,
     change: &dyn Fn(&str) -> String,
     cancel: &AtomicBool,
     reply: &mut dyn FnMut(usize) -> Value,
@@ -86,7 +88,7 @@ fn run_with(
         ..account.limits()
     };
     let dir = scratch.0.join("run");
-    let program = program(plan);
+    let program = Installed::opencode(path, plan.expected(), None).unwrap();
     let relay = change(std::str::from_utf8(&program.relay()).unwrap());
     let worker = (relay.as_bytes(), Some(program));
     let (host, stamp, none) = (Box::new(Systemd), setup().stamp, Installation::default());
@@ -177,6 +179,29 @@ fn opencode_edits_checks_and_answers() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_from_a_home_folder_runs_as_a_neutral_copy() {
+    let home = Scratch::new();
+    let path = home.0.join("ann-lee-opencode");
+    fs::copy(installed(), &path).unwrap();
+    let look = "sha256sum < /tools/agent; grep ' /tools/agent ' /proc/self/mountinfo";
+    let script = [shell(look), says("ok")];
+    let plan = plan("deepseek-v4-flash", 60);
+    let (trial, seen) = run_with(&plan, &path, &str::to_owned, &NEVER, &mut |n| {
+        script[n].clone()
+    });
+    let report = trial.report();
+    assert_eq!(report.end, End::Collected, "{report:?}");
+    // The worker sees the tested build, but not where it is installed.
+    let [text] = results(&seen[1])[..] else {
+        panic!("{seen:?}")
+    };
+    assert!(text.starts_with(BUILD), "{text}");
+    assert!(text.contains("/modernflowbench-"), "{text}");
+    assert!(!text.contains("ann-lee"), "{text}");
 }
 
 #[test]
@@ -279,7 +304,7 @@ fn opencode_answers_although_a_process_stays_connected() {
     };
     let mut replied = Instant::now();
     let plan = plan("deepseek-v4-flash", 60);
-    let (trial, seen) = run_with(&plan, &patient, &NEVER, &mut |n| {
+    let (trial, seen) = run_with(&plan, installed().as_ref(), &patient, &NEVER, &mut |n| {
         if n == 0 {
             return shell(&hold);
         }
@@ -440,7 +465,7 @@ fn opencode_ends_while_it_still_asks_for_a_title() {
             relay
         };
         let began = Instant::now();
-        let (trial, seen) = run_with(&plan, &change, &NEVER, &mut |n| {
+        let (trial, seen) = run_with(&plan, installed().as_ref(), &change, &NEVER, &mut |n| {
             if n == 1 {
                 // OpenCode does not wait for this.
                 sleep(Duration::from_secs(2));

@@ -362,6 +362,9 @@ fn installed_leftovers_are_checked_for_markers() {
     let run = |program: &str, code: u64, calls: u64| {
         let scratch = Scratch::new();
         let path = scratch.0.join("program");
+        // It ends only after its request has arrived. Otherwise nobody sends it.
+        let go = scratch.0.join("go");
+        let program = program.replace("wait(\"go\")", &format!("wait({go:?})"));
         executable(&path, program.as_bytes());
         let agent = Installed::inspect(&path, plan.expected(), None).unwrap();
         let relay = local_relay(&agent, &path).replace("\ngrace = 1 ", "\ngrace = 60 ");
@@ -383,6 +386,7 @@ fn installed_leftovers_are_checked_for_markers() {
         let mut runner = start(&fake, &plan, agent, account.limits());
         let turn = runner.turn().unwrap().unwrap();
         let mut provider = |_: &str| {
+            fs::write(&go, "").unwrap();
             // The relay never waits for a coordinator that is busy.
             let end = Instant::now() + Duration::from_secs(10);
             while !gone.load(Ordering::Relaxed) {
@@ -423,7 +427,7 @@ fn installed_leftovers_are_checked_for_markers() {
     ] {
         let run = |text: &str| {
             let text = bytes(text);
-            let program = ending(state, "exit", 0.1);
+            let program = ending(state, "exit", 60.);
             let program = match state {
                 "body" => program.replace("body[:50]", &format!("b'{{' + {text}")),
                 _ => program.replace("b\"partial\"", &format!("{text} + {fill} * {extra}")),
@@ -478,8 +482,10 @@ fn installed_relay_sends_no_request_after_the_end() {
     let left = |answer: &str, left: &str| wire::Message::Answer(answer.into(), left.into());
     let done = "os.write(1, b\"done\")";
     let whole = {
-        let mut relay = Relay::start(&ending("open", "done", 0.));
-        match relay.message() {
+        let mut relay = Relay::start(&ending("open", "done", 60.));
+        let message = relay.message();
+        relay.mark("go");
+        match message {
             Some(wire::Message::Infer { input, .. }) => input,
             other => panic!("{other:?}"),
         }

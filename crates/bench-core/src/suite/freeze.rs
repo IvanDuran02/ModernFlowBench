@@ -27,6 +27,7 @@ pub struct Environment {
     stack: BTreeSet<Id>,
     recipe: BTreeMap<Id, String>,
     pub(super) identity: Sha,
+    pub(super) verifier: Option<Value>,
     calls: Vec<Call>,
     objects: Objects,
     parents: [String; 2],
@@ -58,6 +59,13 @@ impl Environment {
             ));
         }
         let identity = Sha::try_from(driver.identity())?;
+        let verifier = driver.verifier().filter(|v| v["format"] == "verifier-2");
+        if let Some(pin) = &verifier {
+            let pin = super::verification::Verification::read(pin, &identity)?;
+            if *pin.snapshot_digest != *tree.digest() {
+                return Err(Refusal::Mismatch);
+            }
+        }
         let mut session = Session::new(driver, &identity, vec![], Objects::default())?;
         let runs = [session.call(&tree, &[], 0)?, session.call(&tree, &[], 0)?];
         if runs
@@ -104,6 +112,7 @@ impl Environment {
             stack,
             recipe,
             identity,
+            verifier,
             objects,
             parents: [inventory, environment],
         })
@@ -157,6 +166,9 @@ impl Environment {
             return Err(Refusal::Limit("weight"));
         }
         let markers = cases.iter().map(|case| case.canary.clone()).collect();
+        if let Some(pin) = &self.verifier {
+            super::verification::Verification::read(pin, &self.identity)?.bind(&markers, &cases)?;
+        }
         let prompts = cases.iter().map(|case| ("prompt", case.prompt.as_bytes()));
         let files = self.tree.files().iter();
         let visible = files.map(|(path, file)| (path.as_str(), file.bytes()));
@@ -302,6 +314,8 @@ struct Index {
     recipe: BTreeMap<Id, String>,
     files: BTreeMap<String, Stored>,
     driver_digest: Sha,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verifier: Option<Value>,
     candidates: Vec<Value>,
     seed: u64,
     calls: Vec<Call>,
@@ -313,8 +327,8 @@ enum Stored {
     Link { link: Sha },
 }
 
-fn suite_format(links: bool) -> &'static str {
-    if links {
+fn suite_format(current: bool) -> &'static str {
+    if current {
         "frozen-suite-2"
     } else {
         "frozen-suite-1"
@@ -345,7 +359,8 @@ impl Validated {
             (path.clone(), row)
         };
         let index = env.objects.keep(&json!(Index {
-            format: suite_format(env.tree.has_links()).into(),
+            format: suite_format(env.tree.has_links() || env.verifier.is_some()).into(),
+            verifier: env.verifier.clone(),
             stamp: env.stamp.clone(),
             stack: env.stack.clone(),
             recipe: env.recipe.clone(),
@@ -425,6 +440,7 @@ impl Suite {
     pub fn reopen(digest: &str, mut object: impl FnMut(&str) -> Option<Vec<u8>>) -> Result<Self> {
         let index = Index::find(digest, &mut object)?;
         let mut replay = Replay::load(&index.driver_digest, &index.calls, &mut object)?;
+        replay.verifier = index.verifier.clone();
         let suite = index.build(&mut object, &mut replay)?;
         if suite.digest != digest {
             return Err(Refusal::Mismatch);
@@ -452,6 +468,7 @@ impl Suite {
     ) -> Result<Self> {
         let index = Index::find(id, object)?;
         let mut replay = Replay::load(&index.driver_digest, &index.calls, object)?;
+        replay.verifier = index.verifier;
         let checked = self.recheck(index.stamp, &mut replay)?;
         if checked.digest() != id {
             return Err(Refusal::Mismatch);
@@ -516,11 +533,12 @@ impl Index {
         let rejections = fetch(field(&suite, "rejections_digest"), object)?;
         let index = fetch(field(&rejections, "index_digest"), object)?;
         let index: Self = strict::typed(&index, "suite")?;
-        let linked = index
-            .files
-            .values()
-            .any(|row| matches!(row, Stored::Link { .. }));
-        if index.format != suite_format(linked) {
+        let current = index.verifier.is_some()
+            || index
+                .files
+                .values()
+                .any(|row| matches!(row, Stored::Link { .. }));
+        if index.format != suite_format(current) {
             return Err(Refusal::Format("suite"));
         }
         Ok(index)

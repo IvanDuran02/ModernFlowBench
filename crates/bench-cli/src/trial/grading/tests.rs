@@ -821,3 +821,75 @@ fn a_missing_launch_cannot_turn_a_failure_into_an_unrun_cell() {
     store.trials().unwrap();
     assert!(store.close(None).is_err());
 }
+
+#[test]
+fn journal_reopens_original_and_regrade_with_distinct_project_pins() {
+    use modernflowbench_core::suite::{
+        fixture::request,
+        prepared::LIMITS,
+        verification::{Probe, Verification},
+    };
+
+    // Supply control observations without requiring the Linux lab.
+    struct Script(Verification);
+    impl Driver for Script {
+        fn identity(&self) -> String {
+            self.0.digest()
+        }
+        fn verifier(&self) -> Option<serde_json::Value> {
+            Some(serde_json::json!(self.0))
+        }
+        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+            Parcel.observe(tree, queries, seed)
+        }
+    }
+    let fixture = Fixture::load();
+    let mut driver = Script(
+        Verification::new(
+            "a".repeat(64).try_into().unwrap(),
+            fixture
+                .tree()
+                .unwrap()
+                .digest()
+                .to_owned()
+                .try_into()
+                .unwrap(),
+            "b".repeat(64).try_into().unwrap(),
+            LIMITS,
+            2,
+            Probe::Executable,
+            None,
+        )
+        .unwrap(),
+    );
+    let draft = fixture.propose(request(), &mut driver).unwrap();
+    let id = draft.digest().to_owned();
+    let plan = draft.lock(&id).unwrap();
+    let dir = stored(&plan, 3);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let receipt = &store.receipts().unwrap()[1];
+    let first = store
+        .check(stamp(4), &mut driver)
+        .unwrap()
+        .grade(receipt)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.record()["verifier_digest"], driver.identity());
+    driver.0.limits.timeout_seconds += 1;
+    let next = store
+        .check(stamp(5), &mut driver)
+        .unwrap()
+        .regrade(first.digest())
+        .unwrap();
+    assert_eq!(next.record()["verifier_digest"], driver.identity());
+    drop(store);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    let original = store.lookup(receipt, None).unwrap().unwrap();
+    let again = store
+        .lookup(receipt, Some(&driver.identity()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.record(), first.record());
+    assert_eq!(again.record(), next.record());
+    assert_eq!(again.original(), Some(original.digest()));
+}

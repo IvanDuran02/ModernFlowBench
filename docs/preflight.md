@@ -54,6 +54,8 @@ Only `version` is required. Supply all three positive integer limits together, e
 
 ## Private inventory format
 
+For [preparation](prepare.md#start-with-discovery), the library also returns the resolved root, inventory ID and manifest digest privately. The CLI output and discovery files omit the root path.
+
 The [frozen inventory and manifest](../plan/m0/01-data.md#private-lifecycle) reference SHA-256 digests of compact JSON files. The manifest pins the inventory and the set of sidecar digests. Projects without links keep producer `preflight_3` and the same sidecar formats. Projects with links use `preflight_4` and the [linked snapshot and discovery schema](../crates/bench-cli/src/preflight/schema.json). They are sensitive, even with hashed paths. Producer `preflight_2` recognized fewer context files, so its context index can differ for the same source.
 
 | File | Meaning |

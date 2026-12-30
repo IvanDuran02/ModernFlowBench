@@ -1,8 +1,7 @@
 //! Linux/WSL entry point. The private worker mode has no CLI, filesystem
 //! inputs, inherited environment, provider adapter or command interpreter.
 mod commands;
-mod preflight;
-use modernflowbench::{output, render};
+use modernflowbench::{output, preflight, render};
 
 use modernflowbench::{Result, WorkerFailure, replay, run};
 use modernflowbench_core::inventory::worker;

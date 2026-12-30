@@ -2,7 +2,20 @@
 
 [Controller](../crates/bench-cli/src/prepare/mod.rs) · [Record](../crates/bench-core/src/suite/prepared/mod.rs) · [Schema](../crates/bench-core/src/suite/prepared/schema.json) · [Example](../crates/bench-core/src/suite/prepared/example.json) · [Independent check](../scripts/check-prepared.py)
 
-The preparation library builds a synthetic Rust library or a [Python API with SQLite](#python-api-with-sqlite) twice in separate sandboxes. A trusted Rust caller supplies the files and can approve a [local package source](#local-registry-archives). The `prepare` command, importing a [discovery inventory](preflight.md) and connecting the record to a [locked suite](suite.md) are still open. No model or harness participates.
+The preparation library builds a Rust library, Rust program or [Python API with SQLite](#python-api-with-sqlite) twice in separate sandboxes. The examples use synthetic projects only. No model or harness participates. The command and [suite integration](suite.md) are still open.
+
+## Start with discovery
+
+1. Call `preflight::discover(request)`. Store the returned `Inventory` together in trusted private stage storage. It contains the resolved repository path, inventory ID and SHA-256 of the exact manifest bytes. Only the ID belongs in command output. Keep the checkout and private state separate.
+2. Call [`prepare::discovery::propose(&inventory, Choices::default())`](../crates/bench-cli/src/prepare/discovery.rs). It captures the original commit even if HEAD moved, or rescans the explicitly selected working tree. It compares the manifest, inventory and four sidecars byte for byte, including scope, context, policy and exclusions. Resolve open sensitive matches, missing link targets and external inputs before proceeding. The [suite limits](suite.md#private-formats) apply during capture.
+3. For open choices, show the single private list of `Decision` values. Each gives a stable `reason`, what was `found`, what is `missing` and a suggested `fix`. Pass the chosen project-relative `entry`, target, trusted toolchain, service or limits on the next call. Without a supported selection there is no proposal.
+4. On success, review the source selection, exclusion count, project settings, toolchain and proposal. If `packages` is nonempty, show cache usage and budget and [restore or import the archives](#local-registry-archives) before build approval. Review both the final record and any service document. After two successful builds, `Prepared::source()` retains the verified tree alongside the package copies and service.
+
+The [metadata reader](../crates/bench-cli/src/prepare/detect.py) uses isolated system Python 3.11+ in `/`. It receives at most 4 MiB of names and selected UTF-8 metadata before JSON encoding. It parses TOML and Python syntax as data. It never imports project modules. Its process has 128 MiB and two CPU seconds. Only the selected file, the manifests above it and the nearest toolchain file must be readable. Other broken or linked manifests, such as test fixtures, appear among the settings as `(unreadable)`.
+
+- **Rust.** Choose a `Cargo.toml` with a sibling `Cargo.lock`. The reader finds the library and the programs as Cargo does, in `src/main.rs`, `src/bin` and declared `[[bin]]` tables. Use `lib:NAME` or `bin:NAME` if there is more than one. If the library has an unsupported crate type or path, the reader asks before it goes on with a program alone. A crate below a workspace is unsupported unless it has its own `[workspace]` table, because its lock may belong to the parent. This also refuses a crate that the parent lists under `exclude`. Review project Cargo configuration paths, build scripts, local proc macros and toolchain files. These hints cannot enumerate code in dependency archives.
+- **Installed tools.** Without an explicit sysroot the controller checks `/usr` and folder names under `$RUSTUP_HOME/toolchains` (default `$HOME/.rustup/toolchains`). It never runs those candidates during selection. The nearest toolchain file requires a matching channel folder, optionally suffixed by `-x86_64-unknown-linux-gnu`. This also holds for a sysroot that you supply. The system installation cannot prove a channel by its name. For a compiler in `/usr` the pins cover `librustc_driver` in `/usr/lib` and the standard library. Other shared libraries, such as the distribution's LLVM, stay unpinned. A system compiler with its driver in another folder is refused. This selection has only been tested with synthetic files. Supply a trusted absolute sysroot if several match or the folder list exceeds 255. Keep installations outside the checkout.
+- **Python.** Choose `app.py`. The reader looks for `db/migrate.sql` or `db/migrations` and `db/seed.sql` beside it and in its ancestors. It checks direct imports and common requirements and project declarations for external packages and database clients. The name of any Python file or its folders in the project counts as local. Dynamic imports, local names and conditional dependencies can defeat these hints. The offline build and readiness check still have to pass.
 
 ## Review a Rust build
 
@@ -13,7 +26,7 @@ The preparation library builds a synthetic Rust library or a [Python API with SQ
 
 The service checks CPU, memory, swap and task limits before starting Bubblewrap. Outside the sandbox it checks the control group's `pids.events` for denied tasks after the build. The helper can report full scratch space only if it survives to inspect the filesystem and finds no free blocks or inodes at exit. It can miss a transient shortage if the program frees space before exiting. A nonzero exit alone cannot establish that a task should be excluded.
 
-The user service manager stops the whole group after 30 seconds and the client gives up after 35 seconds. The caller holds the slot through teardown and must account separately for staging the source and package copies in the store. This path does not reserve a shared pool or enforce a separate inode quota.
+By default the user service manager stops the whole group after 30 seconds. The client gives up five seconds after the configured timeout. Use `Proposal::with_limits` before attaching packages. The caller holds the slot through teardown and must account separately for staging the source and package copies in the store. This path does not reserve a shared pool or enforce a separate inode quota.
 
 ## Python API with SQLite
 
@@ -21,7 +34,7 @@ Use the same dedicated runner and approval process with system Python 3.11+ and 
 
 1. Call [`python::api(&tree)`](../crates/bench-cli/src/prepare/python.rs) for an editable recipe and installation. The default compiles `api/app.py` to checked-hash bytecode at `/tmp/out/app.pyc`. It starts `/usr/bin/python3 -I -S -B /tmp/out/app.pyc` from `/work/api`. For different settings, edit `python::Service::default()`, call its `api(&tree)` method, then supply those settings as `Some(service)` to `Proposal::configured`. For the defaults use `Proposal::new`.
 2. Review both `Proposal::review()` and `Proposal::service()` before confirming the record digest. Keep the service document returned by `Prepared::service()` with the record. An added migration or a change to any SQL file or setting changes the approval.
-3. In each fresh sandbox the [controller](../crates/bench-cli/src/prepare/python/service.py) creates `/tmp/service.sqlite3` and applies each migration in order, then the seed. Plain statements commit automatically. A script can use its own `BEGIN` and `COMMIT`. Finish each transaction in the same file. Incomplete SQL or an open transaction stops startup and the sandbox discards its scratch database. Set `service.migration` to one file or to a folder like `db/migrations`. For a folder, the controller applies direct `.sql` files in bytewise filename order. Use names like `001_create.sql` and `002_index.sql`. It skips the seed and files with other suffixes, and refuses nested folders. The program gets the path through `DATABASE_PATH` and port 8080 through `PORT`. Bind to `127.0.0.1` and run in the foreground. The controller retries `GET /health` until it sees 200. Readiness allows four seconds in total and at most two seconds per attempt, including the response body. Connection failures, timeouts, malformed HTTP and other statuses can be retried within that deadline. It sends SIGKILL to the application and its workers in the private PID namespace, waits briefly for teardown and asks a [separate sandboxed reader](../crates/bench-cli/src/prepare/python/query.py) to count the schema objects. No project database reaches the host.
+3. In each fresh sandbox the [controller](../crates/bench-cli/src/prepare/python/service.py) creates `/tmp/service.sqlite3` and applies each migration in order, then the seed. Plain statements commit automatically. A script can use its own `BEGIN` and `COMMIT`. Finish each transaction in the same file. Incomplete SQL or an open transaction stops startup and the sandbox discards its scratch database. Set `service.migration` to one file or to a folder like `db/migrations`. For a folder, the controller applies direct `.sql` files in bytewise filename order. Use names like `001_create.sql` and `002_index.sql`. It skips the seed and files with other suffixes, and refuses nested folders. The program gets the path through `DATABASE_PATH` and port 8080 through `PORT`. Bind to `127.0.0.1` and run in the foreground. The controller retries `GET /health` until it sees 200. By default readiness allows four seconds in total and at most two seconds per attempt, including the response body. Connection failures, timeouts, malformed HTTP and other statuses can be retried within that deadline. It sends SIGKILL to the application and its workers in the private PID namespace, waits briefly for teardown and asks a [separate sandboxed reader](../crates/bench-cli/src/prepare/python/query.py) to count the schema objects. No project database reaches the host.
 
 **Preparation runs only the unchanged project.** The controller reports whether a failure appears to come from the project or the runner to help the user diagnose it. That message never decides a grade. For grading, the M3.3 verifier must compare the candidate with the unchanged project run at the same time, regardless of the helper's label.
 
@@ -93,6 +106,8 @@ On Arch Linux the API lab built the same bytecode twice. A [separate start](../c
 
 ## Private prepared-environment-1
 
+Both `prepared-environment-1` and `http-sqlite-1` remain open until `frozen-suite-2` merges. The default examples keep their exact bytes and digests. Earlier readers refuse edited limits. The driver digest tracks changes to the actual launcher.
+
 All fields and file names are private. Keep them out of reports. Use the [suite encoding](suite.md#private-formats) and its path rules. `Record::read` requires canonical bytes and a trusted SHA-256. It rejects duplicates, extra or missing fields, other versions and documents over 1 MiB. This is a new sidecar. Earlier suites and plans have none and keep their original digests. No migration runs.
 
 | Field | Meaning |
@@ -107,7 +122,7 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 | `tools` | Up to 4,096 absolute paths under `/usr` or `/tools`. Each names `sha256` of the exact contents, positive file size `bytes` and Boolean `executable`. |
 | `unpinned` | `["/usr"]`. The paths in `tools` are exceptions. |
 | `driver_digest` | SHA-256 of the launch and preparation code, helpers and limits. |
-| `limits` | `memory_bytes` 536870912 including scratch, no swap, `scratch_bytes` 268435456, `tasks` 48 processes and threads, `cpu_percent` 100 for one core and `timeout_seconds` 30 per build. |
+| `limits` | `memory_bytes` 64 MiB to 64 GiB (default 512 MiB) including `scratch_bytes` 1 MiB to RAM (default 256 MiB). Both use multiples of 4,096 bytes. No swap. `tasks` 8–128 processes and threads (48), `cpu_percent` 100–6,400 (100 for one core), `timeout_seconds` 1–3,600 (30 per build). |
 
 ## Private http-sqlite-1
 
@@ -123,7 +138,8 @@ All fields and files are private. Use the same canonical encoding as the prepare
 | `service.migration`, `service.seed` | Project-relative paths. The migration names one file or a flat folder containing 1–128 migration scripts with at most 1 MiB in total. The seed names a separate file. Each script must be a regular file with nonblank UTF-8 text, no NUL and at most 65,536 bytes. |
 | `migration_digests`, `seed_digest` | Map of full project-relative migration paths to SHA-256 of their bytes, and SHA-256 of the seed bytes. |
 | `service.ready_path`, `service.ready_status` | A GET path as above and the required integer HTTP status, 200–599. |
-| `startup` | Ordered stage and deadline pairs from the environment graph. All migrations together have 3,000 milliseconds. The seed has 3,000 and readiness has 4,000. The outer service deadline still applies. |
+| `service.readiness` | Omit for defaults. Otherwise set integer milliseconds with 1 ≤ `attempt_ms` ≤ `total_ms` ≤ 9,000. Defaults are 2,000 and 4,000 respectively. |
+| `startup` | Ordered stage and deadline pairs from the environment graph. All migrations together have 3,000 milliseconds. The seed has 3,000 and readiness uses the configured total. The outer service deadline still applies. |
 
 ## When a build stops
 

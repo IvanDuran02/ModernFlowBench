@@ -37,6 +37,22 @@ fn service_pins_inputs_startup_and_settings() {
     assert_eq!(example["digest"], json!(pin));
     assert_eq!(Service::read(&doc, &tree, &pin), Ok(settings.clone()));
     let mut edited = settings.clone();
+    for (attempt_ms, total_ms) in [(1, 1), (9000, 9000), (0, 1), (2000, 1000), (1, 9001)] {
+        edited.readiness = python::Readiness {
+            attempt_ms,
+            total_ms,
+        };
+        if attempt_ms == total_ms {
+            let next = edited.document(&tree).unwrap();
+            assert_eq!(next["startup"][2][1], total_ms);
+            let sha = edited.digest(&tree).unwrap();
+            assert_ne!(sha, pin);
+            assert_eq!(Service::read(&next, &tree, &sha), Ok(edited.clone()));
+        } else {
+            assert!(edited.document(&tree).is_err());
+        }
+    }
+    edited = settings.clone();
     edited.port_env = "MY_PORT".into();
     assert_ne!(edited.digest(&tree).unwrap(), pin);
     assert!(Service::read(&edited.document(&tree).unwrap(), &tree, &pin).is_err());
@@ -270,6 +286,9 @@ fn service_requires_matching_recipe_and_tools() {
 #[test]
 #[ignore = "dedicated Linux host with system Python 3.11+, SQLite, Bubblewrap and user systemd"]
 fn python_api() {
+    if !discovery::isolated(true) {
+        return;
+    }
     let dir = Scratch::new();
     let store = Store::create(&dir.0.join("store")).unwrap();
     let build = |tree: Tree| {
@@ -278,7 +297,20 @@ fn python_api() {
         let approved = proposal.review().digest();
         proposal.build(&approved, &store, capacity())
     };
-    let prepared = build(project()).unwrap();
+    let saved = discovery::save(&project(), &dir.0.join("source"));
+    let choices = crate::prepare::discovery::Choices {
+        limits: Some(Limits {
+            tasks: 40,
+            ..LIMITS
+        }),
+        ..Default::default()
+    };
+    let proposal = crate::prepare::discovery::propose(&saved, choices)
+        .unwrap()
+        .proposal;
+    let grant = proposal.review().digest();
+    let prepared = proposal.build(&grant, &store, capacity()).unwrap();
+    assert_eq!(prepared.record().limits.tasks, 40);
     assert_eq!(
         prepared.service(),
         Some(&Service::default().document(&project()).unwrap())
@@ -442,6 +474,7 @@ fn transcript(store: &Store, migration: &str, checks: &str) {
         &copy.source().canonicalize().unwrap(),
         None,
         std::process::id().into(),
+        &LIMITS,
     );
     let (mut command, script) = lab_command(&launch, &document, checks);
     let mut child = command

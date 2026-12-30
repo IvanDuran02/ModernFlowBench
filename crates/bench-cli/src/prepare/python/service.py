@@ -134,6 +134,7 @@ def request(method, path, headers, body):
 
 
 def ready(app, service, timeout):
+    attempt = service.get("readiness", {}).get("attempt_ms", 2000)
     end = time.monotonic() + timeout / 1000
     while app.poll() is None:
         remaining = end - time.monotonic()
@@ -141,7 +142,7 @@ def ready(app, service, timeout):
             raise ProjectFailure("readiness")
         try:
             # Bound the entire attempt, even if the peer sends a byte at a time.
-            with deadline(min(2000, remaining * 1000)):
+            with deadline(min(attempt, remaining * 1000)):
                 status, _ = request("GET", service["ready_path"], {}, None)
             if status == service["ready_status"]:
                 return

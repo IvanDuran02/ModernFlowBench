@@ -1,6 +1,6 @@
 //! Rust defaults. Resolve a trusted installed toolchain explicitly, never
 //! rustup proxies, project configuration or the caller's PATH.
-mod lock;
+pub(super) mod lock;
 use super::{Error, Installation, Recipe, Result};
 pub(super) use lock::packages;
 use std::{
@@ -9,7 +9,7 @@ use std::{
     process::Command,
 };
 
-const TARGET: &str = "lib/rustlib/x86_64-unknown-linux-gnu";
+pub(super) const TARGET: &str = "lib/rustlib/x86_64-unknown-linux-gnu";
 const PLUGIN: &str = "liblto_plugin.so";
 
 /// Resolve the installed tools and fill in an editable recipe together.
@@ -65,11 +65,19 @@ pub(super) fn with_support(
         &format!("{TARGET}/bin"),
         &format!("{TARGET}/bin/gcc-ld"),
     ] {
+        // Distro compilers can use the system linker alone. Never copy
+        // unrelated libraries from the whole system prefix.
+        if root == usr && dir.contains("/bin") && !root.join(dir).exists() {
+            continue;
+        }
         let missing = |_| Error::Tool(format!("/tools/{dir}"));
         for file in fs::read_dir(root.join(dir)).map_err(missing)? {
             let file = file.map_err(missing)?;
             let name = file.file_name();
             let name = name.to_str().ok_or_else(|| Error::Tool(dir.to_owned()))?;
+            if root == usr && dir == "lib" && !name.starts_with("librustc_driver") {
+                continue;
+            }
             if file.file_type().map_err(missing)?.is_dir() {
                 continue;
             }
@@ -78,6 +86,12 @@ pub(super) fn with_support(
             }
             tools.0.insert(format!("/tools/{dir}/{name}"), file.path());
         }
+    }
+    // rustc is only a small launcher. Some distributions keep the compiler
+    // itself elsewhere, where an update would go unnoticed.
+    let driver = "/tools/lib/librustc_driver";
+    if root == usr && !tools.0.keys().any(|path| path.starts_with(driver)) {
+        return Err(Error::Tool(driver.into()));
     }
     // cc may go through /etc/alternatives. Resolve the whole chain on
     // the host, then use the real file under the sandbox's read-only /usr.

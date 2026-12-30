@@ -102,16 +102,10 @@ with tarfile.open(mode="w|gz", fileobj=sys.stdout.buffer) as tar:
     fs::create_dir(&origin).unwrap();
     fs::write(origin.join(NAME), &data).unwrap();
     fs::write(origin.join("unrelated.crate"), b"unrelated").unwrap();
+    let input = discovery::save(&source(&lock), &dir.0.join("source"));
     let build = |cold: bool| {
-        let (recipe, tools) = rust::library(root, "units").unwrap();
-        let mut p = Proposal::new(
-            b"fixture",
-            source(&lock),
-            &["Cargo.lock".into()],
-            recipe,
-            tools,
-        )
-        .unwrap();
+        let mut p = discovery::rust(&input, root);
+        assert!(p.needs_packages);
         let mut cache = Cache::open(&cache_dir, Id::of(b"lab"), BUDGET).unwrap();
         assert_eq!(cache.restore(&mut p).unwrap(), !cold);
         if cold {
@@ -316,6 +310,7 @@ fn cache_rechecks_each_blob_and_separates_build_inputs() {
     let mut q = original();
     assert!(cache.restore(&mut q).unwrap());
     assert_eq!(q.review(), p.review());
+    assert!(q.with_limits(LIMITS).is_err());
     drop(cache);
     let poison = rusqlite::Connection::open(path.join("packages.sqlite3")).unwrap();
     poison

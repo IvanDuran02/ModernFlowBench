@@ -1,3 +1,4 @@
+mod discovery;
 mod http;
 mod packages;
 use super::*;
@@ -216,6 +217,46 @@ fn rust_pins_include_a_linker_without_system_alternatives() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
+fn a_system_compiler_must_have_its_driver_pinned() {
+    let dir = Scratch::new();
+    let usr = dir.0.canonicalize().unwrap().join("usr");
+    let std = "lib/rustlib/x86_64-unknown-linux-gnu/lib";
+    for folder in ["bin", std] {
+        fs::create_dir_all(usr.join(folder)).unwrap();
+    }
+    program(&usr.join("bin/cc"));
+    for file in ["librustc_driver-1.so", "libunrelated.so"] {
+        program(&usr.join("lib").join(file));
+    }
+    program(&usr.join(std).join("libstd.rlib"));
+    let resolve = |system: &Path| {
+        rust::with_support(&usr, "units", system, |_, name| {
+            Ok(format!("/usr/lib/gcc/{name}"))
+        })
+        .map(|(_, tools)| tools.0)
+    };
+    let tools = resolve(&usr).unwrap();
+    assert!(tools.contains_key("/tools/lib/librustc_driver-1.so"));
+    assert!(tools.contains_key(&format!("/tools/{std}/libstd.rlib")));
+    assert!(!tools.contains_key("/tools/lib/libunrelated.so"));
+    // An installation of its own needs every folder and all its libraries.
+    assert!(resolve(Path::new("/usr")).is_err());
+    for folder in ["bin", "bin/gcc-ld"] {
+        fs::create_dir_all(usr.join(rust::TARGET).join(folder)).unwrap();
+    }
+    if Path::new("/usr/bin/cc").exists() {
+        let tools = resolve(Path::new("/usr")).unwrap();
+        assert!(tools.contains_key("/tools/lib/libunrelated.so"));
+    }
+    fs::remove_file(usr.join("lib/librustc_driver-1.so")).unwrap();
+    assert_eq!(
+        resolve(&usr).err(),
+        Some(Error::Tool("/tools/lib/librustc_driver".into()))
+    );
+}
+
+#[test]
 fn relocation_requires_identical_tools() {
     let dir = Scratch::new();
     let first = dir.0.join("first");
@@ -340,6 +381,25 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
     );
     let original = propose(recipe.clone()).unwrap();
     let confirmed = original.review().digest();
+    let resized = |tasks| {
+        propose(recipe.clone())
+            .unwrap()
+            .with_limits(Limits { tasks, ..LIMITS })
+    };
+    assert!(resized(129).is_err());
+    let larger = resized(49).unwrap();
+    let pin = larger.review().digest();
+    assert_ne!(pin, confirmed);
+    assert!(matches!(
+        larger.build_with(&pin, &store, capacity(), |_, _, _, _| panic!("too large")),
+        Err(Error::Capacity(_))
+    ));
+    let mut pending = propose(recipe.clone()).unwrap();
+    pending.needs_packages = true;
+    assert_eq!(
+        pending.build(&confirmed, &store, capacity()).err(),
+        Some(Error::PackageSource)
+    );
     let mut nested = recipe.clone();
     nested.root = "src".into();
     assert!(propose(nested.clone()).is_ok());
@@ -387,14 +447,16 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
 #[test]
 #[ignore = "dedicated Linux host with an installed Rust toolchain, Bubblewrap and user systemd"]
 fn rust_library() {
+    if !discovery::isolated(true) {
+        return;
+    }
     let dir = Scratch::new();
     let store = Store::create(&dir.0.join("store")).unwrap();
     let cargo = std::env::var_os("CARGO").expect("installed Cargo");
     let root = Path::new(&cargo).parent().unwrap().parent().unwrap();
     let start = Instant::now();
-    let (recipe, tools) = rust::library(root, "units").unwrap();
-    let proposal =
-        Proposal::new(b"fixture", project(), &["Cargo.lock".into()], recipe, tools).unwrap();
+    let folder = dir.0.join("source");
+    let proposal = discovery::rust(&discovery::save(&project(), &folder), root);
     let elapsed = start.elapsed();
     let compiler = fs::canonicalize("/usr/bin/cc").unwrap();
     required_pins(proposal.review(), compiler.to_str().unwrap());
@@ -416,6 +478,13 @@ fn rust_library() {
         "Both fresh library builds produced {}",
         &**evidence.artifact()
     );
+    assert_eq!(evidence.source(), &project());
+    fs::remove_file(folder.join("src/lib.rs")).unwrap();
+    fs::write(folder.join("src/main.rs"), "fn main() {}").unwrap();
+    let app = discovery::rust(&discovery::inventory(&folder, true), root);
+    assert_eq!(app.review().recipe.artifact, "debug/units");
+    let grant = app.review().digest();
+    app.build(&grant, &store, capacity()).unwrap();
     packages::offline_library(root, &store);
     let mut missing = project().files().clone();
     missing.remove("README.md");
@@ -591,21 +660,28 @@ fn launch_only_uses_the_confined_helper() {
     for packages in [None, Some(Path::new("/archives"))] {
         let mut launch = std::process::Command::new(linux::TIMEOUT);
         launch.env("MFB_TEST_UNRELATED", "remove");
-        linux::configure(&mut launch, &tools, source, packages, 1);
+        let custom = Limits {
+            tasks: 12,
+            memory_bytes: 256 << 20,
+            scratch_bytes: 1 << 20,
+            cpu_percent: 200,
+            timeout_seconds: 10,
+        };
+        linux::configure(&mut launch, &tools, source, packages, 1, &custom);
         let args: Vec<_> = launch.get_args().map(|arg| arg.to_str().unwrap()).collect();
         assert_eq!(launch.get_program(), "/usr/bin/timeout");
         assert_eq!(launch.get_current_dir(), Some(Path::new("/")));
         assert!(launch.get_envs().next().is_none());
-        let limits = serde_json::json!(LIMITS).to_string();
+        let limits = serde_json::json!(custom).to_string();
         // Account for every argument, including mounts added by systemd.
         #[rustfmt::skip]
         let mut expected = vec![
-            "--kill-after=2", "35", "/usr/bin/systemd-run",
+            "--kill-after=2", "15", "/usr/bin/systemd-run",
             "--unit=mfb-prepare-00000000000000000000000000000001",
             "--user", "--pipe", "--wait", "--collect", "--quiet",
             "--expand-environment=no", "--working-directory=/",
-            "-p", "MemoryMax=536870912", "-p", "TasksMax=48",
-            "-p", "RuntimeMaxSec=30", "-p", "CPUQuota=100%",
+            "-p", "MemoryMax=268435456", "-p", "TasksMax=12",
+            "-p", "RuntimeMaxSec=10", "-p", "CPUQuota=200%",
             "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "-p", "LimitCORE=0",
             "-p", "TimeoutStopSec=1", "-p", "KillMode=control-group",
             "-p", "KeyringMode=private", "-p", "SystemCallFilter=~@keyring",
@@ -623,7 +699,7 @@ fn launch_only_uses_the_confined_helper() {
             "--symlink", "usr/lib64", "/lib64",
             "--proc", "/proc", "--ro-bind", "/dev/null", "/proc/keys",
             "--dev-bind", "/dev/null", "/dev/null",
-            "--size", "268435456", "--tmpfs", "/tmp",
+            "--size", "1048576", "--tmpfs", "/tmp",
             "--ro-bind", "/fixture", "/work",
         ];
         let helper = if packages.is_some() {

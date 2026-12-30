@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Derive the private preparation example without the Rust library."""
+from contextlib import redirect_stdout
 from copy import deepcopy
 from hashlib import sha256
 import errno
@@ -58,8 +59,128 @@ for name, value in [("argv", []), ("root", ".."), ("artifact", "/tmp/file"), ("s
     bad["recipe"][name] = value
     assert not validator.is_valid(bad), f"invalid recipe {name}"
 
+for key, value in [("tasks", 7), ("cpu_percent", 6401), ("timeout_seconds", 3601),
+                   ("memory_bytes", 1 << 25), ("scratch_bytes", 1048577)]:
+    assert not validator.is_valid({**expected, "limits": {**expected["limits"], key: value}}), f"invalid {key}"
+
 # Check the trusted helpers with plain files. No sandbox or project process.
 helpers = root.parents[3] / "bench-cli/src/prepare"
+
+
+def expect(wanted, files, entry, target=None, service=False, key=None):
+    """Compare the open questions as (reason, found), or one field of the selection."""
+    output = io.StringIO()
+    with patch("sys.stdin", io.StringIO(json.dumps([files, entry, target, service]))), \
+            patch("resource.setrlimit"), redirect_stdout(output):
+        try:
+            runpy.run_path(str(helpers / "detect.py"))
+            answer = json.loads(output.getvalue())
+        except Exception as error:
+            answer = dict(issues=[dict(reason="crash", found=type(error).__name__)])
+    answer = [(i["reason"], i["found"]) for i in answer["issues"]] or answer.get(key)
+    assert answer == wanted, f"detected {answer} instead of {wanted} for {files}"
+
+
+# The expected programs and libraries come from `cargo metadata` 1.100.0.
+unit = "[package]\nname = 'my-unit'\nversion = '1.0.0'\n"
+new = unit + "edition = '2021'\n"
+lib, main, extra = "src/lib.rs", "src/main.rs", "src/bin/extra.rs"
+named = "[[bin]]\nname = 'extra'\n"
+for text, sources, targets in [
+    (new, [lib], ["lib:my-unit"]),
+    (new + "[lib]\nname = 'other'\n", [lib], ["lib:other"]),
+    (new + "[lib]\npath = 'code.rs'\n", ["code.rs"], ["lib:my-unit"]),
+    (new + "autolib = false\n", [lib, main], ["bin:my-unit"]),
+    (new + "[lib]\ncrate-type = ['cdylib', 'rlib']\n", [lib], ["lib:my-unit"]),
+    (new + "[lib]\ncrate-type = ['cdylib']\n", [lib], []),
+    (new + "[lib]\ncrate_type = ['cdylib']\n", [lib], []),
+    (new + "[lib]\nproc_macro = true\n", [lib], []),
+    (new, [main], ["bin:my-unit"]),
+    (new, [extra], ["bin:extra"]),
+    (new, ["src/bin/many/main.rs", "src/bin/many/util.rs"], ["bin:many"]),
+    (new, [lib, "src/bin/many/util.rs", "bin/other.rs"], ["lib:my-unit"]),
+    # A library beside a program is a choice for the user, wherever it lies.
+    (new, [lib, main], ["lib:my-unit", "bin:my-unit"]),
+    (new, [lib, extra], ["lib:my-unit", "bin:extra"]),
+    (new + "autobins = false\n", [lib, main, extra], ["lib:my-unit"]),
+    # A declared program replaces the one that Cargo would find by its file.
+    (new + "[[bin]]\nname = 'tool'\npath = 'src/main.rs'\n", [main], ["bin:tool"]),
+    (new + named, [main, extra], ["bin:extra", "bin:my-unit"]),
+    # Edition 2015 stops searching once a program is declared.
+    (unit + named, [main, extra], ["bin:extra"]),
+    (unit + "autobins = true\n" + named, [main, extra], ["bin:extra", "bin:my-unit"]),
+    (unit, [main], ["bin:my-unit"]),
+    (new, ["examples/demo.rs"], []),
+]:
+    inputs = {"Cargo.toml": text, **dict.fromkeys(sources, "")}
+    question = [("rust_target", targets or "Cargo.toml")]
+    expect(targets[0] if len(targets) == 1 else question, inputs, "Cargo.toml", key="target")
+    expect(question, inputs, "Cargo.toml", "bin:absent")
+    # The same choices hold for a crate in a subfolder.
+    nested = {f"crate/{name}": data for name, data in inputs.items()}
+    for name in targets:
+        expect(name, inputs, "Cargo.toml", name, key="target")
+        expect(name, nested, "crate/Cargo.toml", name, key="target")
+
+# Never leave out a library without asking. The user can still name a program.
+for text, source in [(new + "[lib]\nproc-macro = true\n", lib), (new + "[lib]\ncrate-type = ['cdylib']\n", lib),
+                     (new + "[lib]\npath = 'src/../src/lib.rs'\n", lib), (unit + "[lib]\n", "src/my-unit.rs")]:
+    inputs = {"Cargo.toml": text, source: "", main: ""}
+    expect([("rust_target", ["bin:my-unit"])], inputs, "Cargo.toml", key="target")
+    expect("bin:my-unit", inputs, "Cargo.toml", "bin:my-unit", key="target")
+
+entry = "crate/Cargo.toml"
+crate = {entry: new, "crate/src/lib.rs": ""}
+workspace = {**crate, "Cargo.toml": "[workspace]\n"}
+expect([("workspace", entry)], workspace, entry)
+expect([("workspace", entry)], {**crate, entry: new + "workspace = '../other'\n"}, entry)
+expect("lib:my-unit", {**crate, "Cargo.toml": new}, entry, key="target")
+expect("lib:my-unit", {**workspace, entry: new + "[workspace]\n"}, entry, key="target")
+# Only the selected manifest and those above it can block. Others are hints.
+for broken in ["[package\n", "a = " + "[" * 5000, None, "lib = 3\n"]:
+    other = "crate/tests/bad/Cargo.toml"
+    expect([f"{other} (unreadable)"], {**crate, other: broken}, entry, key="settings")
+    expect([("metadata", entry)], {**crate, entry: broken}, entry)
+settings = {**crate, entry: new + "build = 'gen.rs'\n", "macro/Cargo.toml": "[lib]\nproc-macro = true\n",
+            "macro/build.rs": "", ".cargo/config.toml": ""}
+expect([".cargo/config.toml", "crate/gen.rs", "macro/Cargo.toml (proc macro)", "macro/build.rs"],
+       settings, entry, key="settings")
+pin = "[toolchain]\nchannel = '1.100.0'\n"
+for found, channel in [({"rust-toolchain.toml": pin}, "1.100.0"), ({"rust-toolchain": "stable\n"}, "stable"),
+                       ({"rust-toolchain": pin}, "1.100.0"),
+                       ({"crate/rust-toolchain": "beta", "rust-toolchain": "stable"}, "beta")]:
+    expect(channel, {**crate, **found}, entry, key="channel")
+both = {"rust-toolchain.toml": pin, "rust-toolchain": "stable"}
+expect([("toolchain_pin", ["rust-toolchain", "rust-toolchain.toml"])], {**crate, **both}, entry)
+for found in [{"rust-toolchain.toml": "[toolchain]\npath = '/opt/rust'\n"}, {"rust-toolchain": "../rust"}]:
+    expect([("metadata", entry)], {**crate, **found}, entry)
+
+sql = {"db/migrate.sql": "x", "db/seed.sql": "x"}
+code = "import os.path, sqlite3\nfrom http.server import HTTPServer\n"
+for found in [{"api/app.py": code}, {"api/app.py": code + "from rates import X\n", "shared/rates.py": ""},
+              {"api/app.py": code + "from shared.rates import X\n", "shared/rates.py": ""},
+              {"api/app.py": code + "from . import rates\n"},
+              {"api/app.py": code, "requirements.txt": "# none\n\n"},
+              {"api/app.py": code, "pyproject.toml": "[project]\noptional-dependencies = {dev = ['flask']}\n"}]:
+    expect("db/migrate.sql", {**found, **sql}, "api/app.py", key="migration")
+    expect("db/seed.sql", {**found, **sql}, "api/app.py", key="seed")
+for found, question in [
+    ({"app.py": code + "import flask.views\n"}, ("python_packages", ["flask"])),
+    ({"app.py": code + "import flask, psycopg\n"}, ("database", ["psycopg"])),
+    ({"app.py": code, "requirements.txt": "flask>=3\n"}, ("python_packages", ["flask"])),
+    ({"app.py": code, "pyproject.toml": "[project]\ndependencies = ['flask>=3']\n"}, ("python_packages", ["flask"])),
+    ({"app.py": "def"}, ("metadata", "app.py")),
+    ({"app.py": code, "db/migrations/1.sql": "x"}, ("migration", ["db/migrate.sql", "db/migrations"])),
+]:
+    expect([question], {**found, **sql}, "app.py")
+two = {"api/app.py": code, "api/db/seed.sql": "x", **sql}
+expect([("seed", ["api/db/seed.sql", "db/seed.sql"])], two, "api/app.py")
+# Supplied service settings replace the search for SQL files.
+expect(None, two, "api/app.py", service=True, key="seed")
+folder = {"app.py": code, "db/seed.sql": "x", "db/migrations/README.md": "x"}
+expect([("migration", [])], folder, "app.py")
+expect("db/migrations", {**folder, "db/migrations/1.sql": "x"}, "app.py", key="migration")
+
 launch = runpy.run_path(str(helpers / "limits.py"))["launch"]
 outcome = runpy.run_path(str(helpers / "build.py"))["outcome"]
 with tempfile.TemporaryDirectory() as folder:
@@ -277,13 +398,22 @@ with patch.object(Path, "touch") as touch, patch.dict(scope, QUERY="reader"), \
                 assert len(attempts) <= 2, "readiness continued after the total deadline"
                 advance(attempts[-1])
                 if len(attempts) == 2:
-                    advance(0.001)  # The final alarm arrives just after the deadline.
+                    advance(overrun)
                 raise controller["Expired"]
 
             hooks.request.side_effect = silent
             sleep.side_effect = advance
-            refused(failure, "readiness", run_api, "api", document, [])
-            assert attempts == [2, 1.975] and clock.return_value == 4.001, "clip retries to the readiness deadline"
+            for seconds, overrun in [(2, 0.001), (2, 0), (1, 0)]:
+                current = deepcopy(document)
+                if seconds == 1:
+                    current["service"]["readiness"] = dict(attempt_ms=1000, total_ms=2000)
+                    current["startup"][2][1] = 2000
+                    validator.validate(current)
+                attempts.clear()
+                clock.return_value = 0
+                refused(failure, "readiness", run_api, "api", current, [])
+                assert attempts == [seconds, 2 * seconds - (seconds + 0.025)], "clip retries to the readiness deadline"
+                assert clock.return_value == seconds * 2 + overrun, "stop at the exact deadline"
             sleep.side_effect = None
         app.poll.return_value = 1
         refused(failure, "exited", run_api, "api", document, [])

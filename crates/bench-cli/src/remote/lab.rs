@@ -2,7 +2,7 @@
 //! of the real provider leads to the fake one there, and the certificates that
 //! the system trusts are replaced by one made for this test.
 use super::{tests::planted, *};
-use crate::broker::{Id, tests::Scratch};
+use crate::broker::{Id, Left, tests::Scratch};
 use rustix::{
     fs::OFlags,
     process::{Pid, Signal, kill_process},
@@ -24,6 +24,13 @@ const ROLE: &str = "MFB_TEST_REMOTE";
 const FOLDER: &str = "MFB_TEST_REMOTE_FOLDER";
 const GO: &str = "https://opencode.ai:8443/inference/go";
 const CURL: &str = "/usr/bin/curl";
+
+fn why(sent: &Sent) -> Option<Reason> {
+    match sent {
+        Sent::Unknown(reason, _) => Some(*reason),
+        _ => None,
+    }
+}
 
 #[test]
 #[ignore = "lab only, requires Bubblewrap, openssl and unprivileged Linux namespaces"]
@@ -155,6 +162,8 @@ fn park(folder: &Path, mut wait: impl FnMut() -> bool) {
     });
 }
 
+type Check = fn(&Sent) -> bool;
+
 struct Server(Child);
 impl Drop for Server {
     fn drop(&mut self) {
@@ -218,6 +227,8 @@ impl<'a> Lab<'a> {
             self.replies();
             self.nothing_left();
             self.broken_connections();
+            self.pieces();
+            self.sleep();
             self.crash();
             self.killed_coordinator();
             drop(end);
@@ -257,7 +268,6 @@ impl<'a> Lab<'a> {
             ("417", small, 417, None, 0),
             ("417", &large, 417, None, 0),
             ("429", small, 429, Some(120), 38),
-            ("largest", small, 200, None, MAX_REPLY),
         ] {
             let _server = self.serve(mode);
             let sent = self.sender.send(&chat(body), &mut || Some(seconds(9, 9)));
@@ -282,7 +292,7 @@ impl<'a> Lab<'a> {
                     "headers": {
                         "host": "opencode.ai:8443",
                         "user-agent": concat!("modernflowbench/", env!("CARGO_PKG_VERSION")),
-                        "accept": "application/json",
+                        "accept": "*/*",
                         "content-type": "application/json",
                         "x-opencode-session": format!("ses_{session}"),
                         "content-length": body.len().to_string(),
@@ -292,14 +302,22 @@ impl<'a> Lab<'a> {
                 })
             );
         }
-        let _server = self.serve("good");
-        let usage = self.sender.send(&Ask::Usage, &mut || Some(seconds(9, 9)));
-        assert!(matches!(usage, Sent::Reply { status: 200, .. }));
-        let log = self.seen("good");
-        assert!(
-            log[2].contains("GET /inference/go/v1/usage HTTP/1.1"),
-            "{log:?}"
-        );
+        for (mode, size) in [
+            ("good", Some(15)),
+            ("largest", Some(MAX_REPLY)),
+            ("too-large", None),
+            ("endless", None),
+        ] {
+            let _server = self.serve(mode);
+            let sent = self.sender.send(&Ask::Usage, &mut || Some(seconds(9, 9)));
+            match (size, sent) {
+                (Some(size), Sent::Reply { body, .. }) => assert_eq!(body.len(), size),
+                (None, sent) => assert_eq!(why(&sent), Some(Reason::TooLarge)),
+                (_, sent) => panic!("{mode}: {sent:?}"),
+            }
+            let log = self.seen(mode);
+            assert!(log[2].contains("GET /inference/go/v1/usage HTTP/1.1"));
+        }
     }
 
     fn nothing_left(&mut self) {
@@ -334,8 +352,6 @@ impl<'a> Lab<'a> {
             ("never-reads", &large, Some(Reason::Stopped)),
             ("slow", "{}", Some(Reason::Stopped)),
             ("drips", "{}", Some(Reason::Stopped)),
-            ("too-large", "{}", Some(Reason::TooLarge)),
-            ("endless", "{}", Some(Reason::TooLarge)),
             ("echo", "{}", Some(Reason::Key)),
         ] {
             let _server = self.serve(mode);
@@ -344,9 +360,9 @@ impl<'a> Lab<'a> {
                 let mut left = || (began.elapsed() < Duration::from_secs(1)).then(|| seconds(9, 9));
                 let sent = self.sender.send(&chat(body), &mut left);
                 match reason {
-                    Some(reason) => assert_eq!(sent, Sent::Unknown(reason), "{mode}"),
+                    Some(reason) => assert_eq!(why(&sent), Some(reason), "{mode}"),
                     None => assert!(
-                        matches!(sent, Sent::Unknown(Reason::Curl(Some(_)))),
+                        matches!(why(&sent), Some(Reason::Curl(Some(_)))),
                         "{mode}: {sent:?}"
                     ),
                 }
@@ -354,6 +370,66 @@ impl<'a> Lab<'a> {
                 let connections = log.iter().filter(|line| *line == "connection");
                 assert_eq!(connections.count(), 1, "{mode}: {log:?}");
             }
+        }
+    }
+
+    /// Replies in pieces. Nobody waits after eight seconds, but one of them
+    /// waits until the kernel has noticed that the provider is gone.
+    fn pieces(&self) {
+        let _server = self.serve("stream");
+        let stopped = |sent: &Sent| why(sent) == Some(Reason::Stopped);
+        // What came before it broke can say who paid.
+        let broken = |sent: &Sent| matches!(sent, Sent::Unknown(Reason::Curl(Some(18 | 56)), body) if *body == b"data: {}\n\n".repeat(3));
+        let cases: [(&str, u64, Check); 6] = [
+            ("endless", 8, stopped),
+            ("silent", 8, stopped),
+            ("gone", 45, broken),
+            ("cut", 8, broken),
+            ("no end", 8, broken),
+            (
+                "complete",
+                8,
+                |sent| matches!(sent, Sent::Reply { status: 200, body, .. } if *body == b"data: {}\n\n".repeat(3)),
+            ),
+        ];
+        scope(|threads| {
+            for (what, end, expected) in cases {
+                threads.spawn(move || {
+                    let body = format!("{{\"do\":\"{what}\"}}");
+                    let began = Instant::now();
+                    let sent = sender().send(&chat(&body), &mut || {
+                        let left = Duration::from_secs(end).checked_sub(began.elapsed());
+                        left.map(|reply| Left {
+                            reply,
+                            ..seconds(9, 9)
+                        })
+                    });
+                    assert!(expected(&sent), "{what}: {sent:?}");
+                });
+            }
+        });
+        let log = self.seen("stream");
+        let connections = log.iter().filter(|line| *line == "connection");
+        assert_eq!(connections.count(), cases.len());
+    }
+
+    /// The deadline passes in a sleep, while curl waits for the encrypted
+    /// connection. Its own clock would still leave it several seconds.
+    fn sleep(&mut self) {
+        for mode in ["silent", "hesitates"] {
+            let _server = self.serve(mode);
+            let began = Instant::now();
+            let sent = self.sender.send(&chat("{}"), &mut || {
+                let awake = began.elapsed() < Duration::from_millis(500);
+                let left = seconds(if awake { 9 } else { 0 }, 9);
+                (began.elapsed() < Duration::from_secs(8)).then_some(left)
+            });
+            assert_eq!(why(&sent), Some(Reason::Slept), "{mode}");
+            // Time for a request that should not exist.
+            sleep(Duration::from_secs(1));
+            let log = self.seen(mode);
+            assert_eq!(log.iter().filter(|line| *line == "connection").count(), 1);
+            assert!(!log.iter().any(|line| line.starts_with("request")));
         }
     }
 
@@ -376,7 +452,7 @@ impl<'a> Lab<'a> {
             }
             Some(seconds(9, 9))
         });
-        assert_eq!(sent, Sent::Unknown(Reason::Report));
+        assert_eq!(why(&sent), Some(Reason::Report));
         self.seen("slow");
     }
 

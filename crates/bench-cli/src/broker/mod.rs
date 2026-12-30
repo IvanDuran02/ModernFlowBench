@@ -523,6 +523,7 @@ impl Broker {
         let left = || monitor.left();
         let call = Call {
             operation: op,
+            attempt: request.scope.attempt,
             // Only the number of calls is bounded on the declared route.
             cap: [request.request_cap, i64::MAX][usize::from(declared)],
             left: &left,

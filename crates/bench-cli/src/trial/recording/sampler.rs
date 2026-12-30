@@ -35,6 +35,8 @@ pub(in crate::trial) struct Cost {
 thread_local! {
     // Keep a reply open through the margin, then end it just before the walk.
     static END_AFTER_MARGIN: std::cell::Cell<Option<mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+    // Report each finished sample, so that a reply can wait for it.
+    pub(in crate::trial) static SAMPLED: std::cell::Cell<Option<mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
     pub(in crate::trial) static COSTS: std::cell::Cell<Vec<Cost>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
@@ -60,6 +62,8 @@ impl Sampler {
         let (requests, pending) = mpsc::sync_channel::<Request>(1);
         #[cfg(test)]
         let mut end_after_margin = END_AFTER_MARGIN.take();
+        #[cfg(test)]
+        let sampled = SAMPLED.take();
         let thread = Builder::new()
             .spawn(move || {
                 let mut states = States::default();
@@ -83,6 +87,9 @@ impl Sampler {
                             elapsed: start.0.elapsed(),
                             cpu: cpu() - start.1,
                         });
+                        if let Some(sampled) = &sampled {
+                            let _ = sampled.send(());
+                        }
                     }
                 }
                 samples

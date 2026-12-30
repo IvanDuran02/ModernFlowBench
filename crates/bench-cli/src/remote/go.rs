@@ -287,7 +287,7 @@ fn uncertain() -> Outcome {
 
 /// No complete reply can come any more, but the call may have been paid.
 fn broken(retry_at_boot_ms: Option<i64>) -> Outcome {
-    Outcome::Uncertain { retry_at_boot_ms }
+    Outcome::Broken { retry_at_boot_ms }
 }
 
 /// One of the three limits of a subscription.

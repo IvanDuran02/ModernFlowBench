@@ -15,7 +15,7 @@ This part of M3.6 sends one request to OpenCode Go, says what is certain afterwa
 | --- | --- |
 | `Reply` | curl ended normally. The status can be an error. A reply that did not say its length can still be cut off, so whatever reads it has to look for a proper end. |
 | `Unsent` | Proof that no part of the request left. Either curl never got the address, or three signs agree: it ended with code 6, 7, 28, 35 or 60, the encrypted connection was never complete, and it sent 0 bytes. |
-| `Unknown` | Everything else. The provider may have worked on it, so never send it again. This includes a reply that is too large, cut off, not complete in time or contains the key. What came of it is only used to find out who paid. |
+| `Unknown` | Everything else. The provider may have worked on it, so this part never sends it again. The [coordinator](trials.md#a-reply-that-breaks-off) decides about that. This includes a reply that is too large, cut off, not complete in time or contains the key. What came of it is only used to find out who paid. |
 
 The number of bytes alone proves nothing. curl 8.24.0 also reported 0 when a complete connection was reset during the first write.
 
@@ -43,16 +43,16 @@ The first row that fits counts:
 | The run would go on after it, but what came contains a `billing_source` or `cost` that can't be read, for example because the connection broke in the middle | `Uncertain` | **stops** |
 | 200, complete, `billing_source` is `go` or `go-plus` and `cost` is 0 | `Accepted`, with `allowance` in millionths of a dollar | goes on |
 | 200, but it is no stream, or it is complete and does not say who paid, has an unknown form or contains the key | `Uncertain` | **stops** |
-| 200 without its end, or with an error in the middle | broken | goes on |
+| 200 without its end, or with an error in the middle | `Broken` | goes on |
 | 429 with `GoUsageLimitError` or `BudgetLimitError`, 402 with `CreditLimitExceeded` | `Refused`, the allowance is used up | waits for the next window |
-| Any other 429, any 5xx | broken, with the time from `Retry-After` | goes on |
+| Any other 429, any 5xx | `Broken`, with the time from `Retry-After` | goes on |
 | 400, 401, 402, 403, 404, 410, 413, 422, a redirect or anything unknown | `Uncertain` | **stops** |
-| Connection closed or reset after sending, or dead for about 30 seconds | broken | goes on |
+| Connection closed or reset after sending, or dead for about 30 seconds | `Broken` | goes on |
 | No complete reply in time | `Uncertain` | goes on |
 | curl failed, the reply is too large | `Uncertain` | **stops** |
 | `Unsent` | `Unsent` | goes on, unless a program has changed or the request does not fit |
 
-- **Broken** means that no complete reply can come any more, although the call may have been paid. The broker has no such outcome yet, so it counts as `Uncertain` for now ([#178](https://github.com/IvanDuran02/ModernFlowBench/issues/178)).
+- **`Broken`** means that no complete reply can come any more, although the call may have been paid. Only then can the same request be [sent again](trials.md#a-reply-that-breaks-off).
 - **Stops** means that no other attempt starts, because the next call would most likely end in the same way or could cost money. The connection itself sends nothing any more either.
 - `[DONE]` alone is not the end. The bill can follow it, so curl reads until the connection ends. If only `[DONE]` or `finish_reason` is missing, the form is unknown and the run stops. It would be the same after another try.
 - The key can be split over two pieces or written with an escape. So it is searched again in the joined reply and in the decoded arguments of each call.

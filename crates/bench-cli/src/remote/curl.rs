@@ -57,9 +57,9 @@ pub enum Sent {
     },
     /// Proof that no part of the request left this computer.
     Unsent(Reason),
-    /// The provider may have worked on it. Never send it again. These are the
-    /// bytes that came. They can end anywhere and contain the key, so they are
-    /// only good for finding out who paid.
+    /// The provider may have worked on it, so nothing here sends it again.
+    /// These are the bytes that came. They can end anywhere and contain the
+    /// key, so they are only good for finding out who paid.
     Unknown(Reason, Vec<u8>),
 }
 

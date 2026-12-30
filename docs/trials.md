@@ -89,7 +89,7 @@ A new copy of a Rust toolchain took 1.1 seconds on [the measured host](prepare.m
 
 The [lab](#reproduce) installs a toolchain and a program below an invented login name. Then scripts and installed programs search everything that they can read outside `/usr`, in every arm. They find neither that name nor the login name, home folder, computer name or machine ID of the real user. They also find no name or serial number of its input devices, USB devices and disks, because a device such as "Ann's Mouse" often names its owner.
 
-These places in `/proc` are empty for a worker: `bootconfig`, `cmdline`, `keys`, `swaps` and `version`, and the folders `asound`, `bus`, `driver`, `fs` and `scsi`. If a driver creates one of these folders only during a trial, that worker can read it until the trial ends.
+At the top of `/proc`, a worker can only read [a short list](../crates/bench-cli/src/trial/sandbox.rs) of files and folders that builds and tests use, such as `cpuinfo`, `meminfo` and `sys`. Every other file is unreadable and every other folder is empty, whichever drivers a computer has. For example, `asound` shows the name of the computer, `bus` those of input devices, and with ZFS `spl` shows data sets, which often have the login name. Something that a driver adds during a trial stays visible until that trial ends.
 
 The number of the user stays visible in the options of mounts, for example `uid=1000`. So does the NIS domain of a computer that has one. The lab does not search the installed program itself, which can contain the path where somebody built it.
 

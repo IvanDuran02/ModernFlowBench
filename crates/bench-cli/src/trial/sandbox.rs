@@ -144,24 +144,48 @@ IFS=: read -r _ _ group </proc/self/cgroup && exec /usr/bin/cat \"/sys/fs/cgroup
 /// The worker takes the place of this shell when the first line arrives.
 const WAIT: &str = "echo ready && read -r _ && exec \"$@\"";
 
-/// Text that can name the disk or the computer, or say whose keys, swap file
-/// and kernel these are.
-const FILES: [&str; 5] = [
-    "/proc/bootconfig",
-    "/proc/cmdline",
-    "/proc/keys",
-    "/proc/swaps",
-    "/proc/version",
+/// What a worker can read at the top of `/proc`. Builds, tests and runtimes use
+/// it, and it has only numbers and names that the kernel itself gives out.
+///
+/// Drivers can add anything else there, such as the names of devices, servers
+/// and data sets. People often name those after themselves.
+pub(super) const KNOWN: [&str; 20] = [
+    "cgroups",
+    "cpuinfo",
+    "devices",
+    "diskstats",
+    "filesystems",
+    "loadavg",
+    "meminfo",
+    "mounts",
+    "net",
+    "partitions",
+    "pressure",
+    "self",
+    "stat",
+    "sys",
+    "sysvipc",
+    "thread-self",
+    "tty",
+    "uptime",
+    "vmstat",
+    "zoneinfo",
 ];
-/// Drivers print the names of devices, disks and servers here. Many devices
-/// have the name of their owner.
-const FOLDERS: [&str; 5] = [
-    "/proc/asound",
-    "/proc/bus",
-    "/proc/driver",
-    "/proc/fs",
-    "/proc/scsi",
-];
+
+/// Everything else there, and whether it is a folder.
+fn unknown(proc: &Path) -> Result<Vec<(String, bool)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(proc)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let process = name.bytes().all(|byte| byte.is_ascii_digit());
+        if !process && !KNOWN.contains(&&*name) {
+            found.push((format!("/proc/{name}"), entry.file_type()?.is_dir()));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
 
 /// The kernel only gives out memory in these.
 pub(super) fn page() -> u64 {
@@ -214,7 +238,7 @@ fn arguments(
     limits: &Limits,
     seconds: u64,
     (extra, version): (&Extra, u8),
-    exists: fn(&str) -> bool,
+    hidden: &[(String, bool)],
 ) -> Vec<String> {
     let [env, files] = extra.arguments();
     let text = |rows: &[&str]| rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>();
@@ -271,13 +295,13 @@ fn arguments(
         args.extend(text(&["--symlink", target, link]));
     }
     args.extend(text(&["--proc", "/proc"]));
-    // Some depend on the kernel. Bubblewrap cannot put anything where nothing is.
-    for private in FILES.into_iter().filter(|path| exists(path)) {
-        args.extend(text(&["--ro-bind", "/dev/null", private]));
-    }
-    for private in FOLDERS.into_iter().filter(|path| exists(path)) {
-        args.extend(text(&["--perms", "0555", "--tmpfs", private]));
-        args.extend(text(&["--remount-ro", private]));
+    for (path, folder) in hidden {
+        if *folder {
+            args.extend(text(&["--perms", "0555", "--tmpfs", path]));
+            args.extend(text(&["--remount-ro", path]));
+        } else {
+            args.extend(text(&["--ro-bind", "/dev/null", path]));
+        }
     }
     args.extend(text(&["--dev", "/dev"]));
     for (size, place) in [
@@ -353,11 +377,13 @@ impl Host for Systemd {
             tasks: 0,
             inference: None,
         };
-        // Neither do they contain what only some runs supply. A computer can
-        // load a driver later, and no worker notices it.
+        // Neither do they contain what only some runs supply.
         let none = (&Extra::default(), wire::SCRIPT);
-        let arguments = arguments("", "", &limits, 0, none, |_| true);
-        digest(&json!(["sandbox-1", arguments]))
+        // A computer can load a driver later, and no worker notices it. So the
+        // rule counts, and not what it hides today.
+        let hidden = [(String::new(), false), (String::new(), true)];
+        let arguments = arguments("", "", &limits, 0, none, &hidden);
+        digest(&json!(["sandbox-1", arguments, KNOWN]))
     }
 
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
@@ -423,9 +449,8 @@ impl Systemd {
             socket.set_write_timeout(Some(TICK))?;
         }
         let kind = (spec.extra, spec.version);
-        // If nobody can tell, Bubblewrap fails rather than show it.
-        let exists = |path: &str| Path::new(path).try_exists().unwrap_or(true);
-        let mut args = arguments(spec.name, &handle, &limits, spec.seconds, kind, exists);
+        let hidden = unknown(Path::new("/proc"))?;
+        let mut args = arguments(spec.name, &handle, &limits, spec.seconds, kind, &hidden);
         let stdin = match &pin {
             Some((file, _)) => {
                 let start = args
@@ -895,39 +920,54 @@ fn installed_launch_binds_the_program_read_only() {
         .unwrap();
     let limits = super::tests::setup().limits;
     let installed = (&extra, wire::INSTALLED);
-    let args = arguments("unit", "worker", &limits, 1, installed, |_| true);
+    let args = arguments("unit", "worker", &limits, 1, installed, &[]);
     assert!(
         args.windows(3)
             .any(|w| w == ["--ro-bind", file, "/tools/agent"])
     );
     assert!(args.ends_with(&["/adapter".to_owned(), "--mfb-v3".to_owned()]));
     let none = (&Extra::default(), wire::SCRIPT);
-    let args = arguments("unit", "worker", &limits, 1, none, |_| true);
+    let args = arguments("unit", "worker", &limits, 1, none, &[]);
     assert!(!args.iter().any(|s| s == file));
     assert_eq!(args.last().unwrap(), "--mfb-v2");
 }
 
 #[test]
-fn names_of_this_computer_are_hidden_after_proc_is_there() {
+fn only_known_places_in_proc_stay_visible() {
+    let scratch = crate::broker::tests::Scratch::new();
+    // Nobody knows the last one yet.
+    for folder in ["42", "sys", "tty", "asound", "spl", "new driver"] {
+        fs::create_dir(scratch.0.join(folder)).unwrap();
+    }
+    for file in ["cpuinfo", "version", "cmdline", "42nd"] {
+        fs::write(scratch.0.join(file), "Ann").unwrap();
+    }
+    std::os::unix::fs::symlink("42", scratch.0.join("self")).unwrap();
+    let hidden = unknown(&scratch.0).unwrap();
+    let expected = [
+        ("/proc/42nd", false),
+        ("/proc/asound", true),
+        ("/proc/cmdline", false),
+        ("/proc/new driver", true),
+        ("/proc/spl", true),
+        ("/proc/version", false),
+    ];
+    assert_eq!(
+        hidden,
+        expected.map(|(path, folder)| (path.to_owned(), folder))
+    );
+    // Without this list a driver could stay visible and nobody would notice.
+    assert!(unknown(&scratch.0.join("missing")).is_err());
+
     let limits = super::tests::setup().limits;
-    let args = |exists| {
-        let none = (&Extra::default(), wire::SCRIPT);
-        arguments("unit", "worker", &limits, 1, none, exists)
-    };
-    let all = args(|_| true);
-    let at = |rows: &[&str]| all.windows(rows.len()).position(|args| args == rows);
+    let none = (&Extra::default(), wire::SCRIPT);
+    let args = arguments("unit", "worker", &limits, 1, none, &hidden);
+    let at = |rows: &[&str]| args.windows(rows.len()).position(|args| args == rows);
     let proc = at(&["--proc", "/proc"]).unwrap();
-    let hidden = |rows: &[&str]| assert!(at(rows).is_some_and(|n| n > proc), "{rows:?}");
-    for file in ["bootconfig", "cmdline", "keys", "swaps", "version"] {
-        hidden(&["--ro-bind", "/dev/null", &format!("/proc/{file}")]);
+    for (path, folder) in expected {
+        let empty = ["--perms", "0555", "--tmpfs", path, "--remount-ro", path];
+        let closed = ["--ro-bind", "/dev/null", path];
+        let found = at(if folder { &empty } else { &closed });
+        assert!(found.is_some_and(|n| n > proc), "{path}");
     }
-    for folder in ["asound", "bus", "driver", "fs", "scsi"] {
-        let folder = &*format!("/proc/{folder}");
-        hidden(&["--perms", "0555", "--tmpfs", folder, "--remount-ro", folder]);
-    }
-    // Bubblewrap would fail without one of these places.
-    let some = args(|path| path != "/proc/asound" && path != "/proc/swaps");
-    let left: Vec<_> = all.iter().filter(|arg| !some.contains(arg)).collect();
-    assert_eq!(left, ["/proc/swaps", "/proc/asound", "/proc/asound"]);
-    assert_eq!(all.len() - some.len(), 3 + 6);
 }

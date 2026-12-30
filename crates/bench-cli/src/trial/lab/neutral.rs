@@ -73,8 +73,14 @@ for root, folders, files in os.walk("/"):
             pass
 with open("/proc/self/mountinfo") as file:
     mounts = file.read()
+def visible(path):
+    try:
+        return bool(os.listdir(path) if os.path.isdir(path) else open(path, "rb").read(1))
+    except OSError:
+        return False
+known = [name for name in os.listdir("/proc") if not name.isdigit() and visible("/proc/" + name)]
 users = [open(f"/proc/{process}/uid_map").read().split() for process in ("1", "self")]
-RESULT = {"found": found, "mounts": mounts, "users": users}
+RESULT = {"found": found, "mounts": mounts, "users": users, "proc": known}
 "#;
 
 /// A file on this computer, or nothing.
@@ -181,6 +187,11 @@ fn no_worker_finds_out_who_uses_this_computer() {
                 listed |= n == 0 && place.ends_with("/mountinfo");
             }
             assert!(listed, "{answer}");
+            // Whatever else this computer has there says nothing.
+            for name in answer["proc"].as_array().unwrap() {
+                let name = name.as_str().unwrap();
+                assert!(sandbox::KNOWN.contains(&name), "{name}");
+            }
             // Not the number that this user has outside.
             assert_eq!(
                 answer["users"],

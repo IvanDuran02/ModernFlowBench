@@ -1,0 +1,43 @@
+name: Setup
+
+on:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    name: Rust, frozen contracts and offline demo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Prepare stable Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Run the contributor setup
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: ./setup
+      - name: Check bounded discovery and cancellation on 100,000 files
+        run: .venv/bin/python -I scripts/check-preflight.py --large
+      - name: Check hostile reports in headless Chrome
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          BENCH_TEST_BROWSER: google-chrome
+        run: cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
+      - name: Check that piped setup refuses an existing checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir ModernFlowBench
+          if bash < "$GITHUB_WORKSPACE/setup" 2>setup-error; then
+            exit 1
+          fi
+          grep -F 'ModernFlowBench already exists' setup-error

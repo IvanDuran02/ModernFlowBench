@@ -105,6 +105,9 @@ person has answered a question in a terminal with `y` or `yes`. End of input,
 any other answer and keys pressed before the question was visible are a no.
 There is no option that answers for the user.
 
+This is the library behind the coming `prepare` command. No command asks a
+question or writes a grant or an environment record yet.
+
 1. The command reads its inputs, shows them and asks. It holds no lock while
    it waits.
 2. After a yes it reads all inputs again. If the digest or anything on the

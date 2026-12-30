@@ -229,6 +229,7 @@ answer({
     "links": [name for _, name in socket.if_nameindex()],
     "sockets": names,
     "families": [n for n in (1, 2, 16, 17, 38, 40) if not missing(n)],
+    "localhost": [socket.gethostbyname("localhost"), os.listdir("/etc")],
     "internet": errno(lambda: connect(socket.AF_INET, ("192.0.2.1", 443))),
     "manager": errno(lambda: connect(socket.AF_UNIX, "/run/user/1000/bus")),
     "usr": errno(lambda: open("/usr/new", "w")),
@@ -266,7 +267,7 @@ answer({
     let denied = "Operation not permitted";
     let expected = json!({
         "found": [],
-        "root": ["adapter","bin","dev","home","lib","lib64","proc","sbin","tmp","usr","work"],
+        "root": ["adapter","bin","dev","etc","home","lib","lib64","proc","sbin","tmp","usr","work"],
         "processes": 2,
         "environ": ["HOME=/home","LANG=C.UTF-8","PATH=/usr/bin","PWD=/work"],
         "home": [],
@@ -278,6 +279,7 @@ answer({
         // Local sockets, IPv4, and questions about the empty network. No raw
         // packets, kernel ciphers or vsock.
         "families": [1, 2, 16],
+        "localhost": ["127.0.0.1", ["hosts"]],
         "internet": "Network is unreachable",
         "manager": "No such file or directory",
         "usr": "Read-only file system",

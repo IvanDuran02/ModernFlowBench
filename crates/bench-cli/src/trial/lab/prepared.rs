@@ -138,8 +138,8 @@ fn the_usual_cargo_commands_work_in_every_arm() {
     let refused = "Read-only file system";
     assert_eq!(answer["written"], json!([refused, refused, refused]));
     let names = json!([
-        "adapter", "bin", "dev", "home", "lib", "lib64", "proc", "sbin", "tmp", "tools", "usr",
-        "work"
+        "adapter", "bin", "dev", "etc", "home", "lib", "lib64", "proc", "sbin", "tmp", "tools",
+        "usr", "work"
     ]);
     assert_eq!(answer["root"], names);
 }

@@ -39,6 +39,10 @@ On every Python version, the reader refuses a double quote anywhere in the suppl
 
 SQLite can interpret a missing `"status"` column as the text `status`. Checking the supplied SELECT prevents this mistake while preserving SQLite's usual interpretation of the project's stored views.
 
+On SQLite before 3.53.2, avoid `printf()` and `format()` in verification queries and the views they read. Both names share the same implementation. [SQLite 3.53.1](https://github.com/sqlite/sqlite/blob/version-3.53.1/src/func.c#L295-L319) can return NULL when formatting exceeds the length limit. [SQLite 3.53.2](https://github.com/sqlite/sqlite/blob/version-3.53.2/src/func.c#L295-L328) reports the overflow.
+
+On these older versions the reader refuses either formatter when it appears in the query's `EXPLAIN` output or runs in a nested query such as an FTS4 external content lookup, even for short values. `committed` reports `query-format` as a compatibility error (`ValueError`). Use a newer SQLite or compare the underlying values directly.
+
 The reader has two seconds including recovery and returns at most 16 rows of 16 columns and 64 KiB of ASCII JSON. Use finite numbers, UTF-8 text or null. SQLite also limits individual values and encoded rows to 64 KiB during execution. Even a query that returns a single number can exceed this limit if it constructs a large string before measuring its length.
 
 - The reader reports a missing, inaccessible or irregular database and recognized corruption as `database`. After recovery, a missing table or column in the supplied SELECT gives `query`, undecodable text or other unrepresentable output gives `query-value`, and excessive data gives a named size, row or column failure.

@@ -17,12 +17,14 @@ use std::{
 };
 
 const WORKER: &str = "modernflowbench-inventory-worker";
-const HELP: &str = "ModernFlowBench — offline demo, repository preflight and private reports
+const HELP: &str = "ModernFlowBench — offline demo, project preparation and private reports
 
 Usage: bench [--ci] [--format text|json] demo --fixture inventory-v1 [--out DIR]
 
        bench [--ci] [--format text|json] doctor --repo DIR
        bench [--ci] [--format text|json] discover --repo DIR [--revision REF | --working-tree]
+       bench [--ci] [--format text|json] prepare --inventory ID [--entry FILE] [--target KIND:NAME]
+             [--toolchain DIR] [--memory-mib N] [--timeout-seconds N]
        bench [--ci] [--format text|json] report --run RUN_ID [--treatment ARM]
 
   Git defaults to HEAD. Plain folders require --working-tree (includes ignored files).
@@ -30,12 +32,17 @@ Usage: bench [--ci] [--format text|json] demo --fixture inventory-v1 [--out DIR]
   --ci           Run without prompts (the demo is always noninteractive)
   --format       Print a human summary or one JSON result (default text)
   --out DIR      Create a private directory under an existing trusted parent
+  --inventory    Build a discovered project twice in an offline sandbox, after asking once
+  --entry        Cargo.toml or app.py inside the project, if there are several
+  --target       lib:NAME or bin:NAME, if there are several
+  --toolchain    Installed Rust toolchain, if there are several
+  --memory-mib, --timeout-seconds   Limits of each build (default 512 and 30)
   --run RUN_ID   Read the grades of a saved project run and export a new private report
   --treatment    Compare a planned arm with ordinary (defaults to the primary arm)
   --help         Show usage
   --version      Show the CLI version
 
-No model or provider account is needed. Automatic installs and execution are disabled.";
+No model or provider account is needed. Nothing is installed. Only prepare runs project code.";
 
 fn launch(request: &[u8]) -> Result<Vec<u8>> {
     let mut child = Command::new(env::current_exe()?)
@@ -73,6 +80,7 @@ enum Action {
     Demo(Option<PathBuf>),
     Preflight(preflight::Request),
     Report(commands::Selection),
+    Prepare(commands::prepare::Request),
 }
 
 fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Action, &'static str> {
@@ -130,6 +138,9 @@ fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Actio
     }
     if first == "report" {
         return commands::parse(args).map(Action::Report);
+    }
+    if first == "prepare" {
+        return commands::prepare::parse(args, ci || format == Some("json")).map(Action::Prepare);
     }
     if first != "demo" {
         return Err("unsupported");
@@ -277,6 +288,15 @@ fn main() -> ExitCode {
             }
             Err(problem) => problem,
         },
+        Ok(Action::Prepare(request)) => {
+            match commands::prepare::execute(&request, &mut result, machine) {
+                Ok(text) => {
+                    summary = Some(text);
+                    (0, "ok", "Environment saved. No worker has run.")
+                }
+                Err(problem) => problem,
+            }
+        }
         Ok(Action::Demo(out)) => {
             let mut random = [0; 16];
             match File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)) {
@@ -327,7 +347,7 @@ fn main() -> ExitCode {
         }
     };
     if machine {
-        if command == "report" {
+        if matches!(command.as_str(), "report" | "prepare") {
             result["schema_version"] = json!("2.0");
         }
         result["command"] = json!(command);

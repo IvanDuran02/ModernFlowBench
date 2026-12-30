@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Exercise the prepare command and its question against a synthetic project.
+
+With --lab it also answers yes and builds twice in the sandbox. That needs a
+Linux host with Bubblewrap and a systemd user session."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+from jsonschema import Draft202012Validator as Validator
+
+if not __debug__:
+    raise SystemExit("Run without -O so assertions are checked.")
+
+ROOT = Path(__file__).resolve().parents[1]
+sources = ROOT / "crates/bench-cli"
+commands = sources / "src/commands"
+schema = json.loads((commands / "prepare-result.schema.json").read_text())
+Validator.check_schema(schema)
+validator = Validator(schema)
+example = json.loads((commands / "prepare-result.example.json").read_text())
+assert validator.is_valid(example), "schema and example disagree"
+for change in [dict(schema_version="1.0"), dict(next=[]), dict(files=["report.json"]), dict(open=["target"]),
+               dict(refs={"environment_id": example["refs"]["environment_id"]}), dict(exit_code=1), dict(path="/home")]:
+    assert not validator.is_valid({**example, **change}), change
+args = sys.argv[1:]
+lab = "--lab" in args
+args = [arg for arg in args if arg != "--lab"]
+if args:
+    bench = Path(args[0]).resolve()
+else:
+    subprocess.run(["cargo", "build", "--offline", "--locked", "--bin", "bench"], cwd=ROOT, check=True)
+    bench = (ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "debug/bench").resolve()
+QUESTION = b"Build this source with these tools? [y/N] "
+
+
+def snapshot():
+    return {path.relative_to(home): path.read_bytes() for path in home.rglob("*") if path.is_file()}
+
+
+def answer(out, code, reason):
+    assert out.returncode == code, (out.returncode, out.stdout, out.stderr)
+    data = json.loads(out.stdout)
+    assert validator.is_valid(data), data
+    assert (data["exit_code"], data["reason"]) == (code, reason), data
+    for private in (bytes(home), bytes(project), b"api/app.py", b"/usr/bin"):
+        assert private not in out.stdout + out.stderr, "keep paths out of logs"
+    return data
+
+
+def call(*args, code=2, reason, **options):
+    """Without a person nothing may be asked, run or written."""
+    before = snapshot()
+    out = subprocess.run([bench, "--ci", "--format", "json", "prepare", *args], env=env, cwd=tmp,
+                         stdin=subprocess.DEVNULL, capture_output=True, timeout=60, **options)
+    data = answer(out, code, reason)
+    if code:
+        assert snapshot() == before, "a refused command wrote something"
+    return data
+
+
+def own_terminal():
+    # A background job may have been started with Ctrl+C ignored.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+def person(*args, keys, early=b"", during=lambda: None, flags=(), extra={}):
+    """Type in a real terminal, but only after the question is visible."""
+    master, slave = pty.openpty()
+    try:
+        os.write(master, early)
+        child = subprocess.Popen([bench, *flags, "prepare", *args], env={**env, **extra}, cwd=tmp, stdin=slave,
+                                 stdout=subprocess.PIPE, stderr=slave, start_new_session=True,
+                                 preexec_fn=own_terminal)
+        screen, asked, limit = b"", False, time.monotonic() + (90 if lab else 20)
+        while time.monotonic() < limit:
+            if select.select([master], [], [], 0.05)[0]:
+                screen += os.read(master, 65536)
+            elif child.poll() is not None:
+                break
+            if not asked and QUESTION in screen:
+                asked = True
+                time.sleep(0.2)
+                assert child.poll() is None, "it did not wait for an answer"
+                during()
+                os.write(master, keys)
+        assert child.poll() is not None, "still running"
+        return child.returncode, screen.replace(b"\r\n", b"\n"), child.stdout.read(), asked
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
+    tmp = Path(folder)
+    home, project = tmp / "modernflowbench", tmp / "source"
+    env = {"XDG_STATE_HOME": folder, "PATH": "", "RUSTUP_HOME": str(tmp / "none")}
+    if lab:
+        env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
+    shutil.copytree(sources / "tests/http", project, ignore=shutil.ignore_patterns("check.py", "retry.py", "__pycache__"))
+
+    def discover():
+        out = subprocess.run([bench, "discover", "--repo", project, "--working-tree"], env=env,
+                             capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out
+        last = out.stdout.splitlines()[-1]
+        assert last.startswith("Next        bench prepare --inventory inventory_"), out.stdout
+        assert str(project) not in out.stdout + out.stderr, "keep the project path private"
+        return last.split()[-1]
+
+    inventory = discover()
+    use = ["--inventory", inventory]
+    binding = json.loads((home / f"stage_{inventory}.json").read_text())["record"]
+    assert bytes(binding["root"]) == bytes(project), "prepare finds the project by its ID"
+
+    for wrong in [[], ["--inventory"], ["--inventory", "inventory_1"], use * 2, [*use, "--memory-mib", "63"],
+                  [*use, "--memory-mib", "99999999999999"], [*use, "--timeout-seconds", "0"], [*use, "--yes", "y"],
+                  [*use, "--entry", ""], [*use, "--entry", "--target"]]:
+        assert call(*wrong, reason="usage")["refs"] == {}
+    call(*use, "--packages", "/tmp", reason="unsupported")
+    assert call("--inventory", "inventory_" + "0" * 32, reason="invalid_artifact")["refs"] == {}
+    data = call(*use, reason="approval_required")
+    assert data["refs"] == {"inventory_id": inventory} and data["next"] == ["authorize"]
+    data = call(*use, "--entry", "db/seed.sql", reason="config")
+    assert data["open"] == ["project_root"], data
+
+    before = snapshot()
+    for keys in [b"n\n", b"\n", b"Y es\n", b"\x04"]:
+        code, screen, out, asked = person(*use, keys=keys)
+        assert asked and code == 2 and not out, (code, screen)
+        assert b"approval_required: Nothing was built or stored." in screen, screen
+    code, screen, _, asked = person(*use, keys=b"n\n", early=b"y\nyes\n")
+    assert asked and code == 2, "keys from before the question are no answer"
+    for part in [f"Project    {project} from the working tree", "Runs       /usr/bin/python3 -I -S -B -c",
+                 "           in /work/api, twice, for app.pyc", "No network, no access to your home folder"]:
+        assert part.encode() in screen, screen
+    code, screen, _, asked = person(*use, keys=b"\x03")
+    assert asked and code == -signal.SIGINT, "Ctrl+C is no"
+    for flags, extra in [(["--ci"], {}), (["--format", "json"], {}), ([], {"CI": "true"})]:
+        code, screen, _, asked = person(*use, keys=b"y\n", flags=flags, extra=extra)
+        assert not asked and code == 2, (flags, extra, screen)
+    code, screen, _, asked = person(*use, "--entry", "db/seed.sql", keys=b"y\n")
+    assert not asked and code == 2 and b"Add --entry PATH" in screen and b"found   api/app.py" in screen, screen
+    assert snapshot() == before, "nothing is stored without a yes"
+
+    source = project / "shared/rates.py"
+    original = source.read_bytes()
+    code, screen, _, asked = person(*use, keys=b"y\n", during=lambda: source.write_bytes(original + b"\n# later\n"))
+    assert asked and code == 2 and b"The project changed after discovery" in screen, screen
+    assert snapshot() == before, "a yes to something else is no yes"
+    source.write_bytes(original)
+
+    if lab:
+        code, screen, out, asked = person(*use, keys=b"y\n")
+        assert asked and code == 0, screen
+        assert out.splitlines()[0] == b"Both offline builds gave the same result.", out
+        first = call(*use, code=0, reason="ok")
+        second = call(*use, code=0, reason="ok")
+        assert first["refs"]["environment_id"] != second["refs"]["environment_id"]
+        record = json.loads((home / f"stage_{first['refs']['environment_id']}.json").read_text())["record"]
+        environment = json.loads((sources / "src/stages/environment.schema.json").read_text())["properties"]["record"]
+        environment["$defs"] = {"sha256": {"pattern": "^[0-9a-f]{64}$"}}
+        Validator(environment).validate(record)
+        assert record["inventory_id"] == inventory and record["service"]["format"] == "http-sqlite-1"
+        assert len(list(home.glob("grant_*.json"))) == 1, "asked once"
+        assert not list((home / "work/copies").iterdir()), "no build copy stays"
+        call(*use, "--timeout-seconds", "31", reason="approval_required")
+        seed = project / "db/seed.sql"
+        seed.write_text("not sql")
+        broken = ["--inventory", discover()]
+        code, screen, _, asked = person(*broken, keys=b"y\n")
+        assert asked and code == 2 and b"The service did not start in the sandbox" in screen, screen
+        print("Two offline builds, one question.")
+print("The prepare command asks once, stores nothing without a yes and keeps paths private.")

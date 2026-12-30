@@ -188,7 +188,7 @@ impl Proposal {
         )
     }
 
-    fn build_with(
+    pub(crate) fn build_with(
         self,
         confirmed: &str,
         store: &Store,
@@ -273,4 +273,4 @@ impl Prepared {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

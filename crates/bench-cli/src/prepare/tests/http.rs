@@ -2,7 +2,7 @@ use super::*;
 use crate::prepare::python::Service;
 use serde_json::{Value, json};
 
-fn project() -> Tree {
+pub(crate) fn project() -> Tree {
     let files = [
         ("api/app.py", include_str!("../../../tests/http/api/app.py")),
         (

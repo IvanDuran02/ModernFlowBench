@@ -4,7 +4,7 @@ mod policy;
 mod scan;
 mod source;
 
-use crate::output;
+use crate::{output, stages};
 use modernflowbench_core::{inventory::digest, suite::links};
 use rustix::fs::statvfs;
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use std::{
     io::{self, IsTerminal, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Component, Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use std::sync::{
@@ -271,8 +271,33 @@ pub fn execute(req: Request, result: &mut Value) -> Result<String> {
         return Ok(report);
     }
     let (text, inventory) = publish(req, root, has_git)?;
+    remember(&inventory)?;
     result["refs"] = json!({"inventory_id":inventory.id});
-    Ok(text)
+    Ok(format!(
+        "{text}\nNext        bench prepare --inventory {}",
+        inventory.id
+    ))
+}
+
+/// Keep the project's path in private state, so that `prepare` finds it again.
+fn remember(inventory: &Inventory) -> Result<()> {
+    let state = state_root(&inventory.root, false)?.ok_or(STATE)?;
+    let save = || {
+        let Inventory {
+            root,
+            id,
+            manifest_digest,
+        } = inventory;
+        stages::save_inventory(&state, id, root, manifest_digest)
+    };
+    // Other commands hold the lock for a moment only. Do not lose a long scan.
+    for _ in 0..100 {
+        match save() {
+            Err(stages::Error::Busy) => std::thread::sleep(Duration::from_millis(20)),
+            other => return other.map_err(|_| STATE),
+        }
+    }
+    Err(STATE)
 }
 
 /// Only for private stage storage. The public discovery result contains the ID alone.

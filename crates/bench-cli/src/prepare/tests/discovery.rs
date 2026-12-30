@@ -4,7 +4,7 @@ use crate::prepare::discovery::{Choices, propose, propose_with};
 use std::{env, os::unix::fs::symlink, process::Command};
 
 // Set private roots in a fresh process, without changing other tests' environment.
-pub(super) fn isolated(lab: bool) -> bool {
+pub(crate) fn isolated(lab: bool) -> bool {
     if env::var_os("MFB_PRIVATE_DISCOVERY").is_some() {
         return true;
     }
@@ -39,7 +39,7 @@ pub(super) fn inventory(root: &Path, working: bool) -> Inventory {
     saved
 }
 
-pub(super) fn save(tree: &Tree, root: &Path) -> Inventory {
+pub(crate) fn save(tree: &Tree, root: &Path) -> Inventory {
     for (name, file) in tree.files() {
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -233,7 +233,7 @@ fn decisions_are_specific_and_collected() {
     assert_eq!(reasons(), ["dependency_source", "toolchain"]);
 }
 
-fn toolchain(path: &Path) {
+pub(crate) fn toolchain(path: &Path) {
     for dir in ["lib", "bin", "bin/gcc-ld"] {
         fs::create_dir_all(path.join(rust::TARGET).join(dir)).unwrap();
     }

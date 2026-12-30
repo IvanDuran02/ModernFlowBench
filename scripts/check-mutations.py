@@ -4264,6 +4264,49 @@ CASES += [
      "a_job_without_a_pool_gets_what_all_groups_above_it_leave"),
 ]
 
+# M3.5. Prepare builds what the person saw, once, and logs no private path.
+CASES += [
+    ("cli", 'workflow/prepare.rs', 'permission::obtain(state, Operation::Build, ask, derive)?',
+     'permission::obtain(state, Operation::Check, ask, derive)?',
+     'a_yes_prepares_exactly_what_the_screen_showed'),
+    ("cli", 'workflow/prepare.rs', 'inventory: inventory.id,',
+     'inventory: format!("inventory_{}", "0".repeat(32)),',
+     'a_yes_prepares_exactly_what_the_screen_showed'),
+    ("cli", 'workflow/prepare.rs', 'limits: Some(selection.limits.clone()),',
+     'limits: None,',
+     'a_yes_prepares_exactly_what_the_screen_showed'),
+    ("cli", 'workflow/prepare.rs', 'suite::Error::Busy => Stop::Busy,',
+     'suite::Error::Busy => Stop::Work,',
+     'only_one_build_uses_the_work_folder_at_a_time'),
+    ("cli", 'workflow/prepare.rs', 'toolchain: selection.toolchain.clone(),',
+     'toolchain: None,',
+     'a_tool_that_changes_while_the_question_is_open_is_not_approved'),
+    ("cli", 'workflow/prepare.rs', 'text.bytes().all(simple)',
+     'true',
+     'a_name_from_the_project_cannot_change_the_screen'),
+    ("cli", 'commands/prepare.rs', 'attended: !unattended && permission::attended(),',
+     'attended: permission::attended(),',
+     'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', 'slot.replace(value.clone()).is_some()',
+     '{ slot.replace(value.clone()); false }',
+     'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', 'if !limits.valid() {',
+     'if false {',
+     'check-prepare-command.py'),
+    ("cli", 'commands/prepare.rs', 'Stop::Open(list) if *attended',
+     'Stop::Open(list)',
+     'check-prepare-command.py'),
+    ("cli", 'permission/mod.rs', '&& tcflush(&input, QueueSelector::IFlush).is_ok()',
+     '',
+     'check-prepare-command.py'),
+    ("cli", 'permission/mod.rs', 'std::env::var("CI").as_deref() != Ok("true")',
+     'true',
+     'check-prepare-command.py'),
+    ("cli", 'preflight/mod.rs', 'remember(&inventory)?;',
+     '',
+     'check-prepare-command.py'),
+]
+
 
 CASES += GRADING
 
@@ -4329,6 +4372,7 @@ TEST_USERS = {
     CLI + "admission/worker.rs": (CLI + "trial/",),
     CLI + "broker/tests.rs": (CLI,),
     CLI + "broker/tests/concurrent.rs": (CLI + "trial/",),
+    CLI + "prepare/tests": (CLI + "workflow/",),  # And the files in prepare/tests/.
     CLI + "suite/tests.rs": (CLI + "suite/", CLI + "trial/"),
     CLI + "trial/tests": (CLI + "trial/",),  # And the files in trial/tests/.
     "crates/bench-core/examples/lock_suite.rs": ("scripts/check-suite.py",),

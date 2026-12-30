@@ -102,6 +102,97 @@ fn original(grades: &Grades<'_>) -> Grade {
 }
 
 #[test]
+fn inspecting_grades_never_installs_a_missing_or_empty_journal() {
+    let plan = locked();
+    let dir = stored(&plan, 3);
+    let path = dir.0.join(NAME);
+    let existing = || Grades::open_existing(&dir.0, &plan);
+    let lock = storage::lock(&dir.0).unwrap();
+    assert!(matches!(existing(), Err(Error::Busy)));
+    drop(lock);
+    let other = modernflowbench_core::suite::fixture::unpinned();
+    assert!(Grades::open_existing(&dir.0, &other).is_err());
+    assert!(existing().unwrap().is_none());
+    assert!(!path.exists());
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    drop(file);
+    assert!(existing().unwrap().is_none());
+    assert_eq!(fs::read(&path).unwrap(), b"");
+
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    assert!(matches!(existing(), Err(Error::Busy)));
+    drop(store);
+    let before = fs::read(&path).unwrap();
+    let store = existing().unwrap().unwrap();
+    assert!(store.digests().unwrap().is_empty());
+    assert!(matches!(Grades::open(&dir.0, &plan), Err(Error::Busy)));
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn inspecting_grades_refuses_unknown_damaged_and_foreign_journals() {
+    let plan = locked();
+    let dir = stored(&plan, 3);
+    let path = dir.0.join(NAME);
+    let existing = || Grades::open_existing(&dir.0, &plan);
+    let other = stored(&plan, 4);
+    drop(Grades::open(&other.0, &plan).unwrap());
+    fs::rename(other.0.join(NAME), &path).unwrap();
+    assert!(matches!(existing(), Err(Error::Refused(Refusal::Mismatch))));
+
+    let db = storage::connect(&path).unwrap();
+    db.execute_batch("PRAGMA user_version=0").unwrap();
+    assert!(matches!(existing(), Err(Error::Version)));
+    drop(db);
+    fs::write(&path, []).unwrap();
+    storage::connect(&path)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=9")
+        .unwrap();
+    assert!(matches!(existing(), Err(Error::Version)));
+    fs::write(&path, b"damaged").unwrap();
+    assert!(matches!(existing(), Err(Error::Storage)));
+    assert_eq!(fs::read(&path).unwrap(), b"damaged");
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("missing", &path).unwrap();
+    assert!(matches!(existing(), Err(Error::Storage)));
+}
+
+#[test]
+fn inspecting_grades_rolls_back_an_interrupted_sqlite_transaction() {
+    let plan = locked();
+    let source = stored(&plan, 3);
+    let copy = stored(&plan, 3);
+    let grades = Grades::open(&source.0, &plan).unwrap();
+    let grade = original(&grades);
+    let before = fs::read(source.0.join(NAME)).unwrap();
+    // Copy the files after dirty pages have reached disk, before commit.
+    // The copy has no writer, as if the process had ended here.
+    let db = grades.database().unwrap();
+    db.execute_batch(
+        "PRAGMA cache_size=4; BEGIN IMMEDIATE; PRAGMA user_version=9;
+         INSERT INTO object VALUES(hex(zeroblob(32)), zeroblob(262144));",
+    )
+    .unwrap();
+    let journal = "grades.sqlite3-journal";
+    for name in [NAME, journal] {
+        fs::copy(source.0.join(name), copy.0.join(name)).unwrap();
+    }
+    drop(db);
+    let file = copy.0.join(NAME);
+    assert_ne!(fs::metadata(&file).unwrap().len(), before.len() as u64);
+    let store = Grades::open_existing(&copy.0, &plan).unwrap().unwrap();
+    assert_eq!(store.digests().unwrap(), [grade.digest()]);
+    assert!(!copy.0.join(journal).exists());
+    assert_eq!(fs::read(file).unwrap(), before);
+}
+
+#[test]
 fn offline_regrades_preserve_every_original_byte() {
     let plan = locked();
     let dir = stored(&plan, 3);

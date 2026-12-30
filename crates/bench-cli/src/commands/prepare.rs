@@ -252,7 +252,8 @@ fn problem(stop: &Stop, result: &mut Value) -> Problem {
     }
 }
 
-pub fn execute(request: &Request, result: &mut Value, machine: bool) -> Result<String, Problem> {
+/// Returns the message for JSON and the text for people.
+pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, String), Problem> {
     let Request {
         selection,
         attended,
@@ -288,13 +289,21 @@ pub fn execute(request: &Request, result: &mut Value, machine: bool) -> Result<S
             selection.limits.timeout_seconds
         );
     }
+    let api = plan.value.is_api();
     let id = build(&state, plan).map_err(|error| stop(error, result))?;
     result["refs"]["environment_id"] = json!(id);
-    result["next"] = json!(["build_suite"]);
-    if machine {
-        return Ok(String::new());
+    let mut text =
+        format!("Both offline builds gave the same result.\nEnvironment {id}   Local only");
+    if api {
+        result["next"] = json!([]);
+        text.push_str(
+            "\nNext        nothing yet. This version cannot freeze tasks for a Python API",
+        );
+        return Ok((
+            "Environment saved. This version cannot freeze tasks for a Python API yet. No worker has run.",
+            text,
+        ));
     }
-    Ok(format!(
-        "Both offline builds gave the same result.\nEnvironment {id}   Local only"
-    ))
+    result["next"] = json!(["build_suite"]);
+    Ok(("Environment saved. No worker has run.", text))
 }

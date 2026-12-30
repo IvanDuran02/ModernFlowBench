@@ -145,7 +145,9 @@ copies only and can be deleted while nothing runs. Ctrl+C saves nothing. A
 build that already runs ends at its own time limit. 1 GiB of memory, 2 GiB of
 disk space, 256 processes and 10,000 files stay free for everything else.
 
-Projects with registry packages are refused for now. JSON output follows the
+Projects with registry packages are refused for now. A Python API can be
+prepared, but this version cannot freeze tasks for one, and the result says
+so. JSON output follows the
 [result schema 2.0](../crates/bench-cli/src/commands/prepare-result.schema.json)
 ([example](../crates/bench-cli/src/commands/prepare-result.example.json)).
 `open` lists the reasons of open choices. `discover` keeps its 1.0 result.

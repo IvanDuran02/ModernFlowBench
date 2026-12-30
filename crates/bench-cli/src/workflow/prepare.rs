@@ -76,6 +76,14 @@ pub struct Plan {
     proposal: Proposal,
 }
 
+impl Plan {
+    /// A Python API. No verifier can grade one yet, so none can be frozen.
+    #[must_use]
+    pub fn is_api(&self) -> bool {
+        self.proposal.service().is_some()
+    }
+}
+
 /// Read the source again and ask whether it may be built. Nothing of the
 /// project runs before the answer.
 pub fn review(

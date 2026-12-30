@@ -108,8 +108,11 @@
           ]
         },
         "next": {
-          "const": [
-            "build_suite"
+          "enum": [
+            [
+              "build_suite"
+            ],
+            []
           ]
         }
       },

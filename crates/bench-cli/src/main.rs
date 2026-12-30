@@ -288,15 +288,13 @@ fn main() -> ExitCode {
             }
             Err(problem) => problem,
         },
-        Ok(Action::Prepare(request)) => {
-            match commands::prepare::execute(&request, &mut result, machine) {
-                Ok(text) => {
-                    summary = Some(text);
-                    (0, "ok", "Environment saved. No worker has run.")
-                }
-                Err(problem) => problem,
+        Ok(Action::Prepare(request)) => match commands::prepare::execute(&request, &mut result) {
+            Ok((message, text)) => {
+                summary = Some(text);
+                (0, "ok", message)
             }
-        }
+            Err(problem) => problem,
+        },
         Ok(Action::Demo(out)) => {
             let mut random = [0; 16];
             match File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)) {

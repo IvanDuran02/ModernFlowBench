@@ -30,7 +30,7 @@ Validator.check_schema(schema)
 validator = Validator(schema)
 example = json.loads((commands / "prepare-result.example.json").read_text())
 assert validator.is_valid(example), "schema and example disagree"
-for change in [dict(schema_version="1.0"), dict(next=[]), dict(files=["report.json"]), dict(open=["target"]),
+for change in [dict(schema_version="1.0"), dict(next=["authorize"]), dict(files=["report.json"]), dict(open=["target"]),
                dict(refs={"environment_id": example["refs"]["environment_id"]}), dict(exit_code=1), dict(path="/home")]:
     assert not validator.is_valid({**example, **change}), change
 args = sys.argv[1:]
@@ -166,9 +166,11 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
     if lab:
         code, screen, out, asked = person(*use, keys=b"y\n")
         assert asked and code == 0, screen
-        assert out.splitlines()[0] == b"Both offline builds gave the same result.", out
+        lines = out.splitlines()
+        assert lines[0] == b"Both offline builds gave the same result." and b"cannot freeze" in lines[2], out
         first = call(*use, code=0, reason="ok")
         second = call(*use, code=0, reason="ok")
+        assert first["next"] == [] and "Python API" in first["message"], "an API has no next step yet"
         assert first["refs"]["environment_id"] != second["refs"]["environment_id"]
         record = json.loads((home / f"stage_{first['refs']['environment_id']}.json").read_text())["record"]
         environment = json.loads((sources / "src/stages/environment.schema.json").read_text())["properties"]["record"]

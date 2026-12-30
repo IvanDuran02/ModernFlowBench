@@ -462,10 +462,23 @@ details {{ padding: .4rem 0 }} summary {{ cursor: pointer }} li {{ white-space: 
     /// The caller chooses a new directory under a trusted parent outside
     /// the tested project. Never reuse it or append to an earlier export.
     pub fn export(&self, destination: &Path) -> io::Result<()> {
+        self.export_with(destination, |_| {})
+    }
+
+    /// As in [`Self::export`], announcing each file only after publication.
+    pub fn export_with(
+        &self,
+        destination: &Path,
+        mut written: impl FnMut(&'static str),
+    ) -> io::Result<()> {
         let dir = output::prepare(Some(destination.to_owned()), "")?;
         output::export(&dir, "report.json", &serde_json::to_string(self)?)?;
+        written("report.json");
         output::export(&dir, "report.html", &self.html())?;
-        output::export(&dir, "junit.xml", &self.junit())
+        written("report.html");
+        output::export(&dir, "junit.xml", &self.junit())?;
+        written("junit.xml");
+        Ok(())
     }
 }
 

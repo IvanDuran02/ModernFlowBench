@@ -245,6 +245,16 @@ fn a_new_policy_cannot_silently_use_the_single_attempt_reducer() {
 }
 
 impl Report {
+    #[must_use]
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    #[must_use]
+    pub fn evaluation_exit_code(&self) -> u8 {
+        self.evaluation_exit_code
+    }
+
     /// Compare the primary arms, or one other planned arm with ordinary.
     /// Regrades are selected by the digest of their verifier.
     pub fn read(

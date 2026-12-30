@@ -81,6 +81,7 @@ main() {
     .venv/bin/python3 -I scripts/check-prepared.py
     .venv/bin/python3 -I scripts/check-activity.py
     .venv/bin/python3 -I scripts/check-report.py
+    .venv/bin/python3 -I scripts/check-report-command.py "${CARGO_TARGET_DIR:-target}/release/bench"
     .venv/bin/python3 -I scripts/check-demo.py "${CARGO_TARGET_DIR:-target}/release/bench"
     .venv/bin/python3 -I scripts/check-routes.py
     .venv/bin/python3 -I scripts/check-ledger.py

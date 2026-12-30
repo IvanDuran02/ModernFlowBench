@@ -8,24 +8,26 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// Locate private state. Callers check the path and its ownership before use.
+pub fn state_root() -> io::Result<PathBuf> {
+    let root = env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".local/state"))
+        })
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    Ok(root.join("modernflowbench"))
+}
+
 pub fn prepare(out: Option<PathBuf>, namespace: &str) -> io::Result<PathBuf> {
     let custom = out.is_some();
     let path = match out {
         Some(path) => path,
-        None => {
-            let root = env::var_os("XDG_STATE_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .or_else(|| {
-                    env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .filter(|p| p.is_absolute())
-                        .map(|p| p.join(".local/state"))
-                })
-                .ok_or(io::ErrorKind::InvalidInput)?;
-            root.join("modernflowbench")
-                .join(format!("run_{namespace}"))
-        }
+        None => state_root()?.join(format!("run_{namespace}")),
     };
     let path = if path.is_absolute() {
         path

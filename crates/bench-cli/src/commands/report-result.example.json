@@ -1,0 +1,15 @@
+{
+  "kind": "cli_result",
+  "schema_version": "2.0",
+  "command": "report",
+  "exit_code": 0,
+  "evaluation_exit_code": 1,
+  "reason": "ok",
+  "message": "Private report saved. The original evaluation is unchanged.",
+  "refs": {
+    "run_id": "run_dddddddddddddddddddddddddddddddd",
+    "report_id": "report_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "files": ["report.json", "report.html", "junit.xml"],
+  "next": ["inspect_report"]
+}

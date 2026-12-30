@@ -74,12 +74,14 @@ main() {
     ./scripts/check-rust.sh
     PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
     .venv/bin/python3 -I scripts/check-types.py
+    .venv/bin/python3 -I scripts/check-mutations.py --check-catalog
     .venv/bin/python3 -I scripts/check-mutation-shards.py
     .venv/bin/python3 -I scripts/check-linux-labs.py
     .venv/bin/python3 -I scripts/check-suite.py
     .venv/bin/python3 -I scripts/check-prepared.py
     .venv/bin/python3 -I scripts/check-activity.py
     .venv/bin/python3 -I scripts/check-report.py
+    .venv/bin/python3 -I scripts/check-report-command.py "${CARGO_TARGET_DIR:-target}/release/bench"
     .venv/bin/python3 -I scripts/check-demo.py "${CARGO_TARGET_DIR:-target}/release/bench"
     .venv/bin/python3 -I scripts/check-routes.py
     .venv/bin/python3 -I scripts/check-ledger.py

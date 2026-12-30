@@ -984,7 +984,7 @@ invalid = {
         lambda d: d.update(probe="rust_function"), lambda d: d["probe"].update(rust_function="cost()"),
         lambda d: d["regression"].update(names=[]), lambda d: d["regression"].update(target="--all"),
         lambda d: d["regression"].update(names=["same", "same"]), lambda d: d.pop("regression"),
-        lambda d: d["limits"].update(tasks=129), lambda d: d["limits"].update(cpu_percent=99),
+        lambda d: d["limits"].update(tasks=65), lambda d: d["limits"].update(cpu_percent=99),
         lambda d: d["limits"].update(memory_bytes=500000000), lambda d: d["limits"].update(scratch_bytes=1048577),
         *(lambda d, k=k: d["limits"].update({k: 0}) for k in pin["limits"])],
     "verifier-1": [

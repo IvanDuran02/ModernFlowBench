@@ -905,7 +905,7 @@ mod project {
             ("/limits/timeout_seconds", json!(0)),
             ("/question_timeout_seconds", json!(0)),
             ("/limits/tasks", json!(7)),
-            ("/limits/tasks", json!(129)),
+            ("/limits/tasks", json!(65)),
             ("/limits/cpu_percent", json!(99)),
             ("/limits/cpu_percent", json!(6401)),
             ("/probe", json!({"rust_function":"f()"})),

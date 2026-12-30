@@ -263,7 +263,7 @@ fn alternate_busy_and_fast_questions_at_the_task_and_cpu_boundaries() {
     let base = units().tree().unwrap();
     let body = r#"
         if n < 10 { return 7 * n }
-        for _ in 0..120 {
+        for _ in 0..56 {
             std::thread::spawn(|| loop { std::hint::spin_loop() });
         }
         loop { std::thread::park() }
@@ -273,7 +273,8 @@ fn alternate_busy_and_fast_questions_at_the_task_and_cpu_boundaries() {
     let edited = Tree::new(files).unwrap();
     let limits = ServiceLimits {
         cpu_percent: 100,
-        tasks: 128,
+        tasks: 64,
+        timeout_seconds: 3,
         ..LIMITS
     };
     with_limits(
@@ -306,6 +307,56 @@ fn alternate_busy_and_fast_questions_at_the_task_and_cpu_boundaries() {
                         _ => None,
                     }
                 );
+            }
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_hanging_question_or_project_test_loses_at_the_task_and_cpu_boundaries() {
+    let f = units();
+    let limits = ServiceLimits {
+        cpu_percent: 100,
+        tasks: 64,
+        timeout_seconds: 3,
+        ..LIMITS
+    };
+    with_limits(
+        &f.tree().unwrap(),
+        Probe::RustFunction("cost".into()),
+        limits,
+        1,
+        |driver| {
+            let draft = f.propose(request(), driver).unwrap();
+            let id = draft.digest().to_owned();
+            let plan = draft.lock(&id).unwrap();
+            let run = Run::new(&plan, setup()).unwrap();
+            let mut grader = Grader::check(&plan, &run, stamp(), driver).unwrap();
+            let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+            // Cargo and the test harness need more tasks than the standalone probe.
+            for (i, (input, threads, reason)) in [(10, 56, "requirement"), (0, 51, "regression")]
+                .into_iter()
+                .enumerate()
+            {
+                let body = format!(
+                    r#"
+                    if n != {input} {{ return {REFERENCE} }}
+                    for _ in 0..{threads} {{
+                        std::thread::spawn(|| loop {{ std::hint::spin_loop() }});
+                    }}
+                    loop {{ std::thread::park() }}
+                "#
+                );
+                let mut files = start.files().clone();
+                files.insert(LIB.into(), File::new(false, library(&body).as_bytes()));
+                let trial = run
+                    .record(&plan, report(i), Some(&Tree::new(files).unwrap()))
+                    .unwrap();
+                let grade = grader.grade(&trial).unwrap().unwrap();
+                let outcome = &grade.record()["outcome"];
+                assert_eq!(outcome["reason"], reason);
+                assert_eq!(outcome["status"], "fail");
             }
         },
     );

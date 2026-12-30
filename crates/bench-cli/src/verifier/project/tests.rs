@@ -151,7 +151,7 @@ fn the_observer_needs_its_own_time_and_survives_an_oom_kill() {
     let tools = Installation::default().verify(&Default::default()).unwrap();
     let (record, _) = example();
     let pin = review(&record, Probe::Executable, None, prepared::LIMITS, 3).unwrap();
-    for (questions, seconds) in [(0, 35), (1, 43), (60, 515), (1000, 8035)] {
+    for (questions, seconds) in [(0, 40), (1, 48), (60, 520), (1000, 8040)] {
         let cmd = command(&tools, Path::new("/source"), &pin, questions, 0);
         let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
         assert_eq!(args[1], (seconds + 5).to_string());

@@ -287,8 +287,10 @@ fn command(
     // it can be throttled while killing and reaping the sandbox. Allow five
     // seconds per cleanup without extending any individual question.
     service_limits.timeout_seconds += questions as u64 * (pin.question_timeout_seconds + 5);
-    // Let the outside observer classify a deadline before systemd reaps it.
-    service_limits.timeout_seconds += 5;
+    // systemd starts its clock before the observer. Reserve five seconds
+    // for startup and five for cleanup, even for a regression with no
+    // external questions. The observer still uses the pinned deadlines.
+    service_limits.timeout_seconds += 10;
     linux::service(
         &mut run,
         tools,

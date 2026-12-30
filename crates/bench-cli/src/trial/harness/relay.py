@@ -23,6 +23,7 @@ session = task["session"]
 if sys.argv[1:] != ["--mfb-v3"] or task["version"] != 3 or task["model"] != policy["model"]:
     raise ValueError("task")
 
+grace = 1  # Seconds for a program to end after it has closed its connection.
 output = threading.Lock()  # Held for each line, and for good after the last one.
 ended = threading.Event()  # The program is gone, so its own end decides.
 settled = threading.Event()  # No request waits for its reply.
@@ -90,7 +91,7 @@ def leave(status):
 def broken(closed):
     # A program that ends takes its connection with it, so give the main thread
     # time to see that. After that nothing is served again.
-    if closed and ended.wait(1):
+    if closed and ended.wait(grace):
         threading.Event().wait()
     fail("broken_exchange")
 
@@ -150,7 +151,7 @@ class Handler(BaseHTTPRequestHandler):
             watch = select.poll()
             watch.register(sys.stdin, select.POLLIN)
             watch.register(self.connection, select.POLLRDHUP)
-            if sys.stdin.fileno() not in dict(watch.poll()) and not ended.wait(1):
+            if sys.stdin.fileno() not in dict(watch.poll()) and not ended.wait(grace):
                 fail("broken_exchange")
             raw = sys.stdin.buffer.readline(frame + 1)
         finally:

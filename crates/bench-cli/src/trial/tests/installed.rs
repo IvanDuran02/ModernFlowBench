@@ -124,9 +124,9 @@ impl Relay {
         executable(&path, program.as_bytes());
         let agent = agent(&path);
         let (stream, inside) = UnixStream::pair().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
+        for limit in [UnixStream::set_read_timeout, UnixStream::set_write_timeout] {
+            limit(&stream, Some(Duration::from_secs(10))).unwrap();
+        }
         let relay = local_relay(&agent, &path);
         assert!(relay.contains(from));
         let child = command(&relay.replace(from, to), &scratch.0)
@@ -145,14 +145,7 @@ impl Relay {
     /// The relay gives its program one second to end. Here a busy computer must
     /// not decide what comes first.
     fn patient(program: &str) -> Self {
-        let relay = include_str!("../harness/relay.py");
-        let from = "ended.wait(1)";
-        // A known mistake can lack it.
-        if relay.contains(from) {
-            Self::changed(program, from, "ended.wait(60)")
-        } else {
-            Self::start(program)
-        }
+        Self::changed(program, "\ngrace = 1 ", "\ngrace = 60 ")
     }
     fn send(&mut self, line: &[u8]) {
         self.lines.get_mut().write_all(line).unwrap();

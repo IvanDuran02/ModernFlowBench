@@ -31,6 +31,7 @@ type OnStop = Box<dyn FnOnce(&mut Stopped, i64)>;
 
 thread_local! {
     pub(super) static UNSENT_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(super) static OFFLINE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
     pub(super) static OPENING_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     static ON_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static STOPPED: std::cell::Cell<Option<OnStop>> = const { std::cell::Cell::new(None) };
@@ -38,6 +39,13 @@ thread_local! {
     static LINGERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static ON_LINGER: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static LAUNCHED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// Runs whenever the journal of the run has a request that the broker does
+    /// not know yet.
+    pub(super) static RECORDED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn recorded() {
+    RECORDED.with_borrow_mut(|action| action.as_mut().map(|action| action()));
 }
 
 /// Most test workers run without access to inference.
@@ -1304,14 +1312,18 @@ fn cancellation_counts_until_the_worker_has_stopped() {
 fn nothing_is_sent_while_a_journal_is_busy() {
     let plan = hasty();
     let check = &|broker: bool, broken: bool| {
-        let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
         let account = Account::new(1, 1);
+        let journal = Arc::new(Mutex::new(account.journal()));
+        let used = journal.clone();
+        let fake = Fake::new(move |inside, _| {
+            busy(&used.lock().unwrap(), broken);
+            assert_eq!(inside.ask(1), None);
+        });
+        if !broker {
+            *journal.lock().unwrap() = fake.dir().join("run.sqlite3");
+        }
         let mut runner = fake.create_for(&plan, &account).unwrap();
-        let turn = runner.turn().unwrap().unwrap();
-        let journals = [fake.dir().join("run.sqlite3"), account.journal()];
-        let mut script = busy(&journals[usize::from(broker)], broken);
-        let inference = account.inference(&turn, &mut script).unwrap();
-        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        let trial = run_asking(&mut runner, &account).unwrap();
         let report = trial.report();
         assert_eq!(report.end, End::Interrupted);
         let detail = if broken { "Storage" } else { "nobody listened" };
@@ -1351,7 +1363,10 @@ fn a_pause_is_not_held_against_a_worker() {
         let account = Account::new(1, 1);
         let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
-        let mut script = busy(&account.journal(), false);
+        let mut script = |_: &str| {
+            busy(&account.journal(), false);
+            (demand(), "text".to_owned())
+        };
         let inference = account.inference(&turn, &mut script).unwrap();
         let trial = runner.run(turn, Some(inference), &never()).unwrap();
         assert_eq!(trial.report().end, end);
@@ -1383,6 +1398,8 @@ fn a_pause_during_the_final_read_is_seen() {
         session: "session",
         received: Vec::new(),
         deadline: boot_ms() + 10_000,
+        last_reply: i64::MAX,
+        offline: None,
         cancel: &never(),
         timing: Default::default(),
         on_wait: &mut |_| {},
@@ -1397,8 +1414,7 @@ fn a_pause_during_the_final_read_is_seen() {
     assert!(talk.watch.absent());
 }
 
-/// Only a process of its own can stand still without disturbing others. It does
-/// so while the provider is busy, which takes no time in this test.
+/// Only a process of its own can stand still without disturbing others.
 #[test]
 fn a_pause_is_not_the_time_of_a_provider() {
     const CHILD: &str = "MFB_TEST_PAUSE";
@@ -1412,7 +1428,6 @@ fn a_pause_is_not_the_time_of_a_provider() {
     let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
     let account = Account::new(1, 1);
     let mut runner = fake.create_for(&plan, &account).unwrap();
-    let turn = runner.turn().unwrap().unwrap();
     let stop = || {
         let process = std::process::id();
         let wake = format!("sleep 1.3; kill -CONT {process}");
@@ -1422,12 +1437,9 @@ fn a_pause_is_not_the_time_of_a_provider() {
         rustix::process::kill_process(rustix::process::getpid(), signal).unwrap();
         waker.wait().unwrap();
     };
-    let mut paused = |_: &str| {
-        stop();
-        (demand(), "text".to_owned())
-    };
-    let inference = account.inference(&turn, &mut paused).unwrap();
-    let trial = runner.run(turn, Some(inference), &never()).unwrap();
+    RECORDED.set(Some(Box::new(stop)));
+    let trial = run_asking(&mut runner, &account).unwrap();
+    RECORDED.take();
     assert!(trial.report().paused_ms >= Some(1_000));
     let ended = (trial.report().end, trial.report().detail.as_deref());
     assert_eq!(
@@ -1458,22 +1470,18 @@ fn a_pause_is_not_the_time_of_a_provider() {
 
 /// Somebody else uses this journal for more than a second, and may leave one
 /// that refuses every request.
-fn busy(journal: &Path, broken: bool) -> impl FnMut(&str) -> (Simulated, String) + use<> {
-    let journal = journal.to_owned();
-    move |_| {
-        let other = Connection::open(&journal).unwrap();
-        other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        if broken {
-            let refuse = "CREATE TRIGGER broken BEFORE INSERT ON dispatch
-                BEGIN SELECT RAISE(ABORT,'broken'); END";
-            other.execute_batch(refuse).unwrap();
-        }
-        spawn(move || {
-            sleep(Duration::from_millis(1200));
-            other.execute_batch("COMMIT").unwrap();
-        });
-        (demand(), "text".to_owned())
+fn busy(journal: &Path, broken: bool) {
+    let other = Connection::open(journal).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    if broken {
+        let refuse = "CREATE TRIGGER broken BEFORE INSERT ON dispatch
+            BEGIN SELECT RAISE(ABORT,'broken'); END";
+        other.execute_batch(refuse).unwrap();
     }
+    spawn(move || {
+        sleep(Duration::from_millis(1200));
+        other.execute_batch("COMMIT").unwrap();
+    });
 }
 
 fn trial_scope(runner: &Runner<'_>) -> Scope {
@@ -1532,26 +1540,28 @@ fn a_worker_is_not_blamed_if_its_files_cannot_be_read() {
     }
 }
 
-/// The time of a trial can end while a request is prepared.
+/// A trial can end while a request is written down.
 #[test]
 fn nothing_is_sent_after_the_end() {
     let plan = hasty();
     let prepare = |end| {
-        let cancel = never();
-        let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
+        let cancel = Arc::new(never());
+        let fake = Fake::new(|inside, _| {
+            sleep(Duration::from_millis(600));
+            assert_eq!(inside.ask(1), None);
+        });
         let account = Account::new(1, 1);
         let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
-        let mut script = |_: &str| {
-            match end {
-                End::Timeout => sleep(Duration::from_millis(1100)),
-                _ => cancel.store(true, Ordering::Relaxed),
-            }
-            (demand(), "text".to_owned())
-        };
-        let inference = account.inference(&turn, &mut script).unwrap();
+        let stop = cancel.clone();
+        RECORDED.set(Some(Box::new(move || match end {
+            End::Timeout => sleep(Duration::from_millis(500)),
+            _ => stop.store(true, Ordering::Relaxed),
+        })));
+        let script = &mut unused;
+        let inference = account.inference(&turn, script).unwrap();
         let trial = runner.run(turn, Some(inference), &cancel).unwrap();
-        assert!(trial.report().operations.is_empty());
+        assert_eq!(trial.report().operations.len(), 1);
         assert_eq!(account.broker.calls(), Ok(0));
         trial
     };
@@ -1596,7 +1606,7 @@ fn an_approval_that_does_not_end_is_reported() {
         broker,
         lease,
         request_cap: 1,
-        script,
+        provider: script,
     };
     let failed = runner.run(turn, Some(inference), &AtomicBool::new(true));
     assert_eq!(failed.err(), Some(Error::Unrevoked(None)));
@@ -1612,7 +1622,7 @@ fn an_approval_that_does_not_end_is_reported() {
         broker,
         lease,
         request_cap: 1,
-        script,
+        provider: script,
     };
     let failed = runner.run(turn, Some(inference), &never()).err();
     let scope = Some(Box::new(Error::Scope));
@@ -1763,7 +1773,7 @@ fn an_approval_has_to_be_valid_at_the_start() {
             broker: &account.broker,
             lease: account.broker.reserve(terms, consent).unwrap(),
             request_cap,
-            script: &mut script,
+            provider: &mut script,
         };
         let refused = runner.run(turn, Some(inference), &never()).err();
         assert_eq!(refused, Some(Error::Scope), "{n}");
@@ -2254,14 +2264,14 @@ impl Account {
     pub(super) fn inference<'a>(
         &'a self,
         turn: &Turn,
-        script: &'a mut dyn FnMut(&str) -> (Simulated, String),
+        provider: &'a mut dyn Provider,
     ) -> broker::Result<Inference<'a>> {
         let scope = turn.scope(id(1), route(Billing::Subscription));
         Ok(Inference {
             broker: &self.broker,
             lease: self.lease(scope)?,
             request_cap: 1,
-            script,
+            provider,
         })
     }
 }
@@ -2321,7 +2331,7 @@ fn inference_needs_approval_for_exactly_this_attempt() {
             broker: &account.broker,
             lease: account.lease(scope).unwrap(),
             request_cap: 1,
-            script: &mut unused,
+            provider: &mut unused,
         };
         fake.events();
         let refused = runner.run(turn, Some(inference), &never()).err();
@@ -2518,7 +2528,7 @@ fn a_worker_is_not_blamed_for_the_broker() {
     let plan = locked();
     for (n, detail) in ["Storage", "Revoked", "Throttled"].into_iter().enumerate() {
         let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
-        let account = Account::new(2, 1);
+        let account = Arc::new(Account::new(2, 1));
         let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
         // Another plan uses the same account.
@@ -2527,7 +2537,9 @@ fn a_worker_is_not_blamed_for_the_broker() {
             attempt: id(1),
             ..turn.scope(id(1), route(Billing::Subscription))
         };
-        let mut script = |_: &str| {
+        let approval = account.clone();
+        RECORDED.set(Some(Box::new(move || {
+            let account = &approval;
             if n == 0 {
                 let ledger = account.scratch.0.join("runner.sqlite3");
                 let broken = "CREATE TRIGGER broken BEFORE INSERT ON dispatch
@@ -2547,9 +2559,9 @@ fn a_worker_is_not_blamed_for_the_broker() {
                 let paused = Simulated::Throttled { retry_at_boot_ms };
                 account.broker.infer(&lease, request, paused).unwrap_err();
             }
-            (demand(), "text".to_owned())
-        };
-        let inference = account.inference(&turn, &mut script).unwrap();
+        })));
+        let script = &mut unused;
+        let inference = account.inference(&turn, script).unwrap();
         let trial = runner.run(turn, Some(inference), &never()).unwrap();
         let report = trial.report();
         assert_eq!(report.end, End::Interrupted);
@@ -3024,7 +3036,7 @@ mod activity {
         let turn = runner.turn().unwrap().unwrap();
         let sampled = next_sample();
         let mut script = |_: &str| {
-            broker::tests::concurrent::before_reply(&account.broker, sampled.clone());
+            sampled.clone()();
             (demand(), "text".into())
         };
         let inference = account.inference(&turn, &mut script).unwrap();

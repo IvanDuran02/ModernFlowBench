@@ -3,9 +3,9 @@
 //! results on its own.
 use modernflowbench_core::inventory::digest;
 use modernflowbench_core::suite::{
-    CallOutcome, CellRecord, Draft, Driver, End, Grader, Locked, Measure, Missing, Objects,
+    CallOutcome, CellRecord, Draft, Driver, End, Grade, Grader, Locked, Measure, Missing, Objects,
     Observation, ObservedControls, Profile, Proof, ProviderCall, ProviderLimit, ProviderReport,
-    Query, Quota, Report, Request, Result, Run, Stamp, Tree,
+    Query, Quota, Report, Request, Result, Run, Sha, Stamp, Tree, Trial,
     fixture::{Fixture, Parcel, Prepared, request, setup, subscription_request},
     prepared::LIMITS,
     verification::{Probe, RustTests, Verification},
@@ -34,6 +34,14 @@ fn confirm(draft: Draft) -> Result<(Locked, Value)> {
 
 fn cell(row: &CellRecord) -> Value {
     json!({"digest":row.digest(),"objects":texts(row.objects())})
+}
+
+fn graded(trial: &Trial, grade: &Grade) -> Value {
+    let grades = [
+        json!({"digest":grade.digest(),"objects":texts(grade.objects()),"cell":cell(grade.cell())}),
+    ];
+    json!({"attempt":trial.attempt(),"objects":texts(trial.objects()),
+        "capture":trial.capture(),"result":null,"grades":grades})
 }
 
 fn subscribed(plan: &Locked) -> Result<Value> {
@@ -107,13 +115,46 @@ fn subscribed(plan: &Locked) -> Result<Value> {
         let trial = run.record_subscription(plan, report, None, provider)?;
         let grade = grader.grade(&trial)?.expect("a launched attempt");
         launched.push(grade.cell().clone());
-        let grades = [
-            json!({"digest":grade.digest(),"objects":texts(grade.objects()),"cell":cell(grade.cell())}),
-        ];
-        trials.push(
-            json!({"attempt":trial.attempt(),"objects":texts(trial.objects()),
-            "capture":trial.capture(),"result":null,"grades":grades}),
-        );
+        trials.push(graded(&trial, &grade));
+    }
+    // The model was still busy at the deadline, so nobody knows what the last
+    // call used. A measured wait before that is not the worker's fault.
+    for (cell, waited) in [(1, 0), (2, 1000)] {
+        let ids = [2 * cell + 1, 2 * cell + 2].map(|n| n.to_string().repeat(64));
+        let [first, last] = ids.map(Sha::try_from);
+        let missing = Measure::unknown(Missing::Missing);
+        let mut accepted =
+            ProviderCall::unreported(first?, CallOutcome::Accepted, Measure::known(1));
+        accepted.input_tokens = Measure::known(8);
+        let open = ProviderCall::unreported(last?, CallOutcome::Uncertain, missing);
+        let calls = vec![accepted, open];
+        let report = Report {
+            attempt: ["5", "6"][cell - 1].repeat(32).try_into()?,
+            cell,
+            end: End::Timeout,
+            detail: None,
+            duration_ms: Some(plan.timeout_seconds() * 1000 + 20_000),
+            paused_ms: Some(0),
+            omitted: None,
+            operations: calls.iter().map(|c| c.operation.clone()).collect(),
+            answer: None,
+            exit_code: None,
+            oom_kills: Some(0),
+            proof: Proof::Emptied,
+        };
+        let provider = ProviderReport {
+            window_digest: "8".repeat(64).try_into()?,
+            retry_of: None,
+            gap_ms: Measure::unknown(Missing::NotApplicable),
+            allowance_wait_ms: Measure::known(waited),
+            provider_limit: None,
+            observed: ObservedControls::default(),
+            calls,
+        };
+        let trial = run.record_subscription(plan, report, None, provider)?;
+        let grade = grader.grade(&trial)?.expect("a launched attempt");
+        launched.push(grade.cell().clone());
+        trials.push(graded(&trial, &grade));
     }
     let cells = run.cells(plan, launched)?;
     Ok(

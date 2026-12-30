@@ -343,10 +343,10 @@ fn incomplete_schedule() {
     for (index, (end, _, _)) in cases.iter().copied().enumerate() {
         let turn = runner.turn().unwrap().unwrap();
         let cancel = never();
+        // The provider never sees the request that exceeds the allowance.
         let mut script = |input: &str| {
-            if input == "second" && end == End::Cancelled {
-                cancel.store(true, Ordering::Relaxed);
-            }
+            assert_ne!(input, "second");
+            cancel.store(end == End::Cancelled, Ordering::Relaxed);
             match end {
                 End::Unsettled => (Simulated::Lost { units: 1 }, String::new()),
                 End::Unusable => (demand(), "oversize".into()),
@@ -391,7 +391,9 @@ fn incomplete_schedule() {
     let next = runner.turn().unwrap().unwrap();
     assert_eq!(next.place(), &plan.schedule()[4]);
     assert_eq!(
-        account.inference(&next, &mut |_| unreachable!()).err(),
+        account
+            .inference(&next, &mut |_: &str| unreachable!())
+            .err(),
         Some(broker::Error::Exhausted)
     );
     assert_eq!(account.broker.calls(), Ok(4));

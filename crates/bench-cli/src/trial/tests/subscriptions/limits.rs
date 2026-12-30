@@ -248,12 +248,15 @@ fn setup_does_not_shorten_a_subscribed_attempt() {
     });
     let (mut runner, _dir, broker, _) = start(&fake, &plan);
     // Reserve four seconds before handoff. The lease has ample setup grace.
+    // The broker sees the real time again right before it checks the request.
+    let broker = Arc::new(broker);
+    let peer = broker.clone();
     broker::tests::set_time(&broker, boot_ms() - 4000);
-    let trial = next(&mut runner, &broker, |_| {
-        broker::tests::set_time(&broker, boot_ms());
-        accepted(1)
-    })
-    .unwrap();
+    RECORDED.set(Some(Box::new(move || {
+        broker::tests::set_time(&peer, boot_ms());
+    })));
+    let trial = next(&mut runner, &broker, |_| accepted(1)).unwrap();
+    RECORDED.take();
     assert_eq!(trial.report().end, End::Collected);
     assert_eq!(broker.calls(), Ok(1));
 }

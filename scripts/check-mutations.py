@@ -4760,6 +4760,43 @@ CASES += [
      'check-linux-labs.py'),
 ]
 
+# M3.5. A file of cases is checked as a whole, kept private and never run here.
+CASES += [
+    ('core', 'suite/authored.rs', 'faults.sort_by_key(|fault| fault.case);',
+     '',
+     'all_faults_are_listed_with_their_case'),
+    ('core', 'suite/authored.rs', 'if !self.faults.is_empty() {\n            return Err(Refusal::Format("cases"));',
+     'if false {\n            return Err(Refusal::Format("cases"));',
+     'all_faults_are_listed_with_their_case'),
+    ('core', 'suite/authored.rs', 'return Err(Refusal::Case(id, "canary"));',
+     'continue;',
+     'all_faults_are_listed_with_their_case'),
+    ('core', 'suite/authored.rs', 'if *named == id)',
+     'if false && *named == id)',
+     'all_faults_are_listed_with_their_case'),
+    ('core', 'suite/authored.rs', 'None | Some(Refusal::Config("probe marker")) => {}',
+     'None => {}',
+     'a_probe_needs_the_marker_of_any_case'),
+    ('core', 'suite/authored.rs', 'faults.len() == before && self.faults.is_empty()',
+     'faults.len() == before',
+     'a_probe_needs_the_marker_of_any_case'),
+    ('core', 'suite/authored.rs', 'faults.insert(0, Fault::file(why));',
+     'faults.push(Fault::file(why));',
+     'a_wrong_preparation_is_named_before_the_cases'),
+    ('core', 'suite/authored.rs', 'limits.scratch_bytes = limits.memory_bytes / 2;',
+     '',
+     'a_verifier_keeps_the_prepared_limits_unless_the_file_names_others'),
+    ('core', 'suite/authored.rs', 'mib.checked_mul(1 << 20)',
+     'Some(mib.wrapping_mul(1 << 20))',
+     'a_verifier_keeps_the_prepared_limits_unless_the_file_names_others'),
+    ('core', 'suite/authored.rs', 'file.format != FORMAT',
+     'false',
+     'a_fault_in_the_shape_names_its_place'),
+    ('core', 'suite/authored.rs', 'Ok(again) if again == *value',
+     'Ok(_)',
+     'a_fault_in_the_shape_names_its_place'),
+]
+
 
 CASES += GRADING
 

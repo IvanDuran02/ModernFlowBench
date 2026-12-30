@@ -50,7 +50,7 @@ struct Candidate {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Requirement {
+pub(super) struct Requirement {
     requirement_id: Id,
     weight: u64,
     mandatory: bool,
@@ -90,13 +90,13 @@ pub(super) enum Category {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Check {
+pub(super) struct Check {
     check_id: Id,
     input: String,
     expected: String,
 }
 
-type Files = BTreeMap<String, Option<Content>>;
+pub(super) type Files = BTreeMap<String, Option<Content>>;
 
 /// `authored-solutions-1`. Scripted edits with known outcomes.
 #[derive(Serialize, Deserialize)]

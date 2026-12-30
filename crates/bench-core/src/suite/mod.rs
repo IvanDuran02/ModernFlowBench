@@ -39,6 +39,7 @@
 //! }
 //! ```
 pub mod activity;
+pub mod authored;
 mod case;
 mod cell;
 mod driver;

@@ -1,0 +1,360 @@
+//! `authored-cases-1`: the one file in which a person writes tasks, checks and
+//! example edits. Every ID, digest and frozen record is derived from it.
+use super::{
+    Refusal, Result,
+    case::{Check, Files, Requirement, Task},
+    driver::{Driver, Observation, Query},
+    freeze::{Cases, Environment},
+    hash,
+    inventory::digest,
+    prepared::{Limits, Preparation},
+    records::{Id, Namespace, Stamp},
+    strict,
+    tree::{Content, Tree},
+    verification::{Probe, RustTests, Verification},
+};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const FORMAT: &str = "authored-cases-1";
+
+/// One verifier grades every case of the file. Fields that are left out keep
+/// the limits of the preparation or mean that no project tests run.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Verifier {
+    pub probe: Probe,
+    pub question_timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_tests: Option<RustTests>,
+}
+
+impl Verifier {
+    /// Half of the memory can hold new files, as for `bench prepare`.
+    pub fn limits(&self, prepared: &Limits) -> Result<Limits> {
+        let mut limits = prepared.clone();
+        if let Some(mib) = self.memory_mib {
+            let bytes = mib.checked_mul(1 << 20);
+            limits.memory_bytes = bytes.ok_or(Refusal::Config("verifier limits"))?;
+            limits.scratch_bytes = limits.memory_bytes / 2;
+        }
+        if let Some(seconds) = self.timeout_seconds {
+            limits.timeout_seconds = seconds;
+        }
+        Ok(limits)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Case {
+    task_id: Id,
+    task: Task,
+    /// Optional only to say what a file without one needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canary: Option<String>,
+    prompt: String,
+    requirements: Vec<Requirement>,
+    regression_checks: Vec<Id>,
+    protected: Vec<String>,
+    checks: Vec<Check>,
+    partial: Files,
+    reference: Files,
+    alternative: Files,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    regression: Option<Files>,
+}
+
+/// What has to change before the file can be used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fault {
+    /// Position in the file from 1, or `None` for the file as a whole.
+    pub case: Option<usize>,
+    /// The `task_id` as written, or empty.
+    pub task: String,
+    pub why: Refusal,
+    /// Where the shape is wrong. Private, because it can quote the file.
+    pub detail: String,
+}
+
+impl Fault {
+    #[must_use]
+    pub fn file(why: Refusal) -> Self {
+        Self {
+            case: None,
+            task: String::new(),
+            why,
+            detail: String::new(),
+        }
+    }
+    fn shape(detail: String) -> Self {
+        Self {
+            detail,
+            ..Self::file(Refusal::Format("cases"))
+        }
+    }
+    fn of(mut self, case: usize, task: &str) -> Self {
+        self.case = Some(case);
+        self.task = task.into();
+        self
+    }
+}
+
+/// The candidate for this position in the file. All candidates of one file
+/// share the name of its saved set.
+#[must_use]
+pub fn candidate(set: &Namespace, position: usize) -> String {
+    format!("candidate{position}_{}", &**set)
+}
+
+/// A readable file. Only [`Self::examine`] tells whether its cases fit a project.
+#[derive(Clone)]
+pub struct Authored {
+    document: Value,
+    verifier: Verifier,
+    cases: Vec<(usize, Case)>,
+    /// Cases with another shape, which `cases` lacks.
+    faults: Vec<Fault>,
+}
+
+impl Authored {
+    pub fn read(bytes: &[u8]) -> std::result::Result<Self, Vec<Fault>> {
+        let document = strict::import(bytes).map_err(|why| {
+            let mut fault = Fault::file(why);
+            if fault.why == Refusal::Format("json") {
+                // The strict reader does not say where it stopped.
+                let plain = serde_json::from_slice::<IgnoredAny>(bytes).err();
+                fault.detail = plain.map_or_else(
+                    || "a key is repeated, a number is not a whole number up to 2^53, or lists and objects are nested too deeply".into(),
+                    |error| error.to_string(),
+                );
+            }
+            vec![fault]
+        })?;
+        Self::parse(document)
+    }
+
+    pub fn parse(document: Value) -> std::result::Result<Self, Vec<Fault>> {
+        #[derive(Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct File {
+            format: String,
+            verifier: Value,
+            cases: Vec<Value>,
+        }
+        let whole = |detail| vec![Fault::shape(detail)];
+        let file: File = shape(&document).map_err(whole)?;
+        if file.format != FORMAT {
+            return Err(whole(format!("this version reads {FORMAT} only")));
+        }
+        let mut faults = Vec::new();
+        let verifier = shape(&file.verifier).map_err(|text| format!("verifier: {text}"));
+        let mut cases = Vec::new();
+        for (n, case) in (1..).zip(&file.cases) {
+            match read_case(case) {
+                Ok(case) => cases.push((n, case)),
+                Err(detail) => {
+                    let task = case["task_id"].as_str().unwrap_or_default();
+                    faults.push(Fault::shape(detail).of(n, task));
+                }
+            }
+        }
+        match verifier {
+            Ok(verifier) => Ok(Self {
+                document,
+                verifier,
+                cases,
+                faults,
+            }),
+            Err(detail) => {
+                faults.insert(0, Fault::shape(detail));
+                Err(faults)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn verifier(&self) -> &Verifier {
+        &self.verifier
+    }
+    /// The complete file. It contains prompts, answers and edits.
+    #[must_use]
+    pub fn document(&self) -> &Value {
+        &self.document
+    }
+    /// Cases with another shape than documented.
+    #[must_use]
+    pub fn faults(&self) -> &[Fault] {
+        &self.faults
+    }
+    /// Position and task of every readable case.
+    pub fn tasks(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.cases.iter().map(|(n, case)| (*n, &*case.task_id))
+    }
+
+    /// Everything that can be wrong before something runs, for all cases at
+    /// once. Nothing is built, so a success only means that they can be tried.
+    pub fn examine(
+        &self,
+        tree: Tree,
+        preparation: Preparation,
+        pin: &Verification,
+    ) -> std::result::Result<(), Vec<Fault>> {
+        let set = Namespace::try_from("0".repeat(32)).expect("namespace");
+        let stamp = Stamp {
+            namespace: set.clone(),
+            created_ms: 0,
+        };
+        let mut faults = self.faults.clone();
+        let environment =
+            match Environment::prepared(stamp, tree, preparation, &mut Unbuilt(json!(pin))) {
+                Ok(environment) => environment,
+                Err(why) => {
+                    faults.insert(0, Fault::file(why));
+                    return Err(faults);
+                }
+            };
+        if let Err(whole) = import(&self.cases, environment.clone(), &set) {
+            // The first problem is not enough. Look at each case alone, where
+            // the marker of a probe can belong to another one.
+            let before = faults.len();
+            for (n, case) in &self.cases {
+                let alone = [(*n, case.clone())];
+                match import(&alone, environment.clone(), &set).err() {
+                    None | Some(Refusal::Config("probe marker")) => {}
+                    Some(why) => faults.push(Fault::file(why).of(*n, &case.task_id)),
+                }
+            }
+            // With an unreadable case, this can be its fault.
+            if faults.len() == before && self.faults.is_empty() {
+                let owner = self.cases.iter().find(|(n, _)| {
+                    let id = candidate(&set, *n);
+                    matches!(&whole, Refusal::Case(named, _) if *named == id)
+                });
+                let fault = Fault::file(whole.clone());
+                faults.push(match owner {
+                    Some((n, case)) => fault.of(*n, &case.task_id),
+                    None => fault,
+                });
+            }
+        }
+        faults.sort_by_key(|fault| fault.case);
+        if faults.is_empty() {
+            Ok(())
+        } else {
+            Err(faults)
+        }
+    }
+
+    /// Import all cases into a new environment. `set` names the saved file.
+    pub fn import(&self, environment: Environment, set: &Namespace) -> Result<Cases> {
+        if !self.faults.is_empty() {
+            return Err(Refusal::Format("cases"));
+        }
+        import(&self.cases, environment, set)
+    }
+}
+
+/// Derive the frozen candidate records and their private files.
+fn import(cases: &[(usize, Case)], environment: Environment, set: &Namespace) -> Result<Cases> {
+    let [inventory, parent] = ["inventory", "environment"].map(|kind| environment.stamp.id(kind));
+    let mut records = Vec::new();
+    let mut blobs = BTreeMap::new();
+    for (n, case) in cases {
+        let id = candidate(set, *n);
+        let Some(canary) = &case.canary else {
+            return Err(Refusal::Case(id, "canary"));
+        };
+        let oracle = json!({"format":"authored-oracle-1","canary":canary,"task":case.task,
+            "protected":case.protected,"checks":case.checks});
+        let solutions = json!({"format":"authored-solutions-1","canary":canary,
+            "partial":case.partial,"reference":case.reference,"alternative":case.alternative,
+            "regression":case.regression});
+        let files = [
+            case.prompt.clone(),
+            oracle.to_string(),
+            solutions.to_string(),
+        ];
+        let [prompt, oracle, solutions] = files.map(|text| {
+            let id = hash(text.as_bytes());
+            blobs.insert(id.clone(), text.into_bytes());
+            id
+        });
+        records.push(
+            json!({"schema_version":"1.0","kind":"candidate","candidate_id":id,
+            "task_id":case.task_id,"inventory_id":inventory,"environment_id":parent,
+            "prompt_digest":prompt,"oracle_digest":oracle,"reference_digest":solutions,
+            "cutoff":"synthetic","requirements":case.requirements,
+            "regression_checks":case.regression_checks}),
+        );
+    }
+    let manifest = Value::from(records).to_string();
+    environment.import(manifest.as_bytes(), |id| blobs.get(id).cloned())
+}
+
+/// Stands in for the verifier while nothing may run. What it reports about the
+/// project is made up, so nothing that depends on it leaves this module.
+struct Unbuilt(Value);
+impl Driver for Unbuilt {
+    fn identity(&self) -> String {
+        digest(&self.0)
+    }
+    fn verifier(&self) -> Option<Value> {
+        Some(self.0.clone())
+    }
+    fn observe(&mut self, _: &Tree, _: &[Query<'_>], _: u64) -> Observation {
+        Observation::Answers(vec![])
+    }
+}
+
+/// Decode exactly the documented shape, or say what differs from it.
+fn shape<T: Serialize + DeserializeOwned>(value: &Value) -> std::result::Result<T, String> {
+    let typed = T::deserialize(value).map_err(|error| match error.to_string().as_str() {
+        "Id" => {
+            "an identifier has 1 to 64 characters from a-z, 0-9, _ and -, and starts with a letter"
+                .into()
+        }
+        other => other.to_owned(),
+    })?;
+    match serde_json::to_value(&typed) {
+        Ok(again) if again == *value => Ok(typed),
+        _ => Err("an object is written as a list, a name as a number, or a field that can be left out is null".into()),
+    }
+}
+
+/// The part that is wrong comes first, because the decoder does not name it.
+fn read_case(value: &Value) -> std::result::Result<Case, String> {
+    fn rows<T: Serialize + DeserializeOwned>(case: &Value, list: &str) -> Option<String> {
+        let rows = case[list].as_array().into_iter().flatten();
+        let wrong = |(n, row)| Some(format!("{list}, number {n}: {}", shape::<T>(row).err()?));
+        (1..).zip(rows).find_map(wrong)
+    }
+    let files = |edit: &str| {
+        let rows = value[edit].as_object().into_iter().flatten();
+        let mut rows = rows.filter(|(_, file)| !file.is_null());
+        rows.find_map(|(path, file)| {
+            let text = shape::<Content>(file).err()?;
+            Some(format!("{edit}, file {path}: {text}"))
+        })
+    };
+    shape(value).map_err(|text| {
+        rows::<Requirement>(value, "requirements")
+            .or_else(|| rows::<Check>(value, "checks"))
+            .or_else(|| {
+                let edits = ["partial", "reference", "alternative", "regression"];
+                edits.into_iter().find_map(files)
+            })
+            .unwrap_or(text)
+    })
+}
+
+#[cfg(test)]
+mod tests;

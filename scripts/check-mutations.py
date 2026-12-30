@@ -2046,7 +2046,48 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'return all_indices, "merge base ' 'or selection unavailable"', 'return [], "unknown"',
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'if any(shared(path, assigned) ' 'for path in paths):', 'if False:',
+    ("repo", "scripts/check-mutations.py", 'if any(shared(path) ' 'for path in paths):', 'if False:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if not all(' 'files):', 'if False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if validate' ':', 'if False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'check_catalog(ROOT, ' 'CASES, test_files(ROOT, CASES))', 'pass',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'check_compiled(' 'CASES)', 'pass', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"build.rs", ' '"requirements-dev.txt"', '"requirements-dev.txt"',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"build.rs", ' '"requirements-dev.txt"', '"build.rs"',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '".github/actions/", ' '"plan/"', '".github/actions/"',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '".cargo" in ' 'file.parts', 'False', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"tests" in ' 'file.parts', 'False', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'CLI + "broker/tests/concurrent.rs": ' '(CLI + "trial/",),', '',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", ': ' '("scripts/check-suite.py",)', ': ()', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if own ' 'else []', 'if False else []', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '(?:.*?/)' '??tests', '(?:.*/)?tests', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'for f in Path(path).parents ' 'if f in folders', 'for f in [Path(path).parent] if f in folders',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if folder is None ' 'and not test_users(path):', 'if False:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'found.add(' 'path)', 'pass', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'elif any(p.startswith(users) ' 'for p in files[i]):', 'elif False:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'elif source(*case[:2]) in near ' 'or near & files[i]:', 'elif near & files[i]:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'elif source(*case[:2]) in near ' 'or near & files[i]:', 'elif source(*case[:2]) in near:',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutation-shards.py", 'assert user.startswith(users(helper)), f"Add', 'assert True, f"Add',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutation-shards.py", 'for user in (file, *users(file)) if', 'for user in (file,) if',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutation-shards.py", 'scope = module(file) + tuple(', 'scope = module(file) + () and tuple(',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutation-shards.py", 'exported = match.re.groups and match[1]', 'exported = False',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutation-shards.py", 'for path in re.findall(r"\\b(?:\\w+::)*tests\\b(?:::\\w+)?", expand(m[0]))',
+     'for path in re.findall(r"\\b(?:\\w+::)*tests\\b(?:::\\w+)?", m[0])', "check-mutation-shards.py"),
+    ("repo", "setup", "    .venv/bin/python3 -I scripts/check-mutations.py --check-catalog\n", "",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", '(previous - ' 'current).items()', '[]', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", '"helpers", ' '"shared", "test_support"', '"helpers", "shared"',
@@ -3901,20 +3942,61 @@ def catalog(text):
     return ast.dump(tree), entries
 
 
-def shared(path, assigned):
+CLI = "crates/bench-cli/src/"
+# Test files with helpers that other files use, and where the tests that use
+# them are. Setup compares this with every tests:: path in the Rust sources.
+TEST_USERS = {
+    CLI + "admission/tests.rs": (CLI + "admission/", CLI + "trial/"),
+    CLI + "admission/worker.rs": (CLI + "trial/",),
+    CLI + "broker/tests.rs": (CLI,),
+    CLI + "broker/tests/concurrent.rs": (CLI + "trial/",),
+    CLI + "suite/tests.rs": (CLI + "suite/", CLI + "trial/"),
+    CLI + "trial/tests": (CLI + "trial/",),  # And the files in trial/tests/.
+    "crates/bench-core/examples/lock_suite.rs": ("scripts/check-suite.py",),
+}
+
+
+def test_users(path):
+    """List where tests can use helpers from this file. Its own tests module always can."""
+    own = re.match(r"(crates/[^/]+/src/(?:.*?/)??tests)(?:\.rs|/)", path)
+    listed = [user for helper, users in TEST_USERS.items() if path.startswith(helper) for user in users]
+    return tuple(listed + ([own[1] + ".rs", own[1] + "/"] if own else []))
+
+
+def shared(path):
     file = Path(path)
     helpers = {"fixture", "fixtures", "testdata", "common", "helper", "helpers", "shared", "test_support"}
     return (
-        file.name in {"Cargo.toml", "Cargo.lock", "build.rs", "setup", "requirements-dev.txt",
+        file.name in {"Cargo.toml", "Cargo.lock", "build.rs", "requirements-dev.txt",
                       "rust-toolchain", "rust-toolchain.toml"}
         or path.startswith((".github/workflows/", ".github/actions/", "plan/"))
         or ".cargo" in file.parts or file.stem in helpers or not helpers.isdisjoint(file.parts)
-        # These files also supply shared helpers to tests in other modules.
-        or path in {"crates/bench-cli/src/broker/tests.rs", "crates/bench-cli/src/trial/tests.rs",
-                    "crates/bench-cli/src/admission/tests.rs", "crates/bench-cli/src/suite/tests.rs",
-                    "crates/bench-cli/src/admission/worker.rs"}
-        or (path not in assigned and ("tests" in file.parts or file.stem in {"tests", "test"}))
+        or (not path.startswith("crates/") and ("tests" in file.parts or file.stem in {"tests", "test"}))
     )
+
+
+def neighbors(root, paths, cases, files):
+    """Find what can depend on a changed crate file that no entry names, such as a schema.
+
+    That is every source and test in its folder, or in the closest folder above
+    that has any, and each one that includes the file. None means unknown."""
+    named = {p for p in set().union(*files, (source(*case[:2]) for case in cases)) if p.startswith("crates/")}
+    unnamed = {p for p in paths - named if p.startswith("crates/")}
+    folders = {Path(p).parent for p in named}
+    nearest = set()
+    for path in unnamed:
+        folder = next((f for f in Path(path).parents if f in folders), None)
+        if folder is None and not test_users(path):
+            return None
+        nearest.add(folder)
+    found = {p for p in named if Path(p).parent in nearest}
+    if unnamed:
+        for path in named:
+            if path.endswith(".rs"):
+                included = re.findall(r'\binclude(?:_str|_bytes)?!\(\s*"([^"]+)"', (root / path).read_text())
+                if not unnamed.isdisjoint(os.path.normpath(Path(path).parent / p) for p in included):
+                    found.add(path)
+    return found
 
 
 def affected(root, cases, files, report):
@@ -3939,14 +4021,17 @@ def affected(root, cases, files, report):
             if old != new or current != Counter(cases):
                 return all_indices, "mutation runner changed"
             added = (current - previous).keys()
-        assigned = set().union(*files)
-        if any(shared(path, assigned) for path in paths):
+        if any(shared(path) for path in paths):
             return all_indices, "shared fixture, workflow or build input changed"
         if not all(files):
             return all_indices, "could not locate every test"
+        near = neighbors(root, paths, cases, files)
+        if near is None:
+            return all_indices, "changed a crate file far from every entry"
     except (OSError, subprocess.SubprocessError, ValueError, SyntaxError, TypeError, RecursionError):
         return all_indices, "merge base or selection unavailable"
 
+    users = tuple(user for path in paths for user in test_users(path))
     matches = Counter()
     indices = []
     for i, case in enumerate(cases):
@@ -3956,10 +4041,15 @@ def affected(root, cases, files, report):
             matches["source"] += 1
         elif paths & files[i]:
             matches["test"] += 1
+        elif any(p.startswith(users) for p in files[i]):
+            matches["helper"] += 1
+        elif source(*case[:2]) in near or near & files[i]:
+            matches["nearby"] += 1
         else:
             continue
         indices.append(i)
-    return indices, f"{matches['entry']} new or changed entries, {matches['source']} source, {matches['test']} test"
+    return indices, (f"{matches['entry']} new or changed entries, {matches['source']} source, {matches['test']} test, "
+                     f"{matches['helper']} test helper, {matches['nearby']} nearby")
 
 
 def selection(event, validate, root=ROOT, cases=CASES, *, report=False):

@@ -140,7 +140,7 @@ The schedule holds every kept task, arm and repetition exactly once. `order-1` d
 
 The arms of one task therefore run next to each other. For any two arms in one repetition, the number of tasks where each goes first differs by at most one. Repetitions 1 and 2 use opposite arm orders for each task, and so do 3 and 4.
 
-`ordinary` is always the baseline. It is compared with `current` or `portable_current` if selected, otherwise with `bare`. All plans are pilots without retries. Nothing can enforce a spending limit yet, so only 0 is accepted.
+`ordinary` is always the baseline. It is compared with `current` or `portable_current` if selected, otherwise with `bare`. Plans are pilots. Synthetic plans allow no retries and require a spending limit of 0. [Subscription plans](#subscription-plans) have no dollar limit and can allow one repeat after a provider limit.
 
 When locking a new plan, set `timeout_seconds` to 1 through 86,340 and `max_workers` to 1. A [shared pool](admission.md) grants at most 24 hours, including 60 seconds for shutdown. The same limit applies without a pool. Each plan runs one worker at a time. A pool can run several independent plans together. A refusal names the setting to change.
 
@@ -220,7 +220,7 @@ The folder that `Leftovers` names can hold files that are still needed. Do not d
 
 **All fields are private.** None may appear in a report, telemetry or publication. A worker may see its prompt and the files of its own arm, nothing else. Changing a field in a fixed format requires a new format name.
 
-`locked-plan-2` is still in development. It becomes fixed when M3.1 merges with the activity rules pinned in the plan. Until then we can add fields under this name because no user command writes these plans yet. Readers still check earlier plans under their original rules and digests. See also the [trial format](trials.md#private-formats).
+`locked-plan-2` is fixed. The private [subscription formats](#subscription-plans) remain open to corrections until the subscription runner merges in M3.4b part 2b. Readers still check earlier plans under their original rules and digests. See also the [trial format](trials.md#private-formats).
 
 Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1. Digests are lowercase SHA-256 over those bytes. For a tree without links the digest covers a map from the SHA-256 of each path to `<0 or 1 for executable> <SHA-256 of contents>`. With links the digest covers the `tree-2` object. The snapshot, exclusions and context index of the frozen inventory use the [formats of discovery](preflight.md). The frozen recipe digest covers the `recipe` map below.
 
@@ -255,10 +255,29 @@ Documents are compact UTF-8 JSON with sorted keys and integers up to 2^53 − 1.
 | `locked-plan-1`, `locked-plan-2` | `suite_digest`, `components`, `calls` | The suite, the complete component list and every driver call of the preflight. |
 | | `request.expected` | The requested model, release, harness, version and effort. `null` means unknown. |
 | | `request.stamp`, `config`, `seed`, `portable` | Name and time of the plan, and the settings repeated in its policy. |
-| `locked-plan-2` only | `generated_dirs.names`, `generated_dirs.source_dirs` | Sorted lists of reserved directory names and exact exceptions, without trailing slashes. Each nested directory is checked separately. |
+| `locked-plan-2` and later | `generated_dirs.names`, `generated_dirs.source_dirs` | Sorted lists of reserved directory names and exact exceptions, without trailing slashes. Each nested directory is checked separately. |
 | New `locked-plan-2` | `activity_rules_digest` | SHA-256 of the private [activity rules](roadmap/activity.md#how-the-reader-recognizes-a-check). The same digest appears in the plan review and the manifest's blobs for all arms. Older indexes omit the field and keep their original digests. |
 
-New proposals use `locked-plan-2`. Its first list reserved only `.cache`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.venv`, `__pycache__` and the five names in the first row [above](#reserve-build-folders). The reader rebuilds that list or the expanded one and checks the entire digest. A `locked-plan-1` index keeps the original whole-tree capture rules. It has no reserved folders. Reopen old plans, trials and grades under their original digests. Making a new proposal for the same project requires a fresh confirmation.
+### Subscription plans
+
+The core can lock a subscription plan, replay it and derive results from synthetic examples. The current runner refuses these plans with `Config("subscription runner")` before creating a run or handing a worker its task. The runner still uses its original approvals and journal.
+
+A subscription needs a new proposal and confirmation. Every field below is private. No declaration or stored object authorizes disclosure or a call. Review the [billing warning](roadmap/providers.md#metering-and-limits), including possible paid overage, before granting either permission. Keep sign-in details out of the plan.
+
+| Document | Fields | Meaning |
+| --- | --- | --- |
+| [Plan record](../crates/bench-core/src/suite/subscription-plan.schema.json) | `schema_version`, `protocol`, `reducer` | Both version fields are `subscription-1`. The `paired-subscription-1` reducer adds both attempts’ durations for one place and excludes the gap. Pairing and scoring follow `paired-1`. |
+| | `global_usd_micros`, `max_retries`, `cell_limit` | Null dollar ceiling. Zero or one repeat for an observed provider limit. The time budget in milliseconds applies to each attempt. |
+| `locked-plan-3` | `generated_dirs`, `activity_rules_digest` | The expanded output list and the command rules are both required. |
+| | `request.expected` | The model, harness and effort are required. A missing model release or harness version remains unknown. |
+| | `request.config` | `config_version` is `subscription-1`, `max_spend_usd_micros` is null and `max_workers` is one. Each attempt gets `timeout_seconds` seconds, up to 86,340. |
+| | `request.config.subscription` | `billing` is `subscription`. `provider_digest`, `account_digest` and `destination_digest` are opaque pins. A new window for this account leaves the plan unchanged. |
+| | `harness_build_digest`, `settings_digest`, `repository` within the subscription | Pin program contents and controlled settings, including permissions, defaults and update policy. The only starting repository state is `none`. |
+| | `calls_per_attempt`, `max_retries` within the subscription | One to 10,000 accepted model calls and zero or one provider-limit repeat per place. |
+| `plan-policy-2` | `config`, `max_retries`, `approvals` | Repeat the locked settings and retry bound. The approvals list stays empty. The broker keeps the two revocable permissions separately from the plan. |
+| | `max_attempts`, `max_calls` | The review shows both worst cases. Multiply the number of scheduled places by `1 + max_retries` for the attempt count. Multiply that by `calls_per_attempt` for the model call count. |
+
+Proposals without a subscription use `locked-plan-2`. Its first list reserved only `.cache`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.venv`, `__pycache__` and the five names in the first row [above](#reserve-build-folders). The reader rebuilds that list or the expanded one and checks the entire digest. A `locked-plan-1` index keeps the original whole-tree capture rules. It has no reserved folders. Reopen old plans, trials and grades under their original digests. Making a new proposal for the same project requires a fresh confirmation.
 
 An older reader can still open plain suites. It refuses a linked suite. Use a reader that understands both revisions to reopen linked plans. There is no conversion of older records. Unknown revisions, a link in revision 1 and a revision 2 suite without a link are refused.
 

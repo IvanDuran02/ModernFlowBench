@@ -45,7 +45,13 @@ fn hand_scored_vectors() {
                 n,
             ));
         }
-        let result = compare(&tasks).unwrap();
+        let result = Reducer::Paired.compare(&tasks).unwrap();
+        assert_eq!(
+            Reducer::Subscription.compare(&tasks).unwrap(),
+            result,
+            "{}",
+            case["id"]
+        );
         let mut actual = json!({"delta_ppm":result.delta_ppm,"lower_ppm":result.lower_ppm,"upper_ppm":result.upper_ppm,
             "scheduled":result.arms.each_ref().map(|a|a.scheduled),"successes":result.arms.each_ref().map(|a|a.passed)});
         if case["expected"].get("observed_cost").is_some() {

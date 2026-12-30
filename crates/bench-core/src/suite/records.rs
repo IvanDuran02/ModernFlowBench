@@ -107,7 +107,7 @@ impl Objects {
     pub(super) fn keep(&mut self, value: &Value) -> String {
         self.add(value.to_string().into_bytes().into())
     }
-    /// Keep a frozen record and a manifest with its direct parents and inputs.
+    /// Keep a record and a manifest with its direct parents and inputs.
     pub(super) fn record(
         &mut self,
         stamp: &Stamp,
@@ -115,7 +115,9 @@ impl Objects {
         inputs: &[&str],
         blobs: &[&str],
     ) -> String {
-        record["schema_version"] = json!("1.0");
+        if record.get("schema_version").is_none() {
+            record["schema_version"] = json!("1.0");
+        }
         let id = self.keep(&record);
         self.keep(
             &json!({"schema_version":"1.0","kind":"manifest","producer":"authored_1",

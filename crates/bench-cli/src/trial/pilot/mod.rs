@@ -391,7 +391,9 @@ fn incomplete_schedule() {
     let next = runner.turn().unwrap().unwrap();
     assert_eq!(next.place(), &plan.schedule()[4]);
     assert_eq!(
-        account.inference(&next, &mut |_| unreachable!()).err(),
+        account
+            .inference(&next, &mut |_: &str| unreachable!())
+            .err(),
         Some(broker::Error::Exhausted)
     );
     assert_eq!(account.broker.calls(), Ok(4));

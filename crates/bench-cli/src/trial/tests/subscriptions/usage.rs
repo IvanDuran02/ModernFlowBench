@@ -199,6 +199,64 @@ fn a_cancelled_call_still_counts_what_the_provider_did() {
 }
 
 #[test]
+fn a_call_paid_outside_the_subscription_is_counted_and_ends_everything() {
+    use broker::{Call, Outcome};
+    struct Mixed(u64, u64);
+    impl Provider for Mixed {
+        fn send(&mut self, _: &str, _: &Call<'_>) -> Outcome {
+            self.0 += 1;
+            if self.0 == 1 {
+                return Outcome::Accepted {
+                    provider_key: Id::of(b"first"),
+                    units: Some(1_234_567),
+                    reply: reports(9, 3),
+                };
+            }
+            Outcome::Billed {
+                provider_key: Id::of(b"second"),
+                usd_micros: self.1,
+                reply: reports(20, 5),
+            }
+        }
+    }
+    let plan = pinned(Path::new(PROGRAM));
+    // Some billing sources cost nothing. They are still not the subscription.
+    for price in [0, 7] {
+        // The program gets no second reply.
+        let fake = asks(2);
+        let (mut runner, _dir, broker, _) = begin(&fake, &plan);
+        let mut provider = Mixed(0, price);
+        let mut ask = |runner: &mut Runner<'_>| {
+            let turn = runner.turn().unwrap().unwrap();
+            let wait = |_| panic!();
+            runner.run_subscription(turn, &broker, principal(), &mut provider, &never(), wait)
+        };
+        let trial = ask(&mut runner).unwrap();
+        let calls = &trial.provider().unwrap().calls;
+        let told: Vec<_> = calls
+            .iter()
+            .map(|call| (call.outcome, told(call), brief(&json!(call.quota_units))))
+            .collect();
+        let accepted = CallOutcome::Accepted;
+        let first = (accepted, json!(["a-name", 9, 1, 3, 0]), json!(1_234_567));
+        let second = (accepted, json!(["a-name", 20, 1, 5, 0]), json!("disputed"));
+        assert_eq!(told, [first, second]);
+        assert_eq!(sums(&trial), json!([29, 2, 8, 0]));
+        assert_eq!(trial.report().end, End::Interrupted);
+        assert_eq!(trial.report().answer, None);
+        let detail = trial.report().detail.clone().unwrap();
+        assert!(detail.contains("outside the subscription"));
+        // Nobody uses this account again, and the user hears why.
+        let refused = ask(&mut runner).err();
+        let reason = Limit::Quarantined;
+        let message = detail;
+        assert_eq!(refused, Some(Error::Provider { reason, message }));
+        assert_eq!((provider.0, broker.calls()), (2, Ok(2)));
+        check_grade(runner, &fake, &plan, "uncertain");
+    }
+}
+
+#[test]
 fn a_program_that_nobody_checked_after_its_stop_was_not_observed() {
     let plan = pinned(Path::new(PROGRAM));
     let nothing = ObservedControls::default();

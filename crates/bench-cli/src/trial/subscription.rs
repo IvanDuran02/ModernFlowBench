@@ -2,8 +2,7 @@
 //! A worker sends exactly the same requests as on the legacy path.
 use super::*;
 use crate::broker::{Charge, Error as Limit, Subscription};
-use modernflowbench_core::suite::{CallOutcome, Measure, Missing, ProviderCall, ProviderLimit};
-use std::time::Duration;
+use modernflowbench_core::suite::{CallOutcome, Measure, ProviderCall, ProviderLimit};
 
 fn pin(hex: &Sha) -> Id {
     Id(std::array::from_fn(|n| {
@@ -22,6 +21,7 @@ pub(super) fn notice(reason: Limit, remaining: usize) -> String {
         Limit::Throttled(_) => return "Provider paused before launch. Request a new turn to wait and resume.".into(),
         Limit::RateLimit => "Rate limits stopped this plan.".into(),
         Limit::NewWindowRequired => "This computer restarted during a provider pause. A new allowance window is required.".into(),
+        Limit::Quarantined => return "The provider's receipts for this account contradict the approval, for example because a call was paid outside the subscription. Nothing more is sent on this account.".into(),
         Limit::RetryTooLate(_) => return "The provider pause reaches this attempt's deadline. Wait for it to finish before continuing.".into(),
         _ => return format!("{reason:?}"),
     };
@@ -75,7 +75,7 @@ impl Runner<'_> {
         turn: Turn,
         broker: &Broker,
         principal: Id,
-        script: &mut dyn FnMut(&str) -> (Simulated, String),
+        provider: &mut dyn Provider,
         cancel: &AtomicBool,
         mut on_wait: impl FnMut(i64),
     ) -> Result<Trial> {
@@ -110,14 +110,17 @@ impl Runner<'_> {
             broker,
             lease,
             request_cap: 1,
-            script,
+            provider,
         };
         self.run_with(turn, Some(inference), cancel, &mut on_wait)
     }
 
     pub(super) fn provider_stop(&self, reason: Limit, turn: &Turn) -> Error {
         match reason {
-            Limit::Allowance(_) | Limit::RateLimit | Limit::NewWindowRequired => Error::Provider {
+            Limit::Allowance(_)
+            | Limit::RateLimit
+            | Limit::NewWindowRequired
+            | Limit::Quarantined => Error::Provider {
                 reason,
                 message: notice(reason, self.plan.schedule().len() - turn.cell),
             },
@@ -172,12 +175,39 @@ impl Talk<'_> {
                 Err(reason) => break Err(self.limited(reason)),
             }
         };
-        let end = boot_ms().min(until);
+        self.waited(from, boot_ms().min(until));
+        result
+    }
+
+    /// Nothing of the last try has left, so another one cannot repeat work.
+    /// A missing connection is not the worker's fault, so all of it counts as
+    /// waiting, from the start of that try.
+    fn reconnect(&mut self, to: &Inference<'_>, from: i64) -> Ended<()> {
+        let since = *self.offline.get_or_insert(from);
+        let until = boot_ms() + RECONNECT_MS;
+        let result = loop {
+            if let Err(reason) = self.check(Some(to)) {
+                break Err(reason);
+            }
+            if boot_ms() >= until {
+                break Ok(());
+            }
+            sleep_until(until);
+        };
+        let end = boot_ms();
+        self.waited(from, end);
+        result?;
+        if end - since >= OFFLINE_MS {
+            return Err(no_connection());
+        }
+        Ok(())
+    }
+
+    fn waited(&mut self, from: i64, end: i64) {
         self.timing.wait_ms += (end - from).max(0) as u64;
         if let Some(recorder) = &mut self.recorder {
             recorder.allowance_wait(from, end);
         }
-        result
     }
 
     fn provider_ready(&mut self, to: &Inference<'_>) -> Ended<()> {
@@ -216,22 +246,32 @@ impl Talk<'_> {
                 request: Id::bind(("subscription-call-1", number, self.operations, input)),
                 request_cap: 1,
             };
-            let (response, text) = self.watch.during(|| (to.script)(input));
-            self.check(Some(to))?;
             let operation = request.operation();
-            journal::operation(self.db, self.session, &operation.hex()).map_err(storage)?;
-            let result = to.broker.infer_while(&to.lease, request, response, self);
+            let began = boot_ms();
+            let Exchange {
+                result,
+                text,
+                unknown,
+            } = self.dispatch(to, request, input)?;
+            if !matches!(result, Err(Limit::Unreachable)) {
+                self.offline = None;
+            }
             let mut units = Measure::unknown(Missing::Missing);
             let outcome = match to.broker.entry(operation) {
                 Ok(entry) => match entry.status {
                     Status::Settled(Charge::Included(n)) => {
                         // Trial numbers must be exactly representable as JSON
                         // integers. The broker retains the full receipt.
-                        units = if (0..1_i64 << 53).contains(&n) {
-                            Measure::known(n as u64)
-                        } else {
-                            Measure::unknown(Missing::Unsupported)
+                        units = match unknown {
+                            Some(reason) => Measure::unknown(reason),
+                            None if (0..1_i64 << 53).contains(&n) => Measure::known(n as u64),
+                            None => Measure::unknown(Missing::Unsupported),
                         };
+                        CallOutcome::Accepted
+                    }
+                    // The work is done, only the bill is wrong.
+                    Status::Quarantined if unknown == Some(Missing::Disputed) => {
+                        units = Measure::unknown(Missing::Disputed);
                         CallOutcome::Accepted
                     }
                     Status::Settled(Charge::ProvenUnsent) => CallOutcome::Unsent,
@@ -262,6 +302,9 @@ impl Talk<'_> {
                     "Provider outcome unknown. Reconcile this call before continuing.".into(),
                 ));
             }
+            if unknown == Some(Missing::Disputed) {
+                return Err((End::Interrupted, notice(Limit::Quarantined, self.remaining)));
+            }
             match result {
                 Ok(_) if outcome == CallOutcome::Accepted => {
                     return if self.plan.leaks(text.as_bytes()) {
@@ -271,6 +314,9 @@ impl Talk<'_> {
                     };
                 }
                 Err(Limit::Exhausted) => return Err((End::Refused, "too many requests".into())),
+                Err(Limit::Unreachable) if outcome == CallOutcome::Unsent => {
+                    self.reconnect(to, began)?;
+                }
                 Err(Limit::Throttled(until))
                     if matches!(outcome, CallOutcome::Refused | CallOutcome::Unsent) =>
                 {

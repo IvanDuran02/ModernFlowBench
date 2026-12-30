@@ -1,6 +1,6 @@
 # Offline provider broker
 
-The [Rust broker](../crates/bench-cli/src/broker/mod.rs) exercises consent, budgeting and crash recovery against a synchronous synthetic provider. It accepts no credentials or prompts. It has no network transport, launcher bridge or user-facing command. The demo, doctor and discovery never open a runner ledger. Real account access and project execution remain subject to the [M2 gates](roadmap/README.md#m2-work-packages).
+The [Rust broker](../crates/bench-cli/src/broker/mod.rs) exercises consent, budgeting and crash recovery against a synthetic provider. It accepts no credentials. The text of a request or reply passes through a [provider](#sending-a-request) and is never kept here. It has no network transport, launcher bridge or user-facing command. The demo, doctor and discovery never open a runner ledger. Real account access and project execution remain subject to the [M2 gates](roadmap/README.md#m2-work-packages).
 
 ## Who controls a request
 
@@ -11,8 +11,31 @@ The following steps describe the original contract, still used by existing plans
 1. **Sign in.** Bind a simulated session to the provider, account, billing mode, destination, harness build, model controls and allowance window. Only opaque references enter the broker. A same-binding refresh can restore expired access. A different route or account signs out and revokes outstanding leases.
 2. **Approve.** The trusted caller reviews exact terms and separately approves disclosure and consumption. The resulting single-use consent is bound to this login, purpose, principal, plan, data scope, attempt, route, deadlines, call count and budgets. Preflight declarations confer no rights. Installation, dependency access, grading and publication have no grant path here.
 3. **Reserve.** An immediate SQLite transaction claims the full attempt allowance in both the plan and account window. Unused funds cannot be promised to another controller until release. Reusing a plan with different controls, data scope or window fails. A new attempt requires fresh consent and a unique ID.
-4. **Infer.** The coordinator binds a stable request ID to an attempted operation. It checks scope, expiry, proof, revocation, pauses, available units and calls. It commits dispatch intent and claim links before the fake provider sees anything. A final check covers time spent committing. A proven local refusal before sending consumes no units. Subscription dollars always remain absent. The broker never resends a committed operation.
+4. **Infer.** The coordinator binds a stable request ID to an attempted operation. It checks scope, expiry, proof, revocation, pauses, available units and calls. It commits dispatch intent and claim links before the [provider gets anything](#sending-a-request). A final check covers time spent committing. A proven local refusal before sending consumes no units. Subscription dollars always remain absent. The broker never resends a committed operation.
 5. **Reconcile.** Only the trusted coordinator can supply authoritative evidence. The writer computes the receipt digest and compares stored fields on duplicates. A conflicting, reused, over-cap or wrong-basis receipt preserves evidence and freezes the affected pools, even after release. An uncertain operation retains its reservation until authoritative settlement. Revocation and expiry alone cannot resolve a charge.
+
+## Sending a request
+
+A [`Provider`](../crates/bench-cli/src/broker/provider.rs) is whoever answers. The broker calls it itself, at most once per operation, in this order:
+
+1. Check approval, limits and pauses, and commit the operation to the ledger.
+2. Check again, because committing takes time. A trial also checks its cancellation and deadline here. If a check fails now, the operation is recorded as unsent.
+3. Release the lock and call `Provider::send`.
+4. Take the lock and settle the operation with what the provider reports.
+
+A coordinator that is lost after step 1 leaves an uncertain operation behind. Nobody sends it again.
+
+| `Outcome` | Evidence | Journal result |
+| --- | --- | --- |
+| `Accepted` | The complete reply is here. | Settled with the reported units, never cut to a cap. Without a report a declared subscription records 0 units and the trial says `missing`. On the original contract it stays uncertain. |
+| `Billed` | A complete reply, but paid outside the subscription, even if it cost nothing. | A bill that contradicts the route. It is kept as a dispute and freezes the affected pools. Nobody gets the reply. |
+| `Refused` | The provider confirms that it did no work. | [Settled as a refusal](#respond-to-a-provider-limit) on a declared subscription. On the original contract it stays uncertain. |
+| `Unsent` | Nothing has left this computer. | Settled as unsent. `Unreachable` tells the caller. |
+| `Uncertain` | Everything else, for example a connection that broke. | Uncertain. With a retry time the account window pauses. |
+
+`Call::left` tells a provider how much time it has. `send` is the time in which the request may still leave, also for a connection that is still being opened. `reply` is how long somebody waits for the answer. A provider asks several times a second and stops when nothing is left. The broker cannot interrupt it.
+
+A closure that returns a `Simulated` decision and a text is a provider without a network. It applies the request cap like the issuer below. `Broker::calls` counts the calls of `Provider::send`.
 
 ## Calls in progress
 
@@ -52,17 +75,18 @@ This [separate broker path](../crates/bench-cli/src/broker/subscription.rs) test
 | Observation | Broker result and next action |
 | --- | --- |
 | `end_window` before launch, during an accepted call or after the last answer | Stop new reservations and sends in that account window. Keep accepted replies. An optional reset time is for display only. |
-| `Simulated::Refused(Refusal::Allowance { .. })` | The provider declined without doing work. Return `Allowance` and stop immediately. |
-| `Simulated::Refused(Refusal::Rate { .. })` | The first three consecutive refusals in an attempt set minimum waits of 1, 2 and 4 seconds. A different input keeps the count. An accepted answer resets it. All plans on this account window wait until the latest applicable time, including the provider’s retry time. A fourth consecutive refusal still pauses peers for at least one second. |
+| `Outcome::Refused(Refusal::Allowance { .. })` | The provider declined without doing work. Return `Allowance` and stop immediately. |
+| `Outcome::Refused(Refusal::Rate { .. })` | The first three consecutive refusals in an attempt set minimum waits of 1, 2 and 4 seconds. A different input keeps the count. An accepted answer resets it. All plans on this account window wait until the latest applicable time, including the provider’s retry time. A fourth consecutive refusal still pauses peers for at least one second. |
 | `RetryTooLate(until)` | The pause reaches the deadline of this attempt. End it for a provider limit. Wait for the shared pause to end before launching the next attempt. Other attempts with time left can continue. |
 | `RateLimit` | Four consecutive refusals on a single attempt, or a pause from now as long as a fresh attempt or longer, stop this plan in this window. Other plans can continue after the pause. Only an explicit exhaustion notice stops the entire account window. |
 | `Throttled` error | Check the journal. Only `Status::Refused` or absence of a dispatch after a known pre-dispatch pause permits a fresh operation. Wait visibly until the supplied time. Continue to check cancellation, approval and deadline. The broker itself never sleeps or resends. |
-| `Simulated::Throttled` without positive proof, or a lost reply | The broker and journal both say `Uncertain`. Stop and reconcile. Never replay this operation. A throttle still pauses peers until the reported retry time. |
+| `Outcome::Uncertain`, for example a rate limit without positive proof or a lost reply | The broker and journal both say `Uncertain`. Stop and reconcile. Never replay this operation. A throttle still pauses peers until the reported retry time. |
+| `Unreachable` error | Nothing was sent, so a new operation may try again. It costs no call and keeps the count of refusals. |
 | Attempt call cap reached | Return `Exhausted` before sending, even when the window has stopped. Using up the attempt’s own call budget is a loss. |
 
 Check the journal even on `Expired` or `Revoked`. A refusal arriving after expiry, withdrawal or cancellation still settles as `Refused`. A late rate limit pauses peers without stopping the plan. Explicit exhaustion still stops the account window. Keep the original reason the attempt ended. A late notice alone cannot authorize a repeat. Show “Rate limits stopped this plan” for `RateLimit` and “Subscription allowance used up” for `Allowance`, with the [remaining places and resume instructions](roadmap/providers.md#when-the-allowance-runs-out).
 
-For example, a one-call attempt starts at boot millisecond 100 and ends at 10,100. A refusal at 100 with no retry time permits another send at 1,100. A second refusal then asking to retry at 10,100 ends the attempt. The remaining 9,000 ms of waiting are shorter than a fresh attempt, so this plan can continue at 10,100. A retry time of 11,100 would stop the plan for this window. Neither used a call. If the second send instead succeeded with 300 reported quota units, the attempt used one call and its dollar cost is unknown. `Broker::calls` counts handoffs to the fake service including refusals, which is useful for detecting duplicate sends.
+For example, a one-call attempt starts at boot millisecond 100 and ends at 10,100. A refusal at 100 with no retry time permits another send at 1,100. A second refusal then asking to retry at 10,100 ends the attempt. The remaining 9,000 ms of waiting are shorter than a fresh attempt, so this plan can continue at 10,100. A retry time of 11,100 would stop the plan for this window. Neither used a call. If the second send instead succeeded with 300 reported quota units, the attempt used one call and its dollar cost is unknown. `Broker::calls` includes refusals, which is useful for detecting duplicate sends.
 
 If the synthetic endpoint at `http://127.0.0.1` reports HTTP 429 with a 60-second retry delay at second 550 of a 600-second attempt, the retry would be due at second 610. With positive proof that the provider declined the work, return `RetryTooLate` and keep the next place open. An HTTP status alone cannot establish whether the work ran. Without that proof the outcome stays uncertain.
 

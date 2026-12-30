@@ -773,6 +773,8 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         session,
         received: Vec::new(),
         deadline: boot_ms() + 30_000,
+        last_reply: i64::MAX,
+        offline: None,
         cancel: &cancel,
         timing: Default::default(),
         on_wait: &mut |_| {},
@@ -1701,9 +1703,7 @@ time.sleep(2)
             let turn = runner.turn().unwrap().unwrap();
             let arm = turn.place().arm_id.clone();
             let mut respond = |_: &str| {
-                broker::tests::concurrent::before_reply(&account.broker, || {
-                    sleep(Duration::from_millis(800))
-                });
+                sleep(Duration::from_millis(800));
                 (demand(), "ok".into())
             };
             let inference = account.inference(&turn, &mut respond).unwrap();
@@ -1807,9 +1807,7 @@ with open("cache.db", "w+b") as data:
     .unwrap();
     let turn = runner.turn().unwrap().unwrap();
     let mut respond = |_: &str| {
-        broker::tests::concurrent::before_reply(&account.broker, || {
-            sleep(Duration::from_millis(500))
-        });
+        sleep(Duration::from_millis(500));
         (demand(), "ok".into())
     };
     let inference = account.inference(&turn, &mut respond).unwrap();
@@ -1969,7 +1967,7 @@ fn a_subscription_pause_cannot_extend_to_a_late_wakeup() {
                 turn,
                 &broker,
                 principal(),
-                &mut |_| pause(),
+                &mut |_: &str| pause(),
                 &never(),
                 |_| fs::write(dir.join("waiting"), "").unwrap(),
             )

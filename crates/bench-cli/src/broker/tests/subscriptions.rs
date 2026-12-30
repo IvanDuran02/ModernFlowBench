@@ -1256,6 +1256,9 @@ fn an_unsent_request_preserves_both_call_budget_and_refusal_streak() {
         fn allowed(&self) -> bool {
             false
         }
+        fn left(&self) -> Option<Left> {
+            None
+        }
         fn during_reply<T>(&self, _: impl FnOnce() -> T) -> T {
             panic!("a cancelled operation cannot be sent")
         }
@@ -1272,7 +1275,7 @@ fn an_unsent_request_preserves_both_call_budget_and_refusal_streak() {
     at(&b, 1100);
     let req = call(&lease, 2);
     assert_eq!(
-        b.infer_while(&lease, req, LOST, &Cancel),
+        b.infer_while(&lease, req, &Cancel, |_| panic!()),
         Err(Error::Expired)
     );
     assert_eq!(
@@ -1403,6 +1406,9 @@ fn a_cancelled_controller_settles_the_refusal_without_stopping_the_plan() {
         fn allowed(&self) -> bool {
             !self.0.get()
         }
+        fn left(&self) -> Option<Left> {
+            None
+        }
         fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
             self.0.set(true);
             reply()
@@ -1412,8 +1418,9 @@ fn a_cancelled_controller_settles_the_refusal_without_stopping_the_plan() {
     let (_dir, b, lease) = start_plan(p);
     let req = call(&lease, 1);
     let controller = Cancel(std::cell::Cell::new(false));
+    let send = |call: &Call<'_>| rate(Some(15_000)).outcome(call, String::new());
     assert_eq!(
-        b.infer_while(&lease, req, rate(Some(15_000)), &controller),
+        b.infer_while(&lease, req, &controller, send),
         Err(Error::Expired)
     );
     assert_eq!(b.entry(req.operation()).unwrap().status, Status::Refused);
@@ -1437,4 +1444,112 @@ fn a_pause_cannot_land_between_the_last_check_and_the_launch_record() {
         b.record_launch(&lease, || panic!()),
         Err(Error::Allowance(None))
     );
+}
+
+#[test]
+fn a_provider_sees_a_request_after_its_record_and_never_a_refused_one() {
+    let p = Subscription {
+        calls_per_attempt: 1,
+        ..plan()
+    };
+    let (dir, b, lease) = start_plan(p);
+    let sent = std::cell::Cell::new(0);
+    let send = |call: &Call<'_>| {
+        sent.set(sent.get() + 1);
+        // Another program can read it already, and others can use the broker.
+        let ledger = rusqlite::Connection::open(dir.file()).unwrap();
+        let known = "SELECT count(*) FROM dispatch WHERE operation=?";
+        let known = ledger.query_row(known, [call.operation().hex()], |row| row.get(0));
+        assert_eq!(known, Ok(1));
+        assert_eq!(b.entry(call.operation()).unwrap().status, Status::Uncertain);
+        demand(1, 1).outcome(call, String::new())
+    };
+    let ask = |n| b.infer_while(&lease, call(&lease, n), &(), send);
+    assert_eq!(ask(1), Ok(Charge::Included(1)));
+    assert_eq!(ask(1), Err(Error::Duplicate));
+    assert_eq!(ask(2), Err(Error::Exhausted));
+    b.withdraw_subscription(p.plan).unwrap();
+    assert_eq!(ask(3), Err(Error::Revoked));
+    assert_eq!((sent.get(), b.calls()), (1, Ok(1)));
+}
+
+#[test]
+fn every_outcome_is_settled_by_its_own_evidence() {
+    let accepted = |units| Outcome::Accepted {
+        provider_key: id(1),
+        units,
+        reply: "text".into(),
+    };
+    let billed = |usd_micros| Outcome::Billed {
+        provider_key: id(1),
+        usd_micros,
+        reply: "text".into(),
+    };
+    let refused = || {
+        Outcome::Refused(Refusal::Rate {
+            retry_at_boot_ms: None,
+        })
+    };
+    let unclear = |retry_at_boot_ms| Outcome::Uncertain { retry_at_boot_ms };
+    let settled = |charge| (Ok(charge), Status::Settled(charge));
+    let unsent = || {
+        (
+            Err(Error::Unreachable),
+            Status::Settled(Charge::ProvenUnsent),
+        )
+    };
+    let lost = || (Err(Error::Uncertain), Status::Uncertain);
+    let frozen = || (Err(Error::Quarantined), Status::Quarantined);
+    // Nothing cuts what a real provider reports, although this cap is 1. The
+    // last two columns are the next request of this attempt and another one.
+    let waiting = |until| Err(Error::Throttled(until));
+    let (unresolved, disputed) = (Err(Error::Uncertain), Err(Error::Quarantined));
+    let plenty = Charge::Included(5_000_000);
+    for (outcome, expected, next, peer) in [
+        (accepted(Some(5_000_000)), settled(plenty), Ok(()), Ok(())),
+        (accepted(None), settled(Charge::Included(0)), Ok(()), Ok(())),
+        (billed(7), frozen(), unresolved, disputed),
+        (billed(0), frozen(), unresolved, disputed),
+        (
+            refused(),
+            (waiting(1100).map(|()| plenty), Status::Refused),
+            waiting(1100),
+            waiting(1100),
+        ),
+        (Outcome::Unsent, unsent(), Ok(()), Ok(())),
+        (unclear(None), lost(), unresolved, Ok(())),
+        (unclear(Some(900)), lost(), unresolved, waiting(900)),
+    ] {
+        let (_dir, b, lease) = start_plan(plan());
+        let first = call(&lease, 1);
+        assert_eq!(b.infer_while(&lease, first, &(), |_| outcome), expected.0);
+        assert_eq!(b.entry(first.operation()).unwrap().status, expected.1);
+        let mut sent = false;
+        let second = b.infer_while(&lease, call(&lease, 2), &(), |_| {
+            sent = true;
+            Outcome::Unsent
+        });
+        assert_eq!(second, Err(next.err().unwrap_or(Error::Unreachable)));
+        assert_eq!(sent, next.is_ok());
+        assert_eq!(b.reserve_subscription(plan(), id(22)).map(drop), peer);
+        if expected.1 == Status::Quarantined {
+            let dispute = b.dispute(first.operation(), 0).unwrap().unwrap();
+            assert_eq!(dispute.reasons, [DisputeReason::WrongBasisOrUnits]);
+        }
+    }
+    // An older plan has no contract for refusals or missing numbers.
+    for (outcome, expected) in [
+        (accepted(None), lost()),
+        (refused(), lost()),
+        (billed(7), frozen()),
+        (Outcome::Unsent, unsent()),
+    ] {
+        let mut t = terms();
+        t.scope.route.billing = Billing::Subscription;
+        let (_dir, b) = start(t);
+        let lease = reserve(&b, t).unwrap();
+        let first = request(t, 1, 1);
+        assert_eq!(b.infer_while(&lease, first, &(), |_| outcome), expected.0);
+        assert_eq!(b.entry(first.operation()).unwrap().status, expected.1);
+    }
 }

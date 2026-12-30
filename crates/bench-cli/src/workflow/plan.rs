@@ -306,4 +306,4 @@ fn lock_with(
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::workflow) mod tests;

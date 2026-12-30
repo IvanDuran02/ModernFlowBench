@@ -11,7 +11,8 @@ bench report --run run_dddddddddddddddddddddddddddddddd
 bench --ci --format json report --run run_dddddddddddddddddddddddddddddddd --treatment bare
 ```
 
-Both commands read stored, scripted runs. No command yet creates one.
+Both commands read stored, scripted runs. A run of an installed agent through
+a subscription cannot be reported yet.
 Run the [offline check](../scripts/check-report-command.py) after setup
 to exercise the examples in temporary storage. Demo IDs, older unregistered
 journals and subscription reports are unsupported. The original demo and
@@ -28,7 +29,7 @@ The reader resolves `runs/run_<p>` and `plan_<p>` with the same 32 lowercase
 hex digits. It checks the plan, run and grade journal together. It does not
 install a grade journal, seal a run, launch a worker or contact a provider.
 SQLite may roll back an interrupted transaction. A busy run can be retried.
-Use a build with execution enabled to resume grading an interrupted run.
+[`bench resume`](#run-the-comparison) grades what an interrupted run left.
 
 ### Report result 2.0
 
@@ -376,7 +377,7 @@ bench plan --suite suite_0123456789abcdef0123456789abcdef --agent agent.json --s
 
 The command tries every task in every arm, shows the complete comparison and
 asks whether to lock it. **It sends nothing and starts no agent.** `bench run`
-will ask again before it does. This version cannot run a plan yet.
+[will ask again](#run-the-comparison) before it does.
 
 | Option | Meaning |
 | --- | --- |
@@ -465,6 +466,106 @@ JSON output follows the
 `faults` names the file and one word for each kind of fault. Names of tasks,
 files and parts appear only in your own terminal.
 
+## Run the comparison
+
+```sh
+bench run --plan plan_0123456789abcdef0123456789abcdef
+bench resume --run run_0123456789abcdef0123456789abcdef
+```
+
+**This version has no connection to a provider yet.** Both commands therefore
+end with `unsupported`. They read nothing, ask nothing and send nothing. The
+rest of this section describes what they do once there is a connection.
+
+`run` starts a locked plan. There is one run per plan, with the same 32 digits.
+A second `run` launches nothing and says how far the first one is. `resume`
+goes on with an open run. `--config`, `--out`, `--max-workers`,
+`--max-spend-usd-micros` and `--close` are refused for now.
+
+1. The command compares the agent, its settings and every tool of the project
+   with the plan. It then asks **once** and shows everything together: provider,
+   account and address, the provider's own name for the model, the effort, the
+   most calls and time, what is sent, what can cost extra, and the names of
+   this computer that [an agent can see](trials.md#what-a-worker-learns-about-the-computer)
+   and pass on: disks and folders, labels of disks, the kernel and the NIS
+   domain.
+2. After a yes it reads all of this again. If anything differs, nothing starts.
+   The yes is kept for this plan and this text. A new name of a disk or another
+   part asks again, and without a terminal the command then stops. These names
+   are compared before each launch as well.
+3. The connection asks for what it needs, such as a key. ModernFlowBench does
+   not store or print a key.
+4. The verifier has to agree with the examples of the suite again. This happens
+   at the start of each command and after an hour or more of waiting. The screen
+   says how long it took.
+5. The agents get their tasks one after another, in the order of the plan. Each
+   finished run is graded before the next one starts, so that a changed tool or
+   a full disk shows early. Before each grade the tools are compared with those
+   of `bench prepare`. If one is different, nothing is graded or launched, and
+   the command names it. A tool that changes in the middle of a grade costs that
+   place its verdict.
+6. After the last grade the run is closed. A closed run never changes.
+
+**Do not update the system or its tools during a run.** A run compares every arm
+with the same tools.
+
+While a run is open, both commands show counts and never a grade. Otherwise
+somebody could stop because of a result. Before each launch and each grade they
+wait until enough memory, processes and disk space are free.
+
+**Ctrl+C** ends the agent and stops the command. The place of that agent counts
+as used and gets no verdict, because only the edits of an agent that has
+finished are kept. `resume` first grades finished runs that have no grade yet
+and then goes on. It never repeats one.
+
+**Only one run at a time** uses a provider. The [record of all calls](broker.md)
+in `$XDG_STATE_HOME/modernflowbench/broker` keeps a lock for it. If this record
+is missing or damaged, no run goes on and no other one starts, because nobody
+could tell which calls were made for the same account. Restore it from a copy.
+Without one, a new record starts only after you have moved both `broker` and
+`runs` away. That gives up all open runs, and the new record does not know what
+was used before.
+
+If the allowance is used up, the command stops with what the provider said.
+`resume` goes on once the connection reports that calls are possible again. An
+attempt that a limit ended is repeated once if the plan allows it.
+
+A run has its own folder `runs/run_<32 hex digits>` in private state. Besides
+the journals it can hold `provider.log`, with short notes about unusual answers
+of the server. They contain no text of the provider, no key and no name of an
+account. The program never reads them.
+
+| Code | Reason | What happened |
+| --- | --- | --- |
+| 0 | `ok` | Every run has ended and is graded. |
+| 1 | `regression` | The same, but there is a new regression and the plan forbids them. |
+| 2 | `approval_required`, `config`, `busy`, `missing_dependency`, `invalid_artifact`, `unsupported`, `usage` | This command started nothing. The message names the next step. |
+| 3 | `provider` | The provider does not go on for now, or the sign-in does not fit. The run is open. |
+| 3 | `cancelled` | Ctrl+C. The run is open. |
+| 3 | `incomplete`, `busy`, `approval_required`, `missing_dependency` | The run is open, or it is closed and not every place has a usable grade. |
+| 4 | `internal` | The run, the plan or the record of calls is damaged or cannot be written. |
+
+A command that may have sent something never ends with 2. JSON output follows
+the [result schema 2.0](../crates/bench-cli/src/commands/run-result.schema.json)
+([example](../crates/bench-cli/src/commands/run-result.example.json)).
+`progress` counts the places of the plan, those whose task an agent got, and
+those of them with a grade. `next` is `resume` for an open run that can go on
+and `inspect_report` for a closed one. Progress goes to the error output.
+
+### Reproduce a run
+
+```sh
+.venv/bin/python scripts/check-prepare-command.py --lab
+```
+
+On a dedicated Linux host with the [requirements of a trial](trials.md#requirements),
+this goes from a synthetic Rust library through all commands to a locked plan
+and then runs it. A test calls the same code as `bench run`, with the real
+sandbox, OpenCode 2.6.7 and the real verifier. Only the provider is a script.
+The test stops the third agent, resumes and expects the other places to be used
+and graded exactly once. Set `BENCH_TEST_OPENCODE` if the program is not
+`/usr/bin/opencode`. No model is called.
+
 ## Permissions
 
 Nothing in this document gives permission to run something, apart from a
@@ -503,7 +604,7 @@ discovery record and never changes.
 | `record.format` | Exactly `grant-1`. |
 | `record.id` | `grant_` and 32 lowercase hexadecimal digits. Matches the file name. |
 | `record.operation` | `build` (this source with these tools), `check` (example edits and tests), `run` (a plan's worker and the checks of its edits) or `verify` (grade saved edits with another verifier). |
-| `record.subject` | Lowercase SHA-256 of the exact record that the user approved. For `build` it is the [prepared record](prepare.md), for `check` the [subject](#validation-record) of a validation. |
+| `record.subject` | Lowercase SHA-256 of the exact record that the user approved. For `build` it is the [prepared record](prepare.md), for `check` the [subject](#validation-record) of a validation. For `run` it is the array `["run-1", <digest of the plan>, <text of the screen>]`. |
 | `record.user` | Numeric Linux user ID of the person who answered. |
 | `record.granted_ms` | Time of the answer in Unix milliseconds. For display only, a grant does not expire. |
 | `digest` | SHA-256 of `record` as above. |

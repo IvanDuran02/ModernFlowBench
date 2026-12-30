@@ -44,7 +44,7 @@ const DRIVER: &str = "/tools/lib/driver.so";
 
 /// Look for NAMES in everything but the programs of this computer.
 const SEARCH: &str = r#"
-import ctypes, errno, os, re, socket, struct
+import ctypes, errno, fcntl, os, re, socket, struct
 found = []
 # A computer can be called `Arch`, and `Architecture` does not name it.
 WORDS = [re.compile(rb"(?<![A-Za-z0-9])%b(?![A-Za-z0-9])" % re.escape(n.encode())) for n in NAMES]
@@ -81,13 +81,27 @@ def visible(path):
 known = {folder: [name for name in os.listdir(folder) if not name.isdigit() and visible(folder + name)]
          for folder in ("/proc/", "/proc/sys/", "/proc/sys/fs/", "/proc/sys/kernel/")}
 users = [open(f"/proc/{process}/uid_map").read().split() for process in ("1", "self")]
+# Nothing can hide these from a program that asks the kernel.
+def label(path):
+    text = bytearray(256)
+    try:
+        with open(path, "rb") as file:
+            fcntl.ioctl(file, 0x81009431, text)
+    except OSError:
+        return ""
+    return text.split(b"\0")[0].decode("utf-8", "backslashreplace")
+domain = ctypes.create_string_buffer(65)
+ctypes.CDLL(None).getdomainname(domain, 65)
+system = {"kernel": os.uname().release, "domain": domain.value.decode() or "(none)",
+          "labels": [label(path) for path in ("/usr/bin/python3", *TOOLS)]}
 # The log of the kernel, and the files that all programs on one processor run.
 libc = ctypes.CDLL(None, use_errno=True)
 def refused(call, *args):
     return call(*args) < 0 and errno.errorcode[ctypes.get_errno()]
 event = ctypes.create_string_buffer(struct.pack("IIQ24xQ", 1, 128, 9, 0b101100001), 128)
 calls = [refused(libc.klogctl, 10, None, 0), refused(libc.syscall, 298, event, -1, 0, -1, 0)]
-RESULT = {"found": found, "mounts": mounts, "users": users, "proc": known, "calls": calls}
+RESULT = {"found": found, "mounts": mounts, "users": users, "proc": known, "calls": calls,
+          "system": system}
 "#;
 
 /// A file on this computer, or nothing.
@@ -149,7 +163,8 @@ fn no_worker_finds_out_who_uses_this_computer() {
     request.expected.model_id = Some("gpt-5".to_owned().try_into().unwrap());
     let plan = lock_prepared(Fixture::load(), pins(supply()), vec![CARGO.into()], request);
 
-    let disks = disks().unwrap();
+    let shown = visible().unwrap();
+    let disks = &shown.disks;
     // Unlike `sda1`, a name in this list is not on every computer.
     let numbers = fs::read_to_string("/proc/partitions").unwrap();
     let own = |name: &&String| !numbers.contains(&***name) && *name != "root";
@@ -160,7 +175,8 @@ fn no_worker_finds_out_who_uses_this_computer() {
     let secret = names.len();
     names.push(LOGIN.into());
     names.extend(private());
-    let search = format!("NAMES = {}\n{SEARCH}", json!(names));
+    let tools = json!([CARGO, RUSTDOC, DRIVER]);
+    let search = format!("NAMES = {}\nTOOLS = {tools}\n{SEARCH}", json!(names));
 
     let program = home.join("agent");
     let printed = "import json\nprint(json.dumps(RESULT))";
@@ -214,9 +230,19 @@ fn no_worker_finds_out_who_uses_this_computer() {
 
             // The user sees these names before anything leaves the computer.
             let mounts = answer["mounts"].as_str().unwrap();
-            for name in &disks {
+            for name in disks {
                 assert!(mounts.contains(&**name), "{name}: {mounts}");
             }
+            // Do not print these in a public log either.
+            let system = &answer["system"];
+            let domain = shown.domain.as_deref().unwrap_or("(none)");
+            assert!(system["kernel"] == *shown.kernel, "another kernel");
+            assert!(system["domain"] == *domain, "another NIS domain");
+            let labels = system["labels"].as_array().unwrap().iter();
+            let labels = labels.map(|label| label.as_str().unwrap());
+            let labels: BTreeSet<_> = labels.filter(|label| !label.is_empty()).collect();
+            let listed = |label: &&str| shown.labels.iter().any(|known| known == label);
+            assert!(labels.iter().all(listed), "a label that nobody sees");
             let memory = ["tmpfs", "devtmpfs", "proc", "devpts", "mqueue", "overlay"];
             for line in mounts.lines() {
                 let disk = line.split_once(" - ").unwrap().1;

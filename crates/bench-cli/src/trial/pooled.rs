@@ -68,7 +68,8 @@ fn interrupted(error: admission::Error) -> (End, String) {
     (End::Interrupted, format!("admission {error:?}"))
 }
 
-fn demand(limits: &Limits) -> Result<Resources> {
+/// What one trial needs of this computer.
+pub(crate) fn demand(limits: &Limits) -> Result<Resources> {
     Ok(Resources {
         cpu_millis: limits.cpu_percent.checked_mul(10).ok_or(Error::Space)?,
         ram_bytes: limits.memory_bytes,

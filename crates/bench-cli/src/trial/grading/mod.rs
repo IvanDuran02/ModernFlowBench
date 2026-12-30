@@ -7,10 +7,12 @@ mod cells;
 
 use super::{Computer, Error, Receipt, Result, journal};
 use crate::broker::storage::{self, DirectoryLock};
-use modernflowbench_core::suite::{Driver, End, Grade, Grader, Locked, Refusal, Run, Stamp, Trial};
+use modernflowbench_core::suite::{
+    Controls, Driver, End, Grade, Grader, Locked, Refusal, Run, Stamp, Trial,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::ErrorKind,
     os::unix::fs::OpenOptionsExt,
@@ -54,6 +56,15 @@ pub(super) fn require_open(dir: &Path, run: &Run) -> Result<()> {
 }
 
 /// The private grade journal of a single run.
+/// How far a run has come. It has counts only, never a verdict.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// Places whose task a worker got.
+    pub launched: usize,
+    /// Those of them with a grade for each attempt.
+    pub graded: usize,
+}
+
 pub struct Grades<'p> {
     dir: PathBuf,
     lock: DirectoryLock,
@@ -214,6 +225,37 @@ impl<'p> Grades<'p> {
         Ok((trial, grade))
     }
 
+    /// Every launched attempt with its place and whether it has a grade.
+    fn launched(&self) -> Result<Vec<(Receipt, usize, bool)>> {
+        let db = self.database()?;
+        let mut rows = Vec::new();
+        for receipt in self.receipts()? {
+            let trial = self.trial(&receipt)?;
+            if trial.report().end != End::NotStarted {
+                let graded = selected(&db, trial.attempt(), None)?.is_some();
+                rows.push((receipt, trial.report().cell, graded));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The first finished attempt that nobody has graded.
+    pub fn pending(&self) -> Result<Option<Receipt>> {
+        let rows = self.launched()?.into_iter();
+        Ok(rows.filter(|row| !row.2).map(|row| row.0).next())
+    }
+
+    pub fn progress(&self) -> Result<Progress> {
+        let mut places = BTreeMap::new();
+        for (_, place, graded) in self.launched()? {
+            *places.entry(place).or_insert(true) &= graded;
+        }
+        Ok(Progress {
+            launched: places.len(),
+            graded: places.values().filter(|graded| **graded).count(),
+        })
+    }
+
     // A valid grade alone cannot justify selecting it after a conclusive
     // result. Check the entire indexed retry chain, newest first.
     fn history(&self, digest: &str) -> Result<(Trial, Grade, BTreeSet<String>)> {
@@ -284,6 +326,20 @@ impl<'p> Grades<'p> {
     /// Recheck once for a batch of trials. Only this handle may append.
     pub fn check<'a>(&'a self, stamp: Stamp, driver: &'a mut dyn Driver) -> Result<Checked<'a>> {
         let grader = Grader::check(self.plan, &self.run, stamp, driver)?;
+        Ok(Checked {
+            store: self,
+            grader,
+        })
+    }
+
+    /// Continue with the recheck of an earlier handle of this run. The driver
+    /// has to be the same, and its tools must not have changed.
+    pub fn again<'a>(
+        &'a self,
+        controls: Controls,
+        driver: &'a mut dyn Driver,
+    ) -> Result<Checked<'a>> {
+        let grader = Grader::resume(self.plan, &self.run, controls, driver)?;
         Ok(Checked {
             store: self,
             grader,
@@ -384,6 +440,12 @@ pub struct Checked<'a> {
 }
 
 impl Checked<'_> {
+    /// Keep the recheck, so that the handle can make room for a launch.
+    #[must_use]
+    pub fn release(self) -> Controls {
+        self.grader.release()
+    }
+
     pub fn grade(&mut self, receipt: &Receipt) -> Result<Option<Grade>> {
         let trial = self.store.trial(receipt)?;
         if trial.report().end == End::NotStarted {

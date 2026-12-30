@@ -1,0 +1,247 @@
+//! `bench run` and `bench resume`: read the ID, ask once, show the progress
+//! and say how far the run is.
+use super::Problem;
+use modernflowbench::{
+    broker::boot_ms,
+    output, permission, stages,
+    workflow::run::{
+        Event, Halt, Hands, How, Provider, Shown, Stop,
+        answer::{answer, detail, event, reason, refused},
+        run,
+    },
+};
+use modernflowbench_core::suite::Namespace;
+use serde_json::{Value, json};
+use signal_hook::{
+    consts::{SIGINT, SIGTERM},
+    flag,
+};
+use std::{
+    io::{self, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+pub struct Request {
+    how: How,
+    name: Namespace,
+    /// A person reads the error output and can answer.
+    attended: bool,
+}
+
+/// Valid in the command contract, but nothing here can keep the promise yet.
+const LATER: [&str; 5] = [
+    "--config",
+    "--out",
+    "--close",
+    "--max-workers",
+    "--max-spend-usd-micros",
+];
+
+pub fn parse(how: How, args: &[String], ci: bool, json: bool) -> Result<Request, &'static str> {
+    if args.iter().any(|arg| LATER.contains(&arg.as_str())) {
+        return Err("unsupported");
+    }
+    let (option, kind) = match how {
+        How::First => ("--plan", "plan_"),
+        How::Again => ("--run", "run_"),
+    };
+    let [flag, id] = args else {
+        return Err("usage");
+    };
+    let name = id.strip_prefix(kind).filter(|_| flag == option);
+    Ok(Request {
+        how,
+        name: Namespace::try_from(name.ok_or("usage")?.to_owned()).map_err(|_| "usage")?,
+        attended: !ci && !json && permission::attended(),
+    })
+}
+
+/// How to reach the provider of a plan. No version has a connection yet, so
+/// nothing is read, asked or started without one.
+fn connection() -> Option<Box<dyn Provider>> {
+    None
+}
+
+pub fn execute(request: &Request, result: &mut Value) -> (Option<String>, Problem) {
+    let Some(mut provider) = connection() else {
+        return (
+            None,
+            (
+                2,
+                "unsupported",
+                "This version has no connection to a provider yet, so it cannot run a plan. Nothing was read, asked or sent.",
+            ),
+        );
+    };
+    let [cancel, asking] = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+    // Ctrl+C ends an open question and the command with it. After that it ends
+    // the agent, keeps what is on record, and the command stops by itself.
+    let watched = [SIGINT, SIGTERM].into_iter().all(|signal| {
+        flag::register_conditional_shutdown(signal, 130, asking.clone()).is_ok()
+            && flag::register(signal, cancel.clone()).is_ok()
+    });
+    if !watched {
+        return say(request, Err(stages::Error::Storage.into()), result);
+    }
+    let mut ask = |screen: &str| {
+        asking.store(true, Ordering::SeqCst);
+        let question = "Start these runs and send this to the provider?";
+        let yes = permission::terminal(screen, question);
+        asking.store(false, Ordering::SeqCst);
+        yes
+    };
+    let mut tell = |step: Event| {
+        // Nobody has to read it. A closed error output does not end a run.
+        let _ = writeln!(io::stderr(), "{}", event(&step, boot_ms()));
+    };
+    let ran = output::state_root()
+        .map_err(|_| stages::Error::Storage.into())
+        .and_then(|state| {
+            let hands = Hands {
+                ask: request.attended.then_some(&mut ask),
+                provider: &mut *provider,
+                cancel: &cancel,
+                tell: &mut tell,
+            };
+            run(&state, &request.name, request.how, hands)
+        });
+    say(request, ran, result)
+}
+
+/// The IDs are known in any case, so that a script can go on.
+fn say(
+    request: &Request,
+    ran: Result<Shown, Stop>,
+    result: &mut Value,
+) -> (Option<String>, Problem) {
+    let shown = match ran {
+        Ok(shown) => shown,
+        Err(stop) => {
+            let problem = refused(&stop);
+            if let Some(text) = reason(&stop) {
+                let _ = writeln!(io::stderr(), "{text}");
+            }
+            result["next"] = match problem.1 {
+                "approval_required" => json!(["authorize"]),
+                "missing_dependency" => json!(["review_dependencies"]),
+                "config" => json!(["check_config"]),
+                _ => json!([]),
+            };
+            if request.how == How::Again && !matches!(stop, Stop::Unknown) {
+                result["refs"] = json!({"run_id":format!("run_{}", &*request.name)});
+            }
+            return (None, problem);
+        }
+    };
+    let problem = answer(&shown);
+    let Shown {
+        run_id,
+        places,
+        progress,
+        code,
+        halt,
+    } = &shown;
+    result["refs"] = json!({"plan_id":format!("plan_{}", &*request.name),"run_id":run_id});
+    result["progress"] =
+        json!({"places":places,"launched":progress.launched,"graded":progress.graded});
+    let next = match (code, halt) {
+        (Some(_), _) => Some(("inspect_report", "report")),
+        // Going on needs another plan or other files.
+        (_, Some(Halt::Withdrawn | Halt::Storage)) => None,
+        _ => Some(("resume", "resume")),
+    };
+    result["next"] = next.iter().map(|(word, _)| *word).collect();
+    let mut lines = vec![problem.2.to_owned()];
+    if let Some(text) = halt.as_ref().and_then(detail) {
+        let _ = writeln!(io::stderr(), "{text}");
+        lines.insert(0, text);
+    }
+    lines.push(String::new());
+    lines.push(format!("Run         {run_id}   Local only"));
+    lines.push(format!(
+        "Places      {places}, {} used, {} graded",
+        progress.launched, progress.graded
+    ));
+    if let Some((_, command)) = next {
+        lines.push(format!("Next        bench {command} --run {run_id}"));
+    }
+    (Some(lines.join("\n")), problem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use modernflowbench::trial::grading::Progress;
+
+    fn request(how: How) -> Request {
+        let kind = if how == How::First { "plan" } else { "run" };
+        let id = format!("{kind}_{}", "a".repeat(32));
+        parse(how, &[format!("--{kind}"), id], true, false).unwrap()
+    }
+
+    #[test]
+    fn a_result_always_leads_to_the_next_command() {
+        let shown = |code, halt| Shown {
+            run_id: format!("run_{}", "a".repeat(32)),
+            places: 6,
+            progress: Progress {
+                launched: 3,
+                graded: 2,
+            },
+            code,
+            halt,
+        };
+        let limit = Halt::Provider("The weekly limit\nis used up.".into());
+        for (ran, code, next, line) in [
+            (shown(Some(0), None), 0, json!(["inspect_report"]), "Every"),
+            (shown(Some(1), None), 1, json!(["inspect_report"]), "Every"),
+            (shown(Some(3), None), 3, json!(["inspect_report"]), "Every"),
+            (
+                shown(None, Some(limit)),
+                3,
+                json!(["resume"]),
+                "The weekly limit is used up.",
+            ),
+            (shown(None, Some(Halt::Withdrawn)), 3, json!([]), "Somebody"),
+            (shown(None, Some(Halt::Storage)), 4, json!([]), "The files"),
+        ] {
+            let mut result = json!({});
+            let (text, problem) = say(&request(How::First), Ok(ran), &mut result);
+            let text = text.unwrap();
+            assert_eq!((problem.0, &result["next"]), (code, &next));
+            assert_eq!(result["refs"]["run_id"], format!("run_{}", "a".repeat(32)));
+            assert_eq!(
+                result["progress"],
+                json!({"places":6,"launched":3,"graded":2})
+            );
+            assert!(text.starts_with(line), "{text}");
+            let command = match next[0].as_str() {
+                Some("resume") => "bench resume --run run_a",
+                Some(_) => "bench report --run run_a",
+                None => "graded",
+            };
+            assert!(text.lines().last().unwrap().contains(command), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_only_a_run_that_exists() {
+        for (how, stop, refs) in [
+            (How::First, Stop::Declined, Value::Null),
+            (How::Again, Stop::Unknown, Value::Null),
+            (
+                How::Again,
+                Stop::Unattended,
+                json!({"run_id":format!("run_{}", "a".repeat(32))}),
+            ),
+        ] {
+            let mut result = json!({});
+            let (text, problem) = say(&request(how), Err(stop), &mut result);
+            assert_eq!((text, problem.0), (None, 2));
+            assert_eq!(result["refs"], refs);
+        }
+    }
+}

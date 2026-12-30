@@ -759,6 +759,65 @@ fn queued_messages(stop: Stop) {
     }
 }
 
+/// The conversation is over once a reply cannot be delivered. A worker that
+/// goes on writing cannot hold up the stop or a cancellation.
+#[test]
+fn a_slow_writer_cannot_delay_the_stop_after_shutting_its_connection() {
+    for (declared, cancelled) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut request = match declared {
+            true => fixture::subscription_request(),
+            false => fixture::request(),
+        };
+        request.config.timeout_seconds = 10;
+        let plan = lock_plan(request);
+        let (ready, shut) = mpsc::channel();
+        let fake = Fake::new(move |worker, _| {
+            worker.send("infer", &json!({"id":1,"input":"question"}));
+            worker.stream.shutdown(std::net::Shutdown::Read).unwrap();
+            ready.send(()).unwrap();
+            // More often than a read of the runner gives up.
+            for _ in 0..300 {
+                if worker.stream.write(b" ").is_err() {
+                    break;
+                }
+                sleep(Duration::from_millis(20));
+            }
+        });
+        fake.0.lasting.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(never());
+        if cancelled {
+            let cancel = cancel.clone();
+            ON_LINGER.set(Some(Box::new(move || {
+                cancel.store(true, Ordering::Relaxed)
+            })));
+        }
+        let wait = move || shut.recv_timeout(Duration::from_secs(5)).unwrap();
+        let trial = if declared {
+            let (mut runner, _dir, broker, _) = start(&fake, &plan);
+            broker::tests::concurrent::before_reply(&broker, wait);
+            let turn = runner.turn().unwrap().unwrap();
+            let script = &mut |_: &str| limited();
+            runner.run_subscription(turn, &broker, principal(), script, &cancel, |_| {})
+        } else {
+            let account = Account::new(1, 1);
+            let mut runner = fake.create_for(&plan, &account).unwrap();
+            broker::tests::concurrent::before_reply(&account.broker, wait);
+            let turn = runner.turn().unwrap().unwrap();
+            let mut script = |_: &str| (demand(), "text".to_owned());
+            let inference = account.inference(&turn, &mut script).unwrap();
+            runner.run(turn, Some(inference), &cancel)
+        };
+        let trial = trial.unwrap();
+        let end = [End::Protocol, End::Cancelled][usize::from(cancelled)];
+        assert_eq!(trial.report().end, end, "{declared} {cancelled}");
+        let ms = trial.report().duration_ms.unwrap();
+        assert!(ms < 3_000, "{declared} {cancelled}: {ms} ms");
+        if declared {
+            assert_eq!(trial.provider().unwrap().provider_limit, None);
+        }
+    }
+}
+
 #[test]
 fn queued_lines_keep_the_frame_bound_and_request_order() {
     let plan = fixture::subscription_plan();

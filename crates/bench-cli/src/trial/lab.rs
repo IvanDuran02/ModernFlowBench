@@ -1745,11 +1745,14 @@ fn a_subscription_keeps_a_message_queued_during_inference() {
     let shut = |how| format!("socket.socket(fileno=1).shutdown(socket.{how})");
     let (both, write, read) = (shut("SHUT_RDWR"), shut("SHUT_WR"), shut("SHUT_RD"));
     let answered = format!("send(answer='done'); {both}");
+    let writing = format!("{read}\nwhile True: os.write(1, b' '); time.sleep(0.02)");
     for (message, reply, end) in [
         (&*both, limited(), End::Protocol),
         (&write, limited(), End::Protocol),
         (&read, limited(), End::Protocol),
         (&both, accepted(1), End::Protocol),
+        (&writing, limited(), End::Protocol),
+        (&writing, accepted(1), End::Protocol),
         (&answered, limited(), End::Collected),
         (&answered, accepted(1), End::Collected),
         ("send(answer='done')", limited(), End::Collected),
@@ -1775,6 +1778,8 @@ fn a_subscription_keeps_a_message_queued_during_inference() {
         let mut reply = Some(reply);
         let trial = next(&mut runner, &broker, |_| reply.take().unwrap()).unwrap();
         assert_eq!(trial.report().end, end, "{message}");
+        // It waits at most five seconds to see whether the worker ends.
+        assert!(trial.report().duration_ms.unwrap() < 9_000, "{message}");
         if end == End::Collected {
             assert_eq!(trial.report().answer.as_deref(), Some("done"));
             // Nobody waits to see whether the worker ends as well.

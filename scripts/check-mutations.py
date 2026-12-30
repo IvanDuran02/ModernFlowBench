@@ -1119,6 +1119,8 @@ CASES = [
      "queued_messages_decide_the_result_before_a_provider_repeat"),
     ("cli", "trial/mod.rs", "received.extend(sandbox::unread(room.stream()).0);", "",
      "queued_messages_decide_the_result_before_a_provider_repeat"),
+    ("cli", "trial/mod.rs", "closed && room.stream().set_nonblocking(true).is_ok()", "closed",
+     "a_slow_writer_cannot_delay_the_stop_after_shutting_its_connection"),
     ("cli", "trial/sandbox.rs", "poll(&mut ended, Some(&now)).is_ok_and(|n| n > 0)", "false",
      "queued_messages_decide_the_result_before_a_provider_repeat"),
     ("cli", "trial/sandbox.rs", "stream.write(&[]).is_err_and(|error| !super::again(&error))", "false",

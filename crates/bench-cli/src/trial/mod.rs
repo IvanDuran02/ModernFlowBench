@@ -644,7 +644,9 @@ impl<'p> Runner<'p> {
         // A provider limit only ends an attempt that could still have gone on.
         let closed = matches!(ended, Err((End::Exited, _)))
             || (timing.limit.is_some() && sandbox::shut(room.stream()));
-        if closed {
+        // It may still write, so take only what is queued and never wait for
+        // more. What comes later is read after the stop.
+        if closed && room.stream().set_nonblocking(true).is_ok() {
             received.extend(sandbox::unread(room.stream()).0);
         }
         let settled = |bytes: &[u8]| {

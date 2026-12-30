@@ -31,6 +31,7 @@ thread_local! {
     static STOPPED: std::cell::Cell<Option<OnStop>> = const { std::cell::Cell::new(None) };
     /// How often the runner waited for a sandbox to end on its own.
     static LINGERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static ON_LINGER: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static LAUNCHED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
@@ -237,6 +238,9 @@ impl Room for FakeRoom {
     }
     fn ended(&self, _: &Watch) -> bool {
         LINGERED.set(LINGERED.get() + 1);
+        if let Some(action) = ON_LINGER.take() {
+            action();
+        }
         !self.fake.0.lasting.load(Ordering::Relaxed)
     }
     fn stop(mut self: Box<Self>, watch: Option<&Watch>) -> Result<Stopped> {

@@ -436,7 +436,7 @@ This file has no place for a key and allows no request. This version supports
 | `format`, `harness` | Exactly `agent-preset-1` and `opencode`. |
 | `program` | Absolute path of the installed program. The plan fixes its content. |
 | `model` | The provider's own name for the model. Starts with a letter, at most 64 letters, digits, `.`, `_`, `-`, `/` or `:`. |
-| `effort` | A setting of the model such as `high`. |
+| `effort` | A setting of the model such as `high`, or `null` if it has none. Then nothing is sent and the provider decides. |
 | `output_tokens` | The most tokens of one answer. Use what the provider allows for this model. |
 | `subscription.provider`, `subscription.account` | Your names for the provider and the account, 1 to 64 characters. **Use exactly the same names in every file for one account.** They decide which plans share its usage window. With another spelling, one plan does not notice that another has used up the allowance. |
 | `subscription.destination` | Address of the requests, with `https://` and without a user name, password, `?` or `#`. |

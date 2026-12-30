@@ -156,7 +156,24 @@ fn a_model_keeps_its_spelling_and_gets_a_short_name() {
         assert_eq!(agent.identity().model_id.as_deref(), Some(name));
         assert_eq!(json!(agent)["model"], model);
     }
-    assert_eq!(label("5.1"), None);
+}
+
+/// Both names look the same in a plan, so its settings have to differ.
+#[test]
+fn the_program_gets_the_exact_name_and_limit() {
+    let settings = |change: fn(&mut Preset)| {
+        let mut agent = preset();
+        agent.program = "/usr/bin/true".into();
+        change(&mut agent);
+        let program = agent.open(Installed::inspect).unwrap();
+        (agent.identity(), program.settings_digest().clone())
+    };
+    let (label, exact) = settings(|_| ());
+    let (same, other) = settings(|agent| agent.model = "example-model-1.5".into());
+    assert_eq!(label, same);
+    assert_ne!(exact, other);
+    assert_ne!(exact, settings(|agent| agent.output_tokens = 1000).1);
+    assert_ne!(exact, settings(|agent| agent.effort = None).1);
 }
 
 #[test]

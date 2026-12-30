@@ -33,7 +33,7 @@ struct Desk {
 }
 
 fn install(agent: &Preset) -> trial::Result<Installed> {
-    Installed::inspect(Path::new(&agent.program), &agent.identity(), None)
+    agent.open(Installed::inspect)
 }
 
 impl Desk {
@@ -200,6 +200,31 @@ fn the_plan_keeps_the_chosen_runs_and_their_exact_time() {
     let config = &plan.draft().review()["policy"]["config"];
     assert_eq!(config["repetitions"], 3);
     assert_eq!(config["timeout_seconds"], 91);
+}
+
+/// Not every model has such a setting, and nobody may invent one.
+#[test]
+fn a_missing_effort_is_visible_and_stays_missing() {
+    let Some(desk) = Desk::new() else { return };
+    let mut agent = desk.agent();
+    agent["effort"] = Value::Null;
+    desk.write(&agent, &setup());
+    let mut seen = String::new();
+    let id = desk.lock(&mut |screen| {
+        seen = screen.to_owned();
+        true
+    });
+    for part in [
+        "\n           the effort of the model\n",
+        "\nModel      example/Model-1.5, effort not set, the provider decides, up to 32000",
+    ] {
+        assert!(seen.contains(part), "{part}\n{seen}");
+    }
+    let (plan, launch) = stages::launch(desk.lab.state(), &id.unwrap()).unwrap();
+    assert_eq!(
+        (&plan.expected().effort, &launch.agent.effort),
+        (&None, &None)
+    );
 }
 
 /// The person agreed to what the screen showed, and to nothing newer.

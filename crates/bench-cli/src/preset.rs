@@ -1,7 +1,10 @@
 //! `agent-preset-1`. Which program and model work in each trial, and through
 //! which subscription. A person writes this file. It has no place for a key,
 //! and nothing in it allows a request.
-use crate::trial::{self, harness::Installed};
+use crate::trial::{
+    self,
+    harness::{Installed, model_id},
+};
 use modernflowbench_core::{
     inventory::digest,
     suite::{
@@ -16,6 +19,8 @@ use std::path::Path;
 const FORMAT: &str = "agent-preset-1";
 /// 64 GiB, so that no size overflows.
 const MOST_MIB: u64 = 64 << 10;
+
+type Program = fn(&Path, &Identity, &str, Option<u32>) -> trial::Result<Installed>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,18 +77,6 @@ pub struct Preset {
 pub struct Fault {
     pub reason: &'static str,
     pub detail: String,
-}
-
-/// Our short name for a model. The plan has no room for a dot or a capital.
-/// OpenCode sends no request for a name with any other character.
-fn label(model: &str) -> Option<Id> {
-    let plain = |c: char| match c.to_ascii_lowercase() {
-        c @ ('a'..='z' | '0'..='9' | '_' | '-') => Some(c),
-        '.' | '/' | ':' => Some('-'),
-        _ => None,
-    };
-    let name: Option<String> = model.chars().map(plain).collect();
-    name?.try_into().ok()
 }
 
 /// A name for people, in one line.
@@ -152,7 +145,7 @@ impl Preset {
         [
             ("format", self.format == FORMAT),
             ("program", program),
-            ("model", label(&self.model).is_some()),
+            ("model", model_id(&self.model).is_ok()),
             ("output_tokens", self.output_tokens > 0),
             ("provider", named(&account.provider)),
             ("account", named(&account.account)),
@@ -171,15 +164,25 @@ impl Preset {
 
     /// The installed program, checked by content.
     pub fn install(&self) -> trial::Result<Installed> {
+        self.open(Installed::opencode)
+    }
+
+    /// The program gets the provider's own name of the model.
+    pub(crate) fn open(&self, program: Program) -> trial::Result<Installed> {
         let path = Path::new(&self.program);
-        Installed::opencode(path, &self.identity(), Some(self.output_tokens))
+        program(
+            path,
+            &self.identity(),
+            &self.model,
+            Some(self.output_tokens),
+        )
     }
 
     /// What nobody knows stays unknown. The program is pinned by its content.
     #[must_use]
     pub fn identity(&self) -> Identity {
         Identity {
-            model_id: label(&self.model),
+            model_id: model_id(&self.model).ok(),
             model_release: None,
             harness_id: Id::try_from("opencode".to_owned()).ok(),
             harness_version: None,

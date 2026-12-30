@@ -103,7 +103,7 @@ CASES = [
      "everything_outside_usr_comes_from_a_neutral_copy"),
     ("cli", "prepare/tools/copies.rs", "_lock => self.make(&disk, &root, &folder, &missing, sources)?,", "lock => {\n                    drop(lock);\n                    self.make(&disk, &root, &folder, &missing, sources)?;\n                }",
      "a_set_under_repair_does_not_make_room_for_itself"),
-    ("cli", "prepare/tools/copies.rs", "if owner == rustix::process::geteuid().as_raw() {", "if owner != u32::MAX {",
+    ("cli", "prepare/tools/copies.rs", "if (self.owner)(&folder) == rustix::process::geteuid().as_raw() {", "if true {",
      "a_folder_of_somebody_else_is_left_alone"),
     ("cli", "prepare/tools/copies.rs", "storage::protected(&root).map_err(|_| PRIVATE)?;", "",
      "the_folder_for_copies_has_to_be_private"),

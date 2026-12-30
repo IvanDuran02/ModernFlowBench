@@ -33,6 +33,8 @@ pub(crate) struct Copies {
     /// What stays free on that disk, as during a build.
     pub reserve: u64,
     pub disk: fn(&File) -> rustix::io::Result<StatVfs>,
+    /// The user that a folder belongs to.
+    pub owner: fn(&Metadata) -> u32,
     pub wait: Duration,
 }
 
@@ -48,6 +50,7 @@ impl Default for Copies {
             limit: 2 << 30,
             reserve: 2 << 30,
             disk: |folder| fstatvfs(folder),
+            owner: Metadata::uid,
             wait: Duration::from_secs(60),
         }
     }
@@ -186,8 +189,8 @@ impl Copies {
             if made.is_err_and(|error| error.kind() != io::ErrorKind::AlreadyExists) {
                 return Err(Error::Storage);
             }
-            let owner = fs::symlink_metadata(&root).map_err(storage)?.uid();
-            if owner == rustix::process::geteuid().as_raw() {
+            let folder = fs::symlink_metadata(&root).map_err(storage)?;
+            if (self.owner)(&folder) == rustix::process::geteuid().as_raw() {
                 storage::protected(&root).map_err(|_| PRIVATE)?;
                 return Ok(root);
             }

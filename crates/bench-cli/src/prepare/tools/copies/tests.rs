@@ -429,6 +429,12 @@ fn the_folder_for_copies_has_to_be_private() {
         assert_eq!(lab.sets(), 0);
         fs::remove_dir(lab.root()).unwrap();
     }
+    // Others could replace it, except in a folder like `/var/tmp`.
+    for (open, expected) in [(0o777, Some(PRIVATE)), (0o1777, None)] {
+        mode(&lab.scratch.0, open).unwrap();
+        assert_eq!(lab.copies.root().err(), expected, "{open:o}");
+    }
+    fs::remove_dir(lab.root()).unwrap();
     let elsewhere = lab.scratch.0.join("elsewhere");
     DirBuilder::new().mode(0o700).create(&elsewhere).unwrap();
     symlink(&elsewhere, lab.root()).unwrap();
@@ -444,18 +450,35 @@ fn the_folder_for_copies_has_to_be_private() {
     assert_eq!(refused(), Some(PRIVATE));
 }
 
-/// `/usr/share/dbus-1` stands in for a folder of another user.
 #[test]
 fn a_folder_of_somebody_else_is_left_alone() {
-    let lab = Lab::new();
-    assert!(Path::new("/usr/share/dbus-1").exists());
-    let foreign = Copies {
-        base: "/usr/share".into(),
-        name: "dbus",
-        ..lab.copies
-    };
-    // It is not refused, but this user may not create the next one.
-    assert_eq!(foreign.root(), Err(Error::Storage));
+    let mut lab = Lab::new();
+    // Whatever others may look into stands in for that of another user.
+    lab.copies.owner = |folder| folder.uid() ^ u32::from(folder.mode() & 0o077 != 0);
+    let (pins, found) = lab.tools(&[CARGO]);
+    let folder = |n| lab.scratch.0.join(format!("modernflowbench-{n}"));
+    fs::create_dir(folder(1)).unwrap();
+    mode(&folder(1), 0o755).unwrap();
+    // It can also be a link, wherever that leads.
+    symlink(lab.scratch.0.join("home"), folder(2)).unwrap();
+    for _ in 0..2 {
+        let copy = file(&lab.copies.supply(&pins, &found).unwrap(), CARGO);
+        assert!(copy.starts_with(folder(3)), "{copy:?}");
+        assert!(!folder(4).exists());
+        open_up(&copy);
+    }
+    assert_eq!(lab.listing(), BTreeMap::new());
+    assert_eq!(folder(1).metadata().unwrap().mode() & 0o777, 0o755);
+    assert_eq!(fs::read_dir(folder(2)).unwrap().count(), 1);
+
+    // Without a name that is left there is no folder.
+    mode(&folder(3), 0o755).unwrap();
+    for n in 4..=FOLDERS {
+        fs::create_dir(folder(n)).unwrap();
+        mode(&folder(n), 0o755).unwrap();
+    }
+    assert_eq!(lab.copies.supply(&pins, &found).err(), Some(PRIVATE));
+    assert!(!folder(FOLDERS + 1).exists());
 }
 
 #[test]

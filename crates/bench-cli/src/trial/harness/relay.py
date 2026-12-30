@@ -234,8 +234,10 @@ class Provider(HTTPServer):
         self.kept = bytearray()  # Bodies that are not passed on, or not yet.
 
     def busy(self):
-        # During an open call nobody reads another request.
-        return self.reading or (settled.is_set() and select.select([self], [], [], 0)[0])
+        # During an open call nobody reads another request. One that waits comes
+        # first: it may be taken now, and until then nobody is reading it.
+        waits = settled.is_set() and select.select([self], [], [], 0)[0]
+        return waits or self.reading
 
     def get_request(self):
         self.reading = True

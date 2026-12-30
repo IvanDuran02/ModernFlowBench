@@ -101,6 +101,8 @@ CASES = [
      "installed_relay_sends_no_request_after_the_end"),
     ("cli", "trial/harness/relay.py", "while server.busy() and", "while False and",
      "installed_relay_sends_no_request_after_the_end"),
+    ("cli", "trial/harness/relay.py", "        waits = settled.is_set() and select.select([self], [], [], 0)[0]\n        return waits or self.reading\n", "        return self.reading or settled.is_set() and select.select([self], [], [], 0)[0]\n",
+     "installed_relay_sends_no_request_after_the_end"),
     ("cli", "trial/harness/relay.py", "settled.is_set() and select", "select",
      "installed_relay_sends_no_request_after_the_end"),
     ("cli", "trial/harness/relay.py", "            kept.clear()\n", "",

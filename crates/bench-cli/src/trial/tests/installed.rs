@@ -536,6 +536,26 @@ fn installed_relay_sends_no_request_after_the_end() {
     assert_eq!(relay.message(), Some(left("done", &both)));
     relay.ends(0);
 
+    // Nor is one missed while the relay takes it from the queue.
+    let slow = [
+        "grace = 60",
+        "class Provider(Provider):",
+        "    def fileno(self):  # Asked whenever something looks at the queue.",
+        "        time.sleep(0.2)",
+        "        return super().fileno()",
+        "    def get_request(self):",
+        "        time.sleep(0.1)",
+        "        request = super().get_request()",
+        "        time.sleep(0.5)",
+        "        return request",
+    ];
+    let slow = format!("\n{}\n\nclass Text:", slow.join("\n"));
+    let program = queued(&["head + body"], done);
+    let mut relay = Relay::changed(&program, "\nclass Text:", &slow);
+    relay.unseen();
+    assert_eq!(relay.message(), Some(left("done", &whole)));
+    relay.ends(0);
+
     // A process that it left behind still has the connection.
     let leaves = format!("if os.fork() == 0:\n    time.sleep(20)\n    os._exit(0)\n{done}");
     let mut relay = Relay::patient(&queued(&["head + body"], &leaves));
@@ -628,6 +648,24 @@ fn installed_leftovers_never_cost_the_answer() {
         assert_eq!((&*text, left.len()), ("done", rest), "{first}, {then}");
         relay.ends(0);
     }
+    // Their requests never stop. A line has no room for more than a few of them.
+    let first = r#"idle = send(b"")
+data = head.replace(b"Length: ", b"Length: 50000\r\nOld: ") + b"x" * 50000"#;
+    let then = r#"[os.fork() for _ in range(2)]
+    while True:
+        try:
+            peer = send(data)
+            open("sent", "w").close()
+            peer.recv(1)
+        except ConnectionRefusedError:
+            os._exit(0)
+        except OSError:
+            pass
+wait("sent")"#;
+    let slow = "\ngrace = 60\nHTTPServer.verify_request = lambda *_: time.sleep(0.01) or True ";
+    let mut relay = Relay::changed(&outlived(first, then), "\ngrace = 1 ", slow);
+    assert!(matches!(relay.message(), Some(wire::Message::Answer(text, _)) if text == "done"));
+    relay.ends(0);
 }
 
 #[test]

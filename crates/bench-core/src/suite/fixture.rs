@@ -251,7 +251,9 @@ impl Prepared {
                 .into_iter()
                 .collect::<Vec<_>>(),
             recipe,
-            [("/tools/bin/cargo".to_owned(), tool)].into(),
+            ["cargo", "rustdoc"]
+                .map(|name| (format!("/tools/bin/{name}"), tool.clone()))
+                .into(),
             sha(&hash(b"preparation")),
         )
         .expect("record");

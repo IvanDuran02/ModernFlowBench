@@ -4,8 +4,21 @@ mod packages;
 mod suite;
 use super::*;
 use crate::broker::tests::Scratch;
-use modernflowbench_core::suite::File;
+use modernflowbench_core::suite::{File, prepared::Tool};
 use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
+
+/// These files stand in for the tools that a record lists.
+pub(crate) fn installation<'a>(
+    files: impl IntoIterator<Item = (&'a str, std::path::PathBuf)>,
+) -> Installation {
+    let files = files.into_iter();
+    Installation(files.map(|(place, file)| (place.into(), file)).collect())
+}
+
+/// What a record would list for these tools.
+pub(crate) fn pins(tools: Installation) -> std::collections::BTreeMap<String, Tool> {
+    tools.inspect().unwrap().pins
+}
 
 pub(crate) fn project() -> Tree {
     let files = [
@@ -345,6 +358,20 @@ fn approval_binds_manifest_and_driver_contents() {
     let mut changed = record.clone();
     changed.driver_digest = record.manifest_digest.clone();
     assert_ne!(record.digest(), changed.digest());
+}
+
+#[test]
+fn only_a_project_with_cargo_can_lack_its_commands() {
+    let dir = Scratch::new();
+    let path = dir.0.join("tool");
+    program(&path);
+    let recipe = rust::recipe("units", "/usr/bin/gcc");
+    let proposal = Proposal::new(b"inventory", project(), &[], recipe, fake(&path)).unwrap();
+    let mut record = proposal.review().clone();
+    assert_eq!(rust::unavailable(&record), ["cargo clippy", "cargo fmt"]);
+    // As in a Python project.
+    record.tools.remove("/tools/bin/cargo").unwrap();
+    assert!(rust::unavailable(&record).is_empty());
 }
 
 #[test]

@@ -123,9 +123,11 @@ and private state on a local disk.
 
 The screen shows the project folder and commit, how much was left out, build
 scripts and Cargo settings that also take part, the tools, the exact command
-and its folder, the service settings of an API and the limits. All open
-choices are listed at once with what was found. Without a terminal the result
-names only the reasons, because the details contain private paths.
+and its folder, the service settings of an API and the limits. It also says
+if the toolchain lacks `cargo clippy` or `cargo fmt`, because agents get no
+others later. All open choices are listed at once with what was found. Without
+a terminal the result names only the reasons, because the details contain
+private paths.
 
 A yes counts for the same source, entry, target, tools and limits. A repeat
 builds again, but asks nothing and also works without a terminal. A new

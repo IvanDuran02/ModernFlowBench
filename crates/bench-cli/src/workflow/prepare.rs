@@ -6,6 +6,7 @@ use crate::{
     prepare::{
         self, Installation, Limits, Prepared, Proposal,
         discovery::{Choices, Decision, Review, propose_with},
+        rust,
     },
     stages::{self, Environment},
     suite::{self, Store},
@@ -241,6 +242,11 @@ fn screen(root: &Path, review: &Review) -> String {
         record.tools.len(),
         bytes >> 20
     ));
+    let missing = rust::unavailable(record);
+    if !missing.is_empty() {
+        let missing = missing.join(", ");
+        lines.push(format!("           Not available to agents: {missing}"));
+    }
     let folder = shown(&format!("/work/{}", recipe.root));
     let argv: Vec<_> = recipe.argv.iter().map(|arg| shown(arg)).collect();
     lines.push(format!("Runs       {}", argv.join(" ")));

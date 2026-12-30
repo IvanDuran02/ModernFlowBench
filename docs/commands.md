@@ -11,12 +11,14 @@ bench report --run run_dddddddddddddddddddddddddddddddd
 bench --ci --format json report --run run_dddddddddddddddddddddddddddddddd --treatment bare
 ```
 
-Both commands read stored, scripted runs. A run of an installed agent through
-a subscription cannot be reported yet.
+Both commands read stored runs. For a run of an installed agent through a
+subscription the report also shows the model that every request asked for,
+the names in the answers, tokens, second attempts and the time spent waiting
+for the provider. See [its fields](report.md#fields-of-private-report-2).
 Run the [offline check](../scripts/check-report-command.py) after setup
-to exercise the examples in temporary storage. Demo IDs, older unregistered
-journals and subscription reports are unsupported. The original demo and
-preflight commands still use their version 1.0 results. No migration runs.
+to exercise the examples in temporary storage. Demo IDs and older unregistered
+journals are unsupported. The original demo and preflight commands still use
+their version 1.0 results. No migration runs.
 
 The text starts with correct changes and missing places. Open runs show
 which places are still available. Each successful export creates a fresh

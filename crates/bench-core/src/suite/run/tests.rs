@@ -1966,6 +1966,9 @@ mod subscriptions {
         );
         assert_eq!(cell["outcome"]["reason"], "abandoned");
         assert_eq!(cell["grade_id"], last.record()["grade_id"]);
+        let grades: Vec<_> = closed[0].grades().collect();
+        assert_eq!(grades, [&first, &last].map(|cell| cell.selected().unwrap()));
+        assert_eq!(closed[1].grades().count(), 0);
         assert_eq!(closed[0].selected(), last.selected());
         assert_eq!(closed[0].paused_ms(), Some(350));
         assert_eq!(cell["usage"]["duration_ms"]["value"], 5000);

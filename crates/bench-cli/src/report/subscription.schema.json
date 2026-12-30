@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Private paired report of a subscription run, revision 2",
+  "description": "Resolve urn:mfb:private-report:1 only against schema.json in this folder.",
+  "$ref": "#/$defs/report",
+  "$defs": {
+    "measure": {
+      "type":"object","additionalProperties":false,
+      "required":["value","reason"],
+      "properties":{"value":{},"reason":{}},
+      "oneOf":[{"properties":{"value":{"type":"null"},"reason":{"enum":["missing","unsupported","partial","redacted","disputed","not_applicable"]}}},{"properties":{"value":{"$ref":"urn:mfb:private-report:1#/$defs/uint"},"reason":{"type":"null"}}}]
+    },
+    "report": {
+      "type":"object","additionalProperties":false,
+      "required":["format","reducer","run_id","plan_digest","sealed","regrade","secondary","basis","evaluation_exit_code","arms","delta_ppm","lower_ppm","upper_ppm","paired_tasks","paired_rounds","reported_rounds","places","agent"],
+      "properties":{
+        "format": {"const":"private-report-2"},
+        "reducer": {"const":"paired-subscription-1"},
+        "run_id": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/run_id"},
+        "plan_digest": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/plan_digest"},
+        "sealed": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/sealed"},
+        "regrade": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/regrade"},
+        "secondary": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/secondary"},
+        "basis": {"const":"subscription"},
+        "evaluation_exit_code": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/evaluation_exit_code"},
+        "arms": {"type":"array","items":{"$ref":"#/$defs/arm"},"minItems":2,"maxItems":2},
+        "delta_ppm": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/delta_ppm"},
+        "lower_ppm": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/lower_ppm"},
+        "upper_ppm": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/upper_ppm"},
+        "paired_tasks": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/paired_tasks"},
+        "paired_rounds": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/paired_rounds"},
+        "reported_rounds": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/reported_rounds"},
+        "places": {"type":"array","items":{"$ref":"#/$defs/place"},"minItems":2,"maxItems":50000},
+        "agent": {"$ref":"#/$defs/agent"}
+      }
+    },
+    "agent": {
+      "type":"object","additionalProperties":false,
+      "required":["harness_id","harness_version","model","effort","provider","account"],
+      "properties":{
+        "harness_id": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
+        "harness_version": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
+        "model": {"type":"string","minLength":1,"maxLength":256},
+        "effort": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
+        "provider": {"type":"string","minLength":1,"maxLength":64},
+        "account": {"type":"string","minLength":1,"maxLength":64}
+      }
+    },
+    "arm": {
+      "type":"object","additionalProperties":false,
+      "required":["name","scheduled","passed","failed","invalid","unrun","not_run_yet","valid_rate_ppm","scheduled_rate_ppm","weighted_rate_ppm","total_usd_micros","observed_per_delivery_usd_micros","weighted_per_delivery_usd_micros","p50","p95","paired","final_checks","provider"],
+      "properties":{
+        "name": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/name"},
+        "scheduled": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/scheduled"},
+        "passed": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/passed"},
+        "failed": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/failed"},
+        "invalid": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/invalid"},
+        "unrun": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/unrun"},
+        "not_run_yet": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/not_run_yet"},
+        "valid_rate_ppm": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/valid_rate_ppm"},
+        "scheduled_rate_ppm": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/scheduled_rate_ppm"},
+        "weighted_rate_ppm": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/weighted_rate_ppm"},
+        "total_usd_micros": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/total_usd_micros"},
+        "observed_per_delivery_usd_micros": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/observed_per_delivery_usd_micros"},
+        "weighted_per_delivery_usd_micros": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/weighted_per_delivery_usd_micros"},
+        "p50": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/p50"},
+        "p95": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/p95"},
+        "paired": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/paired"},
+        "final_checks": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/final_checks"},
+        "provider": {"$ref":"#/$defs/usage"}
+      }
+    },
+    "place": {
+      "type":"object","additionalProperties":false,
+      "required":["position","task","weight","round","arm","status","reason","regression","drift","elapsed","cost_usd_micros","attempts","tokens"],
+      "properties":{
+        "position": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/position"},
+        "task": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/task"},
+        "weight": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/weight"},
+        "round": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/round"},
+        "arm": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/arm"},
+        "status": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/status"},
+        "reason": {"enum":["verified","requirement","regression","build_break","task_timeout","abandoned","grader","infra","uncertain","cancelled","pending"]},
+        "regression": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/regression"},
+        "drift": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/drift"},
+        "elapsed": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/elapsed"},
+        "cost_usd_micros": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/cost_usd_micros"},
+        "attempts": {"type":"array","items":{"$ref":"#/$defs/attempt"},"minItems":0,"maxItems":2},
+        "tokens": {"$ref":"#/$defs/tokens"}
+      },
+      "oneOf":[{"properties":{"status":{"enum":["unrun","not_run_yet"]},"attempts":{"maxItems":0}}},{"properties":{"status":{"enum":["pass","fail","invalid"]},"attempts":{"minItems":1}}}]
+    },
+    "attempt": {
+      "type":"object","additionalProperties":false,
+      "required":["end","operations","build","completion_ppm","checks","cargo_manifests","cargo_manifests_reason","activity","activity_reason","provider"],
+      "properties":{
+        "end": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/end"},
+        "operations": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/operations"},
+        "build": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/build"},
+        "completion_ppm": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/completion_ppm"},
+        "checks": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/checks"},
+        "cargo_manifests": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/cargo_manifests"},
+        "cargo_manifests_reason": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/cargo_manifests_reason"},
+        "activity": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/activity"},
+        "activity_reason": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/activity_reason"},
+        "provider": {"$ref":"#/$defs/provider"}
+      },
+      "oneOf":[{"properties":{"activity":{"type":"null"},"activity_reason":{"enum":["not_recorded"]}}},{"properties":{"activity":{"$ref":"urn:mfb:private-report:1#/$defs/activity"},"activity_reason":{"type":"null"}}}]
+    },
+    "provider": {
+      "type":"object","additionalProperties":false,
+      "required":["elapsed","gap_ms","waiting_ms","limit","calls","models","unnamed_calls"],
+      "properties":{
+        "elapsed": {"$ref":"urn:mfb:private-report:1#/$defs/elapsed"},
+        "gap_ms": {"$ref":"#/$defs/measure"},
+        "waiting_ms": {"$ref":"#/$defs/measure"},
+        "limit": {"enum":[null,"rate","allowance"]},
+        "calls": {"$ref":"#/$defs/calls"},
+        "models": {"type":"array","items":{"$ref":"#/$defs/model"},"maxItems":44096},
+        "unnamed_calls": {"$ref":"urn:mfb:private-report:1#/$defs/uint"}
+      }
+    },
+    "usage": {
+      "type":"object","additionalProperties":false,
+      "required":["second_attempts","waiting_ms","input_tokens","cached_input_tokens","output_tokens","reasoning_tokens","calls","models","unnamed_calls"],
+      "properties":{
+        "second_attempts": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
+        "waiting_ms": {"$ref":"#/$defs/measure"},
+        "input_tokens": {"$ref":"#/$defs/measure"},
+        "cached_input_tokens": {"$ref":"#/$defs/measure"},
+        "output_tokens": {"$ref":"#/$defs/measure"},
+        "reasoning_tokens": {"$ref":"#/$defs/measure"},
+        "calls": {"$ref":"#/$defs/calls"},
+        "models": {"type":"array","items":{"$ref":"#/$defs/model"},"maxItems":44096},
+        "unnamed_calls": {"$ref":"urn:mfb:private-report:1#/$defs/uint"}
+      }
+    },
+    "tokens": {
+      "type":"object","additionalProperties":false,
+      "required":["input_tokens","cached_input_tokens","output_tokens","reasoning_tokens"],
+      "properties":{
+        "input_tokens": {"$ref":"#/$defs/measure"},
+        "cached_input_tokens": {"$ref":"#/$defs/measure"},
+        "output_tokens": {"$ref":"#/$defs/measure"},
+        "reasoning_tokens": {"$ref":"#/$defs/measure"}
+      }
+    },
+    "calls": {
+      "type":"object","additionalProperties":false,
+      "required":["accepted","refused","unsent","broken","uncertain"],
+      "properties":{
+        "accepted": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
+        "refused": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
+        "unsent": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
+        "broken": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
+        "uncertain": {"$ref":"urn:mfb:private-report:1#/$defs/uint"}
+      }
+    },
+    "model": {
+      "type":"object","additionalProperties":false,
+      "required":["name","calls"],
+      "properties":{
+        "name": {"type":"string","pattern":"^[!-~]{1,128}$"},
+        "calls": {"$ref":"urn:mfb:private-report:1#/$defs/positive"}
+      }
+    }
+  }
+}

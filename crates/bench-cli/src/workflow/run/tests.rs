@@ -1,3 +1,5 @@
+mod report;
+
 use super::*;
 use crate::{
     broker::{Billing, Call, Outcome, Refusal as Declined, Session, Simulated},
@@ -74,6 +76,8 @@ struct Visit {
 
 struct Model {
     reply: Box<dyn FnMut(usize) -> (Simulated, String)>,
+    /// The reply to the call with this number breaks off.
+    breaks: Option<usize>,
     calls: usize,
     connected: usize,
     /// How often another launch is fine, and what happens right before one.
@@ -88,6 +92,12 @@ struct Model {
 
 impl broker::Provider for Model {
     fn send(&mut self, input: &str, call: &Call<'_>) -> Outcome {
+        if self.breaks == Some(self.calls + 1) {
+            self.calls += 1;
+            return Outcome::Broken {
+                retry_at_boot_ms: None,
+            };
+        }
         broker::Provider::send(&mut |input: &str| self.reply(input), input, call)
     }
 }
@@ -167,6 +177,7 @@ impl Visit {
             answer: None,
             model: Model {
                 reply: Box::new(accepted),
+                breaks: None,
                 calls: 0,
                 connected: 0,
                 ready: usize::MAX,

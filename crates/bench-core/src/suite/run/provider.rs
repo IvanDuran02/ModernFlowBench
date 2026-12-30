@@ -285,19 +285,21 @@ impl ProviderReport {
 
     // Refused and unsent operations provably did no work. A lost reply
     // can leave part of the total unknown.
-    pub(in crate::suite) fn work(&self) -> impl Iterator<Item = &ProviderCall> {
+    /// Calls that the provider has worked on, or may have.
+    pub fn work(&self) -> impl Iterator<Item = &ProviderCall> {
         self.calls
             .iter()
             .filter(|call| !matches!(call.outcome, CallOutcome::Refused | CallOutcome::Unsent))
     }
 
     fn sum(&self, field: impl Fn(&ProviderCall) -> Measure<u64>) -> Result<Value> {
-        Measure::sum(self.work().map(field))
+        Ok(json!(Measure::sum(self.work().map(field))?))
     }
 }
 
 impl Measure<u64> {
-    pub(in crate::suite) fn sum(values: impl IntoIterator<Item = Self>) -> Result<Value> {
+    /// Unknown as soon as one part is, and `partial` if another part is known.
+    pub fn sum(values: impl IntoIterator<Item = Self>) -> Result<Self> {
         let mut known = false;
         let mut missing = None;
         let mut total = 0;
@@ -320,11 +322,10 @@ impl Measure<u64> {
                 }
             }
         }
-        let result = match (known, missing) {
+        Ok(match (known, missing) {
             (_, None) => Measure::known(total),
             (true, Some(_)) => Measure::unknown(Missing::Partial),
             (false, Some(reason)) => Measure::unknown(reason),
-        };
-        Ok(json!(result))
+        })
     }
 }

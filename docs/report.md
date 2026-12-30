@@ -1,6 +1,6 @@
 # Private reports from stored grades
 
-[Grading](grading.md) · [Activity](roadmap/activity.md#reading-the-totals) · [Reader](../crates/bench-cli/src/report/mod.rs) · [Schema](../crates/bench-cli/src/report/schema.json)
+[Grading](grading.md) · [Activity](roadmap/activity.md#reading-the-totals) · [Reader](../crates/bench-cli/src/report/mod.rs) · [Schema](../crates/bench-cli/src/report/schema.json) · [Schema for subscriptions](../crates/bench-cli/src/report/subscription.schema.json)
 
 The report starts with how many changes each arm got right. Each repetition counts once. A loss, invalid evidence and a place that never ran have separate counts. On an open run the last count means **not run yet**. Closing the run makes those places **unrun** permanently.
 
@@ -21,7 +21,7 @@ With more than one round, first average each task over its usable pairs. A task 
 
 Use the [offline report command](commands.md#report-a-saved-run) for a registered run. In Rust, open the two journals together with [Grades::open_existing](grading.md#grade-a-run). Recover any pending launch and finish grading before reporting. The reader cannot recover a worker, run checks or ask a provider anything.
 
-- Call `report::Report::read(&grades, None, None)` for the primary comparison. Use a sealed verifier digest in the first optional argument for an exploratory regrade. Use a different planned treatment name in the second for a secondary comparison against ordinary.
+- Call `report::Report::read(&grades, None, None)` for the primary comparison. Use a sealed verifier digest in the first optional argument for an exploratory regrade. Use a different planned treatment name in the second for a secondary comparison against ordinary. For a run through a subscription call `Report::read_subscription` with the agent from `stages::launch`. Each of the two refuses the other kind of run.
 - `Grades::snapshot` checks every stored cell on a sealed run. An open run gives a provisional schedule and remains open. An unfinished attempt gives `attempt still running or needs recovery`. A finished launch without a grade gives `not graded yet`. Restore a missing journal from a trusted complete backup. A refused launch uses no place.
 - `text()` gives the summary and the whole schedule. `export(path)` expects a **new** directory under an existing trusted parent outside the project. It creates the directory with mode 0700 and writes each file privately (0600) by rename. If a write fails, keep any completed files and choose a fresh directory to try again.
 - `report.json` describes the selected two arms. `report.html` and `junit.xml` include all arms. Expand a result in the local HTML file for the evidence. JUnit uses task number, round and arm for each test. Losses are failures. Invalid and missing results are errors. The elapsed property includes any pause warning.
@@ -32,7 +32,7 @@ All fields stay private. The report uses task and check numbers in frozen order.
 
 ## Fields of private-report-1
 
-The [frozen demo](../plan/m0/examples/report.json) keeps its 1.0 reader and files. The new format is a derived export only. Regenerate it from the plan and journals. No conversion of an old report can recover missing measurements. Reject unknown formats. This revision covers the single-attempt synthetic plans with reducer `paired-1`. The subscription reducer and repeat records need a separate revision.
+The [frozen demo](../plan/m0/examples/report.json) keeps its 1.0 reader and files. The new format is a derived export only. Regenerate it from the plan and journals. No conversion of an old report can recover missing measurements. Reject unknown formats. This revision covers the single-attempt synthetic plans with reducer `paired-1`. A run through a subscription gives [private-report-2](#fields-of-private-report-2).
 
 | Fields | Meaning |
 | --- | --- |
@@ -53,6 +53,27 @@ The [frozen demo](../plan/m0/examples/report.json) keeps its 1.0 reader and file
 | `attempts` | Empty or one entry. `end` is the trial end, `operations` counts recorded requests. `build` and `completion_ppm` are null without evidence. Each grader check has `result` and `assurance`. `synthetic` is a scripted double, `external` an outside comparison and `co_resident` a weaker check sharing the project process. This version cannot tell whether a Cargo manifest changed. `cargo_manifests` is null and `cargo_manifests_reason` is `not_recorded` |
 | `activity`, `activity_reason` | No activity record on an older plan. Otherwise `source` is observed, reported or partial. [Activity totals](roadmap/activity.md#reading-the-totals) supply `between_calls_ms`, `split`, `checks`, `cpu_ms` and `peak_memory_bytes`. Counts and milliseconds in a split cover recognized activity only. No harness report leaves check measures unknown. Read `checks.value.first_check_ms` with `first_check_paused_ms`, the overlap with pauses up to that offset |
 
+## Fields of private-report-2
+
+A run of `bench run` goes through a subscription and can give a place a second attempt. Its report has the same fields with the same meaning, except for the ones below. `basis` is `subscription` and `reducer` is `paired-subscription-1`. All costs in dollars are unknown. Its schema refers to the first one by `urn:mfb:private-report:1`.
+
+| Fields | Meaning |
+| --- | --- |
+| `agent` | What the plan asks for. `model` is the provider's own spelling, as in every request. `effort` is null if the plan sets none and the provider decides. `provider` and `account` are the names that you chose, and nobody has checked the account. An unknown `harness_version` is null |
+| Place `elapsed`, `tokens` | Sums over both attempts. The time between them is not included. `cached_input_tokens` is part of `input_tokens` and `reasoning_tokens` part of `output_tokens` |
+| Place `status`, `reason` | From the last attempt. `infra` means that a limit or a lost connection ended it |
+| `attempts` | Up to two entries. The second exists only if a limit of the provider ended the first |
+| Attempt `provider.elapsed`, `waiting_ms` | Time of this attempt, and the part of it spent waiting until the provider allows or answers another call |
+| `provider.gap_ms` | From the end of the first attempt to the start of the second. Not applicable for the first, missing if the computer was restarted |
+| `provider.limit` | `rate` or `allowance` if that limit ended the attempt, otherwise null |
+| `calls` | Number of calls that the provider accepted or refused, that were never sent, whose [reply broke off](trials.md#a-reply-that-breaks-off), or whose end is unknown |
+| `models`, `unnamed_calls` | The names that the provider gives in its answers, each with its number of calls. Accepted calls without a usable name are unnamed, and so are those whose reply broke off or whose end is unknown |
+| Arm `provider` | `second_attempts`, `waiting_ms`, tokens, calls and names over all attempts of this arm |
+
+Each of these numbers has a `value` or a `reason`. As soon as one call lacks a number, the total is unknown, and `partial` if other calls have it. Refused and unsent calls use no tokens. The [reasons of a trial](trials.md#reported-usage) explain the rest.
+
+Text and HTML say so if the arms got answers under different names. Compare the name in the answers with the one in the requests yourself. A provider can leave out a prefix or add a release, and its name does not prove which release worked. That is why such a run has no matched difference yet.
+
 ## Independent check
 
-Run `.venv/bin/python -I scripts/check-report.py` after setup. The [test](../crates/bench-cli/src/trial/grading/cells/tests.rs) creates private temporary journals from synthetic Parcel edits. The [Python calculation](../scripts/check-report.py) starts from the stored plan and selects grades by launch and verifier. It recomputes activity from the recorded intervals one millisecond at a time. It checks every JSON field, all JUnit verdicts, elapsed properties and suite totals, file permissions and schema refusals for fifteen exports. An open run with a proven regression fails its gate before closure. Other examples cover a completed run, a secondary comparison, regrades of both successful and failed evaluations, open and closed views of interrupted and empty runs, uneven rounds, tied durations with different pauses and a partial harness report. With the regression gate off, both an invalid grade and an unrun place still make a closed evaluation incomplete. With the gate on, missing regression evidence does too. A separate Rust test reads a version 1 journal with `trial-1` evidence and checks that both sums and means warn about unrecorded pauses. The examples use unknown settings and unpriced attempts. The independent M0 vectors continue to test matched comparisons and priced arithmetic.
+Run `.venv/bin/python -I scripts/check-report.py` after setup. The [test](../crates/bench-cli/src/trial/grading/cells/tests.rs) creates private temporary journals from synthetic Parcel edits. The [Python calculation](../scripts/check-report.py) starts from the stored plan and selects grades by launch and verifier. It recomputes activity from the recorded intervals one millisecond at a time. It checks every JSON field, all JUnit verdicts, elapsed properties and suite totals, file permissions and schema refusals for eighteen exports. An open run with a proven regression fails its gate before closure. Other examples cover a completed run, a secondary comparison, regrades of both successful and failed evaluations, open and closed views of interrupted and empty runs, uneven rounds, tied durations with different pauses and a partial harness report. With the regression gate off, both an invalid grade and an unrun place still make a closed evaluation incomplete. With the gate on, missing regression evidence does too. A separate Rust test reads a version 1 journal with `trial-1` evidence and checks that both sums and means warn about unrecorded pauses. Three exports come from a [run through a subscription](../crates/bench-cli/src/workflow/run/tests/report.rs) with a scripted provider. A used-up allowance ends its third place, and a second attempt follows in a new window. Python adds up tokens, names and waiting from the single calls in the journal. The examples use unknown settings and unpriced attempts. The independent M0 vectors continue to test matched comparisons and priced arithmetic.

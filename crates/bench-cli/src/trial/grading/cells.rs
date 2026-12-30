@@ -41,10 +41,10 @@ impl Grades<'_> {
         })
     }
 
+    /// Every attempt that counts for this place, the deciding one last.
     /// Replay just one place at a time. A trial can hold the whole tree.
     pub(crate) fn attempts(&self, cell: &CellRecord) -> Result<Vec<Attempt>> {
-        cell.selected()
-            .into_iter()
+        cell.grades()
             .map(|id| {
                 let (trial, grade) = self.read(id)?;
                 // Use the already verified trial. Reopening it here would

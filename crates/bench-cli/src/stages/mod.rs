@@ -23,6 +23,7 @@ use std::{
         },
     },
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 /// A private record in a file of its own, written once under its final name.
@@ -112,6 +113,18 @@ pub(crate) fn lock(state: &Path) -> Result<storage::DirectoryLock> {
         broker::Error::Busy => Error::Busy,
         _ => Error::Storage,
     })
+}
+
+/// Other commands hold this lock for a moment only. Wait for them instead of
+/// losing a long scan or an answer.
+pub(crate) fn patient<T>(mut save: impl FnMut() -> Result<T>) -> Result<T> {
+    for _ in 0..100 {
+        match save() {
+            Err(Error::Busy) => std::thread::sleep(Duration::from_millis(20)),
+            other => return other,
+        }
+    }
+    save()
 }
 
 /// Open the checked inode rather than reopening its name.

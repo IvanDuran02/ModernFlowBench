@@ -168,6 +168,18 @@ fn a_permission_needs_storage_that_can_be_trusted() {
     assert_eq!(busy.err(), Some(Refused::Storage(Error::Busy)));
     drop(held);
     assert!(files(&state.0).is_empty());
+
+    // An answer is not lost because another command saves something just then.
+    let mut ask = |_: &str| {
+        let held = lock(&state.0).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(held);
+        });
+        true
+    };
+    let derive = || subject(&sha('5'), "");
+    assert!(obtain(&state.0, Operation::Build, Some(&mut ask), derive).is_ok());
 }
 
 #[test]

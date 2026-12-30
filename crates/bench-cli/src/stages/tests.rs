@@ -512,9 +512,7 @@ fn an_environment_comes_back_with_everything_that_was_prepared() {
     let entry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let mut expected = example();
     expected["record"]["prepared"]["manifest_digest"] = json!(SHA);
-    for (field, of) in [("prepared_digest", "prepared")] {
-        expected["record"][field] = json!(digest(&expected["record"][of]));
-    }
+    expected["record"]["prepared_digest"] = json!(digest(&expected["record"]["prepared"]));
     assert_eq!(entry["record"], expected["record"]);
     let again = environment(dir, ENVIRONMENT).unwrap();
     assert_eq!(again.inventory_id, ID);

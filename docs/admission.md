@@ -32,6 +32,8 @@ Use one user, one stable machine ID, one host cgroup v2 hierarchy, one parent gr
 - Process capacity uses the lower of the PID and thread limits less the task count in `/proc/loadavg`. Each group contributes its remaining PID allowance.
 - All scratch paths on the same device share the bytes and inodes available to an unprivileged user. Zero total inodes and devices with major number zero are unsupported. This excludes tmpfs and many virtual or shared filesystems.
 
+`admission::free(folder)` takes the same reading for a single job without a pool. It includes the limits of the user's service manager and its `app.slice`. It reserves nothing, so only one such job may run at a time.
+
 For each positive demand, add it to all active reservations and compare with the ceiling. Separately add it to emergency space, fixed growth and outstanding amounts and compare with live availability. Report the larger deficit in the first affected resource. Start already has a reservation, so it adds nothing. All five claims commit together.
 
 Outstanding means the claim less observed usage, with a floor of zero. For each populated group, including one waiting to start, read active plus inactive anonymous pages in bytes and the current task count before and after measuring availability. Credit the smaller observation for each. Refuse unreadable usage. Credit at most the claim. Never raise available capacity above total host memory, task limits or any ancestor limit. CPU gets no credit. Only a verified, published staging file gets disk credit for its allocated blocks and one inode. Publication, removal and release invalidate older readings. Other disk use can count twice until release. Samples cannot prevent changes between reads or replace hard quotas.

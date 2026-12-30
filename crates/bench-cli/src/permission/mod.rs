@@ -107,7 +107,7 @@ pub fn obtain<T, E>(
     if now.digest != digest || now.screen != screen {
         return Err(Refused::Changed);
     }
-    grant(state, operation, &digest).map_err(Refused::Storage)?;
+    stages::patient(|| grant(state, operation, &digest)).map_err(Refused::Storage)?;
     Ok(Allowed {
         digest,
         value: now.value,

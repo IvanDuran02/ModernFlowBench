@@ -1,0 +1,19 @@
+{
+  "kind": "cli_result",
+  "schema_version": "2.0",
+  "command": "suite build",
+  "exit_code": 0,
+  "reason": "ok",
+  "message": "Cases saved. Nothing has run, so nothing shows yet that they work.",
+  "refs": {
+    "environment_id": "environment_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "candidate_ids": [
+      "candidate1_cccccccccccccccccccccccccccccccc",
+      "candidate2_cccccccccccccccccccccccccccccccc"
+    ]
+  },
+  "files": [],
+  "next": [
+    "validate_suite"
+  ]
+}

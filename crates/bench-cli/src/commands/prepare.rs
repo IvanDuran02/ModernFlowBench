@@ -359,5 +359,8 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
         ));
     }
     result["next"] = json!(["build_suite"]);
+    text.push_str(&format!(
+        "\nNext        bench suite build --environment {id} --cases FILE"
+    ));
     Ok(("Environment saved. No worker has run.", text))
 }

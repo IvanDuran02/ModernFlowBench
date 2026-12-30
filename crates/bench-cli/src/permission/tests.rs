@@ -302,6 +302,14 @@ fn a_name_shows_its_invisible_characters() {
     assert_eq!(visible("Größe 語 ملف", 0), "Größe 語 ملف");
 }
 
+#[test]
+fn a_line_from_a_file_stays_one_short_line() {
+    assert_eq!(line("Größe\n  Next", 64), "Größe   Next");
+    assert_eq!(line("\u{1b}[2J", 64), "\\u{1b}[2J");
+    assert_eq!(line("Größe", 5), "Größe");
+    assert_eq!(line("Größer", 5), "Größe…");
+}
+
 /// A real terminal: the side of the person and the side of the command.
 fn pseudo_terminal() -> (File, File) {
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;

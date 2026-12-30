@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Give the suite build command good and bad cases for a synthetic library.
+
+The saved environment is written here, independently of the prepare command.
+Nothing is built, so no sandbox or toolchain is needed."""
+import copy
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import subprocess
+import sys
+import tempfile
+import time
+
+from jsonschema import Draft202012Validator as Validator
+from referencing import Registry, Resource
+
+if not __debug__:
+    raise SystemExit("Run without -O so assertions are checked.")
+
+ROOT = Path(__file__).resolve().parents[1]
+suite, commands = ROOT / "crates/bench-core/src/suite", ROOT / "crates/bench-cli/src/commands"
+
+
+def load(path):
+    return json.loads(path.read_text())
+
+
+def compact(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def digest(data):
+    return sha256(data if isinstance(data, bytes) else compact(data)).hexdigest()
+
+
+# The format of the file that people write.
+example = load(suite / "authored.example.json")
+registry = Registry().with_resource("schema.json", Resource.from_contents(load(suite / "schema.json")))
+schema = load(suite / "authored.schema.json")
+Validator.check_schema(schema)
+authored = Validator(schema, registry=registry)
+authored.validate(example)
+
+
+def changed(*path, value=None, drop=False):
+    """The example with one field set or left out."""
+    data = copy.deepcopy(example)
+    *parents, name = path
+    place = data
+    for step in parents:
+        place = place[step]
+    if drop:
+        del place[name]
+    else:
+        place[name] = value
+    return data
+
+
+CASE = ("cases", 0)
+for path in [("format",), ("verifier",), ("verifier", "probe"), ("verifier", "question_timeout_seconds"),
+             *[(*CASE, name) for name in example["cases"][0]]]:
+    assert not authored.is_valid(changed(*path, drop=True)), f"{path} can be left out"
+for path, value in [(("verifier", "memory_mib"), 63), (("verifier", "timeout_seconds"), 0), (("verifier", "limits"), {}),
+                    (("verifier", "project_tests"), None), ((*CASE, "regression"), None), ((*CASE, "canary"), "secret"),
+                    ((*CASE, "prompt"), ""), ((*CASE, "protected"), ["../other"]), ((*CASE, "task_id"), "No Name")]:
+    assert not authored.is_valid(changed(*path, value=value)), f"{path} accepts {value}"
+for path, value in [(("verifier", "probe"), {"rust_source": "fn main() {}"}), (("verifier", "memory_mib"), 1024),
+                    (("verifier", "project_tests"), {"target": "prices", "names": ["small"]})]:
+    authored.validate(changed(*path, value=value))
+
+schema = load(commands / "suite-build-result.schema.json")
+Validator.check_schema(schema)
+validator = Validator(schema)
+result = load(commands / "suite-build-result.example.json")
+validator.validate(result)
+for change in [dict(schema_version="1.0"), dict(command="prepare"), dict(next=[]), dict(files=["report.json"]),
+               dict(faults=[{"reason": "leak"}]), dict(refs={"candidate_ids": result["refs"]["candidate_ids"]}),
+               dict(refs={"environment_id": result["refs"]["environment_id"]}), dict(exit_code=3), dict(path="/home")]:
+    assert not validator.is_valid({**result, **change}), f"the result accepts {change}"
+
+if len(sys.argv) > 1:
+    bench = Path(sys.argv[1]).resolve()
+else:
+    subprocess.run(["cargo", "build", "--offline", "--locked", "--bin", "bench"], cwd=ROOT, check=True)
+    bench = (ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "debug/bench").resolve()
+
+with tempfile.TemporaryDirectory() as folder:
+    tmp = Path(folder)
+    home, project, cases = tmp / "modernflowbench", tmp / "source", tmp / "cases.json"
+    env = {"XDG_STATE_HOME": folder, "PATH": ""}
+    (project / "src").mkdir(parents=True)
+    (project / "Cargo.toml").write_text('[package]\nname = "prices"\nversion = "0.1.0"\nedition = "2024"\n')
+    (project / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "prices"\nversion = "0.1.0"\n')
+    library = project / "src/lib.rs"
+    library.write_text("pub fn cost(n: usize) -> usize {\n    n * 7\n}\n")
+    assert library.read_text() != example["cases"][0]["reference"]["src/lib.rs"]["data"], "each edit has to change it"
+
+    def discover():
+        out = subprocess.run([bench, "--ci", "--format", "json", "discover", "--repo", project, "--working-tree"],
+                             env=env, capture_output=True, timeout=60)
+        assert out.returncode == 0, out
+        return json.loads(out.stdout)["refs"]["inventory_id"]
+
+    def store(name, record):
+        path = home / f"stage_{name}.json"
+        path.write_bytes(compact(dict(record=record, digest=digest(record))))
+        path.chmod(0o600)
+
+    def prepare(number, target="--lib", **change):
+        """What bench prepare saves for this library, without building it."""
+        inventory = discover()
+        manifest = (home / inventory / "manifest.json").read_bytes()
+        snapshot = load(home / inventory / "inventory.json")["snapshot_digest"]
+        prepared = load(suite / "prepared/example.json")["record"]
+        prepared.update(manifest_digest=digest(manifest), snapshot_digest=snapshot,
+                        lockfiles={"Cargo.lock": digest((project / "Cargo.lock").read_bytes())})
+        prepared["recipe"].update(argv=["/tools/bin/cargo", "build", "--frozen", target])
+        prepared["tools"].update({f"/tools/bin/{tool}": prepared["tools"]["/tools/bin/cargo"]
+                                  for tool in ["rustc", "rustdoc"]})
+        service = change.pop("service", None)
+        if service:
+            prepared["recipe"]["services_digest"] = digest(service)
+        prepared.update(change)
+        name = "environment_" + format(number, "032x")
+        store(name, dict(format="environment-stage-1", id=name, inventory_id=inventory, prepared_digest=digest(prepared),
+                         prepared=prepared, service=service, toolchain=None, artifact_digest="a" * 64))
+        return name
+
+    def snapshot():
+        return {path.name: path.read_bytes() for path in home.rglob("*") if path.is_file()}
+
+    def call(*args, code=2, reason):
+        before = snapshot()
+        try:
+            out = subprocess.run([bench, "--ci", "--format", "json", "suite", "build", *args], env=env, cwd=tmp,
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"still waiting: {args}") from None
+        assert out.returncode == code, (out.returncode, out.stdout, out.stderr)
+        data = json.loads(out.stdout)
+        validator.validate(data)
+        assert (data["exit_code"], data["reason"]) == (code, reason), data
+        # Neither the project's path nor anything that the author wrote.
+        for private in [folder, "src/lib.rs", "tenth unit", "mfb-canary-", "free_tenth"]:
+            assert private.encode() not in out.stdout + out.stderr, f"{private} is in a log"
+        if code:
+            assert snapshot() == before, "a refused command wrote something"
+        return data
+
+    def refused(data, *faults):
+        cases.write_text(json.dumps(data))
+        found = call(*use, reason="config")["faults"]
+        assert found == [dict(case=n, reason=why) if n else dict(reason=why) for n, why in faults], found
+
+    def person(*args, options=()):
+        """What the author sees in a terminal of their own."""
+        master, slave = pty.openpty()
+        try:
+            child = subprocess.Popen([bench, *options, "suite", "build", *args], env=env, cwd=tmp, stdin=slave,
+                                     stdout=subprocess.PIPE, stderr=slave)
+            screen, limit = b"", time.monotonic() + 60
+            while time.monotonic() < limit:
+                if select.select([master], [], [], 0.05)[0]:
+                    screen += os.read(master, 65536)
+                elif child.poll() is not None:
+                    return child.returncode, screen.decode().replace("\r\n", "\n"), child.stdout.read().decode()
+            raise AssertionError("still running")
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    environment = prepare(1)
+    use = ["--environment", environment, "--cases", str(cases)]
+    cases.write_text(json.dumps(example, indent=2))
+    for wrong in [[], use[:2], use[2:], use * 2, [*use, "--yes", "y"], [*use[:3], ""], ["--environment", "x", *use[2:]],
+                  ["--environment", "environment_x", *use[2:]]]:
+        assert call(*wrong, reason="usage")["refs"] == {}, "use of an invalid argument"
+    call(*use[:2], "--history", reason="unsupported")
+    missing = ["--environment", "environment_" + "f" * 32, *use[2:]]
+    assert call(*missing, reason="invalid_artifact")["refs"] == {}, "no reference"
+
+    # Good cases, saved exactly as written.
+    data = call(*use, code=0, reason="ok")
+    ids = data["refs"]["candidate_ids"]
+    sets = {re.fullmatch(rf"candidate{n}_([0-9a-f]{{32}})", name)[1] for n, name in enumerate(ids, 1)}
+    assert len(ids) == 2 and len(sets) == 1, ids
+    [name] = sets
+    saved = load(home / f"stage_cases_{name}.json")
+    record = dict(format="cases-stage-1", id=f"cases_{name}", environment_id=environment, cases=example)
+    assert saved == dict(record=record, digest=digest(record)), "the saved file is another one"
+    assert (home / f"stage_cases_{name}.json").stat().st_mode & 0o777 == 0o600, "the answers are private"
+    code, screen, out = person(*use)
+    assert code == 0 and not screen, screen
+    assert re.search(r"^Candidate   candidate2_[0-9a-f]{32}   price_cap$", out, re.M), out
+    assert "nothing shows yet that they work" in out and ids[0] not in out, "each import is a new set"
+
+    # Every fault is listed, and only the author sees what the file says.
+    bad = changed(*CASE, "prompt", value="")
+    del bad["cases"][1]["canary"]
+    refused(bad, (1, "prompt"), (2, "canary"))
+    code, screen, _ = person(*use)
+    assert code == 2 and "Case 1, free_tenth\n" in screen and "Change the points above" in screen, screen
+    code, screen, _ = person(*use, options=["--ci"])
+    assert code == 2 and "free_tenth" not in screen, "a log of a terminal shows the file"
+    found = [re.findall(r'"canary": "(mfb-canary-[0-9a-f]{32})"', person(*use)[1]) for _ in range(2)]
+    assert [len(markers) for markers in found] == [1, 1], found
+    first, second = (markers[0] for markers in found)
+    assert first != second, "each marker is new"
+    bad = changed(*CASE, "canary", value=first)
+    bad["cases"][0]["prompt"] = f"Look for {example['cases'][1]['canary']}"
+    refused(bad, (0, "leak"))
+    refused(changed(*CASE, "checks", 0, "expected", drop=True), (1, "format"))
+    code, screen, _ = person(*use)
+    assert "checks, number 1: missing field `expected`" in screen, screen
+    refused(changed(*CASE, "promt\x1b[2J", value=1), (1, "format"))
+    code, screen, _ = person(*use)
+    assert "promt\\u{1b}[2J" in screen and "\x1b" not in screen, "the file cannot control the terminal"
+    for path, value, *faults in [
+        (("format",), "authored-cases-2", (0, "format")),
+        (("cases",), [], (0, "limit")),
+        ((*CASE, "canary"), example["cases"][1]["canary"], (2, "duplicate")),
+        ((*CASE, "regression_checks"), [], (1, "checks")),
+        ((*CASE, "protected"), ["src/"], (1, "protected_path")),
+        ((*CASE, "alternative"), example["cases"][0]["reference"], (1, "redundant_edit")),
+        ((*CASE, "partial"), {"../lib.rs": example["cases"][0]["partial"]["src/lib.rs"]}, (1, "path")),
+        ((*CASE, "partial"), {"src/none.rs": None}, (1, "redundant_edit")),
+        (("verifier", "probe"), "executable", (0, "probe")),
+        (("verifier", "probe"), {"rust_function": "cost()"}, (0, "probe")),
+        (("verifier", "probe"), {"rust_source": "fn main() {}"}, (0, "probe")),
+        (("verifier", "memory_mib"), 32, (0, "verifier")),
+        (("verifier", "project_tests"), {"target": "prices", "names": ["small"]}, (1, "project_tests"), (2, "project_tests")),
+        (("verifier", "project_tests"), {"target": "-x", "names": ["small"]}, (0, "project_tests")),
+    ]:
+        refused(changed(*path, value=value), *faults)
+    bad = changed("verifier", "probe", value="executable")
+    del bad["cases"][1]["prompt"]
+    refused(bad, (0, "probe"), (2, "format"))
+    many = changed("cases", value=[dict(example["cases"][0], prompt="")] * 25)
+    refused(many, *((n, "prompt") for n in range(1, 26)))
+    screen = person(*use)[1]
+    assert screen.count("  Case ") == 20 and "  and 5 more\n" in screen, screen
+    cases.write_text('{\n"format" 1}')
+    assert "expected `:` at line 2 column 10" in person(*use)[1], "name the line"
+
+    cases.write_text(json.dumps(example) + " " * (32 << 20))
+    assert call(*use, reason="config")["faults"] == [dict(reason="limit")], "only a part of the file was read"
+
+    # A worker must not find the answers.
+    cases.write_text(json.dumps(example))
+    inside = project / "target/cases.json"
+    inside.parent.mkdir()
+    inside.write_text(json.dumps(example))
+    (tmp / "link.json").symlink_to(inside)
+    for path in [inside, tmp / "link.json", project / "../source/target/cases.json"]:
+        assert "inside the project" in call(*use[:3], str(path), reason="config")["message"], path
+    os.mkfifo(tmp / "pipe")
+    for path in [tmp / "pipe", tmp / "none", tmp]:
+        assert "regular file" in call(*use[:3], str(path), reason="config")["message"], path
+    inside.unlink()
+    inside.parent.rmdir()
+    (project / "notes.json").write_text(json.dumps(dict(example, verifier="changed")))
+    message = call(*use, reason="config")["message"]
+    assert "changed after discovery" in message, message
+    copied = ["--environment", prepare(2), *use[2:]]
+    found = call(*copied, reason="config")["faults"]
+    assert found == [dict(case=1, reason="leak"), dict(case=2, reason="leak")], found
+    assert "notes.json in the project contains this marker" in person(*copied)[1], "name the copy"
+    (project / "notes.json").unlink()
+    call(*use, code=0, reason="ok")
+
+    # An environment that cannot be used says what to do.
+    for number, options, reason, text in [
+        (3, dict(target="--bin"), "config", "The cases file needs changes"),
+        (4, dict(service={"format": "http-sqlite-1"}), "unsupported", "only grade Rust projects"),
+        (5, dict(lockfiles={"Cargo.lock": "b" * 64}), "config", "Prepare it again."),
+    ]:
+        data = call("--environment", prepare(number, **options), *use[2:], reason=reason)
+        assert text in data["message"], data
+    project.rename(tmp / "moved")
+    assert "Move it back" in call(*use, reason="config")["message"], "name the folder"
+print("The suite build command lists every fault, keeps answers private and runs nothing.")

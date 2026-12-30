@@ -295,6 +295,12 @@ fn main() {
             assert data["next"] == ["build_suite"], data
             record = json.loads((home / f"stage_{data['refs']['environment_id']}.json").read_text())["record"]
             assert bytes(record["toolchain"]) == toolchain.encode(), record
+            # The printed next command works with this environment.
+            example = Path(__file__).resolve().parents[1] / "crates/bench-core/src/suite/authored.example.json"
+            printed = out.decode().splitlines()[-1].split()
+            assert printed[:4] == ["Next", "bench", "suite", "build"] and printed[-1] == "FILE", printed
+            saved = subprocess.run([bench, *printed[2:-1], example], env=env, capture_output=True, text=True, timeout=60)
+            assert saved.returncode == 0 and saved.stdout.count("Candidate ") == 2, saved
         print("Two offline builds each of an API and a Rust library, one question for each source.")
 print("The prepare command asks once, stores nothing without a yes and keeps paths private.")
 if not asks:

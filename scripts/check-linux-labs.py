@@ -19,6 +19,7 @@ LABS = [
     "--exact admission::worker::tests::quotas_and_tree_shutdown",
     "--exact admission::worker::tests::real_crashes",
     "--exact broker::tests::separate_worker_namespace",
+    "--exact remote::lab::real_curl_against_a_fake_provider",
     "--exact supervisor::tests::isolated_cold_warm_build",
     "--exact prepare::tests::rust_library",
     "--exact prepare::tests::http::python_api",

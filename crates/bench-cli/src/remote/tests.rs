@@ -1,0 +1,382 @@
+//! Every rule of the sender with a script in place of curl. The real curl runs
+//! against a fake provider in `lab`.
+use super::*;
+use crate::broker::{Id, tests::Scratch};
+use rustix::process::{Resource, getrlimit};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+const HOUR: Left = Left {
+    send: Duration::from_secs(3600),
+    reply: Duration::from_secs(3600),
+};
+
+/// In two parts, so that no file of this test contains it.
+pub(super) fn planted() -> String {
+    ["oc_sk_planted", "0123456789abcdef"].join("_")
+}
+
+fn script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/remote/tests/curl.py")
+}
+
+fn sender(curl: &Path) -> Sender {
+    let key = Key::new(&planted()).unwrap();
+    Sender::with(curl, super::curl::GO, key).unwrap()
+}
+
+fn chat(body: &str) -> Ask<'_> {
+    let session = Id::of(b"attempt");
+    Ask::Chat { session, body }
+}
+
+fn send(todo: &Value) -> Sent {
+    sender(&script()).send(&chat(&todo.to_string()), &mut || Some(HOUR))
+}
+
+fn reply(sent: Sent) -> Value {
+    let Sent::Reply { body, .. } = sent else {
+        panic!("{sent:?}")
+    };
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[test]
+fn remote_config_is_complete_and_hides_the_key() {
+    let left = Left {
+        send: Duration::from_millis(14_250),
+        reply: Duration::from_millis(300_500),
+    };
+    let body = "{\"text\":\"a \\\"quote\\\", \\\\n, \u{e9}\",\n\r\t\"x\":\"@/etc/passwd\"}";
+    let seen = reply(sender(&script()).send(&chat(body), &mut || Some(left)));
+    assert_eq!(seen["arguments"], json!(["--disable", "--config", "-"]));
+    // The interpreter of the script adds this one.
+    let environment = seen["environment"].as_array().unwrap();
+    assert!(environment.iter().all(|name| name == "LC_CTYPE"));
+    assert_eq!(seen["found"], json!([]));
+    assert_eq!(seen["limits"], json!(["0", "0"]));
+    assert_eq!(seen["ends_with_us"], 9);
+    assert_eq!(seen["own_group"], true);
+    assert_eq!(seen["body"], body);
+    let session = Id::of(b"attempt").hex();
+    let version = env!("CARGO_PKG_VERSION");
+    let expected = format!(
+        r#"silent
+proto = "=https"
+http1.1
+tlsv1.2
+noproxy = "*"
+globoff
+max-filesize = 524288
+user-agent = "modernflowbench/{version}"
+header = "Accept: application/json"
+header = "Expect:"
+write-out = "%{{stderr}}mfb-1 %{{http_code}} %{{size_request}} %{{time_appconnect}} %header{{retry-after}}\n"
+header = "Content-Type: application/json"
+header = "x-opencode-session: ses_{session}"
+header = "Authorization: Bearer <key>"
+connect-timeout = 14.250
+max-time = 301.500
+url = "https://opencode.ai/inference/go/openai/v1/chat/completions"
+"#
+    );
+    let config: Vec<_> = seen["config"].as_array().unwrap().iter().collect();
+    let expected: Vec<_> = expected.split_inclusive('\n').collect();
+    assert_eq!(config, expected);
+
+    let seen = reply(sender(&script()).send(&Ask::Usage, &mut || Some(HOUR)));
+    assert_eq!(seen["body"], Value::Null);
+    let config = seen["config"].as_array().unwrap();
+    assert!(
+        !config
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("ses_"))
+    );
+    assert_eq!(config[config.len() - 3], "connect-timeout = 15.000\n");
+    assert_eq!(
+        config[config.len() - 1],
+        "url = \"https://opencode.ai/inference/go/v1/usage\"\n"
+    );
+}
+
+#[test]
+fn remote_unsent_needs_every_sign() {
+    let secured = "0.000900";
+    let unsecured = "0.000000";
+    for code in [6, 7, 28, 35, 60] {
+        for (sent, time, proof) in [
+            (0, unsecured, true),
+            // Reported by the real curl for a connection that broke later.
+            (0, secured, false),
+            (1, unsecured, false),
+            (300, secured, false),
+        ] {
+            let report = format!("mfb-1 000 {sent} {time} \n");
+            let reason = Reason::Curl(Some(code));
+            let expected = if proof {
+                Sent::Unsent(reason)
+            } else {
+                Sent::Unknown(reason)
+            };
+            assert_eq!(send(&json!({"exit":code,"report":report})), expected);
+        }
+    }
+    let report = format!("mfb-1 000 0 {unsecured} \n");
+    for code in [1, 2, 16, 18, 23, 52, 55, 56, 92] {
+        assert_eq!(
+            send(&json!({"exit":code,"report":report})),
+            Sent::Unknown(Reason::Curl(Some(code)))
+        );
+    }
+    assert_eq!(
+        send(&json!({"exit":63,"report":report})),
+        Sent::Unknown(Reason::TooLarge)
+    );
+    // Without a readable report nothing is certain.
+    for report in [
+        "",
+        "mfb-1 000 0 0.000000",
+        "mfb-1 000 0 0.000000 \nmore\n",
+        "Warning\nmfb-1 000 0 0.000000 \n",
+        "mfb-1 000 0  \n",
+        "mfb-1 000 0 0.0.0 \n",
+        "mfb-1 000 -1 0.000000 \n",
+        "mfb-2 000 0 0.000000 \n",
+    ] {
+        assert_eq!(
+            send(&json!({"exit":7,"report":report})),
+            Sent::Unknown(Reason::Report),
+            "{report:?}"
+        );
+    }
+    for signal in [9, 11] {
+        assert_eq!(
+            send(&json!({"signal":signal})),
+            Sent::Unknown(Reason::Report)
+        );
+    }
+}
+
+#[test]
+fn remote_reply_is_complete_and_never_contains_the_key() {
+    for (line, status, retry_after) in [
+        ("200 300 0.001 ", 200, None),
+        ("429 300 0.001 120", 429, Some(120)),
+        ("429 300 0.001 0", 429, Some(0)),
+        ("429 300 0.001 99999999999", 429, None),
+        ("503 300 0.001 Wed, 30 Dec 2026 10:00:00 GMT", 503, None),
+        ("307 300 0.001 -1", 307, None),
+        ("599 300 0.001 1.5", 599, None),
+    ] {
+        let sent = send(&json!({"size":3,"report":format!("mfb-1 {line}\n")}));
+        let body = b"xxx".to_vec();
+        assert_eq!(
+            sent,
+            Sent::Reply {
+                status,
+                retry_after,
+                body
+            }
+        );
+    }
+    for status in ["000", "100", "600"] {
+        let report = format!("mfb-1 {status} 300 0.001 \n");
+        assert_eq!(
+            send(&json!({"report":report})),
+            Sent::Unknown(Reason::Curl(Some(0)))
+        );
+    }
+    let Sent::Reply { body, .. } = send(&json!({"size":MAX_REPLY})) else {
+        panic!("largest reply")
+    };
+    assert_eq!(body.len(), MAX_REPLY);
+    assert_eq!(
+        send(&json!({"size":MAX_REPLY + 1,"wait":0})),
+        Sent::Unknown(Reason::TooLarge)
+    );
+    assert_eq!(
+        send(&json!({"report":"x".repeat(2000)})),
+        Sent::Unknown(Reason::Report)
+    );
+    assert_eq!(send(&json!({"echo":1})), Sent::Unknown(Reason::Key));
+}
+
+#[test]
+fn remote_stops_when_nobody_waits() {
+    let dir = Scratch::new();
+    let mut sender = sender(&script());
+    // Before curl has the address, nothing can have left.
+    let none = Duration::ZERO;
+    let brief = Duration::from_micros(999);
+    for left in [
+        None,
+        Some(Left { send: none, ..HOUR }),
+        Some(Left {
+            send: brief,
+            ..HOUR
+        }),
+        Some(Left {
+            reply: none,
+            ..HOUR
+        }),
+    ] {
+        let mark = dir.0.join("never");
+        let body = json!({"mark":mark}).to_string();
+        assert_eq!(
+            sender.send(&chat(&body), &mut || left),
+            Sent::Unsent(Reason::Stopped)
+        );
+        assert!(!mark.exists());
+    }
+    // A program that stops reading does not hold up the end. It never gets the
+    // address, even if there is room for it.
+    let began = Instant::now();
+    for size in [30_000, MAX_BODY] {
+        let large = json!({"text":"x".repeat(size - 100)}).to_string();
+        let stuck = Ask::Chat {
+            session: Id([0xff; 32]),
+            body: &large,
+        };
+        let start = Instant::now();
+        let mut until = || (start.elapsed() < Duration::from_millis(500)).then_some(HOUR);
+        assert_eq!(
+            sender.send(&stuck, &mut until),
+            Sent::Unsent(Reason::Stopped)
+        );
+    }
+    // Afterwards the provider may already work on it.
+    let mark = dir.0.join("sent");
+    let body = json!({"mark":mark,"wait":20}).to_string();
+    let mut until = || (!mark.exists()).then_some(HOUR);
+    assert_eq!(
+        sender.send(&chat(&body), &mut until),
+        Sent::Unknown(Reason::Stopped)
+    );
+    // A reply that was already there still counts.
+    let mark = dir.0.join("answered");
+    let body = json!({"mark":mark}).to_string();
+    let mut waiting = true;
+    let mut last = || {
+        if mark.exists() && std::mem::take(&mut waiting) {
+            std::thread::sleep(Duration::from_millis(500));
+            return Some(HOUR);
+        }
+        waiting.then_some(HOUR)
+    };
+    assert!(matches!(
+        sender.send(&chat(&body), &mut last),
+        Sent::Reply { status: 200, .. }
+    ));
+    // The time to send no longer matters then, only the time to wait.
+    let mark = dir.0.join("late");
+    let body = json!({"mark":mark,"wait":0.3}).to_string();
+    let mut late = || {
+        let send = if mark.exists() { none } else { HOUR.send };
+        Some(Left { send, ..HOUR })
+    };
+    assert!(matches!(
+        sender.send(&chat(&body), &mut late),
+        Sent::Reply { status: 200, .. }
+    ));
+    assert!(began.elapsed() < Duration::from_secs(15));
+}
+
+#[test]
+fn remote_request_and_program_must_fit() {
+    let mut sender = sender(&script());
+    let large = |size: usize| format!("{{\"text\":\"x{}\"}}", "\\\\".repeat((size - 12) / 2));
+    let seen = reply(sender.send(&chat(&large(MAX_BODY)), &mut || Some(HOUR)));
+    assert_eq!(seen["body"], MAX_BODY);
+    for body in [
+        "",
+        "@/etc/passwd",
+        "[]",
+        " {}",
+        "{\0}",
+        &large(MAX_BODY + 2),
+    ] {
+        assert_eq!(
+            sender.send(&chat(body), &mut || Some(HOUR)),
+            Sent::Unsent(Reason::Request)
+        );
+    }
+    // It ended without reading all of its configuration.
+    let ends = Ask::Chat {
+        session: Id([0xee; 32]),
+        body: &large(MAX_BODY),
+    };
+    assert_eq!(
+        sender.send(&ends, &mut || Some(HOUR)),
+        Sent::Unsent(Reason::Start)
+    );
+
+    let dir = Scratch::new();
+    let link = dir.0.join("curl");
+    symlink(script(), &link).unwrap();
+    let mut linked = self::sender(&link);
+    assert!(matches!(
+        linked.send(&chat("{}"), &mut || Some(HOUR)),
+        Sent::Reply { .. }
+    ));
+    fs::remove_file(&link).unwrap();
+    symlink("/usr/bin/env", &link).unwrap();
+    assert_eq!(
+        linked.send(&chat("{}"), &mut || Some(HOUR)),
+        Sent::Unsent(Reason::Tool)
+    );
+    let start = |path: &Path| Sender::with(path, curl::GO, Key::new(&planted()).unwrap()).err();
+    assert_eq!(start(Path::new("/usr/bin/env")), Some(NotReady::Version));
+    let tool = NotReady::Tool("curl".into());
+    assert_eq!(start(&dir.0.join("missing")), Some(tool));
+}
+
+#[test]
+fn remote_curl_must_be_new_enough() {
+    let version = |number: &str, protocols: &str| {
+        format!("curl {number} (x86_64)\nRelease-Date: x\nProtocols: {protocols}\n")
+    };
+    for (number, protocols, fits) in [
+        ("8.24.0", "file http https", true),
+        ("8.5.0", "https", true),
+        ("8.4.0", "https", true),
+        ("9.0.0", "https", true),
+        ("8.3.0", "https", false),
+        ("7.81.0", "https", false),
+        ("8.24.0", "file http", false),
+        ("8", "https", false),
+        ("x.9.0", "https", false),
+    ] {
+        let text = version(number, protocols);
+        assert_eq!(curl::usable(text.as_bytes()), fits, "{number} {protocols}");
+    }
+    assert!(!curl::usable(b""));
+}
+
+#[test]
+fn remote_key_has_a_narrow_shape_and_no_core_file() {
+    for typed in ["oc_sk_1a2b3c", "12345678", &"k".repeat(512), "a-b._~+/=c"] {
+        assert!(Key::new(typed).is_ok(), "{typed}");
+    }
+    let long = "k".repeat(513);
+    for typed in [
+        "",
+        "1234567",
+        &long,
+        "with space",
+        "quote\"key",
+        "back\\slash",
+        "line\nbreak",
+        "kéy-long",
+        " oc_sk_1a2b",
+        "oc_sk_1a2b\r",
+    ] {
+        assert_eq!(Key::new(typed).err(), Some(NoKey::Shape), "{typed:?}");
+    }
+    let core = getrlimit(Resource::Core);
+    assert_eq!((core.current, core.maximum), (Some(0), Some(0)));
+}

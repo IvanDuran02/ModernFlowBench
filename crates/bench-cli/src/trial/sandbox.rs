@@ -144,43 +144,101 @@ IFS=: read -r _ _ group </proc/self/cgroup && exec /usr/bin/cat \"/sys/fs/cgroup
 /// The worker takes the place of this shell when the first line arrives.
 const WAIT: &str = "echo ready && read -r _ && exec \"$@\"";
 
-/// What a worker can read at the top of `/proc`. Builds, tests and runtimes use
-/// it, and it has only numbers and names that the kernel itself gives out.
+/// What a worker can read in these folders of `/proc`. Builds, tests and
+/// runtimes use it, and it has only numbers and names that the kernel itself
+/// gives out.
 ///
 /// Drivers can add anything else there, such as the names of devices, servers
-/// and data sets. People often name those after themselves.
-pub(super) const KNOWN: [&str; 20] = [
-    "cgroups",
-    "cpuinfo",
-    "devices",
-    "diskstats",
-    "filesystems",
-    "loadavg",
-    "meminfo",
-    "mounts",
-    "net",
-    "partitions",
-    "pressure",
-    "self",
-    "stat",
-    "sys",
-    "sysvipc",
-    "thread-self",
-    "tty",
-    "uptime",
-    "vmstat",
-    "zoneinfo",
+/// and data sets. People often name those after themselves. They can also
+/// choose some paths, such as the one for memory dumps in `core_pattern`.
+pub(super) const KNOWN: [(&str, &[&str]); 4] = [
+    (
+        "",
+        &[
+            "cgroups",
+            "cpuinfo",
+            "devices",
+            "filesystems",
+            "loadavg",
+            "meminfo",
+            "mounts",
+            "net",
+            "pressure",
+            "self",
+            "stat",
+            "sys",
+            "sysvipc",
+            "thread-self",
+            "tty",
+            "uptime",
+            "vmstat",
+            "zoneinfo",
+        ],
+    ),
+    ("sys/", &["crypto", "fs", "kernel", "net", "user", "vm"]),
+    (
+        "sys/fs/",
+        &[
+            "aio-max-nr",
+            "aio-nr",
+            "epoll",
+            "file-max",
+            "file-nr",
+            "inotify",
+            "mqueue",
+            "nr_open",
+            "pipe-max-size",
+            "pipe-user-pages-hard",
+            "pipe-user-pages-soft",
+            "protected_hardlinks",
+            "protected_symlinks",
+        ],
+    ),
+    (
+        "sys/kernel/",
+        &[
+            "cap_last_cap",
+            "hostname",
+            "io_uring_disabled",
+            "msgmax",
+            "msgmnb",
+            "msgmni",
+            "ngroups_max",
+            "osrelease",
+            "ostype",
+            "overflowgid",
+            "overflowuid",
+            "perf_event_paranoid",
+            "pid_max",
+            "random",
+            "randomize_va_space",
+            "seccomp",
+            "sem",
+            "shmall",
+            "shmmax",
+            "shmmni",
+            "threads-max",
+            "version",
+            "yama",
+        ],
+    ),
 ];
 
-/// Everything else there, and whether it is a folder.
+/// Everything else in these folders, and whether it is a folder. A worker gets
+/// a new `/proc`, so this one has to show as much.
 fn unknown(proc: &Path) -> Result<Vec<(String, bool)>> {
+    if !proc.join("stat").exists() {
+        return Err(Error::Sandbox("needs all of /proc, not only processes"));
+    }
     let mut found = Vec::new();
-    for entry in fs::read_dir(proc)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let process = name.bytes().all(|byte| byte.is_ascii_digit());
-        if !process && !KNOWN.contains(&&*name) {
-            found.push((format!("/proc/{name}"), entry.file_type()?.is_dir()));
+    for (folder, known) in KNOWN {
+        for entry in fs::read_dir(proc.join(folder))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let process = folder.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
+            if !process && !known.contains(&&*name) {
+                found.push((format!("/proc/{folder}{name}"), entry.file_type()?.is_dir()));
+            }
         }
     }
     found.sort();
@@ -936,28 +994,52 @@ fn installed_launch_binds_the_program_read_only() {
 fn only_known_places_in_proc_stay_visible() {
     let scratch = crate::broker::tests::Scratch::new();
     // Nobody knows the last one yet.
-    for folder in ["42", "sys", "tty", "asound", "spl", "new driver"] {
+    for folder in ["42", "tty", "asound", "spl", "new driver"] {
         fs::create_dir(scratch.0.join(folder)).unwrap();
     }
-    for file in ["cpuinfo", "version", "cmdline", "42nd"] {
+    for folder in ["kernel/random", "kernel/spl", "fs/epoll", "vm", "dev"] {
+        fs::create_dir_all(scratch.0.join("sys").join(folder)).unwrap();
+    }
+    for file in ["cpuinfo", "version", "cmdline", "42nd", "partitions"] {
         fs::write(scratch.0.join(file), "Ann").unwrap();
     }
+    // Only a process can have a number as its name.
+    for file in [
+        "kernel/core_pattern",
+        "kernel/pid_max",
+        "kernel/42",
+        "fs/ann",
+    ] {
+        fs::write(scratch.0.join("sys").join(file), "/home/ann").unwrap();
+    }
     std::os::unix::fs::symlink("42", scratch.0.join("self")).unwrap();
+    // A service can get a folder with nothing but processes. The worker would
+    // see everything else, and nobody would know what to hide.
+    let incomplete = Error::Sandbox("needs all of /proc, not only processes");
+    assert_eq!(unknown(&scratch.0), Err(incomplete));
+    fs::write(scratch.0.join("stat"), "cpu").unwrap();
     let hidden = unknown(&scratch.0).unwrap();
     let expected = [
         ("/proc/42nd", false),
         ("/proc/asound", true),
         ("/proc/cmdline", false),
         ("/proc/new driver", true),
+        ("/proc/partitions", false),
         ("/proc/spl", true),
+        ("/proc/sys/dev", true),
+        ("/proc/sys/fs/ann", false),
+        ("/proc/sys/kernel/42", false),
+        ("/proc/sys/kernel/core_pattern", false),
+        ("/proc/sys/kernel/spl", true),
         ("/proc/version", false),
     ];
     assert_eq!(
         hidden,
         expected.map(|(path, folder)| (path.to_owned(), folder))
     );
-    // Without this list a driver could stay visible and nobody would notice.
-    assert!(unknown(&scratch.0.join("missing")).is_err());
+    // The same if one of the folders cannot be listed.
+    fs::rename(scratch.0.join("sys"), scratch.0.join("moved")).unwrap();
+    assert!(unknown(&scratch.0).is_err());
 
     let limits = super::tests::setup().limits;
     let none = (&Extra::default(), wire::SCRIPT);

@@ -78,7 +78,8 @@ def visible(path):
         return bool(os.listdir(path) if os.path.isdir(path) else open(path, "rb").read(1))
     except OSError:
         return False
-known = [name for name in os.listdir("/proc") if not name.isdigit() and visible("/proc/" + name)]
+known = {folder: [name for name in os.listdir(folder) if not name.isdigit() and visible(folder + name)]
+         for folder in ("/proc/", "/proc/sys/", "/proc/sys/fs/", "/proc/sys/kernel/")}
 users = [open(f"/proc/{process}/uid_map").read().split() for process in ("1", "self")]
 RESULT = {"found": found, "mounts": mounts, "users": users, "proc": known}
 "#;
@@ -188,9 +189,12 @@ fn no_worker_finds_out_who_uses_this_computer() {
             }
             assert!(listed, "{answer}");
             // Whatever else this computer has there says nothing.
-            for name in answer["proc"].as_array().unwrap() {
-                let name = name.as_str().unwrap();
-                assert!(sandbox::KNOWN.contains(&name), "{name}");
+            for (folder, known) in sandbox::KNOWN {
+                let names = answer["proc"][format!("/proc/{folder}")].as_array();
+                let mut names: Vec<_> = names.unwrap().iter().flat_map(Value::as_str).collect();
+                assert!(!names.is_empty(), "{folder}");
+                names.retain(|name| !known.contains(name));
+                assert_eq!(names, Vec::<&str>::new(), "{folder}");
             }
             // Not the number that this user has outside.
             assert_eq!(

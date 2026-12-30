@@ -318,8 +318,34 @@ fn asking(questions: &str) -> Command {
     child
 }
 
-/// Type each answer once its question is visible. Returns both answers.
+/// Send keys like a terminal program: a long paste goes on as soon as there is
+/// room. Ends with the command, which may not read all of it.
+fn paste(person: &File, keys: impl Iterator<Item = String> + Send + 'static) {
+    let mut person = person.try_clone().unwrap();
+    std::thread::spawn(move || {
+        for part in keys {
+            if person.write_all(part.as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// The answers to two questions that were both asked.
 fn answered(raw: bool, typed: [&str; 2]) -> [bool; 2] {
+    let typed = typed.map(|keys| std::iter::once(keys.to_owned()));
+    let (asked, answers) = conversation(raw, std::iter::empty(), typed);
+    assert_eq!(asked, 2);
+    answers
+}
+
+/// Type each answer once its question is visible. Returns how many questions
+/// were visible and both answers. A question that is never asked is also a no.
+fn conversation<T: Iterator<Item = String> + Send + 'static>(
+    raw: bool,
+    early: impl Iterator<Item = String> + Send + 'static,
+    typed: [T; 2],
+) -> (usize, [bool; 2]) {
     let (mut person, command) = pseudo_terminal();
     let size = Winsize {
         ws_row: 24,
@@ -333,6 +359,7 @@ fn answered(raw: bool, typed: [&str; 2]) -> [bool; 2] {
         mode.make_raw();
         tcsetattr(&command, OptionalActions::Now, &mode).unwrap();
     }
+    paste(&person, early);
     let child = asking("both")
         .stdin(command.try_clone().unwrap())
         .stderr(command)
@@ -342,22 +369,24 @@ fn answered(raw: bool, typed: [&str; 2]) -> [bool; 2] {
     let mut seen = String::new();
     for (before, keys) in typed.into_iter().enumerate() {
         while seen.matches("[y/N]").count() <= before {
-            let mut some = [0; 256];
-            // This fails instead of waiting once the command has ended.
-            let size = person.read(&mut some).unwrap();
+            let mut some = [0; 4096];
+            // Reading ends with the command, even if it did not ask.
+            let Ok(size) = person.read(&mut some) else {
+                break;
+            };
             seen.push_str(std::str::from_utf8(&some[..size]).unwrap());
         }
-        // After a wrong answer nobody may be left to read this.
-        let _ = person.write_all(keys.as_bytes());
+        paste(&person, keys);
     }
     assert!(seen.contains("\n  > x"), "{seen}");
     let output = child.wait_with_output().unwrap();
     let output = String::from_utf8(output.stdout).unwrap();
-    ["first", "second"].map(|name| {
+    let answers = ["first", "second"].map(|name| {
         let answer = |yes| output.lines().any(|line| line == format!("{name} {yes}"));
         assert_ne!(answer(true), answer(false), "{output}");
         answer(true)
-    })
+    });
+    (seen.matches("[y/N]").count(), answers)
 }
 
 #[test]
@@ -383,6 +412,51 @@ fn keys_for_one_question_never_answer_the_next() {
         assert_eq!(answered(raw, [keys, "\n"]), [false, false], "{raw} {keys}");
     }
     assert_eq!(answered(false, ["y\n", "yes\n"]), [true, true]);
+}
+
+#[test]
+fn keys_count_only_after_a_quiet_moment() {
+    let steps = |more: &[Option<bool>], refused: usize| {
+        let (left, cleared) = (Cell::new(more), Cell::new(0));
+        let clear = || {
+            cleared.set(cleared.get() + 1);
+            cleared.get() != refused
+        };
+        let more = || {
+            let (first, rest) = left.get().split_first().unwrap();
+            left.set(rest);
+            *first
+        };
+        (quiet(clear, more), cleared.get())
+    };
+    // Once more at the end, for a last part without a line end.
+    assert_eq!(steps(&[Some(false)], 0), (true, 2));
+    assert_eq!(steps(&[Some(true), Some(true), Some(false)], 0), (true, 4));
+    assert_eq!(steps(&[Some(true), None], 0), (false, 2));
+    for refused in [1, 2] {
+        assert_eq!(steps(&[Some(false)], refused), (false, refused));
+    }
+}
+
+#[test]
+fn a_paste_larger_than_the_terminal_holds_answers_nothing() {
+    let once = |text: String| std::iter::once(text);
+    let enter = || once("\n".into());
+    let long = "y\n".repeat(50 << 10);
+    let early = conversation(false, once(long.clone()), [enter(), enter()]);
+    assert_eq!(early, (2, [false, false]), "before the first question");
+    for end in ["", "y"] {
+        let keys = once(format!("nop\n{long}{end}"));
+        let late = conversation(false, std::iter::empty(), [keys, enter()]);
+        assert_eq!(late, (2, [false, false]), "after an answer, {end:?}");
+    }
+    // Whoever never stops typing is not asked at all.
+    let start = std::time::Instant::now();
+    let endless = std::iter::repeat_with(|| "y\n".repeat(1 << 10));
+    let nobody: [std::iter::Empty<String>; 2] = Default::default();
+    let never = conversation(false, endless, nobody);
+    assert_eq!(never, (0, [false, false]));
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
 }
 
 #[test]

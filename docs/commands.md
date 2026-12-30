@@ -161,10 +161,13 @@ Nothing in this document gives permission to run something, apart from a
 [grant](../crates/bench-cli/src/permission/mod.rs). It is written after a
 person has answered a question in a terminal with `y` or `yes`. End of input
 and any other answer are a no. Keys pressed before a question was visible, or
-left over from the answer to an earlier one, never count. There is no option
-that answers for the user. Names from the project cannot imitate the screen:
-control, direction and invisible characters appear as `\u{…}`, and a line that
-is too long goes on below after `>`.
+left over from the answer to an earlier one, never count. A question therefore
+appears only after 0.2 seconds without input. If input does not stop within
+three seconds, the answer is no. There is no option that answers for the user.
+
+Names from the project cannot imitate the screen. Control, direction and
+invisible characters appear as `\u{…}`, and a line that is too long goes on
+below after `>`.
 
 1. The command reads its inputs, shows them and asks. It holds no lock while
    it waits.

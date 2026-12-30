@@ -5,14 +5,17 @@ use crate::{
     stages::{self, Error, Stored, load, lock, publish},
 };
 use modernflowbench_core::suite::{Namespace, Sha};
-use rustix::termios::{QueueSelector, tcflush, tcgetwinsize};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    termios::{QueueSelector, tcflush, tcgetwinsize},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, IsTerminal, Write},
     os::fd::AsFd,
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -191,12 +194,44 @@ pub fn terminal(screen: &str, question: &str) -> bool {
         return false;
     };
     let input = File::from(input);
-    let forget = || tcflush(&input, QueueSelector::IFlush).is_ok();
+    let clear = || tcflush(&input, QueueSelector::IFlush).is_ok();
+    let forget = || quiet(clear, || arrives(&input));
     // The shared reader of `stdin` would keep the rest of a long line for the
     // next question. This one ends with its own question.
     let answer = BufReader::new(&input);
     let columns = tcgetwinsize(io::stderr()).map_or(0, |size| size.ws_col);
     dialog(answer, io::stderr(), forget, columns, screen, question)
+}
+
+/// The terminal program sends a long paste in parts, whenever there is room.
+/// Throw keys away until no more arrive. If they never stop, nobody is asked.
+fn quiet(mut clear: impl FnMut() -> bool, mut more: impl FnMut() -> Option<bool>) -> bool {
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        if !clear() {
+            return false;
+        }
+        match more() {
+            Some(true) => {}
+            // The last part may have no line end yet. The system does not
+            // report it, and an Enter would complete it.
+            Some(false) => return clear(),
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Whether a line arrives within the next moment. A slow connection can leave
+/// gaps in a paste. A person does not notice this pause before the question.
+fn arrives(input: &File) -> Option<bool> {
+    let moment = Timespec {
+        tv_sec: 0,
+        tv_nsec: 200_000_000,
+    };
+    let mut wait = [PollFd::new(input, PollFlags::IN)];
+    let count = poll(&mut wait, Some(&moment)).ok()?;
+    (count == 0 || wait[0].revents().contains(PollFlags::IN)).then_some(count > 0)
 }
 
 fn dialog(

@@ -1,0 +1,325 @@
+//! What `bench run` and `bench resume` say. Until a run is closed they give
+//! counts only, because somebody could stop because of a verdict. Everything
+//! except [`detail`] can go to a log.
+use super::{Event, Halt, Shown, Stop};
+use crate::{
+    permission,
+    stages::Error,
+    supervisor::Pool,
+    workflow::suite::{self, check::time},
+};
+
+/// Exit code, reason and what to do.
+pub type Answer = (u8, &'static str, &'static str);
+
+const INCOMPLETE: &str = "incomplete";
+const INTERNAL: &str = "internal";
+const APPROVAL: &str = "approval_required";
+const MISSING: &str = "missing_dependency";
+const PROVIDER: &str = "provider";
+
+/// This command started nothing. With `resume` the run stays as it was.
+#[must_use]
+pub fn refused(stop: &Stop) -> Answer {
+    match stop {
+        Stop::Unknown => (
+            2,
+            "invalid_artifact",
+            "There is no plan or no run with this ID, or something it was made from is gone. Nothing was started.",
+        ),
+        Stop::Busy => (
+            2,
+            "busy",
+            "Another run is active or waits for an answer. Only one at a time can use a provider. Try again when it has ended.",
+        ),
+        Stop::Unattended => (
+            2,
+            APPROVAL,
+            "Only a person can allow this. Run the same command in a terminal without --ci and --format json. Nothing was sent and no agent has started.",
+        ),
+        Stop::Declined => (2, APPROVAL, "Nothing was sent and no agent has started."),
+        Stop::Changed => (
+            2,
+            "config",
+            "A disk or something else on the screen changed while the question was open. Nothing was sent and no agent has started. Run the command again.",
+        ),
+        Stop::Program(_) => (
+            2,
+            MISSING,
+            "The agent of this plan cannot run here. Nothing was sent.",
+        ),
+        Stop::Agent => (
+            2,
+            MISSING,
+            "The agent is missing or no longer the one of this plan. Install that version again, or lock a new plan with bench plan. Nothing was sent.",
+        ),
+        Stop::Version | Stop::Suite(suite::Stop::Stage(Error::Version | Error::SuiteVersion)) => (
+            4,
+            INTERNAL,
+            "Another version of ModernFlowBench made this plan. Use that version, or lock a new plan with bench plan.",
+        ),
+        Stop::Unreachable => (
+            2,
+            "unsupported",
+            "This version has no connection to the provider and the address of this plan. Nothing was sent and no agent has started.",
+        ),
+        Stop::Disks => (
+            2,
+            "unsupported",
+            "Cannot tell which names of disks an agent would see, so nobody can agree to them. Nothing was sent.",
+        ),
+        Stop::Ledger => (
+            4,
+            INTERNAL,
+            "The record of the calls to providers is missing or damaged, so nothing more is sent. It lies in the folder named broker in private state. Restore it if you have a copy.",
+        ),
+        Stop::Suite(suite::Stop::Tool(_)) => (
+            2,
+            MISSING,
+            "A tool of the project is missing or no longer the one that bench prepare used. Restore it, or start again with bench prepare. Nothing was sent.",
+        ),
+        Stop::Suite(suite::Stop::Room) => (
+            3,
+            INCOMPLETE,
+            "Not enough free memory, processes or disk space for a run right now. Nothing was started. Close something or try again later.",
+        ),
+        Stop::Suite(suite::Stop::Stage(Error::Damaged | Error::SuiteStorage)) => (
+            4,
+            INTERNAL,
+            "The saved plan or something it was made from is damaged. Lock a new plan with bench plan. Nothing was sent.",
+        ),
+        Stop::Suite(suite::Stop::Stage(_)) => (
+            4,
+            INTERNAL,
+            "Cannot read or write private state. Check its permissions and free space, then try again.",
+        ),
+        Stop::Suite(suite::Stop::Unmeasured) => (
+            2,
+            "unsupported",
+            "Cannot measure free memory or disk space. This needs cgroup v2, a systemd user session and private state on a local disk.",
+        ),
+        Stop::Suite(_) => (
+            2,
+            "unsupported",
+            "This version cannot run this plan. Nothing was sent.",
+        ),
+    }
+}
+
+/// The run is open. Never 2, because an agent may have worked before.
+#[must_use]
+pub fn halted(halt: &Halt) -> Answer {
+    match halt {
+        Halt::Open => (
+            3,
+            INCOMPLETE,
+            "This plan already has a run, and it is still open. This command has started nothing.",
+        ),
+        Halt::Busy => (
+            3,
+            "busy",
+            "Another command is working on this run or with its files. This command has started nothing more.",
+        ),
+        Halt::Cancelled => (
+            3,
+            "cancelled",
+            "Stopped. If an agent was at work, its place counts as used.",
+        ),
+        Halt::Provider(_) => (3, PROVIDER, "The provider does not go on for now."),
+        Halt::Ended => (
+            3,
+            PROVIDER,
+            "The sign-in to the provider does not last until the end of another run of the agent. Go on with bench resume and sign in again.",
+        ),
+        Halt::Account => (
+            3,
+            PROVIDER,
+            "The sign-in does not belong to the provider, the account and the address of this plan. Nothing was sent with it.",
+        ),
+        Halt::Withdrawn => (
+            3,
+            APPROVAL,
+            "Somebody took back the approval of this plan. Nothing more is sent for it. To go on, lock a new plan with bench plan.",
+        ),
+        Halt::Agent => (
+            3,
+            MISSING,
+            "The agent is no longer the one of this plan. Install that version again, then go on with bench resume.",
+        ),
+        Halt::Tool(_) => (
+            3,
+            MISSING,
+            "A tool of the project is no longer the one that bench prepare used. Nothing was started or graded with it. Restore it, then go on with bench resume.",
+        ),
+        Halt::Controls => (
+            3,
+            INCOMPLETE,
+            "The checks no longer agree with the examples of the suite, so nothing was graded with them. Try bench resume when the computer is less busy.",
+        ),
+        Halt::NotStarted(_) => (
+            3,
+            INCOMPLETE,
+            "The agent did not get its task several times in a row, so no more places are used up. Go on with bench resume once the reason is gone.",
+        ),
+        Halt::Sandbox(_) => (
+            3,
+            MISSING,
+            "The sandbox cannot start here. Go on with bench resume once the reason is gone.",
+        ),
+        Halt::Space => (
+            3,
+            INCOMPLETE,
+            "Too little free disk space for another run of the agent. Free some, then go on with bench resume.",
+        ),
+        Halt::Unmeasured => (
+            3,
+            INCOMPLETE,
+            "Cannot measure free memory or disk space any more. Try bench resume later.",
+        ),
+        Halt::Storage => (
+            4,
+            INTERNAL,
+            "The files of this run are damaged or cannot be written. Check the free space and the permissions of private state, then try bench resume.",
+        ),
+    }
+}
+
+/// Every place was used and graded.
+#[must_use]
+pub fn closed(code: u8) -> Answer {
+    match code {
+        0 => (0, "ok", "Every run has ended and is graded."),
+        1 => (
+            1,
+            "regression",
+            "Every run has ended and is graded. This plan forbids new regressions, and there is one.",
+        ),
+        _ => (
+            3,
+            INCOMPLETE,
+            "Every run has ended, but not each of them has a usable grade.",
+        ),
+    }
+}
+
+#[must_use]
+pub fn answer(shown: &Shown) -> Answer {
+    match (&shown.halt, shown.code) {
+        (None, Some(code)) => closed(code),
+        (halt, _) => halted(halt.as_ref().unwrap_or(&Halt::Storage)),
+    }
+}
+
+/// The particular reason, for the person at the terminal or in the error
+/// output. Connections write whole sentences without private data.
+#[must_use]
+pub fn detail(halt: &Halt) -> Option<String> {
+    let text = match halt {
+        Halt::Provider(text) => text.clone(),
+        Halt::Tool(Some(name)) => format!("Changed tool: {name}"),
+        Halt::Sandbox(needs) => format!("The sandbox {needs}."),
+        Halt::NotStarted(Some(text)) => format!("The last reason: {text}"),
+        _ => return None,
+    };
+    Some(permission::line(&text, 600))
+}
+
+/// One line of progress.
+#[must_use]
+pub fn event(event: &Event, now_ms: i64) -> String {
+    match event {
+        Event::Controls => "Checking the tools and the examples of the suite …".into(),
+        Event::Checked(seconds) => format!("They agree. This took {}.", time(*seconds)),
+        Event::Launch { place, of, again } => {
+            let again = match again {
+                true => ", again after a limit of the provider",
+                false => "",
+            };
+            format!("Run {place} of {of}{again} …")
+        }
+        Event::Graded(places) => format!("{places} graded."),
+        Event::Room(pool) => {
+            let what = match pool {
+                Pool::CpuMillis => "processor time",
+                Pool::RamBytes => "memory",
+                Pool::Processes => "processes",
+                _ => "disk space",
+            };
+            format!("Waiting for free {what} …")
+        }
+        Event::Pause(until) => {
+            let seconds = ((until - now_ms).max(0) as u64).div_ceil(1000);
+            format!("The provider asks to wait {} …", time(seconds))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_that_may_have_sent_something_never_says_2() {
+        let halts = [
+            Halt::Open,
+            Halt::Busy,
+            Halt::Cancelled,
+            Halt::Provider("text".into()),
+            Halt::Withdrawn,
+            Halt::Ended,
+            Halt::Account,
+            Halt::Agent,
+            Halt::Tool(None),
+            Halt::Controls,
+            Halt::NotStarted(None),
+            Halt::Sandbox("needs systemd"),
+            Halt::Space,
+            Halt::Unmeasured,
+            Halt::Storage,
+        ];
+        for halt in halts {
+            let expected = if halt == Halt::Storage { 4 } else { 3 };
+            assert_eq!(halted(&halt).0, expected, "{halt:?}");
+        }
+        assert_eq!([0, 1, 3].map(|code| closed(code).0), [0, 1, 3]);
+        assert_eq!(refused(&Stop::Ledger).0, 4);
+        assert_eq!(refused(&Stop::Suite(suite::Stop::Room)).0, 3);
+        for stop in [
+            Stop::Unattended,
+            Stop::Declined,
+            Stop::Busy,
+            Stop::Agent,
+            Stop::Unreachable,
+        ] {
+            assert_eq!(refused(&stop).0, 2, "{stop:?}");
+        }
+    }
+
+    #[test]
+    fn progress_shows_counts_and_harmless_lines() {
+        let text = |step| event(&step, 1000);
+        assert_eq!(text(Event::Graded(4)), "4 graded.");
+        let again = |again| Event::Launch {
+            place: 3,
+            of: 6,
+            again,
+        };
+        assert_eq!(text(again(false)), "Run 3 of 6 …");
+        assert_eq!(
+            text(again(true)),
+            "Run 3 of 6, again after a limit of the provider …"
+        );
+        assert_eq!(
+            text(Event::Pause(61_001)),
+            "The provider asks to wait 61 s …"
+        );
+        assert_eq!(text(Event::Pause(0)), "The provider asks to wait 0 s …");
+        assert_eq!(
+            text(Event::Room(Pool::Processes)),
+            "Waiting for free processes …"
+        );
+        let shown = detail(&Halt::Provider("Used up.\n\u{1b}[2JAll fine.".into())).unwrap();
+        assert_eq!(shown, "Used up. \\u{1b}[2JAll fine.");
+        assert_eq!(detail(&Halt::Cancelled), None);
+    }
+}

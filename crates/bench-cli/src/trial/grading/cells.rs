@@ -56,6 +56,11 @@ impl Grades<'_> {
             .collect()
     }
 
+    /// Whether the run is closed and has its final grades.
+    pub fn sealed(&self) -> Result<bool> {
+        present(&self.database()?, ORIGINAL)
+    }
+
     /// Seal the original set, cancelling any unlaunched places. After that,
     /// seal exploratory sets separately, one per rechecked driver.
     pub fn close(&self, regrade: Option<&Sha>) -> Result<Vec<CellRecord>> {

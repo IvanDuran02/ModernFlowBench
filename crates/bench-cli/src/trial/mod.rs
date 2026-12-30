@@ -50,6 +50,7 @@ use watch::{Reading, Watch};
 
 pub use disks::disks;
 pub use journal::{Receipt, computer::Computer};
+pub(crate) use pooled::demand;
 
 /// Memory that a worker needs at least, besides its own file and those of its
 /// arm. The lab checks that this is enough for a script.
@@ -143,6 +144,16 @@ impl Turn {
     #[must_use]
     pub fn place(&self) -> &Cell {
         &self.place
+    }
+    /// Its number in the schedule, from 1.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.cell + 1
+    }
+    /// Whether a limit of the provider ended an earlier attempt at this place.
+    #[must_use]
+    pub fn repeats(&self) -> bool {
+        self.retry_of.is_some()
     }
     /// What someone has to approve before the worker of this attempt may use
     /// inference. The data is the same for all attempts, as the broker demands:
@@ -1370,4 +1381,4 @@ mod lab;
 #[cfg(test)]
 mod pilot;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

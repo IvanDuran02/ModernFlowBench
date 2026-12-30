@@ -123,6 +123,11 @@ impl Lab {
     }
 }
 
+thread_local! {
+    /// A tool of every [`Fake`] changed.
+    pub(in crate::workflow) static CHANGED: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Knows every body of the example and runs nothing.
 #[derive(Default)]
 pub(in crate::workflow) struct Fake {
@@ -131,9 +136,13 @@ pub(in crate::workflow) struct Fake {
     /// The driver gives no answer from this call on.
     pub lost: Option<usize>,
     /// Any tool changes after this call.
-    changed: Option<usize>,
+    pub changed: Option<usize>,
     /// Every answer is almost as long as one can be.
     long: bool,
+    /// A limit that stops a check would lose the whole observation.
+    pub strict: bool,
+    /// Whether it held in each call.
+    pub stricts: Vec<bool>,
 }
 
 fn cost(source: &str, n: usize) -> Option<usize> {
@@ -169,9 +178,15 @@ fn cost(source: &str, n: usize) -> Option<usize> {
     })
 }
 
+impl Judge for Fake {
+    fn strictly(&mut self, on: bool) {
+        self.strict = on;
+    }
+}
+
 impl Driver for Fake {
     fn identity(&self) -> String {
-        if self.changed.is_some_and(|call| self.calls > call) {
+        if CHANGED.get() || self.changed.is_some_and(|call| self.calls > call) {
             return String::new();
         }
         self.pin.as_ref().unwrap().digest()
@@ -181,6 +196,7 @@ impl Driver for Fake {
     }
     fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], _: u64) -> Observation {
         self.calls += 1;
+        self.stricts.push(self.strict);
         if self.lost.is_some_and(|call| self.calls >= call) {
             return Observation::Lost;
         }

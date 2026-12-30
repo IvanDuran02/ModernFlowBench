@@ -3,7 +3,7 @@
 use super::{Inputs, Selection};
 use crate::workflow::{
     prepare::shown,
-    suite::check::{LISTED, time},
+    suite::check::{LISTED, exact, time},
 };
 use modernflowbench_core::suite::{Draft, Profile};
 use serde_json::Value;
@@ -201,14 +201,6 @@ pub(super) fn screen(selection: &Selection, inputs: &Inputs, draft: &Draft) -> S
             .into(),
     );
     lines.join("\n")
-}
-
-/// A limit that somebody agrees to is never rounded.
-fn exact(seconds: u64) -> String {
-    match seconds % 60 {
-        0 => time(seconds),
-        _ => format!("{seconds} s"),
-    }
 }
 
 fn times(count: u64) -> String {

@@ -1,0 +1,94 @@
+//! What a person reads before an agent starts and anything is sent. The stored
+//! permission belongs to this text, so another name of a disk asks again.
+use super::Job;
+use crate::{
+    permission::line,
+    workflow::{
+        prepare::shown,
+        suite::check::{exact, time},
+    },
+};
+use modernflowbench_core::suite::Namespace;
+
+pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
+    let (agent, route) = (&job.agent, &job.agent.subscription);
+    let places = job.plan.schedule().len() as u64;
+    let attempts = places * (1 + agent.max_retries);
+    let (seconds, calls) = (job.plan.timeout_seconds(), agent.calls_per_attempt);
+    let mut lines = Vec::new();
+    let mut entry = |head: &str, text: &[&str]| {
+        for (n, text) in text.iter().enumerate() {
+            let head = if n == 0 { head } else { "" };
+            lines.push(format!("{head:<11}{text}"));
+        }
+    };
+    entry("Plan", &[&format!("plan_{}", &**id)]);
+    let project = shown(&job.project.to_string_lossy());
+    entry("Project", &[&format!("{project}, as the suite has it")]);
+    let program = shown(&agent.program);
+    let program = format!("OpenCode at {program}, fixed by checksum");
+    entry("Agent", &[&program]);
+    let effort = match &agent.effort {
+        Some(effort) => format!("effort {}", &**effort),
+        None => "effort not set, the provider decides".into(),
+    };
+    entry("Model", &[&format!("{}, {effort}", shown(&agent.model))]);
+    entry("Provider", &[&shown(&route.provider)]);
+    entry("Account", &[&shown(&route.account)]);
+    entry("Address", &[&shown(&route.destination)]);
+    entry(
+        "Sends",
+        &[
+            "The text of each task, and whatever the agent reads or a command shows it.",
+            "This can be any part of the project that its arm has. The provider",
+            "handles it under its own rules.",
+        ],
+    );
+    if !job.disks.is_empty() {
+        // Each of them counts, so none is left out.
+        let disks = job.disks.iter().map(|name| format!("  {name}"));
+        let disks: Vec<_> = disks.collect();
+        let mut text =
+            vec!["Names of disks and folders of this computer. An agent can read and send them:"];
+        text.extend(disks.iter().map(String::as_str));
+        entry("Also seen", &text);
+    }
+    let runs = exact(seconds);
+    let runs = format!("{places}, each for up to {runs} and {calls} calls to the model");
+    let more = attempts - places;
+    let more = format!("and up to {more} more if a limit of the provider ends one");
+    let runs = [runs.as_str(), &more];
+    entry("Runs", &runs[..1 + usize::from(attempts > places)]);
+    let most = time(attempts * seconds);
+    let most = format!("{} calls in {most}, plus the checks", attempts * calls);
+    entry("At most", &[&most]);
+    entry(
+        "Costs",
+        &[
+            "You declare this as a subscription. It can still cost extra, for example",
+            "when the included usage is used up. This program cannot prevent that.",
+        ],
+    );
+    let notes: Vec<_> = notes.iter().map(|note| line(note, 300)).collect();
+    let notes: Vec<_> = notes.iter().map(String::as_str).collect();
+    entry("Connection", &notes);
+    entry(
+        "Sandbox",
+        &[
+            "The agent has no network of its own and no access to your home folder.",
+            "Its edits are built and tested without network as well.",
+        ],
+    );
+    entry(
+        "Meanwhile",
+        &[
+            "Do not update the system or its tools before all runs have ended.",
+            "Ctrl+C stops it. A run of the agent that has started then counts as used.",
+        ],
+    );
+    entry(
+        "Keeps",
+        &["Edits, answers and grades in private state, and this permission."],
+    );
+    lines.join("\n")
+}

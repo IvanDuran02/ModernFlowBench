@@ -1,0 +1,829 @@
+use super::*;
+use crate::{
+    broker::{Billing, Refusal as Declined, Session},
+    prepare::tests::discovery::without_sandbox,
+    trial::tests::{
+        OPENING_MS,
+        agent::{Agents, Worker},
+    },
+    workflow::{
+        plan::tests::{Desk, install},
+        suite::check::tests::{CHANGED, Fake},
+    },
+};
+use serde_json::Value;
+use std::{
+    cell::{Cell, RefCell},
+    os::unix::fs::PermissionsExt,
+    sync::Arc,
+};
+
+const MUCH: u64 = 1 << 40;
+const LITTLE: u64 = 1 << 30;
+const SOLVED: &str = "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    (n - n / 10) * 7\n}\n";
+
+type Opened = Box<dyn FnMut(usize)>;
+type Change = fn(&mut Session);
+
+/// A locked plan of two tasks in three arms, and everything around a run that
+/// would need a sandbox, an agent or an account.
+struct Bench {
+    desk: Desk,
+    id: Namespace,
+    agents: Agents,
+    verifier: RefCell<Fake>,
+    disks: RefCell<Vec<String>>,
+    /// Free memory, one value per look, and then always enough.
+    free: RefCell<Vec<u64>>,
+    waits: Cell<usize>,
+    /// What one look at the memory takes, and what happens at the first.
+    pace: Cell<i64>,
+    waited: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// Added to the clock.
+    late: Cell<i64>,
+    /// Runs when an open run is looked at for the next launch.
+    opened: RefCell<Option<Opened>>,
+    opens: Cell<usize>,
+}
+
+fn body() -> Value {
+    json!({"model":"example/Model-1.5","reasoning_effort":"high","max_completion_tokens":32000,
+        "stream":true,"stream_options":{"include_usage":true},
+        "messages":[{"role":"user","content":"What now?"}],"tools":[]})
+}
+
+fn solve(worker: &mut Worker<'_>, _: &str) {
+    if worker.ask(1, &body()).is_some() {
+        worker.write("src/lib.rs", SOLVED);
+        worker.answer();
+    }
+}
+
+/// Somebody at the terminal, the provider, and what they saw.
+struct Visit {
+    answer: Option<Box<dyn FnMut() -> bool>>,
+    model: Model,
+    cancel: Arc<AtomicBool>,
+    log: Vec<Event>,
+    asked: Vec<String>,
+}
+
+struct Model {
+    reply: Box<dyn FnMut(usize) -> (Simulated, String)>,
+    calls: usize,
+    connected: usize,
+    /// How often another launch is fine.
+    ready: usize,
+    refuse: Option<String>,
+    window: u8,
+    session: Box<dyn Fn(&mut Session)>,
+    address: &'static str,
+    seen: Vec<String>,
+}
+
+impl Provider for Model {
+    fn notes(&self, to: &Account) -> Option<Vec<String>> {
+        let known = to.destination == self.address;
+        known.then(|| vec!["A stand-in that costs nothing.".into()])
+    }
+    fn connect(&mut self, broker: &Broker, route: Route, to: &Account) -> Result<(), String> {
+        assert_eq!(to.account, "personal");
+        self.connected += 1;
+        if let Some(text) = &self.refuse {
+            return Err(text.clone());
+        }
+        assert_eq!(route.billing, Billing::Subscription);
+        let mut session = Session {
+            route,
+            window: Id::of(&[self.window]),
+            expires_boot_ms: boot_ms() + 2_000_000,
+            proof: None,
+            guaranteed_through_ms: 0,
+        };
+        (self.session)(&mut session);
+        broker.sign_in(session).map_err(|e| format!("{e:?}"))
+    }
+    fn ready(&mut self, _: &Broker) -> Result<(), String> {
+        let left = self.ready.checked_sub(1);
+        self.ready = left.ok_or("The weekly limit is used up.")?;
+        Ok(())
+    }
+    fn seen(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.seen)
+    }
+    fn reply(&mut self, input: &str) -> (Simulated, String) {
+        assert!(input.contains("example/Model-1.5"), "{input}");
+        self.calls += 1;
+        let reply = (self.reply)(self.calls);
+        if matches!(reply.0, Simulated::Refused(_)) {
+            self.seen = vec![
+                "429, no known type\n2 all fine".into(),
+                "retry after 45 s".into(),
+            ];
+        }
+        reply
+    }
+}
+
+fn accepted(n: usize) -> (Simulated, String) {
+    let message = json!({"role":"assistant","content":"Edit it."});
+    let text = json!({"choices":[{"message":message,"finish_reason":"stop"}]});
+    // A provider never uses a name twice, not even for another command.
+    let provider_key = Id::of(format!("{n} {:?}", std::time::Instant::now()).as_bytes());
+    (
+        Simulated::Demand {
+            provider_key,
+            units: 300,
+        },
+        text.to_string(),
+    )
+}
+
+fn used_up() -> (Simulated, String) {
+    let reset_boot_ms = Some(boot_ms() + 60_000);
+    let limit = Declined::Allowance { reset_boot_ms };
+    (Simulated::Refused(limit), String::new())
+}
+
+impl Visit {
+    /// Nobody can answer.
+    fn alone() -> Self {
+        Self {
+            answer: None,
+            model: Model {
+                reply: Box::new(accepted),
+                calls: 0,
+                connected: 0,
+                ready: usize::MAX,
+                refuse: None,
+                window: 1,
+                session: Box::new(|_| ()),
+                address: "https://models.example.com/v1",
+                seen: vec![],
+            },
+            cancel: Arc::default(),
+            log: vec![],
+            asked: vec![],
+        }
+    }
+    fn saying(answer: bool) -> Self {
+        Self::doing(move || answer)
+    }
+    fn doing(answer: impl FnMut() -> bool + 'static) -> Self {
+        Self {
+            answer: Some(Box::new(answer)),
+            ..Self::alone()
+        }
+    }
+    /// Everything that happened, without the time of a recheck.
+    fn events(&self) -> Vec<String> {
+        let line = |event: &Event| match event {
+            Event::Controls => "controls".into(),
+            Event::Checked(_) => "checked".into(),
+            Event::Launch { place, of, again } => {
+                format!("{} {place}/{of}", if *again { "again" } else { "launch" })
+            }
+            Event::Graded(n) => format!("graded {n}"),
+            Event::Room(pool) => format!("{pool:?}"),
+            Event::Pause(_) => "pause".into(),
+        };
+        self.log.iter().map(line).collect()
+    }
+}
+
+impl Machine for Bench {
+    fn install(&self, agent: &Preset) -> trial::Result<Installed> {
+        install(agent)
+    }
+    fn disks(&self) -> trial::Result<Vec<String>> {
+        Ok(self.disks.borrow().clone())
+    }
+    fn tools(&self, toolchain: &Path) -> prepare::Result<Installation> {
+        let (_, tools) = rust::library(toolchain, "any")?;
+        Ok(without_sandbox(&self.desk.lab.case.dir.0)(tools))
+    }
+    fn create(&self, dir: &Path, job: &Job, stamp: Stamp) -> trial::Result<()> {
+        let (agent, tools) = self.worker(job)?;
+        let limits = job.agent.limits();
+        self.agents
+            .create(dir, &job.plan, stamp, agent, tools, limits)
+    }
+    fn open<'p>(&self, dir: &Path, job: &'p Job) -> trial::Result<Runner<'p>> {
+        self.opens.set(self.opens.get() + 1);
+        if let Some(action) = &mut *self.opened.borrow_mut() {
+            action(self.opens.get());
+        }
+        let (agent, tools) = self.worker(job)?;
+        self.agents.open(dir, &job.plan, agent, tools)
+    }
+    fn judge(
+        &self,
+        _: &Path,
+        _: &Grading,
+        work: &mut dyn FnMut(&mut dyn Judge) -> Option<Halt>,
+    ) -> Result<Option<Halt>, suite::Stop> {
+        Ok(work(&mut *self.verifier.borrow_mut()))
+    }
+    fn free(&self, _: &Path) -> Result<Limits, suite::Stop> {
+        let mut free = self.free.borrow_mut();
+        let ram_bytes = if free.is_empty() {
+            MUCH
+        } else {
+            free.remove(0)
+        };
+        Ok(Limits {
+            cpu_millis: 100_000,
+            ram_bytes,
+            processes: 1 << 20,
+            scratch_bytes: 1 << 50,
+            files: 1 << 40,
+        })
+    }
+    fn now(&self) -> i64 {
+        boot_ms() + self.late.get()
+    }
+    fn wait(&self) {
+        self.waits.set(self.waits.get() + 1);
+        self.late.set(self.late.get() + self.pace.get());
+        if let Some(action) = self.waited.take() {
+            action();
+        }
+    }
+}
+
+impl Bench {
+    fn new() -> Option<Self> {
+        Self::with(solve)
+    }
+    fn with(work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static) -> Option<Self> {
+        let desk = Desk::new()?;
+        let id = desk.lock(&mut |_| true).unwrap();
+        let id = id["plan_".len()..].to_owned().try_into().unwrap();
+        Some(Self {
+            verifier: desk.fake().into(),
+            agents: Agents::new(work),
+            disks: vec!["ann--laptop-root".to_owned()].into(),
+            free: RefCell::default(),
+            waits: Cell::default(),
+            pace: Cell::new(1000),
+            waited: RefCell::default(),
+            late: Cell::default(),
+            opened: RefCell::default(),
+            opens: Cell::default(),
+            desk,
+            id,
+        })
+    }
+    fn state(&self) -> &Path {
+        self.desk.lab.state()
+    }
+    fn dir(&self) -> PathBuf {
+        self.state().join(RUNS).join(format!("run_{}", &*self.id))
+    }
+    fn room(&self, looks: &[u64]) {
+        self.free.replace(looks.to_vec());
+    }
+    fn go(&self, how: How, visit: &mut Visit) -> Result<Shown, Stop> {
+        let Visit {
+            answer,
+            model,
+            cancel,
+            log,
+            asked,
+        } = visit;
+        let person = answer.is_some();
+        let mut ask = |screen: &str| {
+            asked.push(screen.to_owned());
+            (answer.as_mut().unwrap())()
+        };
+        let mut tell = |event: Event| log.push(event);
+        run_with(
+            self,
+            self.state(),
+            &self.id,
+            how,
+            Hands {
+                ask: person.then_some(&mut ask as Ask),
+                provider: model,
+                cancel,
+                tell: &mut tell,
+            },
+        )
+    }
+}
+
+fn places(progress: Progress) -> (usize, usize) {
+    (progress.launched, progress.graded)
+}
+
+fn turn(place: usize) -> [String; 2] {
+    [format!("launch {place}/6"), format!("graded {place}")]
+}
+
+#[test]
+fn one_yes_grades_each_result_before_the_next_launch() {
+    let Some(bench) = Bench::new() else { return };
+    let grants = bench.desk.lab.grants();
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!((shown.places, places(shown.progress)), (6, (6, 6)));
+    assert_eq!(shown.run_id, format!("run_{}", &*bench.id));
+    let mut expected = vec!["controls".to_owned(), "checked".into()];
+    expected.extend((1..=6).flat_map(turn));
+    assert_eq!(visit.events(), expected);
+    assert_eq!((visit.asked.len(), visit.model.calls), (1, 6));
+    assert_eq!(visit.model.connected, 1);
+    assert_eq!(bench.desk.lab.grants(), grants + 1);
+
+    // A second one asks nothing and launches nothing.
+    let mut visit = Visit::saying(true);
+    for how in [How::First, How::Again] {
+        let shown = bench.go(how, &mut visit).unwrap();
+        assert_eq!((shown.halt, shown.code), (None, Some(0)));
+        assert_eq!(places(shown.progress), (6, 6));
+    }
+    assert!(visit.asked.is_empty() && visit.log.is_empty() && visit.model.connected == 0);
+}
+
+/// Files and folders of private state that only a run makes.
+fn traces(bench: &Bench) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(bench.state())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name == RUNS || name.contains(LEDGER) || name.starts_with("grant_"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn nothing_starts_without_a_yes_to_this_screen() {
+    let Some(bench) = Bench::new() else { return };
+    let before = traces(&bench);
+    let refused = |mut visit: Visit| {
+        let stop = bench.go(How::First, &mut visit).err().unwrap();
+        assert!(visit.log.is_empty() && visit.model.connected == 0);
+        assert_eq!(visit.model.calls, 0);
+        assert_eq!(traces(&bench), before, "{stop:?}");
+        stop
+    };
+    assert!(matches!(refused(Visit::alone()), Stop::Unattended));
+    assert!(matches!(refused(Visit::saying(false)), Stop::Declined));
+    let unknown = bench.go(How::Again, &mut Visit::saying(true)).err();
+    assert!(matches!(unknown, Some(Stop::Unknown)), "{unknown:?}");
+
+    let mut visit = Visit::saying(true);
+    visit.model.address = "https://elsewhere.example.com";
+    assert!(matches!(refused(visit), Stop::Unreachable));
+
+    // Little memory now would only make the person wait after the yes.
+    bench.room(&[LITTLE]);
+    let room = refused(Visit::saying(true));
+    assert!(matches!(room, Stop::Suite(suite::Stop::Room)), "{room:?}");
+}
+
+#[test]
+fn a_change_while_the_question_is_open_starts_nothing() {
+    let Some(bench) = Bench::new() else { return };
+    let bench = std::rc::Rc::new(bench);
+    let before = traces(&bench);
+    let program = bench.desk.program();
+    let approved = fs::read(&program).unwrap();
+    let toolchain = bench.desk.lab.case.root.with_file_name("rust");
+    let cargo = toolchain.join("bin/cargo");
+    let tool = fs::read(&cargo).unwrap();
+    for change in ["disk", "agent", "tool", "plan"] {
+        let (inside, path, file) = (bench.clone(), program.clone(), cargo.clone());
+        let mut visit = Visit::doing(move || {
+            match change {
+                "disk" => inside.disks.borrow_mut().push("bens-usb-stick".into()),
+                "agent" => fs::write(&path, "another program").unwrap(),
+                "tool" => fs::write(&file, "another tool").unwrap(),
+                _ => {
+                    let name = format!("stage_launch_{}.json", &*inside.id);
+                    fs::remove_file(inside.state().join(name)).unwrap();
+                }
+            }
+            true
+        });
+        let stop = bench.go(How::First, &mut visit).err().unwrap();
+        let expected = match change {
+            "disk" => matches!(stop, Stop::Changed),
+            "agent" => matches!(stop, Stop::Agent),
+            "tool" => {
+                matches!(&stop, Stop::Suite(suite::Stop::Tool(Some(name))) if name.ends_with("cargo"))
+            }
+            _ => matches!(stop, Stop::Unknown),
+        };
+        assert!(expected, "{change}: {stop:?}");
+        assert_eq!(visit.asked.len(), 1);
+        assert_eq!(traces(&bench), before, "{change}");
+        assert!(visit.model.connected == 0 && visit.log.is_empty());
+        bench.disks.borrow_mut().truncate(1);
+        fs::write(&program, &approved).unwrap();
+        fs::write(&cargo, &tool).unwrap();
+    }
+}
+
+/// An agent that does something else with its first tasks.
+fn after(
+    count: usize,
+    first: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static,
+) -> impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static {
+    let left = std::sync::atomic::AtomicUsize::new(count);
+    move |worker, prompt| {
+        let more = left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        match more {
+            Ok(_) => first(worker, prompt),
+            Err(_) => solve(worker, prompt),
+        }
+    }
+}
+
+#[test]
+fn a_result_without_a_grade_is_graded_before_anything_else_starts() {
+    let Some(bench) = Bench::new() else { return };
+    // Two looks at the start, then one each for the controls and the launch.
+    // After the trial there is too little for its grade, and somebody stops.
+    bench.room(&[MUCH, MUCH, MUCH, MUCH, LITTLE]);
+    let mut visit = Visit::saying(true);
+    let cancel = visit.cancel.clone();
+    let stop = move || cancel.store(true, Ordering::Relaxed);
+    bench.waited.replace(Some(Box::new(stop)));
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (Some(Halt::Cancelled), None));
+    assert_eq!(places(shown.progress), (1, 0));
+    let events = ["controls", "checked", "launch 1/6", "RamBytes"];
+    assert_eq!(visit.events(), events);
+
+    // Another `run` launches nothing and tells the same.
+    let shown = bench.go(How::First, &mut Visit::saying(true)).unwrap();
+    assert_eq!(shown.halt, Some(Halt::Open));
+    assert_eq!(places(shown.progress), (1, 0));
+
+    // The permission still holds, so nobody has to be there for it.
+    let mut visit = Visit::alone();
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    let mut expected = vec!["controls".to_owned(), "checked".into(), "graded 1".into()];
+    expected.extend((2..=6).flat_map(turn));
+    assert_eq!(visit.events(), expected);
+    assert_eq!(visit.model.calls, 5);
+}
+
+#[test]
+fn a_cancelled_attempt_counts_as_used() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    let bench = Bench::with(after(1, move |worker, _| {
+        stop.store(true, Ordering::Relaxed);
+        worker.stay();
+    }));
+    let Some(bench) = bench else { return };
+    let mut visit = Visit::saying(true);
+    visit.cancel = cancel;
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(shown.halt, Some(Halt::Cancelled));
+    assert_eq!(visit.model.calls, 0);
+    let mut visit = Visit::alone();
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    // One place has no verdict, so the evaluation is not complete.
+    assert_eq!((shown.halt, shown.code), (None, Some(3)));
+    assert_eq!(places(shown.progress), (6, 6));
+    assert!(!visit.events().contains(&"launch 1/6".to_owned()));
+}
+
+fn text(shown: &Shown) -> &str {
+    match &shown.halt {
+        Some(Halt::Provider(text)) => text,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_used_up_allowance_goes_on_only_in_a_new_window() {
+    let Some(bench) = Bench::new() else { return };
+    let mut visit = Visit::saying(true);
+    visit.model.reply = Box::new(|n| if n == 3 { used_up() } else { accepted(n) });
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert!(text(&shown).contains("allowance used up. Reset expected in"));
+    // The attempt that it ended does not decide its place.
+    assert_eq!(places(shown.progress), (3, 3));
+    assert_eq!(visit.model.calls, 3);
+    let log = bench.dir().join(SEEN);
+    let mode = fs::metadata(&log).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let kept = "3 429, no known type 2 all fine\n3 retry after 45 s\n";
+    assert_eq!(fs::read_to_string(&log).unwrap(), kept);
+
+    let mut visit = Visit::alone();
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert!(text(&shown).contains("Reset expected in"));
+    assert_eq!((visit.model.connected, visit.model.calls), (1, 0));
+
+    let mut visit = Visit::alone();
+    visit.model.window = 2;
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert!(visit.events().contains(&"again 3/6".to_owned()));
+}
+
+#[test]
+fn a_connection_that_is_not_ready_costs_no_attempt() {
+    let Some(bench) = Bench::new() else { return };
+    // Nobody types a key after Ctrl+C.
+    let mut visit = Visit::saying(true);
+    visit.cancel.store(true, Ordering::Relaxed);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(
+        (shown.halt, visit.model.connected),
+        (Some(Halt::Cancelled), 0)
+    );
+
+    let mut visit = Visit::alone();
+    visit.model.refuse = Some("This key is not valid.".into());
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!(text(&shown), "This key is not valid.");
+    assert!(visit.log.is_empty());
+
+    // A sign-in for something else, and one that ends too early.
+    let sessions: [(Change, Halt); 3] = [
+        (
+            |session| session.route.account = Id::of(b"another"),
+            Halt::Account,
+        ),
+        (|session| session.expires_boot_ms = 0, Halt::Ended),
+        (
+            |session| session.expires_boot_ms = boot_ms() + 60_000,
+            Halt::Ended,
+        ),
+    ];
+    for (change, halt) in sessions {
+        let mut visit = Visit::alone();
+        visit.model.session = Box::new(change);
+        let shown = bench.go(How::Again, &mut visit).unwrap();
+        assert_eq!(shown.halt, Some(halt));
+        assert_eq!((places(shown.progress), visit.model.calls), ((0, 0), 0));
+    }
+
+    // It is asked before every launch.
+    let mut visit = Visit::alone();
+    visit.model.ready = 2;
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!(text(&shown), "The weekly limit is used up.");
+    assert_eq!((places(shown.progress), visit.model.calls), ((2, 2), 2));
+    assert_eq!(visit.events().last().unwrap(), "graded 2");
+}
+
+/// A run that ended after its first grade.
+fn begun() -> Option<Bench> {
+    let bench = Bench::new()?;
+    let mut visit = Visit::saying(true);
+    visit.model.ready = 1;
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(places(shown.progress), (1, 1));
+    Some(bench)
+}
+
+#[test]
+fn an_approval_that_somebody_took_back_sends_nothing() {
+    let Some(bench) = begun() else { return };
+    let id = format!("plan_{}", &*bench.id);
+    let (plan, _) = stages::launch(bench.state(), &id).unwrap();
+    let broker = ledger(bench.state()).unwrap();
+    let plan = Id::bind(("plan", plan.draft().digest()));
+    broker.withdraw_subscription(plan).unwrap();
+    drop(broker);
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!(shown.halt, Some(Halt::Withdrawn));
+    assert_eq!(places(shown.progress), (1, 1));
+    assert!(visit.log.is_empty() && visit.model.calls == 0);
+}
+
+#[test]
+fn the_ledger_serves_one_run_and_is_never_replaced() {
+    let Some(bench) = Bench::new() else { return };
+    let place = bench.state().join(LEDGER);
+    DirBuilder::new().mode(0o700).create(&place).unwrap();
+    let other = Broker::create(&place, coordinator()).unwrap();
+    // Nobody says yes first and hears only then that it was for nothing.
+    let mut visit = Visit::saying(true);
+    let stop = bench.go(How::First, &mut visit).err();
+    assert!(matches!(stop, Some(Stop::Busy)), "{stop:?}");
+    assert!(visit.asked.is_empty() && missing(&bench.dir()));
+    drop(other);
+
+    visit.model.ready = 1;
+    bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(visit.asked.len(), 1);
+    let gone = place.with_file_name("elsewhere");
+    fs::rename(&place, &gone).unwrap();
+    let stop = bench.go(How::Again, &mut Visit::saying(true)).err();
+    assert!(matches!(stop, Some(Stop::Ledger)), "{stop:?}");
+    assert!(missing(&place));
+    fs::rename(&gone, &place).unwrap();
+    let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
+    assert_eq!(shown.code, Some(0));
+}
+
+#[test]
+fn a_new_name_of_a_disk_asks_again() {
+    let Some(bench) = begun() else { return };
+    bench.disks.borrow_mut().push("bens-usb".into());
+    let mut visit = Visit::alone();
+    let stop = bench.go(How::Again, &mut visit).err();
+    assert!(matches!(stop, Some(Stop::Unattended)), "{stop:?}");
+    assert_eq!((visit.model.connected, visit.log.len()), (0, 0));
+
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.code, visit.asked.len()), (Some(0), 1));
+    assert_eq!(visit.asked[0].matches("bens-usb").count(), 1);
+}
+
+#[test]
+fn an_agent_that_never_starts_uses_up_nothing() {
+    let Some(bench) = Bench::new() else { return };
+    let agents = bench.agents.clone();
+    let broken = move |_| agents.break_next();
+    bench.opened.replace(Some(Box::new(broken)));
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(shown.halt, Some(Halt::Sandbox("did not start")));
+    assert_eq!((places(shown.progress), visit.model.calls), ((0, 0), 0));
+
+    // A sandbox that took too long to start is tried again, but not forever.
+    let slow = |late: fn(usize) -> bool| {
+        let action = move |opens| OPENING_MS.set(if late(opens) { 10_000_000 } else { 0 });
+        bench.opens.set(0);
+        bench.opened.replace(Some(Box::new(action)));
+    };
+    slow(|_| true);
+    let mut visit = Visit::alone();
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    let halt = shown.halt.unwrap();
+    assert!(matches!(halt, Halt::NotStarted(Some(_))), "{halt:?}");
+    assert_eq!((places(shown.progress), visit.model.calls), ((0, 0), 0));
+    let first = [
+        "controls",
+        "checked",
+        "launch 1/6",
+        "launch 1/6",
+        "launch 1/6",
+    ];
+    assert_eq!(visit.events(), first);
+
+    // The first opening only reads the terms. Twice in a row is fine, and
+    // later again.
+    slow(|opens| [2, 3, 5, 6].contains(&opens));
+    let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+}
+
+#[test]
+fn what_an_interrupted_start_left_is_replaced() {
+    let Some(bench) = Bench::new() else { return };
+    let runs = bench.state().join(RUNS);
+    let left = runs.join(format!("new_run_{}", &*bench.id));
+    DirBuilder::new().mode(0o700).create(&runs).unwrap();
+    DirBuilder::new().mode(0o700).create(&left).unwrap();
+    fs::write(left.join("half"), "").unwrap();
+    let shown = bench.go(How::First, &mut Visit::saying(true)).unwrap();
+    assert_eq!(shown.code, Some(0));
+    assert!(missing(&left) && missing(&bench.dir().join("half")));
+}
+
+#[test]
+fn a_changed_tool_grades_and_launches_nothing() {
+    let Some(bench) = Bench::new() else { return };
+    let cargo = bench.desk.lab.case.root.with_file_name("rust/bin/cargo");
+    let tool = fs::read(&cargo).unwrap();
+    // The controls and the first grade pass. Then a tool is another one, after
+    // the second trial and before its grade.
+    bench.room(&[MUCH, MUCH, MUCH, MUCH, MUCH, MUCH, MUCH, LITTLE]);
+    let file = cargo.clone();
+    let update = move || {
+        CHANGED.set(true);
+        fs::write(file, "another tool").unwrap();
+    };
+    bench.waited.replace(Some(Box::new(update)));
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    let Some(Halt::Tool(Some(name))) = &shown.halt else {
+        panic!("{:?}", shown.halt)
+    };
+    assert!(name.ends_with("cargo"), "{name}");
+    assert_eq!(places(shown.progress), (2, 1));
+    assert_eq!(visit.model.calls, 2);
+
+    let stop = bench.go(How::Again, &mut Visit::alone()).err();
+    assert!(
+        matches!(stop, Some(Stop::Suite(suite::Stop::Tool(_)))),
+        "{stop:?}"
+    );
+    CHANGED.set(false);
+    fs::write(&cargo, tool).unwrap();
+    let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+}
+
+#[test]
+fn a_short_lock_of_another_command_ends_nothing() {
+    let mut left = 3;
+    let opened = turns(|| {
+        left -= 1;
+        match left {
+            0 => Ok(7),
+            _ => Err(trial::Error::Busy),
+        }
+    });
+    assert_eq!(opened.unwrap(), 7);
+}
+
+#[test]
+fn a_launch_waits_for_room_and_a_long_wait_repeats_the_controls() {
+    for (pace, long) in [(1000, false), (30 * 60 * 1000, true)] {
+        let Some(bench) = Bench::new() else { return };
+        // The second launch waits twice.
+        bench.room(&[MUCH, MUCH, MUCH, MUCH, MUCH, MUCH, LITTLE, LITTLE, MUCH]);
+        bench.pace.set(pace);
+        let mut visit = Visit::saying(true);
+        let shown = bench.go(How::First, &mut visit).unwrap();
+        assert_eq!((shown.halt, shown.code), (None, Some(0)));
+        assert_eq!(bench.waits.get(), 2);
+        let mut expected = vec!["controls".to_owned(), "checked".into()];
+        expected.extend(turn(1));
+        expected.push("RamBytes".into());
+        if long {
+            expected.extend(["controls".into(), "checked".into()]);
+        }
+        expected.extend((2..=6).flat_map(turn));
+        assert_eq!(visit.events(), expected);
+
+        // A limit that stops a control says nothing about an edit. The same
+        // limit on an edit is a result.
+        let verifier = bench.verifier.borrow();
+        let first = verifier.stricts.iter().position(|strict| !strict);
+        let controls = first.unwrap();
+        assert!(controls > 0);
+        let strict = verifier.stricts.iter().filter(|strict| **strict).count();
+        assert_eq!(strict, controls * (1 + usize::from(long)));
+    }
+}
+
+#[test]
+fn the_screen_names_everything_that_a_yes_allows() {
+    let Some(bench) = Bench::new() else { return };
+    bench.disks.borrow_mut().push("bens-usb".into());
+    let mut visit = Visit::saying(false);
+    let stop = bench.go(How::First, &mut visit).err();
+    assert!(matches!(stop, Some(Stop::Declined)), "{stop:?}");
+    let id = &*bench.id;
+    let program = bench.desk.program();
+    let source = bench.desk.lab.case.root.display();
+    let expected = format!(
+        "Plan       plan_{id}
+Project    {source}, as the suite has it
+Agent      OpenCode at {}, fixed by checksum
+Model      example/Model-1.5, effort high
+Provider   \"Example Provider\"
+Account    personal
+Address    https://models.example.com/v1
+Sends      The text of each task, and whatever the agent reads or a command shows it.
+           This can be any part of the project that its arm has. The provider
+           handles it under its own rules.
+Also seen  Names of disks and folders of this computer. An agent can read and send them:
+             ann--laptop-root
+             bens-usb
+Runs       6, each for up to 15 min and 40 calls to the model
+           and up to 6 more if a limit of the provider ends one
+At most    480 calls in 3 h, plus the checks
+Costs      You declare this as a subscription. It can still cost extra, for example
+           when the included usage is used up. This program cannot prevent that.
+Connection A stand-in that costs nothing.
+Sandbox    The agent has no network of its own and no access to your home folder.
+           Its edits are built and tested without network as well.
+Meanwhile  Do not update the system or its tools before all runs have ended.
+           Ctrl+C stops it. A run of the agent that has started then counts as used.
+Keeps      Edits, answers and grades in private state, and this permission.",
+        program.display()
+    );
+    assert_eq!(visit.asked, [expected]);
+
+    let mut job = Job::read(&bench, bench.state(), &bench.id).unwrap();
+    job.agent.effort = None;
+    job.agent.max_retries = 0;
+    job.disks.clear();
+    let screen = screen::screen(&bench.id, &job, &[]);
+    for line in [
+        "Model      example/Model-1.5, effort not set, the provider decides",
+        "At most    240 calls in 1 h 30 min, plus the checks",
+    ] {
+        assert!(screen.lines().any(|shown| shown == line), "{screen}");
+    }
+    for word in ["Also seen", "more if a limit", "Connection"] {
+        assert!(!screen.contains(word), "{word}");
+    }
+}

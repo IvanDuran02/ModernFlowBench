@@ -5,7 +5,7 @@ The question needs an installed Bubblewrap, although nothing starts it before
 a yes. Without it only the refusals run. With --lab this also answers yes and
 builds twice in the sandbox, up to a locked plan for a Rust library. That
 needs a systemd user session as well. The plan names the OpenCode in
-BENCH_TEST_OPENCODE, or /usr/bin/opencode. Nothing starts it."""
+BENCH_TEST_OPENCODE, or /usr/bin/opencode. A scripted provider answers it."""
 import fcntl
 import json
 import os
@@ -408,7 +408,12 @@ fn main() {
                          b"Nothing was sent, and no agent has started."]:
                 assert text in screen, screen
             name = out.split()[1].decode()
-            last = "a locked plan for its frozen suite"
+            last = "a locked plan for its frozen suite with a graded run"
+            # The command cannot connect to a provider yet. A test runs the plan with a script instead.
+            print("Running the locked plan ...", flush=True)
+            test = "workflow::run::lab::a_locked_plan_runs_stops_and_resumes_in_the_real_sandbox"
+            subprocess.run(["cargo", "test", "--quiet", "--offline", "--locked", "-p", "modernflowbench", "--lib", "--", "--ignored", "--exact", test],
+                           cwd=ROOT, env={**os.environ, "BENCH_TEST_STATE": str(home), "BENCH_TEST_PLAN": name}, check=True, timeout=900)
             assert name.startswith("plan_") and locked() == [f"stage_{name.replace('plan', 'launch')}.json", f"stage_{name}.json"], out
         else:
             print("No plan was locked, because the tested version of OpenCode is not installed.")

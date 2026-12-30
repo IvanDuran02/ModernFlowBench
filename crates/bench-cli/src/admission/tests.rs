@@ -20,7 +20,10 @@ const MACHINE: &str = "etc/machine-id";
 fn write(root: &Path, key: &str, value: &str) {
     let path = root.join(key);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, value).unwrap();
+    // Another process may read this file now, so it never sees it half written.
+    let new = root.join(format!("{key}.{}", std::process::id()));
+    fs::write(&new, value).unwrap();
+    fs::rename(new, path).unwrap();
 }
 pub(crate) fn group(root: &Path, key: &str, value: &str) {
     write(root, &format!("{GROUPS}{PARENT}/{key}"), value);

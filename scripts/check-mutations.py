@@ -2278,7 +2278,7 @@ CASES = [
     ("repo", ".github/workflows/labs.yml", "-ge 15", "-ge 14", "check-linux-labs.py"),
     ("repo", ".github/workflows/labs.yml", "bash scripts/lab/linux.sh", "true", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "set -euo pipefail", "set -eu", "check-linux-labs.py"),
-    ("repo", "scripts/lab/linux.sh", "--release", "", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "test --locked --release", "test --locked", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "[1-9][0-9]*", "[0-9]+", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "lab trial::lab::", "lab trial::lab:: --skip pooled_recovery",
      "check-linux-labs.py"),
@@ -4314,6 +4314,9 @@ CASES += [
     ("cli", 'commands/prepare.rs', '"rust_target" if item.found.is_array() => ". Add one of these',
      '"rust_target" => ". Add one of these',
      'check-prepare-command.py'),
+    ("repo", 'scripts/lab/linux.sh', "echo 'Lab failed: bench prepare' >&2\n    failed=1",
+     "echo 'Lab failed: bench prepare' >&2",
+     'check-linux-labs.py'),
 ]
 
 

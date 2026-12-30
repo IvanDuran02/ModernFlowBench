@@ -15,7 +15,7 @@ const LIBRARY: &str =
     "/// The price of an order in cents.\npub fn cost(n: usize) -> usize {\n    n * 7\n}\n";
 const EDITS: [&str; 4] = ["partial", "reference", "alternative", "regression"];
 
-fn example() -> Value {
+pub(in crate::workflow) fn example() -> Value {
     serde_json::from_str(include_str!(
         "../../../../../bench-core/src/suite/authored.example.json"
     ))
@@ -23,13 +23,17 @@ fn example() -> Value {
 }
 
 /// A prepared library in a process with private state of its own.
-struct Lab {
-    case: Case,
+pub(in crate::workflow) struct Lab {
+    pub case: Case,
     environment: String,
 }
 
 impl Lab {
     fn new() -> Option<Self> {
+        Self::with(&[])
+    }
+    /// With these files as well.
+    pub fn with(more: &[(&str, &str)]) -> Option<Self> {
         let host = cfg!(target_arch = "x86_64") && Path::new("/usr/bin/gcc").exists();
         if !host || !isolated(false) {
             return None;
@@ -45,18 +49,20 @@ impl Lab {
             ),
             ("src/lib.rs", LIBRARY),
         ];
-        let files = files.map(|(path, text)| (path.into(), Content::new(false, text.as_bytes())));
-        let (case, environment) = prepared(&Tree::new(files.into()).unwrap());
+        let files = files.iter().chain(more);
+        let files =
+            files.map(|(path, text)| ((*path).to_owned(), Content::new(false, text.as_bytes())));
+        let (case, environment) = prepared(&Tree::new(files.collect()).unwrap());
         Some(Self { case, environment })
     }
-    fn state(&self) -> &Path {
+    pub fn state(&self) -> &Path {
         &self.case.state
     }
-    fn file(&self, path: &str) -> PathBuf {
+    pub fn file(&self, path: &str) -> PathBuf {
         self.case.root.join(path)
     }
     /// Save a file of cases and select these positions.
-    fn save(&self, cases: &Value, positions: &[usize]) -> Selection {
+    pub fn save(&self, cases: &Value, positions: &[usize]) -> Selection {
         let file = self.case.dir.0.join("cases.json");
         fs::write(&file, cases.to_string()).unwrap();
         let environment = self.environment.clone();
@@ -82,7 +88,7 @@ impl Lab {
     fn allowed(&self, selection: &Selection) -> Allowed<Check> {
         self.review(selection, Some(&mut |_| true)).unwrap()
     }
-    fn validate(&self, selection: &Selection, driver: &mut Fake) -> Result<Shown, Stop> {
+    pub fn validate(&self, selection: &Selection, driver: &mut Fake) -> Result<Shown, Stop> {
         let check = self.allowed(selection);
         driver.pin = Some(check.value.pin.clone());
         let driver = Cell::new(Some(driver));
@@ -90,7 +96,7 @@ impl Lab {
             attempt(driver.take().unwrap())
         })
     }
-    fn freeze(&self, chosen: &[&str]) -> Result<(String, Shown), Stop> {
+    pub fn freeze(&self, chosen: &[&str]) -> Result<(String, Shown), Stop> {
         let (_, validation) = chosen[0].split_once('_').unwrap();
         let validation = validation.to_owned().try_into().unwrap();
         let chosen = chosen.iter().map(|id| (*id).to_owned()).collect();
@@ -108,7 +114,7 @@ impl Lab {
         names.sort();
         names
     }
-    fn grants(&self) -> usize {
+    pub fn grants(&self) -> usize {
         let names = stored(self.state());
         names
             .iter()
@@ -119,11 +125,11 @@ impl Lab {
 
 /// Knows every body of the example and runs nothing.
 #[derive(Default)]
-struct Fake {
-    pin: Option<Verification>,
-    calls: usize,
+pub(in crate::workflow) struct Fake {
+    pub pin: Option<Verification>,
+    pub calls: usize,
     /// The driver gives no answer from this call on.
-    lost: Option<usize>,
+    pub lost: Option<usize>,
     /// Any tool changes after this call.
     changed: Option<usize>,
     /// Every answer is almost as long as one can be.
@@ -194,7 +200,7 @@ impl Driver for Fake {
     }
 }
 
-fn ids(shown: &Shown) -> Vec<&str> {
+pub(in crate::workflow) fn ids(shown: &Shown) -> Vec<&str> {
     shown
         .eligible
         .iter()
@@ -206,7 +212,7 @@ fn ids(shown: &Shown) -> Vec<&str> {
 type Change = (PathBuf, fn(&Path), fn(&Stop) -> bool);
 
 /// Change a saved record as a program with access to private state could.
-fn rewrite(path: &Path, change: impl FnOnce(&mut Value)) {
+pub(in crate::workflow) fn rewrite(path: &Path, change: impl FnOnce(&mut Value)) {
     let mut entry: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     change(&mut entry["record"]);
     entry["digest"] = json!(digest(&entry["record"]));

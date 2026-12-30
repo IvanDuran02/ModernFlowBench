@@ -142,7 +142,7 @@ impl<'a> Project<'a> {
         qualify(project.pin.regression.as_ref(), |target| {
             let job = json!({"recipe":project.recipe,"qualify":target});
             project.run(base, |path| {
-                service(&project.tools, path, &project.pin, true, job)
+                service(&project.tools, path, &project.pin, project.job(job))
             })
         })?;
         Ok(project)
@@ -155,6 +155,15 @@ impl<'a> Project<'a> {
     pub fn strict(mut self) -> Self {
         self.strict = true;
         self
+    }
+
+    /// What the service gets. A question about the project itself is no grade,
+    /// so a limit that stops it is never an answer.
+    fn job(&self, mut job: Value) -> Value {
+        job["strict"] = json!(self.strict || !job["qualify"].is_null());
+        job["stage_seconds"] = json!(self.pin.limits.timeout_seconds);
+        job["question_seconds"] = json!(self.pin.question_timeout_seconds);
+        job
     }
 
     fn run(&self, tree: &Tree, launch: impl FnOnce(&Path) -> Option<Response>) -> Option<Response> {
@@ -282,7 +291,7 @@ impl Driver for Project<'_> {
             queries,
             |source, job| {
                 self.run(source, |path| {
-                    service(&self.tools, path, &self.pin, self.strict, job)
+                    service(&self.tools, path, &self.pin, self.job(job))
                 })
             },
         )
@@ -332,22 +341,13 @@ fn command(
     run
 }
 
-fn service(
-    tools: &Tools,
-    source: &Path,
-    pin: &Verification,
-    strict: bool,
-    mut job: Value,
-) -> Option<Response> {
+fn service(tools: &Tools, source: &Path, pin: &Verification, job: Value) -> Option<Response> {
     let mut random = [0; 16];
     File::open("/dev/urandom")
         .ok()?
         .read_exact(&mut random)
         .ok()?;
     let questions = job["inputs"].as_array().map_or(0, Vec::len);
-    job["stage_seconds"] = json!(pin.limits.timeout_seconds);
-    job["question_seconds"] = json!(pin.question_timeout_seconds);
-    job["strict"] = json!(strict);
     let mut child = command(tools, source, pin, questions, u128::from_be_bytes(random))
         .env("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")?)
         .spawn()

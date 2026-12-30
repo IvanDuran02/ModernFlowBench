@@ -127,9 +127,7 @@ fn derive(state: &Path, selection: &Selection, place: Place) -> Result<Subject<C
     })?;
     let (_, installed) = rust::library(&toolchain, "any")?;
     place(installed).verify(&parts.record.tools)?;
-    // The verifier names the prepared record with its source and tools.
-    let subject = digest(&json!(["check-1", pin.digest(), authored.digest()]));
-    let subject = Sha::try_from(subject).expect("sha256");
+    let subject = subject(&pin, &authored);
     let check = Check {
         tried: Tried {
             environment_id: saved.environment_id,
@@ -152,18 +150,72 @@ fn derive(state: &Path, selection: &Selection, place: Place) -> Result<Subject<C
     })
 }
 
+/// The verifier names the prepared record with its source and tools.
+fn subject(pin: &Verification, authored: &Authored) -> Sha {
+    let subject = digest(&json!(["check-1", pin.digest(), authored.digest()]));
+    subject.try_into().expect("sha256")
+}
+
+/// The check that a person allowed before this suite was frozen, with the
+/// project from the suite. Without that permission nothing may run again.
+pub(in crate::workflow) fn again(
+    state: &Path,
+    suite: &Suite,
+    tried: &Tried,
+) -> Result<Allowed<Check>, Stop> {
+    let derive = || {
+        let authored = stages::cases(state, &tried.set)?.authored;
+        let authored = authored.select(&tried.positions).ok_or(Stop::Stale)?;
+        let parts = suite.preparation().ok_or(Stop::Ungradable)?.clone();
+        let (tree, frozen) = suite.verifier_inputs().ok_or(Stop::Ungradable)?;
+        // Another version of this program can grade in another way.
+        let pin = pin(&authored, &parts.record).map_err(|_| Stop::Stale)?;
+        let subject = subject(&pin, &authored);
+        if json!(pin) != *frozen || subject != tried.subject {
+            return Err(Stop::Stale);
+        }
+        let toolchain = stages::environment(state, &tried.environment_id)?.toolchain;
+        let check = Check {
+            tried: tried.clone(),
+            most: (0, 0),
+            toolchain: toolchain.ok_or(Stop::Ungradable)?,
+            tree: tree.clone(),
+            parts,
+            pin,
+            authored,
+        };
+        Ok(Subject {
+            digest: subject,
+            screen: String::new(),
+            value: check,
+        })
+    };
+    Ok(permission::obtain(state, Operation::Check, None, derive)?)
+}
+
 /// An upper bound. An edit that does not build ends early, and the last look
 /// at the project is only needed after such an edit.
 fn most(pin: &Verification, authored: &Authored) -> (usize, u64) {
+    let cases = authored.outlines();
+    let cases = cases.map(|case| (case.most_calls, case.questions));
+    bound(pin, HEALTH_CALLS, cases)
+}
+
+/// Builds and seconds for so many calls without questions, and then for each
+/// case so many with its questions.
+fn bound(
+    pin: &Verification,
+    first: usize,
+    cases: impl Iterator<Item = (usize, usize)>,
+) -> (usize, u64) {
     // The client of the service gives up seven seconds after it.
     let build = |questions| longest(pin, questions) + 7;
     let tests = usize::from(pin.regression.is_some());
     // The project tests are looked up once and then run after the questions.
-    let start = HEALTH_CALLS + tests;
+    let start = first + tests;
     let start = (start, start as u64 * build(0));
-    authored.outlines().fold(start, |(builds, seconds), case| {
-        let calls = case.most_calls;
-        let once = build(case.questions) + tests as u64 * build(0);
+    cases.fold(start, |(builds, seconds), (calls, questions)| {
+        let once = build(questions) + tests as u64 * build(0);
         (builds + calls * (1 + tests), seconds + calls as u64 * once)
     })
 }
@@ -181,7 +233,7 @@ pub fn time(seconds: u64) -> String {
 }
 
 /// No file can push the command off the screen with a long list.
-const LISTED: usize = 12;
+pub(in crate::workflow) const LISTED: usize = 12;
 
 fn screen(project: String, check: &Check) -> String {
     const INDENT: &str = "           ";
@@ -247,9 +299,29 @@ type Attempt<'a> = &'a dyn Fn(&mut dyn Driver) -> Result<Suite, Stop>;
 /// verifier answered for each case and at least one is eligible.
 pub fn validate(state: &Path, check: Allowed<Check>) -> Result<Shown, Stop> {
     validate_with(state, check, |check, store, attempt| {
-        let folder = File::open(state).map_err(|_| Stop::Work)?;
-        let free = admission::free(&folder).map_err(|_| Stop::Unmeasured)?;
-        attempt(&mut start(check, store, free, &|tools| tools)?)
+        attempt(&mut start(check, store, free(state)?, &|tools| tools)?)
+    })
+}
+
+/// Run something else with the same driver and the same limits.
+pub(in crate::workflow) fn drive<T, E: From<Stop>>(
+    state: &Path,
+    check: &Check,
+    attempt: impl FnOnce(&mut dyn Driver) -> Result<T, E>,
+) -> Result<T, E> {
+    let store = folder(state)?;
+    attempt(&mut start(check, &store, free(state)?, &|tools| tools)?)
+}
+
+fn free(state: &Path) -> Result<Limits, Stop> {
+    let folder = File::open(state).map_err(|_| Stop::Work)?;
+    admission::free(&folder).map_err(|_| Stop::Unmeasured)
+}
+
+fn folder(state: &Path) -> Result<Store, Stop> {
+    work(state).map_err(|error| match error {
+        suite::Error::Busy => Stop::Busy,
+        _ => Stop::Work,
     })
 }
 
@@ -282,10 +354,7 @@ fn validate_with(
     run: impl FnOnce(&Check, &Store, Attempt) -> Result<Suite, Stop>,
 ) -> Result<Shown, Stop> {
     let check = check.value;
-    let store = work(state).map_err(|error| match error {
-        suite::Error::Busy => Stop::Busy,
-        _ => Stop::Work,
-    })?;
+    let store = folder(state)?;
     let random = stages::random().map_err(stages::Error::from)?;
     let namespace = Namespace::try_from(random).expect("32 hexadecimal digits");
     let suite = run(&check, &store, &|driver| check.attempt(&namespace, driver))?;
@@ -294,6 +363,14 @@ fn validate_with(
 }
 
 impl Check {
+    /// The most builds and seconds to look at the project and the reference
+    /// edit of these tasks in every arm, twice each if they differ.
+    pub(in crate::workflow) fn in_arms(&self, tasks: &[&str], arms: usize) -> (usize, u64) {
+        let cases = self.authored.outlines();
+        let cases = cases.filter(|case| tasks.contains(&case.task));
+        bound(&self.pin, 0, cases.map(|case| (4 * arms, case.questions)))
+    }
+
     fn attempt(&self, namespace: &Namespace, driver: &mut dyn Driver) -> Result<Suite, Stop> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let stamp = Stamp {
@@ -401,4 +478,4 @@ fn freeze_with(
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::workflow) mod tests;

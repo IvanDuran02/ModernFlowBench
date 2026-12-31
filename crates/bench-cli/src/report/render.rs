@@ -1,6 +1,7 @@
 use super::{
     Arm, Attempt, Place, Report, Time,
     subscription::{Agent, Answers, Provider, Tokens, Usage},
+    tasks_of,
 };
 use crate::{
     output,
@@ -17,6 +18,9 @@ fn label(value: impl Serialize) -> String {
         .unwrap()
         .replace('_', " ")
 }
+
+/// The time in the model is something else and has its own number.
+const LOST: &str = "time lost to limits, missing connections and broken replies";
 
 fn milliseconds(ms: u64) -> String {
     format!("{ms} ms")
@@ -135,29 +139,43 @@ fn measure(value: Measure<u64>, show: impl Fn(u64) -> String) -> String {
     }
 }
 
+fn units(used: Measure<u64>) -> String {
+    measure(used, |n| count(n as usize, "unit"))
+}
+
 fn count(n: usize, unit: &str) -> String {
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 impl Agent {
-    fn lines(&self) -> [String; 2] {
-        let id = |part: &Option<_>| part.as_deref().map_or("unknown".into(), plain);
+    fn lines(&self) -> [String; 3] {
+        let program = self.harness_id.as_deref();
+        let program = program.map_or("unknown".into(), plain);
+        let version = match self.harness_version {
+            Some(version) => {
+                format!("{version}. The approved build says so, the run did not report a version")
+            }
+            None => "unknown".into(),
+        };
         let effort = match &self.effort {
             Some(effort) => format!("effort {}", plain(effort)),
             None => "effort not set, the provider decides".into(),
         };
         [
             format!(
-                "Every request asks for the model {}, {effort}. The agent is {}, version {}.",
+                "Every request asks for the model {}, {effort}. The agent is {program}, version {version}.",
                 plain(&self.model),
-                id(&self.harness_id),
-                id(&self.harness_version)
             ),
             format!(
                 "Provider {}, account {}, as you named them. Nobody has checked the account.",
                 plain(&self.provider),
                 plain(&self.account)
             ),
+            match self.quota_unit {
+                Some("usd_micros") => "One unit of the allowance is a millionth of a dollar in the provider's own count. That is not what you paid.",
+                _ => "The allowance is in the provider's own units.",
+            }
+            .into(),
         ]
     }
 }
@@ -220,8 +238,9 @@ impl Usage {
         [
             format!("{arm}   {}", self.answers.models()),
             format!(
-                "{arm}   {}   waiting for the provider {}   {}",
+                "{arm}   {}   allowance used {}   {LOST} {}   {}",
                 self.tokens.text(),
+                units(self.quota_units),
                 measure(self.waiting_ms, duration),
                 count(self.second_attempts, "second attempt")
             ),
@@ -262,7 +281,7 @@ impl Provider {
             lines.push(format!("Since the attempt before   {gap}"));
         }
         lines.push(format!(
-            "Elapsed   {}, waiting for the provider {}",
+            "Elapsed   {}, {LOST} {}",
             timing(self.elapsed),
             measure(self.waiting_ms, duration)
         ));
@@ -271,6 +290,7 @@ impl Provider {
             self.answers.counts(),
             self.answers.models()
         ));
+        lines.push(format!("Allowance used   {}", units(self.quota_units)));
         lines
     }
 }
@@ -446,20 +466,20 @@ impl Place {
 impl Report {
     fn summary(&self, common: &Missing) -> Vec<String> {
         let [a, b] = &self.arms;
-        let mut lines: Vec<_> = self
-            .arms
-            .iter()
-            .map(|arm| {
-                sentence(
-                    &arm.name,
-                    arm.scheduled,
-                    arm.passed,
-                    arm.failed,
-                    arm.invalid,
-                    self.sealed,
-                )
-            })
-            .collect();
+        let mut lines = Vec::new();
+        if tasks_of(&self.places) == 1 {
+            lines.push("There is only one task, so this cannot show whether one arm is better than another, whatever the results are.".into());
+        }
+        lines.extend(self.arms.iter().map(|arm| {
+            sentence(
+                &arm.name,
+                arm.scheduled,
+                arm.passed,
+                arm.failed,
+                arm.invalid,
+                self.sealed,
+            )
+        }));
         if let Some(p) = self.others.first() {
             let count = |s: &str| self.others.iter().filter(|p| p.status == s).count();
             lines.push(sentence(
@@ -508,7 +528,7 @@ impl Report {
             count(self.paired_rounds, "round"), count(self.paired_tasks, "task"), count(self.reported_rounds, "round")));
         lines.extend(self.arms.iter().map(Arm::time));
         if let Some(agent) = &self.agent {
-            lines.push("Each time includes waiting for the provider. A place with a second attempt counts the time and tokens of both.".into());
+            lines.push("Each time includes the time lost to limits, missing connections and broken replies. A place with a second attempt counts the time and tokens of both.".into());
             lines.extend(agent.lines());
             lines.push("The answers carry the name that the provider gives its model. It does not show which release worked.".into());
         }
@@ -674,7 +694,7 @@ details {{ padding: .4rem 0 }} summary {{ cursor: pointer }} li {{ white-space: 
 mod tests {
     use super::*;
     use crate::report::{
-        ActivityView,
+        ActivityView, compare,
         subscription::{
             Calls, Model,
             tests::{attempt, known, place},
@@ -723,12 +743,14 @@ mod tests {
         let lines = place(known(4), vec![first, second]).detail(&Missing::new());
         let expected = [
             "Attempt 1 of 2 ended collected. A rate limit of the provider ended it. The next attempt decides the result.",
-            "Elapsed   1.5 s, waiting for the provider 1.2 s",
+            "Elapsed   1.5 s, time lost to limits, missing connections and broken replies 1.2 s",
             "Calls to the model   2 refused, 1 not sent, 3 with a reply that broke off, 1 with an unknown end   no model named in the answers (4 calls)",
+            "Allowance used   unknown (missing)",
             "Attempt 2 of 2 ended collected.",
             "Since the attempt before   1 min 1 s",
-            "Elapsed   1.5 s, waiting for the provider unknown (missing)",
+            "Elapsed   1.5 s, time lost to limits, missing connections and broken replies unknown (missing)",
             "Calls to the model   none   no answers",
+            "Allowance used   0 units",
             "Both attempts   tokens in 4, cached 4, out 4, reasoning 4",
         ];
         let found: Vec<_> = lines
@@ -739,15 +761,72 @@ mod tests {
         let mut agent = Agent {
             harness_id: None,
             harness_version: None,
+            harness_version_source: None,
             model: "Vendor/Model-1".into(),
             effort: None,
             provider: "Go".into(),
             account: "work".into(),
+            quota_unit: None,
         };
         let effort = "Vendor/Model-1, effort not set, the provider decides.";
         assert!(agent.lines()[0].contains(effort));
+        assert!(agent.lines()[0].ends_with("version unknown."));
+        assert!(agent.lines()[2].ends_with("in the provider's own units."));
         agent.effort = "low".to_owned().try_into().ok();
+        agent.harness_version = Some("2.6.7");
+        agent.quota_unit = Some("usd_micros");
         assert!(agent.lines()[0].contains("Vendor/Model-1, effort low."));
+        let source = "version 2.6.7. The approved build says so, the run did not report a version.";
+        assert!(agent.lines()[0].ends_with(source));
+        assert!(agent.lines()[2].contains("a millionth of a dollar"));
+    }
+
+    #[test]
+    fn a_single_task_comes_with_a_warning_before_everything_else() {
+        let warning = "There is only one task, so this cannot show whether one arm is better than another, whatever the results are.";
+        for (tasks, warned) in [(vec![1], true), (vec![1, 1], true), (vec![1, 2], false)] {
+            let place = |(n, &task): (usize, &usize), arm: &str| Place {
+                position: 2 * n + 1 + usize::from(arm == "current"),
+                task,
+                round: n as u64 + 1,
+                arm: arm.into(),
+                ..place(known(0), vec![])
+            };
+            let rounds = tasks.iter().enumerate();
+            let places: Vec<_> = rounds
+                .flat_map(|round| ["ordinary", "current"].map(|arm| place(round, arm)))
+                .collect();
+            let made = compare::reduce(&places, ["ordinary", "current"]).unwrap();
+            let report = Report {
+                format: "private-report-2",
+                reducer: "paired-subscription-1",
+                run_id: "run".into(),
+                plan_digest: "a".repeat(64),
+                sealed: true,
+                regrade: None,
+                secondary: false,
+                basis: "subscription".into(),
+                agent: None,
+                tasks: None,
+                evaluation_exit_code: 0,
+                incomplete_reason: None,
+                arms: made.arms,
+                delta_ppm: made.score.delta_ppm,
+                lower_ppm: made.score.lower_ppm,
+                upper_ppm: made.score.upper_ppm,
+                paired_tasks: made.paired_tasks,
+                paired_rounds: made.paired_rounds,
+                reported_rounds: made.reported_rounds,
+                places,
+                others: vec![],
+                other: None,
+            };
+            let (text, html) = (report.text(), report.html());
+            assert_eq!(text.starts_with(warning), warned, "{text}");
+            let first = html.split("<h1>Task results</h1>").nth(1).unwrap();
+            assert_eq!(first.starts_with(&format!("<p>{warning}</p>")), warned);
+            assert_eq!(html.matches(warning).count(), usize::from(warned));
+        }
     }
 
     #[test]

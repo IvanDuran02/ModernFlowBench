@@ -16,6 +16,7 @@ use request::Policy;
 use serde_json::{Value, json};
 use std::path::Path;
 
+pub(crate) use opencode::approved_version;
 pub(super) use usage::observed;
 
 pub(super) const CHANGED: &str = "installed program changed";

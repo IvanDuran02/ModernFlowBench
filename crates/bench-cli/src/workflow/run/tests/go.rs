@@ -11,7 +11,16 @@ fn bench() -> Option<Bench> {
 }
 
 fn working(work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static) -> Option<Bench> {
-    let desk = Desk::new()?;
+    planned(900, work)
+}
+
+/// Each attempt has this much time.
+fn planned(
+    seconds: u64,
+    work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static,
+) -> Option<Bench> {
+    let mut desk = Desk::new()?;
+    desk.selection.timeout_seconds = seconds;
     let file = &desk.selection.agent;
     let mut agent: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
     agent["subscription"]["destination"] = json!("https://opencode.ai/inference/go");
@@ -107,11 +116,50 @@ fn a_call_that_something_else_paid_ends_the_account() {
 
     // Another plan for the same account hears it before its first agent.
     let Some(other) = self::bench() else { return };
-    let ledger = [&bench, &other].map(|bench| bench.state().join(LEDGER));
-    fs::rename(&ledger[0], &ledger[1]).unwrap();
     let (shown, _) = self::visit(&other, &go, How::First);
     assert!(text(&shown).contains("paid outside the subscription"));
     assert_eq!((places(shown.progress), chats(&go)), ((0, 0), 0));
+}
+
+/// Otherwise an attempt could stay without a grade for ever.
+#[test]
+fn a_grade_does_not_wait_for_an_account_that_has_ended() {
+    let Some(other) = bench() else { return };
+    let go = Go::new();
+    let mut visit = Visit::saying(true);
+    other.stop_before_grade(1, &visit);
+    let mut connection = go.connection(Some(&planted()));
+    let shown = other.through(Some(&mut connection), How::First, &mut visit);
+    assert_eq!(places(shown.unwrap().progress), (1, 0));
+
+    // Another plan for the same account. Its command ends in the attempt that
+    // something else has paid.
+    let Some(bench) = bench() else { return };
+    go.chat(&[paid("balance")]);
+    let agents = bench.agents.clone();
+    let crash = move |n| {
+        // The second look belongs to the launch.
+        if n == 2 {
+            agents.crash_next("stopped");
+        }
+    };
+    bench.opened.replace(Some(Box::new(crash)));
+    let (shown, _) = self::visit(&bench, &go, How::First);
+    assert_eq!((places(shown.progress), go.asked.get()), ((0, 0), 2));
+    bench.opened.replace(None);
+    go.sent();
+    let (shown, visit) = self::visit(&bench, &go, How::Again);
+    assert_eq!(
+        (shown.halt, places(shown.progress)),
+        (Some(Halt::Paid), (1, 1))
+    );
+    assert_eq!(visit.events(), ["controls", "checked", "graded 1"]);
+    assert_eq!((go.asked.get(), go.sent().len()), (2, 0));
+
+    let (shown, visit) = self::visit(&other, &go, How::Again);
+    assert!(text(&shown).contains("paid outside the subscription"));
+    assert_eq!(places(shown.progress), (1, 1));
+    assert_eq!(visit.events(), ["controls", "checked", "graded 1"]);
 }
 
 /// The first answer of the attempt names another model, and the second one was
@@ -210,6 +258,35 @@ fn a_missing_connection_before_a_launch_costs_no_place() {
     let (shown, _) = visit(&bench, &go, How::Again);
     assert_eq!((shown.halt, shown.code), (None, Some(0)));
     assert_eq!(chats(&go), 5);
+}
+
+/// The usage page can still be read, so it doesn't stop the next launch.
+#[test]
+fn a_missing_connection_during_an_attempt_stops_the_run() {
+    // It is missing for a minute, or for less when the time runs out.
+    for (seconds, since) in [(900, Some(59_500)), (3, None)] {
+        let Some(bench) = planned(seconds, solve) else {
+            return;
+        };
+        let go = Go::new();
+        go.chat(&[offline()]);
+        OFFLINE.set(since.map(|ms| boot_ms() - ms));
+        let (shown, visit) = visit(&bench, &go, How::First);
+        assert_eq!((shown.halt, shown.code), (Some(Halt::Lost), None));
+        assert_eq!(places(shown.progress), (1, 1));
+        assert_eq!(visit.events().last().unwrap(), "graded 1");
+        let why = "not sent, because there was no connection (curl 7)";
+        let tries = chats(&go);
+        assert_eq!(kept(&bench), format!("1 Calls: {tries} {why}\n"));
+        if since.is_none() {
+            continue;
+        }
+
+        go.chat(&[paid("go")]);
+        let (shown, _) = self::visit(&bench, &go, How::Again);
+        assert_eq!((shown.halt, shown.code), (None, Some(3)));
+        assert_eq!((places(shown.progress), chats(&go)), ((6, 6), 5));
+    }
 }
 
 #[test]

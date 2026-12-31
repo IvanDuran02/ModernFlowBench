@@ -19,7 +19,7 @@ use modernflowbench_core::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use subscription::{Agent, Provider, Tokens, Usage};
 
 #[derive(Serialize)]
@@ -34,6 +34,9 @@ pub struct Report {
     basis: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent: Option<Agent>,
+    /// In this comparison. One alone cannot show a difference between arms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tasks: Option<usize>,
     evaluation_exit_code: u8,
     #[serde(skip)]
     incomplete_reason: Option<&'static str>,
@@ -212,7 +215,7 @@ fn details(trial: &Trial, grade: &Grade, activity: Option<Activity>) -> Result<A
         })
         .collect::<Result<_>>()?;
     Ok(Attempt {
-        provider: Provider::new(trial),
+        provider: Provider::new(trial)?,
         end: trial.report().end,
         operations: trial.report().operations.len(),
         build: record["build"].as_bool(),
@@ -223,6 +226,10 @@ fn details(trial: &Trial, grade: &Grade, activity: Option<Activity>) -> Result<A
         activity_reason: activity.is_none().then_some("not_recorded"),
         activity: activity.map(ActivityView::from),
     })
+}
+
+fn tasks_of(places: &[Place]) -> usize {
+    places.iter().map(|p| p.task).collect::<BTreeSet<_>>().len()
 }
 
 // The original evaluation always covers every arm, even on a regrade.
@@ -409,6 +416,7 @@ impl Report {
             secondary: treatment != primary,
             basis: text(&view.cells[0].record()["usage"]["basis"])?,
             agent: agent.map(|agent| Agent::new(plan, agent)),
+            tasks: agent.map(|_| tasks_of(&places)),
             evaluation_exit_code,
             incomplete_reason,
             arms: comparison.arms,

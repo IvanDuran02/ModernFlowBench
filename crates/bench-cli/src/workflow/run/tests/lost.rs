@@ -51,6 +51,19 @@ fn replies_that_keep_breaking_off_stop_the_run() {
     assert_eq!((places(shown.progress), visit.events()), ((2, 2), until(2)));
 }
 
+/// Its place is lost, but nobody has to wait for the next one.
+#[test]
+fn a_model_that_was_provably_too_slow_does_not_stop_the_run() {
+    let Some(bench) = Bench::within(3) else {
+        return;
+    };
+    let mut visit = Visit::saying(true);
+    (visit.model.slow, visit.model.ready) = (Some(1), 2);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(text(&shown), "The weekly limit is used up.");
+    assert_eq!((places(shown.progress), visit.events()), ((2, 2), until(2)));
+}
+
 #[test]
 fn a_connection_that_has_stopped_says_why() {
     let Some(bench) = Bench::new() else { return };

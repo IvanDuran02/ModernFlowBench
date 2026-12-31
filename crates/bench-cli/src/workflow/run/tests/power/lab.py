@@ -219,8 +219,8 @@ def start(copy, step):
     just begun. Everything else lies where it was."""
     (copy / "boot").write_text(f"{uuid.uuid4()}\n")
     shown = [PROGRAM.parent, HERE.parents[3]]
-    # The tools of the plan.
-    shown += [path for path in (Path.home() / ".rustup", Path.home() / ".cargo") if path.is_dir()]
+    # The tools of the plan. The rest of .cargo can hold a sign-in and packages.
+    shown += [path for path in (Path.home() / ".rustup", Path.home() / ".cargo/bin") if path.is_dir()]
     links = [["--symlink", f"usr/{name}", f"/{name}"] for name in ("bin", "lib", "lib64")]
     sandbox = ["bwrap", "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent",
                "--ro-bind", "/usr", "/usr", *sum(links, []), "--ro-bind", "/etc", "/etc",

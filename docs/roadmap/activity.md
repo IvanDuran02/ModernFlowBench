@@ -243,7 +243,7 @@ Run `cargo test --locked -p modernflowbench-core --lib suite::activity` and `.ve
 
 ### Recording cost
 
-Run the [trial lab](../trials.md#reproduce) on a dedicated Linux machine. This test compares recording off and on in five pairs per arm, alternating which runs first. Each run uses the same plan, memory limit and scripted worker. The worker fills its live tree to exactly 20,000 files and 96 MiB, makes two 800 ms model requests with one same-size edit between them and leaves a report in scratch. The lab prints the cost of each walk and any missing state. When both walks finish within budget they must see different states.
+Run the [trial lab](../trials.md#reproduce) on a dedicated Linux machine. This test compares recording off and on in five pairs per arm, alternating which runs first. Each run uses the same plan, memory limit and scripted worker. The worker fills its live tree to exactly 20,000 files and 96 MiB, makes two 800 ms model requests with one same-size edit between them and leaves a report in scratch. The lab prints the cost of each walk and any missing state. The three walks that finish within budget, two during the requests and one after the stop, must see different states.
 
 For each pair, divide the difference in attempt time by the time with recording off. The median of the five changes must be below +1% in every arm. Compare within pairs because the host can speed up or slow down during the lab. In one run both modes got faster halfway through. Comparing the two separate medians suggested a 5.04% speedup in portable current. Within pairs the median change was −0.38%. These runs cannot establish a speedup.
 
@@ -251,15 +251,15 @@ For each pair, divide the difference in attempt time by the time with recording 
 cargo test --release --locked -p modernflowbench --lib trial::lab::activity_cost_at_the_suite_limits -- --ignored --exact --nocapture
 ```
 
-In a fresh run on 29 December 2026, the median paired change was below 1% in each arm. These small differences on one machine can come from timing noise. Each arm had five attempts with recording off and five with it on. All 30 walks finished within budget and detected the expected state. The slowest took 180 ms. A slower machine may reach the 500 ms limit and leave a state missing.
+In a fresh run on 31 December 2026, the median paired change was below 1% in each arm. These small differences on one machine can come from timing noise. Each arm had five attempts with recording off and five with it on. All 45 walks finished within budget and detected the expected state. The slowest took 194 ms. A slower machine may reach the 500 ms limit and leave a state missing.
 
 | Arm | Median off | Median on | Median paired change | Median elapsed per sample | Median coordinator CPU per sample |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Bare | 1,823 ms | 1,823 ms | +0.11% | 167.4 ms | 166.7 ms |
-| Ordinary | 1,822 ms | 1,827 ms | −0.11% | 163.2 ms | 162.5 ms |
-| Portable current | 1,824 ms | 1,824 ms | +0.11% | 169.5 ms | 168.9 ms |
+| Bare | 1,828 ms | 1,828 ms | −0.06% | 174.6 ms | 173.9 ms |
+| Ordinary | 1,826 ms | 1,824 ms | −0.11% | 178.1 ms | 177.5 ms |
+| Portable current | 1,827 ms | 1,828 ms | −0.11% | 169.7 ms | 169.0 ms |
 
-The lab also times `Runner::run` end to end, including sandbox setup, final capture and journal writes outside the attempt clock. Median paired changes were +0.47% for bare, −0.34% for ordinary and −0.32% for portable current. The walks run during model waits. Their CPU and memory costs fall on the coordinator and matter when several trials share a computer.
+The lab also times `Runner::run` end to end, including sandbox setup, final capture and journal writes outside the attempt clock. There the walk after the stop does cost time, about 180 ms in every trial of this size. For these short trials of 2.5 seconds that was +7.74% for bare, +6.51% for ordinary and +7.03% for portable current. It is the same for all arms and not part of the attempt time. The two other walks run during model waits. The CPU and memory costs of all three fall on the coordinator and matter when several trials share a computer.
 
 ## Done when
 

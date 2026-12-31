@@ -883,7 +883,7 @@ CASES = [
      "opencode_reports_how_each_call_ended"),
     ("cli", "trial/harness/relay.py", '0 < code < 126', '0 < code < 128',
      "opencode_reports_how_each_call_ended"),
-    ("cli", "trial/harness/relay.py", '"exit" in about else "unfinished"', '"exit" in about else "failed"',
+    ("cli", "trial/harness/relay.py", '"unfinished" if cut else outcome(about["exit"])', '"failed" if cut else outcome(about["exit"])',
      "opencode_reports_how_each_call_ended"),
     ("cli", "trial/harness/relay.py", 'short(line, 8192)', 'line',
      "opencode_reports_how_each_call_ended"),

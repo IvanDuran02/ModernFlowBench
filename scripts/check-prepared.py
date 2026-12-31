@@ -200,7 +200,10 @@ with tempfile.TemporaryDirectory() as folder:
             assert not start.called, f"launched with changed {name}"
             (group / name).write_text(value)
         assert launch(group, expected["limits"], []) == b"failed", "matching limits"
-        assert start.call_args.args[0] == ["/usr/bin/bwrap"], "wrong launcher"
+        hosts, = start.call_args.kwargs["pass_fds"]
+        assert start.call_args.args[0] == [
+            "/usr/bin/bwrap", "--perms", "0444", "--ro-bind-data", str(hosts), "/etc/hosts"], "wrong launcher"
+        assert os.read(hosts, 99) == b"127.0.0.1 localhost\n::1 localhost\n", "names in the sandbox"
         events.write_text("max 1\n")
         assert launch(group, expected["limits"], []) == b"tasks", "denied fork"
         child.wait.return_value = 1

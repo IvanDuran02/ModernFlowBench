@@ -25,6 +25,7 @@ fn stored(plan: &Locked, n: u64) -> Scratch {
         run.digest(),
         run.objects(),
         None,
+        false,
         &computer("one", 1, 1),
     )
     .unwrap();

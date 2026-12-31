@@ -26,6 +26,8 @@ assert int((group / "pids.max").read_text()) == 32
 for name in ["RLIMIT_AS", "RLIMIT_DATA", "RLIMIT_FSIZE", "RLIMIT_CPU"]:
     assert resource.getrlimit(getattr(resource, name))[0] == resource.RLIM_INFINITY
 job = json.load(sys.stdin)
+# The same as in every other sandbox.
+HOSTS = b"127.0.0.1 localhost\n::1 localhost\n"
 
 
 def sandbox(command, files, stdin, seconds, limit, scratch, database=None):
@@ -62,7 +64,7 @@ def sandbox(command, files, stdin, seconds, limit, scratch, database=None):
                 pass
 
     try:
-        for path, (mode, data) in files.items():
+        for path, (mode, data) in {"/etc/hosts": ("0444", HOSTS), **files}.items():
             args += ["--perms", mode, "--ro-bind-data", str(handle(data)), path]
         reader, writer = os.pipe2(os.O_CLOEXEC)
         # Bubblewrap closes these before it starts the command.

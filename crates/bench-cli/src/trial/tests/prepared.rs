@@ -181,7 +181,7 @@ fn every_arm_gets_exactly_the_checked_tools() {
 fn a_run_needs_the_tools_of_its_preparation() {
     let (plan, copy) = (project(), copy());
     let fake = Fake::new(|inside, _| inside.answer());
-    assert_eq!(fake.create(&plan).err(), wrong(CC));
+    assert_eq!(fake.create(&plan).err(), wrong(CARGO));
     // Even a tool that no worker gets on its own.
     for place in [DRIVER, CC] {
         executable(&copy.file(place), b"other");
@@ -204,6 +204,45 @@ fn a_run_needs_the_tools_of_its_preparation() {
     let kept = self::copy();
     let mut runner = open(&fake, &plan, kept.tools()).unwrap();
     assert_eq!(run_next(&mut runner).unwrap().report().end, End::Collected);
+}
+
+/// The same way as a pooled run, which takes no installation.
+#[test]
+fn a_copy_of_another_run_does_not_replace_the_installation() {
+    let (plan, copy) = (project(), copy());
+    let fake = Fake::new(|_, _| {});
+    let refused = |tools| {
+        let host = Box::new(fake.clone());
+        let dir = fake.0.scratch.0.join("other");
+        let runner = create(host, &dir, &plan, WORKER, tools, setup().limits);
+        assert!(!dir.exists());
+        runner.err()
+    };
+    let without = |place: &'static str| {
+        let rest = TOOLS.into_iter().filter(|other| *other != place);
+        let files = rest.map(|other| (other, copy.file(other)));
+        crate::prepare::tests::installation(files)
+    };
+    let mut made = None;
+    for _ in 0..2 {
+        assert_eq!(refused(Installation::default()), wrong(CARGO));
+        for place in [CARGO, RUSTDOC, DRIVER] {
+            assert_eq!(refused(without(place)), wrong(place));
+        }
+        // Now a complete copy of all tools exists.
+        made.get_or_insert_with(|| start(&fake, &plan, copy.tools()).unwrap());
+    }
+    drop(made);
+    // The run itself goes on with it.
+    executable(&copy.file(DRIVER), b"new");
+    drop(open(&fake, &plan, without(DRIVER)).unwrap());
+
+    // Tools in `/usr` have only one place, so such a project needs no list.
+    let system = "/usr/bin/true".to_owned();
+    let pin = tool(&fs::read(&system).unwrap());
+    let tools = [(system.clone(), pin)].into();
+    let plan = lock_prepared(Fixture::load(), tools, vec![system], request());
+    Fake::new(|_, _| {}).create(&plan).unwrap();
 }
 
 #[test]
@@ -388,6 +427,53 @@ fn a_changed_program_of_an_ordinary_plan_leaves_no_attempt_open() {
         let runner = open(Some(agent())).unwrap();
         assert_eq!(runner.receipts().unwrap().len(), 1);
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+    }
+}
+
+/// Files of a worker are stored next to scripts, under their own digests.
+#[test]
+fn a_copy_of_the_program_in_a_project_is_no_script() {
+    let plan = super::installed::plan("gpt-5");
+    for version in [5, 4] {
+        let fake = Fake::new(|inside, _| {
+            executable(&inside.project.join("program"), b"installed");
+            let answer = json!({"version":3,"session":inside.session,"answer":"done"});
+            inside.write(format!("{answer}\n").as_bytes());
+        });
+        let path = fake.0.scratch.0.join("program");
+        executable(&path, b"installed");
+        let agent = || Installed::labelled(&path, plan.expected(), None).unwrap();
+        let open = |program| {
+            let (host, none) = (Box::new(fake.clone()), Installation::default());
+            Runner::open_worker(host, &fake.dir(), &plan, program, none)
+        };
+        let mut runner = super::installed::start(&fake, &plan, agent(), setup().limits);
+        if version == 4 {
+            super::computer::older(&runner.database().unwrap(), version);
+        }
+        let trial = run_next(&mut runner).unwrap();
+        assert!(trial.edit().is_some(), "{:?}", trial.report());
+        let digest = &*runner.run.setup().worker_digest;
+        let copy = journal::object(&runner.database().unwrap(), digest);
+        assert_eq!(copy.as_deref(), Some(b"installed".as_slice()));
+        runner.crash = Some("launched");
+        assert!(run_next(&mut runner).is_err());
+        drop(runner);
+        fake.events();
+        // Without the program it is still no script that anybody may run.
+        executable(&path, b"new version");
+        for program in [None, Some(agent())] {
+            assert_eq!(open(program).err(), Some(Error::Version));
+        }
+        // The older format cannot tell, so it still needs the old program.
+        let recorded = usize::from(version == 5);
+        assert_eq!(fake.events().len(), recorded);
+        let store = grading::Grades::open(&fake.dir(), &plan).unwrap();
+        assert_eq!(store.receipts().unwrap().len(), 1 + recorded);
+        drop(store);
+        executable(&path, b"installed");
+        let runner = open(Some(agent())).unwrap();
+        assert_eq!(runner.receipts().unwrap().len(), 2);
     }
 }
 

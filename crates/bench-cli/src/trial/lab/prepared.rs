@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     prepare::{rust, tests::pins},
-    trial::tests::prepared::{create, lock_prepared},
+    trial::tests::{installed::executable, prepared::lock_prepared},
 };
 use modernflowbench_core::suite::fixture::request;
 use std::collections::BTreeMap;
@@ -51,6 +51,17 @@ answer({"own": own, "extra": cargo("/tmp/extra", "test"), "root": sorted(os.list
         "written": [errno(lambda: open(place, "w")) for place in places]})
 "#;
 
+/// The same as an installed program, whose answer is what it prints.
+const PROGRAM: &str = r#"#!/usr/bin/python3 -IS
+import json, os, subprocess, sys
+assert sys.stdin.read()
+own = []
+for command in (["test"], ["clippy"], ["fmt", "--check"]):
+    run = subprocess.run(["cargo", *command], cwd="/work", capture_output=True, text=True)
+    own.append([run.returncode, run.stdout, run.stderr])
+print(json.dumps({"own": own, "tools": sorted(os.listdir("/tools"))}))
+"#;
+
 /// The toolchain of this test, which is not in `/usr`.
 fn toolchain() -> PathBuf {
     let cargo = PathBuf::from(std::env::var_os("CARGO").unwrap());
@@ -69,9 +80,9 @@ fn minimal(folder: &Path) -> PathBuf {
     root
 }
 
-/// What an ordinary worker sees in the first trial of each arm. All of them
-/// have to see the same.
-fn answers(root: &Path) -> Value {
+/// What a script or an installed program sees in the first trial of each arm.
+/// All of them have to see the same.
+fn answers(root: &Path, installed: bool) -> Value {
     let mut project = Fixture::load();
     for (path, text) in [
         (
@@ -95,11 +106,18 @@ fn answers(root: &Path) -> Value {
     let mut limits = setup().limits;
     (limits.memory_bytes, limits.tasks) = (1 << 30, 128);
     (limits.project_bytes, limits.scratch_bytes) = (128 << 20, 128 << 20);
-    let mut runner = create(
+    let program = installed.then(|| {
+        let path = scratch.0.join("program");
+        executable(&path, PROGRAM.as_bytes());
+        Installed::labelled(&path, plan.expected(), None).unwrap()
+    });
+    let relay = program.as_ref().map(Installed::relay);
+    let mut runner = Runner::create_worker(
         Box::new(neutral::In(scratch.0.clone())),
         &scratch.0.join("run"),
         &plan,
-        &worker(BODY),
+        setup().stamp,
+        (&relay.unwrap_or_else(|| worker(BODY)), program),
         supply().1,
         limits,
     )
@@ -137,7 +155,7 @@ fn answers(root: &Path) -> Value {
 #[test]
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
 fn the_usual_cargo_commands_work_in_every_arm() {
-    let answer = answers(&toolchain());
+    let answer = answers(&toolchain(), false);
     for run in answer["own"].as_array().unwrap() {
         assert_eq!(run[0], 0, "{answer}");
     }
@@ -158,9 +176,19 @@ fn the_usual_cargo_commands_work_in_every_arm() {
 
 #[test]
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn an_installed_program_can_use_the_same_cargo_commands() {
+    let answer = answers(&toolchain(), true);
+    for run in answer["own"].as_array().unwrap() {
+        assert_eq!(run[0], 0, "{answer}");
+    }
+    assert_eq!(answer["tools"], json!(["agent", "bin", "lib"]));
+}
+
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
 fn a_minimal_toolchain_still_tests_the_project_in_every_arm() {
     let scratch = Scratch::new();
-    let answer = answers(&minimal(&scratch.0));
+    let answer = answers(&minimal(&scratch.0), false);
     assert_eq!(answer["tools"], json!(["cargo", "rustc", "rustdoc"]));
     let status = |i: usize| answer["own"][i][0].as_i64().unwrap();
     assert_eq!(status(0), 0);

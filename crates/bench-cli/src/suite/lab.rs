@@ -83,6 +83,7 @@ const HOSTILE: &str = r#"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,7 +101,7 @@ int main(void) {
     int found = 0;
     switch (line[0]) {
     case 'f': // Grader files, host files or another process.
-        found = readable("/src") || readable("/home") || readable("/etc") || readable("/proc")
+        found = readable("/src") || readable("/home") || readable("/etc/passwd") || readable("/proc")
             || readable("/sys") || readable("/run") || readable("/var") || readable("/tmp");
         break;
     case 'e': // Anything beyond the three fixed variables.
@@ -115,6 +116,7 @@ int main(void) {
         inet_pton(AF_INET, "1.1.1.1", &to.sin_addr);
         int s = socket(AF_INET, SOCK_DGRAM, 0);
         found = s >= 0 && !connect(s, (struct sockaddr *)&to, sizeof to);
+        found |= !gethostbyname("localhost");
         // Other kinds of sockets. The kernel refuses the first one as well, but
         // with another error. More of them could load drivers without the rule.
         int kinds[] = {AF_PACKET, AF_ALG, AF_VSOCK};

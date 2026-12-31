@@ -1984,6 +1984,7 @@ fn no_grader_marker_reaches_a_worker() {
             old.digest(),
             &objects,
             None,
+            false,
             &computer("one", 1, 1),
         )
         .unwrap(),

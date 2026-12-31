@@ -938,13 +938,14 @@ fn main() {
         "slow" => std::thread::sleep(std::time::Duration::from_secs(60)),
         "crash" => { println!("PASS"); std::process::exit(2); }
         "large" => print!("{}", "x".repeat(65537)),
+        "local" => print!("{}", std::net::TcpListener::bind("localhost:0").is_ok()),
         _ => print!("{}", units::cost(question.parse().unwrap())),
     }
 }"#
     );
     let tree = f.tree().unwrap();
     with_driver(&tree, Probe::Executable, |driver| {
-        let inputs = ["slow", "crash", "3", "large"];
+        let inputs = ["slow", "crash", "3", "large", "local"];
         let queries = inputs.map(|input| Query {
             check_id: input,
             input,
@@ -953,10 +954,11 @@ fn main() {
         let Observation::Answers(rows) = seen else {
             panic!("no program observation")
         };
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 5);
+        let answers = [None, None, Some("21"), None, Some("true")];
         for (i, (id, text)) in rows.iter().enumerate() {
             assert_eq!(id, inputs[i]);
-            assert_eq!(text.as_deref(), (i == 2).then_some("21"));
+            assert_eq!(text.as_deref(), answers[i]);
         }
     });
 }

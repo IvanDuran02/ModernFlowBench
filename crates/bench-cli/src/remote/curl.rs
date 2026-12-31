@@ -205,7 +205,7 @@ impl Sender {
             }
             let asked = Instant::now();
             let Some(now) = left().filter(|now| !now.reply.is_zero()) else {
-                let Some(passed) = passed.filter(|_| handed) else {
+                let Some(passed) = passed else {
                     return ended(handed, Reason::Stopped, reply.bytes);
                 };
                 came.iter_mut().for_each(|(at, _)| *at -= passed);

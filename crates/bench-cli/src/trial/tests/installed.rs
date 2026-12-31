@@ -172,7 +172,7 @@ impl Relay {
     }
     /// With another text in the relay.
     fn changed(program: &str, from: &str, to: &str) -> Self {
-        Self::of(Scratch::new(), program, from, to, |path| {
+        Self::of(Scratch::new(), program, &[(from, to)], |path| {
             Installed::labelled(path, plan("gpt-5").expected(), None).unwrap()
         })
     }
@@ -180,8 +180,7 @@ impl Relay {
     pub(in crate::trial) fn of(
         scratch: Scratch,
         program: &str,
-        from: &str,
-        to: &str,
+        texts: &[(&str, &str)],
         agent: impl Fn(&Path) -> Installed,
     ) -> Self {
         let path = scratch.0.join("program");
@@ -191,9 +190,12 @@ impl Relay {
         for limit in [UnixStream::set_read_timeout, UnixStream::set_write_timeout] {
             limit(&stream, Some(Duration::from_secs(10))).unwrap();
         }
-        let relay = local_relay(&agent, &path);
-        assert!(relay.contains(from));
-        let child = command(&relay.replace(from, to), &scratch.0)
+        let mut relay = local_relay(&agent, &path);
+        for (from, to) in texts {
+            assert!(relay.contains(from));
+            relay = relay.replace(from, to);
+        }
+        let child = command(&relay, &scratch.0)
             .stdin(OwnedFd::from(inside.try_clone().unwrap()))
             .stdout(OwnedFd::from(inside))
             .spawn()
@@ -1336,7 +1338,7 @@ fn installed_relay_knows_the_plan_by_its_label() {
     let program = queued(&[], "os.write(1, b\"done\")");
     let agent =
         |path: &Path| Installed::inspect(path, plan("gpt-5").expected(), "GPT.5", None).unwrap();
-    let mut relay = Relay::of(Scratch::new(), &program, "", "", agent);
+    let mut relay = Relay::of(Scratch::new(), &program, &[], agent);
     relay.unseen();
     let answer = wire::Message::Answer("done".into(), String::new());
     assert_eq!(relay.message(), Some(answer));

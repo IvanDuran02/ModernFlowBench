@@ -160,7 +160,9 @@ class Call:
         self.asked, self.shift = asked
         self.start, self.end = self.asked // 10**6, None
         self.status = "background"
-        self.shell = self.process = self.result = None  # Of one in the background.
+        # Of one in the background: its id, when it moved there, when its process
+        # ended and whether anyone saw that, how it ended and when that was told.
+        self.shell = self.moved = self.over = self.seen = self.result = self.told = None
         line, folder = given.get("command"), given.get("workdir")
         self.line = line if name in ("shell", "bash") and isinstance(line, str) else None
         self.folder = "/"
@@ -188,6 +190,19 @@ class Call:
         self.end = min(max(end, self.asked), now) // 10**6
         return True
 
+    def compare(self):
+        """Its process tells when it ended, and OpenCode tells the model how. If
+        one of them contradicts the other, nobody knows either."""
+        slack = 5 * 10**6
+        if self.result is None:
+            self.status = "running" if self.over is None else "background"
+        elif (self.over is None or self.seen and self.over > self.told + slack
+                or self.told < self.moved - slack):
+            self.status = "background"
+        else:
+            self.end = max(self.start, min(self.over, self.told) // 10**6)
+            self.status = self.result
+
     def row(self):
         known = self.status not in ("running", "background")
         return dict(start_ms=self.start, end_ms=self.end if known else None, steps=[self.step],
@@ -203,7 +218,7 @@ class Activity:
     def __init__(self, path):
         self.path, self.todo = path, queue.SimpleQueue()
         self.calls, self.waiting = [], []  # All, and those without an event.
-        self.body, self.text = "", None
+        self.last, self.text = ((0, 0), ""), None
         self.look, self.pause = None, 0
         self.known = set()  # The processes whose call is known.
         self.over = threading.Event()
@@ -328,9 +343,9 @@ class Activity:
         elif call.line is None:
             call.status = "passed" if done else "failed"
         elif about.get("status") == "running":
-            call.shell, call.end = about["shellID"], None
+            call.shell, call.moved = about["shellID"], call.end * 10**6
             self.follow(call, about["pid"])
-            self.results(at, self.body)
+            self.results(*self.last)
         else:
             call.status = outcome(about["exit"]) if "exit" in about else "unfinished"
 
@@ -338,24 +353,26 @@ class Activity:
         """Watch a command in the background until it ends."""
         self.known.add(str(process))
         try:
-            call.process = os.pidfd_open(process)
+            watched = os.pidfd_open(process)
         except ProcessLookupError:
-            self.gone(clock(), call)
+            watched = None
+        if watched is None or exited(watched, 0):
+            self.gone(clock(), call, False)
             return
-        call.status = "running"
+        call.compare()
 
         def wait():
-            exited(call.process)
-            self.note(self.gone, call)
+            exited(watched)
+            self.note(self.gone, call, True)
         threading.Thread(target=self.guard, args=(wait,), daemon=True).start()
 
-    def gone(self, at, call):
-        call.end = max(call.start, at[0] // 10**6)
-        call.status = call.result or "background"
+    def gone(self, at, call, seen):
+        call.over, call.seen = at[0], seen
+        call.compare()
 
     def results(self, at, body):
         """OpenCode tells the model how a command in the background ended."""
-        self.body = body
+        self.last = at, body
         unknown = [call for call in self.calls if call.shell and not call.result]
         messages = json.loads(body)["messages"] if unknown and body else []
         texts = [message["content"] for message in messages if message["role"] == "user"]
@@ -369,11 +386,8 @@ class Activity:
                     code = last.removeprefix("Exit code: ")
                     call.result = (outcome(int(code)) if code.isdecimal() else
                                    "passed" if code == last else "unfinished")
-                    if call.end is not None:
-                        call.status = call.result
-                    elif not exited(call.process, 0):
-                        # It still runs, so one of the two is wrong.
-                        call.status = call.result = "background"
+                    call.told = at[0]
+                    call.compare()
 
 
 def note(what, *args):

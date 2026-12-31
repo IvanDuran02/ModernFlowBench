@@ -43,7 +43,7 @@ pub(super) fn relay(files: &[&str], body: &str) -> Relay {
         fs::write(scratch.0.join(name), "rules").unwrap();
     }
     let program = format!("#!/usr/bin/python3 -IS\nimport json, os, sys\n{body}");
-    Relay::of(scratch, &program, "", "", agent)
+    Relay::of(scratch, &program, &[], agent)
 }
 
 #[test]

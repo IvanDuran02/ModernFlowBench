@@ -51,13 +51,13 @@ def done():
 "#;
 
 fn start(body: &str) -> Relay {
-    changed(body, "", "")
+    changed(body, &[])
 }
 
-/// With another text in the relay.
-fn changed(body: &str, from: &str, to: &str) -> Relay {
+/// With other texts in the relay.
+fn changed(body: &str, texts: &[(&str, &str)]) -> Relay {
     let program = format!("{OPENCODE}{body}");
-    Relay::of(Scratch::new(), &program, from, to, agent)
+    Relay::of(Scratch::new(), &program, texts, agent)
 }
 
 /// Half a character, which JSON can hold and UTF-8 cannot.
@@ -227,13 +227,15 @@ fn of<'a>(rows: &'a [Value], line: &str) -> &'a Value {
     row
 }
 
-#[test]
-fn opencode_leaves_the_end_of_a_background_command_to_its_process() {
-    let body = r#"def shell(n, line):
+/// Its process tells when it ended, a later message to the model how. With
+/// `late`, the relay comes to that message only after the last process ended.
+fn background(late: bool) {
+    let body = r#"def shell(n, line, at=None):
     process = bash(line)
     if line == "true":
         process.wait()
-    tell(f"call_{n}", "shell", {}, status="running", shellID=f"sh_{n}", pid=process.pid)
+    about = dict(status="running", shellID=f"sh_{n}", pid=process.pid)
+    tell(f"call_{n}", "shell", {}, start=at, end=at, **about)
     return process
 def result(n, text):
     return (f'<background-result kind="shell" id="sh_{n}" state="completed" command="x">\n'
@@ -246,19 +248,29 @@ for n in 1, 2, 3, 4:
     shell(n, "true")
 last = shell(5, WAITS.replace("go", "end"))
 wait("then")
+before = now()
 ask("prompt", result(0, "text\n\nExit code: 3"), result(1, "Exit code: 7\n"),
     result(2, "(no output)\n\nExit code: 137 (SIGKILL)"), result(3, "x") + "cut off",
-    result(4, "x").replace("completed", "lost"), result(5, "x"), result(6, "x\n\nExit code: 2"))
-shell(6, "true")
+    result(4, "x").replace("completed", "lost"), result(5, "x"),
+    result(6, "x\n\nExit code: 2"), result(7, "x"))
+time.sleep(0.2)
+shell(6, "true", before)
+shell(7, "true")
 open("end", "w").close()
 last.wait()
+open("over", "w").close()
 done()"#
         .replace("WAITS", &json!(WAITS).to_string());
-    let mut relay = start(&body);
+    let from = "        self.last = at, body\n";
+    let to = format!(
+        "{from}        while {} and 'Exit' in body and not os.path.exists('over'):\n            time.sleep(0.01)\n",
+        if late { "True" } else { "False" }
+    );
+    let mut relay = changed(&body, &[(from, &to)]);
     relay.asks(1);
     relay.reply(
         1,
-        &asks_for(&["0", "1", "2", "3", "4", "5", "6"].map(command)),
+        &asks_for(&["0", "1", "2", "3", "4", "5", "6", "7"].map(command)),
     );
     let first = rows(&relay, |rows| running(rows) == 1);
     assert_eq!(of(&first, "0")["end_ms"], Value::Null);
@@ -266,11 +278,16 @@ done()"#
     relay.mark("go");
     // They are over, but nobody has said how they ended.
     let open = rows(&relay, |rows| {
-        of(rows, "5")["status"] == "running" && rows.len() == 7 && running(rows) == 1
+        of(rows, "5")["status"] == "running" && running(rows) == 1
     });
     assert!(open.iter().all(|row| row["end_ms"].is_null()), "{open:?}");
     relay.mark("then");
     relay.asks(2);
+    if !late {
+        // The last one still runs, although OpenCode said that it had passed.
+        let told = rows(&relay, |rows| of(rows, "0")["status"] == "failed");
+        assert_eq!(of(&told, "5")["status"], "background");
+    }
     let sent = boot_ms();
     relay.reply(2, &asks_for(&[]));
     answers(&mut relay);
@@ -281,17 +298,31 @@ done()"#
         ("2", "unfinished"),
         ("3", "background"),
         ("4", "background"),
-        // It still ran when OpenCode said that it had passed.
         ("5", "background"),
+        // Its event came after the result.
         ("6", "failed"),
+        // It began after its result.
+        ("7", "background"),
     ];
     for (line, status) in ends {
         let row = of(&rows, line);
         assert_eq!(row["status"], status, "{line}");
         assert_eq!(row["end_ms"].is_null(), status == "background", "{line}");
     }
-    let end = at(of(&rows, "0"), "end_ms");
-    assert!(left <= end && end <= sent);
+    let end = |line| at(of(&rows, line), "end_ms");
+    assert!(left <= end("0"));
+    // Nobody saw the end of this one, but it was over when OpenCode said so.
+    assert!(late || end("0") <= sent && end("6") <= sent);
+}
+
+#[test]
+fn opencode_leaves_the_end_of_a_background_command_to_its_process() {
+    background(false);
+}
+
+#[test]
+fn opencode_never_confirms_a_command_that_still_ran() {
+    background(true);
 }
 
 /// Like the program of OpenCode that starts every command.
@@ -322,7 +353,10 @@ for process in both:
 tell("call_1", "shell", {"command": WAITS}, status="completed", exit=3, start=begun)
 done()"#
         .replace("WAITS", &json!(WAITS).to_string());
-    let mut relay = changed(&format!("{STARTS}{body}"), "soon = 0.5 ", "soon = 0.05 ");
+    let mut relay = changed(
+        &format!("{STARTS}{body}"),
+        &[("soon = 0.5 ", "soon = 0.05 ")],
+    );
     relay.asks(1);
     let replied = boot_ms();
     relay.reply(1, &asks_for(&calls));
@@ -377,7 +411,10 @@ for process in all:
     process.wait()
 done()"#
         .replace("WAITS", &json!(WAITS).to_string());
-    let mut relay = changed(&format!("{STARTS}{body}"), "soon = 0.5 ", "soon = 0.02 ");
+    let mut relay = changed(
+        &format!("{STARTS}{body}"),
+        &[("soon = 0.5 ", "soon = 0.02 ")],
+    );
     relay.asks(1);
     relay.reply(1, &asks_for(&calls));
     let end = Instant::now() + Duration::from_secs(30);
@@ -423,7 +460,7 @@ open("set", "w").close()
 ran(5)
 done()"#;
     let moved = "time.time_ns() - boot + 4 * 10**6 * os.path.exists('drift') + 3 * 10**7 * os.path.exists('set')";
-    let mut relay = changed(body, "time.time_ns() - boot", moved);
+    let mut relay = changed(body, &[("time.time_ns() - boot", moved)]);
     relay.asks(1);
     let replied = boot_ms();
     relay.reply(1, &asks_for(&calls));
@@ -450,7 +487,7 @@ fn opencode_times_never_leave_the_trial() {
 tell("call_0", "shell", {}, status="completed", exit=0, start=now() - 1000, end=now() + 1000)
 done()"#;
     // A small difference is allowed. Here it is a large one.
-    let mut relay = changed(body, "slack = 5 * 10**6", "slack = 10**12");
+    let mut relay = changed(body, &[("slack = 5 * 10**6 + ", "slack = 10**12 + ")]);
     relay.asks(1);
     let replied = boot_ms();
     relay.reply(1, &asks_for(&[command("a")]));
@@ -494,11 +531,11 @@ fn only_opencode_gets_a_report_from_the_relay() {
 fn opencode_never_waits_long_for_its_report() {
     let good = r#"tell("call_0", "shell", {"command": "a"}, status="completed", exit=0)"#;
     let body = format!("ask('prompt')\n{good}\nask('prompt')\ndone()");
-    let mut relay = changed(
-        &body,
+    let slow = (
         "            os.replace(",
         "            time.sleep(60)\n            os.replace(",
     );
+    let mut relay = changed(&body, &[slow]);
     relay.asks(1);
     relay.reply(1, &asks_for(&[command("a")]));
     relay.asks(2);
@@ -516,11 +553,16 @@ for n in range(300):
     for (end, answered) in [("done()", true), ("sys.stdout.flush()\nos._exit(3)", false)] {
         let other = Scratch::new();
         let folder = other.0.file_name().unwrap().to_str().unwrap();
-        let mut relay = changed(
-            &format!("{events}{end}"),
-            NAME,
-            &format!("../{folder}/{NAME}"),
-        );
+        let texts = [
+            (NAME, &*format!("../{folder}/{NAME}")),
+            // The last rows are never written before the program ends.
+            (
+                "            os.replace(",
+                "            time.sleep(0.5)\n            os.replace(",
+            ),
+            ("\ngrace = 1 ", "\ngrace = 60 "),
+        ];
+        let mut relay = changed(&format!("{events}{end}"), &texts);
         relay.asks(1);
         relay.reply(1, &asks_for(&calls));
         if answered {

@@ -11,6 +11,7 @@ use std::{
     cell::Cell,
     fs,
     os::unix::fs::symlink,
+    path::PathBuf,
     rc::Rc,
     sync::{
         Arc,
@@ -98,6 +99,14 @@ impl Go {
         connection.tries = Duration::from_secs(1);
         connection
     }
+}
+
+/// For a command of its own, with this script in place of curl.
+pub(crate) fn through(curl: PathBuf) -> Connection {
+    let mut connection = Connection::new(true, Arc::default());
+    connection.ask = Box::new(|_, _| Some(planted()));
+    connection.open = Box::new(move |key| Sender::with(&curl, GO, key));
+    connection
 }
 
 fn account(destination: &str) -> Account {

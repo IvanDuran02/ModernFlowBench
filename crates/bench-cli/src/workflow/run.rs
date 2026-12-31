@@ -402,9 +402,11 @@ fn whole<T>(
     make: impl FnOnce(&Path) -> Result<T, Stop>,
 ) -> Result<T, Stop> {
     let storage = |_: io::Error| Stop::from(stages::Error::Storage);
+    let sync = |folder: &Path| File::open(folder)?.sync_all();
     match DirBuilder::new().mode(0o700).create(parent) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(storage(error)),
-        _ => (),
+        // Even if an earlier command has made it, this may still be missing.
+        _ => sync(parent.parent().unwrap_or(parent)).map_err(storage)?,
     }
     let new = parent.join(format!("new_{name}"));
     match fs::remove_dir_all(&new) {
@@ -415,8 +417,7 @@ fn whole<T>(
     let place = parent.join(name);
     renameat_with(CWD, &new, CWD, &place, RenameFlags::NOREPLACE)
         .map_err(|error| storage(error.into()))?;
-    let folder = File::open(parent).and_then(|folder| folder.sync_all());
-    folder.map_err(storage)?;
+    sync(parent).map_err(storage)?;
     Ok(made)
 }
 

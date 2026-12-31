@@ -19,13 +19,18 @@ fn planned(
     seconds: u64,
     work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static,
 ) -> Option<Bench> {
+    Bench::at(desk(seconds)?, work)
+}
+
+/// Everything for a plan that leads to the address of OpenCode Go.
+pub(super) fn desk(seconds: u64) -> Option<Desk> {
     let mut desk = Desk::new()?;
     desk.selection.timeout_seconds = seconds;
     let file = &desk.selection.agent;
     let mut agent: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
     agent["subscription"]["destination"] = json!("https://opencode.ai/inference/go");
     fs::write(file, agent.to_string()).unwrap();
-    Bench::at(desk, work)
+    Some(desk)
 }
 
 fn visit(bench: &Bench, go: &Go, how: How) -> (Shown, Visit) {

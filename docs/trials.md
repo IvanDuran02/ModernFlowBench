@@ -174,6 +174,8 @@ If the sandbox stopped at or after the deadline, the coordinator cannot prove wh
 
 **After a crash,** `Runner::open` first stops whatever is left of the last attempt and records it as `interrupted` or `not_started`. Only then it checks the tools and the installed program. If one of them changed, opening fails, but nothing is left open, so the finished trials can be graded and then reported. In a prepared project, grading needs the approved tools as well. Otherwise the run continues with the next free place. On a subscription run, asking for a turn after a runner error also recovers an unfinished attempt. If the service manager cannot say whether everything has stopped, opening fails and nothing is recorded. A sandbox also ends on its own about one minute after the deadline, even if nobody comes back. If the coordinator is lost while a sandbox still starts, its worker finds nobody at the other end and does not run.
 
+**After a loss of power** `bench resume` goes on in the same way. A request is on the disk in the journal and in the ledger before it leaves, so it still counts as possibly made, and it is never sent again. Its attempt has no result, and the next free place follows. If power is lost before the folder of the run is complete, `bench resume` does not know the run, and `bench run` starts it without another question. No request has left by then. The [power lab](#power-lab) tests this with a [model of a disk](#what-the-disk-may-lose). **Nothing here protects against a disk that reports data as stored and then loses it.**
+
 ## Time and pauses
 
 With a new plan, the coordinator records [private activity](roadmap/activity.md#private-activity-1) separately. The worker may write a report in scratch. The grader never reads activity. A missing report, failed counter or failed sample leaves a gap in the evidence. That gap has no effect on the edit, grade, deadline or schedule.
@@ -493,6 +495,41 @@ Run one test at a time in release mode. The [recording cost lab](roadmap/activit
 ```sh
 cargo test --release --locked -p modernflowbench --lib trial::lab -- --ignored --test-threads=1
 ```
+
+### Power lab
+
+```sh
+cargo test --release --locked -p modernflowbench --lib -- --ignored --exact workflow::run::tests::power::a_power_loss_neither_forgets_nor_repeats_a_call --nocapture
+```
+
+The [lab](../crates/bench-cli/src/workflow/run/tests/power/lab.py) needs no virtual machine. Scripts stand in for the agent, the verifier and curl.
+
+1. **Record.** It [follows](../crates/bench-cli/src/workflow/run/tests/power/trace.py) every system call with which a `bench run` of six places changes its private state, and notes when each request can leave. Replaying the list has to give exactly the real folder.
+2. **Cut.** For each moment it builds eight folders that a disk could have kept, by the [model](#what-the-disk-may-lose) below.
+3. **Look.** Both databases must be intact and know every request that can have left. Every grade that the person has seen must be there. The lab also leaves out the `fsync` of nine files and folders, one at a time, and must notice each of them.
+4. **Start again.** For some of the moments the person goes on, with another boot ID and a boot clock that has just begun. No place may be asked for twice, and the run has to end with six grades. The same follows for a loss of power during `bench resume`.
+
+If a system lets only Bubblewrap create namespaces, the boot clock goes on, and the lab says so.
+
+#### What the disk may lose
+
+The [model](../crates/bench-cli/src/workflow/run/tests/power/disk.py) covers files, folders and their names. Only what an `fsync` has confirmed is sure to be there. An `fsync` of a file does not save its name, and one of a folder does not save what its files contain. These changes can get lost until then:
+
+- **In a file:** each write and each change of its length.
+- **In a folder:** each name that was added, removed or changed. A rename happens completely or not at all.
+
+The eight folders of a moment keep these late changes:
+
+| Folder | What is there of the late changes |
+| --- | --- |
+| 1 | nothing |
+| 2 | everything |
+| 3 | only the names |
+| 4 | the names, and files with their new length but zeros in place of the data |
+| 5 | only the data |
+| 6 to 8 | a random part, about half. Each name and each block of 512 bytes is decided on its own, so a later write can be there without an earlier one. |
+
+So the lab tries eight cases for each moment and not every possible one. The model also leaves out disks that lose data after an `fsync`, damage to data that was already safe, changes of permissions, and everything outside the private state. It tests no real disk, no real file system and no real start of the computer.
 
 ### Build output lab
 

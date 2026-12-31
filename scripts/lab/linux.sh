@@ -31,6 +31,7 @@ lab verifier::tests::
 lab trial::grading::
 lab suite::lab:: --skip suite::lab::a_mounted_folder_is_never_emptied
 lab trial::pilot::
+lab --exact workflow::run::tests::power::a_power_loss_neither_forgets_nor_repeats_a_call
 
 # A question needs a terminal, so this lab types into the finished command.
 if ! cargo build --locked --release -p modernflowbench --bin bench ||

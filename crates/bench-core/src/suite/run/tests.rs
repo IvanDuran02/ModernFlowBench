@@ -1713,10 +1713,11 @@ mod subscriptions {
         }
     }
 
-    /// These digests are from before a plan had the exact name of its model.
+    /// These digests are from before a plan had the exact name of its model, and
+    /// from before the second activity rules.
     #[test]
     fn old_plans_and_grades_keep_their_bytes() {
-        let plan = subscription_plan();
+        let plan = crate::suite::plan::first_subscription();
         let run = Run::new(&plan, setup_for_plan()).unwrap();
         let stamp = Stamp {
             namespace: "c".repeat(32).try_into().unwrap(),

@@ -742,8 +742,8 @@ fn opencode_answers_although_the_end_of_its_report_fails() {
 fn opencode_answers_after_any_number_of_background_commands() {
     let body = format!(
         r#"{MOVED}ask("prompt")
-for n in range(60):
-    process = bash("true")
+over = [bash("true") for _ in range(60)]  # Python collects what nobody holds.
+for n, process in enumerate(over):
     os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
     moved(n, process)
 for n in range(60, 120, 10):

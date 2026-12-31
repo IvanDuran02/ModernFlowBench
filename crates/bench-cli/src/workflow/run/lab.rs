@@ -112,7 +112,8 @@ fn a_locked_plan_runs_stops_and_resumes_in_the_real_sandbox() {
         };
         let shown = run(&state, &id, how, hands).unwrap();
         println!("{:?} {:?} {:?}", shown.code, shown.halt, shown.progress);
-        (shown, told)
+        let progress = shown.progress.unwrap();
+        (shown, told, (progress.launched, progress.graded))
     };
 
     // The third agent is stopped before it gets its first answer.
@@ -122,19 +123,19 @@ fn a_locked_plan_runs_stops_and_resumes_in_the_real_sandbox() {
         answered: 0,
         stop: (5, &cancel),
     };
-    let (shown, _) = go(How::First, &cancel, &mut script, true);
+    let (shown, _, places) = go(How::First, &cancel, &mut script, true);
     assert_eq!((shown.code, shown.halt), (None, Some(Halt::Cancelled)));
     assert_eq!((shown.places, script.answered), (6, 5));
-    assert_eq!((shown.progress.launched, shown.progress.graded), (3, 2));
+    assert_eq!(places, (3, 2));
 
     // Nobody has to agree again, and nothing runs twice.
     let provider = Go::new();
     provider.chat(&[json!({ "command": command() })]);
     let mut connection = provider.connection(Some(&planted()));
-    let (shown, told) = go(How::Again, &provider.stop, &mut connection, false);
+    let (shown, told, places) = go(How::Again, &provider.stop, &mut connection, false);
     // One place has no verdict, so the evaluation stays incomplete.
     assert_eq!((shown.code, shown.halt), (Some(3), None));
-    assert_eq!((shown.progress.launched, shown.progress.graded), (6, 6));
+    assert_eq!(places, (6, 6));
     let sent = provider.sent();
     assert_eq!(sent.iter().filter(|kind| *kind == "chat").count(), 6);
     let launched: Vec<_> = told
@@ -143,7 +144,7 @@ fn a_locked_plan_runs_stops_and_resumes_in_the_real_sandbox() {
         .collect();
     assert_eq!(launched, ["Run 4 of 6 …", "Run 5 of 6 …", "Run 6 of 6 …"]);
 
-    let (shown, told) = go(How::Again, &provider.stop, &mut connection, false);
+    let (shown, told, _) = go(How::Again, &provider.stop, &mut connection, false);
     assert_eq!((shown.code, told.len()), (Some(3), 0));
     assert!(provider.sent().is_empty());
 }

@@ -91,7 +91,9 @@ fn a_report_counts_both_attempts_and_names_both_models() {
         "Every request asks for the model example/Model-1.5, effort high. The agent is opencode, version unknown.",
         "Provider Example Provider, account personal, as you named them. Nobody has checked the account.",
         "  Trial ended interrupted. The allowance was used up.",
+        "The allowance is in the provider's own units.",
         "  Calls to the model   1 accepted, 1 refused   model in the answers Model-1.5-20261102 (1 call)",
+        "  Allowance used   300 units",
         "  Used   tokens in 500, cached 5, out 10, reasoning 3",
     ] {
         assert!(text.lines().any(|found| found == line), "{line}\n{text}");
@@ -124,8 +126,19 @@ fn a_report_counts_both_attempts_and_names_both_models() {
     let ms = |time: &Value| time["elapsed"]["ms"].as_u64().unwrap();
     assert_eq!(ms(&place), ms(first) + ms(second));
     assert_eq!(place["tokens"]["input_tokens"]["value"], 500 + 100 + 200);
+    assert_eq!((&open["tasks"], &closed["tasks"]), (&json!(2), &json!(2)));
+    assert_eq!(first["quota_units"]["value"], 300);
+    assert_eq!(second["quota_units"]["value"], 600);
+    // The reply that broke off did not say what it used.
+    let places = closed["places"].as_array().unwrap().iter();
+    let mut broken = places
+        .map(|place| &place["attempts"][0]["provider"])
+        .filter(|provider| provider["calls"]["broken"] == 1);
+    assert_eq!(broken.next().unwrap()["quota_units"]["reason"], "partial");
+    assert!(broken.next().is_none());
     let used = find(&closed["arms"], "name", &json!(arm));
     assert_eq!(used["provider"]["second_attempts"], 1);
+    assert_eq!(used["provider"]["quota_units"]["reason"], "partial");
     let models =
         json!([{"name":"Model-1.5-20261102","calls":1},{"name":"Model-1.5-20261103","calls":3}]);
     assert_eq!(used["provider"]["models"], models);
@@ -137,7 +150,9 @@ fn a_report_counts_both_attempts_and_names_both_models() {
     assert!((1000..60_000).contains(&waited), "{waited}");
     let models = "Model-1.5-20261102 (1 call), Model-1.5-20261103 (3 calls), no name (2 calls)";
     let models = format!("{arm}   model in the answers {models}");
-    let partial = format!("{arm}   tokens unknown (partial)   waiting for the provider ");
+    let lost = "time lost to limits, missing connections and broken replies";
+    let partial =
+        format!("{arm}   tokens unknown (partial)   allowance used unknown (partial)   {lost} ");
     let found = |line: &&str| line.starts_with(&partial) && line.ends_with("   1 second attempt");
     assert_eq!(text.lines().filter(found).count(), 1, "{text}");
     for line in [
@@ -169,7 +184,7 @@ fn a_report_counts_both_attempts_and_names_both_models() {
         1
     );
     let tokens = "tokens in 2000, cached 20, out 40, reasoning 12";
-    let rest = "waiting for the provider 0 ms   0 second attempts";
+    let rest = format!("allowance used 1200 units   {lost} 0 ms   0 second attempts");
     assert_eq!(count(&format!("{tokens}   {rest}")), 2, "{text}");
     assert!(!text.contains("Synthetic run"));
 

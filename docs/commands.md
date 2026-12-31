@@ -498,20 +498,23 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
    The yes is kept for this plan and this text. A new name of a disk or another
    part asks again, and without a terminal the command then stops. These names
    are compared before each launch as well.
-3. The connection asks for the key of the subscription. What you type is not
+3. A finished run of an earlier command that has no grade yet gets it now. This
+   needs the same checks as step 5, but no key. If every place was used, no
+   key is needed at all.
+4. The connection asks for the key of the subscription. What you type is not
    shown. The key is kept in memory only, so every command asks again. Without a
    terminal, or with `--ci` or JSON output, nobody can type it and the command
    stops with `provider`.
-4. The verifier has to agree with the examples of the suite again. This happens
-   at the start of each command and after an hour or more of waiting. The screen
+5. The verifier has to agree with the examples of the suite again. This happens
+   once in each command and again after an hour or more of waiting. The screen
    says how long it took.
-5. The agents get their tasks one after another, in the order of the plan. Each
+6. The agents get their tasks one after another, in the order of the plan. Each
    finished run is graded before the next one starts, so that a changed tool or
    a full disk shows early. Before each grade the tools are compared with those
    of `bench prepare`. If one is different, nothing is graded or launched, and
    the command names it. A tool that changes in the middle of a grade costs that
    place its verdict.
-6. After the last grade the run is closed. A closed run never changes.
+7. After the last grade the run is closed. A closed run never changes.
 
 **Do not update the system or its tools during a run.** A run compares every arm
 with the same tools.
@@ -522,8 +525,8 @@ wait until enough memory, processes and disk space are free.
 
 **Ctrl+C** ends the agent and stops the command. The place of that agent counts
 as used and gets no verdict, because only the edits of an agent that has
-finished are kept. `resume` first grades finished runs that have no grade yet
-and then goes on. It never repeats one.
+finished are kept. `resume` first grades finished runs that have no grade yet.
+Only then does it ask for a key and go on. It never repeats one.
 
 **Only one run at a time** uses a provider. The [record of all calls](broker.md)
 in `$XDG_STATE_HOME/modernflowbench/broker` keeps a lock for it. If this record
@@ -538,14 +541,15 @@ If the allowance is used up, the command stops with what the provider said.
 attempt that a limit ended is repeated once if the plan allows it.
 
 If a run of the agent ends because an answer of the provider did not arrive, the
-command stops after its grade. That is every `unsettled` end and every end after
-a minute without a connection. Otherwise a bad connection would use up one place
-after the other. This place counts as used and gets no verdict. `resume` goes on
-with the next one. If that stops right away as well, try again later. Before
-[#200](https://github.com/IvanDuran02/ModernFlowBench/issues/200) this also
-happens if the time runs out during a call, because nobody can tell a slow model
-from a dead connection. A limit of the provider is no such end, and neither is
-Ctrl+C.
+command stops after its grade. That is every `unsettled` end, every end after a
+minute without a connection, and every end with a connection that is still
+missing when the time runs out. Otherwise a bad connection would use up one
+place after the other. This place counts as used and gets no verdict. `resume`
+goes on with the next one. If that stops right away as well, try again later.
+Before [#200](https://github.com/IvanDuran02/ModernFlowBench/issues/200) this
+also happens if the time runs out during a call, because nobody can tell a slow
+model from a dead connection. A limit of the provider is no such end, and
+neither is Ctrl+C.
 
 Some answers mean that the next call would most likely end in the same way, for
 example an [unknown form](remote.md#what-an-answer-means) or a refused key. The
@@ -555,7 +559,10 @@ reason is gone.
 
 If a call was paid by something other than the subscription, nothing more is sent
 for this account, also not for another plan. Look at the billing page of the
-provider. `resume` then asks nothing and only grades what has no grade yet.
+provider. `resume` then asks nothing and only grades what has no grade yet. The
+open run of another plan for this account gets its missing grade as well, but
+with places left it still asks for the key, and only then says why nothing goes
+on.
 
 If an answer names [another model](trials.md#another-model) than the plan, that
 attempt still ends and gets its grade, but no further one starts in any arm. The
@@ -584,7 +591,9 @@ A command that may have sent something never ends with 2. JSON output follows
 the [result schema 2.0](../crates/bench-cli/src/commands/run-result.schema.json)
 ([example](../crates/bench-cli/src/commands/run-result.example.json)).
 `progress` counts the places of the plan, those whose task an agent got, and
-those of them with a grade. `next` is `resume` for an open run that can go on
+those of them with a grade. If the files of the run are damaged or another
+command holds them for too long, only the places of the plan are known, and
+`launched` and `graded` are missing. `next` is `resume` for an open run that can go on
 and `inspect_report` for a closed one, after an answer of another model or after
 a call paid outside the subscription. Progress goes to the error output.
 

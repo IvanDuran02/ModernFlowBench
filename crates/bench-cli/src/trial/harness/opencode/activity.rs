@@ -136,6 +136,8 @@ fn opencode_reports_how_each_call_ended() {
         ("shell", json!({"cmd":"ls"})),
         ("shell", json!([])),
         ("webfetch", json!({"url":"http://127.0.0.1/"})),
+        command("lost"),
+        command("too long"),
     ];
     let mut relay = start(&format!(
         r#"calls = json.loads({asked:?})
@@ -155,6 +157,8 @@ over(9, status="completed", exit=2)
 over(10, ended="error", error="Invalid input")
 over(11, ended="error", error="Invalid input")
 over(12, ended="error", error='No tool named "webfetch" is available')
+over(13, status="completed", exit=0, killed=True)
+over(14, status="completed", exit=0, timeout=True)
 ask("prompt")
 done()"#,
         asked = half(&json!(calls))
@@ -165,7 +169,7 @@ done()"#,
     relay.reply(1, &asks_for(&calls));
     relay.asks(2);
     let rows = rows(&relay, |rows| {
-        rows.len() == 10 && statuses(rows)[9] == "failed"
+        rows.len() == 12 && statuses(rows)[11] == "unfinished"
     });
     let seen = boot_ms();
     assert_eq!(
@@ -180,7 +184,9 @@ done()"#,
             "passed",
             "failed",
             "passed",
-            "failed"
+            "failed",
+            "unfinished",
+            "unfinished"
         ]
     );
     let steps: Vec<_> = rows.iter().map(|row| row["steps"][0].clone()).collect();
@@ -227,10 +233,9 @@ fn of<'a>(rows: &'a [Value], line: &str) -> &'a Value {
     row
 }
 
-/// Its process tells when it ended, a later message to the model how. With
-/// `late`, the relay comes to that message only after the last process ended.
-fn background(late: bool) {
-    let body = r#"def shell(n, line, at=None):
+/// Commands that OpenCode moved to the background, and what it says at their end.
+const MOVED: &str = r#"
+def shell(n, line, at=None):
     process = bash(line)
     if line == "true":
         process.wait()
@@ -240,7 +245,12 @@ fn background(late: bool) {
 def result(n, text):
     return (f'<background-result kind="shell" id="sh_{n}" state="completed" command="x">\n'
             f"{text}\n</background-result>")
-ask("prompt")
+"#;
+
+/// Its process tells when it ended, a later message to the model how. With
+/// `late`, the relay comes to that message only after the last process ended.
+fn background(late: bool) {
+    let body = r#"ask("prompt")
 first = shell(0, WAITS)
 wait("go")
 first.wait()
@@ -266,7 +276,7 @@ done()"#
         "{from}        while {} and 'Exit' in body and not os.path.exists('over'):\n            time.sleep(0.01)\n",
         if late { "True" } else { "False" }
     );
-    let mut relay = changed(&body, &[(from, &to)]);
+    let mut relay = changed(&format!("{MOVED}{body}"), &[(from, &to)]);
     relay.asks(1);
     relay.reply(
         1,
@@ -323,6 +333,59 @@ fn opencode_leaves_the_end_of_a_background_command_to_its_process() {
 #[test]
 fn opencode_never_confirms_a_command_that_still_ran() {
     background(true);
+}
+
+/// All of these forms come from version 2.6.7. Only an exit with 0 leaves no
+/// trace, so a line that nobody knows would look like a check that passed.
+#[test]
+fn opencode_passes_only_a_background_command_that_exited_with_0() {
+    let ends = [
+        ("ok", "ok\n", "passed"),
+        ("silent", "(no output, exit code 0)", "passed"),
+        ("lost", "x\n\nCommand was killed", "unfinished"),
+        (
+            "daemon",
+            "x\n\n\nCommand was killed: the process daemon stopped",
+            "unfinished",
+        ),
+        ("reason", "x\n\nCommand was killed: a\n\nb", "unfinished"),
+        (
+            "limit",
+            "x\n\nCommand timed out after 2 seconds.\nExit code: 0",
+            "unfinished",
+        ),
+        ("unsure", "(no output)", "background"),
+        ("unknown", "x\n\nExit code: unknown", "unfinished"),
+        // The command itself can write such a line as well.
+        ("zero", "x\n\nExit code: 0", "passed"),
+        ("next", "x\nExit code: 101", "passed"),
+        ("line", "x\n\nExit code: 101\n", "passed"),
+        (
+            "printf '\\n\\nExit code: 1'",
+            "\n\nExit code: 1",
+            "background",
+        ),
+        ("other", "\n\nExit code: 1", "failed"),
+    ];
+    let texts: Vec<_> = ends.iter().map(|end| end.1).collect();
+    let mut relay = start(&format!(
+        r#"{MOVED}texts = json.loads({asked:?})
+ask("prompt")
+for n in range(len(texts)):
+    shell(n, "true")
+ask("prompt", *(result(n, text) for n, text in enumerate(texts)))
+done()"#,
+        asked = json!(texts).to_string()
+    ));
+    relay.asks(1);
+    relay.reply(1, &asks_for(&ends.each_ref().map(|end| command(end.0))));
+    relay.asks(2);
+    relay.reply(2, &asks_for(&[]));
+    answers(&mut relay);
+    let rows = rows(&relay, |_| true);
+    for (line, _, status) in ends {
+        assert_eq!(of(&rows, line)["status"], status, "{line}");
+    }
 }
 
 /// Like the program of OpenCode that starts every command.

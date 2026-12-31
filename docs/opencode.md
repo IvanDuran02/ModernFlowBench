@@ -63,7 +63,7 @@ The [activity record](roadmap/activity.md) shows how long the agent spent on che
 | A tool is over | Its start and end by OpenCode's clock. Both must lie between the reply that asked for it and the event. If they do not, or if the clock of the computer was set in between, its time is unknown |
 | A command exits with 0, or with 1 to 125 | `passed`, or `failed` |
 | It is killed, exits with 126 or more, or OpenCode could not start it | `unfinished`. A check did not come to a result |
-| It moves to the background | It runs until its process ends. How it ended is in a later message of OpenCode to the model. If the process still runs by then, its time is unknown |
+| It moves to the background | It runs until its process ends. How it ended is in a later message of OpenCode to the model. If the process still runs by then, its time is unknown. The message says nothing special about an exit with 0, so the relay knows every other form of 2.6.7. A command that OpenCode stopped or lost is `unfinished` |
 | It still runs at the deadline or a cancellation | `running`. Until its end OpenCode says nothing about it, so the relay looks for its process among those that OpenCode started, first half a second after the reply. It counts as unfinished until the stop |
 | The model calls a tool that does not exist, or `shell` without a command | Nothing, because nothing ran |
 
@@ -73,6 +73,7 @@ Some things stay unknown or can mislead:
 
 - The outcome of `cargo test | tail`. OpenCode knows only the status of the whole line.
 - Everything after a command without a known end, unless another tool ran at that moment. Whenever OpenCode and the relay contradict each other, nobody picks one of them. The same happens to a command that was asked for less than half a second before the deadline, and to several at once if only some of them still run and the relay cannot tell which.
+- A command in the background that itself prints an empty line and `Exit code: 1` at the very end, without a line feed. OpenCode reports a failure in the same way. If `Exit code:` is in the command line, the outcome is unknown. If a script prints it, it counts as the exit code.
 - A process that a command leaves behind on its own. OpenCode ends the others together with their shell. Its time counts as idle, and nothing shows that it changes a file.
 - The start of OpenCode, about one second, counts as idle.
 - Calls in one reply run at the same time. A check next to an edit has no clear version, unless no file changed.
@@ -81,7 +82,7 @@ Some things stay unknown or can mislead:
 ## Needs
 
 - The [requirements for trials](trials.md#requirements) and ripgrep as `/usr/bin/rg`. Without it, OpenCode's `glob` and `grep` fail in the sandbox, because they cannot download it. `Installed::opencode` refuses such a computer.
-- About 22 MB of `/tmp` and 1 to 4 MB of the home folder for OpenCode itself. In the lab 512 MiB of memory, 96 processes and threads and 64 MiB for each of these folders were enough, without a compiler.
+- About 22 MB of `/tmp` and 1 to 4 MB of the home folder for OpenCode itself. In the lab 512 MiB of memory, 96 processes and threads and 64 MiB for each of these folders were enough, without a compiler and with up to five commands at once. With eight in one reply, the process that starts all commands of OpenCode stopped every time, and with it their results. With 2 GiB and 1,000 processes it did not.
 - About one second until the first request.
 
 ## Reproduce

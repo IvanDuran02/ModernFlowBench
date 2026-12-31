@@ -851,6 +851,30 @@ fn opencode_shows_a_check_that_moved_to_the_background() {
 
 #[test]
 #[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_never_passes_a_check_whose_daemon_stopped() {
+    let body = "time.sleep(1); import subprocess; subprocess.run(['/usr/bin/pkill','-KILL','-x','opencode-pty']); time.sleep(1); self.fail()";
+    let late = json!({"command":CHECK,"timeout":200});
+    let script = [tests(body), calls(&[("shell", late)]), says("ok")];
+    let plan = plan(MODEL, 60);
+    let same = str::to_owned;
+    let reply = &mut |n: usize| {
+        // The check ends while the model still thinks, so nothing contradicts
+        // what OpenCode says about it.
+        sleep(Duration::from_millis(if n == 2 { 5000 } else { 300 }));
+        script[n.min(2)].clone()
+    };
+    let (_, requests, activity) = record(agent(&plan), &plan, &same, &NEVER, reply);
+    let told = json!(requests).to_string();
+    assert!(told.contains("Command was killed: the process daemon stopped"));
+    let summary = activity.summary();
+    println!("{}", json!(summary));
+    let checks = summary.checks.get().unwrap();
+    assert_eq!((checks.passed, checks.failed, checks.unfinished), (0, 0, 1));
+    assert!(checks.final_version.get().is_err());
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
 fn opencode_shows_a_check_that_the_deadline_cut_off() {
     let script = [tests("time.sleep(60)"), shell(CHECK)];
     let plan = plan(MODEL, 8);

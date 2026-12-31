@@ -209,6 +209,24 @@ class Call:
                     cwd=self.folder, status=self.status, start_state=None, end_state=None)
 
 
+def result(line, text):
+    """How a command in the background ended, by the message to the model. OpenCode
+    adds nothing if it exits with 0, so every other end must be known here. Its
+    own words come after an empty line and have no line feed at the end."""
+    last = text.rsplit("\n\n", 1)[-1]
+    # A program can answer the signal at a time limit with 0.
+    if "\nCommand was killed" in text or last.startswith("Command timed out"):
+        return "unfinished"
+    if text.endswith(">\n(no output)"):
+        return None  # With 0 it would say so.
+    code = last.removeprefix("Exit code: ")
+    if code == last or code == "0" or "\n" in last:
+        return "passed"  # OpenCode never writes this, so the command did.
+    if "Exit code:" in line:
+        return None  # Either of them can have written it.
+    return outcome(int(code)) if code.isdecimal() else "unfinished"
+
+
 class Activity:
     """What OpenCode says about its tools, for the coordinator to read after the
     stop. A claim, like everything from here. It has its own thread, and no fault
@@ -354,7 +372,8 @@ class Activity:
             self.follow(call, about["pid"])
             self.results(*self.last)
         else:
-            call.status = outcome(about["exit"]) if "exit" in about else "unfinished"
+            cut = "exit" not in about or about.get("killed") or about.get("timeout")
+            call.status = "unfinished" if cut else outcome(about["exit"])
 
     def follow(self, call, process):
         """Watch a command in the background until it ends."""
@@ -388,11 +407,7 @@ class Activity:
             start = f'<background-result kind="shell" id="{call.shell}" state="completed" '
             for text in texts:
                 if text.startswith(start) and text.endswith(close):
-                    # Only a failure has this last line, with the name of a signal.
-                    last = text.removesuffix(close).rsplit("\n", 1)[-1]
-                    code = last.removeprefix("Exit code: ")
-                    call.result = (outcome(int(code)) if code.isdecimal() else
-                                   "passed" if code == last else "unfinished")
+                    call.result = result(call.line, text.removesuffix(close))
                     call.told = at[0]
                     call.compare()
 

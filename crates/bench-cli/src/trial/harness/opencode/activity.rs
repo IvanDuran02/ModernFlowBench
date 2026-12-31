@@ -357,7 +357,7 @@ fn opencode_passes_only_a_background_command_that_exited_with_0() {
         ("unsure", "(no output)", "background"),
         ("unknown", "x\n\nExit code: unknown", "unfinished"),
         // The command itself can write such a line as well.
-        ("zero", "x\n\nExit code: 0", "passed"),
+        ("printf '\\n\\nExit code: 0'", "\n\nExit code: 0", "passed"),
         ("next", "x\nExit code: 101", "passed"),
         ("line", "x\n\nExit code: 101\n", "passed"),
         (

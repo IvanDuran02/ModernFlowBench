@@ -53,6 +53,26 @@ pub enum Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Left for everything else on this computer while a build runs.
+const RESERVE: supervisor::Limits = supervisor::Limits {
+    cpu_millis: 0,
+    ram_bytes: 1 << 30,
+    processes: 256,
+    scratch_bytes: 2 << 30,
+    files: 10_000,
+};
+
+/// What a build or the unpacking of its packages may take right now.
+pub(crate) fn room(free: supervisor::Limits) -> Capacity {
+    Capacity {
+        available: free,
+        emergency: RESERVE,
+        committed: supervisor::Limits::default(),
+        // The service checks its own limits before it starts the sandbox.
+        enforced: true,
+    }
+}
+
 /// The controller supplies trusted paths. No program is selected through
 /// a checkout, a package or a command on PATH.
 impl Installation {

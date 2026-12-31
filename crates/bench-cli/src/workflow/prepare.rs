@@ -10,23 +10,16 @@ use crate::{
     },
     stages::{self, Environment},
     suite::{self, Store},
-    supervisor::{self, Capacity},
+    supervisor,
 };
 use modernflowbench_core::suite::prepared::Record;
+pub(super) use prepare::room;
 use serde_json::Value;
 use std::{
     fs::File,
     path::{Path, PathBuf},
 };
 
-/// Left for everything else on this computer while a build runs.
-const RESERVE: supervisor::Limits = supervisor::Limits {
-    cpu_millis: 0,
-    ram_bytes: 1 << 30,
-    processes: 256,
-    scratch_bytes: 2 << 30,
-    files: 10_000,
-};
 /// Build copies only. Its lock admits one executing command at a time.
 const WORK: &str = "work";
 
@@ -154,16 +147,6 @@ pub fn build(state: &Path, plan: Allowed<Plan>) -> Result<String, Stop> {
             .build(digest, store, room(free))
             .map_err(Stop::Build)
     })
-}
-
-pub(super) fn room(free: supervisor::Limits) -> Capacity {
-    Capacity {
-        available: free,
-        emergency: RESERVE,
-        committed: supervisor::Limits::default(),
-        // The service checks its own limits before it starts the sandbox.
-        enforced: true,
-    }
 }
 
 /// Held while something of a project runs.

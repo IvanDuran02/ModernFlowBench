@@ -285,7 +285,7 @@ impl<'p> Runner<'p> {
         }
         clean(plan, worker)?;
         host.ready()?;
-        let mut extra = Extra::new(plan)?;
+        let mut extra = Extra::new(plan);
         extra.require(&tools)?;
         let sha = |hex: String| Sha::try_from(hex).map_err(Refusal::from);
         let settings = program.as_ref().map(Installed::settings_digest);
@@ -298,7 +298,7 @@ impl<'p> Runner<'p> {
             sandbox_digest: sha(extra.sandbox(&*host, settings))?,
             limits,
         };
-        let tools = extra.supply(&host.copies(), plan, program.as_mut(), &tools)?;
+        let tools = extra.supply(&*host, plan, program.as_mut(), &tools)?;
         let computer = host.computer()?;
         let run = Run::new(plan, setup)?;
         memory(plan.draft().starts(), &run.setup().limits, worker)?;
@@ -351,7 +351,7 @@ impl<'p> Runner<'p> {
         let object = |id: &str| journal::object(&db, id);
         let run = Run::reopen(plan, &journal::setup(&db)?, object)?;
         grading::require_open(dir, &run)?;
-        let extra = Extra::new(plan)?;
+        let extra = Extra::new(plan);
         let digest = run.setup().worker_digest.clone();
         // A worker can leave a copy of the installed program among the objects.
         let script = match journal::installed(&db)? {
@@ -396,12 +396,22 @@ impl<'p> Runner<'p> {
         {
             return Err(Error::Version);
         }
-        let copies = runner.host.copies();
-        let tools = runner
-            .extra
-            .supply(&copies, plan, program.as_mut(), &tools)?;
+        let extra = &mut runner.extra;
+        let tools = extra.supply(&*runner.host, plan, program.as_mut(), &tools)?;
         (runner.program, runner.tools) = (program, tools.into());
         Ok(runner)
+    }
+
+    /// What each attempt takes from a pool.
+    fn claim(&self) -> Result<crate::supervisor::Limits> {
+        let attempt = pooled::demand(&self.run.setup().limits)?;
+        Ok(self.extra.claim(attempt))
+    }
+
+    /// Whether an open sandbox still has the files that were checked for it.
+    fn unchanged(&self) -> prepare::Result<()> {
+        self.tools.borrow().check()?;
+        self.extra.check()
     }
 
     /// Every operation opens the database again, so that it never answers from
@@ -564,6 +574,7 @@ impl<'p> Runner<'p> {
             program.verify(self.plan)?;
         }
         self.tools.borrow_mut().refresh().map_err(Error::Tools)?;
+        self.extra.check().map_err(Error::Tools)?;
         let db = self.database()?;
         // A turn of another run can have the same number.
         let next = self.at(self.next(&db)?, turn.attempt.clone());
@@ -631,7 +642,7 @@ impl<'p> Runner<'p> {
 
         let pool = self.host.pool();
         if let Some(pool) = pool {
-            pool.reserve(turn, &setup.limits, seconds + GRACE_SECONDS)?;
+            pool.reserve(turn, self.claim()?, seconds + GRACE_SECONDS)?;
         }
         if self.plan.subscription().is_some() {
             let window = inference.as_ref().ok_or(Error::Scope)?.lease.window();
@@ -694,7 +705,7 @@ impl<'p> Runner<'p> {
         }
         // The sandbox may hold another file than the path leads to by now,
         // even if that one has the approved bytes again.
-        if let Err(error) = self.tools.borrow().check() {
+        if let Err(error) = self.unchanged() {
             report.proof = room.stop(None)?.proof;
             report.detail = Some(extra::changed(&error));
             return self.finish(report, None, None);
@@ -875,7 +886,7 @@ impl<'p> Runner<'p> {
                 ended = Err(pressure);
             } else if self.program.as_ref().is_some_and(Installed::changed) {
                 ended = Err((End::Interrupted, harness::CHANGED.into()));
-            } else if let Err(error) = self.tools.borrow().check() {
+            } else if let Err(error) = self.unchanged() {
                 // Nobody knows which bytes the worker saw in between.
                 ended = Err((End::Interrupted, extra::changed(&error)));
             } else if let Some(approval) = inference

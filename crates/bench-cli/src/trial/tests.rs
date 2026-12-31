@@ -4,6 +4,7 @@ pub(crate) mod agent;
 mod between;
 pub(super) mod computer;
 pub(super) mod installed;
+pub(super) mod packages;
 pub(super) mod prepared;
 use super::{
     sandbox::{Room, Stopped},
@@ -13,11 +14,15 @@ use crate::broker::{
     Enforcement, Session, Terms,
     tests::{Scratch, expire_before_sending},
 };
-use crate::prepare::Copies;
+use crate::prepare::{
+    Copies, Offline,
+    tests::packages::{roomy, unpacked},
+};
 use computer::{computer, older};
 use modernflowbench_core::suite::{
     MAX_FILES,
     fixture::{self, Fixture, Parcel, locked, request},
+    prepared::Preparation,
 };
 use serde_json::{Value, json};
 use std::{
@@ -220,6 +225,11 @@ impl Host for Fake {
             reserve: self.0.reserve.load(Ordering::Relaxed),
             ..Copies::default()
         }
+    }
+    /// The real one starts a sandbox.
+    fn unpack(&self, _: &Tools, prepared: &Preparation) -> Result<Offline<'static>> {
+        let (record, archives) = (&prepared.record, &prepared.packages);
+        unpacked(&self.copies(), record, archives, roomy()).map_err(Error::Tools)
     }
     fn open(&self, spec: &Spec<'_>) -> Result<Box<dyn Room>> {
         self.0.note("open");

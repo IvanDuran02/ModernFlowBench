@@ -46,6 +46,58 @@ class Stopped(RuntimeError):
     """A limit on time, memory or processes ended a program early."""
 
 
+class Late(Stopped):
+    """It was the time limit."""
+
+
+class Outside(Exception):
+    """Others on the computer can be the reason. They had this share of all
+    processors until a time limit, or the memory."""
+
+
+def events(group):
+    """Refused processes, kills for lack of memory, and how often this service
+    itself had none left. Only a kill without the last one comes from outside."""
+    return (counter(group, "pids.events", "max"), counter(group, "memory.events", "oom_kill"),
+            counter(group, "memory.events", "oom"))
+
+
+def spent(place):
+    """Processor time in seconds of a control group, or of one process in /proc."""
+    if place.parent == Path("/proc"):
+        # The name of the program is in brackets and can contain anything.
+        user, system = (place / "stat").read_text().rpartition(")")[2].split()[11:13]
+        return (int(user) + int(system)) / os.sysconf("SC_CLK_TCK")
+    return counter(place, "cpu.stat", "usage_usec") / 1e6
+
+
+def processors(group, helpers):
+    """Seconds since the start of the computer: what other programs used, what
+    everything but this service used, and what all processors had. What this
+    service waits for is no evidence, because two of its own threads on one
+    processor look the same."""
+    # user, nice, system, idle, iowait, irq, softirq and steal
+    ticks = [int(n) for n in Path("/proc/stat").read_text().split(maxsplit=9)[1:9]]
+    ticks = [n / os.sysconf("SC_CLK_TCK") for n in ticks]
+    own, helping = spent(group), sum(map(spent, helpers))
+    # Nothing in the sandbox can start or ask a program in these groups. But it
+    # makes work for the helpers, a crash keeps the system's services busy, and
+    # packets the kernel, which charges them to nobody.
+    groups = [path.parent for path in Path("/sys/fs/cgroup").glob("*/cpu.stat")]
+    programs = sum(spent(other) for other in groups if other.name not in ("init.scope", "system.slice"))
+    return programs - own - helping + ticks[7], sum(ticks) - ticks[3] - ticks[4] - own, sum(ticks)
+
+
+def crowded(used, every):
+    """Below a tenth, others hardly slow a program down. And on a small computer,
+    half a processor can be the usual work of the system."""
+    return used > max(every / 10, every / os.cpu_count() / 2)
+
+
+def outside(used, every):
+    return Outside({"processors": min(100, round(100 * used / every))})
+
+
 def prefer_sandbox():
     # Run in the forked child of this single-threaded observer. Even when
     # most memory is in shared files, keep the outside observer alive to
@@ -78,7 +130,8 @@ def launch_target(group, args, until, command, data, bound, binary=None, manifes
             inherited.append(payload(content))
             # The source tree is already mounted at /work.
             args = [*args, "--perms", "0444", "--ro-bind-data", str(inherited[-1]), path]
-        before = counter(group, "pids.events", "max"), counter(group, "memory.events", "oom_kill")
+        before = events(group)
+        late = False
         try:
             child = stack.enter_context(subprocess.Popen(
                 ["/usr/bin/bwrap", *options, *args, *command], pass_fds=inherited,
@@ -97,16 +150,21 @@ def launch_target(group, args, until, command, data, bound, binary=None, manifes
             child.wait()
         except TimeoutError:
             child.kill()
-            raise Stopped() from None
+            late = True
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
-        after = counter(group, "pids.events", "max"), counter(group, "memory.events", "oom_kill")
+        refused, killed, own = (now - then for now, then in zip(events(group), before))
+        # A program can also wait for a process that is gone.
+        if killed and not own:
+            raise Outside("memory")
+        if late:
+            raise Late()
         # An OOM kill can take Bubblewrap itself after a successful launch.
         # Without that evidence, a missing exit report is a verifier fault.
-        if after[1] > before[1]:
+        if killed:
             raise Stopped()
         code, = [r["exit-code"] for r in map(json.loads, report) if "exit-code" in r]
-        if before != after:
+        if refused:
             raise Stopped()
         return output if code == 0 else None
 
@@ -243,20 +301,34 @@ def collect(job, run):
     return {"answers": answers}
 
 
-def observe(group, args, job, seconds, per_question, strict=False):
+def observe(group, args, job, seconds, per_question, strict=False, helpers=()):
     """In a grade, a program that a limit stops gives no answer. When examples
-    show what the checks can do, it shows nothing, so a strict run is lost."""
+    show what the checks can do, it shows nothing, so a strict run is lost.
+    Every run is lost if others on the computer can be the reason. These are
+    not the `helpers`, which work for this service."""
+    def since(start):
+        return [now - then for now, then in zip(processors(group, helpers), start)]
+
     # The manifest helper shares the regression build's deadline.
     build_end = time.monotonic() + seconds
+    build_start = processors(group, helpers)
 
     def run(command, data, bound, binary=None, manifest=None):
         # Everything before the first question shares the build's deadline.
         until = time.monotonic() + per_question if command == ["/probe"] else build_end
+        start = processors(group, helpers) if command == ["/probe"] else build_start
+        doubt = None
         try:
             if time.monotonic() >= until:
-                raise Stopped()
+                raise Late()
             result = launch_target(group, args, until, command, data, bound, binary, manifest)
-        except Stopped:
+        except Stopped as limit:
+            if isinstance(limit, Late):
+                programs, others, every = since(start)
+                if crowded(programs, every):
+                    raise outside(programs, every) from None
+                if crowded(others, every):
+                    doubt = outside(others, every)
             if strict:
                 raise
             result = None
@@ -268,8 +340,22 @@ def observe(group, args, job, seconds, per_question, strict=False):
             if time.monotonic() > cleanup:
                 raise RuntimeError("sandbox teardown exceeded the service allowance")
             if remaining == 1:
-                return result
+                break
             time.sleep(0.01)
+        if doubt:
+            # The program can have caused this load itself. Then it ends with it,
+            # but a crash with a lot of memory keeps the system busy for about a
+            # second more. Only load that goes on is from outside.
+            time.sleep(0.5)
+            for _ in range(2):
+                start = processors(group, helpers)
+                time.sleep(0.5)
+                _, others, every = since(start)
+                if not crowded(others, every):
+                    break
+            else:
+                raise doubt
+        return result
 
     return collect(job, run)
 
@@ -284,4 +370,12 @@ def main():
     seconds = job.pop("stage_seconds")
     per_question = job.pop("question_seconds")
     strict = job.pop("strict")
-    json.dump(observe(group, sys.argv[2:], job, seconds, per_question, strict), sys.stdout)
+    # The process that asked for this, but nothing that runs beside it, and the
+    # user's service manager.
+    helpers = [Path("/proc") / str(job.pop("controller")),
+               *(parent / "init.scope" for parent in group.parents if parent.name.startswith("user@"))]
+    try:
+        answer = observe(group, sys.argv[2:], job, seconds, per_question, strict, helpers)
+    except Outside as reason:
+        answer = {"outside": reason.args[0]}
+    json.dump(answer, sys.stdout)

@@ -310,7 +310,9 @@ edit differ, the case is `unstable`. If both change in the same way, nothing
 notices it, so keep time out of what the checks read.
 
 The same holds for a program that something else on the computer kills, such as
-a memory guard like `earlyoom`. The verifier sees only what its own limits stop.
+a memory guard like `earlyoom`. The verifier notices when its own limits stop a
+program or when the [kernel](grading.md#when-other-programs-get-in-the-way) kills
+it, but not when another program does.
 A killed compiler looks like an edit that does not build, and a killed program
 like one that gives no answer. It has to happen at the same place in both runs to
 change a result. Do not run `suite validate` or `bench plan` while such a guard
@@ -513,11 +515,15 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
    a full disk shows early. Before each grade the tools are compared with those
    of `bench prepare`. If one is different, nothing is graded or launched, and
    the command names it. A tool that changes in the middle of a grade costs that
-   place its verdict.
+   place its verdict, and so can a
+   [busy computer](grading.md#when-other-programs-get-in-the-way). A
+   [later version](https://github.com/IvanDuran02/ModernFlowBench/issues/244)
+   will grade such a place again.
 7. After the last grade the run is closed. A closed run never changes.
 
 **Do not update the system or its tools during a run.** A run compares every arm
-with the same tools.
+with the same tools. Also keep other programs quiet, above all containers and
+builds.
 
 While a run is open, both commands show counts and never a grade. Otherwise
 somebody could stop because of a result. Before each launch and each grade they

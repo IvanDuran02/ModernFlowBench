@@ -42,6 +42,22 @@ pub enum Observation {
     /// Decides like [`Self::Lost`]. The project built, but the driver cannot
     /// run a separate program with the result.
     Unlinked,
+    /// Decides like [`Self::Lost`]. A program was stopped, and others on the
+    /// computer can be the reason, so this shows nothing about the program.
+    Outside(Outside),
+}
+
+/// What other programs on the computer did when one was stopped. Both go away by
+/// themselves, so the same trial can get a grade later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outside {
+    /// They used this percentage of all processors until a time limit. Nobody
+    /// can tell a slow program from one that hangs then.
+    Processors(u8),
+    /// They used up the memory. The kernel killed the program below its own
+    /// limit.
+    Memory,
 }
 
 impl Observation {
@@ -55,20 +71,29 @@ impl Observation {
                 "The project built, but the verifier cannot run a separate program with the result. This says nothing about the edit."
                     .into(),
             ),
+            Self::Outside(Outside::Processors(share)) => Some(format!(
+                "A time limit stopped a program while others used {share}% of the processors. This says nothing about the edit. Try again when the computer is quiet."
+            )),
+            Self::Outside(Outside::Memory) => Some(
+                "The computer had no memory left, although the program was below its own limit. This says nothing about the edit. Try again when others need less memory."
+                    .into(),
+            ),
             Self::Answers(_) | Self::Broken | Self::Lost => None,
         }
     }
     fn plain(self) -> Self {
         match self {
             Self::Unresolved(_) => Self::Broken,
-            Self::Unlinked => Self::Lost,
+            Self::Unlinked | Self::Outside(_) => Self::Lost,
             plain => plain,
         }
     }
-    /// The name of a package. Other text is never repeated.
-    fn named(&self) -> bool {
-        let Self::Unresolved(name) = self else {
-            return true;
+    /// A percentage or the name of a package. Other text is never repeated.
+    fn known(&self) -> bool {
+        let name = match self {
+            Self::Unresolved(name) => name,
+            Self::Outside(Outside::Processors(share)) => return *share <= 100,
+            _ => return true,
         };
         let known = |c: u8| c.is_ascii_alphanumeric() || b"-_".contains(&c);
         name.len() <= 64
@@ -133,6 +158,7 @@ pub(super) struct Seen {
     pub(super) digest: String,
     pub(super) what: Observation,
     pub(super) reason: Option<String>,
+    pub(super) outside: Option<Outside>,
 }
 
 fn request(tree: &Tree, queries: &[Query<'_>], seed: u64) -> String {
@@ -213,6 +239,10 @@ impl<'a> Session<'a> {
     /// the digest of the stored document too, which includes a reason.
     fn keep(&mut self, seen: Observation) -> Result<(Seen, String)> {
         let reason = seen.reason();
+        let outside = match &seen {
+            Observation::Outside(outside) => Some(*outside),
+            _ => None,
+        };
         let explained = reason.as_ref().filter(|_| self.explains);
         let explained = explained.map(|_| write(&seen)).transpose()?;
         self.explained |= explained.is_some();
@@ -230,6 +260,7 @@ impl<'a> Session<'a> {
             digest,
             what,
             reason,
+            outside,
         };
         Ok((seen, stored))
     }
@@ -247,7 +278,7 @@ impl<'a> Session<'a> {
                 what = Observation::Lost;
             }
         }
-        if !what.named() {
+        if !what.known() {
             what = what.plain();
         }
         let (seen, seen_digest) = self.keep(what)?;
@@ -271,11 +302,15 @@ impl<'a> Session<'a> {
         if seen.what != Observation::Broken {
             return Ok(seen);
         }
-        let alive = |seen: Seen| matches!(seen.what, Observation::Answers(_));
-        if tree == base || !alive(self.call(base, queries, seed)?) {
-            return Ok(self.keep(Observation::Lost)?.0);
+        if tree != base {
+            let control = self.call(base, queries, seed)?;
+            match control.what {
+                Observation::Answers(_) => return Ok(seen),
+                Observation::Lost => return Ok(control),
+                _ => {}
+            }
         }
-        Ok(seen)
+        Ok(self.keep(Observation::Lost)?.0)
     }
 }
 
@@ -302,7 +337,7 @@ impl<'a> Replay<'a> {
                 let document: Document = strict::typed(&fetch(id, object)?, "observation")?;
                 let what = document.seen.into_owned();
                 let reason = what.reason().is_some();
-                if document.format != format(reason) || !what.named() {
+                if document.format != format(reason) || !what.known() {
                     return Err(Refusal::Format("observation"));
                 }
                 reasons |= reason;

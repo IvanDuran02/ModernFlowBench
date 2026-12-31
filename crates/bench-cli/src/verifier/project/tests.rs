@@ -214,6 +214,7 @@ fn only_a_grade_counts_a_limit_as_a_missing_answer() {
     sent["stage_seconds"] = json!(30);
     sent["question_seconds"] = json!(2);
     sent["strict"] = json!(false);
+    sent["controller"] = json!(std::process::id());
     assert_eq!(grade.job(ask.clone()), sent);
     let qualify = json!({"recipe":record.recipe,"qualify":"rates"});
     assert_eq!(grade.job(qualify)["strict"], true, "no grade yet");
@@ -604,6 +605,14 @@ fn collector_keeps_check_names_private_and_never_trusts_a_report() {
             Observation::Unresolved("ghost".into()),
         ),
         (json!("unlinked"), Observation::Unlinked),
+        (
+            json!({"outside":{"processors":42}}),
+            Observation::Outside(Outside::Processors(42)),
+        ),
+        (
+            json!({"outside":"memory"}),
+            Observation::Outside(Outside::Memory),
+        ),
     ] {
         let mut replies = vec![serde_json::from_value(reply).unwrap()];
         let seen = collect(&base, &record.recipe, &pin, &edited, &questions, |_, _| {
@@ -611,6 +620,15 @@ fn collector_keeps_check_names_private_and_never_trusts_a_report() {
         });
         assert_eq!(seen, Some(expected));
     }
+    // The same can happen while the project's own tests run.
+    let mut replies = vec![
+        Response::Outside(Outside::Memory),
+        Response::Answers(vec![Some("63".into())]),
+    ];
+    let seen = collect(&base, &record.recipe, &pin, &edited, &questions, |_, _| {
+        replies.pop()
+    });
+    assert_eq!(seen, Some(Observation::Outside(Outside::Memory)));
     for response in [
         None,
         Some(Response::Tests(true)),
@@ -669,4 +687,117 @@ fn collector_keeps_check_names_private_and_never_trusts_a_report() {
         })
         .is_none()
     );
+}
+
+/// 900 MiB for a group of services. One of them holds this part of it.
+struct Shortage(String, std::process::Child);
+
+impl Shortage {
+    fn start(held: u32) -> Self {
+        let group = format!("mfblab{}.slice", std::process::id());
+        let hold = "import sys\na = bytearray(int(sys.argv[1]) << 20)\nprint(flush=True)\nwhile True:\n    for i in range(0, len(a), 4096): a[i] = 1";
+        let mut child = Command::new("/usr/bin/systemd-run")
+            .args(["--user", "--pipe", "--wait", "--collect", "--quiet"])
+            .args(["-p", "RuntimeMaxSec=60", "--slice", &group])
+            .args(["/usr/bin/python3", "-I", "-S", "-c", hold])
+            .arg(held.to_string())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It says when it has its memory.
+        child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        let group = Self(group, child);
+        group.control(
+            &["set-property", "--runtime"],
+            &["MemoryMax=900M", "MemorySwapMax=0"],
+        );
+        group
+    }
+
+    fn control(&self, before: &[&str], after: &[&str]) {
+        let mut run = Command::new("/usr/bin/systemctl");
+        let run = run.arg("--user").args(before).arg(&self.0).args(after);
+        assert!(run.status().unwrap().success(), "{before:?}");
+    }
+
+    /// The real service, but in this group.
+    fn ask(&self, service: &Command, job: &Value) -> Response {
+        let mut run = Command::new(service.get_program());
+        for arg in service.get_args() {
+            run.arg(arg);
+            if arg == "/usr/bin/systemd-run" {
+                run.args(["--slice", &self.0]);
+            }
+        }
+        let mut child = run
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(job.to_string().as_bytes()).unwrap();
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
+impl Drop for Shortage {
+    fn drop(&mut self) {
+        self.control(&["stop"], &[]);
+        self.control(&["revert"], &[]);
+        self.1.wait().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires installed GCC, user systemd and Bubblewrap"]
+fn only_the_own_memory_limit_counts_against_a_program() {
+    let (mut record, _) = example();
+    let pin = review(&record, Probe::Executable, None, prepared::LIMITS, 5).unwrap();
+    // It needs as many MiB as the question says.
+    let build = "mkdir -p /tmp/out && gcc main.c -o /tmp/out/units";
+    record.recipe.argv = ["/usr/bin/sh", "-c", build].map(Into::into).into();
+    record.recipe.artifact = "units".into();
+    let dir = crate::broker::tests::Scratch::new();
+    let source = dir.0.canonicalize().unwrap().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let program = r#"
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        int main(void) {
+            size_t size;
+            if (scanf("%zu", &size) != 1) return 1;
+            char *block = malloc(size << 20);
+            memset(block, 1, size << 20);
+            printf("%d", block[size]);
+        }
+    "#;
+    std::fs::write(source.join("main.c"), program).unwrap();
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let packages = packages::offline(&store, &[]);
+    let tools = Installation::default().verify(&Default::default()).unwrap();
+    // 600 MiB are more than the 512 MiB of the service itself.
+    for (held, need, expected) in [
+        (1, "300", Ok([Some("1"), Some("1")])),
+        (1, "600", Ok([None, Some("1")])),
+        (650, "300", Err(Outside::Memory)),
+        (650, "600", Err(Outside::Memory)),
+    ] {
+        let group = Shortage::start(held);
+        let nonce = std::process::id().into();
+        let service = command(&tools, &source, &packages, &pin, 2, nonce);
+        let job = json!({"recipe":record.recipe,"probe":"executable","inputs":[need, "1"],
+            "stage_seconds":30,"question_seconds":5,"strict":false,
+            "controller":std::process::id()});
+        let seen = match group.ask(&service, &job) {
+            Response::Answers(rows) => Ok(rows),
+            Response::Outside(outside) => Err(outside),
+            _ => panic!("the program was built"),
+        };
+        let expected = expected.map(|rows| rows.map(|row| row.map(str::to_owned)).to_vec());
+        assert_eq!(seen, expected, "{need} MiB, others hold {held}");
+    }
 }

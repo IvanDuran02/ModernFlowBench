@@ -7,7 +7,7 @@ use crate::{
 use modernflowbench_core::{
     inventory::digest,
     suite::{
-        Driver, Observation, Query, Start, Tree, links,
+        Driver, Observation, Outside, Query, Start, Tree, links,
         prepared::{self, Recipe, Record},
         verification::{PROJECT_TESTS, Probe, RustTests, Verification},
     },
@@ -167,6 +167,8 @@ impl<'a> Project<'a> {
         job["strict"] = json!(self.strict || !job["qualify"].is_null());
         job["stage_seconds"] = json!(self.pin.limits.timeout_seconds);
         job["question_seconds"] = json!(self.pin.question_timeout_seconds);
+        // The work of this process is no load from others.
+        job["controller"] = json!(std::process::id());
         job
     }
 
@@ -251,6 +253,7 @@ fn collect(
         Response::Broken => return Some(Observation::Broken),
         Response::Unresolved(name) => return Some(Observation::Unresolved(name)),
         Response::Unlinked => return Some(Observation::Unlinked),
+        Response::Outside(outside) => return Some(Observation::Outside(outside)),
         Response::Answers(rows) if rows.len() == inputs.len() => rows,
         _ => return None,
     };
@@ -268,8 +271,10 @@ fn collect(
                 "path": format!("/work/{path}")
             });
         }
-        let Response::Tests(passed) = run(&clean, job)? else {
-            return None;
+        let passed = match run(&clean, job)? {
+            Response::Tests(passed) => passed,
+            Response::Outside(outside) => return Some(Observation::Outside(outside)),
+            _ => return None,
         };
         local = passed.then(|| "ok".to_owned());
     }
@@ -321,6 +326,7 @@ enum Response {
     Broken,
     Unresolved(String),
     Unlinked,
+    Outside(Outside),
     Answers(Vec<Option<String>>),
     Tests(bool),
 }

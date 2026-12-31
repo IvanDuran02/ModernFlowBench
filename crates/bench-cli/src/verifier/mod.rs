@@ -19,12 +19,14 @@ use std::{
 
 pub(crate) const SANDBOX: &str = concat!(names!(python), include_str!("sandbox.py"));
 const SERVICES: &str = include_str!("services.py");
-const LIMITS: [&str; 13] = [
+const LIMITS: [&str; 14] = [
     "MemoryMax=256M",
     "MemorySwapMax=0",
     "OOMPolicy=continue",
     "TasksMax=32",
     "RuntimeMaxSec=60",
+    // A crash must not leave the memory of a program in the system's store.
+    "LimitCORE=0",
     "TimeoutStopSec=1",
     "KillMode=control-group",
     "CPUQuota=100%",

@@ -26,6 +26,7 @@ LABS = [
     "--exact prepare::tests::http::python_api",
     "trial::lab::",
     "verifier::tests::",
+    "--exact verifier::project::tests::only_the_own_memory_limit_counts_against_a_program",
     "trial::grading::",
     "suite::lab:: --skip suite::lab::a_mounted_folder_is_never_emptied",
     "trial::pilot::",

@@ -580,8 +580,8 @@ subprocess.run(["/usr/bin/cat"])"#;
 ask("prompt")
 all = [program(), program(), program(), bash(WAITS)]
 over = bash("exit 0")
+os.waitid(os.P_PID, over.pid, os.WEXITED | os.WNOWAIT)
 tell("call_4", "shell", {}, status="running", shellID="sh_4", pid=all[0].pid)
-time.sleep(0.3)
 open("started", "w").close()
 wait("over")
 tell("call_1", "shell", {}, status="completed", exit=0)
@@ -589,26 +589,34 @@ wait("next")
 tell("call_0", "shell", {}, status="completed", exit=3)
 tell("call_2", "shell", {}, status="completed", exit=3)
 ask("prompt")
-time.sleep(0.3)
+wait("looked")
 open("go", "w").close()
 for process in all:
     process.wait()
 done()"#
         .replace("WAITS", &json!(WAITS).to_string());
-    let mut relay = changed(
-        &format!("{STARTS}{body}"),
-        &[("soon = 0.5 ", "soon = 0.02 ")],
-    );
+    // It looks only when all of them run, and says when it has looked for "d".
+    let looks = r#"        self.look = time.monotonic() + 0.02
+        if not os.path.exists("started"):
+            return
+        if any(call.line == "d" for call in self.waiting):
+            open("looked" if os.path.exists("looks") else "looks", "w").close()
+        searched = ["#;
+    let texts = [
+        ("soon = 0.5 ", "soon = 0.02 "),
+        ("        searched = [", looks),
+    ];
+    let mut relay = changed(&format!("{STARTS}{body}"), &texts);
     relay.asks(1);
     relay.reply(1, &asks_for(&calls));
-    relay.wait_for("started");
     // Two of the first three run, and nobody can tell which.
-    let first = rows(&relay, |_| true);
+    let first = rows(&relay, |rows| {
+        let runs = |line| rows.len() == 5 && of(rows, line)["status"] == "running";
+        runs(WAITS) && runs("e")
+    });
     for line in ["a", "b", "c"] {
         assert_eq!(of(&first, line)["status"], "background");
     }
-    assert_eq!(of(&first, WAITS)["status"], "running");
-    assert_eq!(of(&first, "e")["status"], "running");
     relay.mark("over");
     let both = rows(&relay, |rows| running(rows) == 4);
     assert_eq!(of(&both, "b")["status"], "passed");

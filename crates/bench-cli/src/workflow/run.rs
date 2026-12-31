@@ -555,16 +555,25 @@ fn run_with(
     let job = match over {
         Some(_) => Job::read(machine, state, id)?,
         None => {
-            // An open run usually goes on without a question before that.
-            let asks = provider.asks();
-            if asks && how == How::Again {
-                tell(Event::Key);
-            }
-            let job = permission::obtain(state, Operation::Run, ask, derive)?.value;
-            if asks && how == How::First {
-                tell(Event::Key);
-            }
-            job
+            // Every look at the agent and its tools takes a while. With a yes
+            // from earlier there is no question in between.
+            let mut warn = || {
+                if provider.asks() {
+                    tell(Event::Key);
+                }
+            };
+            warn();
+            let mut ask = ask.map(|ask| {
+                |screen: &str| {
+                    let yes = ask(screen);
+                    if yes {
+                        warn();
+                    }
+                    yes
+                }
+            });
+            let ask = ask.as_mut().map(|ask| ask as Ask<'_>);
+            permission::obtain(state, Operation::Run, ask, derive)?.value
         }
     };
     let broker = match held {

@@ -81,9 +81,8 @@ fn one_key_and_one_look_per_launch_carry_a_whole_run() {
     assert_eq!(places(shown.progress), (6, 6));
     assert_eq!((visit.asked.len(), go.asked.get()), (1, 1));
     assert!(visit.asked[0].contains("asks for your API key"));
-    let events = visit.events();
-    assert_eq!(events.iter().position(|event| event == "key"), Some(0));
-    assert!(!events[1..].contains(&"key".to_owned()));
+    // At the start and right after the yes.
+    assert_eq!(visit.events()[..3], ["key", "key", "controls"]);
     let mut expected = vec!["usage"];
     expected.extend(["usage", "chat"].repeat(6));
     assert_eq!(go.sent(), expected);
@@ -297,11 +296,12 @@ fn a_missing_connection_during_an_attempt_stops_the_run() {
 fn ctrl_c_at_the_question_for_the_key_leaves_the_run_open() {
     let Some(bench) = bench() else { return };
     let go = Go::new();
-    // Without a yes nobody hears of a key.
+    // Without a yes there is nothing more to say.
     let mut no = Visit::saying(false);
     let mut connection = go.connection(Some(&planted()));
     let shown = bench.through(Some(&mut connection), How::First, &mut no);
-    assert!(matches!(shown, Err(Stop::Declined)) && no.log.is_empty());
+    assert!(matches!(shown, Err(Stop::Declined)));
+    assert_eq!(no.events(), ["key"]);
 
     let (shown, _) = typing(&bench, &go, How::First, "^C");
     assert_eq!(shown.halt, Some(Halt::Cancelled));
@@ -311,7 +311,7 @@ fn ctrl_c_at_the_question_for_the_key_leaves_the_run_open() {
     go.stop.store(false, Ordering::Relaxed);
     let (shown, visit) = visit(&bench, &go, How::Again);
     assert_eq!((shown.halt, shown.code), (None, Some(0)));
-    assert_eq!(visit.events()[0], "key");
+    assert_eq!(visit.events()[..2], ["key", "controls"]);
     // The yes still holds, but the key was kept nowhere.
     assert_eq!((visit.asked.len(), go.asked.get()), (0, 2));
 }

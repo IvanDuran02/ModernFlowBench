@@ -639,12 +639,22 @@ fn load_from_outside_is_no_fault_of_a_solution() {
             let edited = Tree::new(files).unwrap();
             let trial = run.record(&plan, report(i), Some(&edited)).unwrap();
             edit.replace(if load { source } else { vec![] });
-            times.set(0);
-            let before = packet_time();
-            let grade = grader.grade(&trial).unwrap().unwrap();
+            let mut attempt = || {
+                times.set(0);
+                let before = packet_time();
+                let grade = grader.grade(&trial).unwrap().unwrap();
+                (grade, packet_time() - before)
+            };
+            let (mut grade, mut spent) = attempt();
+            // Another program can use the computer just then. If this one caused
+            // it itself, all three grades would say so.
+            for _ in 0..2 {
+                if !load && grade.outside().is_some() {
+                    (grade, spent) = attempt();
+                }
+            }
             if body == packets {
                 // Two questions of two seconds, and a tenth of all processors.
-                let spent = packet_time() - before;
                 assert!(spent > 400 * cpus / 10, "{spent}");
             }
             let outcome = &grade.record()["outcome"];

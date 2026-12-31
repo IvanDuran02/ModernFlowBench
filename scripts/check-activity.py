@@ -209,6 +209,10 @@ def document(case):
                 observed=observed, reported=reported)
 
 
+class Unknown(Exception):
+    """Why something cannot be known."""
+
+
 def summary(doc):
     seen, report = doc["observed"]["value"], doc["reported"]["value"]
     if seen is None:
@@ -246,16 +250,51 @@ def summary(doc):
 
     observations = dict(seen["file_states"])
 
-    def state(offset, claimed):
-        observed = observations.get(offset)
-        if observed is not None:
-            return "observed", observed["value"]
-        return "reported", claimed
+    def usable(ms, side, command):
+        """The readings before or after this moment, nearest first, with nothing
+        reported from the beginning of the walk or the moment to the other one."""
+        for at in sorted(observations, key=lambda at: abs(at - ms)):
+            begun = at if at == duration else next((a for a, b in seen["model"] if a <= at < b), None)
+            if begun is None:
+                continue
+            if side == "end":
+                later = [c for c in commands if c is not command and (c["end_ms"] > ms or c["start_ms"] == ms)]
+                if at > ms and begun >= ms and all(c["start_ms"] > at for c in later):
+                    yield observations[at]
+            else:
+                earlier = [c for c in commands if side == "stop" or c["start_ms"] < ms]
+                if at < ms and all(c["end_ms"] <= begun for c in earlier):
+                    yield observations[at]
 
-    def unchanged(start, before, end, after, *, during_check=False):
-        a, left = state(start, before)
-        b, right = state(end, after)
-        assert a == b and None not in (left, right), "the examples require comparable states"
+    def quiet(ms, side, command):
+        readings = list(usable(ms, side, command))
+        for reading in readings:
+            if reading["value"] is not None:
+                return "observed", reading["value"]
+        raise Unknown(readings[0]["reason"] if readings else "missing_state")
+
+    def boundary(side, command=None):
+        return ((duration, report["final_state"]) if command is None else
+                (command[side + "_ms"], command[side + "_state"])) + (side, command)
+
+    def state(ms, claimed, side, command):
+        if ms in observations:
+            if observations[ms]["value"] is None:
+                raise Unknown(observations[ms]["reason"])
+            return "observed", observations[ms]["value"]
+        return ("reported", claimed) if claimed is not None else quiet(ms, side, command)
+
+    def unchanged(first, second, *, during_check=False):
+        states = [state(*first), state(*second)]
+        start, end = first[0], second[0]
+        if states[0][0] != states[1][0]:
+            i = [source for source, _ in states].index("reported")
+            ms, _, side, command = (first, second)[i]
+            try:
+                states[i] = quiet(ms, side, command)
+            except Unknown:
+                raise Unknown("different_sources")
+        (a, left), (_, right) = states
         if not during_check:
             return left == right
         values = {"reported": set(), "observed": set()}
@@ -278,8 +317,7 @@ def summary(doc):
             known = {r["value"] for ms, r in observations.items()
                      if check["start_ms"] <= ms <= check["end_ms"] and r["value"] is not None}
             return len(known) > 1
-        return not unchanged(
-            check["start_ms"], check["start_state"], check["end_ms"], check["end_state"], during_check=True)
+        return not unchanged(boundary("start", check), boundary("end", check), during_check=True)
 
     def latest(rows):
         end = max(c["end_ms"] for c in rows)
@@ -289,26 +327,26 @@ def summary(doc):
     possible = [c for c in commands if c["group"] == "mixed" or None in c["programs"]]
     outcomes = Counter(c["status"] for c in checks)
     repeats = []
-    for cmd in checks:
-        earlier = [p for p in checks if p is not cmd and p["status"] != "unfinished"
-                   and p["invocation"] == cmd["invocation"] and p["end_ms"] <= cmd["start_ms"]]
-        if earlier:
+    try:
+        for cmd in checks:
+            earlier = [p for p in checks if p is not cmd and p["status"] != "unfinished"
+                       and p["invocation"] == cmd["invocation"] and p["end_ms"] <= cmd["start_ms"]]
+            if not earlier:
+                continue
             candidates = latest(earlier)
             if len(candidates) != 1 or candidates[0]["start_ms"] == cmd["start_ms"]:
-                repetition = missing("ambiguous_order")
-                break
+                raise Unknown("ambiguous_order")
             previous = candidates[0]
             if changed_during_overlap(previous):
-                repetition = missing("concurrent_change")
-                break
-            if unchanged(previous["end_ms"], previous["end_state"], cmd["start_ms"], cmd["start_state"]):
+                raise Unknown("concurrent_change")
+            if unchanged(boundary("end", previous), boundary("start", cmd)):
                 if changed_during_overlap(cmd):
-                    repetition = missing("concurrent_change")
-                    break
+                    raise Unknown("concurrent_change")
                 repeats.append(cmd)
-    else:
         repeated = {t for c in repeats for t in span(c)} - pauses
         repetition = known(dict(count=len(repeats), ms=len(repeated)))
+    except Unknown as why:
+        repetition = missing(why.args[0])
     final = known("never_checked")
     first = missing("never_checked")
     if checks:
@@ -323,11 +361,14 @@ def summary(doc):
             final = missing("unfinished")
         elif last["status"] == "unknown":
             final = missing("unknown_outcome")
-        elif changed_during_overlap(last):
-            final = missing("concurrent_change")
         else:
-            same = unchanged(last["end_ms"], last["end_state"], duration, report["final_state"])
-            final = known(last["status"] if same else "changed")
+            try:
+                if changed_during_overlap(last):
+                    raise Unknown("concurrent_change")
+                same = unchanged(boundary("end", last), boundary("stop"))
+                final = known(last["status"] if same else "changed")
+            except Unknown as why:
+                final = missing(why.args[0])
     if any(not checks or c["start_ms"] < first["value"] for c in possible):
         first = missing("ambiguous_command")
     if not checks and possible:
@@ -372,6 +413,22 @@ for case in cases:
         invalid = deepcopy(doc)
         invalid["observed"]["value"].pop("provider_limit")
         assert not validate.is_valid(invalid), "the observed provider limits are required"
+# Every example has the same three model calls, with a reading during each of them
+# and mostly one after the stop.
+for name, commands, readings, final, repeats in read("reading-examples.json"):
+    rows = [dict(start_ms=start, end_ms=end, steps=[step.split()], cwd="/", status="passed",
+                 start_state=(claim or [None])[0], end_state=(claim or [None])[0])
+            for start, end, step, *claim in commands]
+    states = [[ms, known(state) if isinstance(state, int) else missing(state)]
+              for ms, state in zip((100, 400, 700, 1000), readings)]
+    seen = dict(cases[0]["observed"]["value"], duration_ms=1000, model=[[0, 200], [300, 500], [600, 800]],
+                pauses=[], provider_limit=[], between_calls=[], cutoff_ms=None, file_states=states)
+    doc = document(dict(observed=known(seen), report=dict(commands=rows, final_state=None)))
+    validate.validate(doc)
+    result = summary(doc)["checks"]["value"]
+    assert final in result["final_version"].values(), (name, result["final_version"])
+    count = (result["repeats"]["value"] or {}).get("count", result["repeats"]["reason"])
+    assert count == repeats, (name, result["repeats"])
 for key, value in [("programs", ["private"]), ("cwd", "/"), ("group", "model"), ("start_ms", -1)]:
     invalid = document(cases[0])
     invalid["reported"]["value"]["commands"][0][key] = value

@@ -176,7 +176,7 @@ If the sandbox stopped at or after the deadline, the coordinator cannot prove wh
 
 ## Time and pauses
 
-With a new plan, the coordinator records [private activity](roadmap/activity.md#private-activity-1) separately. The worker may write a report in scratch. The grader never reads activity. A missing report, failed counter or failed sample leaves a gap in the evidence. That gap has no effect on the edit, grade, deadline or schedule.
+With a new plan, the coordinator records [private activity](roadmap/activity.md#private-activity-1) separately. The worker may write a report in scratch. For OpenCode the [relay does](opencode.md#where-its-time-goes). The grader never reads activity. A missing report, failed counter or failed sample leaves a gap in the evidence. That gap has no effect on the edit, grade, deadline or schedule.
 
 [Live sampling](roadmap/activity.md#sampling-files) can still affect a running worker. Opening a file can send `SIGIO` to a worker holding a Linux write lease. By default the signal ends the process. If it kills the worker before it answers, the trial can end as `interrupted` with no answer.
 
@@ -462,6 +462,8 @@ A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. On
 ## Requirements
 
 Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user session, and Bubblewrap 0.8. The service manager of the user needs the `cpu`, `memory` and `pids` controllers, which it has unless someone changed `Delegate=` or the options of the kernel. `Runner::create` checks most of this before it makes a folder, and `Runner::run` checks it again before it records an attempt. They do not check the version of Bubblewrap, or whether user namespaces are allowed. If one of these is wrong, the sandbox does not start.
+
+Only one part of the [activity record of OpenCode](opencode.md#where-its-time-goes) needs more: how a command in the background ended is unknown before Linux 6.15.
 
 ## Limits
 

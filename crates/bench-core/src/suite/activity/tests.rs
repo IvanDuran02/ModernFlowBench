@@ -38,6 +38,49 @@ fn hand_calculated_timelines() {
     }
 }
 
+/// Without a claim about files, a reading counts if nothing ran in between.
+#[test]
+fn readings_near_a_boundary() {
+    type Example = (String, Vec<Vec<Value>>, Vec<Value>, Value, Value);
+    let cases: Vec<Example> = serde_json::from_str(include_str!("reading-examples.json")).unwrap();
+    for (name, commands, readings, last, repeats) in cases {
+        let mut case = examples().remove(0);
+        let rows = commands.iter().map(|row| {
+            let claim = row.get(3).cloned().unwrap_or_default();
+            let step: Vec<_> = row[2].as_str().unwrap().split(' ').collect();
+            json!({"start_ms":row[0],"end_ms":row[1],"steps":[step],"cwd":"/",
+                   "status":"passed","start_state":claim,"end_state":claim})
+        });
+        case["report"] = json!({"commands":rows.collect::<Vec<_>>(),"final_state":null});
+        let states = [100, 400, 700, 1000]
+            .into_iter()
+            .zip(readings)
+            .map(|(ms, state)| {
+                let known = state.is_u64();
+                let (value, reason) = if known {
+                    (state, Value::Null)
+                } else {
+                    (Value::Null, state)
+                };
+                json!([ms, {"value":value,"reason":reason}])
+            });
+        let seen = &mut case["observed"]["value"];
+        seen["file_states"] = states.collect();
+        seen["duration_ms"] = json!(1000);
+        seen["model"] = json!([[0, 200], [300, 500], [600, 800]]);
+        for list in ["pauses", "provider_limit", "between_calls"] {
+            seen[list] = json!([]);
+        }
+        let measures = measures(&case);
+        let shown = |result: &Value| match &result["value"] {
+            Value::Null => result["reason"].clone(),
+            value => value.get("count").unwrap_or(value).clone(),
+        };
+        assert_eq!(shown(&measures["final_version"]), last, "{name}");
+        assert_eq!(shown(&measures["repeats"]), repeats, "{name}");
+    }
+}
+
 #[test]
 fn commands_keep_only_recognized_words_and_exact_invocation_identity() {
     let mut case = examples().remove(0);
@@ -592,8 +635,12 @@ fn state_comparisons_require_matching_sources_and_compare_the_finish() {
     case["observed"]["value"]["file_states"] = json!([
         [250000,{"value":2,"reason":null}], [340000,{"value":null,"reason":"limit"}]
     ]);
-    assert_eq!(measures(&case)["repeats"]["reason"], "different_sources");
+    // The reading came at the beginning of the model call before the repeat.
+    assert_eq!(measures(&case)["repeats"]["value"]["count"], 1);
     assert_eq!(measures(&case)["final_version"]["reason"], "limit");
+    // Without that call, nobody knows how long it took to read.
+    case["observed"]["value"]["model"] = json!([]);
+    assert_eq!(measures(&case)["repeats"]["reason"], "different_sources");
 }
 
 #[test]

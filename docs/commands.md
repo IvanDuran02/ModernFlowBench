@@ -476,9 +476,9 @@ bench run --plan plan_0123456789abcdef0123456789abcdef
 bench resume --run run_0123456789abcdef0123456789abcdef
 ```
 
-**So far this works only with [OpenCode Go](remote.md#with-bench-run)**, and no
-real reply has been seen yet. With any other address both commands end with
-`unsupported` and send nothing.
+**So far this works only with [OpenCode Go](remote.md#with-bench-run)**, where a
+[first small run](remote.md#the-first-real-run) worked. With any other address
+both commands end with `unsupported` and send nothing.
 
 `run` starts a locked plan. There is one run per plan, with the same 32 digits.
 A second `run` launches nothing and says how far the first one is. `resume`

@@ -2,7 +2,7 @@
 
 [Settings](../crates/bench-cli/src/trial/harness/opencode.rs) · [Relay](../crates/bench-cli/src/trial/harness/relay.py) · [Lab](../crates/bench-cli/src/trial/harness/opencode/lab.rs) · [Protocol](trials.md#private-executable-protocol-v3)
 
-The controller can run the installed OpenCode 2.6.7 as the worker of a trial. [`bench run`](commands.md#run-the-comparison) starts it. So far only scripted replies have answered it, no live model.
+The controller can run the installed OpenCode 2.6.7 as the worker of a trial. [`bench run`](commands.md#run-the-comparison) starts it. The labs answer it with scripted replies. In the [first real run](remote.md#the-first-real-run) it also worked with a real model.
 
 Use `Installed::opencode` on the program before `Runner::create_installed` or `Runner::open_installed`. It accepts exactly one build for Linux x86-64 (SHA-256 `cff1806e924875ca92d97f15c9c50d3a61c85a8d7d5a6a5f1d5ab3e82ccab9f1`, the one in Arch package 2.6.7-1). Another build can print other events or send other requests, so it needs its own check first ([#96](https://github.com/IvanDuran02/ModernFlowBench/issues/96)).
 

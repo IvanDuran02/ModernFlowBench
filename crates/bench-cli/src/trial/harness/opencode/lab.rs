@@ -490,10 +490,7 @@ fn opencode_ends_while_it_still_asks_for_a_title() {
                     "task[\"prompt\"].encode()",
                     "(task[\"prompt\"] + \" x\" * MORE).encode()",
                 ),
-                (
-                    "input=kept[start:].decode()",
-                    "input=server.copy(kept[start:].decode())",
-                ),
+                ("input=body", "input=server.copy(body)"),
                 (
                     "    last(**fields)\n",
                     "    open(\"/work/left\", \"w\").write(fields.get(\"dropped\", \"\"))\n    last(**fields)\n",

@@ -246,7 +246,7 @@ class Activity:
     def __init__(self, path):
         self.path, self.todo = path, queue.SimpleQueue()
         self.calls, self.waiting = [], []  # All, and those without an event.
-        self.watched, self.text = [], None  # Its threads for the background.
+        self.watched, self.text = {}, None  # Open pidfds, each with its thread.
         self.look, self.pause = None, 0
         self.known = set()  # The processes whose call is known.
         self.over, self.lock = threading.Event(), threading.Lock()
@@ -388,6 +388,7 @@ class Activity:
         except ProcessLookupError:
             return
         if exited(watched, 0):
+            os.close(watched)
             return  # Nobody saw when.
         call.status = "running"
 
@@ -396,9 +397,13 @@ class Activity:
             at = clock()
             self.note(self.gone, call, at[0], None)
             self.note(self.gone, call, at[0], exit_code(watched))
+            with self.lock:
+                del self.watched[watched]
+                os.close(watched)
         thread = threading.Thread(target=self.guard, args=(wait,), daemon=True)
-        thread.start()
-        self.watched.append((watched, thread))
+        with self.lock:
+            thread.start()
+            self.watched[watched] = thread
 
     def gone(self, _, call, over, code):
         call.end = max(call.start, over // 10**6)
@@ -412,9 +417,10 @@ class Activity:
     def settle(self):
         """Write down what is over already."""
         end = time.monotonic() + grace
-        for watched, thread in self.watched:
-            if exited(watched, 0):
-                thread.join(max(0, end - time.monotonic()))
+        with self.lock:  # A number that is closed can soon mean another file.
+            over = [self.watched[watched] for watched in self.watched if exited(watched, 0)]
+        for thread in over:
+            thread.join(max(0, end - time.monotonic()))
         self.note(None)
         if not self.over.wait(grace):
             self.drop()

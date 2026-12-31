@@ -732,6 +732,53 @@ fn opencode_answers_although_the_end_of_its_report_fails() {
     }
 }
 
+/// The relay may only have so many files open. Beyond that it could not take
+/// another request, and the answer would never come.
+#[test]
+fn opencode_answers_after_any_number_of_background_commands() {
+    let body = format!(
+        r#"{MOVED}ask("prompt")
+for n in range(60):
+    process = bash("true")
+    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+    moved(n, process)
+for n in range(60, 120, 10):
+    started = [moved(i, bash("sleep 50")) for i in range(n, n + 10)]
+    wait(f"go{{n}}")
+    for process in started:
+        process.kill()
+        process.wait()
+ask("prompt")
+done()"#
+    );
+    let few = "\nimport resource\nresource.setrlimit(resource.RLIMIT_NOFILE, (50, 50))\ngrace = 1 ";
+    let mut relay = changed(&body, &[("\ngrace = 1 ", few)]);
+    relay.asks(1);
+    let lines: Vec<_> = (0..120).map(|n| n.to_string()).collect();
+    let calls: Vec<_> = lines.iter().map(|line| command(line)).collect();
+    relay.reply(1, &asks_for(&calls));
+    for n in (60..120).step_by(10) {
+        let part = &lines[n..n + 10];
+        rows(&relay, |rows| {
+            let runs = |line: &String| of(rows, line)["status"] == "running";
+            rows.len() == 120 && part.iter().all(runs)
+        });
+        relay.mark(&format!("go{n}"));
+    }
+    relay.asks(2);
+    relay.reply(2, &asks_for(&[]));
+    answers(&mut relay);
+    let rows = rows(&relay, |_| true);
+    for (n, line) in lines.iter().enumerate() {
+        let status = if n < 60 {
+            "background"
+        } else {
+            told("unfinished")
+        };
+        assert_eq!(of(&rows, line)["status"], status, "{line}");
+    }
+}
+
 /// All of them share the time that is left.
 #[test]
 fn opencode_waits_only_once_for_many_outcomes() {

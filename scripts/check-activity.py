@@ -29,11 +29,15 @@ def digest(data):
 schema = read("schema.json")
 Validator.check_schema(schema)
 validate = Validator(schema)
-rules = read("rules.json")
-validate.validate(rules)
-programs = rules["checks"] + rules["other_tools"]
-assert [None] + programs == schema["$defs"]["program"]["enum"]
-assert len(programs) == len(set(programs))
+original, rules = read("rules.json"), read("rules-2.json")
+labels = [None]
+for revision in (original, rules):
+    validate.validate(revision)
+    programs = revision["checks"] + revision["other_tools"]
+    assert len(programs) == len(set(programs))
+    labels += [p for p in programs if p not in labels]
+assert labels == schema["$defs"]["program"]["enum"]
+assert not validate.is_valid({**rules, "reader": original["reader"]}), "a revision has one reader"
 
 
 # Tokenize literal words independently from the Rust cursor. Keep the raw
@@ -86,7 +90,7 @@ def chain(line, bash):
     return parts + [(before, words, file_redirect)]
 
 
-def program(argv, failed, allow_shell):
+def program(rules, argv, failed, allow_shell):
     timeout = argv[0] == "timeout"
     if timeout:
         if len(argv) < 3 or not re.fullmatch(r"[0-9]+[smhd]?", argv[1]):
@@ -95,24 +99,24 @@ def program(argv, failed, allow_shell):
     if argv[0] in SHELLS:
         if not allow_shell or len(argv) != 3 or argv[1] not in {"-c", "-lc"}:
             raise ValueError
-        labels, hidden = shell(argv[2], failed, argv[0])
+        labels, hidden = shell(rules, argv[2], failed, argv[0])
     else:
         if argv[0] == "find" and {"-exec", "-execdir", "-ok", "-okdir"}.intersection(argv):
             raise ValueError
-        label = next((p for p in programs if argv[:len(p.split())] == p.split()), None)
+        label = next((p for p in rules["checks"] + rules["other_tools"] if argv[:len(p.split())] == p.split()), None)
         if not label:
             raise ValueError
         labels, hidden = [label], False
     return labels, hidden or (timeout and failed and any(p in rules["checks"] for p in labels))
 
 
-def shell(line, failed, wrapper=""):
+def shell(rules, line, failed, wrapper=""):
     parts = chain(line, wrapper.endswith("bash"))
     labels, pipeline, trailer, masked = [], False, False, False
     condition = ""
     for i, (before, argv, file_redirect) in enumerate(parts):
         after = parts[i+1][0] if i+1 < len(parts) else ""
-        names, hidden = program(argv, failed, not wrapper)
+        names, hidden = program(rules, argv, failed, not wrapper)
         check = any(p in rules["checks"] for p in names)
         pipe_filter = pipeline and before == "|" and argv[0] in rules["filters"]
         trailer = ((pipeline or trailer) and not file_redirect and before in {"||", ";", "&&"}
@@ -124,16 +128,20 @@ def shell(line, failed, wrapper=""):
         if before != "|":
             condition = before
         skipped = (condition == "&&" and failed) or (condition == "||" and not failed)
-        masked |= hidden or (check and (bool(after) or skipped or (failed and file_redirect)))
+        # With `a && b` a failure of `a` is the end, if nothing else can follow.
+        rest = [op for op, _, _ in parts[i+1:]]
+        proven = (rules["reader"] == "literal-shell-2" and not failed
+                  and rest[:1] == ["&&"] and not {"||", ";"}.intersection(rest))
+        masked |= hidden or (check and (bool(after) and not proven or skipped or (failed and file_redirect)))
     return labels, masked
 
 
-def classify(steps, status):
+def classify(steps, status, rules=rules):
     labels, masked = [], False
     for i, step in enumerate(steps):
         failed = status == "failed"
         try:
-            names, hidden = shell(step, failed) if isinstance(step, str) else program(step, failed, True)
+            names, hidden = shell(rules, step, failed) if isinstance(step, str) else program(rules, step, failed, True)
         except ValueError:
             names, hidden = [None], False
         masked |= hidden or (i+1 < len(steps) and any(p in rules["checks"] for p in names))
@@ -148,12 +156,17 @@ def classify(steps, status):
     return group, status, labels
 
 
-for step, status, group, outcome, labels in read("shell-examples.json"):
-    assert classify([step], status) == (group, outcome, labels), step
-for p in programs:
-    group = "checks" if p in rules["checks"] else "other_tools"
-    for step in (p, p.split()):
-        assert classify([step], "passed") == (group, "passed", [p]), step
+# The examples of the first revision also hold for the second one, unless it has
+# another result for the same line.
+first, second = ({(json.dumps(step), status): rest for step, status, *rest in read(name)}
+                 for name in ("shell-examples.json", "shell-examples-2.json"))
+for revision, examples in ((original, first), (rules, {**first, **second})):
+    for (step, status), expected in examples.items():
+        assert list(classify([json.loads(step)], status, revision)) == expected, (revision["format"], step)
+    for group in ("checks", "other_tools"):
+        for p in revision[group]:
+            for step in (p, p.split()):
+                assert classify([step], "passed", revision) == (group, "passed", [p]), step
 
 
 def known(value):

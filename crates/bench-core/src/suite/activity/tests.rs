@@ -634,43 +634,75 @@ fn sub_millisecond_checks_are_not_their_own_repeat() {
     assert_eq!(measures(&case)["repeats"]["reason"], "ambiguous_order");
 }
 
+/// Both revisions with their own examples. Those of the first also hold for the
+/// second, unless it has another result for the same line.
+fn revisions() -> [(String, &'static str, Vec<ShellExample>); 2] {
+    let read = |text| serde_json::from_str::<Vec<ShellExample>>(text).unwrap();
+    let first = read(include_str!("shell-examples.json"));
+    let mut second = read(include_str!("shell-examples-2.json"));
+    let own = second.len();
+    let others = first.iter().filter(|row| {
+        let same = |other: &&ShellExample| (&other.0, &other.1) == (&row.0, &row.1);
+        second[..own].iter().find(same).is_none()
+    });
+    let others: Vec<_> = others.cloned().collect();
+    assert_eq!(first.len() - others.len(), 6);
+    second.extend(others);
+    [
+        (original_digest(), include_str!("rules.json"), first),
+        (rules_digest(), include_str!("rules-2.json"), second),
+    ]
+}
+
+type ShellExample = (Value, String, Group, Status, Vec<Option<String>>);
+
+/// Record one command by these rules, then read it back.
+fn command(rules: &str, case: &Value) -> Command {
+    let seen = serde_json::from_value(case["observed"].clone()).unwrap();
+    let report = case["report"].to_string();
+    let activity = Activity::record_pinned(attempt(), seen, Some(report.as_bytes()), rules);
+    let bytes = activity.unwrap().bytes();
+    let read = Activity::reopen(&bytes, &hash(&bytes), &attempt(), rules).unwrap();
+    read.commands().unwrap()[0].clone()
+}
+
 #[test]
 fn shell_lines_match_the_hand_labels_and_outcomes() {
     let mut case = examples().remove(12);
     let row = case["report"]["commands"][0].clone();
-    type Example = (Value, String, Group, Status, Vec<Option<String>>);
-    let examples: Vec<Example> = serde_json::from_str(include_str!("shell-examples.json")).unwrap();
-    for (input, status, group, outcome, programs) in examples {
-        let mut cmd = row.clone();
-        cmd["steps"] = json!([input]);
-        cmd["status"] = json!(status);
-        case["report"]["commands"] = json!([cmd]);
-        let restored = reopen(&record(&case).bytes()).unwrap();
-        let command = &restored.commands().unwrap()[0];
-        assert_eq!(command.group, group, "{input}");
-        assert_eq!(command.status, outcome, "{input}");
-        assert_eq!(command.programs, programs, "{input}");
+    for (rules, _, examples) in revisions() {
+        for (input, status, group, outcome, programs) in examples {
+            let mut cmd = row.clone();
+            cmd["steps"] = json!([input]);
+            cmd["status"] = json!(status);
+            case["report"]["commands"] = json!([cmd]);
+            let command = command(&rules, &case);
+            assert_eq!(command.group, group, "{input}");
+            assert_eq!(command.status, outcome, "{input}");
+            assert_eq!(command.programs, programs, "{input}");
+        }
     }
 }
 
 #[test]
 fn every_rule_matches_its_exact_words_in_both_forms() {
-    let rules: Value = serde_json::from_str(include_str!("rules.json")).unwrap();
     let mut case = examples().remove(12);
     case["report"]["commands"]
         .as_array_mut()
         .unwrap()
         .truncate(1);
-    for group in ["checks", "other_tools"] {
-        for label in rules[group].as_array().unwrap() {
-            let words: Vec<_> = label.as_str().unwrap().split(' ').collect();
-            for step in [json!(words), label.clone()] {
-                case["report"]["commands"][0]["steps"] = json!([step]);
-                let activity = record(&case);
-                let command = &activity.commands().unwrap()[0];
-                assert_eq!(json!(command.programs), json!([label]), "{step}");
-                assert_eq!(json!(command.group), group, "{step}");
-                assert_eq!(command.status, Status::Passed);
+    for (rules, text, _) in revisions() {
+        let lists: Value = serde_json::from_str(text).unwrap();
+        for group in ["checks", "other_tools"] {
+            for label in lists[group].as_array().unwrap() {
+                let words: Vec<_> = label.as_str().unwrap().split(' ').collect();
+                for step in [json!(words), label.clone()] {
+                    case["report"]["commands"][0]["steps"] = json!([step]);
+                    let command = command(&rules, &case);
+                    assert_eq!(json!(command.programs), json!([label]), "{step}");
+                    assert_eq!(json!(command.group), group, "{step}");
+                    assert_eq!(command.status, Status::Passed);
+                }
             }
         }
     }

@@ -289,7 +289,7 @@ def derive(fixture, request, prepared=None):
                             ".next", ".nox", ".nuxt", ".parcel-cache", ".pytest_cache", ".ruff_cache",
                             ".svelte-kit", ".tox", ".turbo", ".venv",
                             "__pycache__", "build", "dist", "node_modules", "target", "venv"], source_dirs=[])
-    rules = objects.keep(json.loads((SUITE / "activity/rules.json").read_text(), object_pairs_hook=unique))
+    rules = objects.keep(json.loads((SUITE / "activity/rules-2.json").read_text(), object_pairs_hook=unique))
     declaration = config.get("subscription")
     revision = "subscription-1" if declaration else "1.0"
     retries = declaration["max_retries"] if declaration else 0
@@ -784,7 +784,7 @@ def validate(objects):
                 assert not subscription_record.is_valid({**value, **change})
         elif "kind" in value:
             frozen.validate(value)
-        if value.get("format") == "activity-rules-1":
+        if value.get("format") == "activity-rules-2":
             validator(SUITE / "activity/schema.json").validate(value)
         elif value.get("format") == "tree-2":
             snapshots.validate(value)

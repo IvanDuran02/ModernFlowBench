@@ -898,6 +898,27 @@ fn old_example(format: Format, detailed: bool, digest: &str) -> Locked {
     Locked::reopen(digest, |id| Some(objects.get(id)?.to_vec())).unwrap()
 }
 
+/// The subscription example with the first activity rules.
+#[cfg(test)]
+pub(super) fn first_subscription() -> Locked {
+    use super::fixture::{Fixture, Parcel, subscription_request};
+    let fixture = Fixture::load();
+    let components = fixture.0["components"].to_string();
+    let rules = super::activity::original_digest();
+    let suite = fixture.suite(&mut Parcel).unwrap();
+    let draft = suite.propose_as(
+        components.as_bytes(),
+        subscription_request(),
+        &mut Parcel,
+        Format::Subscription,
+        true,
+        Some(&rules),
+    );
+    let draft = draft.unwrap();
+    let digest = draft.digest().to_owned();
+    draft.lock(&digest).unwrap()
+}
+
 #[cfg(test)]
 #[test]
 fn a_new_rule_set_does_not_reinterpret_an_old_plan_or_attempt() {
@@ -926,15 +947,15 @@ fn a_new_rule_set_does_not_reinterpret_an_old_plan_or_attempt() {
     let old = unpinned();
     assert_eq!(old.activity_rules_digest(), None);
     assert!(old.draft().review()["activity_rules_digest"].is_null());
-    let first = activity::rules_digest();
-    let second = digest(&json!(*activity::NEXT));
+    let first = activity::original_digest();
+    let second = activity::rules_digest();
     let mut cases: Value = serde_json::from_str(include_str!("activity/examples.json")).unwrap();
     let case = &mut cases[23];
-    case["report"]["commands"][0]["steps"] = json!(["pytest"]);
+    case["report"]["commands"][0]["steps"] = json!(["pwd"]);
     let attempt = "a".repeat(64);
     for (pin, other, group) in [
-        (&second, &first, Group::Unknown),
-        (&first, &second, Group::Checks),
+        (&first, &second, Group::Unknown),
+        (&second, &first, Group::OtherTools),
     ] {
         let draft = propose(Format::Current, true, Some(pin));
         let id = draft.digest().to_owned();

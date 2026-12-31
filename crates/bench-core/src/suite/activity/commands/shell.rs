@@ -1,4 +1,4 @@
-//! The literal-shell-1 reader. No expansion, filesystem access or execution.
+//! The literal-shell readers. No expansion, filesystem access or execution.
 //! Reject the whole line on syntax we cannot account for, including a bad suffix.
 use super::{MAX_STEPS, Rules, Status, recognize};
 use serde::{Deserialize, Serialize};
@@ -130,6 +130,9 @@ fn parse(rules: &Rules, mut line: &str, shell: Shell, status: Status) -> Option<
     let mut pipeline = false;
     let mut trailer = false;
     let mut skipped = false;
+    // A check before `&&`. If the line passes, so did this check, unless `||`
+    // or `;` lets the line go on after a failure.
+    let mut chained = false;
     for _ in 0..MAX_STEPS {
         let (words, file_redirect) = command(&mut line, matches!(shell, Shell::Bash))?;
         let after = ["&&", "||", ";", "|"]
@@ -160,8 +163,12 @@ fn parse(rules: &Rules, mut line: &str, shell: Shell, status: Status) -> Option<
                 ("&&", Status::Failed) | ("||", Status::Passed)
             );
         }
-        let hidden = after.is_some() || skipped || (file_redirect && status == Status::Failed);
+        let proven = rules.follows_chains() && status == Status::Passed && after == Some("&&");
+        let hidden =
+            (after.is_some() && !proven) || skipped || (file_redirect && status == Status::Failed);
         result.masked |= item.masked || (item.checks(rules) && hidden);
+        chained |= item.checks(rules) && proven;
+        result.masked |= chained && matches!(after, Some("||" | ";"));
         if !cd && !filter && !trailer {
             result.labels.extend(item.labels);
         }

@@ -414,7 +414,8 @@ impl Bench {
     }
 }
 
-fn places(progress: Progress) -> (usize, usize) {
+fn places(progress: Option<Progress>) -> (usize, usize) {
+    let progress = progress.expect("known counts");
     (progress.launched, progress.graded)
 }
 
@@ -996,6 +997,19 @@ fn a_changed_tool_grades_and_launches_nothing() {
     fs::write(&cargo, tool).unwrap();
     let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
     assert_eq!((shown.halt, shown.code), (None, Some(0)));
+}
+
+#[test]
+fn counts_that_nobody_can_read_are_unknown() {
+    let Some(bench) = begun() else { return };
+    let known = bench.go(How::First, &mut Visit::alone()).unwrap();
+    assert_eq!(places(known.progress), (1, 1));
+    fs::write(bench.dir().join("run.sqlite3"), "damaged").unwrap();
+    for how in [How::First, How::Again] {
+        let shown = bench.go(how, &mut Visit::alone()).unwrap();
+        assert_eq!((shown.halt, shown.places), (Some(Halt::Storage), 6));
+        assert_eq!(shown.progress, None);
+    }
 }
 
 #[test]

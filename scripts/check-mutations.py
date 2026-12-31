@@ -6492,6 +6492,8 @@ CASES += [
      'a_missing_grade_follows_without_a_question'),
     ('cli', 'workflow/run.rs', 'progress.graded == progress.launched && progress.launched < places', 'false',
      'another_model_ends_the_run_in_every_arm'),
+    ('cli', 'workflow/run.rs', 'Err(_) => (None, None, Some(Halt::Storage)),', 'Err(_) => (Some(Default::default()), None, Some(Halt::Storage)),',
+     'counts_that_nobody_can_read_are_unknown'),
     ('cli', 'workflow/run.rs', 'Some(_) => Job::read(machine, state, id)?,', 'Some(_) => permission::obtain(state, Operation::Run, ask, derive)?.value,',
      'a_missing_grade_follows_without_a_question'),
     ('cli', 'workflow/run.rs', 'if left && self.stop().is_none()', 'if left',

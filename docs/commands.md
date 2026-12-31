@@ -591,7 +591,9 @@ A command that may have sent something never ends with 2. JSON output follows
 the [result schema 2.0](../crates/bench-cli/src/commands/run-result.schema.json)
 ([example](../crates/bench-cli/src/commands/run-result.example.json)).
 `progress` counts the places of the plan, those whose task an agent got, and
-those of them with a grade. `next` is `resume` for an open run that can go on
+those of them with a grade. If the files of the run are damaged or another
+command holds them for too long, only the places of the plan are known, and
+`launched` and `graded` are missing. `next` is `resume` for an open run that can go on
 and `inspect_report` for a closed one, after an answer of another model or after
 a call paid outside the subscription. Progress goes to the error output.
 

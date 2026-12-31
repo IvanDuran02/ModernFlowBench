@@ -170,7 +170,8 @@ pub enum Event {
 pub struct Shown {
     pub run_id: String,
     pub places: usize,
-    pub progress: Progress,
+    /// `None` if the files of the run could not be read.
+    pub progress: Option<Progress>,
     /// The code of the evaluation, once the run is closed.
     pub code: Option<u8>,
     pub halt: Option<Halt>,
@@ -484,10 +485,11 @@ fn status(run_id: String, dir: &Path, plan: &Locked) -> (Shown, Option<Halt>) {
             // Until then `resume` still has something to do.
             let done = progress.graded == progress.launched && progress.launched < places;
             let halt = over.clone().filter(|_| done).unwrap_or(Halt::Open);
-            (progress, code, code.is_none().then_some(halt))
+            (Some(progress), code, code.is_none().then_some(halt))
         }
-        Err(trial::Error::Busy) => (Progress::default(), None, Some(Halt::Busy)),
-        Err(_) => (Progress::default(), None, Some(Halt::Storage)),
+        // Nobody may take an unknown count for zero.
+        Err(trial::Error::Busy) => (None, None, Some(Halt::Busy)),
+        Err(_) => (None, None, Some(Halt::Storage)),
     };
     let shown = Shown {
         run_id,

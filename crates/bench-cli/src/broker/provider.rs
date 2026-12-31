@@ -13,6 +13,7 @@ pub trait Provider {
 /// One request that the journals already know. Whatever happens to it counts.
 pub struct Call<'a> {
     pub(super) operation: Id,
+    pub(super) attempt: Id,
     /// Most units that it may use, for the synthetic issuer.
     pub(super) cap: i64,
     pub(super) left: &'a dyn Fn() -> Option<Left>,
@@ -20,11 +21,30 @@ pub struct Call<'a> {
     pub(super) consumed: std::sync::Arc<std::sync::Mutex<u128>>,
 }
 
+#[cfg(test)]
+impl<'a> Call<'a> {
+    pub(crate) fn alone(operation: Id, attempt: Id, left: &'a dyn Fn() -> Option<Left>) -> Self {
+        Self {
+            operation,
+            attempt,
+            cap: 1,
+            left,
+            consumed: std::sync::Arc::default(),
+        }
+    }
+}
+
 impl Call<'_> {
     /// Never used for another request.
     #[must_use]
     pub fn operation(&self) -> Id {
         self.operation
+    }
+
+    /// The same for all requests of one attempt.
+    #[must_use]
+    pub fn attempt(&self) -> Id {
+        self.attempt
     }
 
     /// Ask again several times a second, because the user can cancel at any
@@ -38,8 +58,9 @@ impl Call<'_> {
 /// How much more time a call has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Left {
-    /// The request may only leave within this time. Afterwards an open
-    /// connection attempt has to end.
+    /// The time until the deadline of the attempt. The request may only leave
+    /// within it. Afterwards an open connection attempt has to end. Nothing
+    /// else makes it zero, so whatever arrives then came after the deadline.
     pub send: Duration,
     /// Somebody waits this long for the reply to a request that has left. It
     /// is longer, because a late reply still tells what the call has used.
@@ -67,7 +88,9 @@ pub enum Outcome {
     },
     /// The provider has positively confirmed that it did no work.
     Refused(Refusal),
-    /// No part of the request has left, for example without a connection.
+    /// No part of the request has left, for example without a connection. Give
+    /// up connecting after some seconds. The caller tries again, and it counts
+    /// how long there has been no connection only between two tries.
     Unsent,
     /// The whole request has left, and the connection was provably alive after
     /// the deadline, because something from the provider arrived once
@@ -79,6 +102,13 @@ pub enum Outcome {
         /// keepalive. It changes nothing but the explanation.
         answering: bool,
     },
+    /// The request may have left, but its complete reply can no longer arrive.
+    /// The connection broke or stayed dead, the reply ended too early, or the
+    /// provider reported an error of its own. A throttle without proof belongs
+    /// here as well. What the call has used stays open. If the user has agreed
+    /// to it, the caller sends the same request again as a new operation. With
+    /// a time, nobody uses this account window before.
+    Broken { retry_at_boot_ms: Option<i64> },
     /// Everything else. With a time, nobody uses this account window before.
     Uncertain { retry_at_boot_ms: Option<i64> },
 }

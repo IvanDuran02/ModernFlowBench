@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 const CARGO: &str = "/tools/bin/cargo";
 const RUSTDOC: &str = "/tools/bin/rustdoc";
 const DRIVER: &str = "/tools/lib/driver.so";
-const CC: &str = "/usr/bin/cc";
+const CC: &str = "/usr/bin/gcc-14";
+const LD: &str = "/usr/bin/ld";
 const TOOLS: [&str; 4] = [CARGO, RUSTDOC, DRIVER, CC];
 const LINKER: &str = r#"target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc-14""#;
 
@@ -166,6 +167,9 @@ fn every_arm_gets_exactly_the_checked_tools() {
         let file = file.into_os_string().into_string().unwrap();
         ["--ro-bind".into(), file, place.into()]
     });
+    // On Debian `cc` leads there.
+    let link = ["--symlink", CC, "/etc/alternatives/cc"].map(String::from);
+    let files = [&files[..], &[link]].concat();
     let supplied = fake.0.supplied.lock().unwrap();
     assert_eq!(supplied.len(), plan.schedule().len());
     for worker in &*supplied {
@@ -192,7 +196,7 @@ fn a_run_needs_the_tools_of_its_preparation() {
     // The record decides what a worker gets, not the installation.
     let more = Copy::new(&[CARGO, RUSTDOC, DRIVER, CC, "/tools/more"]);
     let runner = start(&fake, &plan, more.tools()).unwrap();
-    assert_eq!(runner.extra.arguments()[1].len(), 3 * 3);
+    assert_eq!(runner.extra.arguments()[1].len(), 4 * 3);
     drop(runner);
     executable(&copy.file(CC), b"other");
     assert_eq!(open(&fake, &plan, copy.tools()).err(), wrong(CC));
@@ -621,19 +625,24 @@ fn only_mounted_tools_change_the_sandbox() {
         let runner = start(&fake, plan, tools).unwrap();
         // The settings of Cargo belong to the Cargo that somebody supplied.
         let [env, files] = runner.extra.arguments();
-        assert_eq!(env.contains(&"CARGO_HOME".into()), !files.is_empty());
+        let cargo = files.iter().any(|argument| argument == CARGO);
+        assert_eq!(env.contains(&"CARGO_HOME".into()), cargo);
         runner.run.setup().sandbox_digest.clone()
     };
     let host = Fake::new(|_, _| {}).digest();
     assert_eq!(*digest(&locked(), Installation::default()), *host);
     // Everything that this build used is in `/usr`.
-    let system = plan(&[CC], &[CC]);
-    assert_eq!(*digest(&system, Copy::new(&[CC]).tools()), *host);
+    let system = plan(&[LD], &[LD]);
+    assert_eq!(*digest(&system, Copy::new(&[LD]).tools()), *host);
     let mut seen = vec![host.try_into().unwrap()];
     for (tools, argv) in [
         (&[CARGO, RUSTDOC][..], &[CARGO][..]),
         (&[CARGO, RUSTDOC, DRIVER], &[CARGO]),
         (&[CARGO, RUSTDOC], &[CARGO, LINKER]),
+        // Neither is mounted, but a link leads to each.
+        (&[CC], &[CC]),
+        (&[CC, "/usr/bin/g++-14"], &[CC]),
+        (&[CARGO, RUSTDOC, CC], &[CARGO]),
     ] {
         let digest = digest(&plan(tools, argv), Copy::new(tools).tools());
         assert!(!seen.contains(&digest));

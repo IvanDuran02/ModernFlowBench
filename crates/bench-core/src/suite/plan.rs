@@ -37,6 +37,10 @@ pub struct Subscription {
     pub calls_per_attempt: u64,
     /// A fresh attempt only after a limit witnessed by the coordinator.
     pub max_retries: u64,
+    /// What every request asks for, in the provider's own spelling. Plans of
+    /// earlier versions only have the short name in [`Request::expected`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +145,10 @@ impl Request {
                 "calls_per_attempt",
             )?;
             require(route.max_retries <= 1, "max_retries")?;
+            require(
+                route.model.as_deref().is_none_or(super::run::spelled),
+                "model name",
+            )?;
             require(
                 self.expected.model_id.is_some() && self.expected.harness_id.is_some(),
                 "expected",
@@ -451,9 +459,12 @@ impl Suite {
         let profiles = request.check()?;
         let components = Components::decode(components, &self.env.tree)?;
         // The worker gets the name of the model along with its task.
-        let model = request.expected.model_id.as_deref().unwrap_or_default();
-        let model = [("expected.model_id", model.as_bytes())].into_iter();
-        if let Some(path) = leak(&self.markers, components.home().chain(model)) {
+        let route = request.config.subscription.as_ref();
+        let asked = route.and_then(|route| route.model.as_deref());
+        let models = [request.expected.model_id.as_deref(), asked];
+        let models = models.into_iter().flatten();
+        let models = models.map(|name| ("expected.model_id", name.as_bytes()));
+        if let Some(path) = leak(&self.markers, components.home().chain(models)) {
             return Err(Refusal::Leak(path));
         }
         let arms = select(&components, &self.env.tree, &profiles, request.portable)?;
@@ -1045,6 +1056,26 @@ mod subscriptions {
             let different = propose(strict::typed(&changed, "request").unwrap());
             assert_ne!(different.digest(), digest);
             assert!(different.lock(&digest).is_err());
+        }
+    }
+
+    #[test]
+    fn the_exact_name_of_a_model_is_part_of_the_plan() {
+        let fixture = Fixture::load();
+        let propose = |name: &str| {
+            let mut request = subscription_request();
+            let route = request.config.subscription.as_mut().unwrap();
+            route.model = Some(name.into());
+            fixture.propose(request, &mut Parcel)
+        };
+        let digests: BTreeSet<_> = ["vendor/Model-5", "vendor-model-5"]
+            .map(|name| propose(name).unwrap().digest().to_owned())
+            .into();
+        assert_eq!(digests.len(), 2);
+        assert!(propose(&"m".repeat(128)).is_ok());
+        for name in ["", "two words", "modèle", &"m".repeat(129)] {
+            let refused = propose(name).err();
+            assert_eq!(refused, Some(Refusal::Config("model name")), "{name}");
         }
     }
 

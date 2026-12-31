@@ -118,7 +118,8 @@ fn subscribed(plan: &Locked) -> Result<Value> {
         trials.push(graded(&trial, &grade));
     }
     // The model was still busy at the deadline, so nobody knows what the last
-    // call used. A measured wait before that is not the worker's fault.
+    // call used. A measured wait before that is not the worker's fault. There
+    // the reply before broke off, and the same request was sent again.
     for (cell, waited) in [(1, 0), (2, 1000)] {
         let ids = [2 * cell + 1, 2 * cell + 2].map(|n| n.to_string().repeat(64));
         let [first, last] = ids.map(Sha::try_from);
@@ -127,7 +128,12 @@ fn subscribed(plan: &Locked) -> Result<Value> {
             ProviderCall::unreported(first?, CallOutcome::Accepted, Measure::known(1));
         accepted.input_tokens = Measure::known(8);
         let open = ProviderCall::unreported(last?, CallOutcome::Uncertain, missing);
-        let calls = vec![accepted, open];
+        let mut calls = vec![accepted, open];
+        if waited > 0 {
+            let id = "7".repeat(64).try_into()?;
+            let broken = ProviderCall::unreported(id, CallOutcome::Broken, missing);
+            calls.insert(1, broken);
+        }
         let report = Report {
             attempt: ["5", "6"][cell - 1].repeat(32).try_into()?,
             cell,

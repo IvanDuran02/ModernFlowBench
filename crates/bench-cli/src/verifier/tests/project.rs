@@ -1484,7 +1484,8 @@ fn shared_library() -> File {
 const RATE: &str = "unsigned long rate(unsigned long n) { return n * 7; }";
 const ARCHIVE: &str =
     "cc -c -fPIC rate.c -o $OUT_DIR/rate.o; ar rcs $OUT_DIR/librate.a $OUT_DIR/rate.o";
-const SHARED: &str = "cc -shared -fPIC rate.c -o $OUT_DIR/librate.so";
+/// Debian's `cc` leads there. This finds out on every system if it is missing.
+const SHARED: &str = "/etc/alternatives/cc -shared -fPIC rate.c -o $OUT_DIR/librate.so";
 
 fn flags(flags: &str) -> (&'static str, String) {
     (

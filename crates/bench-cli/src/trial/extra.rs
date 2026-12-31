@@ -25,6 +25,8 @@ const LINKER: &str = "target.x86_64-unknown-linux-gnu.linker=";
 pub(super) struct Extra {
     /// Tools of the project outside `/usr`, as the plan pins them.
     tools: BTreeMap<String, Tool>,
+    /// The compilers among all tools of the project, at one more place.
+    links: Vec<(&'static str, String)>,
     /// Places in the sandbox, and the checked files behind them.
     mounts: BTreeMap<String, String>,
     /// Folders with programs. They come before `/usr/bin`.
@@ -96,6 +98,8 @@ impl Extra {
         let mounted = prepared.record.tools.iter();
         let mounted = mounted.filter(|(place, _)| place.starts_with("/tools/"));
         self.tools = mounted.map(|(p, tool)| (p.clone(), tool.clone())).collect();
+        let links = prepare::links(&prepared.record.tools).into_iter();
+        self.links = links.map(|(link, file)| (link, file.to_owned())).collect();
         if self
             .tools
             .keys()
@@ -109,7 +113,7 @@ impl Extra {
         // The home folder of an arm is not a place for downloads and locks.
         self.env.insert("CARGO_HOME", "/tmp/cargo".into());
         self.env.insert("CARGO_NET_OFFLINE", "true".into());
-        // `cc` can lead through `/etc`, which no sandbox has.
+        // The same file as in the approved build, whatever `cc` is later.
         let argv = &prepared.record.recipe.argv;
         let linker = argv.iter().find_map(|arg| arg.strip_prefix(LINKER));
         if let Some(Ok(linker)) = linker.map(serde_json::from_str) {
@@ -123,11 +127,20 @@ impl Extra {
     /// preparation. `settings` are those of an installed program.
     pub fn sandbox(&self, host: &dyn Host, settings: Option<&Sha>) -> String {
         let host = harness::sandbox(host.digest(), settings);
-        if self.tools.is_empty() {
+        if self.tools.is_empty() && self.links.is_empty() {
             return host;
         }
         let [env, _] = self.arguments();
-        digest(&json!(["prepared-1", host, "--ro-bind", self.tools, env]))
+        let (tools, links) = (&self.tools, &self.links);
+        digest(&json!([
+            "prepared-2",
+            host,
+            "--ro-bind",
+            tools,
+            "--symlink",
+            links,
+            env
+        ]))
     }
 
     /// Arguments for Bubblewrap, for the environment and for the files.
@@ -141,6 +154,9 @@ impl Extra {
         let mut files = Vec::new();
         for (place, file) in &self.mounts {
             files.extend(["--ro-bind".into(), file.clone(), place.clone()]);
+        }
+        for (link, file) in &self.links {
+            files.extend(["--symlink".into(), file.clone(), (*link).into()]);
         }
         [env, files]
     }

@@ -1,7 +1,9 @@
 //! Both journals know a request before a provider gets it. A provider gets it
 //! once, whatever happens then.
+mod broken;
 use super::*;
 use broker::{Call, Outcome};
+use tests::installed::{pinned_for, start as start_installed};
 
 /// Notes every request that reaches it.
 struct Counting<F>(Vec<String>, F);
@@ -159,8 +161,18 @@ fn a_killed_coordinator_leaves_a_record_and_sends_nothing_again() {
             RECORDED.set(Some(Box::new(kill)));
         }
         let mut provider = Counting(vec![], |call: &Call<'_>| {
-            if at == "sent" {
+            if at != "sending" {
                 receive(&place, call);
+            }
+            // This leaves it a pause before it sends the request again.
+            if at == "pausing" {
+                let _ = spawn(move || {
+                    sleep(Duration::from_millis(300));
+                    kill();
+                });
+                return Outcome::Broken {
+                    retry_at_boot_ms: None,
+                };
             }
             kill();
             unclear()
@@ -168,7 +180,8 @@ fn a_killed_coordinator_leaves_a_record_and_sends_nothing_again() {
         try_next(&mut runner, &broker, &mut provider, &never());
         unreachable!("killed");
     }
-    for at in ["recorded", "sending", "sent"] {
+    for at in ["recorded", "sending", "sent", "pausing"] {
+        let received_first = usize::from(["sent", "pausing"].contains(&at));
         let place = Scratch::new();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         let name = "a_killed_coordinator_leaves_a_record_and_sends_nothing_again";
@@ -185,7 +198,7 @@ fn a_killed_coordinator_leaves_a_record_and_sends_nothing_again() {
         assert_eq!(output.status.signal(), Some(9), "{output:?}");
         let ledger = Scratch(fs::read_link(place.0.join("broker")).unwrap());
         let received = || fs::read_to_string(place.0.join("received")).unwrap_or_default();
-        assert_eq!(received().lines().count(), usize::from(at == "sent"));
+        assert_eq!(received().lines().count(), received_first);
 
         let fake = begin(&place.0);
         let mut lost = None;
@@ -194,7 +207,9 @@ fn a_killed_coordinator_leaves_a_record_and_sends_nothing_again() {
             let receipt = runner.receipts().unwrap().pop().unwrap();
             let trial = runner.trial(&receipt).unwrap();
             assert_eq!(trial.report().end, End::Interrupted);
-            assert_eq!(outcomes(&trial), [CallOutcome::Uncertain]);
+            let broken = at == "pausing";
+            let outcome = [CallOutcome::Uncertain, CallOutcome::Broken][usize::from(broken)];
+            assert_eq!(outcomes(&trial), [outcome]);
             assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
             let operation = trial.report().operations[0].clone();
             let broker = Broker::resume(&ledger.0, Id::of(b"runner")).unwrap();
@@ -223,7 +238,7 @@ fn a_killed_coordinator_leaves_a_record_and_sends_nothing_again() {
             (1, End::Collected)
         );
         let received = received();
-        assert_eq!(received.lines().count(), 1 + usize::from(at == "sent"));
+        assert_eq!(received.lines().count(), 1 + received_first);
         assert_ne!(received.lines().last(), lost.as_deref());
     }
 }
@@ -271,11 +286,88 @@ fn a_provider_can_stop_waiting_and_is_never_asked_again() {
     }
 }
 
+/// The approval can end before the sandbox does.
+#[test]
+fn nobody_waits_for_a_late_reply_longer_than_the_approval_lasts() {
+    let plan = plan(2, 1);
+    let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+    let (mut runner, _dir, broker, _) = start(&fake, &plan);
+    // It starts this much earlier. Of the 60 seconds after the deadline 40 are
+    // for the cleanup. Without this limit 20 would be left for the reply.
+    broker::tests::set_time(&broker, boot_ms() - 10_000);
+    let mut late = None;
+    let mut provider = Counting(vec![], |call: &Call<'_>| {
+        sending_ends(call);
+        late = call.left().map(|left| left.reply);
+        unclear()
+    });
+    let trial = try_next(&mut runner, &broker, &mut provider, &never());
+    assert_eq!(trial.report().end, End::Unsettled);
+    let short = late.is_some_and(|reply| reply <= Duration::from_secs(10));
+    assert!(short, "{late:?}");
+}
+
 /// Until nothing more can be sent, as at the deadline.
 fn sending_ends(call: &Call<'_>) {
     while call.left().is_some_and(|left| !left.send.is_zero()) {
         sleep(Duration::from_millis(5));
     }
+}
+
+/// The worker cannot use a late reply, so it does not matter what it says.
+#[test]
+fn a_late_reply_is_a_timeout_even_if_nobody_could_use_it() {
+    let program = Path::new("/usr/bin/true");
+    let case = |late: bool, installed: bool, text: &str| {
+        let seconds = if late { 2 } else { 1800 };
+        let plan = match installed {
+            true => pinned_for(program, seconds),
+            false => plan(seconds, 1),
+        };
+        let fake = Fake::new(move |worker, _| {
+            let line = match installed {
+                true => installed::ask(&worker.session, "low", 1, "first"),
+                false => {
+                    let ask = json!({"id":1,"input":"text"});
+                    json!({"version":2,"session":worker.session,"infer":ask}).to_string() + "\n"
+                }
+            };
+            worker.write(line.as_bytes());
+            assert_eq!(worker.line(), None);
+        });
+        *fake.0.exit.lock().unwrap() = (None, Some(0));
+        let runner = if installed {
+            let agent = Installed::labelled(program, plan.expected(), None).unwrap();
+            start_installed(&fake, &plan, agent, quota(&plan))
+        } else {
+            fake.create_with(&plan, WORKER, quota(&plan)).unwrap()
+        };
+        let (mut runner, _dir, broker, _) = signed_in(runner);
+        let mut provider = Counting(vec![], |call: &Call<'_>| {
+            if late {
+                sending_ends(call);
+            }
+            Outcome::Accepted {
+                provider_key: Id::of(b"reply"),
+                units: None,
+                reply: text.into(),
+            }
+        });
+        let trial = try_next(&mut runner, &broker, &mut provider, &never());
+        let ended = (trial.report().end, outcomes(&trial));
+        let end = if late { End::Timeout } else { End::Interrupted };
+        assert_eq!(ended, (end, vec![CallOutcome::Accepted]), "{text:?}");
+        let reason = if late { "task_timeout" } else { "uncertain" };
+        check_grade(runner, &fake, &plan, reason);
+    };
+    std::thread::scope(|scope| {
+        for late in [true, false] {
+            for (installed, text) in [(false, ""), (false, "a\0b"), (true, "{"), (true, "{}")] {
+                let case = &case;
+                scope.spawn(move || case(late, installed, text));
+            }
+        }
+    });
 }
 
 /// Whether the call was paid is one question. Who lost is another.
@@ -418,7 +510,8 @@ fn a_run_goes_on_after_a_call_that_stays_open() {
         let places = plan.schedule().len();
         let fake = asking(2);
         let (mut runner, _dir, broker, terms) = start(&fake, &plan);
-        assert_eq!(terms.plan_calls, 2 * places as i64);
+        // Ten replies of each attempt may break off.
+        assert_eq!(terms.plan_calls, 12 * places as i64);
         let mut calls = 0;
         let mut provider = Counting(vec![], |call: &Call<'_>| {
             calls += 1;
@@ -446,9 +539,12 @@ fn a_run_goes_on_after_a_call_that_stays_open() {
             .map(|entry| entry.operation.hex())
             .collect();
         assert_eq!(open, provider.0[..1]);
-        // Its attempt keeps what it reserved, so the plan has no calls left.
-        let another = broker.reserve_subscription(terms, Id::of(b"another"));
-        assert_eq!(another.err(), Some(Limit::Exhausted));
+        // Its attempt keeps the twelve calls that it reserved, not only one.
+        let another = |n: &usize| broker.reserve_subscription(terms, Id::bind(n));
+        let more = (0..).take_while(|n| another(n).is_ok()).count();
+        let room = |kept: usize| (12 * places - kept - 2 * (places - 1)) / 12;
+        assert_eq!(more, room(12));
+        assert_ne!(more, room(1));
     }
 }
 
@@ -507,9 +603,12 @@ fn a_missing_connection_never_makes_an_attempt_lose() {
             Outcome::Unsent
         });
         let trial = try_next(&mut runner, &broker, &mut provider, &never());
-        let tries = provider.0.len();
-        assert!((1..=if lasting { 1 } else { 2 }).contains(&tries));
-        assert_eq!(outcomes(&trial), vec![CallOutcome::Unsent; tries]);
+        // If the deadline comes while the second try is written down, that try
+        // is in the record, but it never reaches the provider.
+        let (tries, calls) = (provider.0.len(), outcomes(&trial));
+        let most = if lasting { 1 } else { 2 };
+        assert!(1 <= tries && tries <= calls.len() && calls.len() <= most);
+        assert_eq!(calls, vec![CallOutcome::Unsent; calls.len()]);
         let waited = *trial.provider().unwrap().allowance_wait_ms.value().unwrap();
         assert!(waited >= tried, "{waited} {tried}");
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
@@ -534,11 +633,9 @@ fn an_attempt_gives_up_after_a_minute_without_a_connection() {
         let mut tries = 0;
         let mut provider = Counting(vec![], |call: &Call<'_>| {
             tries += 1;
+            // Zero has to mean that the deadline has passed.
             let left = call.left().unwrap().send;
-            match tries {
-                1 => assert!(left <= Duration::from_millis(500), "{left:?}"),
-                _ => assert!(left > Duration::from_secs(50), "{left:?}"),
-            }
+            assert!(left > Duration::from_secs(1700), "{left:?}");
             match (reached, tries) {
                 (true, 1) => Outcome::Refused(Declined::Rate {
                     retry_at_boot_ms: None,

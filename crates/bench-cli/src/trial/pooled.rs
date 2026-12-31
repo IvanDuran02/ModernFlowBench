@@ -68,7 +68,8 @@ fn interrupted(error: admission::Error) -> (End, String) {
     (End::Interrupted, format!("admission {error:?}"))
 }
 
-fn demand(limits: &Limits) -> Result<Resources> {
+/// What one trial needs of this computer.
+pub(crate) fn demand(limits: &Limits) -> Result<Resources> {
     Ok(Resources {
         cpu_millis: limits.cpu_percent.checked_mul(10).ok_or(Error::Space)?,
         ram_bytes: limits.memory_bytes,
@@ -523,6 +524,7 @@ mod tests {
             deadline: 10,
             last_reply: 10,
             offline: None,
+            breaks: Default::default(),
             cancel: &AtomicBool::new(false),
             watch: Watch::scripted(&[(10, 10)]),
             timing: Default::default(),
@@ -560,6 +562,7 @@ mod tests {
                 deadline,
                 last_reply,
                 offline: None,
+                breaks: Default::default(),
                 cancel: &cancel,
                 watch: Watch::new(Reading::now()),
                 timing: Default::default(),

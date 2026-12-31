@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -90,7 +91,7 @@ def check_unmodified(root):
     """A script that fails without a mistake would seem to catch every mistake."""
     ran = []
 
-    def run(work, crate, test):
+    def run(work, crate, test, limit=None):
         ran.append(test)
         return subprocess.CompletedProcess([], int(test == "check-prepared.py"), "output", "reason")
 
@@ -108,6 +109,37 @@ def check_unmodified(root):
 
 with tempfile.TemporaryDirectory() as directory:
     check_unmodified(Path(directory))
+
+
+def check_limits(root):
+    """The first run builds everything and runs all tests. A mistake that hangs is stopped much earlier."""
+    limits, slow = [], []
+    failed = "\nfailures:\n    tests::parent\n\ntest result: FAILED."
+
+    def start(command, timeout=None, **_):
+        limits.append(timeout)
+        if command[-1] in slow:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return subprocess.CompletedProcess(command, 101 if command[-1] == "parent" else 0, failed, "")
+
+    with patch.object(subprocess, "run", start), redirect_stdout(None):
+        runner["prepare"](root / "base")
+        assert len(limits) > 3 and set(limits) == {600}, f"limits without a mistake: {limits}"
+        limits.clear()
+        (root / "sample").write_text("right")
+        runner["replay"](root, [("repo", "sample", "right", "wrong", "parent")], [0])
+        assert limits == [180], f"limit of one mistake: {limits}"
+        slow.append("")
+        try:
+            runner["prepare"](root / "slow")
+            error = None
+        except Exception as raised:
+            error = str(raised)
+        assert error == "cli needs over 600 seconds without a mistake", error
+
+
+with tempfile.TemporaryDirectory() as directory:
+    check_limits(Path(directory))
 
 
 def check_selection(root):
@@ -173,7 +205,7 @@ def check_selection(root):
     base = commit(head)
     all_rows = list(range(len(rows)))
     expect(all_rows, "merge base or selection unavailable")
-    change("README.md", "docs", [])
+    change("README.md", "docs", [], "0 sample; 4 left to the full list on main, including 0 for")
     change("setup", "sample!", [2])
     for event in ("push", "workflow_dispatch"):
         assert runner["selection"](event, False, root, rows)[0] == all_rows, "main, tags and manual need all"
@@ -187,16 +219,16 @@ def check_selection(root):
                    "requirements-dev.txt", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml",
                    ".github/workflows/labs.yml", ".github/actions/build/action.yml", "plan/m0/answer.json",
                    "fixtures/shared.txt", "tests/check.sh"):
-        change(shared, "global", all_rows, "0 nearby, 4 sample")
+        change(shared, "global", all_rows, "4 sample; 0 left to the full list")
     for shared in ("test_support.rs", "suite/fixture.rs"):
-        change(source + shared, "global", all_rows, "3 nearby, 1 sample")
+        change(source + shared, "global", all_rows, "4 sample; 0 left to the full list")
     # Only a change to the check itself needs the full list.
     for check in (".github/workflows/ci.yml", "scripts/check-mutation-shards.py"):
         change(check, "changed", all_rows, "check of the mutation runner changed")
     code = "mutation runner changed"
     change(path, program(rows) + "def replay(): pass\n", all_rows, code)
     change(path, program(rows).replace("CASES += GRADING", "CASES += []"), all_rows, code)
-    change(path, program(rows).replace("('user',)", "('user', 'src/' + 'other')"), all_rows, "0 nearby, 4 sample")
+    change(path, program(rows).replace("('user',)", "('user', 'src/' + 'other')"), all_rows, "4 sample")
     change(path, program(rows).replace("('user',)", "tuple('user')"), all_rows, code)
     (root / "fixtures/shared.txt").rename(root / "moved.txt")
     commit(base, head)
@@ -288,7 +320,7 @@ def check_selection(root):
 
 
 def check_related(root):
-    """Pick exactly the entries that depend on a file which none of them names."""
+    """Find exactly the entries that depend on a file which none of them names, and replay only a sample."""
     cli, core = "crates/bench-cli/src/", "crates/bench-core/src/"
     entries = []
     for crate, source, test, name in [
@@ -315,36 +347,51 @@ def check_related(root):
 
     plans = [5, 6, 7, 8, 9, 10, 11]
     sample = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10]  # Three of the five entries that plan.rs tests.
-    for path, want in [
-        (cli + "broker/tests.rs", [0, 1, 2, 3]),
-        (cli + "broker/tests/concurrent.rs", [0, 1, 2]),
-        (cli + "broker/tests/adapters.rs", [0, 1]),  # Tests in the same module.
-        (cli + "broker/tests/wire/tests.rs", [0, 1]),
-        (cli + "trial/tests.rs", [2]),
-        (cli + "trial/tests/limits.rs", [2]),
-        (cli + "admission/tests.rs", [2]),
-        (cli + "admission/worker.rs", [2]),
-        (cli + "suite/tests.rs", [2]),
-        (cli + "trial/lab.py", [2]),
-        (cli + "trial/pilot/data/worker.py", [2]),  # The closest folder above.
-        (core + "suite/activity/rules.json", [4]),
-        (core + "suite/activity/examples.json", [3, 4]),  # The report includes it.
-        (core + "suite/activity/examples.bin", [3, 4]),
-        (core + "suite/schema.json", plans),
-        (core + "suite/fixture.rs", list(range(12))),  # Its folder and the sample.
-        ("crates/bench-core/tests/data/rules.json", [7]),
-        ("crates/bench-core/examples/lock_suite.rs", [6]),
+    files = runner["test_files"](root, entries)
+    for path, connected, want in [
+        (cli + "broker/tests.rs", [0, 1, 2, 3], sample),
+        (cli + "broker/tests/concurrent.rs", [0, 1, 2], sample),
+        (cli + "broker/tests/adapters.rs", [0, 1], sample),  # Tests in the same module.
+        (cli + "broker/tests/wire/tests.rs", [0, 1], sample),
+        (cli + "trial/tests.rs", [2], [2]),  # Its only test. No other file uses its helpers.
+        (cli + "trial/tests/limits.rs", [2], sample),
+        (cli + "admission/tests.rs", [2], sample),
+        (cli + "admission/worker.rs", [2], sample),
+        (cli + "suite/tests.rs", [2], sample),
+        (cli + "trial/lab.py", [2], []),
+        (cli + "trial/pilot/data/worker.py", [2], []),  # The closest folder above.
+        (core + "suite/activity/rules.json", [4], []),
+        (core + "suite/activity/examples.json", [3, 4], []),  # The report includes it.
+        (core + "suite/activity/examples.bin", [3, 4], []),
+        (core + "suite/schema.json", plans, []),
+        (core + "suite/fixture.rs", plans, sample),
+        (core + "suite/tests.rs", plans, sample),
+        ("crates/bench-core/tests/data/rules.json", [7], []),
+        ("crates/bench-core/examples/lock_suite.rs", [6], sample),
         # Nothing in the list is known to depend on these.
-        ("crates/bench-core/examples/other.rs", sample),
-        ("crates/bench-cli/tests/http/api/app.py", sample),
-        ("crates/bench-environment/src/lib.rs", sample),
-        ("crates/bench-environment/src/tests.rs", sample),
-        ("crates/bench-cli/Cargo.toml", sample),
-        ("scripts/lab/storage.py", []),
+        ("crates/bench-core/examples/other.rs", [], sample),
+        ("crates/bench-cli/tests/http/api/app.py", [], sample),
+        ("crates/bench-environment/src/lib.rs", [], sample),
+        ("crates/bench-environment/src/tests.rs", [], sample),
+        ("crates/bench-cli/Cargo.toml", [], sample),
+        ("scripts/lab/storage.py", [], []),
     ]:
+        why, _ = runner["connections"](root, {path}, entries, files)
+        found = [i for i, reason in enumerate(why) if reason]
+        assert found == connected, (path, found, connected, why)
         with patch.object(subprocess, "check_output", side_effect=[b"", path.encode() + b"\0"]):
             got, why = runner["selection"]("pull_request", False, root, entries)
         assert got == want, (path, got, want, why)
+        # Name what did not run, and do not count an entry twice.
+        for name, report in [
+            ("broker/tests.rs", "1 test, 9 sample; 2 left to the full list on main, "
+                                "including 0 for a changed test helper and 0 nearby"),
+            ("suite/activity/examples.json", "0 test, 0 sample; 12 left to the full list on main, "
+                                             "including 0 for a changed test helper and 2 nearby"),
+            ("core/src/suite/tests.rs", "0 test, 10 sample; 2 left to the full list on main, "
+                                        "including 2 for a changed test helper and 0 nearby"),
+        ]:
+            assert not path.endswith(name) or report in why, (path, why)
 
 
 def check_sample():
@@ -466,7 +513,9 @@ def check_references(root):
 with tempfile.TemporaryDirectory() as directory:
     check_selection(Path(directory))
 with tempfile.TemporaryDirectory() as directory:
-    check_related(Path(directory))
+    source = "crates/bench-core/src/suite/"
+    with patch.dict(runner["TEST_USERS"], {source + "tests.rs": (source + "plan.rs",)}):
+        check_related(Path(directory))
 check_sample()
 with tempfile.TemporaryDirectory() as directory:
     source = "crates/bench-cli/src/"
@@ -489,15 +538,18 @@ for listed, ignored in [("tests_a: test\n", "tests_a: test\n"), ("tests_other: t
 
 workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
 assert workflow.get("concurrency") == {
-    "group": "ci-${{ github.event_name }}-${{ github.event.pull_request.number || "
-             "(github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}",
+    "group": "ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",
     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
-}, "only queue main pushes together and supersede earlier runs of the same PR"
+}, "supersede only earlier runs of the same PR"
+# YAML 1.1 reads the word on as true.
+assert workflow[True] == {
+    "schedule": [{"cron": "17 10,22 * * *"}], "pull_request": None, "workflow_dispatch": None, "workflow_call": None,
+}, "run the full list on main twice a day and by hand, not after every merge"
 jobs = workflow["jobs"]
 assert jobs["setup"] == {
-    "if": "github.event_name != 'push' || github.ref != 'refs/heads/main'",
+    "if": "github.event_name != 'schedule'",
     "uses": "./.github/workflows/setup.yml",
-}, "include setup unless it runs separately on main"
+}, "include setup unless every merge has run it"
 setup = yaml.load((ROOT / ".github/workflows/setup.yml").read_text(), Loader=yaml.BaseLoader)
 assert setup["on"] == {"push": {"branches": ["main"]}, "workflow_call": ""}, "run setup on every merge"
 assert "concurrency" not in setup and "concurrency" not in setup["jobs"]["setup"], "never coalesce setup"
@@ -520,7 +572,7 @@ assert jobs["shards"]["if"] == "needs.selection.outputs.shards != '[]'", "skip o
 assert jobs["shards"]["strategy"]["matrix"]["shard"] == (
     "${{ fromJSON(needs.selection.outputs.shards) }}"
 ), "start only the selected jobs"
-assert jobs["shards"]["timeout-minutes"] == 40, "keep the time limit per share"
+assert jobs["shards"]["timeout-minutes"] == 60, "keep the time limit per share"
 check = jobs["shards"]["steps"][-1]
 assert check["id"] == "check" and check["run"] == (
     ".venv/bin/python -I scripts/check-mutations.py --shard ${{ matrix.shard }}"
@@ -535,7 +587,7 @@ assert step["env"]["MUTATION_SELECTION"] == "${{ needs.selection.result }}", "re
 assert "if" not in step, "the final command must run"
 assert not step.get("continue-on-error") and not gate.get("continue-on-error"), "failures must fail CI"
 covers = gate["steps"][-2]
-assert covers["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'", "only main has earlier full runs"
+assert covers["if"] == "github.ref == 'refs/heads/main'", "only main has earlier full runs"
 assert covers["continue-on-error"] is True, "an unavailable list of merges says nothing about the mistakes"
 assert covers["env"] == {"GH_TOKEN": "${{ github.token }}"}, "read earlier runs"
 assert cases[-len(runner["GRADING"]):] == runner["GRADING"], "include grading in the full list"
@@ -620,8 +672,10 @@ exec python3 "$@"
     program.parent.mkdir()
     program.write_text(r"""#!/bin/sh
 case "$1 $2" in
-    "api repos/some/project/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1")
-        printf '%s\n' '{"workflow_runs": [{"head_sha": "0123456789"}]}' ;;
+    "api repos/some/project/actions/workflows/ci.yml/runs?branch=main&event=$NEWER&status=success&per_page=1")
+        printf '%s\n' '{"workflow_runs": [{"head_sha": "0123456789", "created_at": "2026-12-30T22:17:00Z"}]}' ;;
+    "api repos/some/project/actions/workflows/ci.yml/runs?branch=main&event=$OLDER&status=success&per_page=1")
+        printf '%s\n' "{\"workflow_runs\": [$RUN]}" ;;
     "api repos/some/project/compare/0123456789...abcdef")
         printf '%s\n' '{"commits": [{"commit": {"message": "Use 100% (#1)\n\nDetails"}}, {"commit": {"message": "Next (#2)"}}]}' ;;
     *) exit 1 ;;
@@ -630,8 +684,13 @@ esac
     program.chmod(0o700)
     env = {"GITHUB_REPOSITORY": "some/project", "GITHUB_SHA": "abcdef",
            "PATH": f"{program.parent}{os.pathsep}{os.environ['PATH']}"}
-    result = subprocess.run(covers["run"].split(), cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
-    assert result.stdout == ("::notice title=Merges since the last full run that passed (0123456)::"
-                             "Use 100%25 (#1)%0ANext (#2)\n"), result
+    # The last full run can be a scheduled or a manual one. There may be none of the other kind.
+    earlier = '{"head_sha": "9876543210", "created_at": "2026-12-30T10:17:00Z"}'
+    for newer, older, run in [("schedule", "workflow_dispatch", earlier), ("workflow_dispatch", "schedule", earlier),
+                              ("schedule", "workflow_dispatch", "")]:
+        result = subprocess.run(covers["run"].split(), cwd=ROOT, env={**env, "NEWER": newer, "OLDER": older, "RUN": run},
+                                capture_output=True, text=True, timeout=10)
+        assert result.stdout == ("::notice title=Merges since the last full run that passed (0123456)::"
+                                 "Use 100%25 (#1)%0ANext (#2)\n"), result
 
 print(f"All {len(cases)} mutations covered exactly once in shares of {list(map(len, parts))}.")

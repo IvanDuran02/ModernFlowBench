@@ -12,11 +12,17 @@ pub(crate) fn preset() -> Preset {
 
 /// A plan for the synthetic project with this agent.
 pub(crate) fn plan(agent: &Preset) -> Locked {
+    planned(agent, |_| ())
+}
+
+fn planned(agent: &Preset, change: impl FnOnce(&mut Subscription)) -> Locked {
     let pin = |text: &str| Sha::try_from(digest(&json!(text))).unwrap();
     let mut request = request();
     request.config.config_version = "subscription-1".into();
     request.config.max_spend_usd_micros = None;
-    request.config.subscription = Some(agent.subscription(&pin("build"), &pin("settings")));
+    let mut route = agent.subscription(&pin("build"), &pin("settings"));
+    change(&mut route);
+    request.config.subscription = Some(route);
     request.expected = agent.identity();
     let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
     let digest = draft.digest().to_owned();
@@ -206,4 +212,18 @@ fn a_plan_belongs_to_the_file_it_was_made_with() {
         inference: Some(Quota::calls(40)),
     };
     assert_eq!(agent.limits(), limits);
+}
+
+/// Without the exact name a plan cannot tell another model, but it still works.
+#[test]
+fn a_plan_of_an_earlier_version_still_has_its_agent() {
+    let agent = preset();
+    let asked = |plan: &Locked| plan.subscription().unwrap().model.clone();
+    assert_eq!(asked(&plan(&agent)), Some(agent.model.clone()));
+    let old = planned(&agent, |route| route.model = None);
+    assert!(agent.belongs(&old) && asked(&old).is_none());
+    // The short names are the same, the exact ones are not.
+    let respelled = agent.model.to_uppercase();
+    let other = planned(&agent, |route| route.model = Some(respelled));
+    assert!(!agent.belongs(&other));
 }

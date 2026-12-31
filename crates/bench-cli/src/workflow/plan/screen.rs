@@ -3,9 +3,9 @@
 use super::{Inputs, Selection};
 use crate::workflow::{
     prepare::shown,
-    suite::check::{LISTED, time},
+    suite::check::{LISTED, exact, time},
 };
-use modernflowbench_core::suite::{Draft, Profile};
+use modernflowbench_core::suite::{Draft, MAX_BROKEN_REPLIES, Profile};
 use serde_json::Value;
 
 const INDENT: &str = "           ";
@@ -183,6 +183,10 @@ pub(super) fn screen(selection: &Selection, inputs: &Inputs, draft: &Draft) -> S
         "At most    {calls} calls to the model in {}, plus the checks of each result",
         time(attempts * selection.timeout_seconds)
     ));
+    lines.push(format!(
+        "{INDENT}and up to {} more if replies break off",
+        attempts * MAX_BROKEN_REPLIES
+    ));
     if arms.len() > 2 {
         let share = arms.len() as u64;
         lines.push(format!(
@@ -201,14 +205,6 @@ pub(super) fn screen(selection: &Selection, inputs: &Inputs, draft: &Draft) -> S
             .into(),
     );
     lines.join("\n")
-}
-
-/// A limit that somebody agrees to is never rounded.
-fn exact(seconds: u64) -> String {
-    match seconds % 60 {
-        0 => time(seconds),
-        _ => format!("{seconds} s"),
-    }
 }
 
 fn times(count: u64) -> String {

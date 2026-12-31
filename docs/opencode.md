@@ -2,7 +2,7 @@
 
 [Settings](../crates/bench-cli/src/trial/harness/opencode.rs) · [Relay](../crates/bench-cli/src/trial/harness/relay.py) · [Lab](../crates/bench-cli/src/trial/harness/opencode/lab.rs) · [Protocol](trials.md#private-executable-protocol-v3)
 
-The controller can run the installed OpenCode 2.6.7 as the worker of a trial. So far only scripted replies have answered it. There is no command for this, no live model and no account.
+The controller can run the installed OpenCode 2.6.7 as the worker of a trial. [`bench run`](commands.md#run-the-comparison) starts it. The labs answer it with scripted replies. In the [first real run](remote.md#the-first-real-run) it also worked with a real model.
 
 Use `Installed::opencode` on the program before `Runner::create_installed` or `Runner::open_installed`. It accepts exactly one build for Linux x86-64 (SHA-256 `cff1806e924875ca92d97f15c9c50d3a61c85a8d7d5a6a5f1d5ab3e82ccab9f1`, the one in Arch package 2.6.7-1). Another build can print other events or send other requests, so it needs its own check first ([#96](https://github.com/IvanDuran02/ModernFlowBench/issues/96)).
 
@@ -68,4 +68,4 @@ The ordinary tests use a stand-in that prints the events of OpenCode. The lab ne
 cargo test --locked --release -p modernflowbench --lib -- --ignored --test-threads=4 harness::opencode::lab
 ```
 
-Set `BENCH_TEST_OPENCODE` if the program is not `/usr/bin/opencode`. The lab edits with both kinds of tools, runs a failing command and answers. It also covers a program from a home folder, unknown tools, processes left behind, idle connections, also after the end, a deadline, a cancellation, three signals during an open call, replies that OpenCode cannot use or that stop for a call without having one, and an end while the call for a title is open, late or only half sent. Models with a dot, a slash, a colon and capitals in their name are asked for by exactly this name, with and without an effort. One trial on a subscription plan checks that the stored run has the model, tokens and calls of the script and nothing else ([reported usage](trials.md#reported-usage)).
+Set `BENCH_TEST_OPENCODE` if the program is not `/usr/bin/opencode`. The lab edits with both kinds of tools, runs a failing command and answers. It also covers a program from a home folder, unknown tools, processes left behind, idle connections, also after the end, a deadline, a cancellation, three signals during an open call, replies that OpenCode cannot use, that [broke off](trials.md#a-reply-that-breaks-off) or that stop for a call without having one, and an end while the call for a title is open, late or only half sent. Models with a dot, a slash, a colon and capitals in their name are asked for by exactly this name, with and without an effort. One trial on a subscription plan checks that the stored run has the model, tokens and calls of the script and nothing else ([reported usage](trials.md#reported-usage)).

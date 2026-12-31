@@ -222,6 +222,7 @@ impl Preset {
             repository: Repository::None,
             calls_per_attempt: self.calls_per_attempt,
             max_retries: self.max_retries,
+            model: Some(self.model.clone()),
         }
     }
 
@@ -230,7 +231,10 @@ impl Preset {
     #[must_use]
     pub fn belongs(&self, plan: &Locked) -> bool {
         plan.subscription().is_some_and(|route| {
-            *route == self.subscription(&route.harness_build_digest, &route.settings_digest)
+            let mut own = self.subscription(&route.harness_build_digest, &route.settings_digest);
+            // Plans of earlier versions do not have the exact name.
+            own.model = own.model.filter(|_| route.model.is_some());
+            *route == own
         }) && *plan.expected() == self.identity()
     }
 }

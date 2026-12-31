@@ -33,6 +33,9 @@ pub enum Error {
     Exhausted,
     Duplicate,
     Uncertain,
+    /// The reply broke off for good. The call may have used allowance. With a
+    /// time, the provider wants no other request before.
+    Broken(Option<i64>),
     /// The provider could not be reached, and no part of the request has left.
     Unreachable,
     Quarantined,
@@ -220,6 +223,9 @@ impl Request {
 struct Handoffs {
     calls: u64,
     in_flight: Vec<Id>,
+    /// Leases still in use with their calls whose replies broke off. A restart
+    /// forgets this, so it sends nothing again.
+    broken: Vec<(Id, Id)>,
     #[cfg(test)]
     consumed: std::sync::Arc<Mutex<u128>>,
     #[cfg(test)]
@@ -462,7 +468,10 @@ impl Broker {
 
     /// Fails if this broker has never issued the lease.
     pub fn revoke(&self, lease: &Lease) -> Result<()> {
-        self.state()?.store.revoke(Some(lease.id))
+        let mut s = self.state()?;
+        s.store.revoke(Some(lease.id))?;
+        s.provider.broken.retain(|(id, _)| *id != lease.id);
+        Ok(())
     }
     /// One request to the synthetic provider, whose decision is already known.
     pub fn infer(&self, lease: &Lease, request: Request, response: Simulated) -> Result<Charge> {
@@ -496,7 +505,9 @@ impl Broker {
         let op = request.operation();
         let now = s.now();
         lease.in_time(now)?;
-        s.store.dispatch(lease, request, now)?;
+        let broken = s.provider.broken.iter().filter(|(id, _)| *id == lease.id);
+        let broken = broken.count() as i64;
+        s.store.dispatch(lease, request, now, broken)?;
         #[cfg(test)]
         if let Some(now) = s.after_commit.take() {
             s.time = Some(now);
@@ -523,6 +534,7 @@ impl Broker {
         let left = || monitor.left();
         let call = Call {
             operation: op,
+            attempt: request.scope.attempt,
             // Only the number of calls is bounded on the declared route.
             cap: [request.request_cap, i64::MAX][usize::from(declared)],
             left: &left,
@@ -588,7 +600,17 @@ impl Broker {
                 s.store.record(unsent)?;
                 Err(Error::Unreachable)
             }
-            Outcome::Uncertain {
+            Outcome::Broken { retry_at_boot_ms } if declared => {
+                if let Some(until) = retry_at_boot_ms {
+                    s.store.pause(lease.terms, until)?;
+                }
+                s.provider.broken.push((lease.id, op));
+                Err(Error::Broken(retry_at_boot_ms))
+            }
+            Outcome::Broken {
+                retry_at_boot_ms: Some(until),
+            }
+            | Outcome::Uncertain {
                 retry_at_boot_ms: Some(until),
             } => {
                 let until = s.store.pause(lease.terms, until)?;
@@ -601,14 +623,19 @@ impl Broker {
             Outcome::Accepted { .. }
             | Outcome::Refused(_)
             | Outcome::Late { .. }
+            | Outcome::Broken { .. }
             | Outcome::Uncertain { .. } => Err(Error::Uncertain),
         }
     }
     /// While a call is running only its own reply may settle it. Otherwise
-    /// early evidence could free the cap before the provider finishes.
+    /// early evidence could free the cap before the provider finishes. A call
+    /// whose reply broke off has to wait until its lease has been revoked.
     pub fn reconcile(&self, receipt: Receipt) -> Result<()> {
         let mut s = self.state()?;
-        if s.provider.in_flight.contains(&receipt.operation) {
+        let mut broken = s.provider.broken.iter().map(|(_, op)| op);
+        if s.provider.in_flight.contains(&receipt.operation)
+            || broken.any(|op| *op == receipt.operation)
+        {
             return Err(Error::Busy);
         }
         s.store.record(receipt)

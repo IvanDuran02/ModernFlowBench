@@ -1,0 +1,866 @@
+//! From a locked plan to a grade for every place. One approval covers the
+//! provider, the calls and everything that can leave this computer. After it
+//! the runner and the grade journal take turns: each finished attempt is
+//! graded before the next launch.
+pub mod answer;
+#[cfg(test)]
+mod lab;
+mod screen;
+#[cfg(test)]
+mod tests;
+
+use super::{
+    prepare::room,
+    suite::{
+        self,
+        check::{self, Grading, Judge},
+    },
+};
+use crate::{
+    broker::{self, Broker, Id, Route, Subscription, boot_ms},
+    permission::{self, Ask, Operation, Refused, Subject, line},
+    prepare::{self, Installation, rust},
+    preset::{Account, Preset},
+    stages,
+    supervisor::{Error as Short, Limits, Pool},
+    trial::{
+        self, Runner, Visible,
+        grading::{Barred, Grades, Progress},
+        harness::Installed,
+    },
+    verifier::project::claim,
+};
+use modernflowbench_core::{
+    inventory::digest,
+    suite::{Controls, End, Locked, Namespace, Refusal, Stamp, verification::Verification},
+};
+use rustix::fs::{CWD, OFlags, RenameFlags, renameat_with};
+use serde_json::json;
+use std::{
+    collections::BTreeSet,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    thread::sleep,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const RUNS: &str = "runs";
+const LEDGER: &str = "broker";
+const SEEN: &str = "provider.log";
+/// Waiting this long since the last recheck makes the controls old.
+const OLD_MS: i64 = 60 * 60 * 1000;
+/// Launches in a row that did not get to the task.
+const TRIES: usize = 3;
+
+/// Whoever answers the requests of an agent, and what a run needs around that.
+/// The coordinator alone talks to it.
+///
+/// Its errors are finished sentences for a person.
+pub trait Provider: broker::Provider {
+    /// What the approval has to say about this connection in particular, or
+    /// `None` if it does not lead there.
+    fn notes(&self, to: &Account) -> Option<Vec<String>>;
+    /// Sign in to the ledger, once after the approval. It can ask the person
+    /// for a key, which it keeps to itself. Ctrl+C only sets the flag of
+    /// [`Hands`] by then, so a question has to look at it.
+    fn connect(&mut self, broker: &Broker, route: Route, to: &Account) -> Result<(), String>;
+    /// Why this connection sends nothing more, if it has found a reason. A new
+    /// command has a new connection, which does not know it.
+    fn stopped(&self) -> Option<String>;
+    /// Whether another attempt can start. Asked before every launch, so that
+    /// no attempt is lost to a limit that is already known, or to a missing
+    /// connection. Without this, each place would be used up as interrupted.
+    fn ready(&mut self, broker: &Broker) -> Result<(), String>;
+    /// What the server sent since the last question, in short words of this
+    /// program. Asked after every attempt, for whoever has to find out later
+    /// why one ended.
+    fn seen(&mut self) -> Vec<String>;
+}
+
+/// Why nothing was started. It is known before a run exists, or before
+/// anything of an open one goes on.
+#[derive(Debug)]
+pub enum Stop {
+    Suite(suite::Stop),
+    /// There is no plan with this ID, or no run of it.
+    Unknown,
+    /// The program of the agent, and what it needs.
+    Program(&'static str),
+    /// The agent is no longer the one of the plan.
+    Agent,
+    /// Another version of this program made the plan.
+    Version,
+    /// No connection leads to the provider of the plan.
+    Unreachable,
+    /// Nobody can tell which names of this computer an agent sees.
+    Names,
+    /// The ledger of the provider calls is missing or damaged.
+    Ledger,
+    Busy,
+    Unattended,
+    Declined,
+    Changed,
+}
+
+/// Why a run is still open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Halt {
+    /// It was open before this command.
+    Open,
+    Busy,
+    Cancelled,
+    /// The provider does not go on for now.
+    Provider(String),
+    /// Answers came from another model than the one of the plan.
+    Model {
+        asked: String,
+        named: BTreeSet<String>,
+        /// The same as [`Halt::Paid`].
+        paid: bool,
+    },
+    /// A call was paid by something other than the subscription.
+    Paid,
+    /// The last attempt ended because an answer did not arrive.
+    Lost,
+    /// The connection sends nothing more. Only this command knows why.
+    Stuck(String),
+    /// Somebody took the approval back.
+    Withdrawn,
+    /// The sign-in does not last until the end of another attempt.
+    Ended,
+    /// The sign-in belongs to something else than this plan.
+    Account,
+    /// An agent would see other names of this computer than the approved ones.
+    Names,
+    Agent,
+    Tool(Option<String>),
+    /// The verifier no longer agrees with the examples of the suite.
+    Controls,
+    /// No agent got its task in several launches.
+    NotStarted(Option<String>),
+    Sandbox(&'static str),
+    Space,
+    Unmeasured,
+    Storage,
+}
+
+/// What a person sees while it goes on. No verdict is among it, because
+/// someone could stop because of one.
+pub enum Event {
+    Controls,
+    /// Seconds that the recheck took.
+    Checked(u64),
+    Launch {
+        place: usize,
+        of: usize,
+        again: bool,
+    },
+    Graded(usize),
+    /// Too little of this is free.
+    Room(Pool),
+    /// The provider asks to wait until this time of the boot clock.
+    Pause(i64),
+    /// A call was paid by something other than the subscription.
+    Paid,
+}
+
+pub struct Shown {
+    pub run_id: String,
+    pub places: usize,
+    pub progress: Progress,
+    /// The code of the evaluation, once the run is closed.
+    pub code: Option<u8>,
+    pub halt: Option<Halt>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    First,
+    Again,
+}
+
+/// The person, the provider and the way to stop.
+pub struct Hands<'a> {
+    /// `None` without somebody who can answer.
+    pub ask: Option<Ask<'a>>,
+    pub provider: &'a mut dyn Provider,
+    pub cancel: &'a AtomicBool,
+    pub tell: &'a mut dyn FnMut(Event),
+}
+
+impl From<suite::Stop> for Stop {
+    fn from(stop: suite::Stop) -> Self {
+        match stop {
+            suite::Stop::Busy => Self::Busy,
+            other => Self::Suite(other),
+        }
+    }
+}
+
+impl From<stages::Error> for Stop {
+    fn from(error: stages::Error) -> Self {
+        match error {
+            stages::Error::Unknown => Self::Unknown,
+            stages::Error::Busy => Self::Busy,
+            other => Self::Suite(other.into()),
+        }
+    }
+}
+
+impl From<Refused<Stop>> for Stop {
+    fn from(refused: Refused<Stop>) -> Self {
+        match refused {
+            Refused::Unattended => Self::Unattended,
+            Refused::Declined => Self::Declined,
+            Refused::Changed => Self::Changed,
+            Refused::Storage(error) => error.into(),
+            Refused::Subject(stop) => stop,
+        }
+    }
+}
+
+impl From<trial::Error> for Halt {
+    fn from(error: trial::Error) -> Self {
+        use trial::Error as E;
+        match error {
+            E::Provider { message, .. } => Self::Provider(message),
+            E::Busy => Self::Busy,
+            E::Cancelled => Self::Cancelled,
+            E::Space => Self::Space,
+            E::Sandbox(needs) => Self::Sandbox(needs),
+            E::Tools(prepare::Error::Tool(name)) => Self::Tool(Some(name)),
+            E::Tools(_) => Self::Tool(None),
+            E::Version | E::Refused(Refusal::Config("installed settings")) => Self::Agent,
+            E::Refused(Refusal::Driver) => Self::Tool(None),
+            E::Refused(Refusal::Disagreement(_) | Refusal::Unverified(..)) => Self::Controls,
+            _ => Self::Storage,
+        }
+    }
+}
+
+/// This computer. Tests replace the parts that need a sandbox.
+trait Machine {
+    fn install(&self, agent: &Preset) -> trial::Result<Installed> {
+        agent.install()
+    }
+    fn visible(&self) -> trial::Result<Visible> {
+        trial::visible()
+    }
+    fn tools(&self, toolchain: &Path) -> prepare::Result<Installation> {
+        rust::library(toolchain, "any").map(|(_, tools)| tools)
+    }
+    fn create(&self, dir: &Path, job: &Job, stamp: Stamp) -> trial::Result<()> {
+        let (agent, tools) = self.worker(job)?;
+        let limits = job.agent.limits();
+        Runner::create_installed(dir, &job.plan, stamp, agent, tools, limits).map(drop)
+    }
+    fn open<'p>(&self, dir: &Path, job: &'p Job) -> trial::Result<Runner<'p>> {
+        let (agent, tools) = self.worker(job)?;
+        Runner::open_installed(dir, &job.plan, agent, tools)
+    }
+    fn worker(&self, job: &Job) -> trial::Result<(Installed, Installation)> {
+        let tools = self.tools(&job.grading.toolchain);
+        Ok((
+            self.install(&job.agent)?,
+            tools.map_err(trial::Error::Tools)?,
+        ))
+    }
+    fn judge(
+        &self,
+        state: &Path,
+        grading: &Grading,
+        work: &mut dyn FnMut(&mut dyn Judge) -> Option<Halt>,
+    ) -> Result<Option<Halt>, suite::Stop> {
+        check::grade(state, grading, work)
+    }
+    fn free(&self, state: &Path) -> Result<Limits, suite::Stop> {
+        check::free(state)
+    }
+    /// Milliseconds since the start of this computer.
+    fn now(&self) -> i64 {
+        boot_ms()
+    }
+    fn wait(&self) {
+        sleep(Duration::from_millis(500));
+    }
+}
+
+struct Host;
+impl Machine for Host {}
+
+/// Everything that a run needs, read from what `plan` has saved.
+struct Job {
+    plan: Locked,
+    agent: Preset,
+    /// Where the project of the suite came from.
+    project: PathBuf,
+    grading: Grading,
+    visible: Visible,
+}
+
+impl Job {
+    fn read(machine: &dyn Machine, state: &Path, id: &Namespace) -> Result<Self, Stop> {
+        let (plan, launch) = stages::launch(state, &format!("plan_{}", &**id))?;
+        let environment = stages::environment(state, &launch.environment_id)?;
+        let project = stages::inventory(state, &environment.inventory_id)?.root;
+        let toolchain = environment.toolchain.ok_or(suite::Stop::Ungradable)?;
+        let (tree, pin) = plan.verifier_inputs().ok_or(suite::Stop::Ungradable)?;
+        let pin = Verification::read(pin, &digest(pin)).map_err(|_| Stop::Version)?;
+        let parts = plan.preparation().ok_or(suite::Stop::Ungradable)?;
+        let grading = Grading {
+            toolchain,
+            tree: tree.clone(),
+            record: parts.record.clone(),
+            pin,
+        };
+        let program = machine.install(&launch.agent);
+        let program = program.map_err(|error| match error {
+            trial::Error::Sandbox(needs) => Stop::Program(needs),
+            _ => Stop::Agent,
+        })?;
+        let same = plan.subscription().is_some_and(|route| {
+            route.harness_build_digest == *program.build_digest()
+                && route.settings_digest == *program.settings_digest()
+        });
+        if !same {
+            return Err(Stop::Agent);
+        }
+        let tools = machine.tools(&grading.toolchain);
+        let tools = tools.map_err(suite::Stop::from)?;
+        tools
+            .verify(&grading.record.tools)
+            .map_err(suite::Stop::from)?;
+        let job = Self {
+            agent: launch.agent,
+            project,
+            grading,
+            visible: machine.visible().map_err(|_| Stop::Names)?,
+            plan,
+        };
+        // Later both of these wait instead.
+        let free = room(machine.free(state)?);
+        for claim in [job.trial()?, job.grade()] {
+            free.admit(claim).map_err(|_| suite::Stop::Room)?;
+        }
+        Ok(job)
+    }
+
+    fn trial(&self) -> Result<Limits, Stop> {
+        trial::demand(&self.agent.limits()).map_err(|_| suite::Stop::Room.into())
+    }
+
+    fn grade(&self) -> Limits {
+        claim(&self.grading.pin, &self.grading.tree)
+    }
+
+    /// The text covers every name of this computer that the sandbox cannot
+    /// hide. The plan covers the program, its settings, the files and the
+    /// limits.
+    fn subject(self, id: &Namespace, notes: &[String]) -> Subject<Self> {
+        let screen = screen::screen(id, &self, notes);
+        let digest = digest(&json!(["run-1", self.plan.draft().digest(), screen]));
+        Subject {
+            digest: digest.try_into().expect("sha256"),
+            screen,
+            value: self,
+        }
+    }
+}
+
+/// Two commands of this user can need the same journal for a moment.
+fn turns<T>(mut open: impl FnMut() -> trial::Result<T>) -> trial::Result<T> {
+    for _ in 0..1500 {
+        match open() {
+            Err(trial::Error::Busy) => sleep(Duration::from_millis(20)),
+            other => return other,
+        }
+    }
+    open()
+}
+
+fn fresh() -> trial::Result<Namespace> {
+    Ok(stages::random()?.try_into().map_err(Refusal::from)?)
+}
+
+fn stamp(namespace: Namespace) -> Stamp {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    Stamp {
+        namespace,
+        created_ms: now.map_or(0, |now| now.as_millis() as u64),
+    }
+}
+
+/// Make a private folder and everything in it at once. An interrupted try
+/// leaves a folder that never held anything of value.
+fn whole<T>(
+    parent: &Path,
+    name: &str,
+    make: impl FnOnce(&Path) -> Result<T, Stop>,
+) -> Result<T, Stop> {
+    let storage = |_: io::Error| Stop::from(stages::Error::Storage);
+    match DirBuilder::new().mode(0o700).create(parent) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(storage(error)),
+        _ => (),
+    }
+    let new = parent.join(format!("new_{name}"));
+    match fs::remove_dir_all(&new) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(storage(error)),
+        _ => (),
+    }
+    let made = make(&new)?;
+    let place = parent.join(name);
+    renameat_with(CWD, &new, CWD, &place, RenameFlags::NOREPLACE)
+        .map_err(|error| storage(error.into()))?;
+    let folder = File::open(parent).and_then(|folder| folder.sync_all());
+    folder.map_err(storage)?;
+    Ok(made)
+}
+
+fn missing(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Only the one who runs this command answers for its calls.
+fn principal() -> Id {
+    Id::bind(("local-user-1", rustix::process::geteuid().as_raw()))
+}
+
+fn coordinator() -> Id {
+    Id::of(b"local-coordinator-1")
+}
+
+/// A lost ledger never starts again from nothing below an open run.
+fn ledger(state: &Path) -> Result<Broker, Stop> {
+    Broker::resume(&state.join(LEDGER), coordinator()).map_err(|error| match error {
+        broker::Error::Busy => Stop::Busy,
+        _ => Stop::Ledger,
+    })
+}
+
+/// The very first run makes the ledger, before the folder of the runs. Without
+/// a ledger, that folder says that one was lost, and with it which calls were
+/// made for the same account.
+fn unused(state: &Path) -> bool {
+    missing(&state.join(LEDGER)) && missing(&state.join(RUNS))
+}
+
+/// Why nothing more starts for this plan, whoever tries it.
+fn over(plan: &Locked, barred: &Barred) -> Option<Halt> {
+    if barred.models.is_empty() {
+        return barred.paid.then_some(Halt::Paid);
+    }
+    let asked = plan.subscription().and_then(|route| route.model.clone());
+    Some(Halt::Model {
+        asked: asked.unwrap_or_default(),
+        named: barred.models.clone(),
+        paid: barred.paid,
+    })
+}
+
+/// What is known about a run without going on with it, and why nothing more
+/// starts for an open one.
+fn status(run_id: String, dir: &Path, plan: &Locked) -> (Shown, Option<Halt>) {
+    let read = || {
+        let Some(grades) = Grades::open_existing(dir, plan)? else {
+            return Ok(Default::default());
+        };
+        let progress = grades.progress()?;
+        Ok(match grades.sealed()? {
+            true => {
+                let code = crate::report::finished(&grades)?;
+                (progress, Some(code), None)
+            }
+            false => (progress, None, over(plan, &grades.barred()?)),
+        })
+    };
+    let places = plan.schedule().len();
+    let mut over = None;
+    let (progress, code, halt) = match turns(read) {
+        Ok((progress, code, found)) => {
+            over = found;
+            // Until then `resume` still has something to do.
+            let done = progress.graded == progress.launched && progress.launched < places;
+            let halt = over.clone().filter(|_| done).unwrap_or(Halt::Open);
+            (progress, code, code.is_none().then_some(halt))
+        }
+        Err(trial::Error::Busy) => (Progress::default(), None, Some(Halt::Busy)),
+        Err(_) => (Progress::default(), None, Some(Halt::Storage)),
+    };
+    let shown = Shown {
+        run_id,
+        places,
+        progress,
+        code,
+        halt,
+    };
+    (shown, over)
+}
+
+/// Run a locked plan or go on with its open run. There is one run per plan, so
+/// a second `First` launches nothing and tells how far the first one is.
+pub fn run(state: &Path, plan: &Namespace, how: How, hands: Hands<'_>) -> Result<Shown, Stop> {
+    run_with(&Host, state, plan, how, hands)
+}
+
+fn run_with(
+    machine: &dyn Machine,
+    state: &Path,
+    id: &Namespace,
+    how: How,
+    hands: Hands<'_>,
+) -> Result<Shown, Stop> {
+    let Hands {
+        ask,
+        provider,
+        cancel,
+        tell,
+    } = hands;
+    let run_id = format!("run_{}", &**id);
+    let dir = state.join(RUNS).join(&run_id);
+    if how == How::Again && missing(&dir) {
+        return Err(Stop::Unknown);
+    }
+    let mut over = None;
+    if !missing(&dir) {
+        let (plan, _) = stages::launch(state, &format!("plan_{}", &**id))?;
+        let shown;
+        (shown, over) = status(run_id.clone(), &dir, &plan);
+        if how == How::First || shown.halt != Some(Halt::Open) {
+            return Ok(shown);
+        }
+    }
+    // The lock of the ledger keeps every other run away until this command
+    // ends. Nobody answers a question first and learns that afterwards.
+    let held = match unused(state) {
+        true => None,
+        false => Some(ledger(state)?),
+    };
+    let derive = || {
+        let job = Job::read(machine, state, id)?;
+        let notes = provider.notes(&job.agent.subscription);
+        Ok(job.subject(id, &notes.ok_or(Stop::Unreachable)?))
+    };
+    // Then nothing more is sent. What has ended still gets its grade, and
+    // nobody is asked for that.
+    let over = over.is_some();
+    let job = match over {
+        true => Job::read(machine, state, id)?,
+        false => permission::obtain(state, Operation::Run, ask, derive)?.value,
+    };
+    let broker = match held {
+        Some(broker) => broker,
+        None => {
+            // Another first run can have got its yes in the meantime.
+            let turn = stages::patient(|| stages::lock(state))?;
+            if unused(state) {
+                whole(state, LEDGER, |new| {
+                    let made = DirBuilder::new().mode(0o700).create(new);
+                    made.map_err(|_| Stop::Ledger)?;
+                    let made = Broker::create(new, coordinator());
+                    made.map(drop).map_err(|_| Stop::Ledger)
+                })?;
+            }
+            drop(turn);
+            ledger(state)?
+        }
+    };
+    if how == How::First {
+        whole(&state.join(RUNS), &run_id, |new| {
+            // Everything that reads the journal expects the name of its folder.
+            let made = machine.create(new, &job, stamp(id.clone()));
+            made.map_err(|error| match Halt::from(error) {
+                Halt::Agent => Stop::Agent,
+                Halt::Sandbox(needs) => Stop::Program(needs),
+                Halt::Tool(name) => suite::Stop::Tool(name).into(),
+                _ => stages::Error::Storage.into(),
+            })
+        })?;
+    }
+    let mut course = Course {
+        machine,
+        state,
+        dir: &dir,
+        job: &job,
+        broker: &broker,
+        provider,
+        cancel,
+        tell,
+        controls: None,
+        idle_ms: 0,
+        failed: 0,
+        barred: Barred::default(),
+        lost: false,
+    };
+    let mut halt = match over {
+        true => None,
+        false => course.sign_in().err(),
+    };
+    if halt.is_none() {
+        let judged = machine.judge(state, &job.grading, &mut |judge| course.go(judge).err());
+        halt = judged.unwrap_or_else(|stop| {
+            Some(match stop {
+                suite::Stop::Tool(name) => Halt::Tool(name),
+                suite::Stop::Busy => Halt::Busy,
+                suite::Stop::Room | suite::Stop::Unmeasured => Halt::Unmeasured,
+                _ => Halt::Storage,
+            })
+        });
+    }
+    let (mut shown, _) = status(run_id, &dir, &job.plan);
+    if shown.code.is_none() {
+        shown.halt = halt.or(shown.halt);
+    }
+    Ok(shown)
+}
+
+/// One command that goes on with a run.
+struct Course<'a> {
+    machine: &'a dyn Machine,
+    state: &'a Path,
+    dir: &'a Path,
+    job: &'a Job,
+    broker: &'a Broker,
+    provider: &'a mut dyn Provider,
+    cancel: &'a AtomicBool,
+    tell: &'a mut dyn FnMut(Event),
+    controls: Option<Controls>,
+    /// Waited since the last recheck.
+    idle_ms: i64,
+    failed: usize,
+    barred: Barred,
+    /// The last attempt ended because an answer did not arrive.
+    lost: bool,
+}
+
+impl Course<'_> {
+    fn calm(&self) -> Result<(), Halt> {
+        match self.cancel.load(Ordering::Relaxed) {
+            true => Err(Halt::Cancelled),
+            false => Ok(()),
+        }
+    }
+
+    fn sign_in(&mut self) -> Result<(), Halt> {
+        self.calm()?;
+        let runner = turns(|| self.machine.open(self.dir, self.job))?;
+        let terms = runner.subscription(principal())?;
+        drop(runner);
+        let to = &self.job.agent.subscription;
+        let signed = self.provider.connect(self.broker, terms.route, to);
+        signed.map_err(|text| self.refused(text))?;
+        self.approve(terms)
+    }
+
+    /// Ctrl+C also ends a question for a key and a look at the allowance.
+    fn refused(&self, text: String) -> Halt {
+        self.calm().err().unwrap_or(Halt::Provider(text))
+    }
+
+    /// The approval belongs to exactly these terms. The ledger refuses it after
+    /// somebody took it back.
+    fn approve(&self, terms: Subscription) -> Result<(), Halt> {
+        let approved = self.broker.approve_subscription(terms, true, true, true);
+        approved.map_err(|error| match error {
+            broker::Error::Revoked => Halt::Withdrawn,
+            broker::Error::Expired => Halt::Ended,
+            broker::Error::Denied | broker::Error::Unenforceable => Halt::Account,
+            _ => Halt::Storage,
+        })
+    }
+
+    /// Grade, launch, and so on, until every place has a grade.
+    fn go(&mut self, judge: &mut dyn Judge) -> Result<(), Halt> {
+        // The sign-in has settled an attempt that a crash left open.
+        self.barred = turns(|| Grades::open(self.dir, &self.job.plan)?.barred())?;
+        loop {
+            self.grade(judge)?;
+            if !self.launch()? {
+                break;
+            }
+        }
+        turns(|| Grades::open(self.dir, &self.job.plan))?.close(None)?;
+        Ok(())
+    }
+
+    /// Wait until this much is free. A place is only taken after that.
+    fn room(&mut self, claim: Limits) -> Result<(), Halt> {
+        let began = self.machine.now();
+        let mut told = false;
+        loop {
+            self.calm()?;
+            let free = self.machine.free(self.state);
+            match room(free.map_err(|_| Halt::Unmeasured)?).admit(claim) {
+                Ok(()) => break,
+                Err(Short::Insufficient(pool, _)) if !told => {
+                    (self.tell)(Event::Room(pool));
+                    told = true;
+                }
+                Err(Short::Insufficient(..)) => (),
+                Err(_) => return Err(Halt::Unmeasured),
+            }
+            self.machine.wait();
+        }
+        self.idle_ms += self.machine.now() - began;
+        Ok(())
+    }
+
+    /// Grade everything that is finished. The full recheck comes before the
+    /// first launch and after a long wait. In between, the tools are compared
+    /// right before each grade, because a grade is final.
+    fn grade(&mut self, judge: &mut dyn Judge) -> Result<(), Halt> {
+        loop {
+            self.room(self.job.grade())?;
+            if self.idle_ms >= OLD_MS {
+                self.controls = None;
+            }
+            let grades = turns(|| Grades::open(self.dir, &self.job.plan))?;
+            let receipt = grades.pending()?;
+            let mut checked = match self.controls.take() {
+                Some(controls) => {
+                    let checked = grades.again(controls, judge);
+                    checked.map_err(|error| self.tool(error))?
+                }
+                None => {
+                    (self.tell)(Event::Controls);
+                    let began = self.machine.now();
+                    judge.strictly(true);
+                    let stamp = stamp(fresh()?);
+                    let controls = grades.check(stamp, &mut *judge).map(|c| c.release());
+                    judge.strictly(false);
+                    let controls = controls.map_err(|error| self.tool(error))?;
+                    self.idle_ms = 0;
+                    (self.tell)(Event::Checked(
+                        ((self.machine.now() - began) as u64).div_ceil(1000),
+                    ));
+                    let checked = grades.again(controls, judge);
+                    checked.map_err(|error| self.tool(error))?
+                }
+            };
+            if let Some(receipt) = &receipt {
+                checked.grade(receipt)?;
+            }
+            self.controls = Some(checked.release());
+            if receipt.is_none() {
+                return Ok(());
+            }
+            (self.tell)(Event::Graded(grades.progress()?.graded));
+        }
+    }
+
+    /// Say which tool changed. The verifier itself only knows that one did.
+    fn tool(&self, error: trial::Error) -> Halt {
+        let halt = Halt::from(error);
+        if halt != Halt::Tool(None) {
+            return halt;
+        }
+        let tools = self.machine.tools(&self.job.grading.toolchain);
+        let now = tools.and_then(|tools| tools.verify(&self.job.grading.record.tools));
+        Halt::Tool(match now {
+            Err(prepare::Error::Tool(name)) => Some(name),
+            _ => None,
+        })
+    }
+
+    /// Keep what the server sent next to the journals. Nothing reads it.
+    fn note(&mut self, place: usize) -> Result<(), Halt> {
+        let lines = self.provider.seen();
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let lines = lines.iter().map(|text| line(text, 200));
+        let text: String = lines.map(|text| format!("{place} {text}\n")).collect();
+        let file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(self.dir.join(SEEN));
+        let kept = file.and_then(|mut file| file.write_all(text.as_bytes()));
+        kept.map_err(|_| Halt::Storage)
+    }
+
+    /// Why the last attempt was the last one of this command. It depends only
+    /// on how attempts end, never on a grade or an arm.
+    fn stop(&self) -> Option<Halt> {
+        over(&self.job.plan, &self.barred)
+            .or_else(|| self.provider.stopped().map(Halt::Stuck))
+            .or_else(|| self.lost.then_some(Halt::Lost))
+    }
+
+    /// Give the next task to an agent. `false` if every place was used.
+    fn launch(&mut self) -> Result<bool, Halt> {
+        if let Some(halt) = self.stop() {
+            // This holds for every arm. After the last place nothing is left
+            // to stop.
+            let runner = turns(|| self.machine.open(self.dir, self.job))?;
+            return match runner.turn()? {
+                Some(_) => Err(halt),
+                None => Ok(false),
+            };
+        }
+        let claim = self.job.trial().map_err(|_| Halt::Unmeasured)?;
+        self.room(claim)?;
+        if self.idle_ms >= OLD_MS {
+            // The controls first. A launch is too good for a verifier that
+            // may no longer work.
+            return Ok(true);
+        }
+        let mut runner = turns(|| self.machine.open(self.dir, self.job))?;
+        let Some(turn) = runner.turn()? else {
+            return Ok(false);
+        };
+        // This agent would send a name that nobody has agreed to.
+        if !matches!(self.machine.visible(), Ok(now) if now == self.job.visible) {
+            return Err(Halt::Names);
+        }
+        let ready = self.provider.ready(self.broker);
+        ready.map_err(|text| self.refused(text))?;
+        let place = turn.position();
+        (self.tell)(Event::Launch {
+            place,
+            of: self.job.plan.schedule().len(),
+            again: turn.repeats(),
+        });
+        let began = self.machine.now();
+        let (provider, tell) = (&mut *self.provider, &mut *self.tell);
+        let trial = runner.run_subscription(
+            turn,
+            self.broker,
+            principal(),
+            provider,
+            self.cancel,
+            |until| tell(Event::Pause(until)),
+        );
+        self.note(place)?;
+        let trial = match trial {
+            // The ledger knows which part of the approval is missing.
+            Err(trial::Error::Scope) => {
+                self.approve(runner.subscription(principal())?)?;
+                return Err(Halt::Ended);
+            }
+            trial => trial?,
+        };
+        self.barred.add(&trial, &self.job.plan);
+        self.lost = trial.cut_off();
+        if trial.paid_outside() {
+            // The last place says it nowhere else.
+            (self.tell)(Event::Paid);
+        }
+        let report = trial.report();
+        let worked = report.duration_ms.unwrap_or_default() as i64;
+        self.idle_ms += (self.machine.now() - began - worked).max(0);
+        match report.end {
+            End::NotStarted => {
+                self.failed += 1;
+                if self.failed == TRIES {
+                    return Err(Halt::NotStarted(report.detail.clone()));
+                }
+            }
+            _ => self.failed = 0,
+        }
+        Ok(true)
+    }
+}

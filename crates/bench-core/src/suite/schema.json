@@ -700,7 +700,8 @@
         "settings_digest": { "$ref": "#/$defs/sha" },
         "repository": { "const": "none" },
         "calls_per_attempt": { "type": "integer", "minimum": 1, "maximum": 10000 },
-        "max_retries": { "enum": [0, 1] }
+        "max_retries": { "enum": [0, 1] },
+        "model": { "type": "string", "pattern": "^[!-~]{1,128}$" }
       }
     },
     "subscriptionConfig": {
@@ -865,7 +866,7 @@
                    "reasoning_tokens", "quota_units"],
       "properties": {
         "operation": { "$ref": "#/$defs/sha" },
-        "outcome": { "enum": ["accepted", "refused", "unsent", "uncertain"] },
+        "outcome": { "enum": ["accepted", "refused", "unsent", "broken", "uncertain"] },
         "model": {
           "$ref": "#/$defs/measurement",
           "properties": { "value": { "type": ["string", "null"], "pattern": "^[!-~]{1,128}$" } }

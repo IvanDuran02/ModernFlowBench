@@ -81,6 +81,45 @@ def compare(mode, *args):
         assert not validator.is_valid({**partial, **change}), change
 
 
+def subscription(root):
+    # A run through a subscription with a second attempt at its third place.
+    example = root / "example"
+    subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "modernflowbench", "--lib", "--",
+                    "workflow::run::tests::report::a_report_counts_both_attempts_and_names_both_models", "--exact"],
+                   env={**os.environ, "MFB_SUBSCRIPTION_EXAMPLE": str(example)}, cwd=ROOT, check=True)
+    state = root / "subscription"
+    state.mkdir()
+    state = (example / "state").rename(state / "modernflowbench")
+    env = {"XDG_STATE_HOME": str(state.parent), "PATH": ""}
+    folder, = (state / "runs").iterdir()
+
+    def report(*args):
+        out = subprocess.run([bench, "--ci", "--format", "json", "report", "--run", folder.name, *args],
+                             env=env, cwd=other, capture_output=True, timeout=20)
+        data = json.loads(out.stdout)
+        assert validator.is_valid(data) and data["exit_code"] == out.returncode, data
+        return data
+
+    for name, args in [("closed", []), ("secondary", ["--treatment", "bare"])]:
+        data = report(*args)
+        assert (data["exit_code"], data["evaluation_exit_code"], data["files"]) == (0, 0, files), data
+        for file in files:
+            shown = state / data["refs"]["report_id"] / file
+            assert shown.read_bytes() == (example / name / file).read_bytes(), (name, file)
+    launch, = state.glob("stage_launch_*.json")
+    saved = launch.read_bytes()
+    before = set(state.glob("report_*"))
+    for content in [None, saved.replace(b"example/Model-1.5", b"example/Model-1.6")]:
+        launch.unlink()
+        if content:
+            launch.write_bytes(content)
+            launch.chmod(0o600)
+        data = report()
+        assert (data["exit_code"], data["reason"], data["files"]) == (4, "internal", []), data
+        launch.touch()
+    assert set(state.glob("report_*")) == before, "nothing is reported without the names of the plan"
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     other = root / "elsewhere"
@@ -110,7 +149,8 @@ with tempfile.TemporaryDirectory() as tmp:
         call(*select, "--treatment", name, code=2, reason="invalid_artifact")
     call("--run", "run_" + "c" * 32, code=2, reason="invalid_artifact")
     call("--run", "run_" + "b" * 32, code=4, reason="internal")
-    call("--run", "run_" + "e" * 32, code=2, reason="unsupported")
+    # A subscription plan without the record that names its agent.
+    call("--run", "run_" + "e" * 32, code=4, reason="internal")
     directory.rename(home / "moved")
     call(*select, code=2, reason="invalid_artifact")
     (home / "moved").rename(directory)
@@ -160,4 +200,5 @@ with tempfile.TemporaryDirectory() as tmp:
         db.execute("INSERT INTO lease VALUES(?,6,'test')", ["e" * 32])
     db.close()
     call(*select, code=3, reason="uncertain_dispatch")
+    subscription(root)
 print("The offline command reproduced the primary, secondary and open reports from private journals.")

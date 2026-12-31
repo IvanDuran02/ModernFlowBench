@@ -2,12 +2,16 @@
 //! Do not serialize raw records, project names, check IDs or worker output.
 mod compare;
 mod render;
+mod subscription;
 
-use crate::trial::{Result, grading::Grades};
+use crate::{
+    preset::Preset,
+    trial::{Result, grading::Grades},
+};
 use compare::Arm;
 use modernflowbench_core::{
     Outcome,
-    score::Observation,
+    score::{Observation, Reducer},
     suite::{
         CellRecord, End, Grade, Refusal, Sha, Trial,
         activity::{Activity, Reading, Summary},
@@ -16,6 +20,7 @@ use modernflowbench_core::{
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use subscription::{Agent, Provider, Tokens, Usage};
 
 #[derive(Serialize)]
 pub struct Report {
@@ -27,6 +32,8 @@ pub struct Report {
     regrade: Option<Sha>,
     secondary: bool,
     basis: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<Agent>,
     evaluation_exit_code: u8,
     #[serde(skip)]
     incomplete_reason: Option<&'static str>,
@@ -42,6 +49,8 @@ pub struct Report {
     // and JUnit always cover the entire dispatch schedule.
     #[serde(skip)]
     others: Vec<Place>,
+    #[serde(skip)]
+    other: Option<Usage>,
 }
 
 #[derive(Serialize)]
@@ -57,11 +66,15 @@ struct Place {
     drift: String,
     elapsed: Time,
     cost_usd_micros: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tokens: Option<Tokens>,
     attempts: Vec<Attempt>,
 }
 
 #[derive(Serialize)]
 struct Attempt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<Provider>,
     end: End,
     operations: usize,
     build: Option<bool>,
@@ -134,18 +147,21 @@ struct Time {
 }
 
 impl Time {
-    fn cell(cell: &CellRecord) -> Self {
-        let ms = cell.record()["usage"]["duration_ms"]["value"].as_u64();
+    fn new(ms: Option<u64>, paused_ms: Option<u64>, pause_reason: Option<&'static str>) -> Self {
         Self {
             ms,
-            reason: if ms.is_some() {
-                None
-            } else {
-                cell.pause_reason().or(Some("missing"))
+            reason: match ms {
+                Some(_) => None,
+                None => pause_reason.or(Some("missing")),
             },
-            paused_ms: cell.paused_ms(),
-            pause_reason: cell.pause_reason(),
+            paused_ms,
+            pause_reason,
         }
+    }
+
+    fn cell(cell: &CellRecord) -> Self {
+        let ms = cell.record()["usage"]["duration_ms"]["value"].as_u64();
+        Self::new(ms, cell.paused_ms(), cell.pause_reason())
     }
 }
 
@@ -196,6 +212,7 @@ fn details(trial: &Trial, grade: &Grade, activity: Option<Activity>) -> Result<A
         })
         .collect::<Result<_>>()?;
     Ok(Attempt {
+        provider: Provider::new(trial),
         end: trial.report().end,
         operations: trial.report().operations.len(),
         build: record["build"].as_bool(),
@@ -225,8 +242,23 @@ fn gate(cells: &[CellRecord], required: bool, sealed: bool) -> (u8, Option<&'sta
     (if incomplete.is_some() { 3 } else { 0 }, incomplete)
 }
 
-fn regression_required(policy: &Value) -> Result<bool> {
-    if policy["format"] != "plan-policy-1" {
+/// The code of the evaluation after a run was closed. Its verdicts count the
+/// same way with and without repeats.
+pub(crate) fn finished(store: &Grades<'_>) -> Result<u8> {
+    let view = store.snapshot(None)?;
+    let policy = &view.plan.draft().review()["policy"];
+    let required = regression_required(policy, view.plan.reducer())?;
+    Ok(gate(&view.cells, required, view.sealed).0)
+}
+
+/// Whether the plan forbids new regressions. Its policy has to be the one that
+/// belongs to its reducer.
+fn regression_required(policy: &Value, reducer: Reducer) -> Result<bool> {
+    let format = match reducer {
+        Reducer::Paired => "plan-policy-1",
+        Reducer::Subscription => "plan-policy-2",
+    };
+    if policy["format"] != format {
         return Err(crate::trial::Error::Version);
     }
     Ok(policy["config"]["fail_on_new_regression"]
@@ -235,13 +267,17 @@ fn regression_required(policy: &Value) -> Result<bool> {
 }
 
 #[test]
-fn a_new_policy_cannot_silently_use_the_single_attempt_reducer() {
-    let policy =
-        serde_json::json!({"format":"plan-policy-2","config":{"fail_on_new_regression":false}});
-    assert_eq!(
-        regression_required(&policy),
-        Err(crate::trial::Error::Version)
-    );
+fn a_policy_cannot_silently_use_another_reducer() {
+    let formats = ["plan-policy-1", "plan-policy-2", "plan-policy-3"];
+    for (reducer, own) in [(Reducer::Paired, 0), (Reducer::Subscription, 1)] {
+        for (n, format) in formats.iter().enumerate() {
+            let policy =
+                serde_json::json!({"format":format,"config":{"fail_on_new_regression":true}});
+            let found = regression_required(&policy, reducer);
+            let expected = (n == own).then_some(true);
+            assert_eq!(found, expected.ok_or(crate::trial::Error::Version));
+        }
+    }
 }
 
 impl Report {
@@ -262,8 +298,31 @@ impl Report {
         regrade: Option<&Sha>,
         treatment: Option<&str>,
     ) -> Result<Self> {
+        Self::derive(store, None, regrade, treatment)
+    }
+
+    /// The same for a run through a subscription. [`crate::stages::launch`]
+    /// gives the agent that belongs to its plan.
+    pub fn read_subscription(
+        store: &Grades<'_>,
+        agent: &Preset,
+        regrade: Option<&Sha>,
+        treatment: Option<&str>,
+    ) -> Result<Self> {
+        Self::derive(store, Some(agent), regrade, treatment)
+    }
+
+    fn derive(
+        store: &Grades<'_>,
+        agent: Option<&Preset>,
+        regrade: Option<&Sha>,
+        treatment: Option<&str>,
+    ) -> Result<Self> {
         let view = store.snapshot(regrade)?;
         let plan = view.plan;
+        if agent.is_some() != plan.subscription().is_some() {
+            return Err(crate::trial::Error::Version);
+        }
         let review = plan.draft().review();
         let baseline = text(&review["primary"]["baseline"])?;
         let primary = text(&review["primary"]["treatment"])?;
@@ -271,8 +330,7 @@ impl Report {
         if treatment == baseline || plan.start(treatment).is_none() {
             return Err(Refusal::Config("treatment").into());
         }
-        let policy = &review["policy"];
-        let required = regression_required(policy)?;
+        let required = regression_required(&review["policy"], plan.reducer())?;
         let (evaluation_exit_code, incomplete_reason) = if regrade.is_some() {
             gate(&store.cells(None)?, required, true)
         } else {
@@ -319,22 +377,38 @@ impl Report {
                 drift: text(&verdict["drift"])?,
                 elapsed: Time::cell(cell),
                 cost_usd_micros: cell.record()["usage"]["cost_usd_micros"].clone(),
+                tokens: agent.map(|_| Tokens::cell(cell)).transpose()?,
                 attempts,
             });
         }
         let (places, others): (Vec<_>, _) = rows
             .into_iter()
             .partition(|p| p.arm == baseline || p.arm == treatment);
-        let comparison = compare::reduce(&places, [&baseline, treatment])?;
+        let mut comparison = compare::reduce(&places, [&baseline, treatment])?;
+        let usage = |rows: &[Place], arm: &str| {
+            let rows = rows.iter().filter(|p| p.arm == arm);
+            agent.map(|_| Usage::new(rows)).transpose()
+        };
+        for arm in &mut comparison.arms {
+            arm.provider = usage(&places, &arm.name)?;
+        }
+        let other = match others.first() {
+            Some(place) => usage(&others, &place.arm)?,
+            None => None,
+        };
         Ok(Self {
-            format: "private-report-1",
-            reducer: "paired-1",
+            format: match plan.reducer() {
+                Reducer::Paired => "private-report-1",
+                Reducer::Subscription => "private-report-2",
+            },
+            reducer: plan.reducer().id(),
             run_id: text(&view.cells[0].record()["run_id"])?,
             plan_digest: plan.draft().digest().to_owned(),
             sealed: view.sealed,
             regrade: regrade.cloned(),
             secondary: treatment != primary,
             basis: text(&view.cells[0].record()["usage"]["basis"])?,
+            agent: agent.map(|agent| Agent::new(plan, agent)),
             evaluation_exit_code,
             incomplete_reason,
             arms: comparison.arms,
@@ -345,6 +419,7 @@ impl Report {
             paired_rounds: comparison.paired_rounds,
             reported_rounds: comparison.reported_rounds,
             places,
+            other,
             others,
         })
     }

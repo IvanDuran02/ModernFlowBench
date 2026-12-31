@@ -32,6 +32,29 @@ def reset(connection):
     raw.close()
 
 
+def vanish(connection):
+    """Be gone without a goodbye. The kernel drops every packet with a smaller
+    TTL, so all of them, and confirms none."""
+    connection.setsockopt(socket.IPPROTO_IP, 21, 255)  # IP_MINTTL
+    time.sleep(60)
+
+
+def stream(connection, what):
+    """A reply in pieces. The request says what goes wrong with it."""
+    if what == "silent":
+        time.sleep(60)
+    connection.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    for _ in range(300 if what == "endless" else 3):
+        connection.sendall(b"a\r\ndata: {}\n\n\r\n")
+        time.sleep(0.2)
+    if what == "gone":
+        vanish(connection)
+    if what == "cut":
+        reset(connection)
+    elif what == "complete":
+        connection.sendall(b"0\r\n\r\n")
+
+
 def answer(connection, status, body=b"", *headers):
     lines = [f"HTTP/1.1 {status} x", *headers, f"Content-Length: {len(body)}", "", ""]
     connection.sendall("\r\n".join(lines).encode() + body)
@@ -44,6 +67,8 @@ def serve(connection):
         return
     if mode == "silent":
         time.sleep(60)
+    if mode == "hesitates":
+        time.sleep(1)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     name = mode if mode in ("wrong-name", "unknown-issuer") else "good"
     context.load_cert_chain(f"{folder}/{name}.pem", f"{folder}/{name}.key")
@@ -71,6 +96,9 @@ def serve(connection):
         "key": hashlib.sha256(token.encode()).hexdigest() == key,
     }))
     match mode:
+        case "stream":
+            stream(connection, json.loads(body)["do"])
+            return
         case "good":
             answer(connection, 200, b'{"answer":"\xc3\xa9"}')
         case "redirect":

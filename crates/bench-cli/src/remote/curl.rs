@@ -1,6 +1,6 @@
 use super::Key;
 use crate::{
-    broker::Id,
+    broker::{Id, Left},
     prepare::{Error, Installation, Tools},
 };
 use rustix::{
@@ -13,19 +13,25 @@ use std::{
     os::{fd::AsFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) const GO: &str = "https://opencode.ai/inference/go";
 /// The provider asks every client for a name of its own.
-const AGENT: &str = concat!("modernflowbench/", env!("CARGO_PKG_VERSION"));
+pub(super) const AGENT: &str = concat!("modernflowbench/", env!("CARGO_PKG_VERSION"));
 const CURL: &str = "/usr/bin/curl";
 const SETPRIV: &str = "/usr/bin/setpriv";
 /// The first release whose `max-filesize` also stops a reply of unknown length.
 const OLDEST: (u32, u32) = (8, 4);
-pub const MAX_BODY: usize = 2 << 20;
+/// A worker's request of 2 MiB at most, with room for what `go::streamed` adds.
+pub const MAX_BODY: usize = (2 << 20) + 128;
 pub const MAX_REPLY: usize = 512 << 10;
+/// A streamed reply repeats several hundred bytes around every few letters.
+pub const MAX_STREAM: usize = 64 << 20;
 const CONNECT: Duration = Duration::from_secs(15);
+/// curl stops connecting this long before the deadline, because the request
+/// leaves only a moment after that.
+const EARLY: Duration = Duration::from_millis(20);
 /// Linux never splits a write of this size to a pipe.
 const ONE_PIECE: usize = 4096;
 /// The start of the line that curl writes at the end.
@@ -33,18 +39,11 @@ const REPORT: &str = "mfb-1 ";
 
 /// Everything that can be sent.
 pub enum Ask<'a> {
-    /// One model call. `body` is the approved JSON object.
+    /// One model call. `body` is the approved JSON object. The reply may come
+    /// in pieces.
     Chat { session: Id, body: &'a str },
     /// How much of the allowance is used. Not a model call.
     Usage,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Left {
-    /// The request may leave within this time.
-    pub send: Duration,
-    /// Somebody waits this long for the reply.
-    pub reply: Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -58,8 +57,10 @@ pub enum Sent {
     },
     /// Proof that no part of the request left this computer.
     Unsent(Reason),
-    /// The provider may have worked on it. Never send it again.
-    Unknown(Reason),
+    /// The provider may have worked on it, so nothing here sends it again.
+    /// These are the bytes that came. They can end anywhere and contain the
+    /// key, so they are only good for finding out who paid.
+    Unknown(Reason, Vec<u8>),
 }
 
 /// Our own names. The provider's text and curl's messages are never shown.
@@ -73,6 +74,9 @@ pub enum Reason {
     Start,
     /// Nobody waits any more.
     Stopped,
+    /// The deadline passed while the computer slept, and curl may still have
+    /// been connecting.
+    Slept,
     TooLarge,
     /// The reply contains the key.
     Key,
@@ -125,10 +129,14 @@ impl Sender {
         })
     }
 
+    pub(super) fn key(&self) -> &Key {
+        &self.key
+    }
+
     /// Try once, with one request at most. `left` is asked several times a
     /// second. `None` ends the call at once.
     pub fn send(&mut self, ask: &Ask<'_>, left: &mut dyn FnMut() -> Option<Left>) -> Sent {
-        let Some((head, path)) = request(ask) else {
+        let Some((head, path, most)) = request(ask) else {
             return Sent::Unsent(Reason::Request);
         };
         if self.tools.refresh().is_err() {
@@ -143,7 +151,7 @@ impl Sender {
         let Ok(child) = started else {
             return Sent::Unsent(Reason::Start);
         };
-        self.exchange(Running(child), &head, path, left)
+        self.exchange(Running(child), &head, path, most, left)
     }
 
     fn exchange(
@@ -151,18 +159,21 @@ impl Sender {
         mut curl: Running,
         mut head: &[u8],
         path: &str,
+        most: usize,
         left: &mut dyn FnMut() -> Option<Left>,
     ) -> Sent {
         let mut config = curl.0.stdin.take();
-        let mut reply = Stream::new(curl.0.stdout.take().expect("piped"), MAX_REPLY);
+        let mut reply = Stream::new(curl.0.stdout.take().expect("piped"), most);
         // It repeats one line of the provider, which curl limits to 100 KiB.
         let mut report = Stream::new(curl.0.stderr.take().expect("piped"), 128 << 10);
         let whole = config.as_ref().is_some_and(free);
         if !whole || !free(&reply.pipe) || !free(&report.pipe) {
             return Sent::Unsent(Reason::Start);
         }
-        // True as soon as curl can have the address.
+        // True as soon as curl can have the address. From then on it connects
+        // until `connects` at most, and only then a request can still start.
         let mut handed = false;
+        let mut connects = Instant::now();
         loop {
             let open = reply.read() | report.read();
             if reply.over || report.over {
@@ -171,7 +182,7 @@ impl Sender {
                 } else {
                     Reason::Report
                 };
-                return ended(handed, reason);
+                return ended(handed, reason, reply.bytes);
             }
             if !open && let Ok(Some(status)) = curl.0.try_wait() {
                 if !handed {
@@ -179,12 +190,19 @@ impl Sender {
                 }
                 return self.judge(status, &report.bytes, reply.bytes);
             }
+            let asked = Instant::now();
             let Some(now) = left().filter(|now| !now.reply.is_zero()) else {
-                return ended(handed, Reason::Stopped);
+                return ended(handed, Reason::Stopped, reply.bytes);
             };
+            if now.send.is_zero() && handed && reply.bytes.is_empty() && Instant::now() < connects {
+                // curl's clock stands still while the computer sleeps. It would
+                // go on connecting and send the request after the deadline.
+                return Sent::Unknown(Reason::Slept, reply.bytes);
+            }
             if let Some(pipe) = &mut config {
+                let connect = now.send.saturating_sub(EARLY).min(CONNECT);
                 // curl reads a time of zero as its own default.
-                if now.send.as_millis() == 0 {
+                if connect.as_millis() == 0 {
                     return Sent::Unsent(Reason::Stopped);
                 }
                 if !head.is_empty() {
@@ -197,9 +215,10 @@ impl Sender {
                     // curl runs and has read everything before the address, so
                     // it also ends with us. The kernel passes on these few
                     // bytes in one piece or not at all.
-                    match pipe.write(self.tail(path, now).as_bytes()) {
+                    match pipe.write(self.tail(path, connect, now.reply).as_bytes()) {
                         Ok(_) => {
                             handed = true;
+                            connects = asked + connect;
                             config = None;
                         }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {}
@@ -217,21 +236,27 @@ impl Sender {
             if let Some(pipe) = config.as_ref().filter(|_| !head.is_empty()) {
                 wait.push(PollFd::new(pipe, PollFlags::OUT));
             }
-            let tick = if handed && open { 100 } else { 2 };
+            let tick = if !handed || !open {
+                2
+            } else if reply.bytes.is_empty() && asked < connects {
+                10 // After a sleep, stop curl before it gets an answer.
+            } else {
+                100
+            };
             let tick = Duration::from_millis(tick).min(now.reply);
             let _ = poll(&mut wait, Timespec::try_from(tick).ok().as_ref());
         }
     }
 
     /// The last lines. Without them curl has no address and sends nothing.
-    fn tail(&self, path: &str, left: Left) -> String {
+    fn tail(&self, path: &str, connect: Duration, reply: Duration) -> String {
         let seconds = |time: Duration| format!("{}.{:03}", time.as_secs(), time.subsec_millis());
         let text = format!(
             "header = \"Authorization: Bearer {}\"\nconnect-timeout = {}\nmax-time = {}\nurl = \"{}{path}\"\n",
             self.key.text(),
-            seconds(left.send.min(CONNECT)),
+            seconds(connect),
             // Only for a curl that nobody watches any more.
-            seconds(left.reply + Duration::from_secs(1)),
+            seconds(reply + Duration::from_secs(1)),
             self.go,
         );
         assert!(text.len() <= ONE_PIECE);
@@ -241,10 +266,10 @@ impl Sender {
     fn judge(&self, status: ExitStatus, report: &[u8], body: Vec<u8>) -> Sent {
         let code = status.code();
         let Some(report) = Report::read(report) else {
-            return Sent::Unknown(Reason::Report);
+            return Sent::Unknown(Reason::Report, body);
         };
         match code {
-            Some(0) if self.key.is_in(&body) => Sent::Unknown(Reason::Key),
+            Some(0) if self.key.is_in(&body) => Sent::Unknown(Reason::Key, body),
             Some(0) if (200..=599).contains(&report.status) => Sent::Reply {
                 status: report.status,
                 retry_after: report.retry_after,
@@ -256,15 +281,15 @@ impl Sender {
             Some(6 | 7 | 28 | 35 | 60) if !report.secured && report.sent == 0 => {
                 Sent::Unsent(Reason::Curl(code))
             }
-            Some(63) => Sent::Unknown(Reason::TooLarge),
-            _ => Sent::Unknown(Reason::Curl(code)),
+            Some(63) => Sent::Unknown(Reason::TooLarge, body),
+            _ => Sent::Unknown(Reason::Curl(code), body),
         }
     }
 }
 
-fn ended(handed: bool, reason: Reason) -> Sent {
+fn ended(handed: bool, reason: Reason, bytes: Vec<u8>) -> Sent {
     if handed {
-        Sent::Unknown(reason)
+        Sent::Unknown(reason, bytes)
     } else {
         Sent::Unsent(reason)
     }
@@ -284,8 +309,9 @@ fn command(curl: &Path) -> Command {
     command
 }
 
-/// Everything but the key, the times and the address, then the path.
-fn request(ask: &Ask<'_>) -> Option<(Vec<u8>, &'static str)> {
+/// Everything but the key, the times and the address, then the path and the
+/// largest reply.
+fn request(ask: &Ask<'_>) -> Option<(Vec<u8>, &'static str, usize)> {
     let mut head = format!(
         r#"silent
 proto = "=https"
@@ -293,15 +319,15 @@ http1.1
 tlsv1.2
 noproxy = "*"
 globoff
-max-filesize = {MAX_REPLY}
+no-buffer
+keepalive-time = 3
 user-agent = "{AGENT}"
-header = "Accept: application/json"
 header = "Expect:"
 write-out = "%{{stderr}}{REPORT}%{{http_code}} %{{size_request}} %{{time_appconnect}} %header{{retry-after}}\n"
 "#
     )
     .into_bytes();
-    let path = match ask {
+    let (path, most) = match ask {
         Ask::Chat { session, body } => {
             // curl would read a body that starts with @ from a file.
             if !body.starts_with('{') || body.len() > MAX_BODY || body.contains('\0') {
@@ -323,11 +349,12 @@ write-out = "%{{stderr}}{REPORT}%{{http_code}} %{{size_request}} %{{time_appconn
                 }
             }
             head.extend(b"\"\n");
-            "/openai/v1/chat/completions"
+            ("/openai/v1/chat/completions", MAX_STREAM)
         }
-        Ask::Usage => "/v1/usage",
+        Ask::Usage => ("/v1/usage", MAX_REPLY),
     };
-    Some((head, path))
+    head.extend(format!("max-filesize = {most}\n").bytes());
+    Some((head, path, most))
 }
 
 /// `curl 8.24.0 (…)`, and the protocols two lines below.

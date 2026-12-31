@@ -1,5 +1,7 @@
 //! The coordinator against a sandbox in this process. Its workers are threads,
 //! and every event is noted together with what the journal says at that time.
+pub(crate) mod agent;
+mod between;
 pub(super) mod computer;
 pub(super) mod installed;
 pub(super) mod prepared;
@@ -32,7 +34,9 @@ type OnStop = Box<dyn FnOnce(&mut Stopped, i64)>;
 thread_local! {
     pub(super) static UNSENT_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static OFFLINE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
-    pub(super) static OPENING_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// Replies that broke off before the first request.
+    pub(super) static BROKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static OPENING_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     static ON_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static STOPPED: std::cell::Cell<Option<OnStop>> = const { std::cell::Cell::new(None) };
     /// How often the runner waited for a sandbox to end on its own.
@@ -117,14 +121,20 @@ struct Shared {
     computer: Mutex<Computer>,
     /// Bytes that have to stay free next to copies of tools.
     reserve: AtomicU64,
+    /// The run, if it is not in its usual folder.
+    place: Mutex<Option<PathBuf>>,
     /// Runs when a sandbox stops.
     stopping: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl Shared {
+    fn dir(&self) -> PathBuf {
+        let place = self.place.lock().unwrap().clone();
+        place.unwrap_or_else(|| self.scratch.0.join("run"))
+    }
     /// Note an event with the number of leases, launches and results so far.
     fn note(&self, event: &str) {
-        let db = journal::open(&self.scratch.0.join("run")).unwrap();
+        let db = journal::open(&self.dir()).unwrap();
         let count = |table| {
             let sql = format!("SELECT count(*) FROM {table}");
             db.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap()
@@ -152,12 +162,13 @@ impl Fake {
             supplied: Mutex::default(),
             computer: Mutex::new(computer("one", 1, 1)),
             reserve: AtomicU64::new(0),
+            place: Mutex::default(),
             stopping: Mutex::default(),
         };
         Self(Arc::new(shared), "fake-1")
     }
     pub(super) fn dir(&self) -> PathBuf {
-        self.0.scratch.0.join("run")
+        self.0.dir()
     }
     pub(super) fn create<'p>(&self, plan: &'p Locked) -> Result<Runner<'p>> {
         self.create_with(plan, WORKER, setup().limits)
@@ -1400,6 +1411,7 @@ fn a_pause_during_the_final_read_is_seen() {
         deadline: boot_ms() + 10_000,
         last_reply: i64::MAX,
         offline: None,
+        breaks: Default::default(),
         cancel: &never(),
         timing: Default::default(),
         on_wait: &mut |_| {},

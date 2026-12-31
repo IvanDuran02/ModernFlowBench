@@ -1,0 +1,229 @@
+//! A whole run through the connection to OpenCode Go. Only curl is a script.
+use super::{other::LITE, report::twice, *};
+use crate::remote::tests::{
+    connection::{Go, offline, page, paid, status, told},
+    planted,
+};
+
+/// A plan for the address of OpenCode Go.
+fn bench() -> Option<Bench> {
+    working(solve)
+}
+
+fn working(work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static) -> Option<Bench> {
+    let desk = Desk::new()?;
+    let file = &desk.selection.agent;
+    let mut agent: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    agent["subscription"]["destination"] = json!("https://opencode.ai/inference/go");
+    fs::write(file, agent.to_string()).unwrap();
+    Bench::at(desk, work)
+}
+
+fn visit(bench: &Bench, go: &Go, how: How) -> (Shown, Visit) {
+    typing(bench, go, how, &planted())
+}
+
+fn typing(bench: &Bench, go: &Go, how: How, typed: &str) -> (Shown, Visit) {
+    let mut visit = Visit::saying(true);
+    visit.cancel = go.stop.clone();
+    let mut connection = go.connection(Some(typed));
+    let shown = bench
+        .through(Some(&mut connection), how, &mut visit)
+        .unwrap();
+    (shown, visit)
+}
+
+/// What the connection says after a call that ended like this.
+fn stuck(why: &str) -> Option<Halt> {
+    Some(Halt::Stuck(format!("The last call to OpenCode Go: {why}.")))
+}
+
+fn chats(go: &Go) -> usize {
+    go.sent().iter().filter(|kind| *kind == "chat").count()
+}
+
+fn kept(bench: &Bench) -> String {
+    fs::read_to_string(bench.dir().join(SEEN)).unwrap()
+}
+
+/// Every file below this folder that contains the text.
+fn found(dir: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let (path, kind) = (entry.path(), entry.file_type().unwrap());
+        if kind.is_dir() {
+            found.extend(self::found(&path, text));
+        } else if kind.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            let mut parts = bytes.windows(text.len());
+            found.extend(parts.any(|part| part == text.as_bytes()).then_some(path));
+        }
+    }
+    found
+}
+
+#[test]
+fn one_key_and_one_look_per_launch_carry_a_whole_run() {
+    let Some(bench) = bench() else { return };
+    let go = Go::new();
+    let (shown, visit) = visit(&bench, &go, How::First);
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!(places(shown.progress), (6, 6));
+    assert_eq!((visit.asked.len(), go.asked.get()), (1, 1));
+    assert!(visit.asked[0].contains("asks for your API key"));
+    let mut expected = vec!["usage"];
+    expected.extend(["usage", "chat"].repeat(6));
+    assert_eq!(go.sent(), expected);
+    let lines: String = (1..=6)
+        .map(|place| format!("{place} Calls: 1 answered\n"))
+        .collect();
+    assert_eq!(kept(&bench), lines);
+    assert_eq!(found(bench.state(), &planted()), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_call_that_something_else_paid_ends_the_account() {
+    let Some(bench) = bench() else { return };
+    let go = Go::new();
+    go.chat(&[paid("go"), paid("balance")]);
+    let (shown, visit) = visit(&bench, &go, How::First);
+    assert_eq!((shown.halt, shown.code), (Some(Halt::Paid), None));
+    assert_eq!((places(shown.progress), chats(&go)), ((2, 2), 2));
+    assert!(visit.events().contains(&"paid".to_owned()));
+    let why = "paid by something other than the subscription (usage.opencode.billing_source)";
+    assert_eq!(
+        kept(&bench),
+        format!("1 Calls: 1 answered\n2 Calls: 1 {why}\n")
+    );
+
+    // Nobody has to type a key to hear the same.
+    for how in [How::First, How::Again] {
+        let (shown, visit) = self::visit(&bench, &go, how);
+        assert_eq!((shown.halt, shown.code), (Some(Halt::Paid), None));
+        assert!(visit.asked.is_empty() && visit.log.is_empty());
+        assert_eq!((go.asked.get(), go.sent().len()), (1, 0));
+    }
+
+    // Another plan for the same account hears it before its first agent.
+    let Some(other) = self::bench() else { return };
+    let ledger = [&bench, &other].map(|bench| bench.state().join(LEDGER));
+    fs::rename(&ledger[0], &ledger[1]).unwrap();
+    let (shown, _) = self::visit(&other, &go, How::First);
+    assert!(text(&shown).contains("paid outside the subscription"));
+    assert_eq!((places(shown.progress), chats(&go)), ((0, 0), 0));
+}
+
+/// The first answer of the attempt names another model, and the second one was
+/// paid from the balance.
+#[test]
+fn another_model_does_not_hide_a_call_that_something_else_paid() {
+    let Some(bench) = working(twice) else { return };
+    let go = Go::new();
+    let mut other = paid("go");
+    let answer = other["answer"].as_str().unwrap();
+    let named = format!("{{\"model\":\"{LITE}\",\"choices\"");
+    other["answer"] = json!(answer.replacen("{\"choices\"", &named, 1));
+    go.chat(&[other, paid("balance")]);
+    let over = Some(Halt::Model {
+        asked: "example/Model-1.5".into(),
+        named: [LITE.to_owned()].into(),
+        paid: true,
+    });
+    let (shown, visit) = visit(&bench, &go, How::First);
+    assert_eq!((shown.halt, chats(&go)), (over.clone(), 2));
+    assert!(visit.events().contains(&"paid".to_owned()));
+    let (shown, _) = self::visit(&bench, &go, How::Again);
+    assert_eq!((shown.halt, places(shown.progress)), (over, (1, 1)));
+    assert_eq!((go.asked.get(), go.sent().len()), (1, 0));
+}
+
+#[test]
+fn a_reply_without_a_bill_stops_and_names_the_field() {
+    let Some(bench) = bench() else { return };
+    let go = Go::new();
+    go.chat(&[told(&json!({"prompt_tokens":1,"cost":0}))]);
+    let (shown, _) = visit(&bench, &go, How::First);
+    let why = "reply did not say clearly who paid (usage.opencode.billing_source)";
+    assert_eq!((shown.halt, chats(&go)), (stuck(why), 1));
+    assert_eq!(kept(&bench), format!("1 Calls: 1 {why}\n"));
+
+    // The next command does not know it and uses up another place.
+    let (shown, _) = visit(&bench, &go, How::Again);
+    assert_eq!((shown.halt, chats(&go)), (stuck(why), 1));
+    assert_eq!(places(shown.progress), (2, 2));
+}
+
+#[test]
+fn a_used_up_allowance_of_go_costs_no_place() {
+    let Some(bench) = bench() else { return };
+    let go = Go::new();
+    let limit = json!({"type":"error","error":{"type":"GoUsageLimitError"}});
+    go.chat(&[paid("go"), status(429, &limit), paid("go")]);
+    let (shown, _) = visit(&bench, &go, How::First);
+    assert!(text(&shown).ends_with("Go on with bench resume."));
+    assert_eq!((places(shown.progress), chats(&go)), ((2, 2), 2));
+
+    let (shown, visit) = visit(&bench, &go, How::Again);
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert!(visit.events().contains(&"again 2/6".to_owned()));
+    assert_eq!(chats(&go), 5);
+}
+
+/// The connection breaks in the middle of the first reply.
+#[test]
+fn a_broken_reply_of_go_is_asked_for_again_in_the_same_place() {
+    let Some(bench) = bench() else { return };
+    let go = Go::new();
+    let mut broken = paid("go");
+    broken["answer"] = json!("data: {\"choices\":[{\"delta\":{\"con");
+    broken["exit"] = json!(56);
+    go.chat(&[broken, paid("go")]);
+    let (shown, _) = visit(&bench, &go, How::First);
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!((places(shown.progress), chats(&go)), ((6, 6), 7));
+    let kept = kept(&bench);
+    let first: Vec<_> = kept.lines().filter(|line| line.starts_with("1 ")).collect();
+    assert_eq!(first.len(), 2, "{kept}");
+    assert!(first.contains(&"1 Calls: 1 answered"), "{kept}");
+    assert!(
+        first.iter().any(|line| line.ends_with("(curl 56)")),
+        "{kept}"
+    );
+}
+
+/// Otherwise every place that is left would be used up without an answer.
+#[test]
+fn a_missing_connection_before_a_launch_costs_no_place() {
+    let Some(bench) = bench() else { return };
+    let go = Go::new();
+    // The sign-in and the first launch.
+    let open = page(["ok"; 3]);
+    go.usage(&[open.clone(), open.clone(), offline()]);
+    let (shown, _) = visit(&bench, &go, How::First);
+    let why = "not sent, because there was no connection";
+    assert!(text(&shown).ends_with(&format!("The last try: {why}.")));
+    assert_eq!((places(shown.progress), shown.code), ((1, 1), None));
+    assert_eq!(go.sent(), ["usage", "usage", "chat", "usage", "usage"]);
+
+    go.usage(&[open]);
+    let (shown, _) = visit(&bench, &go, How::Again);
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!(chats(&go), 5);
+}
+
+#[test]
+fn ctrl_c_at_the_question_for_the_key_leaves_the_run_open() {
+    let Some(bench) = bench() else { return };
+    let go = Go::new();
+    let (shown, _) = typing(&bench, &go, How::First, "^C");
+    assert_eq!(shown.halt, Some(Halt::Cancelled));
+    assert_eq!((places(shown.progress), go.asked.get()), ((0, 0), 1));
+    assert!(go.sent().is_empty());
+
+    go.stop.store(false, Ordering::Relaxed);
+    let (shown, visit) = visit(&bench, &go, How::Again);
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    // The yes still holds, but the key was kept nowhere.
+    assert_eq!((visit.asked.len(), go.asked.get()), (0, 2));
+}

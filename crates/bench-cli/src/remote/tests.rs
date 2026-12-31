@@ -1,7 +1,7 @@
 //! Every rule of the sender with a script in place of curl. The real curl runs
 //! against a fake provider in `lab`.
 use super::*;
-use crate::broker::{Id, tests::Scratch};
+use crate::broker::{Id, Left, tests::Scratch};
 use rustix::process::{Resource, getrlimit};
 use serde_json::{Value, json};
 use std::{
@@ -11,13 +11,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod connection;
+mod go;
+mod reply;
+
 const HOUR: Left = Left {
     send: Duration::from_secs(3600),
     reply: Duration::from_secs(3600),
 };
 
+/// curl's own time for connecting, unless a test is about that.
+const BRIEF: Duration = Duration::from_millis(100);
+
 /// In two parts, so that no file of this test contains it.
-pub(super) fn planted() -> String {
+pub(crate) fn planted() -> String {
     ["oc_sk_planted", "0123456789abcdef"].join("_")
 }
 
@@ -35,8 +42,24 @@ fn chat(body: &str) -> Ask<'_> {
     Ask::Chat { session, body }
 }
 
-fn send(todo: &Value) -> Sent {
+/// Without the bytes that came, which only matter for the bill.
+fn unknown(reason: Reason) -> Sent {
+    Sent::Unknown(reason, vec![])
+}
+
+fn bare(sent: Sent) -> Sent {
+    match sent {
+        Sent::Unknown(reason, _) => unknown(reason),
+        sent => sent,
+    }
+}
+
+fn all(todo: &Value) -> Sent {
     sender(&script()).send(&chat(&todo.to_string()), &mut || Some(HOUR))
+}
+
+fn send(todo: &Value) -> Sent {
+    bare(all(todo))
 }
 
 fn reply(sent: Sent) -> Value {
@@ -73,15 +96,16 @@ http1.1
 tlsv1.2
 noproxy = "*"
 globoff
-max-filesize = 524288
+no-buffer
+keepalive-time = 3
 user-agent = "modernflowbench/{version}"
-header = "Accept: application/json"
 header = "Expect:"
 write-out = "%{{stderr}}mfb-1 %{{http_code}} %{{size_request}} %{{time_appconnect}} %header{{retry-after}}\n"
 header = "Content-Type: application/json"
 header = "x-opencode-session: ses_{session}"
+max-filesize = 67108864
 header = "Authorization: Bearer <key>"
-connect-timeout = 14.250
+connect-timeout = 14.230
 max-time = 301.500
 url = "https://opencode.ai/inference/go/openai/v1/chat/completions"
 "#
@@ -98,6 +122,7 @@ url = "https://opencode.ai/inference/go/openai/v1/chat/completions"
             .iter()
             .any(|line| line.as_str().unwrap().contains("ses_"))
     );
+    assert_eq!(config[config.len() - 5], "max-filesize = 524288\n");
     assert_eq!(config[config.len() - 3], "connect-timeout = 15.000\n");
     assert_eq!(
         config[config.len() - 1],
@@ -122,7 +147,7 @@ fn remote_unsent_needs_every_sign() {
             let expected = if proof {
                 Sent::Unsent(reason)
             } else {
-                Sent::Unknown(reason)
+                unknown(reason)
             };
             assert_eq!(send(&json!({"exit":code,"report":report})), expected);
         }
@@ -131,12 +156,12 @@ fn remote_unsent_needs_every_sign() {
     for code in [1, 2, 16, 18, 23, 52, 55, 56, 92] {
         assert_eq!(
             send(&json!({"exit":code,"report":report})),
-            Sent::Unknown(Reason::Curl(Some(code)))
+            unknown(Reason::Curl(Some(code)))
         );
     }
     assert_eq!(
         send(&json!({"exit":63,"report":report})),
-        Sent::Unknown(Reason::TooLarge)
+        unknown(Reason::TooLarge)
     );
     // Without a readable report nothing is certain.
     for report in [
@@ -151,16 +176,37 @@ fn remote_unsent_needs_every_sign() {
     ] {
         assert_eq!(
             send(&json!({"exit":7,"report":report})),
-            Sent::Unknown(Reason::Report),
+            unknown(Reason::Report),
             "{report:?}"
         );
     }
     for signal in [9, 11] {
-        assert_eq!(
-            send(&json!({"signal":signal})),
-            Sent::Unknown(Reason::Report)
-        );
+        assert_eq!(send(&json!({"signal":signal})), unknown(Reason::Report));
     }
+}
+
+#[test]
+fn remote_reply_that_broke_off_still_shows_what_came() {
+    let report = "mfb-1 200 300 0.001 \n";
+    for (code, reason) in [
+        (18, Reason::Curl(Some(18))),
+        (56, Reason::Curl(Some(56))),
+        (63, Reason::TooLarge),
+    ] {
+        let sent = all(&json!({"exit":code,"report":report,"answer":"data: 1"}));
+        assert_eq!(sent, Sent::Unknown(reason, b"data: 1".to_vec()));
+    }
+    let sent = all(&json!({"signal":9,"answer":"data: 1"}));
+    assert_eq!(sent, Sent::Unknown(Reason::Report, b"data: 1".to_vec()));
+    let sent = all(&json!({"echo":1}));
+    assert!(matches!(sent, Sent::Unknown(Reason::Key, body) if !body.is_empty()));
+    // Also if nobody waits for the rest.
+    let dir = Scratch::new();
+    let mark = dir.0.join("sent");
+    let body = json!({"early":"data: 1","mark":mark,"wait":20}).to_string();
+    let mut until = || (!mark.exists()).then_some(HOUR);
+    let sent = sender(&script()).send(&chat(&body), &mut until);
+    assert_eq!(sent, Sent::Unknown(Reason::Stopped, b"data: 1".to_vec()));
 }
 
 #[test]
@@ -192,22 +238,30 @@ fn remote_reply_is_complete_and_never_contains_the_key() {
         let report = format!("mfb-1 {status} 300 0.001 \n");
         assert_eq!(
             send(&json!({"report":report})),
-            Sent::Unknown(Reason::Curl(Some(0)))
+            unknown(Reason::Curl(Some(0)))
         );
     }
-    let Sent::Reply { body, .. } = send(&json!({"size":MAX_REPLY})) else {
+    let Sent::Reply { body, .. } = send(&json!({"size":MAX_STREAM})) else {
         panic!("largest reply")
     };
-    assert_eq!(body.len(), MAX_REPLY);
-    assert_eq!(
-        send(&json!({"size":MAX_REPLY + 1,"wait":0})),
-        Sent::Unknown(Reason::TooLarge)
-    );
+    assert_eq!(body.len(), MAX_STREAM);
+    let large = all(&json!({"size":MAX_STREAM + 1}));
+    assert!(matches!(large, Sent::Unknown(Reason::TooLarge, body) if !body.is_empty()));
     assert_eq!(
         send(&json!({"report":"x".repeat(200_000)})),
-        Sent::Unknown(Reason::Report)
+        unknown(Reason::Report)
     );
-    assert_eq!(send(&json!({"echo":1})), Sent::Unknown(Reason::Key));
+    assert_eq!(send(&json!({"echo":1})), unknown(Reason::Key));
+    // The usage page is much smaller.
+    let dir = Scratch::new();
+    for (size, fits) in [(MAX_REPLY, true), (MAX_REPLY + 1, false)] {
+        let curl = dir.0.join(format!("curl-{size}"));
+        symlink(script(), &curl).unwrap();
+        match sender(&curl).send(&Ask::Usage, &mut || Some(HOUR)) {
+            Sent::Reply { body, .. } => assert!(fits && body.len() == size),
+            sent => assert!(!fits && bare(sent) == unknown(Reason::TooLarge)),
+        }
+    }
 }
 
 #[test]
@@ -216,7 +270,7 @@ fn remote_stops_when_nobody_waits() {
     let mut sender = sender(&script());
     // Before curl has the address, nothing can have left.
     let none = Duration::ZERO;
-    let brief = Duration::from_micros(999);
+    let brief = Duration::from_micros(20_999);
     for left in [
         None,
         Some(Left { send: none, ..HOUR }),
@@ -259,7 +313,7 @@ fn remote_stops_when_nobody_waits() {
     let mut until = || (!mark.exists()).then_some(HOUR);
     assert_eq!(
         sender.send(&chat(&body), &mut until),
-        Sent::Unknown(Reason::Stopped)
+        unknown(Reason::Stopped)
     );
     // A reply that was already there still counts.
     let mark = dir.0.join("answered");
@@ -280,14 +334,51 @@ fn remote_stops_when_nobody_waits() {
     let mark = dir.0.join("late");
     let body = json!({"mark":mark,"wait":0.3}).to_string();
     let mut late = || {
-        let send = if mark.exists() { none } else { HOUR.send };
-        Some(Left { send, ..HOUR })
+        if mark.exists() {
+            std::thread::sleep(BRIEF);
+            return Some(Left { send: none, ..HOUR });
+        }
+        Some(Left {
+            send: BRIEF,
+            ..HOUR
+        })
     };
     assert!(matches!(
         sender.send(&chat(&body), &mut late),
         Sent::Reply { status: 200, .. }
     ));
     assert!(began.elapsed() < Duration::from_secs(15));
+}
+
+/// The deadline passes long before curl's own time for connecting ends. Only a
+/// sleep does that, because curl's clock stands still then.
+#[test]
+fn remote_never_connects_after_a_sleep() {
+    let dir = Scratch::new();
+    let slept = |todo: Value, awake: u32| {
+        let mark = dir.0.join(format!("{awake}"));
+        let mut todo = todo;
+        todo["mark"] = json!(mark);
+        let mut asked = 0;
+        let sent = sender(&script()).send(&chat(&todo.to_string()), &mut || {
+            asked += u32::from(mark.exists());
+            let send = if asked > awake {
+                Duration::ZERO
+            } else {
+                HOUR.send
+            };
+            Some(Left { send, ..HOUR })
+        });
+        (sent, asked)
+    };
+    let stopped = unknown(Reason::Slept);
+    assert_eq!(slept(json!({"wait":30}), 0), (stopped, 1));
+    // The reply has begun, so the request had already left.
+    let (sent, _) = slept(json!({"early":"{","wait":1,"size":3}), 2);
+    assert!(matches!(sent, Sent::Reply { body, .. } if body == b"{xxx"));
+    // Until then it asks more often, to be faster than an answer.
+    let (_, asked) = slept(json!({"wait":2}), 1_000_000);
+    assert!(asked > 40, "{asked}");
 }
 
 #[test]
@@ -385,4 +476,7 @@ fn remote_key_has_a_narrow_shape_and_never_reaches_a_crash_report() {
     assert_eq!((core.current, core.maximum), (Some(0), Some(0)));
     let filter = fs::read_to_string("/proc/self/coredump_filter").unwrap();
     assert_eq!(filter.trim(), "00000000");
+    // The kernel refuses it.
+    let missing = Path::new("/proc/self/missing/coredump_filter");
+    assert_eq!(key::no_memory_in_crashes(missing), Err(NoKey::Memory));
 }

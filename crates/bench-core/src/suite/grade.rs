@@ -8,7 +8,8 @@
 //! fn unchecked(plan: &Locked, run: &Run, checked: Suite, driver: &mut dyn Driver, trial: &Trial)
 //!     -> Result<Option<Grade>>
 //! {
-//!     Grader { plan, run, checked, verifier: None, driver }.grade(trial)
+//!     let controls = Controls { run: run.digest().into(), checked, verifier: None };
+//!     Grader::resume(plan, run, controls, driver)?.grade(trial)
 //! }
 //! ```
 //! ```
@@ -70,12 +71,19 @@ impl Locked {
     }
 }
 
+/// The evidence of one recheck without its driver. It can lend the same
+/// driver to the scorer again, for the same run only.
+pub struct Controls {
+    run: String,
+    checked: Suite,
+    verifier: Option<Value>,
+}
+
 /// A driver that agreed with the frozen suite on every control.
 pub struct Grader<'a> {
     plan: &'a Locked,
     run: &'a Run,
-    checked: Suite,
-    verifier: Option<Value>,
+    controls: Controls,
     driver: &'a mut dyn Driver,
 }
 
@@ -88,9 +96,7 @@ impl<'a> Grader<'a> {
         stamp: Stamp,
         driver: &'a mut dyn Driver,
     ) -> Result<Self> {
-        Run::reopen(plan, run.digest(), |id| {
-            Some(run.objects().get(id)?.to_vec())
-        })?;
+        belongs(plan, run)?;
         let suite = &plan.draft().suite;
         let checked = suite.recheck(stamp, driver)?;
         suite.check_controls(&checked)?;
@@ -98,24 +104,59 @@ impl<'a> Grader<'a> {
         if let Some(pin) = &verifier {
             verifier::verify(pin, &checked.env.identity)?;
         }
+        let run_digest = run.digest().to_owned();
         Ok(Self {
-            verifier,
             plan,
             run,
-            checked,
+            controls: Controls {
+                run: run_digest,
+                checked,
+                verifier,
+            },
             driver,
         })
     }
 
+    /// Continue with an earlier recheck, for example after a launch. Repeat
+    /// the recheck once it is no longer recent.
+    pub fn resume(
+        plan: &'a Locked,
+        run: &'a Run,
+        controls: Controls,
+        driver: &'a mut dyn Driver,
+    ) -> Result<Self> {
+        belongs(plan, run)?;
+        if controls.run != run.digest() {
+            return Err(Refusal::Mismatch);
+        }
+        if *driver.identity() != *controls.checked.env.identity
+            || driver.verifier() != controls.verifier
+        {
+            return Err(Refusal::Driver);
+        }
+        Ok(Self {
+            plan,
+            run,
+            controls,
+            driver,
+        })
+    }
+
+    /// Give the driver back and keep the evidence.
+    #[must_use]
+    pub fn release(self) -> Controls {
+        self.controls
+    }
+
     #[must_use]
     pub fn identity(&self) -> &str {
-        &self.checked.env.identity
+        &self.controls.checked.env.identity
     }
 
     /// Identity of the complete control transcript, including its stamp.
     #[must_use]
     pub fn recheck_digest(&self) -> &str {
-        self.checked.digest()
+        self.controls.checked.digest()
     }
 
     /// A place that never started has no grade.
@@ -128,8 +169,8 @@ impl<'a> Grader<'a> {
             self.plan,
             self.run,
             trial,
-            &self.checked,
-            self.verifier.as_ref(),
+            &self.controls.checked,
+            self.controls.verifier.as_ref(),
             Some(self.driver),
             None,
         )
@@ -146,12 +187,19 @@ impl<'a> Grader<'a> {
             self.plan,
             self.run,
             trial,
-            &self.checked,
-            self.verifier.as_ref(),
+            &self.controls.checked,
+            self.controls.verifier.as_ref(),
             Some(self.driver),
             Some(original.digest()),
         )
     }
+}
+
+fn belongs(plan: &Locked, run: &Run) -> Result<()> {
+    Run::reopen(plan, run.digest(), |id| {
+        Some(run.objects().get(id)?.to_vec())
+    })?;
+    Ok(())
 }
 
 // Even an authentic Trial can belong to another run of this plan.
@@ -561,7 +609,10 @@ fn derive(
     };
     let evidence = objects.keep(&json!({"format":format,"attempt_digest":trial.attempt(),
         "recheck_digest":checked.digest(),"original_digest":original,"calls":calls}));
-    let outcome = decision.outcome();
+    let mut outcome = decision.outcome();
+    if !trial.other_models(plan).is_empty() {
+        outcome["drift"] = json!("mismatch");
+    }
     let explanation = decision.explanation;
     let mut checks = decision.checks;
     for check in &mut checks {

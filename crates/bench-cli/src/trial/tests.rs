@@ -3056,9 +3056,8 @@ mod activity {
         assert_eq!(trial.report().end, End::Collected);
         let activity = first(&runner);
         let states = &activity.observed().get().unwrap().file_states;
-        assert_eq!(states.len(), 2);
-        assert_eq!(states[0].1.get(), Ok(&1));
-        assert_eq!(states[1].1.get(), Ok(&1));
+        let states: Vec<_> = states.iter().map(|(_, state)| state.get()).collect();
+        assert_eq!(states, [Ok(&1); 3]);
     }
 
     #[test]
@@ -3268,8 +3267,12 @@ mod activity {
                 assert_eq!(Some(seen.duration_ms), trial.report().duration_ms);
                 assert_eq!(seen.model.len(), 1);
                 assert!(seen.provider_limit.is_empty());
-                assert_eq!(seen.file_states.len(), 1);
-                assert_eq!(seen.file_states[0].1.get(), Err(Reason::Unavailable));
+                // The temporary entry is gone after the stop.
+                let [(_, during), (stopped, left)] = &seen.file_states[..] else {
+                    panic!("{:?}", seen.file_states)
+                };
+                assert_eq!(during.get(), Err(Reason::Unavailable));
+                assert_eq!((*stopped, left.get()), (seen.duration_ms, Ok(&1)));
                 match mode {
                     1 => assert_eq!(activity.commands(), Err(Reason::NotReported)),
                     3 => assert_eq!(activity.commands(), Err(Reason::Limit)),

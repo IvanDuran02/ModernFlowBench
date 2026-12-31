@@ -1742,8 +1742,9 @@ time.sleep(2)
                 let seen = activity.observed().get().unwrap();
                 println!("{arm}: {ms} ms enabled, {elapsed:?} end to end");
                 let costs = recording::sampler::COSTS.take();
-                assert_eq!(costs.len(), 2);
-                assert_eq!(seen.file_states.len(), 2);
+                // Two during the calls and one after the stop.
+                assert_eq!(costs.len(), 3);
+                assert_eq!(seen.file_states.len(), 3);
                 let mut next = 1;
                 for (cost, (_, state)) in costs.iter().zip(&seen.file_states) {
                     println!(
@@ -1832,9 +1833,8 @@ with open("cache.db", "w+b") as data:
         .unwrap()
         .unwrap();
     let states = &activity.observed().get().unwrap().file_states;
-    assert_eq!(states.len(), 2);
-    assert_eq!(states[0].1.get(), Ok(&1));
-    assert_eq!(states[1].1.get(), Ok(&2));
+    let states: Vec<_> = states.iter().map(|(_, state)| state.get()).collect();
+    assert_eq!(states, [Ok(&1), Ok(&2), Ok(&2)]);
     let summary = activity.summary();
     let checks = summary.checks.get().unwrap();
     assert_eq!(checks.passed, 1);

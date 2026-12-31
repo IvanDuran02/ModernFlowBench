@@ -141,7 +141,7 @@ If the sandbox stopped at or after the deadline, the coordinator cannot prove wh
 
 ## Time and pauses
 
-With a new plan, the coordinator records [private activity](roadmap/activity.md#private-activity-1) separately. The worker may write a report in scratch. The grader never reads activity. A missing report, failed counter or failed sample leaves a gap in the evidence. That gap has no effect on the edit, grade, deadline or schedule.
+With a new plan, the coordinator records [private activity](roadmap/activity.md#private-activity-1) separately. The worker may write a report in scratch. For OpenCode the [relay does](opencode.md#where-its-time-goes). The grader never reads activity. A missing report, failed counter or failed sample leaves a gap in the evidence. That gap has no effect on the edit, grade, deadline or schedule.
 
 [Live sampling](roadmap/activity.md#sampling-files) can still affect a running worker. Opening a file can send `SIGIO` to a worker holding a Linux write lease. By default the signal ends the process. If it kills the worker before it answers, the trial can end as `interrupted` with no answer.
 

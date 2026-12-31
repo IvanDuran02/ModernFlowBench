@@ -5,7 +5,8 @@ mod request;
 mod usage;
 
 use super::{
-    End, Error, Limits, Locked, Refusal, Result, Runner, Sha, Stamp, Start, Systemd, memory, wire,
+    End, Error, Limits, Locked, Refusal, Result, Runner, Sha, Stamp, Start, Systemd, memory,
+    recording, wire,
 };
 use crate::prepare::{Installation, Tools};
 use modernflowbench_core::{
@@ -133,13 +134,19 @@ impl Installed {
     }
 
     pub(super) fn relay(&self) -> Vec<u8> {
+        let activity = self.opencode.as_ref().map(|_| activity());
         let settings = json!({"policy": self.policy, "max_request":wire::MAX_REQUEST,
                               "max_frame":wire::MAX_FRAME,"agent":AGENT,
-                              "opencode":self.opencode});
+                              "opencode":self.opencode, "activity":activity});
         RELAY
             .replace("SETTINGS_JSON", &json!(settings.to_string()).to_string())
             .into_bytes()
     }
+}
+
+/// Where the relay reports the tools of OpenCode.
+pub(super) fn activity() -> String {
+    format!("/tmp/{}", recording::NAME)
 }
 
 fn tools(path: &Path) -> Result<Tools> {

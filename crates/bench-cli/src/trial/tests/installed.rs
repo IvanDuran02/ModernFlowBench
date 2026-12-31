@@ -52,10 +52,12 @@ pub(in crate::trial) const EXITS: &[(&[u8], i32, End)] = &[
 ];
 
 fn local_relay(agent: &Installed, path: &Path) -> String {
-    // Replace just the bind destination. Only these tiny fixtures run in CI.
+    // Replace just the two places of a sandbox. Only these tiny fixtures run in CI.
+    let report = path.with_file_name(recording::NAME);
     String::from_utf8(agent.relay())
         .unwrap()
         .replace("/tools/agent", path.to_str().unwrap())
+        .replace(&harness::activity(), report.to_str().unwrap())
 }
 
 fn command(relay: &str, dir: &Path) -> Command {
@@ -212,7 +214,7 @@ impl Relay {
     fn send(&mut self, line: &[u8]) {
         self.lines.get_mut().write_all(line).unwrap();
     }
-    fn reply(&mut self, id: u64, text: &str) {
+    pub(in crate::trial) fn reply(&mut self, id: u64, text: &str) {
         self.send(&wire::output(3, SESSION, id, text).unwrap());
     }
     fn line(&mut self) -> Option<Vec<u8>> {
@@ -224,7 +226,7 @@ impl Relay {
         let line = self.line()?;
         Some(wire::message(3, SESSION, &line).unwrap())
     }
-    fn asks(&mut self, number: u64) {
+    pub(in crate::trial) fn asks(&mut self, number: u64) {
         let message = self.message();
         assert!(
             matches!(message, Some(wire::Message::Infer { id, .. }) if id == number),
@@ -232,15 +234,19 @@ impl Relay {
         );
     }
     /// The program goes on when it sees this file.
-    fn mark(&self, name: &str) {
+    pub(in crate::trial) fn mark(&self, name: &str) {
         fs::write(self.scratch.0.join(name), "").unwrap();
     }
-    fn wait_for(&self, name: &str) {
+    pub(in crate::trial) fn wait_for(&self, name: &str) {
         let end = Instant::now() + Duration::from_secs(30);
         while !self.scratch.0.join(name).exists() {
             assert!(Instant::now() < end, "{name}");
             sleep(Duration::from_millis(5));
         }
+    }
+    /// A file next to the program.
+    pub(in crate::trial) fn path(&self, name: &str) -> PathBuf {
+        self.scratch.0.join(name)
     }
     /// Give it time for something that it must not do.
     fn stays(&mut self) {

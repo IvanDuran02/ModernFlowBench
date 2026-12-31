@@ -30,14 +30,14 @@ fn accepted() -> Locked {
 }
 
 /// Everything except the digest of the build.
-fn agent(path: &Path) -> Installed {
+pub(super) fn agent(path: &Path) -> Installed {
     let policy = Policy::new(accepted().expected(), "gpt-5", None).unwrap();
     let start = start(&policy);
     Installed::pinned(tools(path).unwrap(), policy, Some(start))
 }
 
 /// Run this Python text in a folder with these files.
-fn relay(files: &[&str], body: &str) -> Relay {
+pub(super) fn relay(files: &[&str], body: &str) -> Relay {
     let scratch = Scratch::new();
     for name in files {
         fs::write(scratch.0.join(name), "rules").unwrap();

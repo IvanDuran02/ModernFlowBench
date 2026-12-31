@@ -91,14 +91,23 @@ enum Comparison {
     DuringCheck,
 }
 
+/// When a state is asked for, and what the harness claims about it.
+#[derive(Clone, Copy)]
+enum Boundary<'a> {
+    Start(&'a Command),
+    End(&'a Command),
+    Stop(Option<u64>),
+}
+
 struct FileStates<'a> {
     seen: &'a Observed,
+    commands: &'a [Command],
     // Boundary samples in time order. The flag identifies coordinator readings.
     samples: Vec<(u64, bool, u64)>,
 }
 
 impl<'a> FileStates<'a> {
-    fn new(seen: &'a Observed, commands: &[Command]) -> Self {
+    fn new(seen: &'a Observed, commands: &'a [Command]) -> Self {
         let mut samples: Vec<_> = seen
             .file_states
             .iter()
@@ -114,30 +123,105 @@ impl<'a> FileStates<'a> {
             }
         }
         samples.sort_unstable();
-        Self { seen, samples }
+        Self {
+            seen,
+            commands,
+            samples,
+        }
+    }
+
+    /// The first and last moment of a reading. It may have begun as early as its
+    /// model call. After the stop, nothing moves any more.
+    fn walk(&self, at: u64) -> Option<u64> {
+        if at == self.seen.duration_ms {
+            return Some(at);
+        }
+        let i = self.seen.model.partition_point(|span| span[1] <= at);
+        let began = self.seen.model.get(i)?[0];
+        (began <= at).then_some(began)
+    }
+
+    /// A reading from another moment also holds at this boundary if the report
+    /// has no command between the two. The nearest missing one gives its reason.
+    fn quiet(&self, boundary: Boundary) -> Evidence<u64> {
+        let states = &self.seen.file_states;
+        let mut why = Reason::MissingState;
+        let mut known = |state: &Reading<u64>| match state.get() {
+            Ok(n) => Some(*n),
+            Err(reason) => {
+                if why == Reason::MissingState {
+                    why = reason;
+                }
+                None
+            }
+        };
+        let found = if let Boundary::End(check) = boundary {
+            // What starts in the same millisecond may have come afterwards.
+            let next = (self.commands.iter())
+                .filter(|c| !std::ptr::eq(*c, check))
+                .filter(|c| c.end_ms > check.end_ms || c.start_ms == check.end_ms)
+                .map(|c| c.start_ms.max(check.end_ms))
+                .min();
+            let first = states.partition_point(|s| s.0 <= check.end_ms);
+            states[first..]
+                .iter()
+                .take_while(|s| next.is_none_or(|next| s.0 < next))
+                .filter(|s| self.walk(s.0).is_some_and(|began| began >= check.end_ms))
+                .find_map(|s| known(&s.1))
+        } else {
+            let (at, before) = match boundary {
+                Boundary::Start(check) => (check.start_ms, check.start_ms),
+                _ => (self.seen.duration_ms, u64::MAX),
+            };
+            let last = (self.commands.iter())
+                .filter(|c| c.start_ms < before)
+                .map(|c| c.end_ms)
+                .max()
+                .unwrap_or_default();
+            let end = states.partition_point(|s| s.0 < at);
+            states[..end]
+                .iter()
+                .rev()
+                .take_while(|s| s.0 >= last)
+                .filter(|s| self.walk(s.0).is_some_and(|began| began >= last))
+                .find_map(|s| known(&s.1))
+        };
+        found.ok_or(why)
+    }
+
+    /// Whether the coordinator knows it, and its number.
+    fn state(&self, boundary: Boundary) -> Evidence<(bool, u64)> {
+        let (at, reported) = self.place(boundary);
+        match self.seen.file_states.binary_search_by_key(&at, |s| s.0) {
+            Ok(i) => self.seen.file_states[i].1.get().map(|n| (true, *n)),
+            Err(_) => match reported {
+                Some(n) => Ok((false, n)),
+                None => self.quiet(boundary).map(|n| (true, n)),
+            },
+        }
+    }
+
+    fn place(&self, boundary: Boundary) -> (u64, Option<u64>) {
+        match boundary {
+            Boundary::Start(c) => (c.start_ms, c.start_state),
+            Boundary::End(c) => (c.end_ms, c.end_state),
+            Boundary::Stop(state) => (self.seen.duration_ms, state),
+        }
     }
 
     /// State numbers have separate namespaces. An observation supersedes
     /// a claim at the same boundary, even when that leaves no common source.
-    fn unchanged(
-        &self,
-        a: (u64, Option<u64>),
-        b: (u64, Option<u64>),
-        comparison: Comparison,
-    ) -> Evidence<bool> {
-        let state = |(at, reported): (u64, Option<u64>)| match self
-            .seen
-            .file_states
-            .binary_search_by_key(&at, |&(ms, _)| ms)
-        {
-            Ok(i) => self.seen.file_states[i].1.get().map(|n| (true, *n)),
-            Err(_) => reported.map(|n| (false, n)).ok_or(Reason::MissingState),
-        };
-        let (source, left) = state(a)?;
-        let (other, right) = state(b)?;
+    fn unchanged(&self, a: Boundary, b: Boundary, comparison: Comparison) -> Evidence<bool> {
+        let (mut source, mut left) = self.state(a)?;
+        let (other, mut right) = self.state(b)?;
         if source != other {
-            return Err(Reason::DifferentSources);
+            // Another reading may replace the claim. A claim replaces nothing.
+            let claimed = if source { b } else { a };
+            let n = self.quiet(claimed).map_err(|_| Reason::DifferentSources)?;
+            *(if source { &mut right } else { &mut left }) = n;
+            source = true;
         }
+        let (a, b) = (self.place(a), self.place(b));
         if matches!(comparison, Comparison::Endpoints) || left != right {
             return Ok(left == right);
         }
@@ -195,8 +279,8 @@ impl<'a> FileStates<'a> {
                 // The check itself could have produced the change, or an
                 // overlapping edit could have left the new version untested.
                 self.unchanged(
-                    (cmd.start_ms, cmd.start_state),
-                    (cmd.end_ms, cmd.end_state),
+                    Boundary::Start(cmd),
+                    Boundary::End(cmd),
                     Comparison::DuringCheck,
                 )
                 .and_then(|same| same.then_some(()).ok_or(Reason::ConcurrentChange))
@@ -246,8 +330,8 @@ impl<'a> FileStates<'a> {
         };
         run.coverage?;
         if self.unchanged(
-            (check.end_ms, check.end_state),
-            (self.seen.duration_ms, last),
+            Boundary::End(check),
+            Boundary::Stop(last),
             Comparison::Endpoints,
         )? {
             Ok(result)
@@ -294,8 +378,8 @@ impl<'a> FileStates<'a> {
             }
             previous.coverage?;
             if self.unchanged(
-                (prior.end_ms, prior.end_state),
-                (current.start_ms, current.start_state),
+                Boundary::End(prior),
+                Boundary::Start(current),
                 Comparison::Endpoints,
             )? {
                 run.coverage?;

@@ -9,6 +9,7 @@ sys.excepthook = lambda *_: os._exit(127)
 
 import io
 import json
+import queue
 import select
 import socket
 import subprocess
@@ -88,6 +89,7 @@ def unsent():
 def leave(status):
     """End like the program. What it left unfinished goes to the coordinator as
     an unfinished line, which it checks for grader markers and never keeps."""
+    settle_activity()
     if (left := unsent() + printed) and output.acquire(timeout=0.1):
         data = line(dropped=left.decode(errors="surrogateescape"))
         data = data[:most - 1].rstrip(b"\n")
@@ -104,6 +106,7 @@ def leave(status):
 def finish(answer):
     """The answer counts. What was left behind goes with it for the same check,
     but never at its expense."""
+    settle_activity()
     fields = dict(answer=answer.decode(errors="surrogateescape"))
     try:
         room = settings["max_request"] - len(line(dropped="", **fields))
@@ -121,6 +124,231 @@ def finish(answer):
     # that does not read the reply, and then the answer would be lost.
     settled.wait()
     os._exit(0)
+
+
+def clock():
+    """The clock of the coordinator, and how far the time of day is from it."""
+    boot = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    return boot, time.time_ns() - boot
+
+
+def short(text, most):
+    """The text, or what stands for it if the coordinator could not take it."""
+    data = text.encode(errors="surrogatepass")
+    if len(data) <= most and "\0" not in text and data.decode(errors="ignore") == text:
+        return text
+    import hashlib
+    return "#" + hashlib.sha256(data).hexdigest()
+
+
+def outcome(code):
+    """From 126 on, a shell reports that a command did not start or was killed."""
+    return "passed" if code == 0 else "failed" if 0 < code < 126 else "unfinished"
+
+
+class Call:
+    """One call of a tool, as a row of the report. It begins with the reply that
+    asked for it. Without an end, nothing after it can be known."""
+
+    def __init__(self, asked, name, given):
+        self.asked, self.shift = asked
+        self.start, self.end = self.asked // 10**6, None
+        self.status = "background"
+        self.shell = self.result = None  # Only of a command in the background.
+        line, folder = given.get("command"), given.get("workdir")
+        self.line = line if name in ("shell", "bash") and isinstance(line, str) else None
+        self.folder = "/"
+        if self.line is None:
+            self.step = ["harness", short(name, 100)]
+        else:
+            self.step = short(line, 8192)
+            if "&>" in self.step:
+                self.step = ["/usr/bin/bash", "-c", self.step]  # No other shell reads it like that.
+            folder = folder if isinstance(folder, str) else ""
+            folder = os.path.normpath(os.path.join(os.getcwd(), folder))
+            self.folder = "/" + short(folder, 4096).lstrip("/")
+
+    def times(self, seen, given):
+        """Take its times, in the time of day. Whether they can be trusted."""
+        now, shift = seen
+        # The clock of the computer may be corrected slowly, but not set.
+        if abs(shift - self.shift) > 5 * 10**6 + (now - self.asked) // 1000:
+            return False
+        start, end = ((given[key] * 10**6 - shift) // 10**6 for key in ("start", "end"))
+        self.start = min(max(start, self.asked // 10**6), now // 10**6)
+        self.end = min(max(end, self.start), now // 10**6)
+        return True
+
+    def row(self):
+        known = self.status not in ("running", "background")
+        return dict(start_ms=self.start, end_ms=self.end if known else None, steps=[self.step],
+                    cwd=self.folder, status=self.status, start_state=None, end_state=None)
+
+
+class Activity:
+    """What OpenCode says about its tools, for the coordinator to read after the
+    stop. A claim, like everything from here. It has its own thread, and no fault
+    in it may cost the answer."""
+    soon = 0.5  # Seconds until a command that still runs is worth a look.
+
+    def __init__(self, path):
+        self.path, self.todo = path, queue.SimpleQueue()
+        self.calls, self.waiting = [], []  # All, and those without an event.
+        self.body, self.text = "", None
+        self.look, self.pause = None, 0
+        self.over = threading.Event()
+        threading.Thread(target=self.guard, args=(self.work,), daemon=True).start()
+
+    def note(self, *what):
+        if not self.over.is_set():
+            self.todo.put((clock(), *what))
+
+    def guard(self, work, *args):
+        try:
+            return work(*args)
+        except Exception:
+            self.over.set()
+            try:
+                os.unlink(self.path)  # Better no report than a wrong one.
+            except OSError:
+                pass
+
+    def work(self):
+        while not self.over.is_set():
+            # The end can come without a warning. Until then this is complete.
+            if self.todo.empty():
+                self.write()
+            left = self.look and max(0, self.look - time.monotonic())
+            try:
+                at, act, *args = self.todo.get(timeout=left)
+            except queue.Empty:
+                self.find()
+                continue
+            if act is None:
+                self.write()
+                self.over.set()
+            else:
+                act(at, *args)
+
+    def write(self):
+        rows = [call.row() for call in sorted(self.calls, key=lambda call: call.start)]
+        text = encode(dict(format="activity-report-1", commands=rows, final_state=None))
+        if text != self.text:
+            with open(self.path + ".new", "wb") as file:
+                file.write(text)
+            os.replace(self.path + ".new", self.path)
+            self.text = text
+
+    def asked(self, at, calls):
+        for call in calls:
+            function = call["function"]
+            try:
+                given = json.loads(function["arguments"])
+            except ValueError:
+                given = None
+            new = Call(at, function["name"], given if isinstance(given, dict) else {})
+            new.id = call["id"]
+            self.calls.append(new)
+            self.waiting.append(new)
+        self.pause = self.soon
+        self.look = time.monotonic() + self.pause
+
+    def find(self):
+        """No event tells that a command runs. Its process does."""
+        searched = [call for call in self.waiting if call.line is not None
+                    and call.status == "background"]
+        for process in filter(str.isdigit, os.listdir("/proc")) if searched else ():
+            try:
+                with open(f"/proc/{process}/cmdline", "rb") as file:
+                    started = file.read().split(b"\0", 1)[1]
+                with open(f"/proc/{process}/stat", "rb") as file:
+                    ticks = int(file.read().rsplit(b")", 1)[1].split()[19])
+            except (OSError, IndexError):
+                continue  # It has just ended, or never was a command.
+            for call in searched:
+                if started == b"-c\0" + call.line.encode(errors="surrogatepass") + b"\0":
+                    call.status = "running"
+                    call.start = max(call.start, ticks * 1000 // os.sysconf("SC_CLK_TCK"))
+                    searched.remove(call)
+                    break
+        self.pause *= 2
+        self.look = time.monotonic() + self.pause if searched else None
+
+    def ended(self, at, part):
+        """The event of a call. It comes when the call is over."""
+        name, state = part["tool"], part["state"]
+        call = next((call for call in self.waiting if call.id == part["id"]), None)
+        if call is None:
+            raise ValueError("a call that nobody asked for")
+        self.waiting.remove(call)
+        done = state["status"] == "completed"
+        # Nothing ran: there is no such tool, or this was no command.
+        if not done and (name in ("shell", "bash") and call.line is None
+                         or state["error"].startswith("No tool named ")):
+            self.calls.remove(call)
+            return
+        call.status = "background"
+        known = call.times(at, state["time"])
+        if call.line is None:
+            if known:
+                call.status = "passed" if done else "failed"
+            return
+        about = state["metadata"].get("metadata") or {} if done else {}
+        if about.get("status") == "running":
+            call.shell, call.end = about["shellID"], None
+            self.follow(call, about["pid"])
+            self.results(at, self.body)
+        elif known:
+            call.status = outcome(about["exit"]) if "exit" in about else "unfinished"
+
+    def follow(self, call, process):
+        """Watch a command in the background until it ends."""
+        try:
+            watch = select.poll()
+            watch.register(os.pidfd_open(process), select.POLLIN)
+        except ProcessLookupError:
+            self.gone(clock(), call)
+            return
+        call.status = "running"
+
+        def wait():
+            watch.poll()
+            self.note(self.gone, call)
+        threading.Thread(target=self.guard, args=(wait,), daemon=True).start()
+
+    def gone(self, at, call):
+        call.end = max(call.start, at[0] // 10**6)
+        call.status = call.result or "background"
+
+    def results(self, at, body):
+        """OpenCode tells the model how a command in the background ended."""
+        self.body = body
+        unknown = [call for call in self.calls if call.shell and not call.result]
+        messages = json.loads(body)["messages"] if unknown and body else []
+        texts = [message["content"] for message in messages if message["role"] == "user"]
+        close = "\n</background-result>"
+        for call in unknown:
+            start = f'<background-result kind="shell" id="{call.shell}" state="completed" '
+            for text in texts:
+                if text.startswith(start) and text.endswith(close):
+                    # Only a failure has this last line, with the name of a signal.
+                    last = text.removesuffix(close).rsplit("\n", 1)[-1]
+                    code = last.removeprefix("Exit code: ")
+                    call.result = (outcome(int(code)) if code.isdecimal() else
+                                   "passed" if code == last else "unfinished")
+                    if call.end is not None:
+                        call.status = call.result
+
+
+def note(what, *args):
+    if activity:
+        activity.note(getattr(activity, what), *args)
+
+
+def settle_activity():
+    if activity:
+        activity.note(None)
+        activity.over.wait(grace)
 
 
 def events(reply, number):
@@ -196,7 +424,8 @@ class Handler(BaseHTTPRequestHandler):
         self.check(size)
         self.server.number += 1
         number = self.server.number
-        request = line(infer=dict(id=number, input=kept[start:].decode()))
+        body = kept[start:].decode()
+        request = line(infer=dict(id=number, input=body))
         self.check(len(request))
         with output:
             # A call must not cost anything if nobody waits for the reply. A
@@ -206,6 +435,7 @@ class Handler(BaseHTTPRequestHandler):
             kept.clear()
             settled.clear()
             write(request)
+        note("results", body)
         try:
             # The program can close its connection and go on without a reply.
             # The coordinator sends nothing before it has read the request.
@@ -227,6 +457,7 @@ class Handler(BaseHTTPRequestHandler):
         # The first write to a closed connection does not fail.
         if closed(self.connection):
             raise ConnectionError("nobody waits for the reply")
+        note("asked", reply["choices"][0]["message"].get("tool_calls") or [])
         self.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n"
                          b"Content-Length: %d\r\n\r\n%b" % (len(data), data))
 
@@ -306,6 +537,8 @@ class Events:
             if kind not in ("step_start", "text", "tool_use", "step_finish"):
                 continue
             part = event["part"]
+            if kind == "tool_use":
+                note("ended", part)
             if kind == "step_start":
                 self.step, self.text = part["messageID"], b""
                 self.reason, self.called = None, False
@@ -398,5 +631,6 @@ def run():
     finish(answer.answer())
 
 
+activity = settings["activity"] and Activity(settings["activity"])
 server = Provider(("127.0.0.1", 0), Handler)
 run()

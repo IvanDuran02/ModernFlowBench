@@ -9,7 +9,10 @@ use crate::{
         tests::{Account, demand, setup},
     },
 };
-use modernflowbench_core::suite::fixture::subscription_request;
+use modernflowbench_core::suite::{
+    activity::{Activity, Reason, Status},
+    fixture::subscription_request,
+};
 use std::{
     ffi::OsString,
     fs,
@@ -104,6 +107,18 @@ fn run_with(
     cancel: &AtomicBool,
     reply: &mut dyn FnMut(usize) -> Value,
 ) -> (Trial, Vec<Value>) {
+    let (trial, seen, _) = record(program, plan, change, cancel, reply);
+    (trial, seen)
+}
+
+/// The same with what was recorded about its time.
+fn record(
+    program: Installed,
+    plan: &Locked,
+    change: &dyn Fn(&str) -> String,
+    cancel: &AtomicBool,
+    reply: &mut dyn FnMut(usize) -> Value,
+) -> (Trial, Vec<Value>, Activity) {
     let scratch = Scratch::new();
     let account = Account::new(20, 20);
     let limits = room(account.limits());
@@ -124,7 +139,9 @@ fn run_with(
     let inference = account.inference(&turn, &mut provider).unwrap();
     let trial = runner.run(turn, Some(inference), cancel).unwrap();
     assert_eq!(account.broker.calls(), Ok(seen.len() as u64));
-    (trial, seen)
+    let receipt = &runner.receipts().unwrap()[0];
+    let activity = runner.activity(receipt).unwrap().unwrap();
+    (trial, seen, activity)
 }
 
 /// What the tools of the reply before this request gave back.
@@ -240,10 +257,20 @@ fn opencode_survives_calls_that_nobody_offered() {
         says("ok"),
     ];
     let plan = plan(MODEL, 60);
-    let (trial, seen) = run(&plan, &NEVER, &mut |n| script[n].clone());
+    let same = str::to_owned;
+    let reply = &mut |n: usize| script[n].clone();
+    let (trial, seen, activity) = record(agent(&plan), &plan, &same, &NEVER, reply);
     let report = trial.report();
     assert_eq!(report.end, End::Collected, "{report:?}");
     assert_eq!(seen.len(), 4);
+    // Only one of the first five did anything. No rule knows the next three.
+    let commands = activity.commands().unwrap().iter();
+    let ran: Vec<_> = commands
+        .map(|c| (c.programs[0].as_deref(), c.status))
+        .collect();
+    let refused = (None, Status::Failed);
+    let (echo, ls) = ((Some("echo"), Status::Passed), (Some("ls"), Status::Passed));
+    assert_eq!(ran, [echo, refused, refused, refused, ls]);
     // OpenCode repairs one name, cleans another and reports the rest.
     let names = names(&seen[1]);
     assert_eq!(
@@ -730,4 +757,115 @@ fn opencode_asks_for_exactly_the_model_and_effort_of_the_plan() {
             assert_eq!(sent, effort);
         }
     }
+}
+
+/// Tests of the project that a file written by OpenCode decides.
+const CHECK: &str = "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest";
+
+fn tests(body: &str) -> Value {
+    let text = format!(
+        "import time, unittest\n\nclass Rates(unittest.TestCase):\n    def test_rates(self):\n        {body}\n"
+    );
+    calls(&[(
+        "write",
+        json!({"path":"/work/test_rates.py","content":text}),
+    )])
+}
+
+/// Long enough for a look at the files during every call.
+fn slowly(script: &[Value], n: usize) -> Value {
+    sleep(Duration::from_millis(300));
+    script[n].clone()
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_shows_where_its_time_goes() {
+    let script = [
+        calls(&[
+            ("read", json!({"path":"/work/src/rates.def"})),
+            ("glob", json!({"pattern":"**/*.def"})),
+        ]),
+        tests("time.sleep(0.4); self.fail()"),
+        shell(CHECK),
+        tests("time.sleep(0.4)"),
+        shell(CHECK),
+        shell(CHECK),
+        says("ok"),
+    ];
+    let plan = plan(MODEL, 60);
+    let same = str::to_owned;
+    let reply = &mut |n| slowly(&script, n);
+    let (trial, _, activity) = record(agent(&plan), &plan, &same, &NEVER, reply);
+    let report = trial.report();
+    assert_eq!(report.end, End::Collected, "{report:?}");
+    let groups: Vec<_> = activity
+        .commands()
+        .unwrap()
+        .iter()
+        .map(|c| c.group)
+        .collect();
+    let summary = activity.summary();
+    let (split, checks) = (summary.split.get().unwrap(), summary.checks.get().unwrap());
+    println!("{}", json!(summary));
+    assert_eq!(groups.len(), 7);
+    assert_eq!((checks.passed, checks.failed), (2, 1));
+    assert_eq!((checks.unfinished, checks.unknown_outcome), (0, 0));
+    assert!((1200..6000).contains(&split.checks_ms), "{split:?}");
+    assert!((2100..4000).contains(&split.model_ms), "{split:?}");
+    assert!((1..3000).contains(&split.other_tools_ms), "{split:?}");
+    assert_eq!((split.unknown_ms, split.mixed_ms), (0, 0));
+    // The third run had nothing new to find.
+    assert_eq!(checks.repeats.get().unwrap().count, 1);
+    assert_eq!(json!(checks.final_version)["value"], "passed");
+    // Between a reply and the next request, almost all of the time has a name.
+    let between = *summary.between_calls_ms.get().unwrap();
+    let named = split.checks_ms + split.other_tools_ms;
+    assert!(
+        named <= between && between - named < 1500,
+        "{between} {split:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_shows_a_check_that_moved_to_the_background() {
+    let late = json!({"command":CHECK,"timeout":200});
+    let script = [
+        tests("time.sleep(1.5)"),
+        calls(&[("shell", late)]),
+        says("waiting"),
+        says("ok"),
+    ];
+    let plan = plan(MODEL, 60);
+    let same = str::to_owned;
+    let reply = &mut |n| slowly(&script, n);
+    let (trial, _, activity) = record(agent(&plan), &plan, &same, &NEVER, reply);
+    let report = trial.report();
+    assert_eq!(report.end, End::Collected, "{report:?}");
+    let summary = activity.summary();
+    println!("{}", json!(summary));
+    let checks = summary.checks.get().unwrap();
+    assert_eq!(activity.missing_end_from_ms(), None);
+    assert_eq!((checks.passed, checks.failed, checks.unfinished), (1, 0, 0));
+    assert!((1500..5000).contains(&summary.split.get().unwrap().checks_ms));
+    assert_eq!(json!(checks.final_version)["value"], "passed");
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_shows_a_check_that_the_deadline_cut_off() {
+    let script = [tests("time.sleep(60)"), shell(CHECK)];
+    let plan = plan(MODEL, 8);
+    let same = str::to_owned;
+    let reply = &mut |n| slowly(&script, n);
+    let (trial, _, activity) = record(agent(&plan), &plan, &same, &NEVER, reply);
+    let report = trial.report();
+    assert_eq!(report.end, End::Timeout, "{report:?}");
+    let summary = activity.summary();
+    println!("{}", json!(summary));
+    let checks = summary.checks.get().unwrap();
+    assert_eq!((checks.passed, checks.failed, checks.unfinished), (0, 0, 1));
+    assert!(summary.split.get().unwrap().checks_ms > 2000);
+    assert_eq!(checks.final_version.get().unwrap_err(), Reason::Unfinished);
 }

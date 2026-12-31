@@ -5,13 +5,14 @@ import json
 import os
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
 from collections import Counter
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -88,23 +89,57 @@ with tempfile.TemporaryDirectory() as directory:
 
 
 def check_unmodified(root):
-    """A script that fails without a mistake would seem to catch every mistake."""
+    """Run what the entries need, all of it and nothing else, on the sources without a mistake.
+
+    A test that fails, hangs or is missing there would seem to catch every mistake."""
+    entries = [(crate, "file", "right", "wrong", test) for crate, test in [
+        ("cli", "second"), ("cli", "first"), ("cli", "second"), ("core", "third"), ("core", "memory.rs"),
+        ("core", "check-suite.py"), ("repo", "check-suite.py"),
+    ]]
+    cargo = ["cargo", "test", "--offline", "--locked", "-p"]
+    library = [*cargo, "modernflowbench", "--lib", "--", "first", "second"]
+    core = [*cargo, "modernflowbench-core", "--lib", "--", "third"]
+    memory = [*cargo, "modernflowbench-core", "--features", "fixture-tests", "--test", "memory", "--"]
+    script = [sys.executable, "-I", "scripts/check-suite.py"]
+    names = {"first": "tests::first: test\ntests::second: test\n", "third": "third: test\n", "--list": "measures: test\n"}
     ran = []
 
-    def run(work, crate, test, limit=None):
-        ran.append(test)
-        return subprocess.CompletedProcess([], int(test == "check-prepared.py"), "output", "reason")
+    def prepared(entries, broken=None, slow=None, ignored="", names=names):
+        work = root / "base"
+        ran.clear()
 
-    def assigned(*scripts):
-        return [case for case in cases if case[4] in scripts]
+        def start(command, *, cwd, env, timeout, **_):
+            assert (cwd, env["CARGO_TARGET_DIR"]) == (work, str(work / "target")), "use the copy that the replays get"
+            if "--list" in command:
+                listed = names[command[command.index("--") + 1]]
+                return subprocess.CompletedProcess(command, 0, ignored if "--ignored" in command else listed)
+            ran.append((command, timeout))
+            if command == slow:
+                raise subprocess.TimeoutExpired(command, timeout)
+            return subprocess.CompletedProcess(command, int(command == broken), "output", "reason")
 
-    prepare = runner["prepare"]
-    with patch.dict(prepare.__globals__, {"run": run}):
-        prepare(root / "passing", assigned("check-report-command.py", "check-suite.py"))
-        assert ran.count("check-report-command.py") == ran.count("check-suite.py") == 1, "run each script once"
-        assert "check-preflight.py" not in ran, "leave out what no assigned mistake needs"
-        error = rejected(prepare, root / "failing", assigned("check-prepared.py"))
-        assert error == "check-prepared.py fails without a mistake\noutput\nreason", error
+        try:
+            with patch.object(subprocess, "run", start):
+                runner["prepare"](work, entries)
+        except Exception as error:
+            return str(error)
+        finally:
+            shutil.rmtree(work)
+
+    assert prepared(entries) is None, "accept tests that pass"
+    commands = {"cli": library, "core": core, "memory.rs": memory, "check-suite.py": script}
+    assert ran == [(command, 600) for command in commands.values()], f"each needed test once: {ran}"
+    assert prepared([]) is None and not ran, "nothing to run without entries"
+    for name, command in commands.items():
+        error = prepared(entries, broken=command)
+        assert error == f"{name} fails without a mistake\noutput\nreason", error
+        error = prepared(entries, slow=command)
+        assert error == f"{name} needs over 600 seconds without a mistake", error
+    # Cargo also succeeds if a name matches nothing, only a longer name or an ignored test.
+    error = prepared(entries, names={**names, "first": "tests::first: test\ntests::second_half: test\n"})
+    assert error == "Missing tests in cli : ['second']", error
+    error = prepared(entries, ignored="tests::first: test\n")
+    assert error == "Missing tests in cli : ['first']", error
 
 
 with tempfile.TemporaryDirectory() as directory:
@@ -112,30 +147,30 @@ with tempfile.TemporaryDirectory() as directory:
 
 
 def check_limits(root):
-    """The first run builds everything and runs all tests. A mistake that hangs is stopped much earlier."""
-    limits, slow = [], []
-    failed = "\nfailures:\n    tests::parent\n\ntest result: FAILED."
+    """A mistake that hangs is stopped much earlier than the first run, and the reason stays readable."""
+    limits = []
 
     def start(command, timeout=None, **_):
         limits.append(timeout)
-        if command[-1] in slow:
-            raise subprocess.TimeoutExpired(command, timeout)
-        return subprocess.CompletedProcess(command, 101 if command[-1] == "parent" else 0, failed, "")
+        return subprocess.CompletedProcess(command, 101, "\nfailures:\n    tests::parent\n\ntest result: FAILED.", "")
 
+    (root / "sample").write_text("right")
     with patch.object(subprocess, "run", start), redirect_stdout(None):
-        runner["prepare"](root / "base")
-        assert len(limits) > 3 and set(limits) == {600}, f"limits without a mistake: {limits}"
-        limits.clear()
-        (root / "sample").write_text("right")
         runner["replay"](root, [("repo", "sample", "right", "wrong", "parent")], [0])
-        assert limits == [180], f"limit of one mistake: {limits}"
-        slow.append("")
+    assert limits == [180], f"limit of one mistake: {limits}"
+
+    # Children of Cargo outlive a time limit and can write while their folder is deleted.
+    main, reason = runner["main"], "cli needs over 600 seconds without a mistake"
+    busy = OSError(39, "Directory not empty")
+    with patch.dict(os.environ, TMPDIR=str(root)), patch.object(sys, "argv", ["check-mutations.py", "--grading"]), \
+            patch.dict(main.__globals__, prepare=Mock(side_effect=RuntimeError(reason))), \
+            patch.object(os, "rmdir", side_effect=busy):
         try:
-            runner["prepare"](root / "slow")
+            main()
             error = None
         except Exception as raised:
             error = str(raised)
-        assert error == "cli needs over 600 seconds without a mistake", error
+    assert error == reason, error
 
 
 with tempfile.TemporaryDirectory() as directory:
@@ -209,8 +244,9 @@ def check_selection(root):
     change("setup", "sample!", [2])
     for event in ("push", "workflow_dispatch"):
         assert runner["selection"](event, False, root, rows)[0] == all_rows, "main, tags and manual need all"
-    change(source + "a.rs", "a!", [0])
-    change(source + "check_b.rs", "#[test] fn tests_b() { check(); }", [1])
+    change(source + "a.rs", "a!", [0], "0 new or changed entries, 1 source, 0 test, 0 sample;")
+    change(source + "check_b.rs", "#[test] fn tests_b() { check(); }", [1],
+           "0 new or changed entries, 0 source, 1 test, 0 sample;")
     change(source + "check_b.rs", "fn tests_b() {}", all_rows, "could not locate every test")
     change("scripts/example.py", "assert 1", [2])
     change("crates/bench-core/tests/memory.rs", "#[test] fn measures() { changed(); }", [3])
@@ -245,7 +281,7 @@ def check_selection(root):
     # Insertion shifts the indices of unchanged entries. Change one old entry too.
     rows.insert(0, c)
     rows[2] = (*b[:3], "changed", b[-1])
-    change(path, program(rows), [0, 2])
+    change(path, program(rows), [0, 2], "2 new or changed entries, 0 source, 0 test, 0 sample;")
     rows.pop(0)
     rows[1] = b
     # Exercise planning and the independent gate on a small merge with no
@@ -553,8 +589,13 @@ assert jobs["setup"] == {
 setup = yaml.load((ROOT / ".github/workflows/setup.yml").read_text(), Loader=yaml.BaseLoader)
 assert setup["on"] == {"push": {"branches": ["main"]}, "workflow_call": ""}, "run setup on every merge"
 assert "concurrency" not in setup and "concurrency" not in setup["jobs"]["setup"], "never coalesce setup"
-for check in ("check-mutations.py --check-catalog", "check-mutation-shards.py"):
-    assert f"scripts/{check}\n" in (ROOT / "setup").read_text(), f"setup must run {check}"
+# The shares run only what they need, so a test that fails beside others shows up only here.
+steps = "".join((ROOT / file).read_text() for file in ("setup", "scripts/check-rust.sh"))
+for check in ("./scripts/check-rust.sh", "cargo test --locked --workspace", "scripts/check-mutations.py --check-catalog"):
+    assert re.search(rf"^(?: *|.* ){re.escape(check)}$", steps, re.M), f"setup must run {check}"
+steps += (ROOT / "scripts/check-suite.py").read_text()  # It runs check-verifier.py.
+for script in sorted({case[4] for case in cases if case[4].endswith(".py")}):
+    assert f"scripts/{script}" in steps, f"setup must run {script}"
 release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
 allowed = {"contents": "read", "actions": "read"}
 assert jobs["regressions"]["permissions"] == release["jobs"]["checks"]["permissions"] == allowed, (
@@ -673,7 +714,7 @@ exec python3 "$@"
     program.write_text(r"""#!/bin/sh
 case "$1 $2" in
     "api repos/some/project/actions/workflows/ci.yml/runs?branch=main&event=$NEWER&status=success&per_page=1")
-        printf '%s\n' '{"workflow_runs": [{"head_sha": "0123456789", "created_at": "2026-12-30T22:17:00Z"}]}' ;;
+        printf '%s\n' "{\"workflow_runs\": [$LAST]}" ;;
     "api repos/some/project/actions/workflows/ci.yml/runs?branch=main&event=$OLDER&status=success&per_page=1")
         printf '%s\n' "{\"workflow_runs\": [$RUN]}" ;;
     "api repos/some/project/compare/0123456789...abcdef")
@@ -684,13 +725,20 @@ esac
     program.chmod(0o700)
     env = {"GITHUB_REPOSITORY": "some/project", "GITHUB_SHA": "abcdef",
            "PATH": f"{program.parent}{os.pathsep}{os.environ['PATH']}"}
-    # The last full run can be a scheduled or a manual one. There may be none of the other kind.
+    # The last full run can be a scheduled or a manual one. There may be none of the other kind, or none at all.
+    last = '{"head_sha": "0123456789", "created_at": "2026-12-30T22:17:00Z"}'
     earlier = '{"head_sha": "9876543210", "created_at": "2026-12-30T10:17:00Z"}'
-    for newer, older, run in [("schedule", "workflow_dispatch", earlier), ("workflow_dispatch", "schedule", earlier),
-                              ("schedule", "workflow_dispatch", "")]:
-        result = subprocess.run(covers["run"].split(), cwd=ROOT, env={**env, "NEWER": newer, "OLDER": older, "RUN": run},
+    title = "Merges since the last full run that passed"
+    merged = f"::notice title={title} (0123456)::Use 100%25 (#1)%0ANext (#2)\n"
+    for newer, older, runs, notice in [
+        ("schedule", "workflow_dispatch", (last, earlier), merged),
+        ("workflow_dispatch", "schedule", (last, earlier), merged),
+        ("schedule", "workflow_dispatch", (last, ""), merged),
+        ("schedule", "workflow_dispatch", ("", ""), f"::notice title={title}::No full run has passed yet\n"),
+    ]:
+        kinds = {"NEWER": newer, "OLDER": older, "LAST": runs[0], "RUN": runs[1]}
+        result = subprocess.run(covers["run"].split(), cwd=ROOT, env={**env, **kinds},
                                 capture_output=True, text=True, timeout=10)
-        assert result.stdout == ("::notice title=Merges since the last full run that passed (0123456)::"
-                                 "Use 100%25 (#1)%0ANext (#2)\n"), result
+        assert result.stdout == notice, result
 
 print(f"All {len(cases)} mutations covered exactly once in shares of {list(map(len, parts))}.")

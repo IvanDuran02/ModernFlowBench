@@ -60,10 +60,10 @@ The [activity record](roadmap/activity.md) shows how long the agent spent on che
 
 | What happened | What the report says |
 | --- | --- |
-| A tool is over | Its start and end by OpenCode's clock, limited to the time between the reply and the event. If the clock of the computer was set in between, the end counts as unknown |
+| A tool is over | Its start and end by OpenCode's clock. Both must lie between the reply that asked for it and the event. If they do not, or if the clock of the computer was set in between, its time is unknown |
 | A command exits with 0, or with 1 to 125 | `passed`, or `failed` |
 | It is killed, exits with 126 or more, or OpenCode could not start it | `unfinished`. A check did not come to a result |
-| It moves to the background | It runs until its process ends. How it ended is in a later message of OpenCode to the model |
+| It moves to the background | It runs until its process ends. How it ended is in a later message of OpenCode to the model. If the process still runs by then, its time is unknown |
 | It still runs at the deadline or a cancellation | `running`. Until its end OpenCode says nothing about it, so the relay looks for its process, first half a second after the reply. It counts as unfinished until the stop |
 | The model calls a tool that does not exist, or `shell` without a command | Nothing, because nothing ran |
 
@@ -72,7 +72,7 @@ The relay writes the report anew after each change, because a deadline comes wit
 Some things stay unknown or can mislead:
 
 - The outcome of `cargo test | tail`. OpenCode knows only the status of the whole line.
-- Everything after a command whose end nobody saw. That can be one that was asked for less than half a second before the deadline.
+- Everything after a command without a known end, unless another tool ran at that moment. Whenever OpenCode and the relay contradict each other, nobody picks one of them. The same happens to a command that was asked for less than half a second before the deadline.
 - A process that a command leaves behind on its own. OpenCode ends the others together with their shell. Its time counts as idle, and nothing shows that it changes a file.
 - The start of OpenCode, about one second, counts as idle.
 - Calls in one reply run at the same time. A check next to an edit has no clear version, unless no file changed.

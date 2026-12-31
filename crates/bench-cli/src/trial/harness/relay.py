@@ -146,6 +146,12 @@ def outcome(code):
     return "passed" if code == 0 else "failed" if 0 < code < 126 else "unfinished"
 
 
+def exited(process, wait=None):
+    watch = select.poll()
+    watch.register(process, select.POLLIN)
+    return bool(watch.poll(wait))
+
+
 class Call:
     """One call of a tool, as a row of the report. It begins with the reply that
     asked for it. Without an end, nothing after it can be known."""
@@ -154,7 +160,7 @@ class Call:
         self.asked, self.shift = asked
         self.start, self.end = self.asked // 10**6, None
         self.status = "background"
-        self.shell = self.result = None  # Only of a command in the background.
+        self.shell = self.process = self.result = None  # Of one in the background.
         line, folder = given.get("command"), given.get("workdir")
         self.line = line if name in ("shell", "bash") and isinstance(line, str) else None
         self.folder = "/"
@@ -169,14 +175,17 @@ class Call:
             self.folder = "/" + short(folder, 4096).lstrip("/")
 
     def times(self, seen, given):
-        """Take its times, in the time of day. Whether they can be trusted."""
+        """Take its times, in the time of day. If they contradict what happened
+        here between the reply and the event, nobody knows when it ran."""
         now, shift = seen
-        # The clock of the computer may be corrected slowly, but not set.
-        if abs(shift - self.shift) > 5 * 10**6 + (now - self.asked) // 1000:
+        start, end = (given[key] * 10**6 - shift for key in ("start", "end"))
+        # They are rounded, and the clock may be corrected slowly, but not set.
+        slack = 5 * 10**6 + (now - self.asked) // 1000
+        if (abs(shift - self.shift) > slack or start < self.asked - slack
+                or end < start or end > now + slack):
             return False
-        start, end = ((given[key] * 10**6 - shift) // 10**6 for key in ("start", "end"))
-        self.start = min(max(start, self.asked // 10**6), now // 10**6)
-        self.end = min(max(end, self.start), now // 10**6)
+        self.start = min(max(start, self.asked), now) // 10**6
+        self.end = min(max(end, self.asked), now) // 10**6
         return True
 
     def row(self):
@@ -288,31 +297,29 @@ class Activity:
             self.calls.remove(call)
             return
         call.status = "background"
-        known = call.times(at, state["time"])
-        if call.line is None:
-            if known:
-                call.status = "passed" if done else "failed"
-            return
         about = state["metadata"].get("metadata") or {} if done else {}
-        if about.get("status") == "running":
+        if not call.times(at, state["time"]):
+            pass
+        elif call.line is None:
+            call.status = "passed" if done else "failed"
+        elif about.get("status") == "running":
             call.shell, call.end = about["shellID"], None
             self.follow(call, about["pid"])
             self.results(at, self.body)
-        elif known:
+        else:
             call.status = outcome(about["exit"]) if "exit" in about else "unfinished"
 
     def follow(self, call, process):
         """Watch a command in the background until it ends."""
         try:
-            watch = select.poll()
-            watch.register(os.pidfd_open(process), select.POLLIN)
+            call.process = os.pidfd_open(process)
         except ProcessLookupError:
             self.gone(clock(), call)
             return
         call.status = "running"
 
         def wait():
-            watch.poll()
+            exited(call.process)
             self.note(self.gone, call)
         threading.Thread(target=self.guard, args=(wait,), daemon=True).start()
 
@@ -338,6 +345,9 @@ class Activity:
                                    "passed" if code == last else "unfinished")
                     if call.end is not None:
                         call.status = call.result
+                    elif not exited(call.process, 0):
+                        # It still runs, so one of the two is wrong.
+                        call.status = call.result = "background"
 
 
 def note(what, *args):

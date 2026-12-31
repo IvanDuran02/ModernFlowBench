@@ -217,79 +217,80 @@ fn at(row: &Value, key: &str) -> i64 {
 /// Waits until the test marks `go`.
 const WAITS: &str = "until [ -e go ]; do sleep 0.01; done; exit 3";
 
+/// The only row with this command.
+fn of<'a>(rows: &'a [Value], line: &str) -> &'a Value {
+    let mut found = rows.iter().filter(|row| row["steps"][0] == line);
+    let row = found.next().unwrap();
+    assert_eq!(found.next(), None);
+    row
+}
+
 #[test]
 fn opencode_leaves_the_end_of_a_background_command_to_its_process() {
-    let calls = [WAITS, "a", "b", "c", "d", "e", "f"].map(command);
-    let body = r#"def shell(n, line, code):
+    let body = r#"def shell(n, line):
     process = bash(line)
-    if code is None:
+    if line == "true":
         process.wait()
-    tell(f"call_{n}", "shell", {"command": line}, status="running", shellID=f"sh_{n}", pid=process.pid)
+    tell(f"call_{n}", "shell", {}, status="running", shellID=f"sh_{n}", pid=process.pid)
     return process
 def result(n, text):
     return (f'<background-result kind="shell" id="sh_{n}" state="completed" command="x">\n'
             f"{text}\n</background-result>")
 ask("prompt")
-first = shell(0, WAITS, 3)
+first = shell(0, WAITS)
 wait("go")
 first.wait()
-shell(1, "true", None)
-shell(2, "true", None)
-shell(3, "true", None)
-shell(5, "true", None)
-last = shell(6, "until [ -e end ]; do sleep 0.01; done", 0)
+for n in 1, 2, 3, 4:
+    shell(n, "true")
+last = shell(5, WAITS.replace("go", "end"))
 wait("then")
-results = [result(0, "text\n\nExit code: 3"), result(1, "Exit code: 7\n"),
-           result(2, "(no output)\n\nExit code: 137 (SIGKILL)"), result(3, "ok") + "cut off",
-           result(4, "x\n\nExit code: 2"), result(5, "x").replace("completed", "lost"),
-           result(6, "x\n")]
-ask("prompt", *results)
-shell(4, "true", None)
+ask("prompt", result(0, "text\n\nExit code: 3"), result(1, "Exit code: 7\n"),
+    result(2, "(no output)\n\nExit code: 137 (SIGKILL)"), result(3, "x") + "cut off",
+    result(4, "x").replace("completed", "lost"), result(5, "x"), result(6, "x\n\nExit code: 2"))
+shell(6, "true")
 open("end", "w").close()
 last.wait()
 done()"#
         .replace("WAITS", &json!(WAITS).to_string());
     let mut relay = start(&body);
     relay.asks(1);
-    relay.reply(1, &asks_for(&calls));
-    let running = rows(&relay, |rows| {
-        rows.first().is_some_and(|row| row["status"] == "running")
-    });
-    assert_eq!(running[0]["end_ms"], Value::Null);
+    relay.reply(
+        1,
+        &asks_for(&["0", "1", "2", "3", "4", "5", "6"].map(command)),
+    );
+    let count = |rows: &[Value], status| rows.iter().filter(|row| row["status"] == status).count();
+    let running = rows(&relay, |rows| count(rows, "running") == 1);
+    assert_eq!(of(&running, "0")["end_ms"], Value::Null);
     let left = boot_ms();
     relay.mark("go");
     // They are over, but nobody has said how they ended.
     let open = rows(&relay, |rows| {
-        let count = |status| rows.iter().filter(|row| row["status"] == status).count();
-        (count("background"), count("running")) == (6, 1)
+        of(rows, "5")["status"] == "running" && count(rows, "background") == 6
     });
     assert!(open.iter().all(|row| row["end_ms"].is_null()), "{open:?}");
     relay.mark("then");
     relay.asks(2);
-    // The last one still runs, whatever OpenCode says about it.
-    let told = rows(&relay, |rows| rows[0]["status"] == "failed");
-    assert!(
-        told.iter().any(|row| row["status"] == "running"),
-        "{told:?}"
-    );
     let sent = boot_ms();
     relay.reply(2, &asks_for(&[]));
     answers(&mut relay);
     let rows = rows(&relay, |_| true);
-    assert_eq!(
-        statuses(&rows),
-        [
-            "failed",
-            "passed",
-            "unfinished",
-            "background",
-            "failed",
-            "background",
-            "passed"
-        ]
-    );
-    assert!(left <= at(&rows[0], "end_ms") && at(&rows[0], "end_ms") <= sent);
-    assert_eq!(rows[3]["end_ms"], Value::Null);
+    let ends = [
+        ("0", "failed"),
+        ("1", "passed"),
+        ("2", "unfinished"),
+        ("3", "background"),
+        ("4", "background"),
+        // It still ran when OpenCode said that it had passed.
+        ("5", "background"),
+        ("6", "failed"),
+    ];
+    for (line, status) in ends {
+        let row = of(&rows, line);
+        assert_eq!(row["status"], status, "{line}");
+        assert_eq!(row["end_ms"].is_null(), status == "background", "{line}");
+    }
+    let end = at(of(&rows, "0"), "end_ms");
+    assert!(left <= end && end <= sent);
 }
 
 #[test]
@@ -335,37 +336,59 @@ done()"#
 }
 
 #[test]
-fn opencode_times_need_a_steady_clock() {
-    let calls = ["a", "b", "c"].map(command);
-    let body = r#"ask("prompt")
+fn opencode_times_that_contradict_the_relay_stay_unknown() {
+    let calls = ["drift", "early", "late", "backwards", "good", "set"].map(command);
+    let body = r#"def ran(n, **times):
+    tell(f"call_{n}", "shell", {}, status="completed", exit=0, **times)
+ask("prompt")
+time.sleep(0.05)
+open("drift", "w").close()
+ran(0)
+ran(1, start=now() - 1000)
+ran(2, end=now() + 1000)
+ran(3, end=now() - 20)
+ran(4)
 wait("go")
-tell("call_0", "shell", {"command": "a"}, status="completed", exit=0, start=1, end=now() + 10**6)
-open("slow", "w").close()
-tell("call_1", "shell", {"command": "b"}, status="completed", exit=0)
-wait("then")
 open("set", "w").close()
-tell("call_2", "shell", {"command": "c"}, status="completed", exit=0)
+ran(5)
 done()"#;
-    let moved = "time.time_ns() - boot + 4 * 10**6 * os.path.exists('slow') + 10**9 * os.path.exists('set')";
+    let moved = "time.time_ns() - boot + 4 * 10**6 * os.path.exists('drift') + 10**9 * os.path.exists('set')";
     let mut relay = changed(body, "time.time_ns() - boot", moved);
     relay.asks(1);
     let replied = boot_ms();
     relay.reply(1, &asks_for(&calls));
-    sleep(Duration::from_millis(20));
-    relay.mark("go");
-    let two = rows(&relay, |rows| {
-        rows.iter().filter(|row| row["status"] == "passed").count() == 2
+    rows(&relay, |rows| {
+        rows.len() == 6 && of(rows, "good")["status"] == "passed"
     });
-    // Its own times are only used between the reply and the event.
-    let first = two.iter().find(|row| row["steps"][0] == "a").unwrap();
-    assert!(at(first, "start_ms") >= replied && at(first, "start_ms") < replied + 20);
-    assert!(at(first, "end_ms") >= replied + 20 && at(first, "end_ms") <= boot_ms());
-    relay.mark("then");
+    relay.mark("go");
     answers(&mut relay);
     let rows = rows(&relay, |_| true);
-    let last = rows.iter().find(|row| row["steps"][0] == "c").unwrap();
-    assert_eq!(last["status"], "background");
-    assert_eq!(last["end_ms"], Value::Null);
+    assert_eq!(of(&rows, "drift")["status"], "passed");
+    for line in ["early", "late", "backwards", "set"] {
+        let row = of(&rows, line);
+        assert_eq!(row["status"], "background", "{line}");
+        assert_eq!(row["end_ms"], Value::Null);
+        // Nobody knows when it ran, only that it was asked for.
+        let start = at(row, "start_ms");
+        assert!(replied <= start && start < at(of(&rows, "drift"), "start_ms"));
+    }
+}
+
+#[test]
+fn opencode_times_never_leave_the_trial() {
+    let body = r#"ask("prompt")
+tell("call_0", "shell", {}, status="completed", exit=0, start=now() - 1000, end=now() + 1000)
+done()"#;
+    // A small difference is allowed. Here it is a large one.
+    let mut relay = changed(body, "slack = 5 * 10**6", "slack = 10**12");
+    relay.asks(1);
+    let replied = boot_ms();
+    relay.reply(1, &asks_for(&[command("a")]));
+    answers(&mut relay);
+    let seen = boot_ms();
+    let rows = rows(&relay, |_| true);
+    let (start, end) = (at(&rows[0], "start_ms"), at(&rows[0], "end_ms"));
+    assert!(replied <= start && start <= end && end <= seen, "{rows:?}");
 }
 
 #[test]
@@ -390,11 +413,9 @@ fn opencode_answers_without_a_report() {
 
 #[test]
 fn only_opencode_gets_a_report_from_the_relay() {
-    let scratch = Scratch::new();
-    let path = scratch.0.join("program");
-    fs::write(&path, "").unwrap();
-    let agent = agent(&path);
-    let other = Installed::pinned(tools(&path).unwrap(), agent.policy, None);
+    let path = Path::new("/usr/bin/true");
+    let policy = agent(path).policy;
+    let other = Installed::pinned(tools(path).unwrap(), policy, None);
     let relay = |agent: &Installed| String::from_utf8(agent.relay()).unwrap();
     assert!(!relay(&other).contains(NAME));
 }

@@ -3879,6 +3879,8 @@ CASES = [
      "shell_lines_match_the_hand_labels_and_outcomes"),
     ("core", "suite/activity/commands.rs", 'true => args.any(same)', 'true => args.next().is_some_and(same)',
      "shell_lines_match_the_hand_labels_and_outcomes"),
+    ("core", "suite/activity/commands.rs", 'args.any(same)', 'args.next_back().is_some_and(same)',
+     "shell_lines_match_the_hand_labels_and_outcomes"),
     ("core", "suite/activity/commands.rs", 'args.any(same)', 'true',
      "shell_lines_match_the_hand_labels_and_outcomes"),
     ("core", "suite/activity/commands.rs", 'args.next().is_some_and(same)', 'args.any(same)',

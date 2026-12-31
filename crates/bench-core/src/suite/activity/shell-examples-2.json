@@ -39,6 +39,7 @@
   ["cargo fmt", "passed", "other_tools", "passed", ["cargo fmt"]],
   ["cargo fmt --all --check", "failed", "checks", "failed", ["cargo fmt ... --check"]],
   ["cargo fmt -p parcel -- --check", "failed", "checks", "failed", ["cargo fmt ... --check"]],
+  ["cargo fmt --check -- --color never", "failed", "checks", "failed", ["cargo fmt ... --check"]],
   ["cargo fmt -- --color never --check && cargo test", "passed", "checks", "passed", ["cargo fmt ... --check","cargo test"]],
   ["cargo fmt -p parcel", "passed", "other_tools", "passed", ["cargo fmt"]],
   ["cargo fmt -p parcel && echo --check", "passed", "other_tools", "passed", ["cargo fmt","echo"]],

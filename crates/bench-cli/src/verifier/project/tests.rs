@@ -191,9 +191,9 @@ fn idle<'a>(store: &'a Store, base: &'a Tree, record: &'a Record, tool: &Path) -
                 cpu_millis: 1000,
                 ram_bytes: 512 << 20,
                 processes: 48,
-                // Three files and five folders with packages stay all the time.
-                scratch_bytes: (256 << 20) + 3 * 4096,
-                files: base.files().len() as u64 + 1 + 8,
+                // Four files and five folders with packages stay all the time.
+                scratch_bytes: (256 << 20) + 4 * 4096,
+                files: base.files().len() as u64 + 1 + 9,
             },
             committed: Limits::default(),
             emergency: Limits::default(),

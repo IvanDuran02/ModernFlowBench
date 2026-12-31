@@ -11,6 +11,7 @@ import fcntl
 import io
 import json
 import queue
+import resource
 import select
 import socket
 import struct
@@ -164,6 +165,8 @@ def exit_code(process):
         data = bytearray(struct.pack("=Q56x", known))
         try:
             fcntl.ioctl(process, get, data)
+        except ProcessLookupError:
+            data = bytes(64)  # Nothing yet. Somebody collects it at this moment.
         except OSError:
             return None
     mask, status = struct.unpack("=Q52xi", data)
@@ -242,6 +245,9 @@ class Activity:
     stop. A claim, like everything from here. It has its own thread, and no fault
     in it may cost the answer."""
     soon = 0.5  # Seconds until a command that still runs is worth a look.
+    # Each watched command keeps a file open. Without a free one the relay could
+    # not take another request, and `select` cannot handle more than 1024.
+    at_once = min(resource.getrlimit(resource.RLIMIT_NOFILE)[0], 1024) // 2
 
     def __init__(self, path):
         self.path, self.todo = path, queue.SimpleQueue()
@@ -383,6 +389,8 @@ class Activity:
         """Watch a command in the background until it ends. OpenCode tells only the
         model how it ended, in a text that the command can write as well."""
         self.known.add(str(process))
+        if len(self.watched) >= self.at_once:
+            return
         try:
             watched = os.pidfd_open(process)
         except ProcessLookupError:
@@ -401,9 +409,10 @@ class Activity:
                 del self.watched[watched]
                 os.close(watched)
         thread = threading.Thread(target=self.guard, args=(wait,), daemon=True)
+        # The end needs the lock too, so nothing that may take long can hold it.
         with self.lock:
-            thread.start()
             self.watched[watched] = thread
+        thread.start()
 
     def gone(self, _, call, over, code):
         call.end = max(call.start, over // 10**6)
@@ -419,7 +428,7 @@ class Activity:
         end = time.monotonic() + grace
         with self.lock:  # A number that is closed can soon mean another file.
             over = [self.watched[watched] for watched in self.watched if exited(watched, 0)]
-        for thread in over:
+        for thread in filter(threading.Thread.is_alive, over):
             thread.join(max(0, end - time.monotonic()))
         self.note(None)
         if not self.over.wait(grace):

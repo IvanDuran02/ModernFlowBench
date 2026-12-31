@@ -429,6 +429,30 @@ fn opencode_asks_an_old_kernel_only_once() {
     }
 }
 
+/// The kernel can say that there is no such process while it is collected. What
+/// was asked must never count as the answer.
+#[test]
+fn opencode_asks_again_about_a_process_that_was_just_collected() {
+    let ask = "            fcntl.ioctl(process, get, data)\n";
+    let gone = "                raise ProcessLookupError\n";
+    for (when, status) in [("wait == 0", told("failed")), ("True", "background")] {
+        let fails = format!("            if {when}:\n{gone}{ask}");
+        let body = format!(
+            "{MOVED}ask('prompt')\nmoved(0, bash({WAITS:?})).wait()\nask('prompt')\ndone()"
+        );
+        let mut relay = changed(&body, &[(ask, &fails)]);
+        relay.asks(1);
+        relay.reply(1, &asks_for(&[command("x")]));
+        rows(&relay, |rows| running(rows) == 1);
+        relay.mark("go");
+        relay.asks(2);
+        rows(&relay, |rows| statuses(rows) == [status]);
+        relay.reply(2, &asks_for(&[]));
+        answers(&mut relay);
+        assert_eq!(statuses(&rows(&relay, |_| true)), [status], "{when}");
+    }
+}
+
 /// OpenCode sends a signal at this limit, and a program can answer it with 0.
 #[test]
 fn opencode_knows_no_outcome_of_a_command_that_it_may_have_stopped() {
@@ -746,6 +770,11 @@ fn opencode_answers_although_the_end_of_its_report_fails() {
 
 /// The relay may only have so many files open. Beyond that it could not take
 /// another request, and the answer would never come.
+const FEW: (&str, &str) = (
+    "\ngrace = 1 ",
+    "\nresource.setrlimit(resource.RLIMIT_NOFILE, (50, 50))\ngrace = 60 ",
+);
+
 #[test]
 fn opencode_answers_after_any_number_of_background_commands() {
     let body = format!(
@@ -763,8 +792,7 @@ for n in range(60, 120, 10):
 ask("prompt")
 done()"#
     );
-    let few = "\nimport resource\nresource.setrlimit(resource.RLIMIT_NOFILE, (50, 50))\ngrace = 1 ";
-    let mut relay = changed(&body, &[("\ngrace = 1 ", few)]);
+    let mut relay = changed(&body, &[FEW]);
     relay.asks(1);
     let lines: Vec<_> = (0..120).map(|n| n.to_string()).collect();
     let calls: Vec<_> = lines.iter().map(|line| command(line)).collect();
@@ -788,6 +816,75 @@ done()"#
             told("unfinished")
         };
         assert_eq!(of(&rows, line)["status"], status, "{line}");
+    }
+}
+
+/// Nobody watches more of them than half of the files allow.
+#[test]
+fn opencode_answers_while_any_number_of_commands_run_in_the_background() {
+    let body = format!(
+        r#"{MOVED}ask("prompt")
+started = [moved(n, bash("sleep 50")) for n in range(60)]
+wait("go")
+ask("prompt")
+for process in started:
+    process.kill()
+    process.wait()
+done()"#
+    );
+    let mut relay = changed(&body, &[FEW]);
+    relay.asks(1);
+    relay.reply(1, &asks_for(&vec![command("a"); 60]));
+    let expected = |status| [vec![status; 25], vec!["background"; 35]].concat();
+    rows(&relay, |rows| statuses(rows) == expected("running"));
+    relay.mark("go");
+    relay.asks(2);
+    relay.reply(2, &asks_for(&[]));
+    answers(&mut relay);
+    let rows = rows(&relay, |_| true);
+    assert_eq!(statuses(&rows), expected(told("unfinished")));
+}
+
+/// `select` can handle no more than 1024, even if the computer allows more.
+#[test]
+fn opencode_keeps_half_of_the_files_for_other_things() {
+    for (files, at_once) in [(50, "25"), (2000, "512")] {
+        let first = "        self.path, self.todo = path";
+        let show = format!("        open('shown', 'w').write(str(self.at_once))\n{first}");
+        let limit =
+            format!("\nresource.setrlimit(resource.RLIMIT_NOFILE, ({files},) * 2)\ngrace = 1 ");
+        let mut relay = changed("done()", &[(first, &show), ("\ngrace = 1 ", &limit)]);
+        answers(&mut relay);
+        assert_eq!(fs::read_to_string(relay.path("shown")).unwrap(), at_once);
+    }
+}
+
+/// The end comes while the thread that watches a command is still starting.
+#[test]
+fn opencode_answers_although_a_thread_starts_late_or_never() {
+    let start = "        thread.start()";
+    let late = format!("        open('begun', 'w')\n        late.wait()\n{start}");
+    let end = "        self.note(None)\n";
+    let then = format!("{end}        late.set()\n");
+    for (after, reported) in [(&*then, true), (end, false)] {
+        let texts = [
+            (start, &*late),
+            ("\ngrace = 1 ", "\nlate = threading.Event()\ngrace = 1 "),
+            (end, after),
+        ];
+        let body = format!(
+            "{MOVED}ask('prompt')\nprocess = moved(0, bash({WAITS:?}))\nprocess.wait()\ndone()"
+        );
+        let mut relay = changed(&body, &texts);
+        relay.asks(1);
+        relay.reply(1, &asks_for(&[command("a")]));
+        relay.wait_for("begun");
+        relay.mark("go");
+        answers(&mut relay);
+        assert_eq!(relay.path(NAME).exists(), reported);
+        if reported {
+            assert_eq!(statuses(&rows(&relay, |_| true)), ["running"]);
+        }
     }
 }
 

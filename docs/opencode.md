@@ -77,6 +77,7 @@ Some things stay unknown or can mislead:
 - The outcome of `cargo test | tail`. OpenCode knows only the status of the whole line.
 - Everything after a command without a known end, unless another tool ran at that moment. Whenever OpenCode and the relay contradict each other, nobody picks one of them. The same happens to a command that was asked for less than half a second before the deadline, and to several at once if only some of them still run and the relay cannot tell which.
 - A command in the background that is over before the relay has read that it moved there.
+- A command that moves to the background while 512 others run there. The relay keeps a file open for each one that it watches, and it needs the rest of its 1,024 for the requests of OpenCode.
 - A command in the background whose first thread ends itself just before another one ends the program. The kernel can then tell the code of that thread, which may be 0. We know of no check that does this.
 - One folder with two names, such as `~` or a link. A second check there does not count as a repeat.
 - A process that a command leaves behind on its own. OpenCode ends the others together with their shell. Its time counts as idle, and nothing shows that it changes a file.

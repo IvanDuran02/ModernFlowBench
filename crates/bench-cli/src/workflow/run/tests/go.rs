@@ -81,6 +81,9 @@ fn one_key_and_one_look_per_launch_carry_a_whole_run() {
     assert_eq!(places(shown.progress), (6, 6));
     assert_eq!((visit.asked.len(), go.asked.get()), (1, 1));
     assert!(visit.asked[0].contains("asks for your API key"));
+    let events = visit.events();
+    assert_eq!(events.iter().position(|event| event == "key"), Some(0));
+    assert!(!events[1..].contains(&"key".to_owned()));
     let mut expected = vec!["usage"];
     expected.extend(["usage", "chat"].repeat(6));
     assert_eq!(go.sent(), expected);
@@ -153,13 +156,14 @@ fn a_grade_does_not_wait_for_an_account_that_has_ended() {
         (shown.halt, places(shown.progress)),
         (Some(Halt::Paid), (1, 1))
     );
-    assert_eq!(visit.events(), ["controls", "checked", "graded 1"]);
+    // Before it opens the run, the command can't know that it needs no key.
+    assert_eq!(visit.events(), ["key", "controls", "checked", "graded 1"]);
     assert_eq!((go.asked.get(), go.sent().len()), (2, 0));
 
     let (shown, visit) = self::visit(&other, &go, How::Again);
     assert!(text(&shown).contains("paid outside the subscription"));
     assert_eq!(places(shown.progress), (1, 1));
-    assert_eq!(visit.events(), ["controls", "checked", "graded 1"]);
+    assert_eq!(visit.events(), ["key", "controls", "checked", "graded 1"]);
 }
 
 /// The first answer of the attempt names another model, and the second one was
@@ -293,6 +297,12 @@ fn a_missing_connection_during_an_attempt_stops_the_run() {
 fn ctrl_c_at_the_question_for_the_key_leaves_the_run_open() {
     let Some(bench) = bench() else { return };
     let go = Go::new();
+    // Without a yes nobody hears of a key.
+    let mut no = Visit::saying(false);
+    let mut connection = go.connection(Some(&planted()));
+    let shown = bench.through(Some(&mut connection), How::First, &mut no);
+    assert!(matches!(shown, Err(Stop::Declined)) && no.log.is_empty());
+
     let (shown, _) = typing(&bench, &go, How::First, "^C");
     assert_eq!(shown.halt, Some(Halt::Cancelled));
     assert_eq!((places(shown.progress), go.asked.get()), ((0, 0), 1));
@@ -301,6 +311,7 @@ fn ctrl_c_at_the_question_for_the_key_leaves_the_run_open() {
     go.stop.store(false, Ordering::Relaxed);
     let (shown, visit) = visit(&bench, &go, How::Again);
     assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!(visit.events()[0], "key");
     // The yes still holds, but the key was kept nowhere.
     assert_eq!((visit.asked.len(), go.asked.get()), (0, 2));
 }

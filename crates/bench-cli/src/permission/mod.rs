@@ -268,6 +268,7 @@ enum Keys {
 struct Held<'a> {
     input: &'a File,
     before: Termios,
+    mode: Termios,
 }
 
 impl<'a> Held<'a> {
@@ -280,7 +281,20 @@ impl<'a> Held<'a> {
         mode.special_codes[SpecialCodeIndex::VMIN] = 0;
         mode.special_codes[SpecialCodeIndex::VTIME] = 0;
         tcsetattr(input, OptionalActions::Now, &mode)?;
-        Ok(Self { input, before })
+        Ok(Self {
+            input,
+            before,
+            mode,
+        })
+    }
+
+    /// Show no key, also after somebody has stopped this program and a shell has
+    /// gone on with it. The shell has put its own mode back by then.
+    fn again(&self) -> bool {
+        tcgetattr(self.input).is_ok_and(|now| {
+            now.local_modes == self.mode.local_modes
+                || tcsetattr(self.input, OptionalActions::Now, &self.mode).is_ok()
+        })
     }
 
     /// Throw away what arrives within the next second. People and slow
@@ -314,7 +328,7 @@ impl<'a> Held<'a> {
         let code = |index| self.before.special_codes[index];
         let mut input = self.input;
         let mut line = Vec::new();
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) && self.again() {
             let mut wait = [PollFd::new(self.input, PollFlags::IN)];
             match poll(&mut wait, Some(&moment)) {
                 Ok(0) | Err(Errno::INTR) => continue,

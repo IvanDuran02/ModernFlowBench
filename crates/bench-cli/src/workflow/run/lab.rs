@@ -62,6 +62,9 @@ impl Provider for Script<'_> {
     fn notes(&self, to: &Account) -> Option<Vec<String>> {
         Go::new().connection(None).notes(to)
     }
+    fn asks(&self) -> bool {
+        false
+    }
     fn connect(&mut self, broker: &Broker, route: Route, _: &Account) -> Result<(), String> {
         self.connected += 1;
         let session = broker::Session {

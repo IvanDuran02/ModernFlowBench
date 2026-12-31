@@ -1,6 +1,6 @@
 //! Puts the pieces of a streamed reply together and reads who paid for it.
 //! Every format here comes from the provider's public documentation and from
-//! the code of its own client. No real reply has been seen yet.
+//! the code of its own client. Real complete replies looked like this too.
 use super::Key;
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::BTreeMap};
@@ -104,8 +104,12 @@ pub(super) fn trace(bytes: &[u8]) -> Trace {
 /// Whether this name with its quotes is there, even at the very end. A quote in
 /// a text of the model has an escape, unless the whole text is this word.
 fn has_field(text: &str, name: &str) -> bool {
+    let is_value = |at: usize| {
+        let field = text[..at].trim_end().strip_suffix(':');
+        field.is_some_and(|field| field.trim_end().ends_with('"'))
+    };
     let mut places = text.match_indices(name);
-    places.any(|(at, _)| !text[..at].trim_end().ends_with("\":"))
+    places.any(|(at, _)| !is_value(at))
 }
 
 /// What a reply with status 200 says. Look for a [`trace`] first. Only the form
@@ -125,7 +129,7 @@ pub(super) fn read(bytes: &[u8], key: &Key) -> Told {
     }
     // Only the last event can be the beginning of one, if no empty line ends it.
     let rest = text.rsplit("\n\n").next().unwrap_or_default();
-    if !rest.lines().any(|line| line.starts_with(DATA)) {
+    if pieces(rest).next().is_none() {
         odd = odd.or(last.take());
     }
     if !is_stream(&text) {

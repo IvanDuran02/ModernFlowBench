@@ -18,7 +18,7 @@ The [agent file](commands.md#the-agent-file-agent-preset-1) needs exactly this a
 ```
 
 1. The question before the first run also says that a key will be asked for, that the usage page is read, and that a call can cost extra if **Use balance** is on. Turn it off on the page of OpenCode Go before you start.
-2. After your yes you type the key. It is not shown.
+2. After your yes the agent and its tools are checked, which can take a few seconds. Then you are asked for the key and type it. It is not shown. **Until that question comes, everything you type is visible,** and the program says so after your yes and at the start of `bench resume`.
 3. The usage page is read then and again before each agent starts. If a limit is used up, or the page can't be read within a minute, no agent starts.
 4. Agents run one after another. As soon as a reply says that its call was paid outside the subscription, nothing more is sent for this account, also not by `bench resume`. **A reply that breaks off before its bill cannot say who paid.** The run then goes on within the approved number of calls, so several calls can cost extra before it stops. Only turning **Use balance** off prevents that.
 
@@ -39,7 +39,7 @@ The [agent file](commands.md#the-agent-file-agent-preset-1) needs exactly this a
 
 The number of bytes alone proves nothing. curl 8.24.0 also reported 0 when a complete connection was reset during the first write.
 
-Errors have our own names. The provider's text and curl's messages are never shown.
+Errors have our own names. The provider's text and curl's messages are never shown, except for [one plain name](#what-an-answer-means).
 
 ## When the time runs out
 
@@ -79,7 +79,8 @@ The first row that fits counts:
 - The key can be split over two pieces or written with an escape. So it is searched again in the joined reply and in the decoded arguments of each call.
 - **Only the documented form counts.** Each event is one line with one JSON object, `null` or `[DONE]`. Only the last one may be cut off, and only if no empty line follows it. Other fields beside `choices`, `usage` and `error` are ignored, because they only describe the reply, for example with its ID. Any other field that says something in a choice, a piece of text or a call stops the run, and so do a second choice, a call without ID or name and more than 256 calls in one reply. Otherwise something would be lost without a word, and the agent would get an empty or changed answer.
 - Pieces are joined as the provider's client does it. Thoughts that come only as `reasoning_details` are left out, because a later request with them would be refused.
-- After each attempt the connection says how its calls ended, counted by our own names for each case. A connection that broke and a reply that took too long are always counted apart. If something helps to find the cause, it is added: the status, curl's exit code, or the name of the field that is missing or unknown. A name that is not made of small letters and `_` is shown as `?`. The value of a field and the provider's text are never shown.
+- After each attempt the connection says how its calls ended, counted by our own names for each case. A connection that broke and a reply that took too long are always counted apart. If something helps to find the cause, it is added: the status, curl's exit code, or the name of the field that is missing or unknown. A name of a field that is not made of small letters and `_` is shown as `?`.
+- **The only value from the provider that is ever shown** is the `error.type` of a refusal, for example `status 400, invalid_request_error`. It has to be 1 to 32 letters or `_` and must not contain the key. Otherwise only the status is shown. The message next to it can quote the request or name the account, so it is always dropped.
 
 The [usage page](https://opencode.ai/docs/console/go/#usage) says before a launch whether one of the three limits is used up. It is not a model call. If it can't be read or says anything unknown, nothing starts.
 

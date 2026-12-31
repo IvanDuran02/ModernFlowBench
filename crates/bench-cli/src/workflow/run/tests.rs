@@ -136,6 +136,9 @@ impl Provider for Model {
         let known = to.destination == self.address;
         known.then(|| vec!["A stand-in that costs nothing.".into()])
     }
+    fn asks(&self) -> bool {
+        false
+    }
     fn connect(&mut self, broker: &Broker, route: Route, to: &Account) -> Result<(), String> {
         assert_eq!(to.account, "personal");
         self.connected += 1;
@@ -225,6 +228,7 @@ impl Visit {
     /// Everything that happened, without the time of a recheck.
     fn events(&self) -> Vec<String> {
         let line = |event: &Event| match event {
+            Event::Key => "key".into(),
             Event::Controls => "controls".into(),
             Event::Checked(_) => "checked".into(),
             Event::Launch { place, of, again } => {
@@ -398,7 +402,15 @@ impl Bench {
             asked.push(screen.to_owned());
             (answer.as_mut().unwrap())()
         };
-        let mut tell = |event: Event| log.push(event);
+        let opens = self.opens.get();
+        let mut tell = |event: Event| {
+            // Everything that takes long comes after this.
+            if matches!(event, Event::Key) {
+                assert_eq!(self.opens.get(), opens);
+                assert_eq!(missing(&self.dir()), how == How::First);
+            }
+            log.push(event);
+        };
         run_with(
             self,
             self.state(),

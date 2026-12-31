@@ -187,7 +187,7 @@ The second revision adds three things.
 - **More commands**, such as `pwd`, `wc`, `git log` and `cargo fmt` for other tools, `cargo fmt --check` and `cargo nextest run` for checks, and `sort` and `wc` as filters. One unknown command before the first check or after the last one leaves these two measures empty.
 - **Chains.** If `cargo clippy && cargo test` passes, both checks have passed. A failure still says nothing about either, and `||` or `;` after them hides the outcome.
 
-Use exact leading words, taking the first match. These labels describe invocations. For example, `cargo test --help` matches `cargo test`, and a project script may run tests without matching any rule. Bare `make` depends on the project. Only the listed targets such as `make test` count as checks.
+Use exact leading words, taking the first match. In a rule such as `cargo fmt ... --check`, the last word may stand anywhere after the first ones. So `cargo fmt -p parcel -- --check` is a check, and `cargo fmt -p parcel` is not. These labels describe invocations. For example, `cargo test --help` matches `cargo test`, and a project script may run tests without matching any rule. Bare `make` depends on the project. Only the listed targets such as `make test` count as checks.
 
 The [literal-shell reader](../../crates/bench-core/src/suite/activity/commands/shell.rs) never runs a command or reads a file. An argument vector keeps its literal arguments. In a line, the reader recognizes these forms.
 

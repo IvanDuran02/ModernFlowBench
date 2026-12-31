@@ -2,7 +2,7 @@
 
 [Sender](../crates/bench-cli/src/remote/curl.rs) · [Reply](../crates/bench-cli/src/remote/reply.rs) · [Meaning](../crates/bench-cli/src/remote/go.rs) · [Key](../crates/bench-cli/src/remote/key.rs) · [Connection](../crates/bench-cli/src/remote/connection.rs) · [Tests](../crates/bench-cli/src/remote/tests.rs) · [Lab](../crates/bench-cli/src/remote/lab.rs)
 
-`bench run` and `bench resume` send the requests of an agent to OpenCode Go with your key. A request goes out again only if its reply [broke off](trials.md#a-reply-that-breaks-off). After each one this part says what is certain and what the answer means for the [broker](broker.md). **So far it has only talked to a fake provider** in a sandbox without a way out.
+`bench run` and `bench resume` send the requests of an agent to OpenCode Go with your key. A request goes out again only if its reply [broke off](trials.md#a-reply-that-breaks-off). After each one this part says what is certain and what the answer means for the [broker](broker.md). **It has worked in [one small real run](#the-first-real-run).** Everything else was only tested with a fake provider, in a sandbox without a way out.
 
 ## With bench run
 
@@ -20,7 +20,7 @@ The [agent file](commands.md#the-agent-file-agent-preset-1) needs exactly this a
 1. The question before the first run also says that a key will be asked for, that the usage page is read, and that a call can cost extra if **Use balance** is on. Turn it off on the page of OpenCode Go before you start.
 2. After your yes you type the key. It is not shown.
 3. The usage page is read then and again before each agent starts. If a limit is used up, or the page can't be read within a minute, no agent starts.
-4. Agents run one after another. If a call is paid outside the subscription, nothing more is sent for this account, also not by `bench resume`.
+4. Agents run one after another. As soon as a reply says that its call was paid outside the subscription, nothing more is sent for this account, also not by `bench resume`. **A reply that breaks off before its bill cannot say who paid.** The run then goes on within the approved number of calls, so several calls can cost extra before it stops. Only turning **Use balance** off prevents that.
 
 **Allowances have no names**, so the [record of the calls](broker.md#declared-subscriptions) counts them. One ends when the provider refuses a call because it is used up. The next one begins once the time that the provider named has passed and the usage page shows that calls are possible.
 
@@ -51,7 +51,7 @@ While nothing else happens, the kernel asks the other side every 3 seconds wheth
 
 ## What an answer means
 
-**No real answer has been seen yet.** Everything here follows the provider's [public documentation](https://opencode.ai/docs/console/api/inference/) and the [code of its own client](https://github.com/anomalyco/opencode/blob/c4c5d9bcbe1298472b988e47d0a30b73c7fc9da9/packages/ai/src/protocols/openai-chat.ts), read on 2026-12-30. The first real call has to confirm it.
+Everything here follows the provider's [public documentation](https://opencode.ai/docs/console/api/inference/) and the [code of its own client](https://github.com/anomalyco/opencode/blob/c4c5d9bcbe1298472b988e47d0a30b73c7fc9da9/packages/ai/src/protocols/openai-chat.ts), read on 2026-12-30. **The [first real run](#the-first-real-run) has confirmed only one row of the table,** the complete reply with its bill. The real provider has not shown any other row yet.
 
 The approved request is sent with two changes: the reply comes in pieces, and the last piece says what it cost. The worker still gets one complete reply, without the cost.
 
@@ -115,4 +115,21 @@ It needs a trusted Linux host with Bubblewrap, unprivileged namespaces, GNU time
 cargo test --locked -p modernflowbench --lib remote::lab:: -- --ignored
 ```
 
-It passed on Arch Linux with curl 8.24.0 on 2026-12-30. No real provider was contacted, so nothing here shows how the real one replies.
+It passed on Arch Linux with curl 8.24.0 on 2026-12-30. The lab never contacts the real provider.
+
+### The first real run
+
+On 2026-12-31 a person ran a small synthetic Rust example through OpenCode Go, with the model `muse-ember-1.1` and effort `low`. There were two runs of the agent, and both passed and were verified. Their results do not count as a comparison.
+
+| Confirmed | How |
+| --- | --- |
+| Form of a complete reply | All 12 calls were answered. None was sent again, and no unknown field stopped the run. |
+| Bill | Every reply had a readable bill from the subscription. Together they used 1,321 millionths of a dollar of the allowance. |
+| Tokens | The recorded tokens at Go's [list price](https://opencode.ai/docs/console/models/#pricing) give 1,321.5 millionths. |
+| Usage page | Each agent starts only if the page says that calls are possible, and both started. |
+| Name of the model | The replies named exactly `muse-ember-1.1`. |
+| Models with another API | The model's own API is Responses. We send Chat Completions, and Go [translates](https://opencode.ai/docs/console/go/#endpoints) it, also with tool calls. |
+
+One call took 0.7 to 1.4 seconds.
+
+**Not seen yet:** a reply that breaks off, a used-up allowance or another limit, a refused request (status 4xx), a slow call, and a DeepSeek model. For these, only the documentation and the tests with a fake provider count.

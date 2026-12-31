@@ -862,8 +862,8 @@ fn opencode_keeps_half_of_the_files_for_other_things() {
 /// The end comes while the thread that watches a command is still starting.
 #[test]
 fn opencode_answers_although_a_thread_starts_late_or_never() {
-    let start = "        thread.start()";
-    let late = format!("        open('begun', 'w')\n        late.wait()\n{start}");
+    let start = "thread.start()";
+    let late = format!("open('begun', 'w'), late.wait(), {start}");
     let end = "        self.note(None)\n";
     let then = format!("{end}        late.set()\n");
     for (after, reported) in [(&*then, true), (end, false)] {

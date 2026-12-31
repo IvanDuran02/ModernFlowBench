@@ -61,6 +61,7 @@ The first row that fits counts:
 | --- | --- | --- |
 | Any status and any end, also a broken one, if the `usage` of a reply names another `billing_source` or a `cost` above 0 | `Billed` | **stops** |
 | The run would go on after it, but what came contains a `billing_source` or `cost` that can't be read, for example because the connection broke in the middle | `Uncertain` | **stops** |
+| The run would go on after it, but what came contains the key | `Uncertain` | **stops** |
 | 200, complete, `billing_source` is `go` or `go-plus` and `cost` is 0 | `Accepted`, with `allowance` in millionths of a dollar | goes on |
 | 200, but it is no stream, or it is complete and does not say who paid, has an unknown form or contains the key | `Uncertain` | **stops** |
 | 200 without its end, or with an error in the middle | `Broken` | goes on |
@@ -70,7 +71,6 @@ The first row that fits counts:
 | Connection closed or reset after sending, or dead for about 30 seconds | `Broken` | goes on |
 | No complete reply in time, but the model was [still writing](trials.md#a-reply-that-comes-too-late) | `Late` | goes on, the attempt is a loss |
 | No complete reply in time | `Uncertain` | goes on with `bench resume` |
-| The run would go on after it, but what came contains the key | `Uncertain` | **stops** |
 | curl failed, the reply is too large | `Uncertain` | **stops** |
 | `Unsent` | `Unsent` | goes on, unless a program has changed or the request does not fit |
 

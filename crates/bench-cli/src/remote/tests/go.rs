@@ -219,7 +219,6 @@ fn remote_answer_counts_only_with_proof() {
     }
 }
 
-/// The provider's text can quote the request or name the account.
 /// The time ran out during this reply. The model wrote all the time.
 fn late(body: impl ToString) -> Sent {
     let word = |text: &str| json!({"choices":[{"delta":{"content":text}}]});
@@ -294,6 +293,7 @@ fn remote_model_that_is_still_writing_was_too_slow() {
     assert_eq!(judged(broken), named(Case::KeyReturned, "", nothing));
 }
 
+/// The provider's text can quote the request or name the account.
 #[test]
 fn remote_refusal_shows_only_a_plain_name_of_the_provider() {
     let key = Key::new("key_of_ann").unwrap();

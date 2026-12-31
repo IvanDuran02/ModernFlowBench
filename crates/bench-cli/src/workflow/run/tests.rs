@@ -7,7 +7,7 @@ use crate::{
     broker::{Billing, Call, Outcome, Refusal as Declined, Session, Simulated},
     prepare::tests::discovery::without_sandbox,
     trial::tests::{
-        OPENING_MS,
+        OFFLINE, OPENING_MS,
         agent::{Agents, Worker},
     },
     workflow::{
@@ -81,6 +81,8 @@ struct Model {
     reply: Box<dyn FnMut(usize) -> (Simulated, String)>,
     /// The replies to the calls with these numbers break off.
     breaks: Vec<usize>,
+    /// At this call the model is still at work when the time runs out.
+    slow: Option<usize>,
     /// After this many calls the connection sends nothing more.
     stuck: Option<usize>,
     calls: usize,
@@ -102,6 +104,13 @@ impl broker::Provider for Model {
             return Outcome::Broken {
                 retry_at_boot_ms: None,
             };
+        }
+        if self.slow == Some(self.calls + 1) {
+            self.calls += 1;
+            while call.left().is_some_and(|left| !left.send.is_zero()) {
+                sleep(Duration::from_millis(10));
+            }
+            return Outcome::Late { answering: true };
         }
         broker::Provider::send(&mut |input: &str| self.reply(input), input, call)
     }
@@ -187,6 +196,7 @@ impl Visit {
             model: Model {
                 reply: Box::new(accepted),
                 breaks: vec![],
+                slow: None,
                 stuck: None,
                 calls: 0,
                 connected: 0,
@@ -317,6 +327,12 @@ impl Bench {
     }
     fn with(work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static) -> Option<Self> {
         Self::at(Desk::new()?, work)
+    }
+    /// Each attempt has only this much time.
+    fn within(seconds: u64) -> Option<Self> {
+        let mut desk = Desk::new()?;
+        desk.selection.timeout_seconds = seconds;
+        Self::at(desk, solve)
     }
     fn at(
         desk: Desk,

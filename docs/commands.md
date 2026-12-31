@@ -538,14 +538,15 @@ If the allowance is used up, the command stops with what the provider said.
 attempt that a limit ended is repeated once if the plan allows it.
 
 If a run of the agent ends because an answer of the provider did not arrive, the
-command stops after its grade. That is every `unsettled` end and every end after
-a minute without a connection. Otherwise a bad connection would use up one place
-after the other. This place counts as used and gets no verdict. `resume` goes on
-with the next one. If that stops right away as well, try again later. Before
-[#200](https://github.com/IvanDuran02/ModernFlowBench/issues/200) this also
-happens if the time runs out during a call, because nobody can tell a slow model
-from a dead connection. A limit of the provider is no such end, and neither is
-Ctrl+C.
+command stops after its grade. That is every `unsettled` end, every end after a
+minute without a connection, and every end with a connection that is still
+missing when the time runs out. Otherwise a bad connection would use up one
+place after the other. This place counts as used and gets no verdict. `resume`
+goes on with the next one. If that stops right away as well, try again later.
+Before [#200](https://github.com/IvanDuran02/ModernFlowBench/issues/200) this
+also happens if the time runs out during a call, because nobody can tell a slow
+model from a dead connection. A limit of the provider is no such end, and
+neither is Ctrl+C.
 
 Some answers mean that the next call would most likely end in the same way, for
 example an [unknown form](remote.md#what-an-answer-means) or a refused key. The

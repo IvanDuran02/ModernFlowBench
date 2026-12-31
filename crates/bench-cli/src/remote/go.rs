@@ -36,7 +36,8 @@ impl fmt::Display for End {
 }
 
 /// The order counts. The first four are certain. After those up to `Slow` the
-/// run goes on, although the call may have been paid. The rest stops it.
+/// call may have been paid, and the next one can still go well. After the rest
+/// this connection sends nothing more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Case {
     Answered,

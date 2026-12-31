@@ -1823,6 +1823,7 @@ mod subscriptions {
         outcomes: &[CallOutcome],
         end: End,
         limit: Option<ProviderLimit>,
+        waited_ms: u64,
     ) -> Result<Trial> {
         let (mut r, mut p) = attempted();
         r.end = end;
@@ -1830,6 +1831,7 @@ mod subscriptions {
         r.exit_code = (end == End::Exited).then_some(1);
         r.oom_kills = Some(u64::from(end == End::OutOfMemory));
         p.provider_limit = limit;
+        p.allowance_wait_ms = Measure::known(waited_ms);
         p.calls = outcomes
             .iter()
             .enumerate()
@@ -1849,7 +1851,7 @@ mod subscriptions {
         let plan = subscription_plan();
         let run = Run::new(&plan, setup_for_plan()).unwrap();
         let record =
-            |outcomes: &[CallOutcome], end, limit| with_calls(&plan, &run, outcomes, end, limit);
+            |outcomes: &[CallOutcome], end, limit| with_calls(&plan, &run, outcomes, end, limit, 0);
         let limit = Some(ProviderLimit::Rate);
         assert!(record(&[R, R, R, A, R, R, R, A, R, R, R, A], End::Refused, None).is_ok());
         assert!(record(&[N, N, N, A], End::Interrupted, limit).is_ok());
@@ -1886,26 +1888,35 @@ mod subscriptions {
         let plan = subscription_plan();
         let run = Run::new(&plan, setup_for_plan()).unwrap();
         let limit = Some(ProviderLimit::Allowance);
-        for (outcomes, end, limit, cut) in [
-            (&[A, U][..], End::Unsettled, None, true),
-            (&[B, B, B], End::Unsettled, None, true),
-            // There was no connection for too long.
-            (&[A, N], End::Interrupted, None, true),
+        for (outcomes, end, limit, waited_ms, cut) in [
+            (&[A, U][..], End::Unsettled, None, 0, true),
+            (&[B, B, B], End::Unsettled, None, 9, true),
+            // There was no connection for too long, or when the time ran out.
+            (&[A, N], End::Interrupted, None, 9, true),
+            (&[A, N], End::Timeout, None, 9, true),
+            (&[N, N], End::Timeout, None, 9, true),
             // The provider said that it does not go on for now.
-            (&[A, R], End::Interrupted, limit, false),
-            (&[A, N], End::Interrupted, limit, false),
+            (&[A, R], End::Interrupted, limit, 9, false),
+            (&[A, N], End::Interrupted, limit, 9, false),
+            (&[A, R], End::Timeout, None, 9, false),
             // Something on this computer went wrong.
-            (&[A], End::Interrupted, None, false),
-            (&[A, U], End::Interrupted, None, false),
-            // The model was provably still at work.
-            (&[A, U], End::Timeout, None, false),
-            (&[A, N], End::Timeout, None, false),
+            (&[A], End::Interrupted, None, 0, false),
+            (&[A, U], End::Interrupted, None, 0, false),
+            // The model was provably still at work, also after a connection
+            // that had been missing for a while.
+            (&[A, U], End::Timeout, None, 0, false),
+            (&[N, U], End::Timeout, None, 9, false),
+            // The worker was too slow. Its last call had no time left to go.
+            (&[N, A], End::Timeout, None, 9, false),
+            (&[A, N], End::Timeout, None, 0, false),
             // It was up to the user or the worker.
-            (&[A, U], End::Cancelled, None, false),
-            (&[A, N], End::Exited, None, false),
+            (&[A, U], End::Cancelled, None, 0, false),
+            (&[A, N], End::Cancelled, None, 9, false),
+            (&[A, N], End::Exited, None, 9, false),
         ] {
-            let trial = with_calls(&plan, &run, outcomes, end, limit).unwrap();
-            assert_eq!(trial.cut_off(), cut, "{outcomes:?} {end:?} {limit:?}");
+            let trial = with_calls(&plan, &run, outcomes, end, limit, waited_ms).unwrap();
+            let row = format!("{outcomes:?} {end:?} {limit:?} {waited_ms}");
+            assert_eq!(trial.cut_off(), cut, "{row}");
             assert!(!trial.paid_outside());
         }
     }
@@ -1947,7 +1958,7 @@ mod subscriptions {
         settings.limits.inference = Some(Quota::calls(5));
         let run = Run::new(&plan, settings).unwrap();
         let record =
-            |outcomes: &[CallOutcome], end, limit| with_calls(&plan, &run, outcomes, end, limit);
+            |outcomes: &[CallOutcome], end, limit| with_calls(&plan, &run, outcomes, end, limit, 0);
         let limit = Some(ProviderLimit::Rate);
         // Only an accepted reply starts the count of broken ones again.
         let four = [B, B, A, B, B, A, B, B, A, B, B, A];

@@ -24,6 +24,7 @@ pub(crate) use rust::offline::Offline;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 pub(crate) use tools::copies::Copies;
+pub(crate) use tools::links;
 pub use tools::{Installation, Tools};
 
 #[derive(Debug, PartialEq, Eq)]

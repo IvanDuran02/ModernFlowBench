@@ -229,6 +229,7 @@ answer({
     "links": [name for _, name in socket.if_nameindex()],
     "sockets": names,
     "families": [n for n in (1, 2, 16, 17, 38, 40) if not missing(n)],
+    "localhost": [socket.gethostbyname("localhost"), os.listdir("/etc")],
     "internet": errno(lambda: connect(socket.AF_INET, ("192.0.2.1", 443))),
     "manager": errno(lambda: connect(socket.AF_UNIX, "/run/user/1000/bus")),
     "usr": errno(lambda: open("/usr/new", "w")),
@@ -266,7 +267,7 @@ answer({
     let denied = "Operation not permitted";
     let expected = json!({
         "found": [],
-        "root": ["adapter","bin","dev","home","lib","lib64","proc","sbin","tmp","usr","work"],
+        "root": ["adapter","bin","dev","etc","home","lib","lib64","proc","sbin","tmp","usr","work"],
         "processes": 2,
         "environ": ["HOME=/home","LANG=C.UTF-8","PATH=/usr/bin","PWD=/work"],
         "home": [],
@@ -278,6 +279,7 @@ answer({
         // Local sockets, IPv4, and questions about the empty network. No raw
         // packets, kernel ciphers or vsock.
         "families": [1, 2, 16],
+        "localhost": ["127.0.0.1", ["hosts"]],
         "internet": "Network is unreachable",
         "manager": "No such file or directory",
         "usr": "Read-only file system",
@@ -786,6 +788,9 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         session,
         received: Vec::new(),
         deadline: boot_ms() + 30_000,
+        last_reply: i64::MAX,
+        offline: None,
+        breaks: Default::default(),
         cancel: &cancel,
         timing: Default::default(),
         on_wait: &mut |_| {},
@@ -1714,9 +1719,7 @@ time.sleep(2)
             let turn = runner.turn().unwrap().unwrap();
             let arm = turn.place().arm_id.clone();
             let mut respond = |_: &str| {
-                broker::tests::concurrent::before_reply(&account.broker, || {
-                    sleep(Duration::from_millis(800))
-                });
+                sleep(Duration::from_millis(800));
                 (demand(), "ok".into())
             };
             let inference = account.inference(&turn, &mut respond).unwrap();
@@ -1820,9 +1823,7 @@ with open("cache.db", "w+b") as data:
     .unwrap();
     let turn = runner.turn().unwrap().unwrap();
     let mut respond = |_: &str| {
-        broker::tests::concurrent::before_reply(&account.broker, || {
-            sleep(Duration::from_millis(500))
-        });
+        sleep(Duration::from_millis(500));
         (demand(), "ok".into())
     };
     let inference = account.inference(&turn, &mut respond).unwrap();
@@ -1945,7 +1946,9 @@ fn subscribed<'p>(
     let ledger = Scratch::new();
     let broker = Broker::create(&ledger.0, Id::of(b"lab")).unwrap();
     broker.sign_in(login(terms, b"one")).unwrap();
-    broker.approve_subscription(terms, true, true).unwrap();
+    broker
+        .approve_subscription(terms, true, true, true)
+        .unwrap();
     (runner, ledger, broker, terms)
 }
 
@@ -1982,7 +1985,7 @@ fn a_subscription_pause_cannot_extend_to_a_late_wakeup() {
                 turn,
                 &broker,
                 principal(),
-                &mut |_| pause(),
+                &mut |_: &str| pause(),
                 &never(),
                 |_| fs::write(dir.join("waiting"), "").unwrap(),
             )

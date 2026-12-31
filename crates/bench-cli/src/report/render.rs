@@ -1,9 +1,13 @@
-use super::{Arm, Attempt, Place, Report, Time};
+use super::{
+    Arm, Attempt, Place, Report, Time,
+    subscription::{Agent, Answers, Provider, Tokens, Usage},
+    tasks_of,
+};
 use crate::{
     output,
     render::{escape, plain},
 };
-use modernflowbench_core::suite::activity::Reading;
+use modernflowbench_core::suite::{Measure, ProviderLimit, activity::Reading};
 use serde::Serialize;
 use std::{collections::BTreeSet, fmt::Write, io, path::Path};
 
@@ -14,6 +18,9 @@ fn label(value: impl Serialize) -> String {
         .unwrap()
         .replace('_', " ")
 }
+
+/// The time in the model is something else and has its own number.
+const LOST: &str = "time lost to limits, missing connections and broken replies";
 
 fn milliseconds(ms: u64) -> String {
     format!("{ms} ms")
@@ -122,6 +129,169 @@ impl Arm {
             elapsed(p.total_ms),
             elapsed(p.weighted_mean_ms)
         )
+    }
+}
+
+fn measure(value: Measure<u64>, show: impl Fn(u64) -> String) -> String {
+    match value {
+        Measure::Known { value, .. } => show(value),
+        Measure::Unknown { reason, .. } => format!("unknown ({})", label(reason)),
+    }
+}
+
+fn units(used: Measure<u64>) -> String {
+    measure(used, |n| count(n as usize, "unit"))
+}
+
+fn count(n: usize, unit: &str) -> String {
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+impl Agent {
+    fn lines(&self) -> [String; 3] {
+        let program = self.harness_id.as_deref();
+        let program = program.map_or("unknown".into(), plain);
+        let version = match self.harness_version {
+            Some(version) => {
+                format!("{version}. The approved build says so, the run did not report a version")
+            }
+            None => "unknown".into(),
+        };
+        let effort = match &self.effort {
+            Some(effort) => format!("effort {}", plain(effort)),
+            None => "effort not set, the provider decides".into(),
+        };
+        [
+            format!(
+                "Every request asks for the model {}, {effort}. The agent is {program}, version {version}.",
+                plain(&self.model),
+            ),
+            format!(
+                "Provider {}, account {}, as you named them. Nobody has checked the account.",
+                plain(&self.provider),
+                plain(&self.account)
+            ),
+            match self.quota_unit {
+                Some("usd_micros") => "One unit of the allowance is a millionth of a dollar in the provider's own count. That is not what you paid.",
+                _ => "The allowance is in the provider's own units.",
+            }
+            .into(),
+        ]
+    }
+}
+
+impl Tokens {
+    fn text(&self) -> String {
+        let show = |n| measure(n, |n| n.to_string());
+        let all = [
+            self.input_tokens,
+            self.cached_input_tokens,
+            self.output_tokens,
+            self.reasoning_tokens,
+        ];
+        if all[0].value().is_none() && all.iter().all(|n| *n == all[0]) {
+            return format!("tokens {}", show(all[0]));
+        }
+        let [input, cached, output, reasoning] = all.map(show);
+        format!("tokens in {input}, cached {cached}, out {output}, reasoning {reasoning}")
+    }
+}
+
+impl Answers {
+    fn models(&self) -> String {
+        let unnamed = count(self.unnamed_calls, "call");
+        let named = self.models.iter();
+        let mut parts: Vec<_> = named
+            .map(|model| format!("{} ({})", plain(&model.name), count(model.calls, "call")))
+            .collect();
+        match (parts.is_empty(), self.unnamed_calls) {
+            (true, 0) => return "no answers".into(),
+            (true, _) => return format!("no model named in the answers ({unnamed})"),
+            (false, 0) => (),
+            (false, _) => parts.push(format!("no name ({unnamed})")),
+        }
+        format!("model in the answers {}", parts.join(", "))
+    }
+
+    fn counts(&self) -> String {
+        let parts: Vec<_> = [
+            (self.calls.accepted, "accepted"),
+            (self.calls.refused, "refused"),
+            (self.calls.unsent, "not sent"),
+            (self.calls.broken, "with a reply that broke off"),
+            (self.calls.uncertain, "with an unknown end"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+        if parts.is_empty() {
+            return "none".into();
+        }
+        parts.join(", ")
+    }
+}
+
+impl Usage {
+    fn lines(&self, arm: &str) -> [String; 2] {
+        let arm = plain(arm);
+        [
+            format!("{arm}   {}", self.answers.models()),
+            format!(
+                "{arm}   {}   allowance used {}   {LOST} {}   {}",
+                self.tokens.text(),
+                units(self.quota_units),
+                measure(self.waiting_ms, duration),
+                count(self.second_attempts, "second attempt")
+            ),
+        ]
+    }
+}
+
+/// Whether two arms got answers under different names. An arm without any
+/// name says nothing.
+fn differ<'a>(arms: impl Iterator<Item = &'a Usage>) -> bool {
+    let names = |usage: &'a Usage| -> Vec<_> {
+        let models = usage.answers.models.iter();
+        models.map(|model| &model.name).collect()
+    };
+    let mut named = arms.map(names).filter(|names| !names.is_empty());
+    let first = named.next();
+    named.any(|names| Some(&names) != first.as_ref())
+}
+
+impl Provider {
+    fn lines(&self, n: usize, of: usize, end: &str) -> Vec<String> {
+        let name = match of {
+            1 => "Trial".into(),
+            _ => format!("Attempt {n} of {of}"),
+        };
+        let mut head = format!("{name} ended {end}.");
+        head.push_str(match self.limit {
+            Some(ProviderLimit::Rate) => " A rate limit of the provider ended it.",
+            Some(ProviderLimit::Allowance) => " The allowance was used up.",
+            None => "",
+        });
+        if n < of {
+            head.push_str(" The next attempt decides the result.");
+        }
+        let mut lines = vec![head];
+        if n > 1 {
+            let gap = measure(self.gap_ms, duration);
+            lines.push(format!("Since the attempt before   {gap}"));
+        }
+        lines.push(format!(
+            "Elapsed   {}, {LOST} {}",
+            timing(self.elapsed),
+            measure(self.waiting_ms, duration)
+        ));
+        lines.push(format!(
+            "Calls to the model   {}   {}",
+            self.answers.counts(),
+            self.answers.models()
+        ));
+        lines.push(format!("Allowance used   {}", units(self.quota_units)));
+        lines
     }
 }
 
@@ -255,12 +425,17 @@ impl Place {
 
     fn detail(&self, common: &Missing) -> Vec<String> {
         let mut lines = Vec::new();
-        for attempt in &self.attempts {
-            lines.push(format!(
-                "Trial ended {}. {} provider requests recorded.",
-                label(attempt.end),
-                attempt.operations
-            ));
+        for (n, attempt) in self.attempts.iter().enumerate() {
+            let end = label(attempt.end);
+            match &attempt.provider {
+                Some(provider) => {
+                    lines.extend(provider.lines(n + 1, self.attempts.len(), &end));
+                }
+                None => lines.push(format!(
+                    "Trial ended {end}. {} provider requests recorded.",
+                    attempt.operations
+                )),
+            }
             if !attempt.checks.is_empty() {
                 let checks = attempt
                     .checks
@@ -276,6 +451,14 @@ impl Place {
             let missing = attempt.measurements(Some(&mut lines));
             lines.extend(missing.difference(common).cloned());
         }
+        if let Some(tokens) = self.tokens.as_ref().filter(|_| !lines.is_empty()) {
+            let all = if self.attempts.len() > 1 {
+                "Both attempts"
+            } else {
+                "Used"
+            };
+            lines.push(format!("{all}   {}", tokens.text()));
+        }
         lines
     }
 }
@@ -283,20 +466,20 @@ impl Place {
 impl Report {
     fn summary(&self, common: &Missing) -> Vec<String> {
         let [a, b] = &self.arms;
-        let mut lines: Vec<_> = self
-            .arms
-            .iter()
-            .map(|arm| {
-                sentence(
-                    &arm.name,
-                    arm.scheduled,
-                    arm.passed,
-                    arm.failed,
-                    arm.invalid,
-                    self.sealed,
-                )
-            })
-            .collect();
+        let mut lines = Vec::new();
+        if tasks_of(&self.places) == 1 {
+            lines.push("There is only one task, so this cannot show whether one arm is better than another, whatever the results are.".into());
+        }
+        lines.extend(self.arms.iter().map(|arm| {
+            sentence(
+                &arm.name,
+                arm.scheduled,
+                arm.passed,
+                arm.failed,
+                arm.invalid,
+                self.sealed,
+            )
+        }));
         if let Some(p) = self.others.first() {
             let count = |s: &str| self.others.iter().filter(|p| p.status == s).count();
             lines.push(sentence(
@@ -336,11 +519,36 @@ impl Report {
                 "The original evaluation is incomplete (exit 3) because {reason}."
             ));
         }
-        lines.push("Synthetic run. Harness reports can be incomplete or wrong. These results describe what happened and cannot show cause.".into());
-        let count = |n, unit| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+        let kind = match self.agent {
+            Some(_) => "Run through a subscription, so its cost in dollars is unknown.",
+            None => "Synthetic run.",
+        };
+        lines.push(format!("{kind} Harness reports can be incomplete or wrong. These results describe what happened and cannot show cause."));
         lines.push(format!("Time covers {} on {} with verdicts in both arms. Check shares use {} with both reports.",
             count(self.paired_rounds, "round"), count(self.paired_tasks, "task"), count(self.reported_rounds, "round")));
         lines.extend(self.arms.iter().map(Arm::time));
+        if let Some(agent) = &self.agent {
+            lines.push("Each time includes the time lost to limits, missing connections and broken replies. A place with a second attempt counts the time and tokens of both.".into());
+            lines.extend(agent.lines());
+            lines.push("The answers carry the name that the provider gives its model. It does not show which release worked.".into());
+        }
+        let used = self.arms.iter().map(|arm| (&arm.name, &arm.provider));
+        let other = self.others.first().map(|p| (&p.arm, &self.other));
+        let used: Vec<_> = used.chain(other).collect();
+        if differ(used.iter().filter_map(|(_, usage)| usage.as_ref())) {
+            lines.push("The answers do not name the same models in every arm. A difference between the arms can come from that.".into());
+        }
+        let places = self.places.iter().chain(&self.others);
+        let other = places.filter(|place| place.drift == "mismatch").count();
+        if other > 0 {
+            lines.push(format!(
+                "At {} the answers name another model than the one that was asked for.",
+                count(other, "place")
+            ));
+        }
+        for (arm, usage) in used {
+            lines.extend(usage.iter().flat_map(|usage| usage.lines(arm)));
+        }
         if !common.is_empty() {
             let messages = common.iter().cloned().collect::<Vec<_>>().join(", ");
             lines.push(format!("For all attempts, {messages}."));
@@ -485,8 +693,17 @@ details {{ padding: .4rem 0 }} summary {{ cursor: pointer }} li {{ white-space: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::ActivityView;
-    use modernflowbench_core::suite::activity::{Activity, Observed, Reason};
+    use crate::report::{
+        ActivityView, compare,
+        subscription::{
+            Calls, Model,
+            tests::{attempt, known, place},
+        },
+    };
+    use modernflowbench_core::suite::{
+        Missing as Unknown,
+        activity::{Activity, Observed, Reason},
+    };
     use serde_json::json;
 
     #[test]
@@ -507,6 +724,135 @@ mod tests {
             elapsed(time, milliseconds),
             "90000 ms (includes 400 ms paused)"
         );
+    }
+
+    #[test]
+    fn an_attempt_says_what_the_provider_did() {
+        let unknown = Measure::unknown(Unknown::Missing);
+        let calls = Calls {
+            refused: 2,
+            unsent: 1,
+            broken: 3,
+            uncertain: 1,
+            ..Default::default()
+        };
+        let mut first = attempt(calls, known(1200));
+        first.provider.as_mut().unwrap().limit = Some(ProviderLimit::Rate);
+        let mut second = attempt(Calls::default(), unknown);
+        second.provider.as_mut().unwrap().gap_ms = known(61_000);
+        let lines = place(known(4), vec![first, second]).detail(&Missing::new());
+        let expected = [
+            "Attempt 1 of 2 ended collected. A rate limit of the provider ended it. The next attempt decides the result.",
+            "Elapsed   1.5 s, time lost to limits, missing connections and broken replies 1.2 s",
+            "Calls to the model   2 refused, 1 not sent, 3 with a reply that broke off, 1 with an unknown end   no model named in the answers (4 calls)",
+            "Allowance used   unknown (missing)",
+            "Attempt 2 of 2 ended collected.",
+            "Since the attempt before   1 min 1 s",
+            "Elapsed   1.5 s, time lost to limits, missing connections and broken replies unknown (missing)",
+            "Calls to the model   none   no answers",
+            "Allowance used   0 units",
+            "Both attempts   tokens in 4, cached 4, out 4, reasoning 4",
+        ];
+        let found: Vec<_> = lines
+            .iter()
+            .filter(|line| !line.contains("not recorded"))
+            .collect();
+        assert_eq!(found, expected);
+        let mut agent = Agent {
+            harness_id: None,
+            harness_version: None,
+            harness_version_source: None,
+            model: "Vendor/Model-1".into(),
+            effort: None,
+            provider: "Go".into(),
+            account: "work".into(),
+            quota_unit: None,
+        };
+        let effort = "Vendor/Model-1, effort not set, the provider decides.";
+        assert!(agent.lines()[0].contains(effort));
+        assert!(agent.lines()[0].ends_with("version unknown."));
+        assert!(agent.lines()[2].ends_with("in the provider's own units."));
+        agent.effort = "low".to_owned().try_into().ok();
+        agent.harness_version = Some("2.6.7");
+        agent.quota_unit = Some("usd_micros");
+        assert!(agent.lines()[0].contains("Vendor/Model-1, effort low."));
+        let source = "version 2.6.7. The approved build says so, the run did not report a version.";
+        assert!(agent.lines()[0].ends_with(source));
+        assert!(agent.lines()[2].contains("a millionth of a dollar"));
+    }
+
+    #[test]
+    fn a_single_task_comes_with_a_warning_before_everything_else() {
+        let warning = "There is only one task, so this cannot show whether one arm is better than another, whatever the results are.";
+        for (tasks, warned) in [(vec![1], true), (vec![1, 1], true), (vec![1, 2], false)] {
+            let place = |(n, &task): (usize, &usize), arm: &str| Place {
+                position: 2 * n + 1 + usize::from(arm == "current"),
+                task,
+                round: n as u64 + 1,
+                arm: arm.into(),
+                ..place(known(0), vec![])
+            };
+            let rounds = tasks.iter().enumerate();
+            let places: Vec<_> = rounds
+                .flat_map(|round| ["ordinary", "current"].map(|arm| place(round, arm)))
+                .collect();
+            let made = compare::reduce(&places, ["ordinary", "current"]).unwrap();
+            let report = Report {
+                format: "private-report-2",
+                reducer: "paired-subscription-1",
+                run_id: "run".into(),
+                plan_digest: "a".repeat(64),
+                sealed: true,
+                regrade: None,
+                secondary: false,
+                basis: "subscription".into(),
+                agent: None,
+                tasks: None,
+                evaluation_exit_code: 0,
+                incomplete_reason: None,
+                arms: made.arms,
+                delta_ppm: made.score.delta_ppm,
+                lower_ppm: made.score.lower_ppm,
+                upper_ppm: made.score.upper_ppm,
+                paired_tasks: made.paired_tasks,
+                paired_rounds: made.paired_rounds,
+                reported_rounds: made.reported_rounds,
+                places,
+                others: vec![],
+                other: None,
+            };
+            let (text, html) = (report.text(), report.html());
+            assert_eq!(text.starts_with(warning), warned, "{text}");
+            let first = html.split("<h1>Task results</h1>").nth(1).unwrap();
+            assert_eq!(first.starts_with(&format!("<p>{warning}</p>")), warned);
+            assert_eq!(html.matches(warning).count(), usize::from(warned));
+        }
+    }
+
+    #[test]
+    fn different_names_in_two_arms_are_said_in_words() {
+        let usage = |names: &[&str]| {
+            let mut attempt = attempt(Calls::default(), known(0));
+            let answers = &mut attempt.provider.as_mut().unwrap().answers;
+            answers.models = names
+                .iter()
+                .map(|name| Model {
+                    name: (*name).into(),
+                    calls: 1,
+                })
+                .collect();
+            Usage::new([place(known(0), vec![attempt])].iter()).unwrap()
+        };
+        for (arms, expected) in [
+            (vec![usage(&["a"]), usage(&["a"]), usage(&["a"])], false),
+            (vec![usage(&["a"]), usage(&["a"]), usage(&["b"])], true),
+            (vec![usage(&["a", "b"]), usage(&["b"])], true),
+            (vec![usage(&["a"]), usage(&[])], false),
+            (vec![usage(&[]), usage(&["a"]), usage(&["b"])], true),
+            (vec![], false),
+        ] {
+            assert_eq!(differ(arms.iter()), expected);
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::{
 use modernflowbench_core::suite::{Namespace, Sha};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
     process::{Signal, kill_current_process_group},
     termios::{
         LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush, tcgetattr,
@@ -19,6 +20,7 @@ use std::{
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     os::fd::AsFd,
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -223,6 +225,34 @@ pub fn terminal(screen: &str, question: &str) -> bool {
     dialog(answer, io::stderr(), forget, columns, screen, question)
 }
 
+/// Ask for something that nobody may see, such as a key. It is never shown.
+/// `None` if the person ends the question, the terminal is gone or somebody
+/// sets `stop`. The caller decides whether that ends the command, because
+/// Ctrl+C only ends the question here.
+#[must_use]
+pub fn secret(question: &str, stop: &AtomicBool) -> Option<String> {
+    let input = io::stdin().as_fd().try_clone_to_owned().ok()?;
+    hidden(&File::from(input), io::stderr(), question, stop)
+}
+
+fn hidden(
+    input: &File,
+    mut output: impl Write,
+    question: &str,
+    stop: &AtomicBool,
+) -> Option<String> {
+    let held = Held::new(input).ok()?;
+    // What was typed before the question is not an answer to it.
+    let asked = tcflush(input, QueueSelector::IFlush).is_ok()
+        && write!(output, "{question} ").is_ok()
+        && output.flush().is_ok();
+    let line = if asked { held.line(stop) } else { None };
+    let released = held.release();
+    // Enter was not shown either.
+    let _ = writeln!(output);
+    line.filter(|_| released)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Keys {
     None,
@@ -273,6 +303,38 @@ impl<'a> Held<'a> {
             Ok(1..) => Keys::Some,
             _ => Keys::Lost,
         }
+    }
+
+    /// Everything up to Enter, with the usual keys to correct it.
+    fn line(&self, stop: &AtomicBool) -> Option<String> {
+        let moment = Timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        };
+        let code = |index| self.before.special_codes[index];
+        let mut input = self.input;
+        let mut line = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            let mut wait = [PollFd::new(self.input, PollFlags::IN)];
+            match poll(&mut wait, Some(&moment)) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Ok(_) if wait[0].revents().contains(PollFlags::IN) => {}
+                _ => return None,
+            }
+            let mut key = [0];
+            if !matches!(input.read(&mut key), Ok(1)) || self.stops(&key) {
+                return None;
+            }
+            match key[0] {
+                b'\n' | b'\r' => return Some(String::from_utf8_lossy(&line).into()),
+                key if key == code(SpecialCodeIndex::VEOF) => return None,
+                key if key == code(SpecialCodeIndex::VKILL) => line.clear(),
+                8 | 127 => drop(line.pop()),
+                key if line.len() < 4096 => line.push(key),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Whether Ctrl+C is among the keys. Zero means that no key does that.

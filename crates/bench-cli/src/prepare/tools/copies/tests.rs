@@ -380,6 +380,47 @@ fn a_set_under_repair_does_not_make_room_for_itself() {
     lab.copies.supply(&pins, &found).unwrap().check().unwrap();
 }
 
+/// The new file takes the place of the damaged one.
+#[test]
+fn a_repair_needs_no_room_for_the_damaged_file() {
+    let mut lab = Lab::new();
+    let (pins, found) = lab.tools(&[CARGO, DRIVER]);
+    let path = file(&lab.copies.supply(&pins, &found).unwrap(), DRIVER);
+    let whole = (CARGO.len() + DRIVER.len()) as u64;
+    let long = "x".repeat(1000);
+    for damaged in ["", "short", &long] {
+        open_up(&path);
+        mode(&path, 0o600).unwrap();
+        fs::write(&path, damaged).unwrap();
+        lab.copies.limit = whole - 1;
+        assert_eq!(lab.copies.supply(&pins, &found).err(), Some(FULL));
+        lab.copies.limit = whole;
+        lab.copies.supply(&pins, &found).unwrap().check().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), DRIVER.as_bytes());
+    }
+    // The same name in another set belongs to somebody else.
+    let (other, more) = lab.tools(&[DRIVER, NOTE]);
+    lab.copies.limit = u64::MAX;
+    let kept = lab.copies.supply(&other, &more).unwrap();
+    open_up(&path);
+    fs::remove_file(&path).unwrap();
+    let all = whole + (DRIVER.len() + NOTE.len()) as u64;
+    lab.copies.limit = all - 1;
+    assert_eq!(lab.copies.supply(&pins, &found).err(), Some(FULL));
+    lab.copies.limit = all;
+    // Both files are on the disk for a moment, so that needs the space.
+    lab.copies.disk = |folder| {
+        let mut disk = fstatvfs(folder)?;
+        (disk.f_bavail, disk.f_frsize) = (1, DRIVER.len() as u64 - 1);
+        Ok(disk)
+    };
+    let short = Some(Error::Space(1));
+    assert_eq!(lab.copies.supply(&pins, &found).err(), short);
+    lab.copies.disk = |folder| fstatvfs(folder);
+    lab.copies.supply(&pins, &found).unwrap().check().unwrap();
+    kept.check().unwrap();
+}
+
 #[test]
 fn too_little_space_creates_and_removes_nothing() {
     let mut lab = Lab::new();

@@ -9,7 +9,7 @@
 
 ModernFlowBench is an open-source project building a local Rust CLI for comparing AI coding workflows on your own repository. We want developers to measure what changes when they add instructions, memory, skills, planning, reviewers or parallel agents.
 
-**The groundwork works offline. No real agent has been compared yet.** The CLI can inspect a repository, record a private inventory and run a synthetic demo. Behind it are tested Rust libraries that run scripted workers in a sandbox, grade their changes with a separate verifier and recover from crashes. The CLI cannot start an agent, execute your project, call a provider or publish results yet. The roadmap lists [what works today and what is missing](docs/roadmap/README.md#where-m2-ended) and [what comes next](docs/roadmap/README.md#m3-work-packages).
+**A comparison now runs from start to finish, also with a real model.** The CLI can inspect a repository, build a Rust project in a sandbox, check your tasks for it and lock a comparison of coding setups. [`bench run`](docs/commands.md#run-the-comparison) then starts OpenCode in a sandbox for each task and arm and grades every change with a separate verifier. `bench report` shows the result. The CLI asks before it runs project code or sends anything. It can reach one provider, OpenCode Go. A [first small run](docs/remote.md#the-first-real-run) there worked, with a synthetic project. A comparison on a real project is still missing, and the CLI cannot publish results yet. The roadmap lists [what is missing](docs/roadmap/README.md#m3-work-packages).
 
 [Start with the specification](plan/m0/README.md) · [Roadmap](docs/roadmap/README.md) · [Contributing](CONTRIBUTING.md)
 

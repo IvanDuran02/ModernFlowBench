@@ -528,7 +528,12 @@ fn abrupt_exit_reconciles_twice_without_replay() {
         let lease = reserve(&b, t).unwrap();
         match std::env::var("MFB_TEST_STAGE").unwrap().as_str() {
             "reserved" => (),
-            "intent" => b.state().unwrap().store.dispatch(&lease, req, 100).unwrap(),
+            "intent" => b
+                .state()
+                .unwrap()
+                .store
+                .dispatch(&lease, req, 100, 0)
+                .unwrap(),
             "sent" => assert_eq!(
                 b.infer(&lease, req, Simulated::Lost { units: 25 }),
                 Err(Error::Uncertain)

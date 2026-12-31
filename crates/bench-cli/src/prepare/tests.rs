@@ -48,6 +48,9 @@ fn main() {
     let linker = std::path::PathBuf::from(std::env::var("RUSTC_LINKER").unwrap());
     assert!(linker.is_file() && linker.starts_with("/usr"));
     assert_eq!(linker.canonicalize().unwrap(), linker);
+    // Debian's `cc` leads there.
+    let cc = std::process::Command::new("/etc/alternatives/cc").arg("--version").output();
+    assert!(cc.unwrap().status.success());
     for line in std::fs::read_to_string("/proc/net/dev").unwrap().lines().skip(2) {
         assert_eq!(line.split_once(':').unwrap().0.trim(), "lo");
     }
@@ -197,6 +200,7 @@ fn rust_pins_include_a_linker_without_system_alternatives() {
     fs::create_dir_all(&bin).unwrap();
     fs::create_dir_all(&alternatives).unwrap();
     symlink("../../etc/alternatives/cc", bin.join("cc")).unwrap();
+    symlink("../../etc/alternatives/c++", bin.join("c++")).unwrap();
     let resolve = || {
         rust::with_support(&root, "units", &usr, |compiler, name| {
             assert_eq!(compiler, COMPILER);
@@ -210,8 +214,20 @@ fn rust_pins_include_a_linker_without_system_alternatives() {
     symlink("../../usr/bin/gcc", alternatives.join("cc")).unwrap();
     symlink("x86_64-linux-gnu-gcc-15", bin.join("gcc")).unwrap();
     program(&bin.join("x86_64-linux-gnu-gcc-15"));
+    // The one for C++ can be missing, or somewhere that no sandbox has.
+    let without = resolve().unwrap().1.0;
+    program(&alternatives.join("c++"));
+    assert_eq!(resolve().unwrap().1.0, without);
+    fs::remove_file(alternatives.join("c++")).unwrap();
+    symlink("../../usr/bin/g++-15", alternatives.join("c++")).unwrap();
+    program(&bin.join("g++-15"));
     let (recipe, mut installation) = resolve().unwrap();
     assert_eq!(installation.0[COMPILER], Path::new(COMPILER));
+    assert_eq!(
+        installation.0["/usr/bin/g++-15"],
+        Path::new("/usr/bin/g++-15")
+    );
+    assert_eq!(installation.0.len(), without.len() + 1);
     fs::remove_file(alternatives.join("cc")).unwrap();
     assert!(!bin.join("cc").exists());
     // Pin the returned selection using only the synthetic /usr.
@@ -224,12 +240,50 @@ fn rust_pins_include_a_linker_without_system_alternatives() {
     }
     let proposal = Proposal::new(b"inventory", project(), &[], recipe, installation).unwrap();
     required_pins(proposal.review(), COMPILER);
+    assert_eq!(
+        links(&proposal.review().tools),
+        [
+            ("/etc/alternatives/cc", COMPILER),
+            ("/etc/alternatives/c++", "/usr/bin/g++-15")
+        ]
+    );
     assert!(proposal.review().recipe.argv.windows(2).any(|args| {
         args == [
             "--config",
             r#"target.x86_64-unknown-linux-gnu.linker="/usr/bin/x86_64-linux-gnu-gcc-15""#,
         ]
     }));
+}
+
+#[test]
+fn links_lead_only_to_approved_compilers() {
+    let dir = Scratch::new();
+    program(&dir.0.join("tool"));
+    let pin = fake(&dir.0.join("tool")).inspect().unwrap().pins;
+    let pin = pin.into_values().next().unwrap();
+    let found = |places: &[&str]| {
+        let approved = places
+            .iter()
+            .map(|place| ((*place).to_owned(), pin.clone()));
+        let approved = approved.collect();
+        let links = links(&approved).into_iter();
+        links
+            .map(|(link, file)| format!("{link} {file}"))
+            .collect::<Vec<_>>()
+    };
+    let cc = "/etc/alternatives/cc /usr/bin/x86_64-linux-gnu-gcc-15";
+    let cxx = "/etc/alternatives/c++ /usr/bin/x86_64-linux-gnu-g++-15";
+    let [c, cplus] = [cc, cxx].map(|row| row.split_once(' ').unwrap().1);
+    assert_eq!(found(&[c, cplus, "/usr/bin/ld"]), [cc, cxx]);
+    assert_eq!(
+        found(&["/usr/bin/c++"]),
+        ["/etc/alternatives/c++ /usr/bin/c++"]
+    );
+    // No link without an approved file. Other places only look like one.
+    assert!(found(&["/usr/bin/cc", "/usr/bin/ld"]).is_empty());
+    for other in ["/usr/lib/gcc/collect2", "/usr/bin/gcc/ld", "/tools/bin/gcc"] {
+        assert!(found(&[other]).is_empty(), "{other}");
+    }
 }
 
 #[test]
@@ -561,7 +615,8 @@ fn rust_library() {
             Error::Signal(15),
         ),
         // The signal says that a build gets no other kinds of sockets, and none
-        // of these calls. The kernel itself would only miss an address.
+        // of these calls. The kernel itself would only miss an address. But a
+        // test can start a server at `localhost`.
         (
             r#"import ctypes, errno, signal, socket
 libc = ctypes.CDLL(None, use_errno=True)
@@ -572,6 +627,7 @@ def missing(family):
         socket.socket(family, socket.SOCK_DGRAM).close()
     except OSError as error:
         return error.errno == errno.EAFNOSUPPORT
+socket.create_server(("localhost", 0)).close()
 families = [n for n in (1, 2, 16, 17, 38, 40) if not missing(n)]
 if families == [1, 2, 16] and calls == [(-1, errno.EPERM)] * 2:
     signal.raise_signal(signal.SIGUSR1)
@@ -720,7 +776,11 @@ fn launch_only_uses_the_confined_helper() {
     let dir = Scratch::new();
     let file = dir.0.join("tool");
     program(&file);
-    let tools = fake(&file).inspect().unwrap();
+    let mut tools = fake(&file).inspect().unwrap();
+    let pin = tools.pins["/tools/bin/cargo"].clone();
+    for compiler in ["/usr/bin/gcc-15", "/usr/bin/g++-15"] {
+        tools.pins.insert(compiler.into(), pin.clone());
+    }
     let source = Path::new("/fixture");
     let store = Store::create(&dir.0.join("store")).unwrap();
     let (none, some) = (
@@ -820,6 +880,8 @@ fn launch_only_uses_the_confined_helper() {
         #[rustfmt::skip]
         expected.extend([
             "--ro-bind", file.to_str().unwrap(), "/tools/bin/cargo",
+            "--symlink", "/usr/bin/gcc-15", "/etc/alternatives/cc",
+            "--symlink", "/usr/bin/g++-15", "/etc/alternatives/c++",
             "--remount-ro", "/", "--chdir", "/work",
             "/usr/bin/python3", "-I", "-S", "-c", helper,
         ]);

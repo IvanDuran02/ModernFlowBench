@@ -123,10 +123,7 @@ fn run_with(
     };
     let inference = account.inference(&turn, &mut provider).unwrap();
     let trial = runner.run(turn, Some(inference), cancel).unwrap();
-    // Without time for its reply the last one never leaves.
-    let late = matches!(trial.report().end, End::Timeout | End::Cancelled);
-    let sent = seen.len() - usize::from(late);
-    assert_eq!(account.broker.calls(), Ok(sent as u64));
+    assert_eq!(account.broker.calls(), Ok(seen.len() as u64));
     (trial, seen)
 }
 
@@ -554,13 +551,9 @@ fn opencode_ends_after_a_reply_without_the_call_it_stopped_for() {
     }
 }
 
-/// The rehearsal of a trial with a live model. Another coordinator reads what
-/// the provider reported, and nothing else, from the stored run.
-#[test]
-#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
-fn opencode_leaves_a_record_of_its_model_tokens_and_calls() {
-    use crate::trial::tests::subscriptions::{accepted, next, pause, quota, signed_in, told};
-    let plan = tests::plan(MODEL, |fixture, request| {
+/// With a declared subscription for this program.
+fn subscribed_plan() -> Locked {
+    tests::plan(MODEL, |fixture, request| {
         tests::portable(fixture);
         let expected = request.expected.clone();
         *request = subscription_request();
@@ -570,7 +563,16 @@ fn opencode_leaves_a_record_of_its_model_tokens_and_calls() {
         terms.settings_digest = agent.settings_digest().clone();
         terms.harness_build_digest = agent.build_digest().clone();
         request.expected = expected;
-    });
+    })
+}
+
+/// The rehearsal of a trial with a live model. Another coordinator reads what
+/// the provider reported, and nothing else, from the stored run.
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_leaves_a_record_of_its_model_tokens_and_calls() {
+    use crate::trial::tests::subscriptions::{accepted, next, pause, quota, signed_in, told};
+    let plan = subscribed_plan();
     // Input, cached input, output and reasoning of each reply. The provider
     // has another name for its model, and refuses one call.
     let edit = "echo 'UPTO(30, \"15\")' >> src/rates.def";
@@ -648,6 +650,55 @@ fn opencode_leaves_a_record_of_its_model_tokens_and_calls() {
     assert_eq!(record["observed_controls_digest"], digest);
     let build = provider.observed.harness_build_digest.value();
     assert_eq!(build, Some(&terms.harness_build_digest));
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_never_hears_of_a_reply_that_broke_off() {
+    use crate::broker::{Call, Outcome, Provider};
+    use crate::trial::tests::subscriptions::{principal, quota, signed_in};
+    use modernflowbench_core::suite::CallOutcome::{Accepted, Broken};
+    struct Breaking(Vec<Option<Value>>, Vec<String>);
+    impl Provider for Breaking {
+        fn send(&mut self, input: &str, call: &Call<'_>) -> Outcome {
+            self.1.push(input.into());
+            match &self.0[self.1.len() - 1] {
+                Some(choice) => Outcome::Accepted {
+                    provider_key: call.operation(),
+                    units: None,
+                    reply: json!({"choices":[choice]}).to_string(),
+                },
+                None => Outcome::Broken {
+                    retry_at_boot_ms: None,
+                },
+            }
+        }
+    }
+    let plan = subscribed_plan();
+    let (stamp, none) = (setup().stamp, Installation::default());
+    let (scratch, agent) = (Scratch::new(), agent(&plan));
+    let dir = scratch.0.join("run");
+    let limits = room(quota(&plan));
+    let runner = Runner::create_installed(&dir, &plan, stamp, agent, none, limits).unwrap();
+    let (mut runner, _ledger, broker, _) = signed_in(runner);
+    let edit = shell("echo 'UPTO(30, \"15\")' >> src/rates.def");
+    let script = vec![Some(edit), None, None, Some(says("Done."))];
+    let mut provider = Breaking(script, vec![]);
+    let turn = runner.turn().unwrap().unwrap();
+    let trial = runner
+        .run_subscription(turn, &broker, principal(), &mut provider, &NEVER, |_| ())
+        .unwrap();
+    let report = trial.report();
+    assert_eq!(report.end, End::Collected, "{report:?}");
+    assert_eq!(report.answer.as_deref(), Some("Done."));
+    let edit = trial.edit().unwrap().patch();
+    assert_eq!(edit.paths().collect::<Vec<_>>(), ["src/rates.def"]);
+    let calls = trial.provider().unwrap().calls.iter();
+    let outcomes: Vec<_> = calls.map(|call| call.outcome).collect();
+    assert_eq!(outcomes, [Accepted, Broken, Broken, Accepted]);
+    let seen = provider.1;
+    assert_eq!(seen.len(), 4);
+    assert!(seen[1] == seen[2] && seen[2] == seen[3] && seen[0] != seen[1]);
 }
 
 /// Capitals, a dot, a slash and a colon. OpenCode chooses the tools by the name

@@ -1,7 +1,7 @@
 //! Linux/WSL entry point. The private worker mode has no CLI, filesystem
 //! inputs, inherited environment, provider adapter or command interpreter.
 mod commands;
-use modernflowbench::{output, preflight, render};
+use modernflowbench::{output, preflight, render, workflow::run::How};
 
 use modernflowbench::{Result, WorkerFailure, replay, run};
 use modernflowbench_core::inventory::worker;
@@ -30,6 +30,8 @@ Usage: bench [--ci] [--format text|json] demo --fixture inventory-v1 [--out DIR]
        bench [--ci] [--format text|json] suite freeze --validation ID [--validation ID ...]
        bench [--ci] [--format text|json] plan --suite ID --agent FILE --setup FILE
              [--profiles LIST] [--repetitions N] [--timeout-seconds N]
+       bench [--ci] [--format text|json] run --plan ID
+       bench [--ci] [--format text|json] resume --run RUN_ID
        bench [--ci] [--format text|json] report --run RUN_ID [--treatment ARM]
 
   Git defaults to HEAD. Plain folders require --working-tree (includes ignored files).
@@ -50,7 +52,9 @@ Usage: bench [--ci] [--format text|json] demo --fixture inventory-v1 [--out DIR]
   --agent, --setup   Files that name the agent, and what each arm keeps of your setup
   --profiles     ordinary with bare, current or both (default bare,ordinary,current)
   --repetitions  Runs of each task in each arm (default 1)
-  --run RUN_ID   Read the grades of a saved project run and export a new private report
+  --plan         Start the runs of a locked plan, after asking once. Not available yet
+  --run RUN_ID   For resume, go on with an open run. Not available yet
+                 For report, read the grades of a saved run and export a new private report
   --treatment    Compare a planned arm with ordinary (defaults to the primary arm)
   --help         Show usage
   --version      Show the CLI version
@@ -98,6 +102,7 @@ enum Action {
     SuiteBuild(commands::suite::Request),
     SuiteCheck(commands::suite::check::Request),
     Plan(commands::plan::Request),
+    Run(commands::run::Request),
 }
 
 fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Action, &'static str> {
@@ -168,6 +173,14 @@ fn parse(mut args: &[String], command: &mut String) -> std::result::Result<Actio
     }
     if first == "plan" {
         return commands::plan::parse(args, ci, format == Some("json")).map(Action::Plan);
+    }
+    let how = match first.as_str() {
+        "run" => Some(How::First),
+        "resume" => Some(How::Again),
+        _ => None,
+    };
+    if let Some(how) = how {
+        return commands::run::parse(how, args, ci, format == Some("json")).map(Action::Run);
     }
     if first != "demo" {
         return Err("unsupported");
@@ -345,6 +358,11 @@ fn main() -> ExitCode {
             }
             Err(problem) => problem,
         },
+        Ok(Action::Run(request)) => {
+            let (text, answer) = commands::run::execute(&request, &mut result);
+            summary = text;
+            answer
+        }
         Ok(Action::Demo(out)) => {
             let mut random = [0; 16];
             match File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut random)) {
@@ -397,7 +415,14 @@ fn main() -> ExitCode {
     if machine {
         if matches!(
             command.as_str(),
-            "report" | "prepare" | "suite build" | "suite validate" | "suite freeze" | "plan"
+            "report"
+                | "prepare"
+                | "suite build"
+                | "suite validate"
+                | "suite freeze"
+                | "plan"
+                | "run"
+                | "resume"
         ) {
             result["schema_version"] = json!("2.0");
         }

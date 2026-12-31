@@ -20,7 +20,8 @@ const OPTIONAL: [(&str, [&str; 2]); 2] = [
     ("cargo fmt", ["cargo-fmt", "rustfmt"]),
 ];
 
-/// The usual Cargo commands that no agent can use on this project.
+/// The usual Cargo commands that a preparation does not supply to agents. The
+/// system can still have its own in `/usr/bin`.
 #[must_use]
 pub fn unavailable(record: &Record) -> Vec<&'static str> {
     let has = |name: &str| record.tools.contains_key(&format!("/tools/bin/{name}"));
@@ -152,11 +153,16 @@ pub(super) fn with_support(
     // cc may go through /etc/alternatives. Resolve the whole chain on
     // the host, then use the real file under the sandbox's read-only /usr.
     // Moving GCC to another prefix can hide its support files.
-    let missing = || Error::Tool("/usr/bin/cc".into());
-    let file = usr.join("bin/cc").canonicalize().map_err(|_| missing())?;
-    let relative = file.strip_prefix(usr).map_err(|_| missing())?;
-    let compiler = Path::new("/usr").join(relative);
-    let compiler = compiler.to_str().ok_or_else(missing)?;
+    let real = |name: &str| {
+        let file = usr.join("bin").join(name).canonicalize().ok()?;
+        let file = Path::new("/usr").join(file.strip_prefix(usr).ok()?);
+        file.into_os_string().into_string().ok()
+    };
+    let compiler = &*real("cc").ok_or_else(|| Error::Tool("/usr/bin/cc".into()))?;
+    // Many computers have no compiler for C++.
+    if let Some(compiler) = real("c++") {
+        tools.host(&compiler);
+    }
     for path in [compiler, "/usr/bin/ld", "/usr/bin/as"] {
         tools.host(path);
     }

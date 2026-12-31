@@ -13,7 +13,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Requests for inference in one trial, so that its record always fits.
 pub const MAX_OPERATIONS: usize = 10_000;
@@ -21,8 +21,10 @@ pub const MAX_OPERATIONS: usize = 10_000;
 mod output;
 mod provider;
 pub use output::OutputRoots;
+pub(super) use provider::spelled;
 pub use provider::{
-    CallOutcome, Measure, Missing, ObservedControls, ProviderCall, ProviderLimit, ProviderReport,
+    CallOutcome, MAX_BROKEN_REPLIES, MAX_RESENDS, Measure, Missing, ObservedControls, ProviderCall,
+    ProviderLimit, ProviderReport,
 };
 
 /// Directory entries excluded from an edit by the plan. Count each name
@@ -910,6 +912,51 @@ impl Trial {
     #[must_use]
     pub fn provider(&self) -> Option<&ProviderReport> {
         self.provider.as_deref()
+    }
+
+    /// Names in the answers that cannot mean the model of the plan. There are
+    /// none if the plan or the answers do not name it, which proves nothing.
+    #[must_use]
+    pub fn other_models(&self, plan: &Locked) -> BTreeSet<&str> {
+        let asked = plan.subscription().and_then(|route| route.model.as_deref());
+        let calls = self.provider().zip(asked).into_iter();
+        calls
+            .flat_map(|(provider, asked)| {
+                let names = provider.work().filter_map(|call| call.model.value());
+                names.filter(move |name| !provider::may_be(asked, name))
+            })
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// A call was paid by something other than the subscription. Nothing more
+    /// can be sent for this account.
+    #[must_use]
+    pub fn paid_outside(&self) -> bool {
+        let disputed = Measure::unknown(Missing::Disputed);
+        let mut calls = self.provider().into_iter().flat_map(|p| &p.calls);
+        calls.any(|call| call.quota_units == disputed)
+    }
+
+    /// This attempt has no result because an answer of the provider did not
+    /// arrive, whatever the reason was. A limit is not among them, because the
+    /// provider has said so, and neither is a model that was provably too slow.
+    /// If the last call never left, the connection was still missing at the end.
+    #[must_use]
+    pub fn cut_off(&self) -> bool {
+        let Some(provider) = self.provider() else {
+            return false;
+        };
+        let last = provider.calls.last().map(|call| call.outcome);
+        let unconnected = last == Some(CallOutcome::Unsent);
+        match self.report.end {
+            End::Unsettled => true,
+            // There was no connection for too long.
+            End::Interrupted => provider.provider_limit.is_none() && unconnected,
+            // It was still missing when the time ran out.
+            End::Timeout => provider.waited() && unconnected,
+            _ => false,
+        }
     }
     #[must_use]
     pub fn report(&self) -> &Report {

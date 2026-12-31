@@ -5,12 +5,14 @@
 
 mod cells;
 
-use super::{Computer, Error, Receipt, Result, journal};
+use super::{Error, Noted, Receipt, Result, journal};
 use crate::broker::storage::{self, DirectoryLock};
-use modernflowbench_core::suite::{Driver, End, Grade, Grader, Locked, Refusal, Run, Stamp, Trial};
+use modernflowbench_core::suite::{
+    Controls, Driver, End, Grade, Grader, Locked, Refusal, Run, Stamp, Trial,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::ErrorKind,
     os::unix::fs::OpenOptionsExt,
@@ -53,7 +55,33 @@ pub(super) fn require_open(dir: &Path, run: &Run) -> Result<()> {
     Ok(())
 }
 
+/// What the answers so far say against any other launch for a plan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Barred {
+    /// Names that cannot mean the model of the plan.
+    pub models: BTreeSet<String>,
+    /// A call was paid by something other than the subscription.
+    pub paid: bool,
+}
+
+impl Barred {
+    pub(crate) fn add(&mut self, trial: &Trial, plan: &Locked) {
+        let models = trial.other_models(plan).into_iter();
+        self.models.extend(models.map(str::to_owned));
+        self.paid |= trial.paid_outside();
+    }
+}
+
 /// The private grade journal of a single run.
+/// How far a run has come. It has counts only, never a verdict.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// Places whose task a worker got.
+    pub launched: usize,
+    /// Those of them with a grade for each attempt.
+    pub graded: usize,
+}
+
 pub struct Grades<'p> {
     dir: PathBuf,
     lock: DirectoryLock,
@@ -157,10 +185,10 @@ impl<'p> Grades<'p> {
         )
     }
 
-    /// Signs of a change on the computer of this run, each with the first
-    /// place after it. The first one is from the start. A run of an earlier
-    /// version has none. A change of any other file in `/usr` stays unseen.
-    pub fn computers(&self) -> Result<Option<Vec<(usize, Computer)>>> {
+    /// Signs of a change on the computer of this run, in order. The first one
+    /// is from the start. The oldest runs have none. A change of any other file
+    /// in `/usr` stays unseen.
+    pub fn computers(&self) -> Result<Option<Vec<Noted>>> {
         journal::computer::noted(&self.trials()?)
     }
 
@@ -212,6 +240,45 @@ impl<'p> Grades<'p> {
     fn read(&self, digest: &str) -> Result<(Trial, Grade)> {
         let (trial, grade, _) = self.history(digest)?;
         Ok((trial, grade))
+    }
+
+    /// Every launched attempt with its place and whether it has a grade.
+    fn launched(&self) -> Result<Vec<(Receipt, usize, bool)>> {
+        let db = self.database()?;
+        let mut rows = Vec::new();
+        for receipt in self.receipts()? {
+            let trial = self.trial(&receipt)?;
+            if trial.report().end != End::NotStarted {
+                let graded = selected(&db, trial.attempt(), None)?.is_some();
+                rows.push((receipt, trial.report().cell, graded));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The first finished attempt that nobody has graded.
+    pub fn pending(&self) -> Result<Option<Receipt>> {
+        let rows = self.launched()?.into_iter();
+        Ok(rows.filter(|row| !row.2).map(|row| row.0).next())
+    }
+
+    pub fn progress(&self) -> Result<Progress> {
+        let mut places = BTreeMap::new();
+        for (_, place, graded) in self.launched()? {
+            *places.entry(place).or_insert(true) &= graded;
+        }
+        Ok(Progress {
+            launched: places.len(),
+            graded: places.values().filter(|graded| **graded).count(),
+        })
+    }
+
+    pub fn barred(&self) -> Result<Barred> {
+        let mut barred = Barred::default();
+        for receipt in self.receipts()? {
+            barred.add(&self.trial(&receipt)?, self.plan);
+        }
+        Ok(barred)
     }
 
     // A valid grade alone cannot justify selecting it after a conclusive
@@ -284,6 +351,20 @@ impl<'p> Grades<'p> {
     /// Recheck once for a batch of trials. Only this handle may append.
     pub fn check<'a>(&'a self, stamp: Stamp, driver: &'a mut dyn Driver) -> Result<Checked<'a>> {
         let grader = Grader::check(self.plan, &self.run, stamp, driver)?;
+        Ok(Checked {
+            store: self,
+            grader,
+        })
+    }
+
+    /// Continue with the recheck of an earlier handle of this run. The driver
+    /// has to be the same, and its tools must not have changed.
+    pub fn again<'a>(
+        &'a self,
+        controls: Controls,
+        driver: &'a mut dyn Driver,
+    ) -> Result<Checked<'a>> {
+        let grader = Grader::resume(self.plan, &self.run, controls, driver)?;
         Ok(Checked {
             store: self,
             grader,
@@ -384,6 +465,12 @@ pub struct Checked<'a> {
 }
 
 impl Checked<'_> {
+    /// Keep the recheck, so that the handle can make room for a launch.
+    #[must_use]
+    pub fn release(self) -> Controls {
+        self.grader.release()
+    }
+
     pub fn grade(&mut self, receipt: &Receipt) -> Result<Option<Grade>> {
         let trial = self.store.trial(receipt)?;
         if trial.report().end == End::NotStarted {

@@ -273,7 +273,7 @@ fn a_missing_cargo_command_is_named_before_the_question() {
         let screen = seen.expect("a question");
         let line = screen
             .lines()
-            .find_map(|line| line.trim_start().strip_prefix("Not available to agents: "));
+            .find_map(|line| line.trim_start().strip_prefix("Not supplied to agents: "));
         (
             own.map(String::from).collect::<Vec<_>>(),
             line.map(String::from),

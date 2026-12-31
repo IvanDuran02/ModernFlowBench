@@ -170,6 +170,9 @@ pub(crate) fn service<'a>(
     for (target, path) in mounts.into_iter().chain(tools.mounts()) {
         run.arg("--ro-bind").arg(path).arg(target);
     }
+    for (link, file) in links(&tools.pins) {
+        run.args(["--symlink", file, link]);
+    }
     run.args(["--remount-ro", "/", "--chdir", "/work"])
         .env_clear()
         .current_dir("/")

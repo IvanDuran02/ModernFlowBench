@@ -26,18 +26,18 @@ fn setup() -> Value {
 }
 
 /// A frozen suite of two tasks, an agent that is no agent, and a setup.
-struct Desk {
-    lab: Lab,
+pub(in crate::workflow) struct Desk {
+    pub lab: Lab,
     pin: Fake,
-    selection: Selection,
+    pub selection: Selection,
 }
 
-fn install(agent: &Preset) -> trial::Result<Installed> {
+pub(in crate::workflow) fn install(agent: &Preset) -> trial::Result<Installed> {
     agent.open(Installed::inspect)
 }
 
 impl Desk {
-    fn new() -> Option<Self> {
+    pub fn new() -> Option<Self> {
         let lab = Lab::with(&[("README.md", README), ("AGENTS.md", AGENTS)])?;
         let cases = lab.save(&example(), &[1, 2]);
         let mut pin = Fake::default();
@@ -60,7 +60,7 @@ impl Desk {
         desk.write(&desk.agent(), &self::setup());
         Some(desk)
     }
-    fn program(&self) -> PathBuf {
+    pub fn program(&self) -> PathBuf {
         self.lab.case.dir.0.join("agent")
     }
     fn agent(&self) -> Value {
@@ -72,7 +72,7 @@ impl Desk {
         fs::write(&self.selection.agent, agent.to_string()).unwrap();
         fs::write(&self.selection.setup, setup.to_string()).unwrap();
     }
-    fn fake(&self) -> Fake {
+    pub fn fake(&self) -> Fake {
         let mut fake = Fake::default();
         fake.pin.clone_from(&self.pin.pin);
         fake
@@ -92,7 +92,7 @@ impl Desk {
         });
         proposal.err().expect("a refusal")
     }
-    fn lock(&self, ask: Ask) -> Result<String, Stop> {
+    pub fn lock(&self, ask: Ask) -> Result<String, Stop> {
         let proposal = self.propose(&mut self.fake()).unwrap();
         lock_with(self.lab.state(), &self.selection, proposal, ask, &install)
     }
@@ -157,6 +157,7 @@ Runs       6, which is 2 tasks in 3 arms, once each
 Each run   15 min, 40 calls, 2048 MiB memory, 128 processes, 200% of a core
            512 MiB new files in the project, 64 at home, 256 in each temporary folder
 At most    480 calls to the model in 3 h, plus the checks of each result
+           and up to 120 more if replies break off
            Each arm adds 2 runs and up to 160 calls. For fewer of them:
            --profiles ordinary,current
 Keeps      This plan in private state.

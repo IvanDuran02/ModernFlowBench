@@ -1,8 +1,12 @@
 """Only the trusted launcher's own arguments are visible here."""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+
+# Tests often start a server at this name. The same as in every other sandbox.
+HOSTS = b"127.0.0.1 localhost\n::1 localhost\n"
 
 
 def enforced(group, limits):
@@ -18,7 +22,11 @@ def launch(group, limits, args):
         return None
     # Keep one observer outside the sandbox. A denied fork can look like
     # an ordinary build failure, even when the command handles the error.
-    with subprocess.Popen(["/usr/bin/bwrap", *args], stdout=subprocess.PIPE) as child:
+    hosts = os.memfd_create("hosts")
+    os.write(hosts, HOSTS)
+    os.lseek(hosts, 0, os.SEEK_SET)
+    options = ["--perms", "0444", "--ro-bind-data", str(hosts), "/etc/hosts"]
+    with subprocess.Popen(["/usr/bin/bwrap", *options, *args], stdout=subprocess.PIPE, pass_fds=[hosts]) as child:
         answer = child.stdout.read(65)
         if len(answer) > 64 or child.wait() != 0:
             return None

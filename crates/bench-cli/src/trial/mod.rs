@@ -17,8 +17,11 @@ mod subscription;
 mod watch;
 mod wire;
 
+#[cfg(test)]
+use crate::broker::Simulated;
 use crate::broker::{
-    self, Billing, Broker, Id, Purpose, Request, Route, Scope, Simulated, Status, boot_ms,
+    self, Billing, Broker, Id, Left, Outcome, Provider, Purpose, Request, Route, Scope, Status,
+    boot_ms,
     storage::{DirectoryLock, is_at, lock},
 };
 use crate::prepare::{self, Installation, Tools};
@@ -28,8 +31,8 @@ use harness::Installed;
 #[cfg(test)]
 use modernflowbench_core::suite::Tree;
 use modernflowbench_core::suite::{
-    Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, Namespace, Proof, Quota, Refusal, Report, Run,
-    Setup, Sha, Stamp, Start, TRIAL_GRACE_SECONDS as GRACE_SECONDS, Trial, own_exit,
+    Cell, End, Limits, Locked, MAX_BYTES, MAX_FILE, Missing, Namespace, Proof, Quota, Refusal,
+    Report, Run, Setup, Sha, Stamp, Start, TRIAL_GRACE_SECONDS as GRACE_SECONDS, Trial, own_exit,
 };
 use recording::Recorder;
 use rusqlite::Connection;
@@ -45,17 +48,26 @@ use std::{
     os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 use watch::{Reading, Watch};
 
-pub use disks::disks;
-pub use journal::{Receipt, computer::Computer};
+pub use disks::{Visible, visible};
+pub use journal::{
+    Receipt,
+    computer::{Computer, Noted},
+};
+pub(crate) use pooled::demand;
 
 /// Memory that a worker needs at least, besides its own file and those of its
 /// arm. The lab checks that this is enough for a script.
 const LEAST_MEMORY: u64 = 32 << 20;
 /// A worker that nobody listened to for this long may have needed that time.
 const ABSENT_MS: i64 = 1000;
+/// How long an attempt waits for a connection to its provider, and between
+/// two tries.
+const OFFLINE_MS: i64 = 60_000;
+const RECONNECT_MS: i64 = 1000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -144,6 +156,16 @@ impl Turn {
     pub fn place(&self) -> &Cell {
         &self.place
     }
+    /// Its number in the schedule, from 1.
+    #[must_use]
+    pub fn position(&self) -> usize {
+        self.cell + 1
+    }
+    /// Whether a limit of the provider ended an earlier attempt at this place.
+    #[must_use]
+    pub fn repeats(&self) -> bool {
+        self.retry_of.is_some()
+    }
     /// What someone has to approve before the worker of this attempt may use
     /// inference. The data is the same for all attempts, as the broker demands:
     /// every prompt and file of the plan, and the program that reads them.
@@ -160,24 +182,28 @@ impl Turn {
     }
 }
 
-/// Permission for one attempt to use synthetic inference. It ends with this.
+/// Permission for one attempt to use inference. It ends with this.
 pub struct Inference<'a> {
     pub broker: &'a Broker,
     pub lease: broker::Lease,
     /// Most units that one request may use.
     pub request_cap: i64,
-    /// What the synthetic provider does with an input, and the text that a
-    /// worker gets if its request was accepted.
-    pub script: &'a mut dyn FnMut(&str) -> (Simulated, String),
+    /// Gets each request once, after both journals know it.
+    pub provider: &'a mut dyn Provider,
 }
 
 impl Inference<'_> {
     fn quota(&self) -> Result<Quota> {
         let terms = self.lease.terms();
         let units = |n: i64| u64::try_from(n).map_err(|_| Error::Scope);
+        // Replies that break off come on top. The worker never sees them.
+        let allowance = match self.lease.declared() {
+            true => terms.max_calls,
+            false => terms.allowance,
+        };
         Ok(Quota {
             requests: units(terms.max_calls)?,
-            units: units(terms.allowance)?,
+            units: units(allowance)?,
             units_per_request: units(self.request_cap)?,
         })
     }
@@ -260,6 +286,7 @@ impl<'p> Runner<'p> {
         clean(plan, worker)?;
         host.ready()?;
         let mut extra = Extra::new(plan)?;
+        extra.require(&tools)?;
         let sha = |hex: String| Sha::try_from(hex).map_err(Refusal::from);
         let settings = program.as_ref().map(Installed::settings_digest);
         let setup = Setup {
@@ -290,6 +317,7 @@ impl<'p> Runner<'p> {
             run.digest(),
             &objects,
             plan.subscription().map(|r| r.max_retries),
+            program.is_some(),
             &computer,
         );
         Ok(Self {
@@ -325,7 +353,11 @@ impl<'p> Runner<'p> {
         grading::require_open(dir, &run)?;
         let extra = Extra::new(plan)?;
         let digest = run.setup().worker_digest.clone();
-        let script = object(&digest).filter(|b| format!("{:x}", Sha256::digest(b)) == *digest);
+        // A worker can leave a copy of the installed program among the objects.
+        let script = match journal::installed(&db)? {
+            Some(true) => None,
+            _ => object(&digest).filter(|b| format!("{:x}", Sha256::digest(b)) == *digest),
+        };
         // Later trials would not be comparable with the earlier ones.
         let settings = program.as_ref().map(|agent| match plan.subscription() {
             Some(route) => &route.settings_digest,
@@ -333,8 +365,8 @@ impl<'p> Runner<'p> {
         });
         let same = extra.sandbox(&*host, settings) == *run.setup().sandbox_digest;
         // An ordinary plan does not pin its installed program, so an update of
-        // that looks like another sandbox. The journal has only scripts, and
-        // only they run in a pool, which stops a sandbox in its own way.
+        // that looks like another sandbox. A script never changes, and only
+        // scripts run in a pool, which stops a sandbox in its own way.
         if !same && (script.is_some() || host.pool().is_some()) {
             return Err(Error::Version);
         }
@@ -641,7 +673,7 @@ impl<'p> Runner<'p> {
             }
         };
         self.point("opened")?;
-        journal::computer::note(&db, turn.cell, &self.host.computer()?)?;
+        journal::computer::note(&db, turn.cell, None, &self.host.computer()?)?;
         // Opening can consume the time needed to run and stop the worker.
         if let Err((_, detail)) = pooled::before_launch(
             pool,
@@ -715,6 +747,9 @@ impl<'p> Runner<'p> {
         if let Some(approval) = &mut inference {
             approval.lease.begin_attempt(began);
         }
+        // Later than that, the worker could outlive its sandbox or approval.
+        let last_reply = pooled::latest_stop(pool, inference.as_deref(), service_end);
+        let last_reply = last_reply.unwrap_or(deadline);
         let record = self.plan.activity_rules_digest().is_some() && recording::enabled();
         let sampler = if record && inference.is_some() {
             recording::sampler::Sampler::start(room.sample_root(), self.plan.generated_dirs())
@@ -730,6 +765,9 @@ impl<'p> Runner<'p> {
             session: &turn.attempt,
             received: Vec::new(),
             deadline,
+            last_reply,
+            offline: None,
+            breaks: Default::default(),
             cancel,
             watch: Watch::new(start_time),
             timing: Default::default(),
@@ -751,6 +789,8 @@ impl<'p> Runner<'p> {
         #[cfg(test)]
         {
             talk.operations = tests::UNSENT_ROWS.take();
+            talk.offline = tests::OFFLINE.take();
+            talk.breaks.all = tests::BROKEN.take();
         }
         let mut ended = talk.run(&task, inference.as_deref_mut());
         let mut timing = talk.timing;
@@ -882,6 +922,8 @@ impl<'p> Runner<'p> {
                 let killed = report.oom_kills.is_some_and(|kills| kills > 0);
                 let other = |text: &str| (End::Interrupted, text.to_owned());
                 let (end, detail) = match (end, report.exit_code) {
+                    // Nobody may blame the model for a worker without memory.
+                    _ if killed && timing.late => (End::Unsettled, detail),
                     _ if killed => (End::OutOfMemory, detail),
                     _ if absent => other("nobody listened for a while"),
                     _ if left_early => (End::Protocol, "closed the conversation".into()),
@@ -952,12 +994,13 @@ impl<'p> Runner<'p> {
         let activity = pin
             .map(|pin| recording::document(&trial, pin, evidence))
             .transpose()?;
-        journal::finish(
-            &mut self.database()?,
-            &trial,
-            activity.as_ref(),
-            timing.stopped_ms,
-        )?;
+        let mut db = self.database()?;
+        // Nothing may launch after the last trial, so this cannot wait.
+        if trial.report().end != End::NotStarted {
+            let (cell, attempt) = (trial.report().cell, &trial.report().attempt);
+            journal::computer::note(&db, cell, Some(attempt), &self.host.computer()?)?;
+        }
+        journal::finish(&mut db, &trial, activity.as_ref(), timing.stopped_ms)?;
         self.point("committed")?;
         Ok(trial)
     }
@@ -1085,6 +1128,11 @@ struct Talk<'a> {
     /// Worker request number and cap until its reply has been delivered.
     pending: Option<(u64, u64)>,
     deadline: i64,
+    /// A reply to a request that was sent in time may arrive until then.
+    last_reply: i64,
+    /// Start of the first try to reach a provider that nobody has reached since.
+    offline: Option<i64>,
+    breaks: subscription::Breaks,
     cancel: &'a AtomicBool,
     watch: Watch,
     recorder: Option<Recorder>,
@@ -1096,9 +1144,26 @@ struct Talk<'a> {
 
 type Ended<T> = std::result::Result<T, (End, String)>;
 
+/// What the broker decided about a request, and the reply if there is one.
+struct Exchange {
+    result: broker::Result<broker::Charge>,
+    text: String,
+    /// Why the broker does not know how much of the allowance it used.
+    unknown: Option<Missing>,
+    /// The model was provably still busy after the deadline, and whether a part
+    /// of its reply had come.
+    late: Option<bool>,
+}
+
 fn marked(what: &str) -> (End, String) {
     let detail = format!("the {what} has a grader marker");
     (End::Interrupted, detail)
+}
+
+/// The worker is not to blame, and the request has cost nothing.
+fn no_connection() -> (End, String) {
+    let detail = "No connection to the provider. The last request was not sent.";
+    (End::Interrupted, detail.into())
 }
 
 /// An answer or a mistake could lie in the part that was not read.
@@ -1174,6 +1239,25 @@ impl broker::CallMonitor for Talk<'_> {
         self.valid().is_ok()
     }
 
+    /// A late reply cannot help the worker any more. But only with it is there
+    /// proof that the model was too slow, and not the connection.
+    fn left(&self) -> Option<Left> {
+        if let Some(pool) = self.pool {
+            pool.check(pooled::Phase::Running).ok()?;
+        }
+        match self.valid() {
+            Ok(()) | Err((End::Timeout, _)) => (),
+            Err(_) => return None,
+        }
+        let now = boot_ms();
+        let left = |until: i64| Duration::from_millis((until - now).max(0) as u64);
+        let left = Left {
+            send: left(self.deadline),
+            reply: left(self.last_reply),
+        };
+        (left.reply > Duration::ZERO).then_some(left)
+    }
+
     fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
         let wait = || match &self.recorder {
             Some(recorder) => recorder.model(reply),
@@ -1225,6 +1309,8 @@ impl Talk<'_> {
             let input = harness::approved(self.program, self.plan, input)?;
             self.pending = Some((number, cap));
             let text = self.infer(inference, number, &input)?;
+            // After the deadline no reply can help the worker, whatever it says.
+            self.valid()?;
             let output = wire::output(version, self.session, number, &text);
             // The worker is not to blame for what a provider returns.
             let wrong = || {
@@ -1255,22 +1341,7 @@ impl Talk<'_> {
             request: Id::bind((number, input)),
             request_cap: to.request_cap,
         };
-        to.valid()?;
-        self.valid()?;
-        // Only the provider may take its time.
-        let (simulated, text) = self.watch.during(|| (to.script)(input));
-        if let Some(pool) = self.pool {
-            pool.check(pooled::Phase::Running)?;
-        }
-        to.valid()?;
-        // That can take time. Nothing is sent once the trial has to end.
-        self.valid()?;
-        // If this coordinator is lost, its successor still knows the request.
-        let operation = request.operation();
-        journal::operation(self.db, self.session, &operation.hex())
-            .map_err(|error| (End::Interrupted, format!("{error:?}")))?;
-        // Both journals can take time as well, so the broker asks once more.
-        let result = to.broker.infer_while(&to.lease, request, simulated, self);
+        let Exchange { result, text, .. } = self.dispatch(to, request, input)?;
         let Err(error) = result else {
             return match self.plan.leaks(text.as_bytes()) {
                 true => Err(marked("reply")),
@@ -1279,7 +1350,7 @@ impl Talk<'_> {
         };
         let detail = format!("{error:?}");
         // Only the journal of the broker knows whether anything was sent.
-        let entry = to.broker.entry(operation);
+        let entry = to.broker.entry(request.operation());
         let sent = !matches!(entry, Err(broker::Error::Denied));
         let settled = entry.is_ok_and(|entry| matches!(entry.status, Status::Settled(_)));
         if sent && !settled {
@@ -1290,9 +1361,52 @@ impl Talk<'_> {
             broker::Error::Exhausted => return Err((End::Refused, detail)),
             // It was too late, for the trial or only for the approval.
             broker::Error::Expired => self.valid()?,
+            broker::Error::Unreachable => return Err(no_connection()),
             _ => (),
         }
         Err((End::Interrupted, detail))
+    }
+
+    /// Record a request in both journals, then send it. If this coordinator is
+    /// lost in between or during the call, its successor knows the request, and
+    /// nobody sends it again.
+    fn dispatch(&self, to: &mut Inference<'_>, request: Request, input: &str) -> Ended<Exchange> {
+        let (mut text, mut unknown, mut late) = (String::new(), None, None);
+        let provider = &mut *to.provider;
+        let send = |call: &broker::Call<'_>| {
+            let mut outcome = provider.send(input, call);
+            // The broker only needs the receipt. Even a reply that nobody may
+            // use any more says what the call has used.
+            match &mut outcome {
+                Outcome::Accepted { reply, units, .. } => {
+                    text = std::mem::take(reply);
+                    unknown = units.is_none().then_some(Missing::Missing);
+                }
+                Outcome::Billed { reply, .. } => {
+                    text = std::mem::take(reply);
+                    unknown = Some(Missing::Disputed);
+                }
+                Outcome::Late { answering } => {
+                    // Earlier it would prove nothing about the deadline.
+                    let over = matches!(self.valid(), Err((End::Timeout, _)));
+                    late = over.then_some(*answering);
+                }
+                _ => (),
+            }
+            outcome
+        };
+        journal::operation(self.db, self.session, &request.operation().hex())
+            .map_err(|error| (End::Interrupted, format!("{error:?}")))?;
+        #[cfg(test)]
+        tests::recorded();
+        // Both journals can take time, so the broker asks once more.
+        let result = to.broker.infer_while(&to.lease, request, self, send);
+        Ok(Exchange {
+            result,
+            text,
+            unknown,
+            late,
+        })
     }
 
     /// Fails as soon as this attempt has to end.
@@ -1370,4 +1484,4 @@ mod lab;
 #[cfg(test)]
 mod pilot;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -14,7 +14,7 @@ fn a_late_coordinator_cannot_extend_a_short_provider_wait() {
             turn,
             &broker,
             principal(),
-            &mut |_| pause(),
+            &mut |_: &str| pause(),
             &never(),
             |_| {
                 // Skip the one-second retry time and the attempt deadline.
@@ -65,7 +65,7 @@ fn a_worker_exit_during_a_wait_precedes_the_window_stop() {
             turn,
             &broker,
             principal(),
-            &mut |_| pause(),
+            &mut |_: &str| pause(),
             &never(),
             |_| {
                 go.send(()).unwrap();
@@ -134,7 +134,7 @@ fn the_final_stop_can_reveal_an_exit_or_memory_kill_after_a_refusal() {
                 turn,
                 &broker,
                 principal(),
-                &mut |_| replies.next().unwrap(),
+                &mut |_: &str| replies.next().unwrap(),
                 &never(),
                 |at| {
                     sleep(Duration::from_millis(5));
@@ -226,7 +226,7 @@ fn the_run_journal_has_the_open_operation_before_the_provider_replies() {
             turn,
             &broker,
             principal(),
-            &mut |_| accepted(1),
+            &mut |_: &str| accepted(1),
             &never(),
             |_| panic!(),
         )
@@ -248,12 +248,15 @@ fn setup_does_not_shorten_a_subscribed_attempt() {
     });
     let (mut runner, _dir, broker, _) = start(&fake, &plan);
     // Reserve four seconds before handoff. The lease has ample setup grace.
+    // The broker sees the real time again right before it checks the request.
+    let broker = Arc::new(broker);
+    let peer = broker.clone();
     broker::tests::set_time(&broker, boot_ms() - 4000);
-    let trial = next(&mut runner, &broker, |_| {
-        broker::tests::set_time(&broker, boot_ms());
-        accepted(1)
-    })
-    .unwrap();
+    RECORDED.set(Some(Box::new(move || {
+        broker::tests::set_time(&peer, boot_ms());
+    })));
+    let trial = next(&mut runner, &broker, |_| accepted(1)).unwrap();
+    RECORDED.take();
     assert_eq!(trial.report().end, End::Collected);
     assert_eq!(broker.calls(), Ok(1));
 }
@@ -308,7 +311,7 @@ fn a_retry_too_late_for_this_attempt_allows_a_repeat_in_the_same_window() {
             turn,
             &broker,
             principal(),
-            &mut |_| accepted(1),
+            &mut |_: &str| accepted(1),
             &never(),
             |at| {
                 assert_eq!(at, retry);
@@ -340,7 +343,7 @@ fn a_cancelled_wait_for_a_lease_keeps_the_turn_free() {
         turn,
         &broker,
         principal(),
-        &mut |_| panic!(),
+        &mut |_: &str| panic!(),
         &cancel,
         |at| {
             cancel.store(true, Ordering::Relaxed);
@@ -377,7 +380,7 @@ fn asking_for_a_turn_recovers_a_lost_launch_without_reopening() {
                 turn,
                 &broker,
                 principal(),
-                &mut |_| panic!(),
+                &mut |_: &str| panic!(),
                 &never(),
                 |_| panic!()
             )
@@ -412,7 +415,7 @@ fn cancellation_or_revocation_at_stop_cannot_earn_a_repeat() {
                 turn,
                 &broker,
                 principal(),
-                &mut |_| limited(),
+                &mut |_: &str| limited(),
                 &cancel,
                 |_| panic!(),
             )
@@ -451,7 +454,7 @@ fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
         broker: &broker,
         lease,
         request_cap: 1,
-        script: &mut |_| panic!(),
+        provider: &mut |_: &str| panic!(),
     };
     let deadline = now + 10000;
     let (stream, _) = UnixStream::pair().unwrap();
@@ -464,6 +467,9 @@ fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
         session: "one",
         received: Vec::new(),
         deadline,
+        last_reply: deadline,
+        offline: None,
+        breaks: Default::default(),
         cancel: &never(),
         watch: Watch::scripted(&[(now, now), (deadline, deadline)]),
         timing: Default::default(),
@@ -496,7 +502,7 @@ fn a_new_limit_after_a_long_absence_does_not_earn_a_repeat() {
             turn,
             &broker,
             principal(),
-            &mut |_| pause(),
+            &mut |_: &str| pause(),
             &never(),
             |_| {
                 sleep(Duration::from_millis(1100));

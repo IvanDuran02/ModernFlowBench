@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    prepare::tests::discovery::{isolated, without_sandbox},
+    prepare::tests::{
+        discovery::{isolated, without_sandbox},
+        packages,
+    },
     stages::Error::{Damaged, Unknown},
     workflow::{
         prepare::tests::{Case, prepared, stored},
@@ -123,6 +126,11 @@ impl Lab {
     }
 }
 
+thread_local! {
+    /// A tool of every [`Fake`] changed.
+    pub(in crate::workflow) static CHANGED: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Knows every body of the example and runs nothing.
 #[derive(Default)]
 pub(in crate::workflow) struct Fake {
@@ -131,9 +139,13 @@ pub(in crate::workflow) struct Fake {
     /// The driver gives no answer from this call on.
     pub lost: Option<usize>,
     /// Any tool changes after this call.
-    changed: Option<usize>,
+    pub changed: Option<usize>,
     /// Every answer is almost as long as one can be.
     long: bool,
+    /// A limit that stops a check would lose the whole observation.
+    pub strict: bool,
+    /// Whether it held in each call.
+    pub stricts: Vec<bool>,
 }
 
 fn cost(source: &str, n: usize) -> Option<usize> {
@@ -169,9 +181,15 @@ fn cost(source: &str, n: usize) -> Option<usize> {
     })
 }
 
+impl Judge for Fake {
+    fn strictly(&mut self, on: bool) {
+        self.strict = on;
+    }
+}
+
 impl Driver for Fake {
     fn identity(&self) -> String {
-        if self.changed.is_some_and(|call| self.calls > call) {
+        if CHANGED.get() || self.changed.is_some_and(|call| self.calls > call) {
             return String::new();
         }
         self.pin.as_ref().unwrap().digest()
@@ -181,6 +199,7 @@ impl Driver for Fake {
     }
     fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], _: u64) -> Observation {
         self.calls += 1;
+        self.stricts.push(self.strict);
         if self.lost.is_some_and(|call| self.calls >= call) {
             return Observation::Lost;
         }
@@ -707,6 +726,14 @@ fn a_check_starts_only_alone_and_with_enough_room() {
         let refused = start(&check, &store, free, &place).err();
         assert!(matches!(refused, Some(Stop::Room)), "{refused:?}");
     }
+    // The same room is too little to unpack registry packages as well.
+    let mut packed = lab.allowed(&selection).value;
+    packed.parts.packages = packages::archives(&["rate-1.0.0"]);
+    let sha = packed.parts.packages.digest().to_owned();
+    packed.parts.record.recipe.packages_digest = Some(sha.try_into().unwrap());
+    packed.pin = suite::pin(&packed.authored, &packed.parts.record).unwrap();
+    let refused = start(&packed, &store, enough, &place).err();
+    assert!(matches!(refused, Some(Stop::Room)), "{refused:?}");
     let refused = lab.validate(&selection, &mut Fake::default()).err();
     assert!(matches!(refused, Some(Stop::Busy)), "{refused:?}");
     drop(store);

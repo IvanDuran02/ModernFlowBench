@@ -21,6 +21,7 @@ lab --exact admission::tests::real_measurements
 lab --exact admission::worker::tests::quotas_and_tree_shutdown
 lab --exact admission::worker::tests::real_crashes
 lab --exact broker::tests::separate_worker_namespace
+lab --exact remote::lab::real_curl_against_a_fake_provider
 lab --exact supervisor::tests::isolated_cold_warm_build
 lab --exact prepare::tests::rust_library
 lab --exact prepare::tests::packages::archives_are_unpacked_in_the_sandbox

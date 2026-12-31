@@ -1,6 +1,7 @@
 //! A real, private broker and run journal with a thread in place of a sandbox.
 mod installed;
 mod limits;
+mod sending;
 mod usage;
 use super::*;
 use broker::{Error as Limit, Refusal as Declined, Subscription};
@@ -42,7 +43,9 @@ pub(in crate::trial) fn signed_in(
     let dir = Scratch::new();
     let broker = Broker::create(&dir.0, Id::of(b"runner")).unwrap();
     broker.sign_in(login(terms, b"one")).unwrap();
-    broker.approve_subscription(terms, true, true).unwrap();
+    broker
+        .approve_subscription(terms, true, true, true)
+        .unwrap();
     (runner, dir, broker, terms)
 }
 pub(in crate::trial) fn limited() -> (Simulated, String) {
@@ -106,7 +109,9 @@ fn allowance_reset_keeps_the_plan_both_attempts_and_one_grade() {
     });
     let (mut runner, dir, broker, terms) = start(&fake, &plan);
     assert_eq!(terms.calls_per_attempt, 3);
-    assert_eq!(terms.plan_calls, 6 * plan.schedule().len() as i64);
+    assert_eq!(terms.broken_per_attempt, 10);
+    // Two attempts at each place, with three calls and ten broken replies.
+    assert_eq!(terms.plan_calls, 26 * plan.schedule().len() as i64);
     assert_eq!(terms.timeout_seconds, plan.timeout_seconds());
     assert_eq!(terms.route.account, Id::of(b"account"));
     assert_eq!(terms.route.provider, Id::of(b"provider"));
@@ -138,7 +143,7 @@ fn allowance_reset_keeps_the_plan_both_attempts_and_one_grade() {
                 stale,
                 &broker,
                 principal(),
-                &mut |_| panic!(),
+                &mut |_: &str| panic!(),
                 &never(),
                 |_| {}
             )
@@ -259,7 +264,7 @@ fn a_short_provider_wait_is_visible_and_charged_once() {
             turn,
             &broker,
             principal(),
-            &mut |_| script.next().unwrap(),
+            &mut |_: &str| script.next().unwrap(),
             &never(),
             |at| announced.push(at),
         )
@@ -380,7 +385,7 @@ fn a_peer_pause_before_launch_keeps_the_place_free() {
             turn,
             &broker,
             principal(),
-            &mut |_| panic!(),
+            &mut |_: &str| panic!(),
             &never(),
             |at| {
                 notices.push(at);
@@ -752,15 +757,13 @@ fn a_final_reply_can_finish_work_but_cannot_buy_an_extra_call() {
             }
         });
         let (mut runner, _dir, broker, terms) = start(&fake, &plan);
-        let broker = Arc::new(broker);
         let mut n = 0;
         let trial = next(&mut runner, &broker, |_| {
             n += 1;
             if n == 3 {
-                let peer = broker.clone();
-                broker::tests::concurrent::before_reply(&broker, move || {
-                    peer.end_window(terms.route, Id::of(b"one"), None).unwrap()
-                });
+                broker
+                    .end_window(terms.route, Id::of(b"one"), None)
+                    .unwrap();
                 (
                     Simulated::Demand {
                         provider_key: Id::of(b"large"),
@@ -810,7 +813,7 @@ fn a_wait_observes_exhaustion_or_revocation_before_resending() {
                 turn,
                 &broker,
                 principal(),
-                &mut |_| pause(),
+                &mut |_: &str| pause(),
                 &never(),
                 |_| {
                     pauses += 1;
@@ -848,7 +851,7 @@ fn subscription_turns_require_matching_approvals_and_time_for_cleanup() {
                 turn,
                 &broker,
                 who,
-                &mut |_| panic!(),
+                &mut |_: &str| panic!(),
                 &AtomicBool::new(stop),
                 |_| panic!(),
             )
@@ -861,7 +864,7 @@ fn subscription_turns_require_matching_approvals_and_time_for_cleanup() {
         broker: &broker,
         lease: broker.reserve_subscription(terms, attempt).unwrap(),
         request_cap: 1,
-        script: &mut |_| panic!(),
+        provider: &mut |_: &str| panic!(),
     };
     assert_eq!(
         runner.run(turn, Some(approval), &never()).err(),
@@ -902,7 +905,7 @@ fn a_peer_limit_between_calls_never_reaches_the_provider_again() {
             } else {
                 let mut other = terms;
                 other.plan = Id::of(b"other plan");
-                peer.approve_subscription(other, true, true).unwrap();
+                peer.approve_subscription(other, true, true, true).unwrap();
                 let lease = peer.reserve_subscription(other, Id::of(b"peer")).unwrap();
                 let request = Request {
                     scope: lease.scope(),
@@ -951,13 +954,12 @@ fn a_stop_during_preparation_leaves_the_operation_proven_unsent() {
     let plan = fixture::subscription_plan();
     let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
     let (mut runner, _dir, broker, terms) = start(&fake, &plan);
-    let trial = next(&mut runner, &broker, |_| {
-        broker
-            .end_window(terms.route, Id::of(b"one"), None)
-            .unwrap();
-        accepted(1)
-    })
-    .unwrap();
+    let broker = Arc::new(broker);
+    let peer = broker.clone();
+    RECORDED.set(Some(Box::new(move || {
+        peer.end_window(terms.route, Id::of(b"one"), None).unwrap()
+    })));
+    let trial = next(&mut runner, &broker, |_| panic!()).unwrap();
     assert_eq!(broker.calls(), Ok(0));
     let provider = trial.provider().unwrap();
     assert_eq!(provider.provider_limit, Some(ProviderLimit::Allowance));
@@ -993,7 +995,7 @@ fn a_peer_pause_after_launch_waits_only_for_the_next_call() {
                 turn,
                 &broker,
                 principal(),
-                &mut |_| accepted(1),
+                &mut |_: &str| accepted(1),
                 &never(),
                 |at| {
                     waits.push(at);
@@ -1039,7 +1041,7 @@ fn cancelling_after_launch_consumes_the_place_without_starting_work() {
             turn,
             &broker,
             principal(),
-            &mut |_| panic!(),
+            &mut |_: &str| panic!(),
             &cancel,
             |_| panic!(),
         )
@@ -1071,7 +1073,7 @@ fn cancelling_an_accepted_call_keeps_the_charge_and_withholds_the_answer() {
             turn,
             &broker,
             principal(),
-            &mut |_| accepted(1),
+            &mut |_: &str| accepted(1),
             &cancel,
             |_| panic!(),
         )
@@ -1118,7 +1120,7 @@ fn a_full_journal_stops_before_the_next_send() {
             turn,
             &broker,
             principal(),
-            &mut |_| script.take().unwrap(),
+            &mut |_: &str| script.take().unwrap(),
             &never(),
             |at| broker::tests::set_time(&broker, at),
         )
@@ -1157,6 +1159,14 @@ fn a_single_call_can_survive_an_unsent_race_and_three_refusals() {
         worker.answer();
     });
     let (mut runner, _dir, broker, terms) = start(&fake, &plan);
+    let broker = Arc::new(broker);
+    let peer = broker.clone();
+    let mut first = true;
+    RECORDED.set(Some(Box::new(move || {
+        if std::mem::take(&mut first) {
+            peer_pause(&peer, terms);
+        }
+    })));
     let turn = runner.turn().unwrap().unwrap();
     let mut n = 0;
     let mut waits = 0;
@@ -1165,15 +1175,11 @@ fn a_single_call_can_survive_an_unsent_race_and_three_refusals() {
             turn,
             &broker,
             principal(),
-            &mut |_| {
+            &mut |_: &str| {
                 n += 1;
                 match n {
-                    1 => {
-                        peer_pause(&broker, terms);
-                        accepted(1)
-                    }
-                    2..=4 => pause(),
-                    5 => accepted(2),
+                    1..=3 => pause(),
+                    4 => accepted(2),
                     _ => panic!(),
                 }
             },

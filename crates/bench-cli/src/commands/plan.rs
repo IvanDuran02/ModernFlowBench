@@ -146,9 +146,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
     let id = locked.map_err(|stop| problem(&stop, request, result))?;
     Ok((
         "Plan locked. Nothing was sent and no agent has started.",
-        format!(
-            "Plan        {id}   Local only\nNext        nothing yet. This version cannot start an agent"
-        ),
+        format!("Plan        {id}   Local only\nNext        bench run --plan {id}"),
     ))
 }
 

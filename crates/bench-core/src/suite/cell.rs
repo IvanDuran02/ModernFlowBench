@@ -25,6 +25,8 @@ struct Source {
     provider_limit: Option<ProviderLimit>,
     window: Option<Sha>,
     model_work: bool,
+    /// The grade of the attempt that a repeat replaced.
+    first: Option<String>,
     grade: String,
     driver: String,
     exploratory: bool,
@@ -42,6 +44,12 @@ impl CellRecord {
     #[must_use]
     pub fn selected(&self) -> Option<&str> {
         self.source.as_ref().map(|source| source.grade.as_str())
+    }
+
+    /// The grades of all charged attempts in order. The last one counts.
+    pub fn grades(&self) -> impl Iterator<Item = &str> {
+        let source = self.source.iter();
+        source.flat_map(|s| s.first.iter().chain([&s.grade]).map(String::as_str))
     }
 
     /// Part of the frozen duration spent paused. Replayed from the trial.
@@ -106,6 +114,7 @@ impl CellRecord {
             provider_limit: trial.provider().and_then(|p| p.provider_limit),
             model_work: trial.provider().is_some_and(|p| p.work().next().is_some()),
             window: trial.provider().map(|p| p.window_digest.clone()),
+            first: None,
             grade: digest.into(),
             driver: grade["verifier_digest"]
                 .as_str()
@@ -152,7 +161,8 @@ impl CellRecord {
                 }
             }
             let read = |row: &Value| strict::typed::<Measure<u64>>(&row["usage"][key], "usage");
-            record["usage"][key] = Measure::sum([read(&self.record)?, read(&record)?])?;
+            let total = Measure::sum([read(&self.record)?, read(&record)?])?;
+            record["usage"][key] = json!(total);
         }
         // Both attempts have unsupported USD, compute and peak RSS.
         last.paused_ms = crate::score::total([first.paused_ms, last.paused_ms])
@@ -164,6 +174,7 @@ impl CellRecord {
             &last.grade,
         ];
         let mut cell = Self::new(stamp, record, &parents);
+        last.first = Some(first.grade);
         cell.source = Some(last);
         Ok(cell)
     }

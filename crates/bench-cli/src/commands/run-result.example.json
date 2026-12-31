@@ -1,0 +1,21 @@
+{
+  "kind": "cli_result",
+  "schema_version": "2.0",
+  "command": "run",
+  "exit_code": 3,
+  "reason": "provider",
+  "message": "The provider does not go on for now.",
+  "refs": {
+    "plan_id": "plan_0123456789abcdef0123456789abcdef",
+    "run_id": "run_0123456789abcdef0123456789abcdef"
+  },
+  "progress": {
+    "places": 30,
+    "launched": 12,
+    "graded": 12
+  },
+  "files": [],
+  "next": [
+    "resume"
+  ]
+}

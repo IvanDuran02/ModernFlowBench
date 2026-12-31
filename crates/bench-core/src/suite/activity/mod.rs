@@ -6,10 +6,10 @@ mod measure;
 mod tests;
 
 use super::{Refusal, Result, Sha, hash, strict};
-#[cfg(test)]
-pub(super) use commands::NEXT;
 use commands::Report;
 pub(super) use commands::Rules;
+#[cfg(test)]
+pub(super) use commands::original_digest;
 pub use commands::{Command, Group, MAX_REPORT_BYTES, Status, rules_digest};
 pub use measure::{Checks, FinalVersion, Repeats, Split, Summary};
 use serde::{Deserialize, Serialize};

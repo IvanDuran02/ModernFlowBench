@@ -20,37 +20,37 @@ pub(in crate::suite) struct Rules {
     other_tools: Vec<String>,
 }
 
-static ORIGINAL: LazyLock<Rules> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("rules.json")).expect("bundled command rules")
+/// Every revision with its digest, the newest one last. Older plans need theirs
+/// for ever, so a change to a list or a reader is a new revision.
+static REVISIONS: LazyLock<[(String, Rules); 2]> = LazyLock::new(|| {
+    [include_str!("rules.json"), include_str!("rules-2.json")].map(|text| {
+        let rules: Rules = serde_json::from_str(text).expect("bundled command rules");
+        (digest(&json!(rules)), rules)
+    })
 });
 
+/// The rules of new plans.
 pub fn rules_digest() -> String {
-    static ID: LazyLock<String> = LazyLock::new(|| digest(&json!(*ORIGINAL)));
-    ID.clone()
-}
-
-// Only a compiled-in rules document can select a reader. Keep this original
-// word list and literal-shell-1 available when adding a new default.
-impl Rules {
-    pub(in crate::suite) fn pinned(id: &str) -> super::Result<&'static Self> {
-        if id == rules_digest() {
-            return Ok(&ORIGINAL);
-        }
-        #[cfg(test)]
-        if id == digest(&json!(*NEXT)) {
-            return Ok(&NEXT);
-        }
-        Err(Refusal::Mismatch)
-    }
+    REVISIONS[1].0.clone()
 }
 
 #[cfg(test)]
-pub(in crate::suite) static NEXT: LazyLock<Rules> = LazyLock::new(|| {
-    let mut next: Rules = serde_json::from_value(json!(*ORIGINAL)).unwrap();
-    next.format = "test-rules-2".into();
-    next.checks.retain(|label| label != "pytest");
-    next
-});
+pub(in crate::suite) fn original_digest() -> String {
+    REVISIONS[0].0.clone()
+}
+
+impl Rules {
+    /// Only a compiled-in rules document can select a reader.
+    pub(in crate::suite) fn pinned(id: &str) -> super::Result<&'static Self> {
+        let known = REVISIONS.iter().find(|(digest, _)| digest == id);
+        Ok(&known.ok_or(Refusal::Mismatch)?.1)
+    }
+
+    /// Whether `a && b` with status 0 proves that `a` passed.
+    fn follows_chains(&self) -> bool {
+        self.reader == "literal-shell-2"
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,18 +61,21 @@ pub enum Group {
     Unknown,
 }
 
+/// The first rule with these words. `...` in it stands for any other arguments.
 fn recognize(rules: &Rules, argv: &[String]) -> Option<String> {
-    rules
-        .checks
-        .iter()
-        .chain(&rules.other_tools)
-        .find(|program| {
-            program
-                .split(' ')
-                .enumerate()
-                .all(|(i, word)| argv.get(i).is_some_and(|arg| arg == word))
+    let matches = |rule: &&String| {
+        let (mut args, mut gap) = (argv.iter(), false);
+        rule.split(' ').all(|word| {
+            let same = |arg: &String| arg == word;
+            match std::mem::replace(&mut gap, word == "...") {
+                _ if gap => true,
+                true => args.any(same),
+                false => args.next().is_some_and(same),
+            }
         })
-        .cloned()
+    };
+    let mut programs = rules.checks.iter().chain(&rules.other_tools);
+    programs.find(matches).cloned()
 }
 
 fn classify(rules: &Rules, programs: &[Option<String>]) -> Option<Group> {

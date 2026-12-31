@@ -1,18 +1,22 @@
-//! M2.2 trusted controller API, limited to a synthetic provider. No credentials,
-//! executable paths, arbitrary messages, network calls or CLI authority.
+//! M2.2 trusted controller API. No credentials, executable paths, network calls
+//! or CLI authority. Only a synthetic provider exists. The text of a request or
+//! reply passes through a provider and is never kept here.
 //! The supervisor owns the broker, the account observations and the consent UI.
 //! A worker may request only a scoped inference through its supervisor.
 mod ledger;
+mod provider;
 pub(crate) mod storage;
 mod subscription;
 
 pub use ledger::{Dispute, DisputeReason, Entry, Status};
+pub use provider::{Call, Left, Outcome, Provider, Simulated};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     io::Read,
     path::Path,
     sync::{Mutex, MutexGuard},
+    time::Duration,
 };
 use storage::{Access, Store};
 pub use subscription::{RETRY_DELAYS_MS, Refusal, Subscription};
@@ -29,6 +33,11 @@ pub enum Error {
     Exhausted,
     Duplicate,
     Uncertain,
+    /// The reply broke off for good. The call may have used allowance. With a
+    /// time, the provider wants no other request before.
+    Broken(Option<i64>),
+    /// The provider could not be reached, and no part of the request has left.
+    Unreachable,
     Quarantined,
     Throttled(i64),
     /// The pause outlasts this attempt. The plan may continue afterwards.
@@ -194,16 +203,6 @@ pub struct Receipt {
     pub provider_key: Id,
     pub charge: Charge,
 }
-pub enum Simulated {
-    /// Synthetic demand before the issuer applies the request cap.
-    Demand { provider_key: Id, units: u64 },
-    /// Apply the same capped demand, then drop the reply.
-    Lost { units: u64 },
-    /// A positive acknowledgement of zero work and no charge.
-    Refused(Refusal),
-    /// A throttle with no such evidence. Never safe to resend.
-    Throttled { retry_at_boot_ms: i64 },
-}
 #[derive(Clone, Copy)]
 pub struct Request {
     pub scope: Scope,
@@ -218,87 +217,26 @@ impl Request {
     }
 }
 
+/// Calls that a provider has got from this broker. From then on they are its
+/// business, even on sign-out.
 #[derive(Default)]
-struct FakeProvider {
+struct Handoffs {
     calls: u64,
     in_flight: Vec<Id>,
+    /// Leases still in use with their calls whose replies broke off. A restart
+    /// forgets this, so it sends nothing again.
+    broken: Vec<(Id, Id)>,
     #[cfg(test)]
     consumed: std::sync::Arc<Mutex<u128>>,
     #[cfg(test)]
     before_reply: Option<Box<dyn FnOnce() + Send>>,
-}
-
-struct FakeCall {
-    request: Request,
-    #[cfg(test)]
-    consumed: std::sync::Arc<Mutex<u128>>,
-    #[cfg(test)]
-    before_reply: Option<Box<dyn FnOnce() + Send>>,
-}
-
-impl FakeProvider {
-    // Immediate handoff under the same lock as the final consent check.
-    // From here on the provider owns the call, even on sign-out.
-    fn accept(&mut self, mut request: Request, declared: bool) -> FakeCall {
-        // Report the full simulated quota consumption. Only the number
-        // of calls is bounded on the declared route.
-        if declared {
-            request.request_cap = i64::MAX;
-        }
-        self.in_flight.push(request.operation());
-        self.calls += 1;
-        FakeCall {
-            request,
-            #[cfg(test)]
-            consumed: self.consumed.clone(),
-            #[cfg(test)]
-            before_reply: self.before_reply.take(),
-        }
-    }
-}
-
-impl FakeCall {
-    fn reply(self, simulation: Simulated) -> Result<Receipt> {
-        let request = self.request;
-        let (key, demand) = match simulation {
-            Simulated::Demand {
-                provider_key,
-                units,
-            } => (Ok(provider_key), units),
-            Simulated::Lost { units } => (Err(Error::Uncertain), units),
-            Simulated::Refused(_) => (Ok(Id::bind(("refused", request.operation()))), 0),
-            Simulated::Throttled { retry_at_boot_ms } => {
-                (Err(Error::Throttled(retry_at_boot_ms)), 0)
-            }
-        };
-        let units = i64::try_from(demand)
-            .unwrap_or(i64::MAX)
-            .min(request.request_cap);
-        #[cfg(test)]
-        {
-            *self.consumed.lock().unwrap() += units as u128;
-            if let Some(wait) = self.before_reply {
-                wait();
-            }
-        }
-        let charge = match request.scope.route.billing {
-            Billing::Api => Charge::Billed(units),
-            Billing::Subscription => Charge::Included(units),
-        };
-        Ok(Receipt {
-            operation: request.operation(),
-            route: request.scope.route,
-            provider_key: key?,
-            charge,
-        })
-    }
 }
 
 struct State {
     store: Store,
     session: Option<Session>,
     login: Option<Id>,
-    provider: FakeProvider,
+    provider: Handoffs,
     #[cfg(test)]
     acquisitions: std::cell::Cell<usize>,
     #[cfg(test)]
@@ -380,12 +318,19 @@ pub fn boot_ms() -> i64 {
 /// monitors only the provider wait, outside the lock and both journals.
 pub(crate) trait CallMonitor {
     fn allowed(&self) -> bool;
+    fn left(&self) -> Option<Left>;
     fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T;
 }
 
 impl CallMonitor for () {
     fn allowed(&self) -> bool {
         true
+    }
+    fn left(&self) -> Option<Left> {
+        Some(Left {
+            send: Duration::MAX,
+            reply: Duration::MAX,
+        })
     }
     fn during_reply<T>(&self, reply: impl FnOnce() -> T) -> T {
         reply()
@@ -410,7 +355,7 @@ impl Broker {
             store: Store::start(dir, runner, access)?,
             session: None,
             login: None,
-            provider: FakeProvider::default(),
+            provider: Handoffs::default(),
             #[cfg(test)]
             acquisitions: std::cell::Cell::new(0),
             #[cfg(test)]
@@ -523,21 +468,30 @@ impl Broker {
 
     /// Fails if this broker has never issued the lease.
     pub fn revoke(&self, lease: &Lease) -> Result<()> {
-        self.state()?.store.revoke(Some(lease.id))
+        let mut s = self.state()?;
+        s.store.revoke(Some(lease.id))?;
+        s.provider.broken.retain(|(id, _)| *id != lease.id);
+        Ok(())
     }
-    /// The only send path. Commit the full intent before the fake service
-    /// observes a request. Never retry the send from a receipt or on resume.
+    /// One request to the synthetic provider, whose decision is already known.
     pub fn infer(&self, lease: &Lease, request: Request, response: Simulated) -> Result<Charge> {
-        self.infer_while(lease, request, response, &())
+        // Only a declared subscription has a contract for a refusal.
+        if matches!(response, Simulated::Refused(_)) && !lease.declared() {
+            return Err(Error::Denied);
+        }
+        let send = |call: &Call<'_>| response.outcome(call, String::new());
+        self.infer_while(lease, request, &(), send)
     }
-    /// The same for a controller with limits of its own. They are checked after
-    /// everything that can take time, right before the request is sent.
+    /// The only send path. Commit the full intent before a provider observes a
+    /// request. Never retry the send from a receipt or on resume. The monitor
+    /// has the controller's own limits. They are checked after everything that
+    /// can take time, right before the request is sent.
     pub(crate) fn infer_while(
         &self,
         lease: &Lease,
         request: Request,
-        response: Simulated,
         monitor: &impl CallMonitor,
+        send: impl FnOnce(&Call<'_>) -> Outcome,
     ) -> Result<Charge> {
         let mut s = self.state()?;
         if Some(lease.login) != s.login {
@@ -547,73 +501,141 @@ impl Broker {
             return Err(Error::Denied);
         }
         let declared = lease.subscription.is_some();
-        let refusal = match response {
-            Simulated::Refused(limit) if declared => Some(limit),
-            Simulated::Refused(_) => return Err(Error::Denied),
-            _ => None,
-        };
         s.check(lease.terms, request.request_cap, declared)?;
         let op = request.operation();
         let now = s.now();
         lease.in_time(now)?;
-        s.store.dispatch(lease, request, now)?;
+        let broken = s.provider.broken.iter().filter(|(id, _)| *id == lease.id);
+        let broken = broken.count() as i64;
+        s.store.dispatch(lease, request, now, broken)?;
         #[cfg(test)]
         if let Some(now) = s.after_commit.take() {
             s.time = Some(now);
         }
+        let receipt = |provider_key, charge| Receipt {
+            operation: op,
+            route: request.scope.route,
+            provider_key,
+            charge,
+        };
+        let unsent = receipt(Id::bind(("unsent", op)), Charge::ProvenUnsent);
         let valid = s
             .check(lease.terms, request.request_cap, declared)
             .and_then(|()| lease.in_time(s.now()));
         if let Err(error) =
             valid.and_then(|()| monitor.allowed().then_some(()).ok_or(Error::Expired))
         {
-            s.store.record(Receipt {
-                operation: op,
-                route: request.scope.route,
-                provider_key: Id::bind(("unsent", op)),
-                charge: Charge::ProvenUnsent,
-            })?;
+            s.store.record(unsent)?;
             return Err(error);
         }
-        let call = s.provider.accept(request, declared);
+        // Hand over under the same lock as the final consent check.
+        s.provider.in_flight.push(op);
+        s.provider.calls += 1;
+        let left = || monitor.left();
+        let call = Call {
+            operation: op,
+            attempt: request.scope.attempt,
+            // Only the number of calls is bounded on the declared route.
+            cap: [request.request_cap, i64::MAX][usize::from(declared)],
+            left: &left,
+            #[cfg(test)]
+            consumed: s.provider.consumed.clone(),
+        };
+        #[cfg(test)]
+        let before_reply = s.provider.before_reply.take();
         drop(s);
-        let result = monitor.during_reply(|| call.reply(response));
+        let outcome = monitor.during_reply(|| {
+            let outcome = send(&call);
+            #[cfg(test)]
+            if let Some(wait) = before_reply {
+                wait();
+            }
+            outcome
+        });
 
         // Settle against the original operation before checking whether
         // its caller still has permission to use the answer.
         let mut s = self.state()?;
         s.provider.in_flight.retain(|id| *id != op);
-        let receipt = match result {
-            Err(Error::Throttled(until)) => {
+        let charge = match request.scope.route.billing {
+            Billing::Api => Charge::Billed,
+            Billing::Subscription => Charge::Included,
+        };
+        let whole = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        let mut settle = |provider_key, charge| {
+            // A charge of the wrong kind freezes this account as a dispute.
+            s.store.record(receipt(provider_key, charge))?;
+            s.validate_active(lease, request.request_cap)?;
+            Ok(charge)
+        };
+        match outcome {
+            // The ledger of a declared route counts calls, so it can hold a
+            // call whose units nobody reported.
+            Outcome::Accepted {
+                provider_key,
+                units,
+                ..
+            } if declared || units.is_some() => {
+                settle(provider_key, charge(whole(units.unwrap_or(0))))
+            }
+            Outcome::Billed {
+                provider_key,
+                usd_micros,
+                ..
+            } => settle(provider_key, Charge::Billed(whole(usd_micros))),
+            Outcome::Refused(limit) if declared => {
+                let now = s.now();
+                let current = s
+                    .validate_active(lease, 1)
+                    .and_then(|()| lease.in_time(now))
+                    .and_then(|()| monitor.allowed().then_some(()).ok_or(Error::Expired));
+                let receipt = receipt(Id::bind(("refused", op)), charge(0));
+                let error = s
+                    .store
+                    .refuse(receipt, limit, lease, now, current.is_ok())?;
+                current?;
+                Err(error)
+            }
+            Outcome::Unsent => {
+                s.store.record(unsent)?;
+                Err(Error::Unreachable)
+            }
+            Outcome::Broken { retry_at_boot_ms } if declared => {
+                if let Some(until) = retry_at_boot_ms {
+                    s.store.pause(lease.terms, until)?;
+                }
+                s.provider.broken.push((lease.id, op));
+                Err(Error::Broken(retry_at_boot_ms))
+            }
+            Outcome::Broken {
+                retry_at_boot_ms: Some(until),
+            }
+            | Outcome::Uncertain {
+                retry_at_boot_ms: Some(until),
+            } => {
                 let until = s.store.pause(lease.terms, until)?;
                 if declared {
                     return Err(Error::Uncertain);
                 }
-                return Err(Error::Throttled(until));
+                Err(Error::Throttled(until))
             }
-            other => other?,
-        };
-        if let Some(limit) = refusal {
-            let now = s.now();
-            let current = s
-                .validate_active(lease, 1)
-                .and_then(|()| lease.in_time(now))
-                .and_then(|()| monitor.allowed().then_some(()).ok_or(Error::Expired));
-            let error = s
-                .store
-                .refuse(receipt, limit, lease, now, current.is_ok())?;
-            current?;
-            return Err(error);
+            // Without a contract for it, nobody knows what this cost.
+            Outcome::Accepted { .. }
+            | Outcome::Refused(_)
+            | Outcome::Late { .. }
+            | Outcome::Broken { .. }
+            | Outcome::Uncertain { .. } => Err(Error::Uncertain),
         }
-        s.store.record(receipt)?;
-        s.validate_active(lease, request.request_cap)?;
-        Ok(receipt.charge)
     }
     /// While a call is running only its own reply may settle it. Otherwise
-    /// early evidence could free the cap before the provider finishes.
+    /// early evidence could free the cap before the provider finishes. A call
+    /// whose reply broke off has to wait until its lease has been revoked.
     pub fn reconcile(&self, receipt: Receipt) -> Result<()> {
         let mut s = self.state()?;
-        if s.provider.in_flight.contains(&receipt.operation) {
+        let mut broken = s.provider.broken.iter().map(|(_, op)| op);
+        if s.provider.in_flight.contains(&receipt.operation)
+            || broken.any(|op| *op == receipt.operation)
+        {
             return Err(Error::Busy);
         }
         s.store.record(receipt)

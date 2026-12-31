@@ -5,7 +5,7 @@ The question needs an installed Bubblewrap, although nothing starts it before
 a yes. Without it only the refusals run. With --lab this also answers yes and
 builds twice in the sandbox, up to a locked plan for a Rust library. That
 needs a systemd user session as well. The plan names the OpenCode in
-BENCH_TEST_OPENCODE, or /usr/bin/opencode. Nothing starts it."""
+BENCH_TEST_OPENCODE, or /usr/bin/opencode. A scripted provider answers it."""
 import fcntl
 import json
 import os
@@ -376,6 +376,7 @@ fn main() {
         plan = [*printed[:4], str(agent), "--setup", str(setup)]
         preset = json.loads((sources / "src/preset.example.json").read_text())
         preset["program"] = os.environ.get("BENCH_TEST_OPENCODE", "/usr/bin/opencode")
+        preset["subscription"]["destination"] = "https://opencode.ai/inference/go"
         agent.write_text(json.dumps(dict(preset, max_retries=2)))
         part = lambda name, kind, path: dict(component_id=name, kind=kind, state="available", material=True, paths=[path], files={})
         parts = [part("readme", "documentation", "README.md"), part("rules", "instructions", "AGENTS.md")]
@@ -408,7 +409,20 @@ fn main() {
                          b"Nothing was sent, and no agent has started."]:
                 assert text in screen, screen
             name = out.split()[1].decode()
-            last = "a locked plan for its frozen suite"
+            assert follow(out) == ["run", "--plan", name], out
+            last = "a locked plan for its frozen suite with a graded run"
+            # The command itself would ask for a key and call a real model. A test runs the plan with scripts instead.
+            print("Running the locked plan ...", flush=True)
+            test = "workflow::run::lab::a_locked_plan_runs_stops_and_resumes_in_the_real_sandbox"
+            # It reads the agent and the toolchain again before each step, which takes minutes without optimization.
+            subprocess.run(["cargo", "test", "--release", "--quiet", "--offline", "--locked", "-p", "modernflowbench", "--lib",
+                            "--", "--ignored", "--exact", test],
+                           cwd=ROOT, env={**os.environ, "BENCH_TEST_STATE": str(home), "BENCH_TEST_PLAN": name}, check=True, timeout=900)
+            shown = subprocess.run([bench, "report", "--run", name.replace("plan", "run")], env=env, cwd=tmp, capture_output=True, timeout=120)
+            assert shown.returncode == 0, shown
+            for text in [b"The original evaluation is incomplete (exit 3) because a verdict is missing.", b"  Trial ended cancelled.",
+                         b"Every request asks for the model example/Model-1.5, effort high. The agent is opencode, version 2.6.7. The approved build says so, the run did not report a version."]:
+                assert text in shown.stdout, shown.stdout
             assert name.startswith("plan_") and locked() == [f"stage_{name.replace('plan', 'launch')}.json", f"stage_{name}.json"], out
         else:
             print("No plan was locked, because the tested version of OpenCode is not installed.")

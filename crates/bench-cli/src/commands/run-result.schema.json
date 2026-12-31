@@ -1,0 +1,302 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Run and resume command result 2.0",
+  "description": "How far a run is. It names no verdict before every place is graded, because somebody could stop because of one.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "schema_version",
+    "command",
+    "exit_code",
+    "reason",
+    "message",
+    "refs",
+    "files",
+    "next"
+  ],
+  "properties": {
+    "kind": {
+      "const": "cli_result"
+    },
+    "schema_version": {
+      "const": "2.0"
+    },
+    "command": {
+      "enum": [
+        "run",
+        "resume"
+      ]
+    },
+    "exit_code": {
+      "enum": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ]
+    },
+    "reason": {
+      "enum": [
+        "ok",
+        "regression",
+        "approval_required",
+        "busy",
+        "cancelled",
+        "config",
+        "incomplete",
+        "internal",
+        "invalid_artifact",
+        "missing_dependency",
+        "provider",
+        "unsupported",
+        "usage"
+      ]
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "refs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "pattern": "^plan_[a-f0-9]{32}$"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^run_[a-f0-9]{32}$"
+        }
+      }
+    },
+    "progress": {
+      "type": "object",
+      "description": "Places of the plan, those whose task an agent got, and those of them with a grade. The last two are missing if the files of the run could not be read.",
+      "additionalProperties": false,
+      "required": [
+        "places"
+      ],
+      "properties": {
+        "places": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "launched": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "graded": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        }
+      },
+      "dependentRequired": {
+        "launched": [
+          "graded"
+        ],
+        "graded": [
+          "launched"
+        ]
+      }
+    },
+    "files": {
+      "const": []
+    },
+    "next": {
+      "enum": [
+        [],
+        [
+          "authorize"
+        ],
+        [
+          "check_config"
+        ],
+        [
+          "review_dependencies"
+        ],
+        [
+          "inspect_report"
+        ],
+        [
+          "resume"
+        ]
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "exit_code": {
+            "enum": [
+              0,
+              1
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "progress"
+        ],
+        "properties": {
+          "progress": {
+            "required": [
+              "launched",
+              "graded"
+            ]
+          },
+          "refs": {
+            "required": [
+              "plan_id",
+              "run_id"
+            ]
+          },
+          "next": {
+            "const": [
+              "inspect_report"
+            ]
+          },
+          "reason": {
+            "enum": [
+              "ok",
+              "regression"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "reason": {
+            "const": "ok"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "exit_code": {
+            "const": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "reason": {
+            "const": "regression"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "exit_code": {
+            "const": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "exit_code": {
+            "const": 2
+          }
+        }
+      },
+      "then": {
+        "description": "This command started nothing.",
+        "not": {
+          "required": [
+            "progress"
+          ]
+        },
+        "properties": {
+          "next": {
+            "enum": [
+              [],
+              [
+                "authorize"
+              ],
+              [
+                "check_config"
+              ],
+              [
+                "review_dependencies"
+              ]
+            ]
+          },
+          "reason": {
+            "enum": [
+              "approval_required",
+              "busy",
+              "config",
+              "invalid_artifact",
+              "missing_dependency",
+              "unsupported",
+              "usage"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "exit_code": {
+            "const": 4
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reason": {
+            "const": "internal"
+          },
+          "next": {
+            "const": []
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "next": {
+            "enum": [
+              [
+                "resume"
+              ],
+              [
+                "inspect_report"
+              ]
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "progress"
+        ],
+        "properties": {
+          "refs": {
+            "required": [
+              "plan_id",
+              "run_id"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

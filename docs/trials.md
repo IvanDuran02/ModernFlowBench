@@ -4,14 +4,14 @@
 
 A [locked plan](suite.md) says which task runs in which arm, and in which order. This library carries it out, one worker at a time. Each worker gets the prompt and the files of its arm in a sandbox of its own. The coordinator answers its requests, stops everything in the sandbox and then keeps what the worker changed.
 
-This is a library for trusted Rust callers. No command starts a worker yet. Workers are scripts or pinned installed programs, projects are synthetic and inference comes from the [synthetic broker](broker.md). No account is used.
+This is a library for trusted Rust callers. [`bench run`](commands.md#run-the-comparison) uses it for [subscription plans](suite.md#subscription-plans) with an installed agent. No command starts any other worker. In the tests, projects are synthetic, workers are scripts or pinned installed programs, and a script answers in place of a provider. They use no account.
 
 Use [shared admission](admission.md) to run independent plans concurrently. Call `Runner::create_pooled` and `Runner::open_pooled` with the same pool. The sandbox digest binds the pool and launcher. Ordinary runs keep their original digest. Reopening in a different mode fails with `Version`. A pooled run can also return `Admission` with a [pool refusal](admission.md#refusals). `Cleanup` preserves both a trial error and an error returning its reservation. Restore the pool and reopen the run before continuing.
 
 ## One trial
 
 1. **Ask for a turn.** `Runner::turn` names the next place in the schedule and a random attempt. It allows nothing yet.
-2. **Approve inference.** `Turn::scope` describes what has to be approved in the broker. The run fixes one inference budget for every arm. With inference disabled, workers run without approval and the first request ends the trial. Plans 1 and 2 need a fresh approval for each turn with inference. A [subscription plan](#running-a-declared-subscription) uses two approvals for the whole plan and a fresh lease for each turn.
+2. **Approve inference.** `Turn::scope` describes what has to be approved in the broker. The run fixes one inference budget for every arm. With inference disabled, workers run without approval and the first request ends the trial. Plans 1 and 2 need a fresh approval for each turn with inference. A [subscription plan](#running-a-declared-subscription) uses three approvals for the whole plan and a fresh lease for each turn.
 3. **Start.** `Runner::run` or `Runner::run_subscription` records the attempt, prepares the sandbox and copies the files of the arm into it. The worker does not run yet.
 4. **Launch.** Check that the whole trial still fits. Record the launch, then give the worker its task. After a crash this record is enough to count the place as used.
 5. **Talk.** The worker can ask for inference, one request after the other, until it gives an answer. Anything else ends the trial.
@@ -26,20 +26,34 @@ The code and database both enforce the locked order. Plans 1 and 2 use each plac
 
 ### Running a declared subscription
 
-The coordinator uses the [declared subscription route](broker.md#declared-subscriptions). Give each arm `Quota::calls(calls_per_attempt)` and the same pinned worker. Review the terms returned by `Runner::subscription(principal)`. The route binds the provider, account, destination and harness build to the plan. Its model controls digest binds the expected identity and effort, the settings digest and the initial repository state. The broker checks the matching session and both approvals before it issues a lease. The worker never receives them.
+The coordinator uses the [declared subscription route](broker.md#declared-subscriptions). Give each arm `Quota::calls(calls_per_attempt)` and the same pinned worker. Review the terms returned by `Runner::subscription(principal)`. The route binds the provider, account, destination and harness build to the plan. Its model controls digest binds the expected identity and effort, the settings digest and the initial repository state. The broker checks the matching session and all three approvals before it issues a lease. The worker never receives them.
 
-Call `Runner::run_subscription` with the turn, broker, principal, synthetic provider script, cancellation flag and a function to announce waits. The callback receives the retry time in milliseconds on the Linux boot clock. A pause before launch consumes no place or attempt time. Once the worker starts, the coordinator counts the elapsed wait inside the deadline and records an `allowance_wait` in [private activity](roadmap/activity.md). It checks cancellation, consent and the window during the wait. Only a proven refusal or a proven unsent request allows another send, under a new operation ID. The allowance counts accepted calls and holds open calls against the cap.
+Call `Runner::run_subscription` with the turn, broker, principal, [provider](broker.md#sending-a-request), cancellation flag and a function to announce waits. The callback receives the retry time in milliseconds on the Linux boot clock. A pause before launch consumes no place or attempt time. Once the worker starts, the coordinator counts the elapsed wait inside the deadline and records an `allowance_wait` in [private activity](roadmap/activity.md). It checks cancellation, consent and the window during the wait. Only a proven refusal, a proven unsent request or a [reply that broke off](#a-reply-that-breaks-off) allows another send, under a new operation ID. The plan's calls count accepted replies.
+
+If a request could not leave because there is no connection to the provider, the coordinator tries again every second, each time as a new operation. Before each new try it checks whether 60 seconds have passed since the first failed one began. Then the attempt ends as `interrupted`. How long a single try may take is up to the [provider](broker.md#sending-a-request). The failed tries and the pauses between them count as waiting for the provider, so this computer's network never makes an attempt lose. The callback for waits is not called.
+
+#### A reply that breaks off
+
+Some replies can no longer arrive, for example because the connection broke or the provider reported an error of its own. The call may still have used allowance. The user approves in advance that the coordinator then sends the same request again, as a new operation. The worker gets the later reply and never hears of the first one.
+
+- **How often.** After the first break it waits one second, after the second in a row two seconds, and never less than the provider asks for. The third in a row or the tenth in all ends the attempt as `unsettled`. Only an accepted reply starts the row again. `ProviderReport::replies_kept_breaking` tells if this ended the attempt.
+- **What counts.** These calls come on top of `calls_per_attempt`. A worker that keeps asking still loses at the same number of replies. What a broken call has used stays unknown, so the plan reserves ten more calls for each attempt.
+- **Time.** The broken call and the pause count as waiting for the provider. The callback for waits is only called if the provider said when to ask again.
+- **Near the deadline.** If the pause would reach the deadline, nothing more is sent and the attempt ends as `unsettled`. It is no loss, because nobody knows how long the reply would have taken. The place gets no repeat.
+- **After an interruption.** A coordinator that was lost never sends the request again, and neither does a cancelled attempt or one without its approval.
+
+If a call was paid outside the subscription, the worker does not get the reply and the attempt ends as `interrupted`. The call keeps its tokens. The next turn returns `Error::Provider`, because the broker has frozen the account.
 
 A terminal limit after handoff appears in the [trial](#subscription-trials). Show its detail and check the next turn. If the limit stopped the plan or the whole account, the next call returns `Error::Provider` before starting a worker. Show the message. Wait for a confirmed new window on the same account. Reopen the same broker and run, establish the matching session and ask for a turn again. The plan and its approvals survive a reset. A changed account or route needs a new plan and approvals. A displayed reset time alone grants nothing.
 
-A lost reply ends the attempt as `unsettled`. Recovery never sends an open operation or retries a launch just because a rate limit appears in the broker journal. Only the coordinator's committed result can grant a repeat. Closing a run leaves untouched places `unrun`.
+If nobody knows whether a reply is still on its way, the attempt ends as `unsettled`, or as a `timeout` if the model was [provably still busy](#a-reply-that-comes-too-late) at the deadline. Recovery never sends an open operation or retries a launch just because a rate limit appears in the broker journal. Only the coordinator's committed result can grant a repeat. Closing a run leaves untouched places `unrun`.
 
 ## What a worker has
 
 | | |
 | --- | --- |
-| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, the [tools of a prepared project](#tools-of-a-prepared-project) and, for an installed worker, `/tools/agent` are read-only. No other folder takes files. |
-| Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, no kind of socket except Unix, IPv4, IPv6 and Netlink, no [io_uring](prepare.md#review-a-rust-build), and no variable except `HOME`, `LANG`, `PATH`, those for a [supplied Cargo](#tools-of-a-prepared-project) and what a shell adds. |
+| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, the [tools of a prepared project](#tools-of-a-prepared-project) and, for an installed worker, `/tools/agent` are read-only. `/etc` has only a small `hosts` file and at most two [links to approved compilers](prepare.md#which-tools-are-pinned). No other folder takes files. |
+| Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, no [other kind of socket](prepare.md#review-a-rust-build) than Unix, IPv4, IPv6 and Netlink, no io_uring, and no variable except `HOME`, `LANG`, `PATH`, those for a [supplied Cargo](#tools-of-a-prepared-project) and what a shell adds. |
 | Rights | No capabilities, no new user namespaces, and no access to processes outside. |
 | Limits | Memory including all files, free space in each folder, processor time, processes and time. The same for all trials of a run and for every arm. The files of the largest arm are taken off the memory of all of them, so that no arm has less for its work because it starts with more. This stays so even if a worker deletes them. |
 
@@ -47,7 +61,9 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 
 ### Tools of a prepared project
 
-A plan with a [prepared project](suite.md#use-a-prepared-project) names every tool of the approved build with its digest. Pass the installation, for example from `rust::library`, to `Runner::create_installed` or `Runner::open_installed`. It must lead to the files in the record. Others are ignored. Workers find those below `/tools` at the same place, read-only and alike in every arm. Tools in `/usr` are checked too, but a worker already has them. A project whose tools are all in `/usr` needs no mount and keeps the sandbox digest of an ordinary run.
+A plan with a [prepared project](suite.md#use-a-prepared-project) names every tool of the approved build with its digest. Pass the installation, for example from `rust::library`, to `Runner::create_installed` or `Runner::open_installed`. It must lead to the files in the record. Others are ignored. Workers find those below `/tools` at the same place, read-only and alike in every arm. Tools in `/usr` are checked too, but a worker already has them. A project whose tools are all in `/usr` needs no mount.
+
+If GCC is approved, `/etc/alternatives/cc` and `/etc/alternatives/c++` lead to the approved compilers in every arm. On Debian and Ubuntu, `/usr/bin/cc` and `/usr/bin/c++` need [these two places](prepare.md#which-tools-are-pinned). A project without mounted tools and without these links keeps the sandbox digest of an ordinary run. Without a prepared project, `cc` may not work there. Call `gcc` instead.
 
 If Cargo is among them, `cargo test`, `cargo clippy` and `cargo fmt` work without further settings:
 
@@ -56,9 +72,13 @@ If Cargo is among them, `cargo test`, `cargo clippy` and `cargo fmt` work withou
 | `PATH` | `/tools/bin:/usr/bin` | The approved toolchain comes before any other in `/usr`. |
 | `CARGO_HOME` | `/tmp/cargo` | Locks and caches stay out of `/home`, which belongs to the arm. |
 | `CARGO_NET_OFFLINE` | `true` | A dependency that is not in the lock fails at once with the name of the package. |
-| `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` | The compiler of the approved recipe | `/usr/bin/cc` can lead through `/etc`, which no sandbox has. |
+| `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` | The compiler of the approved recipe | Cargo links with the approved file itself, not through `/etc/alternatives`. |
 
-A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. Workers get [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`, even if this computer or the project has them. Projects with registry packages are refused for now, because no worker gets the archives yet. A [pooled run](admission.md) takes no installation, so a plan that needs tools from outside `/usr` gives `Tools` unless their [copy](#copies-of-tools) is complete.
+A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. The coordinator supplies [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`. Projects with registry packages are refused for now, because no worker gets the archives yet.
+
+A worker still sees everything in `/usr/bin`. If the system has its own `cargo-clippy` or `cargo-nextest` there, `cargo clippy` or `cargo nextest` starts it, although the preparation does not include it. Every arm finds the same program, but nobody checks it. An update of it leaves only a [sign](#earlier-formats-and-edits).
+
+A new run needs the installation of every tool below `/tools`. Without one it gives `Tools`, even if another run has left a [copy](#copies-of-tools) of it. A [pooled run](admission.md) takes no installation, so it cannot start with such a plan.
 
 The coordinator checks the tools four times:
 
@@ -81,7 +101,7 @@ A worker can read in `/proc/self/mountinfo` where each of its files comes from. 
 | Complete | Each list of files has one folder, named by its digest. The files are hashed while they are copied to a temporary folder and once more after they were moved into place. Runs that start at once share one copy. |
 | Checked | Creating or opening a run hashes the whole copy. A missing or damaged file is made again from the installation, for example after `systemd-tmpfiles` deleted it. That service removes files in `/var/tmp` after 30 days by default, but leaves a folder alone while a run has it open. |
 | Never replaced by other bytes | An update of the toolchain does not affect a run with a complete copy. If a file is lost as well, opening gives `Tools` with its place. Install the old version, or prepare the project again and start a new run. |
-| Bounded | All copies together take at most 2 GiB, enough for three Rust toolchains, and 2 GiB of the disk stay free. The ones unused for longest go first, but never one that an open run uses. The toolchain and the installed program of one run have to fit together. If that is not enough, nothing is created or deleted, and `Space` says how many bytes are missing. |
+| Bounded | All copies together take at most 2 GiB, enough for three Rust toolchains, and 2 GiB of the disk stay free. A damaged file does not count while its replacement is made, but the disk needs space for both. The copies unused for longest go first, but never one that an open run uses. The toolchain and the installed program of one run have to fit together. If that is not enough, nothing is created or deleted, and `Space` says how many bytes are missing. |
 
 A new copy of a Rust toolchain took 1.1 seconds on [the measured host](prepare.md#what-the-lab-measured), and checking it again 0.3 seconds. It has 98 files with 646 MB.
 
@@ -93,7 +113,7 @@ At the top of `/proc`, a worker can only read [a short list](../crates/bench-cli
 
 The number of the user stays visible in the options of mounts, for example `uid=1000`. So do the NIS domain of a computer that has one, the name of its kernel, which somebody who builds one can choose, and the labels and UUIDs of the file systems with `/usr` and the copies. The lab does not search the installed program itself, which can contain the path where somebody built it.
 
-**The name of the disk stays visible.** Bubblewrap shows where `/usr` and the copies are stored, for example `/dev/mapper/ann--laptop-root`. `trial::disks` returns these names. [Before a run with a real provider](https://github.com/IvanDuran02/ModernFlowBench/issues/145) the user has to see and approve them, because an agent can send them.
+**Some names stay visible, and an agent can send them.** Bubblewrap shows where `/usr` and the copies are stored, for example `/dev/mapper/ann--laptop-root`. Any program can ask the kernel for its release, the NIS domain and the labels of these file systems. `trial::visible` returns all of these. [The user sees and approves them](commands.md#run-the-comparison) before a run, and any change asks again. The approval also says that the UUIDs of these file systems are visible, because they identify the computer across runs.
 
 ## How a trial ends
 
@@ -105,10 +125,10 @@ The number of the user stays visible in the options of mounts, for example `uid=
 | `out_of_memory` | The kernel killed a process in the sandbox for lack of memory and the worker ended without an answer, ran out of time or was stopped for a provider limit. The count cannot say whether the worker or a child was killed. Even if the worker was still waiting for the provider, this rules out a repeat. | `uncertain` |
 | `protocol` | A message that the [protocol](#private-executable-protocol-v2) does not allow, or a worker that shut the connection down and went on. | `failed` |
 | `refused` | The worker asked for inference without an approval, for more than was approved, or more times than the run allows. An installed program sent an unapproved request, or exceeded the request or provider context limit. Nothing is open at the provider. | `failed` |
-| `timeout` | No answer before the deadline of the plan. The clock starts just before sending the first line to the worker. It excludes the wait for the pool and includes inference time. A worker that only closes its output ends here too, and so does one that gives up while a provider is busy for too long. | `failed` |
-| `unsettled` | A request may have used allowance, and no receipt came back, also if the time was over by then. [Reconcile it](broker.md) before the allowance is free again. | `uncertain` |
-| `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The worker gave no answer, and for a second or more nobody listened to it, because the computer slept, the coordinator was paused or another program blocked a journal. The time of a provider does not count as that. It ended by a signal, and nobody knows who sent it. Nobody could tell whether the kernel killed something for lack of memory. Somebody wrote the installed program or a [tool of the prepared project](#tools-of-a-prepared-project) in the meantime. Its status was 126 or 127, which can mean that it never started, for example because its interpreter is not in `/usr`. The [exchange with an installed program](#private-executable-protocol-v3) broke while the program went on. A reply contained a grader marker, or a message from the worker that is not its answer, also one that was too long or not finished. The approval ended early, the broker failed before it sent a request, or the provider returned a text that the protocol cannot carry. The `detail` of the record says which it was, except after a lost coordinator. | `uncertain` |
-| `cancelled` | The coordinator saw a cancellation after launch or at its final check after stopping the worker. An unsettled dispatch still counts as `unsettled`. | `cancelled` |
+| `timeout` | No answer before the deadline of the plan. The clock starts just before sending the first line to the worker. It excludes the wait for the pool and includes inference time. A worker that only closes its output ends here too, and so does one that gives up while a provider is busy for too long. If a model was [provably still busy](broker.md#sending-a-request) at the deadline, its last call stays `uncertain`. | `failed` |
+| `unsettled` | A request may have used allowance, no receipt came back, and nobody can show that the connection to the provider was alive after the deadline. It could have been the network instead of a slow model. Or [replies kept breaking off](#a-reply-that-breaks-off), or the last one did so with no time left. The same goes for a busy model if the kernel also killed something in the sandbox for lack of memory. The next place can start, although [`bench run` stops first](commands.md#run-the-comparison), but what this attempt has reserved stays used up until somebody [reconciles the call](broker.md). | `uncertain` |
+| `interrupted` | Something went wrong that is not up to the worker, so its files do not count. The coordinator was lost after the launch, or could not write its journal or read the files. Something outside ended the sandbox, or it was only stopped after the deadline. The worker gave no answer, and for a second or more nobody listened to it, because the computer slept, the coordinator was paused or another program blocked a journal. The time of a provider does not count as that. It ended by a signal, and nobody knows who sent it. Nobody could tell whether the kernel killed something for lack of memory. Somebody wrote the installed program or a [tool of the prepared project](#tools-of-a-prepared-project) in the meantime. Its status was 126 or 127, which can mean that it never started, for example because its interpreter is not in `/usr`. The [exchange with an installed program](#private-executable-protocol-v3) broke while the program went on. A reply contained a grader marker, or a message from the worker that is not its answer, also one that was too long or not finished. The approval ended early, the broker failed before it sent a request, there was no connection to the provider for a minute, a call was paid outside the subscription, or the provider returned a text that the protocol cannot carry. The `detail` of the record says which it was, except after a lost coordinator. | `uncertain` |
+| `cancelled` | The coordinator saw a cancellation after launch or at its final check after stopping the worker. On a declared subscription this also holds during a call, which stays `uncertain`. With a single-use approval such a trial is `unsettled`. | `cancelled` |
 | `not_started` | No launch was recorded. The place stays free for the next turn. | `cancelled` |
 
 A `failed` phase normally points to the worker. A subscription timeout after a measured provider wait keeps that phase and receives [the grade `invalid/infra`](grading.md#how-a-verdict-is-reached). A worker can cause some of the uncertain ends itself, for example with a signal to itself. Many of them in one arm are therefore a finding of their own, and no reason to leave those trials out.
@@ -238,13 +258,22 @@ Messages contain a role and text. An assistant may include `reasoning_content` a
 
 A scope names one attempt, one plan, one route and what leaves the computer. The data is the same for all attempts of a plan, because the broker binds each plan to one. It covers every prompt and every file of the plan and the program that reads them. With another worker it has to be decided again.
 
-`Runner::run` refuses a lease for anything else, and a route that is billed per use, because a plan cannot limit money yet. The lease and the login must cover the plan timeout plus 60 seconds when checked before preparation. The coordinator checks the remaining time again during handoff. Every turn must match the saved request count, total units and per-request cap, even after reopening. A mismatch leaves the place free. The coordinator checks consent while reading and writing, before and after the provider callback and after stopping the worker. If approval ends early, the result cannot be graded.
+`Runner::run` refuses a lease for anything else, and a route that is billed per use, because a plan cannot limit money yet. The lease and the login must cover the plan timeout plus 60 seconds when checked before preparation. The coordinator checks the remaining time again during handoff. Every turn must match the saved request count, total units and per-request cap, even after reopening. A mismatch leaves the place free. The coordinator checks consent while reading and writing, right before it sends a request, and after stopping the worker. If approval ends early, the result cannot be graded.
 
 On plans 1 and 2 a temporary throttle during preparation leaves the worker’s existing approval in force. The broker still blocks new requests while the throttle lasts. The lease ends with the trial, also if the trial fails or never starts. The broker checks every request on its own and keeps what was used. Right before it sends one, it asks the coordinator again whether the trial was cancelled or its time is over.
 
-The trial clock runs while the script prepares a simulated response and again while the broker waits for the provider. The second wait starts after handoff, once the broker has released its lock. It ends when the reply returns, before the broker takes the lock to record the receipt. The coordinator keeps checking the clock during both waits so a slow provider alone never counts as a pause.
+The coordinator writes a request into its own journal, then the broker [records and sends it](broker.md#sending-a-request). The trial clock runs on while the provider answers. That wait starts once the broker has released its lock, and ends before it takes the lock again to record the receipt. The coordinator keeps checking the clock meanwhile, so a slow provider alone never counts as a pause.
 
-Other trials can cancel or time out during either wait. This trial checks its own cancellation and deadline when each wait ends, before passing anything on. The worker can go on for at most about one minute after the deadline, but nothing it does then counts. The synthetic callback runs to completion. A live transport will need its own cancellation support.
+### A reply that comes too late
+
+A provider hears of a cancellation at once and can stop waiting. After the deadline it still has up to 20 seconds for the reply to a request that has left. The worker cannot use it any more, but it proves that the model was too slow, so the trial is a `timeout` and the call keeps its usage. The 20 seconds are what stopping and collecting leave of the minute after the deadline, and a sandbox that opened slowly leaves less. The worker can go on for at most about that minute, but nothing it does then counts.
+
+If the reply is still not complete by then, there are two questions with separate answers:
+
+- **What did the call use?** Nobody knows. It stays `uncertain` and is never sent again. What the attempt has reserved stays used up.
+- **Does the attempt count?** On a declared subscription the [provider's evidence](broker.md#sending-a-request) decides. If the connection was alive after the deadline, the model was too slow and the trial is a `timeout`. Its `detail` says “the model was still answering” or “no part of the reply had come”. Both count the same. If nobody can show that it was alive, the trial is `unsettled`. If it broke, the [rules for broken replies](#a-reply-that-breaks-off) apply.
+
+If both cases were `unsettled`, the arm with the slower model would lose too few attempts, and nobody would see it. An answer to a keepalive only shows that the line to the provider was up. A provider that accepts a request and then does nothing therefore counts as slow.
 
 ## When something is refused
 
@@ -269,7 +298,7 @@ Other trials can cancel or time out during either wait. This trial checks its ow
 
 ## Private formats
 
-**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3`, `trial-3` and versions 3 and 4 of the run journal, since a trial with OpenCode records its model, tokens and calls. Earlier records keep their original bytes and digests.
+**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3` and versions 3 to 5 of the run journal, since a trial with OpenCode records its model, tokens and calls. `trial-3` becomes fixed with the first comparison in M3.7. The real calls in M3.6 are tests, and nobody has to be able to read their records later. The format was changed twice, to allow a `timeout` whose last call is `uncertain` and to allow `broken` calls. Earlier records keep their original bytes and digests.
 
 The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting. In the third the [provider's own numbers](#reported-usage) count.
 
@@ -314,14 +343,14 @@ A measurement has a `value` and a `reason`. Exactly one is null. A missing value
 | `window_digest` | Digest of the account allowance window at lease issue. A reset can change this between attempts. |
 | `retry_of` | Null on the original attempt. On a repeat, the original attempt's 32 hex digits. The frozen attempt adds the usual `attempt_` prefix. |
 | `gap_ms` | Milliseconds from the end of the first attempt to handoff of its repeat on Linux `CLOCK_BOOTTIME`. Use `missing` across a reboot or when the clock readings are unavailable and `not_applicable` on the first attempt. |
-| `allowance_wait_ms` | Milliseconds spent waiting for the broker's provider pause during this attempt, already inside `duration_ms`. Use `missing` for lost timing and `not_applicable` before launch. |
+| `allowance_wait_ms` | Milliseconds of this attempt spent waiting until the provider could take a request, already inside `duration_ms`. This covers pauses after its limits and [time without a connection](#running-a-declared-subscription) to it. In the second case the `calls` have `unsent` rows. It also covers calls whose [reply broke off](#a-reply-that-breaks-off), with the pause after them. Use `missing` for lost timing and `not_applicable` before launch. |
 | `provider_limit` | `rate` or `allowance` only if the coordinator saw that limit end the attempt. Requires `exit_code` null and `oom_kills` zero. Otherwise null, including a timeout after a completed wait. |
 | `observed` | Separate measurements of `harness_build_digest`, `settings_digest`, `model_id`, `model_release` and `effort`. [What is known](#reported-usage) about an installed program, otherwise `unsupported`. Never substitute the requested model. A reported model name alone leaves provenance unknown. |
-| `calls` | One row per journalled operation in order. `operation` is its unique digest. The broker supplies the `outcome` of `accepted`, `refused`, `unsent` or `uncertain`. Nothing follows an uncertain send. |
+| `calls` | One row per journalled operation in order. `operation` is its unique digest. The broker supplies the `outcome` of `accepted`, `refused`, `unsent`, `broken` or `uncertain`. At most ten calls are `broken`, and at most three between two accepted ones. A `timeout` has a later call that was sent. Nothing follows an uncertain send, and the trial then ends as `unsettled`, `timeout`, `cancelled` or `interrupted`. |
 | `calls[].model` | Model name reported for that call, measured separately from the identity of the agent. |
-| `calls[].input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`, `quota_units` | Per-call measurements. Cached input is part of input, reasoning is part of output. The cost in dollars is unsupported. |
+| `calls[].input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_tokens`, `quota_units` | Per-call measurements. Cached input is part of input, reasoning is part of output. `quota_units` is how much of the allowance the provider says it used, as a whole number in its own unit. It is `missing` if it says nothing, and `disputed` if the call was paid outside the subscription. The cost in dollars is unsupported. |
 
-Sum each token field over accepted and uncertain calls. Refused and unsent calls contribute zero. An attempt with no calls used zero tokens. If just some values are known, the total is unknown with reason `partial`. If none are known, use the shared reason, or `missing` when the reasons differ. Keep the individual reasons on the calls.
+Sum each token field over accepted, broken and uncertain calls. Refused and unsent calls contribute zero. An attempt with no calls used zero tokens. If just some values are known, the total is unknown with reason `partial`. If none are known, use the shared reason, or `missing` when the reasons differ. Keep the individual reasons on the calls.
 
 #### Reported usage
 
@@ -334,14 +363,26 @@ For an [installed program](#private-executable-protocol-v3) the coordinator read
 | `usage.prompt_tokens_details.cached_tokens` or `usage.prompt_cache_hit_tokens` | `cached_input_tokens`. If both are there, they have to agree |
 | `usage.completion_tokens` | `output_tokens` |
 | `usage.completion_tokens_details.reasoning_tokens` | `reasoning_tokens` |
+| `usage.total_tokens` | Nothing. It only checks the others |
 
-A field that is absent or `null` is `missing` and never 0. A number of tokens that is not a whole number below 2³² is `disputed`. If a part is larger than its total, nobody knows which of the two is wrong, so both are `disputed`. None of this ends a trial. Another protocol needs only its own parser in [usage.rs](../crates/bench-cli/src/trial/harness/usage.rs).
+A field that is absent or `null` is `missing` and never 0. A number of tokens that is not a whole number below 2³² is `disputed`. If a part is larger than its total, nobody knows which of the two is wrong, so both are `disputed`. If a reported total is not exactly input plus output, the same holds for all four numbers, for example because the provider counts reasoning outside its output. None of this ends a trial. Another protocol needs only its own parser in [usage.rs](../crates/bench-cli/src/trial/harness/usage.rs).
 
 `observed` states what the coordinator has checked itself. `harness_build_digest` and `settings_digest` are those of the installed program. They were compared with the plan before the launch, and its files were still the same after the stop. `effort` is the one in every request that the coordinator approves, once a provider has accepted such a request. Until then, and if the plan names none, it is `missing`. `model_id` and `model_release` stay `unsupported`, whatever name the provider gives. An attempt whose coordinator was lost has only its calls. A reader accepts either no observation or exactly these values for the plan.
 
+#### Another model
+
+A provider can answer with another model than the one that was asked for. If the plan has the exact name of its model, each grade compares it with the names in the answers of its own attempt and sets `drift` in the outcome:
+
+- **`mismatch`** if one answer names another model, even if other answers have the right name or none.
+- **`unknown`** in every other case. A matching name does not show which release worked, so a name alone never leads to `matched`.
+
+Upper and lower case and everything up to the last `/` make no difference, because routes add their own words there. A date at the end, like `-20261120`, `-2026-11-20` or `-1120`, can be the release behind an alias. If only one of the two names has one, or both have the same, they fit. Without a year only month and day count, so `-1120` fits `-20261120`. Two different dates and any other addition, like `-lite`, `-fast`, `-1` or `-2048`, are another model. Four digits that happen to be a month and a day, like `-1024`, count as a date even if they mean a size. The report shows both names, so you can tell. [These examples](../crates/bench-core/src/suite/run/names.json) were written by hand. An answer with an unknown end counts if it has a name. Refused and unsent calls have no answer.
+
+The verdict of the attempt stays as it is. `bench run` [starts no further attempt](commands.md#run-the-comparison) after a `mismatch`.
+
 #### Limits of a record
 
-The journal has room for four sends per allowed call plus 4,096 extra rows per attempt, at most 44,096 rows. A peer can pause the broker after the coordinator writes an operation and before it sends anything. These unsent operations take rows without consuming calls or resetting the refusal count. For example, a one-call attempt can record an unsent operation, three refusals and an accepted call. Before writing another operation, check `Subscription::operation_limit()`. If the record is full, stop with `interrupted`, preserve the rows and leave `provider_limit` null. The grade is `invalid/uncertain` with no repeat.
+The journal has room for four sends per allowed call plus 4,096 extra rows per attempt, at most 44,096 rows. Broken replies take up to ten of the extra rows. A peer can pause the broker after the coordinator writes an operation and before it sends anything, or there is no connection. These unsent operations take rows without consuming calls or resetting the refusal count. For example, a one-call attempt can record an unsent operation, three refusals and an accepted call. Before writing another operation, check `Subscription::operation_limit()`. If the record is full, stop with `interrupted`, preserve the rows and leave `provider_limit` null. The grade is `invalid/uncertain` with no repeat.
 
 Before granting a repeat, the coordinator checks the stopped sandbox for [messages sent during inference](#how-a-trial-ends). A valid request or a partial line that still fits leaves the limit in place unless another message, a shut connection or the shutdown evidence settles the result. If there is no conclusive message and the worker exited on its own before shutdown, the ordinary exit rules apply. A memory kill, unknown memory status, long coordinator absence or queued grader marker also rules out the repeat. The call receipt and the sum of the measured waits survive even if the worker ended first. The account stop still applies to later calls.
 
@@ -371,15 +412,21 @@ Earlier trials could list the same change under both `managed` and `protected`. 
 
 Version 2 of the run journal adds one append-only table. Its `activity.record` names the frozen attempt digest and `activity.digest` names the private activity object. These rows are committed with the result. Version 1 journals reopen without migration. The receipt and trial fields do not change.
 
-New runs of either kind use [version 4](../crates/bench-cli/src/trial/v4.sql). It adds the append-only table `computer` to the tables of version 2, or of version 3 for a subscription. The first row is from the start of the run. Another one follows before a launch if anything differs from the last row. It never stops a run. Read the rows with `Grades::computers`. Versions 1 to 3 continue without migration and have no such rows.
+New runs of either kind use [version 5](../crates/bench-cli/src/trial/v5.sql). It adds the append-only table `computer` to the tables of version 2, or of version 3 for a subscription. The first row is from the start of the run. The coordinator looks again before each launch and after each attempt that was launched, before it records the result. If anything differs from the last row, it adds another one. This never stops a run. Read the rows with `Grades::computers`.
 
 | Field | Meaning |
 | --- | --- |
-| `cell` | Zero-based place in the schedule whose launch came next. |
+| `cell` | Zero-based place in the schedule. Without an `attempt` it is the one whose launch came next. |
+| `attempt` | The attempt that had been launched when somebody noticed the change. Its worker may have seen both states. For an attempt whose coordinator was lost, the change can also have come later, until the run was opened again. |
 | `kernel` | Release of the running kernel, as in `uname -r`. |
 | `bin_ns`, `lib_ns` | When `/usr/bin` and `/usr/lib` last changed (`ctime`), in nanoseconds since 1970. |
+| `lib64_ns`, `multiarch_ns` | The same for `/usr/lib64` and `/usr/lib/x86_64-linux-gnu`, where Fedora and Debian have most libraries. Empty if there is no such folder. |
 
-A new row is a sign and no proof. Most system updates replace files in these two folders, but so does the installation of an unrelated program. A file rewritten in place or changed in a subfolder leaves no sign.
+A new row is a sign and no proof. Most system updates replace files in these folders, but so does the installation of an unrelated program. A file rewritten in place or changed in another subfolder leaves no sign.
+
+`run.installed` is 1 for a run with an [installed program](#private-executable-protocol-v3) and 0 for a script. After an update of the program, a lost attempt is recorded first even if a worker has left a copy of the program in its project.
+
+Earlier runs continue without migration. [Version 4](../crates/bench-cli/src/trial/v4.sql) looks only before a launch and only at the kernel, `/usr/bin` and `/usr/lib`, so its rows have no attempt and no other folders. Versions 1 to 3 have no such rows. None of them says which kind of worker a run has. If a worker has left an exact copy of the installed program, open such a run with the old program first.
 
 A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
 

@@ -19,6 +19,7 @@ LABS = [
     "--exact admission::worker::tests::quotas_and_tree_shutdown",
     "--exact admission::worker::tests::real_crashes",
     "--exact broker::tests::separate_worker_namespace",
+    "--exact remote::lab::real_curl_against_a_fake_provider",
     "--exact supervisor::tests::isolated_cold_warm_build",
     "--exact prepare::tests::rust_library",
     "--exact prepare::tests::packages::archives_are_unpacked_in_the_sandbox",
@@ -57,6 +58,7 @@ assert config["permissions"] == {"contents": "read"}, "read-only labs"
 assert "secrets" not in workflow.lower(), "no workflow secrets"
 job, = config["jobs"].values()
 assert job["if"] == "github.ref == 'refs/heads/main'", "only run the labs on main"
+assert job["timeout-minutes"] == "45", "leave the labs time on a slow machine"
 assert "permissions" not in job and "continue-on-error" not in job, "use workflow permissions and propagate failure"
 probe, checkout, labs = job["steps"]
 assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout["uses"]), "pin checkout"

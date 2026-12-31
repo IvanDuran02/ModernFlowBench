@@ -93,9 +93,9 @@ The [filename rules](../crates/bench-core/src/context.rs) shared with discovery 
 
 - The project is the one in the record and in the inventory, with the same context files.
 - The manifest names the inventory, and the inventory names the exclusions.
-- The archives are exactly those that `Cargo.lock` lists. There is one lockfile, and no archive is missing, extra, changed, executable or a link.
+- If the record has archives, they are exactly those that its one `Cargo.lock` lists. None is missing, extra, changed, executable or a link. Without archives nobody reads the lockfile, but a project that needs some cannot build.
 - The verifier names the digest of this record.
-- A record with Cargo also lists [rustdoc](prepare.md#which-tools-are-pinned). Without it `cargo test` would fail in every arm.
+- A record with Cargo also lists [rustdoc](prepare.md#which-tools-are-pinned). Without it `cargo test` would fail in every arm. This holds for saved suites and plans too, but no command could save one without rustdoc.
 
 The suite keeps all of it, including the archives, so it reopens without the project folder or the package cache. Its records give the real origin of the project instead of `fixture`, `resource` is `other` and `isolation` is `restricted`, because the sandbox can read the `/usr` of the host. The exact limits are in the record. `Suite::preparation` and `Locked::preparation` return the parts. **They do not permit a build.** Someone still has to approve the record and supply the installed tools.
 
@@ -293,13 +293,14 @@ A subscription needs a new proposal and confirmation. Every field below is priva
 | [Plan record](../crates/bench-core/src/suite/subscription-plan.schema.json) | `schema_version`, `protocol`, `reducer` | Both version fields are `subscription-1`. The `paired-subscription-1` reducer adds both attempts’ durations for one place and excludes the gap. Pairing and scoring follow `paired-1`. |
 | | `global_usd_micros`, `max_retries`, `cell_limit` | Null dollar ceiling. Zero or one repeat for an observed provider limit. The time budget in milliseconds applies to each attempt. |
 | `locked-plan-3` | `generated_dirs`, `activity_rules_digest` | The expanded output list and the command rules are both required. |
-| | `request.expected` | The model and harness are required. `model_id` is the [label](opencode.md#model-and-effort) of the provider's name, which only `settings_digest` pins. A `null` effort means that none is set and the provider decides. It appears in `matched_blockers`, like a missing model release or harness version. |
+| | `request.expected` | The model and harness are required. `model_id` is the [label](opencode.md#model-and-effort) of the provider's name. `model` below has its exact spelling. A `null` effort means that none is set and the provider decides. It appears in `matched_blockers`, like a missing model release or harness version. |
 | | `request.config` | `config_version` is `subscription-1`, `max_spend_usd_micros` is null and `max_workers` is one. Each attempt gets `timeout_seconds` seconds, up to 86,340. |
 | | `request.config.subscription` | `billing` is `subscription`. `provider_digest`, `account_digest` and `destination_digest` are opaque pins. A new window for this account leaves the plan unchanged. |
 | | `harness_build_digest`, `settings_digest`, `repository` within the subscription | Pin program contents and controlled settings, including permissions, defaults and update policy. The only starting repository state is `none`. |
+| | `model` within the subscription | What every request asks for, in the provider's spelling, with 1 to 128 visible ASCII characters. Grades [compare it](trials.md#another-model) with the names in the answers. Plans from before this field leave it out, keep their digests and get no such comparison. |
 | | `calls_per_attempt`, `max_retries` within the subscription | One to 10,000 accepted model calls and zero or one provider-limit repeat per place. |
-| `plan-policy-2` | `config`, `max_retries`, `approvals` | Repeat the locked settings and retry bound. The approvals list stays empty. The broker keeps the two revocable permissions separately from the plan. |
-| | `max_attempts`, `max_calls` | The review shows both worst cases. Multiply the number of scheduled places by `1 + max_retries` for the attempt count. Multiply that by `calls_per_attempt` for the model call count. |
+| `plan-policy-2` | `config`, `max_retries`, `approvals` | Repeat the locked settings and retry bound. The approvals list stays empty. The broker keeps the three revocable permissions separately from the plan. |
+| | `max_attempts`, `max_calls` | The review shows both worst cases. Multiply the number of scheduled places by `1 + max_retries` for the attempt count. Multiply that by `calls_per_attempt` for the count of accepted model calls. Up to ten calls per attempt whose [replies break off](trials.md#a-reply-that-breaks-off) come on top. |
 
 Proposals without a subscription use `locked-plan-2`. Its first list reserved only `.cache`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.venv`, `__pycache__` and the five names in the first row [above](#reserve-build-folders). The reader rebuilds that list or the expanded one and checks the entire digest. A `locked-plan-1` index keeps the original whole-tree capture rules. It has no reserved folders. Reopen old plans, trials and grades under their original digests. Making a new proposal for the same project requires a fresh confirmation.
 

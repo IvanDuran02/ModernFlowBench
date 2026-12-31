@@ -63,6 +63,9 @@ pub trait Provider: broker::Provider {
     /// What the approval has to say about this connection in particular, or
     /// `None` if it does not lead there.
     fn notes(&self, to: &Account) -> Option<Vec<String>>;
+    /// Whether [`Self::connect`] asks the person for a key. Until then, whatever
+    /// they type is visible, so they have to know it early.
+    fn asks(&self) -> bool;
     /// Sign in to the ledger, once after the approval. It can ask the person
     /// for a key, which it keeps to itself. Ctrl+C only sets the flag of
     /// [`Hands`] by then, so a question has to look at it.
@@ -150,6 +153,8 @@ pub enum Halt {
 /// What a person sees while it goes on. No verdict is among it, because
 /// someone could stop because of one.
 pub enum Event {
+    /// The question for the key comes only after some checks.
+    Key,
     Controls,
     /// Seconds that the recheck took.
     Checked(u64),
@@ -549,7 +554,27 @@ fn run_with(
     // nobody is asked for that.
     let job = match over {
         Some(_) => Job::read(machine, state, id)?,
-        None => permission::obtain(state, Operation::Run, ask, derive)?.value,
+        None => {
+            // Every look at the agent and its tools takes a while. With a yes
+            // from earlier there is no question in between.
+            let mut warn = || {
+                if provider.asks() {
+                    tell(Event::Key);
+                }
+            };
+            warn();
+            let mut ask = ask.map(|ask| {
+                |screen: &str| {
+                    let yes = ask(screen);
+                    if yes {
+                        warn();
+                    }
+                    yes
+                }
+            });
+            let ask = ask.as_mut().map(|ask| ask as Ask<'_>);
+            permission::obtain(state, Operation::Run, ask, derive)?.value
+        }
     };
     let broker = match held {
         Some(broker) => broker,

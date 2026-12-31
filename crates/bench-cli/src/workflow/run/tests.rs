@@ -53,6 +53,8 @@ struct Bench {
     /// Runs when an open run is looked at for the next launch.
     opened: RefCell<Option<Opened>>,
     opens: Cell<usize>,
+    /// How often the agent or the tools were looked at, which takes a while.
+    looks: Cell<usize>,
 }
 
 fn body() -> Value {
@@ -135,6 +137,9 @@ impl Provider for Model {
     fn notes(&self, to: &Account) -> Option<Vec<String>> {
         let known = to.destination == self.address;
         known.then(|| vec!["A stand-in that costs nothing.".into()])
+    }
+    fn asks(&self) -> bool {
+        false
     }
     fn connect(&mut self, broker: &Broker, route: Route, to: &Account) -> Result<(), String> {
         assert_eq!(to.account, "personal");
@@ -225,6 +230,7 @@ impl Visit {
     /// Everything that happened, without the time of a recheck.
     fn events(&self) -> Vec<String> {
         let line = |event: &Event| match event {
+            Event::Key => "key".into(),
             Event::Controls => "controls".into(),
             Event::Checked(_) => "checked".into(),
             Event::Launch { place, of, again } => {
@@ -241,12 +247,14 @@ impl Visit {
 
 impl Machine for Bench {
     fn install(&self, agent: &Preset) -> trial::Result<Installed> {
+        self.looks.set(self.looks.get() + 1);
         install(agent)
     }
     fn visible(&self) -> trial::Result<Visible> {
         Ok(self.visible.borrow().clone())
     }
     fn tools(&self, toolchain: &Path) -> prepare::Result<Installation> {
+        self.looks.set(self.looks.get() + 1);
         let (_, tools) = rust::library(toolchain, "any")?;
         Ok(without_sandbox(&self.desk.lab.case.dir.0)(tools))
     }
@@ -351,6 +359,7 @@ impl Bench {
             late: Cell::default(),
             opened: RefCell::default(),
             opens: Cell::default(),
+            looks: Cell::default(),
             desk,
             id,
         })
@@ -394,11 +403,21 @@ impl Bench {
             asked,
         } = visit;
         let person = answer.is_some();
+        // Looks before the command or before the last yes.
+        let looks = Cell::new(self.looks.get());
         let mut ask = |screen: &str| {
             asked.push(screen.to_owned());
-            (answer.as_mut().unwrap())()
+            let yes = (answer.as_mut().unwrap())();
+            looks.set(self.looks.get());
+            yes
         };
-        let mut tell = |event: Event| log.push(event);
+        let mut tell = |event: Event| {
+            // Whoever types a key too early has to hear it before any wait.
+            if matches!(event, Event::Key) {
+                assert_eq!(self.looks.get(), looks.get());
+            }
+            log.push(event);
+        };
         run_with(
             self,
             self.state(),

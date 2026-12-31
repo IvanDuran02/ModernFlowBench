@@ -275,6 +275,7 @@ pub fn reason(stop: &Stop) -> Option<String> {
 #[must_use]
 pub fn event(event: &Event, now_ms: i64) -> String {
     match event {
+        Event::Key => "Type your key only when you are asked for it. Until then, everything you type is visible.".into(),
         Event::Controls => "Checking the tools and the examples of the suite …".into(),
         Event::Checked(seconds) => format!("They agree. This took {}.", time(*seconds)),
         Event::Launch { place, of, again } => {
@@ -356,6 +357,8 @@ mod tests {
     fn progress_shows_counts_and_harmless_lines() {
         let text = |step| event(&step, 1000);
         assert_eq!(text(Event::Graded(4)), "4 graded.");
+        // Also true if nobody asks for a key in the end.
+        assert!(text(Event::Key).starts_with("Type your key only when you are asked for it."));
         let again = |again| Event::Launch {
             place: 3,
             of: 6,

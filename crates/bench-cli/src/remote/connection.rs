@@ -25,6 +25,7 @@ const PAUSE: Duration = Duration::from_secs(2);
 
 type Question = Box<dyn FnMut(&str, &AtomicBool) -> Option<String>>;
 type Opener = Box<dyn Fn(Key) -> Result<Sender, NotReady>>;
+type Protection = fn() -> Result<(), NoKey>;
 
 /// The connection of one command. It asks for the key only once.
 pub struct Connection {
@@ -32,6 +33,7 @@ pub struct Connection {
     attended: bool,
     /// Set by Ctrl+C.
     stop: Arc<AtomicBool>,
+    pub(super) protect: Protection,
     pub(super) ask: Question,
     pub(super) open: Opener,
     pub(super) tries: Duration,
@@ -45,6 +47,7 @@ impl Connection {
         Self {
             attended,
             stop,
+            protect: key::protect,
             ask: Box::new(permission::secret),
             open: Box::new(Sender::new),
             tries: TRIES,
@@ -109,7 +112,8 @@ impl run::Provider for Connection {
                 "call to the model.",
                 "If \"Use balance\" is on, a call can cost extra once the included",
                 "usage is used up. Turn it off on the page of OpenCode Go. This",
-                "program stops after the first such call.",
+                "program stops as soon as a reply says that its call cost extra. A",
+                "reply that breaks off cannot say so. That can happen several times.",
                 &format!("Every request names this program as {agent},"),
                 "and each run has an ID of its own.",
             ]
@@ -118,10 +122,14 @@ impl run::Provider for Connection {
         })
     }
 
+    fn asks(&self) -> bool {
+        self.attended
+    }
+
     fn connect(&mut self, broker: &Broker, route: Route, _: &Account) -> Result<(), String> {
         let unsafe_here =
             "This system could store the key after a crash, so this program does not ask for it.";
-        key::protect().map_err(|_| unsafe_here)?;
+        (self.protect)().map_err(|_| unsafe_here)?;
         if !self.attended {
             return Err(
                 "Nobody can type the key for OpenCode Go here. Go on in a terminal, without --ci and --format json."

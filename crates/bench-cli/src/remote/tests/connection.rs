@@ -3,7 +3,7 @@ use super::{Scratch, planted, script};
 use crate::{
     broker::{Billing, Broker, Call, Id, Left, Outcome, Provider as _, Route},
     preset::Account,
-    remote::{Connection, Sender, curl::GO},
+    remote::{Connection, NoKey, Sender, curl::GO},
     workflow::run::Provider,
 };
 use serde_json::{Value, json};
@@ -124,7 +124,12 @@ fn remote_connection_leads_only_to_its_own_address() {
     // Next to the name of the entry, no line breaks in a terminal of 80 columns.
     assert!(notes.iter().all(|line| line.len() <= 69), "{notes:?}");
     let notes = notes.join("\n");
-    for part in ["asks for your API key", "usage page", "Use balance"] {
+    for part in [
+        "asks for your API key",
+        "usage page",
+        "Use balance",
+        "breaks off cannot say so",
+    ] {
         assert!(notes.contains(part), "{notes}");
     }
     for other in [
@@ -163,6 +168,15 @@ fn remote_connection_needs_a_key_and_an_open_allowance() {
     assert!(refused(Some("a key"), 1, 0).starts_with("That is not a key"));
 
     let key = planted();
+    // Nobody types a key that a crash could store.
+    let mut connection = go.connection(Some(&key));
+    connection.protect = || Err(NoKey::Memory);
+    let text = connection.connect(&broker, route(), &account(GO));
+    assert!(text.unwrap_err().contains("could store the key"));
+    assert_eq!((go.asked.get(), go.sent().len()), (0, 0));
+    // Whoever can type it hears early that this will be asked.
+    assert!(connection.asks() && !go.connection(None).asks());
+
     for (answer, text) in [
         (
             page(["ok", "rate-limited", "ok"]),
@@ -173,8 +187,11 @@ fn remote_connection_needs_a_key_and_an_open_allowance() {
             "OpenCode Go did not say whether its allowance is open. The last try: answered in an unknown form (usage.weekly.status).",
         ),
         (
-            status(401, &json!({})),
-            "OpenCode Go did not say whether its allowance is open. The last try: refused, because the key is not valid (status 401).",
+            status(
+                401,
+                &json!({"error":{"type":"AuthError","message":"private"}}),
+            ),
+            "OpenCode Go did not say whether its allowance is open. The last try: refused, because the key is not valid (status 401, AuthError).",
         ),
         (
             json!({"echo":true}),

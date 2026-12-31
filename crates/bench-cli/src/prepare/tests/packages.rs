@@ -1,7 +1,7 @@
 use super::*;
 use crate::broker::Id;
 use modernflowbench_core::suite::{MAX_BYTES, MAX_FILE, MAX_FILES};
-use rust::offline::{finish, read};
+use rust::offline::{Place, finish, read};
 use std::io::Write;
 
 const NAME: &str = "rate-1.0.0.crate";
@@ -21,12 +21,12 @@ pub(crate) fn roomy() -> Capacity {
 
 /// As if every archive had its own bytes as the only source file.
 pub(crate) fn unpacked<'a>(
-    store: &'a Store,
+    place: impl Place<'a>,
     record: &Record,
     archives: &Tree,
     capacity: Capacity,
 ) -> Result<Offline<'a>> {
-    Offline::with(store, record, archives, capacity, |copy| {
+    Offline::with(place, record, archives, capacity, |copy| {
         assert_eq!(fs::read_dir(copy.source()).unwrap().count(), 0);
         let file = |(name, file): (&String, &File)| {
             assert_eq!(fs::read(copy.home().join(name)).unwrap(), file.bytes());
@@ -83,7 +83,8 @@ pub(crate) fn offline<'a>(store: &'a Store, packages: &[&str]) -> Offline<'a> {
     unpacked(store, &approved(&archives), &archives, roomy()).unwrap()
 }
 
-/// A registry archive. A member without text is a link.
+/// A registry archive, always with the same bytes. A member without text is a
+/// link.
 pub(crate) fn archive(members: &[(&str, Option<&str>)]) -> Vec<u8> {
     let mut child = std::process::Command::new("/usr/bin/python3")
         .env_clear()
@@ -93,8 +94,9 @@ pub(crate) fn archive(members: &[(&str, Option<&str>)]) -> Vec<u8> {
             "-S",
             "-c",
             r#"
-import io, json, sys, tarfile
-with tarfile.open(mode="w|gz", fileobj=sys.stdout.buffer, format=tarfile.GNU_FORMAT) as tar:
+import gzip, io, json, sys, tarfile
+packed = io.BytesIO()
+with tarfile.open(mode="w", fileobj=packed, format=tarfile.GNU_FORMAT) as tar:
     for path, text in json.load(sys.stdin):
         member = tarfile.TarInfo(path)
         if text is None:
@@ -102,6 +104,7 @@ with tarfile.open(mode="w|gz", fileobj=sys.stdout.buffer, format=tarfile.GNU_FOR
         data = (text or "").encode()
         member.size = len(data)
         tar.addfile(member, io.BytesIO(data))
+sys.stdout.buffer.write(gzip.compress(packed.getvalue(), mtime=0))
 "#,
         ])
         .stdin(std::process::Stdio::piped())

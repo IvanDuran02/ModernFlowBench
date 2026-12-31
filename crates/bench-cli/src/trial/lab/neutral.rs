@@ -7,10 +7,10 @@ use crate::{
     },
     trial::tests::{
         installed::executable,
-        prepared::{lock_prepared, start_on},
+        prepared::{lock_packages, start_on},
     },
 };
-use modernflowbench_core::suite::fixture::request;
+use modernflowbench_core::suite::fixture::{cargo_lock, request};
 
 /// The real sandbox with copies in a folder of the test.
 pub(super) struct In(pub PathBuf);
@@ -161,7 +161,11 @@ fn no_worker_finds_out_who_uses_this_computer() {
     let supply = || installation(files.clone());
     let mut request = request();
     request.expected.model_id = Some("gpt-5".to_owned().try_into().unwrap());
-    let plan = lock_prepared(Fixture::load(), pins(supply()), vec![CARGO.into()], request);
+    let archives = super::prepared::archives();
+    let mut project = Fixture::load();
+    project.0["project"]["Cargo.lock"] = json!(cargo_lock(&archives));
+    let tools = pins(supply());
+    let plan = lock_packages(project, archives, tools, vec![CARGO.into()], request);
 
     let shown = visible().unwrap();
     let disks = &shown.disks;

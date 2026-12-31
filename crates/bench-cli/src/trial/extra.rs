@@ -1,12 +1,15 @@
 //! What a worker finds besides `/usr` and its own file: an installed program,
-//! and the tools that prepared its project. All arms get the same, and nobody
-//! in the sandbox can change it.
+//! and the tools and registry packages that prepared its project. All arms get
+//! the same, and nobody in the sandbox can change it.
 use super::{
     Error, Result,
     harness::{self, Installed},
     sandbox::Host,
 };
-use crate::prepare::{self, Copies, Installation, Tools};
+use crate::{
+    prepare::{self, Installation, Offline, Tools},
+    supervisor,
+};
 use modernflowbench_core::{
     inventory::digest,
     suite::{
@@ -32,19 +35,20 @@ pub(super) struct Extra {
     /// Folders with programs. They come before `/usr/bin`.
     path: Vec<&'static str>,
     env: BTreeMap<&'static str, String>,
+    /// The approved archives, and the code that unpacks them.
+    archives: Option<Sha>,
+    /// Their files, from the first check until the end of this runner.
+    packages: Option<Offline<'static>>,
 }
 
 impl Extra {
     /// Everything that the plan alone decides. This reads no tool.
-    pub fn new(plan: &Locked) -> Result<Self> {
+    pub fn new(plan: &Locked) -> Self {
         let mut extra = Self::default();
         if let Some(prepared) = plan.preparation() {
-            if !prepared.packages.files().is_empty() {
-                return Err(Error::Sandbox("cannot supply registry packages yet"));
-            }
             extra.configure(prepared);
         }
-        Ok(extra)
+        extra
     }
 
     /// A new run needs every mounted tool itself. A copy that another run has
@@ -57,16 +61,16 @@ impl Extra {
         }
     }
 
-    /// Check the tools of the project and the program, and mount them for its
-    /// workers. Without a preparation there are no tools to supply.
+    /// Check the tools of the project and the program, unpack its packages and
+    /// mount all of them for its workers. Without a preparation there are none.
     pub fn supply(
         &mut self,
-        copies: &Copies,
+        host: &dyn Host,
         plan: &Locked,
         program: Option<&mut Installed>,
         installation: &Installation,
     ) -> Result<Tools> {
-        let none = BTreeMap::new();
+        let (copies, none) = (host.copies(), BTreeMap::new());
         let approved = plan.preparation().map_or(&none, |p| &p.record.tools);
         let tools = copies.supply(approved, installation);
         let tools = tools.map_err(Error::Tools)?;
@@ -75,7 +79,24 @@ impl Extra {
             self.mount(&program.tools)?;
         }
         self.mount(&tools)?;
+        if self.archives.is_some()
+            && let Some(prepared) = plan.preparation()
+        {
+            self.packages = Some(host.unpack(&tools, prepared)?);
+        }
         Ok(tools)
+    }
+
+    /// Whether the packages are still the unpacked ones. Unlike a tool they
+    /// have no approved digest of their own, so nothing can replace them.
+    pub fn check(&self) -> prepare::Result<()> {
+        self.packages.as_ref().map_or(Ok(()), Offline::check)
+    }
+
+    /// Add what the packages take next to each sandbox.
+    pub fn claim(&self, claim: supervisor::Limits) -> supervisor::Limits {
+        let packages = self.packages.as_ref();
+        packages.map_or(claim, |packages| packages.claim(claim))
     }
 
     /// One place cannot hold two files. The record names its own places.
@@ -95,6 +116,7 @@ impl Extra {
 
     /// An ordinary `cargo test` has to work like the approved build.
     fn configure(&mut self, prepared: &Preparation) {
+        self.archives = Offline::digest(&prepared.record);
         let mounted = prepared.record.tools.iter();
         let mounted = mounted.filter(|(place, _)| place.starts_with("/tools/"));
         self.tools = mounted.map(|(p, tool)| (p.clone(), tool.clone())).collect();
@@ -123,16 +145,16 @@ impl Extra {
     }
 
     /// Whatever a worker could notice of its surroundings, except for where
-    /// its tools come from. Without mounted tools it notices nothing of a
+    /// its files come from. Without mounted files it notices nothing of a
     /// preparation. `settings` are those of an installed program.
     pub fn sandbox(&self, host: &dyn Host, settings: Option<&Sha>) -> String {
         let host = harness::sandbox(host.digest(), settings);
-        if self.tools.is_empty() && self.links.is_empty() {
+        if self.tools.is_empty() && self.links.is_empty() && self.archives.is_none() {
             return host;
         }
         let [env, _] = self.arguments();
         let (tools, links) = (&self.tools, &self.links);
-        digest(&json!([
+        let prepared = json!([
             "prepared-2",
             host,
             "--ro-bind",
@@ -140,7 +162,11 @@ impl Extra {
             "--symlink",
             links,
             env
-        ]))
+        ]);
+        match &self.archives {
+            Some(archives) => digest(&json!(["packages-1", prepared, archives])),
+            None => digest(&prepared),
+        }
     }
 
     /// Arguments for Bubblewrap, for the environment and for the files.
@@ -158,11 +184,16 @@ impl Extra {
         for (link, file) in &self.links {
             files.extend(["--symlink".into(), file.clone(), (*link).into()]);
         }
+        for (place, folder) in self.packages.iter().flat_map(Offline::mounts) {
+            let folder = folder.to_string_lossy().into_owned();
+            files.extend(["--ro-bind".into(), folder, place.into()]);
+        }
         [env, files]
     }
 }
 
-/// Names the tool by its place in the sandbox, never by its host path.
+/// Names a tool or the packages by the place in the sandbox, never by the host
+/// path.
 pub(super) fn changed(error: &prepare::Error) -> String {
     match error {
         prepare::Error::Tool(place) => format!("prepared tool changed: {place}"),

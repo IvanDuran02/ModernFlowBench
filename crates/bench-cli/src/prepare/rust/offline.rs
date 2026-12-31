@@ -5,9 +5,12 @@ use crate::{
     suite::{Store, TrialFiles},
     supervisor::{self, Capacity},
 };
-use modernflowbench_core::suite::{
-    File, MAX_BYTES, MAX_FILE, MAX_FILES, Refusal, Start, Tree,
-    prepared::{Limits, Record},
+use modernflowbench_core::{
+    inventory::digest,
+    suite::{
+        File, MAX_BYTES, MAX_FILE, MAX_FILES, Refusal, Sha, Start, Tree,
+        prepared::{Limits, Record},
+    },
 };
 use serde_json::json;
 use std::{
@@ -34,12 +37,48 @@ const REFUSED: i32 = 3;
 
 type Files = BTreeMap<String, File>;
 
+/// Where the files go. A worker can read the path of a mount, so its place must
+/// not name anybody.
+pub(crate) trait Place<'a>: Copy {
+    /// Write these files to a new private folder.
+    fn hold(self, files: &Tree) -> Result<Box<dyn Kept + 'a>>;
+    /// Delete what ended before and is still there. Fails if it stays.
+    fn tidy(self) -> Result<()>;
+}
+
+/// Files in their own folder. Dropping this deletes them.
+pub(crate) trait Kept {
+    /// A folder without any files next to them.
+    fn source(&self) -> &Path;
+    fn home(&self) -> &Path;
+}
+
+impl<'a> Place<'a> for &'a Store {
+    fn hold(self, files: &Tree) -> Result<Box<dyn Kept + 'a>> {
+        let (source, home) = (Tree::default(), files.clone());
+        let copy = self.copy(&Start { source, home });
+        Ok(Box::new(copy.map_err(|_| Error::Storage)?))
+    }
+    fn tidy(self) -> Result<()> {
+        Store::tidy(self).map_err(|_| Error::Storage)
+    }
+}
+
+impl Kept for TrialFiles<'_> {
+    fn source(&self) -> &Path {
+        self.source()
+    }
+    fn home(&self) -> &Path {
+        self.home()
+    }
+}
+
 fn refused() -> Error {
     Error::Unsupported("Cargo archive layout or expansion limit")
 }
 
 /// The unpacked archives of one preparation, for as long as this exists. A
-/// crash leaves them to the store, which deletes them like an old trial.
+/// crash leaves them to their place, which deletes them when it is used again.
 /// Without registry packages there is nothing, not even an empty folder.
 pub(crate) struct Offline<'a> {
     mounts: Vec<(&'static str, PathBuf)>,
@@ -48,30 +87,30 @@ pub(crate) struct Offline<'a> {
     entries: u64,
     bytes: u64,
     /// The paths above lead here. Dropping this deletes the files.
-    _files: Option<TrialFiles<'a>>,
+    _files: Option<Box<dyn Kept + 'a>>,
 }
 
 impl<'a> Offline<'a> {
     /// Unpack the approved archives once, in a sandbox with the limits of the
     /// preparation. The record names the only archives that fit.
     pub fn open(
-        store: &'a Store,
+        place: impl Place<'a>,
         tools: &Tools,
         record: &Record,
         archives: &Tree,
         capacity: Capacity,
     ) -> Result<Self> {
-        Self::with(store, record, archives, capacity, |copy| {
+        Self::with(place, record, archives, capacity, |copy| {
             tools.during(|| unpack(tools, record, copy, archives))
         })
     }
 
-    pub(in crate::prepare) fn with(
-        store: &'a Store,
+    pub(crate) fn with(
+        place: impl Place<'a>,
         record: &Record,
         archives: &Tree,
         capacity: Capacity,
-        unpack: impl FnOnce(&TrialFiles<'_>) -> Result<Files>,
+        unpack: impl FnOnce(&dyn Kept) -> Result<Files>,
     ) -> Result<Self> {
         let found = (!archives.files().is_empty()).then(|| archives.digest());
         if found != record.recipe.packages_digest.as_deref() {
@@ -103,17 +142,10 @@ impl<'a> Offline<'a> {
             ..service
         };
         capacity.admit(unpacking).map_err(Error::Capacity)?;
-        let copy = |home: &Tree| {
-            let source = Tree::default();
-            let home = home.clone();
-            store
-                .copy(&Start { source, home })
-                .map_err(|_| Error::Storage)
-        };
-        let packed = copy(archives)?;
-        let files = unpack(&packed);
+        let packed = place.hold(archives)?;
+        let files = unpack(&*packed);
         drop(packed);
-        store.tidy().map_err(|_| Error::Storage)?;
+        place.tidy()?;
         let tree = arrange(files?, archives)?;
         let mut places = BTreeSet::new();
         for path in tree.files().keys() {
@@ -122,7 +154,7 @@ impl<'a> Offline<'a> {
         (offline.entries, offline.bytes) = (places.len() as u64, size(&tree));
         let later = offline.claim(service);
         capacity.admit(later).map_err(Error::Capacity)?;
-        let files = copy(&tree)?;
+        let files = place.hold(&tree)?;
         let home = files.home().canonicalize().map_err(|_| Error::Storage)?;
         for place in places {
             let path = home.join(place);
@@ -154,6 +186,14 @@ impl<'a> Offline<'a> {
         Ok(())
     }
 
+    /// Changes with the approved archives, and with the code that turns them
+    /// into files. `None` without packages.
+    pub fn digest(record: &Record) -> Option<Sha> {
+        let archives = record.recipe.packages_digest.as_ref()?;
+        let parts = json!([archives, HELPER, include_str!("offline.rs")]);
+        Some(digest(&parts).try_into().expect("sha256"))
+    }
+
     /// Add what these files take, because they exist next to every sandbox.
     pub fn claim(&self, mut claim: supervisor::Limits) -> supervisor::Limits {
         claim.scratch_bytes += self.bytes;
@@ -183,7 +223,7 @@ pub(in crate::prepare) fn configure(
     run.args(["/usr/bin/python3", "-I", "-S", "-c", HELPER]);
 }
 
-fn unpack(tools: &Tools, record: &Record, copy: &TrialFiles<'_>, archives: &Tree) -> Result<Files> {
+fn unpack(tools: &Tools, record: &Record, copy: &dyn Kept, archives: &Tree) -> Result<Files> {
     let folder = |path: &Path| path.canonicalize().map_err(|_| Error::Storage);
     let (empty, packed) = (folder(copy.source())?, folder(copy.home())?);
     let mut child =

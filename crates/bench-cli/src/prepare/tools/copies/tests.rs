@@ -1,5 +1,6 @@
 use super::*;
 use crate::broker::tests::Scratch;
+use modernflowbench_core::suite::{self, Tree};
 use std::{os::unix::fs::symlink, sync::Barrier, thread};
 
 const CARGO: &str = "/tools/bin/cargo";
@@ -419,6 +420,114 @@ fn a_repair_needs_no_room_for_the_damaged_file() {
     lab.copies.disk = |folder| fstatvfs(folder);
     lab.copies.supply(&pins, &found).unwrap().check().unwrap();
     kept.check().unwrap();
+}
+
+/// This many files of one block each.
+fn files(count: usize) -> Tree {
+    let file = |n| {
+        (
+            format!("packages/{n}/lib.rs"),
+            suite::File::new(false, &[7; 4096]),
+        )
+    };
+    Tree::new((0..count).map(file).collect()).unwrap()
+}
+
+#[test]
+fn files_of_a_run_are_private_and_end_with_it() {
+    let lab = Lab::new();
+    let kept = lab.copies.hold(&files(2)).unwrap();
+    // A sandbox shows this path to its worker.
+    let home = kept.home().canonicalize().unwrap();
+    assert_eq!(home, lab.root().join("packages-1/home"));
+    let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o7777;
+    for folder in [&home, kept.source(), home.parent().unwrap()] {
+        assert_eq!(mode(folder), 0o700);
+    }
+    let file = home.join("packages/1/lib.rs");
+    assert_eq!(
+        (mode(&file), fs::read(file).unwrap()),
+        (0o600, vec![7; 4096])
+    );
+    assert_eq!(fs::read_dir(kept.source()).unwrap().count(), 0);
+
+    // Another open run gets its own, and removes only what nobody uses.
+    let folder = |n: u32| lab.root().join(format!("packages-{n}"));
+    let other = lab.copies.hold(&files(1)).unwrap();
+    assert!(other.home().starts_with(folder(2)));
+    drop(kept);
+    assert!(!folder(1).exists() && folder(2).exists());
+    fs::create_dir_all(folder(3).join("home/packages")).unwrap();
+    fs::write(folder(4), "no folder").unwrap();
+    lab.copies.tidy().unwrap();
+    assert!(!folder(3).exists() && !folder(4).exists());
+    // The copies of tools have another name.
+    let (pins, found) = lab.tools(&[CARGO]);
+    let copy = file_of(&lab.copies.supply(&pins, &found).unwrap());
+    lab.copies.tidy().unwrap();
+    assert!(copy.exists());
+    assert_eq!(
+        fs::read_dir(other.home().join("packages")).unwrap().count(),
+        1
+    );
+    drop(other);
+    assert!(!folder(2).exists());
+}
+
+/// Where the only tool of these is.
+fn file_of(tools: &Tools) -> PathBuf {
+    file(tools, CARGO)
+}
+
+#[test]
+fn files_of_a_run_share_the_space_with_the_copies() {
+    let mut lab = Lab::new();
+    // Even the smallest file takes a block.
+    let small = [("a".into(), suite::File::new(false, b"a"))];
+    let small = Tree::new(small.into()).unwrap();
+    lab.copies.limit = 4095;
+    assert_eq!(lab.copies.hold(&small).err(), Some(FULL));
+    lab.copies.limit = 4096;
+    drop(lab.copies.hold(&small).unwrap());
+
+    let supply = |lab: &Lab| {
+        let (pins, found) = lab.tools(&[CARGO]);
+        lab.copies.supply(&pins, &found)
+    };
+    let tool = CARGO.len() as u64;
+    // Nobody uses the copy any more, so it makes room.
+    let copy = file_of(&supply(&lab).unwrap());
+    lab.copies.limit = 3 * 4096 + tool;
+    let kept = lab.copies.hold(&files(3)).unwrap();
+    assert!(copy.exists());
+    drop(kept);
+    lab.copies.limit -= 1;
+    let kept = lab.copies.hold(&files(3)).unwrap();
+    assert!(!copy.exists());
+    // The files of an open run never do.
+    let before = lab.listing();
+    assert_eq!(supply(&lab).err(), Some(FULL));
+    assert_eq!(lab.copies.hold(&files(1)).err(), Some(FULL));
+    assert_eq!(lab.listing(), before);
+    lab.copies.limit += 1;
+    let used = supply(&lab).unwrap();
+    lab.copies.limit += 4096;
+    drop(lab.copies.hold(&files(1)).unwrap());
+    drop((kept, used));
+
+    // The same space stays free on the disk as for a copy.
+    lab.copies.disk = |folder| {
+        let mut disk = fstatvfs(folder)?;
+        (disk.f_bavail, disk.f_frsize) = (10, 4096);
+        Ok(disk)
+    };
+    lab.copies.reserve = 9 * 4096;
+    drop(lab.copies.hold(&files(1)).unwrap());
+    let before = lab.listing();
+    let short = lab.copies.hold(&files(2)).err();
+    // The copy would give its bytes back.
+    assert_eq!(short, Some(Error::Space(4096 - tool)));
+    assert_eq!(lab.listing(), before);
 }
 
 #[test]

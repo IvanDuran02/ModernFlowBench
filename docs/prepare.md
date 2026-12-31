@@ -91,7 +91,7 @@ The key covers the trust scope, platform, recipe, driver, limits, tool pins and 
 
 ### Unpacked packages
 
-[`Offline`](../crates/bench-cli/src/prepare/rust/offline.rs) unpacks the approved archives for everything that runs offline. Both builds and the [verifier](grading.md#registry-packages) use it, so they get the same files, byte for byte, at the same places:
+[`Offline`](../crates/bench-cli/src/prepare/rust/offline.rs) unpacks the approved archives for everything that runs offline. Both builds, every [worker](trials.md#registry-packages) and the [verifier](grading.md#registry-packages) use it, so they get the same files, byte for byte, at the same places:
 
 | Place in the sandbox | Contents |
 | --- | --- |
@@ -100,7 +100,7 @@ The key covers the trust scope, platform, recipe, driver, limits, tool pins and 
 
 1. A [helper](../crates/bench-cli/src/prepare/rust/vendor.py) reads the archives in a sandbox with the limits of the build, without the project. It sends every file to the controller and never writes to a folder of the host. Any archive that `cargo package` would not write [stops the preparation](#which-archives-are-accepted).
 2. The controller checks each file before it keeps it. The package has to be one of the approved archives. The path has to be a valid project path and may occur only once.
-3. The controller adds the checksums and settings and writes everything to a private folder of the suite store. Every sandbox mounts it read-only.
+3. The controller adds the checksums and settings and writes everything to a private folder. For builds and the verifier it is in the suite store, for workers next to the [copies of tools](trials.md#copies-of-tools), because they can read its path. Every sandbox mounts it read-only.
 4. Before and after each use, `Offline::check` compares the metadata of every file and folder. Any change is an error, also a new file or the same bytes in another one.
 
 An archive can have 16 MiB and all of them 96 MiB. The unpacked files have the limits of a project tree: 16 MiB each, 96 MiB together and 20,000 files, including the marker and the list of checksums of each package. Unpacking that needs more memory or time than a build has gives `Sandbox`. While it unpacks, the controller claims another 96 MiB of memory for the files. Afterwards every claim includes their disk space, files and folders.
@@ -122,7 +122,7 @@ A file named `.cargo-ok` in an archive is left out, as Cargo does. Times and oth
 
 **Compiling the packages can need more than the default limits.** A project with one synthetic package of 400 small generic functions already needed about 780 MiB, while a build has 512 MiB by default. It then ends with `Sandbox`, and `bench prepare` suggests a higher `--memory-mib` or `--timeout-seconds`. The build folder counts against `scratch_bytes`.
 
-The folder with the unpacked files is deleted at the end. If the process crashes, the store deletes it the next time that it is opened. Without registry packages there is no folder and nothing is mounted.
+The folder with the unpacked files is deleted at the end. If the process crashes, it is deleted the next time that the store is opened, or that a run needs the folder for workers. Without registry packages there is no folder and nothing is mounted.
 
 ## Which tools are pinned
 

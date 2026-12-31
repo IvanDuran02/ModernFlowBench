@@ -7,13 +7,15 @@ use crate::{
 };
 use std::{
     fs,
+    process::{Command, Stdio},
     thread::sleep,
     time::{Duration, Instant},
 };
 
 /// `ask` waits for a reply, and `tell` prints the event of a call.
 const OPENCODE: &str = r#"#!/usr/bin/python3 -IS
-import http.client, json, os, subprocess, sys, time, urllib.parse
+import http.client, json, os, signal, subprocess, sys, time, urllib.parse
+signal.alarm(60)  # Nothing stays behind after a test that failed.
 config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
 url = urllib.parse.urlsplit(config["providers"]["bench"]["settings"]["baseURL"])
 
@@ -35,7 +37,7 @@ def tell(id, tool, given, ended="completed", start=None, end=None, error=None, *
     print(json.dumps(dict(type="tool_use", part=part)), flush=True)
 
 def bash(command):
-    return subprocess.Popen(["/usr/bin/bash", "-c", command])
+    return subprocess.Popen(["/usr/bin/bash", "-c", command], preexec_fn=lambda: signal.alarm(60))
 
 def wait(name):
     while not os.path.exists(name):
@@ -258,14 +260,13 @@ done()"#
         1,
         &asks_for(&["0", "1", "2", "3", "4", "5", "6"].map(command)),
     );
-    let count = |rows: &[Value], status| rows.iter().filter(|row| row["status"] == status).count();
-    let running = rows(&relay, |rows| count(rows, "running") == 1);
-    assert_eq!(of(&running, "0")["end_ms"], Value::Null);
+    let first = rows(&relay, |rows| running(rows) == 1);
+    assert_eq!(of(&first, "0")["end_ms"], Value::Null);
     let left = boot_ms();
     relay.mark("go");
     // They are over, but nobody has said how they ended.
     let open = rows(&relay, |rows| {
-        of(rows, "5")["status"] == "running" && count(rows, "background") == 6
+        of(rows, "5")["status"] == "running" && rows.len() == 7 && running(rows) == 1
     });
     assert!(open.iter().all(|row| row["end_ms"].is_null()), "{open:?}");
     relay.mark("then");
@@ -293,6 +294,15 @@ done()"#
     assert!(left <= end && end <= sent);
 }
 
+/// Like the program of OpenCode that starts every command.
+const STARTS: &str = r#"
+open("/proc/self/comm", "w").write("opencode-pty")
+"#;
+
+fn running(rows: &[Value]) -> usize {
+    rows.iter().filter(|row| row["status"] == "running").count()
+}
+
 #[test]
 fn opencode_shows_what_still_runs() {
     // Two of them have the same command.
@@ -312,18 +322,17 @@ for process in both:
 tell("call_1", "shell", {"command": WAITS}, status="completed", exit=3, start=begun)
 done()"#
         .replace("WAITS", &json!(WAITS).to_string());
-    let mut relay = changed(&body, "soon = 0.5 ", "soon = 0.05 ");
+    let mut relay = changed(&format!("{STARTS}{body}"), "soon = 0.5 ", "soon = 0.05 ");
     relay.asks(1);
     let replied = boot_ms();
     relay.reply(1, &asks_for(&calls));
-    let begun = rows(&relay, |rows| {
-        rows.iter().filter(|row| row["status"] == "running").count() == 2
-    });
+    let begun = rows(&relay, |rows| running(rows) == 2);
     let seen = boot_ms();
     for row in &begun {
-        assert!(replied <= at(row, "start_ms") && at(row, "start_ms") <= seen);
+        let (start, runs) = (at(row, "start_ms"), row["steps"][0] == WAITS);
+        let earliest = replied + if runs { 150 } else { 0 };
+        assert!(earliest <= start && start <= seen, "{row}");
         assert_eq!(row["end_ms"], Value::Null);
-        let runs = row["steps"][0] == WAITS;
         assert_eq!(row["status"], if runs { "running" } else { "background" });
     }
     relay.mark("go");
@@ -333,6 +342,67 @@ done()"#
     ends.sort_unstable();
     assert_eq!(ends, ["background", "background", "failed", "running"]);
     assert!(rows.is_sorted_by_key(|row| at(row, "start_ms")));
+}
+
+#[test]
+fn opencode_shows_programs_that_replaced_their_shell() {
+    // Another OpenCode on this computer, which also runs a command.
+    let code = r#"import subprocess
+open("/proc/self/comm", "w").write("opencode-pty")
+subprocess.run(["/usr/bin/cat"])"#;
+    let mut other = Command::new("/usr/bin/python3");
+    let mut other = other
+        .args(["-ISc", code])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let calls = ["a", "b", "c", WAITS, "e"].map(command);
+    let body = r#"def program():
+    return bash("timeout 60 bash -c 'until [ -e go ]; do sleep 0.01; done; exit 3'")
+ask("prompt")
+all = [program(), program(), program(), bash(WAITS)]
+over = bash("exit 0")
+tell("call_4", "shell", {}, status="running", shellID="sh_4", pid=all[0].pid)
+time.sleep(0.3)
+open("started", "w").close()
+wait("over")
+tell("call_1", "shell", {}, status="completed", exit=0)
+wait("next")
+tell("call_0", "shell", {}, status="completed", exit=3)
+tell("call_2", "shell", {}, status="completed", exit=3)
+ask("prompt")
+time.sleep(0.3)
+open("go", "w").close()
+for process in all:
+    process.wait()
+done()"#
+        .replace("WAITS", &json!(WAITS).to_string());
+    let mut relay = changed(&format!("{STARTS}{body}"), "soon = 0.5 ", "soon = 0.02 ");
+    relay.asks(1);
+    relay.reply(1, &asks_for(&calls));
+    let end = Instant::now() + Duration::from_secs(30);
+    while !relay.path("started").exists() && Instant::now() < end {
+        sleep(Duration::from_millis(5));
+    }
+    // Two of the first three run, and nobody can tell which.
+    let first = rows(&relay, |_| true);
+    for line in ["a", "b", "c"] {
+        assert_eq!(of(&first, line)["status"], "background");
+    }
+    assert_eq!(of(&first, WAITS)["status"], "running");
+    assert_eq!(of(&first, "e")["status"], "running");
+    relay.mark("over");
+    let both = rows(&relay, |rows| running(rows) == 4);
+    assert_eq!(of(&both, "b")["status"], "passed");
+    relay.mark("next");
+    relay.asks(2);
+    relay.reply(2, &asks_for(&[command("d")]));
+    answers(&mut relay);
+    drop(other.stdin.take());
+    assert!(other.wait().unwrap().success());
+    // Those that still ran belong to other calls.
+    let rows = rows(&relay, |_| true);
+    assert_eq!(of(&rows, "d")["status"], "background");
 }
 
 #[test]
@@ -352,7 +422,7 @@ wait("go")
 open("set", "w").close()
 ran(5)
 done()"#;
-    let moved = "time.time_ns() - boot + 4 * 10**6 * os.path.exists('drift') + 10**9 * os.path.exists('set')";
+    let moved = "time.time_ns() - boot + 4 * 10**6 * os.path.exists('drift') + 3 * 10**7 * os.path.exists('set')";
     let mut relay = changed(body, "time.time_ns() - boot", moved);
     relay.asks(1);
     let replied = boot_ms();

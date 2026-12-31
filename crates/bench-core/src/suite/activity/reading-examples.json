@@ -22,5 +22,6 @@
   ["a check of less than a millisecond", [[210, 210, "pytest"]], [1, 1, 1, 1], "passed", 0],
   ["a reading replaces a claim", [[210, 290, "pytest", 7]], [1, 1, 1, 1], "passed", 0],
   ["a claim replaces no reading", [[210, 290, "pytest", 7], [295, 299, "sleep", 7]], [1, 1, 1, 1], "different_sources", 0],
-  ["claims inside a check with a reading at its start", [[400, 590, "pytest", 7], [410, 420, "harness read", 7]], [1, 1, 1, 1], "passed", 0]
+  ["claims inside a check with a reading at its start", [[400, 590, "pytest", 7], [410, 420, "harness read", 7]], [1, 1, 1, 1], "passed", 0],
+  ["claims inside a check with a reading at its end", [[410, 700, "pytest", 7], [420, 430, "harness read", 7]], [1, 1, 1, 1], "passed", 0]
 ]

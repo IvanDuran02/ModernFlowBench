@@ -205,6 +205,7 @@ class Activity:
         self.calls, self.waiting = [], []  # All, and those without an event.
         self.body, self.text = "", None
         self.look, self.pause = None, 0
+        self.known = set()  # The processes whose call is known.
         self.over = threading.Event()
         threading.Thread(target=self.guard, args=(self.work,), daemon=True).start()
 
@@ -263,25 +264,49 @@ class Activity:
         self.look = time.monotonic() + self.pause
 
     def find(self):
-        """No event tells that a command runs. Its process does."""
+        """No event tells that a command runs. Its process does. OpenCode has one
+        process that starts them all, and each stays its child until it ends."""
         searched = [call for call in self.waiting if call.line is not None
                     and call.status == "background"]
+        processes, found = {}, {}
         for process in filter(str.isdigit, os.listdir("/proc")) if searched else ():
             try:
-                with open(f"/proc/{process}/cmdline", "rb") as file:
-                    started = file.read().split(b"\0", 1)[1]
                 with open(f"/proc/{process}/stat", "rb") as file:
-                    ticks = int(file.read().rsplit(b")", 1)[1].split()[19])
-            except (OSError, IndexError):
-                continue  # It has just ended, or never was a command.
-            for call in searched:
-                if started == b"-c\0" + call.line.encode(errors="surrogatepass") + b"\0":
-                    call.status = "running"
-                    call.start = max(call.start, ticks * 1000 // os.sysconf("SC_CLK_TCK"))
-                    searched.remove(call)
-                    break
+                    name, about = file.read().split(b"(", 1)[1].rsplit(b")", 1)
+                with open(f"/proc/{process}/cmdline", "rb") as file:
+                    processes[process] = name, about.split(), file.read()
+            except OSError:
+                continue  # It has just ended.
+
+        def ours(process):
+            return process == str(os.getpid()) or (
+                process in processes and ours(processes[process][1][1].decode()))
+        for process, (_, about, line) in processes.items():
+            above = about[1].decode()
+            if (ours(above) and processes[above][0] == b"opencode-pty"
+                    and line and process not in self.known):
+                found[process] = int(about[19]) * 1000 // os.sysconf("SC_CLK_TCK")
+        left = []
+        for call in searched:
+            line = b"/usr/bin/bash\0-c\0" + call.line.encode(errors="surrogatepass") + b"\0"
+            process = next((process for process in found if processes[process][2] == line), None)
+            if process:
+                self.runs(call, process, found.pop(process))
+            else:
+                left.append(call)
+        # Bash often becomes the last program of its line. If there are as many
+        # processes as calls, all of them run.
+        if len(left) == len(found):
+            for call, process in zip(left, found):
+                self.runs(call, process, found[process])
+            left = []
         self.pause *= 2
-        self.look = time.monotonic() + self.pause if searched else None
+        self.look = time.monotonic() + self.pause if left else None
+
+    def runs(self, call, process, started):
+        self.known.add(process)
+        call.status = "running"
+        call.start = max(call.start, started)
 
     def ended(self, at, part):
         """The event of a call. It comes when the call is over."""
@@ -311,6 +336,7 @@ class Activity:
 
     def follow(self, call, process):
         """Watch a command in the background until it ends."""
+        self.known.add(str(process))
         try:
             call.process = os.pidfd_open(process)
         except ProcessLookupError:

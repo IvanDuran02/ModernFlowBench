@@ -314,7 +314,7 @@ impl Job {
         let grading = Grading {
             toolchain,
             tree: tree.clone(),
-            record: parts.record.clone(),
+            parts: parts.clone(),
             pin,
         };
         let program = machine.install(&launch.agent);
@@ -332,7 +332,7 @@ impl Job {
         let tools = machine.tools(&grading.toolchain);
         let tools = tools.map_err(suite::Stop::from)?;
         tools
-            .verify(&grading.record.tools)
+            .verify(&grading.parts.record.tools)
             .map_err(suite::Stop::from)?;
         let job = Self {
             agent: launch.agent,
@@ -782,7 +782,7 @@ impl Course<'_> {
             return halt;
         }
         let tools = self.machine.tools(&self.job.grading.toolchain);
-        let now = tools.and_then(|tools| tools.verify(&self.job.grading.record.tools));
+        let now = tools.and_then(|tools| tools.verify(&self.job.grading.parts.record.tools));
         Halt::Tool(match now {
             Err(prepare::Error::Tool(name)) => Some(name),
             _ => None,

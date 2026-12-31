@@ -1,6 +1,6 @@
 pub(crate) mod discovery;
 pub(crate) mod http;
-mod packages;
+pub(crate) mod packages;
 mod suite;
 use super::*;
 use crate::broker::tests::Scratch;
@@ -40,8 +40,10 @@ fn main() {
     assert!(!std::path::Path::new("/home").exists());
     if std::path::Path::new("/packages").exists() {
         assert_eq!(std::fs::read_dir("/packages").unwrap().count(), 1);
-        assert!(std::path::Path::new("/packages/rate-1.0.0.crate").is_file());
-        assert!(std::fs::write("/packages/extra", "no").is_err());
+        assert!(std::path::Path::new("/packages/rate-1.0.0/src/lib.rs").is_file());
+        for folder in ["/packages", "/packages/rate-1.0.0", "/.cargo"] {
+            assert!(std::fs::write(format!("{folder}/extra"), "no").is_err());
+        }
     }
     let linker = std::path::PathBuf::from(std::env::var("RUSTC_LINKER").unwrap());
     assert!(linker.is_file() && linker.starts_with("/usr"));
@@ -407,6 +409,7 @@ fn approval_binds_manifest_and_driver_contents() {
         ),
         include_str!("python.rs"),
         include_str!("rust/vendor.py"),
+        include_str!("rust/offline.rs"),
         include_str!("linux.rs"),
         include_str!("mod.rs"),
         include_str!("tools.rs"),
@@ -465,7 +468,9 @@ fn approval_covers_the_exact_recipe_and_capacity_is_required() {
             "--jobs",
             "1",
             "--target-dir",
-            "/tmp/out"
+            "/tmp/out",
+            "--config",
+            r#"build.build-dir="/tmp/out""#
         ]
     );
     let original = propose(recipe.clone()).unwrap();
@@ -737,10 +742,6 @@ fn preparation_requires_the_service_and_one_artifact() {
     let hash = "a".repeat(64);
     for (text, error) in [
         ("failed", Error::Build),
-        (
-            "archive",
-            Error::Unsupported("Cargo archive layout or expansion limit"),
-        ),
         ("tasks", Error::Limit("tasks")),
         ("scratch", Error::Limit("scratch")),
         ("signal:15", Error::Signal(15)),
@@ -781,7 +782,16 @@ fn launch_only_uses_the_confined_helper() {
         tools.pins.insert(compiler.into(), pin.clone());
     }
     let source = Path::new("/fixture");
-    for packages in [None, Some(Path::new("/archives"))] {
+    let store = Store::create(&dir.0.join("store")).unwrap();
+    let (none, some) = (
+        packages::offline(&store, &[]),
+        packages::offline(&store, &["rate"]),
+    );
+    let places: Vec<_> = some
+        .mounts()
+        .map(|(_, path)| path.to_str().unwrap())
+        .collect();
+    for job in ["prepare", "packages", "unpack"] {
         let mut launch = std::process::Command::new(linux::TIMEOUT);
         launch.env("MFB_TEST_UNRELATED", "remove");
         let custom = Limits {
@@ -791,18 +801,36 @@ fn launch_only_uses_the_confined_helper() {
             cpu_percent: 200,
             timeout_seconds: 10,
         };
-        linux::configure(&mut launch, &tools, source, packages, 1, &custom);
+        match job {
+            "prepare" => linux::configure(&mut launch, &tools, source, &none, 1, &custom),
+            "packages" => linux::configure(&mut launch, &tools, source, &some, 1, &custom),
+            _ => {
+                let packed = Path::new("/archives");
+                rust::offline::configure(&mut launch, &tools, source, packed, 1, &custom);
+            }
+        }
         let args: Vec<_> = launch.get_args().map(|arg| arg.to_str().unwrap()).collect();
         assert_eq!(launch.get_program(), "/usr/bin/timeout");
         assert_eq!(launch.get_current_dir(), Some(Path::new("/")));
         assert!(launch.get_envs().next().is_none());
         let limits = serde_json::json!(custom).to_string();
+        let observer = include_str!("limits.py");
+        let stream = format!("__name__ = 'unpack'\n{observer}\nsys.exit(main(stream))");
+        let (unit, observer) = match job {
+            "unpack" => (
+                "--unit=mfb-unpack-00000000000000000000000000000001",
+                &*stream,
+            ),
+            _ => (
+                "--unit=mfb-prepare-00000000000000000000000000000001",
+                observer,
+            ),
+        };
         // Account for every argument, including mounts added by systemd.
         #[rustfmt::skip]
         let mut expected = vec![
             "--kill-after=2", "15", "/usr/bin/systemd-run",
-            "--unit=mfb-prepare-00000000000000000000000000000001",
-            "--user", "--pipe", "--wait", "--collect", "--quiet",
+            unit, "--user", "--pipe", "--wait", "--collect", "--quiet",
             "--expand-environment=no", "--working-directory=/",
             "-p", "MemoryMax=268435456", "-p", "TasksMax=12",
             "-p", "RuntimeMaxSec=10", "-p", "CPUQuota=200%",
@@ -814,7 +842,7 @@ fn launch_only_uses_the_confined_helper() {
             "-p", "SystemCallErrorNumber=EPERM", "-p", "SystemCallArchitectures=native",
             "-p", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
             "/usr/bin/env", "-i", "/usr/bin/python3", "-I", "-S", "-c",
-            include_str!("limits.py"), &limits,
+            observer, &limits,
             "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user",
             "--disable-userns", "--clearenv",
             "--setenv", "PATH", "/tools/bin:/usr/bin",
@@ -829,13 +857,16 @@ fn launch_only_uses_the_confined_helper() {
             "--size", "1048576", "--tmpfs", "/tmp",
             "--ro-bind", "/fixture", "/work",
         ];
-        let helper = if packages.is_some() {
-            expected.extend(["--ro-bind", "/archives", "/packages"]);
-            concat!(
-                include_str!("rust/vendor.py"),
-                "\n",
-                include_str!("build.py")
-            )
+        match job {
+            "prepare" => (),
+            "packages" => {
+                expected.extend(["--ro-bind", places[0], "/packages"]);
+                expected.extend(["--ro-bind", places[1], "/.cargo"]);
+            }
+            _ => expected.extend(["--ro-bind", "/archives", "/packages"]),
+        }
+        let helper = if job == "unpack" {
+            include_str!("rust/vendor.py")
         } else {
             concat!(
                 "QUERY = r'''\n",

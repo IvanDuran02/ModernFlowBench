@@ -1,6 +1,6 @@
 //! Grading on a dedicated Linux host with the tools of an approved build.
 use crate::{
-    prepare::{Error, Installation, Result, Tools, linux, rust},
+    prepare::{Error, Installation, Offline, Result, Tools, linux, rust},
     suite::Store,
     supervisor::{Capacity, Limits},
 };
@@ -39,7 +39,7 @@ pub fn review(
     Record::read(&prepared.bytes(), &prepared.digest()).map_err(Error::Invalid)?;
     if !rust::proposed(prepared) {
         return Err(Error::Unsupported(
-            "this version grades only Rust recipes as bench prepare creates them, without packages or services. Issue #153 is the place for more",
+            "this version grades only Rust recipes as bench prepare creates them, without services. Issue #153 is the place for more",
         ));
     }
     if (!matches!(probe, Probe::Executable) || regression.is_some())
@@ -66,7 +66,8 @@ pub fn review(
     .map_err(Error::Invalid)
 }
 
-/// What one build and its questions need, with the copy of the source.
+/// What one build and its questions need, with the copy of the source. The
+/// unpacked registry packages are not part of it.
 #[must_use]
 pub fn claim(pin: &Verification, tree: &Tree) -> Limits {
     let limits = &pin.limits;
@@ -98,6 +99,7 @@ pub struct Project<'a> {
     base: &'a Tree,
     recipe: &'a Recipe,
     tools: Tools,
+    packages: Offline<'a>,
     pin: Verification,
     identity: String,
     capacity: Capacity,
@@ -105,10 +107,12 @@ pub struct Project<'a> {
 }
 
 impl<'a> Project<'a> {
+    /// The approved build comes with its registry archives. The tree is empty
+    /// without them.
     pub fn open(
         store: &'a Store,
         base: &'a Tree,
-        prepared: &'a Record,
+        (prepared, archives): (&'a Record, &Tree),
         installation: Installation,
         pin: Verification,
         approved: &str,
@@ -129,11 +133,13 @@ impl<'a> Project<'a> {
             return Err(Error::Approval);
         }
         let tools = installation.verify(&prepared.tools)?;
+        let packages = Offline::open(store, &tools, prepared, archives, capacity)?;
         let project = Self {
             store,
             base,
             recipe: &prepared.recipe,
             tools,
+            packages,
             pin,
             identity,
             capacity,
@@ -141,9 +147,7 @@ impl<'a> Project<'a> {
         };
         qualify(project.pin.regression.as_ref(), |target| {
             let job = json!({"recipe":project.recipe,"qualify":target});
-            project.run(base, |path| {
-                service(&project.tools, path, &project.pin, project.job(job))
-            })
+            project.run(base, |path| project.service(path, job))
         })?;
         Ok(project)
     }
@@ -167,8 +171,9 @@ impl<'a> Project<'a> {
     }
 
     fn run(&self, tree: &Tree, launch: impl FnOnce(&Path) -> Option<Response>) -> Option<Response> {
-        self.capacity.admit(claim(&self.pin, tree)).ok()?;
-        self.tools.check().ok()?;
+        let claim = self.packages.claim(claim(&self.pin, tree));
+        self.capacity.admit(claim).ok()?;
+        self.unchanged().ok()?;
         let files = self
             .store
             .copy(&Start {
@@ -183,8 +188,19 @@ impl<'a> Project<'a> {
             .and_then(|source| launch(&source));
         drop(files);
         self.store.tidy().ok()?;
-        self.tools.check().ok()?;
+        self.unchanged().ok()?;
         result
+    }
+
+    /// Whether the project still gets the tools and packages of its approval.
+    fn unchanged(&self) -> Result<()> {
+        self.tools.check()?;
+        self.packages.check()
+    }
+
+    fn service(&self, source: &Path, job: Value) -> Option<Response> {
+        let job = self.job(job);
+        service(&self.tools, source, &self.packages, &self.pin, job)
     }
 }
 
@@ -271,7 +287,7 @@ fn collect(
 
 impl Driver for Project<'_> {
     fn identity(&self) -> String {
-        if self.tools.check().is_ok() {
+        if self.unchanged().is_ok() {
             self.identity.clone()
         } else {
             String::new()
@@ -289,11 +305,7 @@ impl Driver for Project<'_> {
             &self.pin,
             tree,
             queries,
-            |source, job| {
-                self.run(source, |path| {
-                    service(&self.tools, path, &self.pin, self.job(job))
-                })
-            },
+            |source, job| self.run(source, |path| self.service(path, job)),
         )
         .unwrap_or(Observation::Lost)
     }
@@ -316,6 +328,7 @@ enum Response {
 fn command(
     tools: &Tools,
     source: &Path,
+    packages: &Offline<'_>,
     pin: &Verification,
     questions: usize,
     nonce: u128,
@@ -333,22 +346,29 @@ fn command(
         &mut run,
         tools,
         source,
-        None,
+        packages.mounts(),
         nonce,
         &service_limits,
-        Some(&script),
+        linux::Job::Verify(&script),
     );
     run
 }
 
-fn service(tools: &Tools, source: &Path, pin: &Verification, job: Value) -> Option<Response> {
+fn service(
+    tools: &Tools,
+    source: &Path,
+    packages: &Offline<'_>,
+    pin: &Verification,
+    job: Value,
+) -> Option<Response> {
     let mut random = [0; 16];
     File::open("/dev/urandom")
         .ok()?
         .read_exact(&mut random)
         .ok()?;
     let questions = job["inputs"].as_array().map_or(0, Vec::len);
-    let mut child = command(tools, source, pin, questions, u128::from_be_bytes(random))
+    let nonce = u128::from_be_bytes(random);
+    let mut child = command(tools, source, packages, pin, questions, nonce)
         .env("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")?)
         .spawn()
         .ok()?;

@@ -24,6 +24,7 @@ lab --exact broker::tests::separate_worker_namespace
 lab --exact remote::lab::real_curl_against_a_fake_provider
 lab --exact supervisor::tests::isolated_cold_warm_build
 lab --exact prepare::tests::rust_library
+lab --exact prepare::tests::packages::archives_are_unpacked_in_the_sandbox
 lab --exact prepare::tests::http::python_api
 lab trial::lab::
 lab verifier::tests::

@@ -10,6 +10,7 @@ from pathlib import Path
 OUT = "/tmp/out/"
 NATIVE = "x86_64-unknown-linux-gnu/"
 LOADER = "/lib64/ld-linux-x86-64.so.2"
+LARGEST = 64 << 20
 
 
 def finish(marker):
@@ -76,7 +77,7 @@ def compile_probe(recipe, probe):
         source = probe["rust_source"]
     library, search = build_library(recipe)
     args = ["/tools/bin/rustc", "--edition=2021", "--crate-name", "probe",
-            "--extern", f"subject={library}", *search]
+            "--extern", f"subject={library}", *search, "-C", "strip=symbols"]
     for option in recipe["argv"]:
         if option.startswith("target.x86_64-unknown-linux-gnu.linker="):
             args += ["-C", "linker=" + json.loads(option.split("=", 1)[1])]
@@ -157,7 +158,7 @@ def main():
         finish(b"built")
     fd = os.open(binary, os.O_PATH | os.O_NOFOLLOW)
     file = os.fstat(fd)
-    if not stat.S_ISREG(file.st_mode) or not 0 < file.st_size <= 16 << 20:
+    if not stat.S_ISREG(file.st_mode) or not 0 < file.st_size <= LARGEST:
         sys.exit(1)
     with open(f"/proc/self/fd/{fd}", "rb") as stream:
         data = stream.read(file.st_size + 1)

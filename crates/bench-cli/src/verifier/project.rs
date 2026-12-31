@@ -167,6 +167,9 @@ impl<'a> Project<'a> {
         job["strict"] = json!(self.strict || !job["qualify"].is_null());
         job["stage_seconds"] = json!(self.pin.limits.timeout_seconds);
         job["question_seconds"] = json!(self.pin.question_timeout_seconds);
+        // The work of this process is no load from others.
+        let group = std::fs::read_to_string("/proc/self/cgroup");
+        job["controller"] = json!(group.unwrap_or_default());
         job
     }
 

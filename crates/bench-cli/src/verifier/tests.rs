@@ -52,6 +52,7 @@ fn questions_are_bounded_and_only_inputs_leave_the_controller() {
 #[test]
 fn a_program_gets_no_keys_and_only_four_kinds_of_sockets() {
     for limit in [
+        "LimitCORE=0",
         "KeyringMode=private",
         "SystemCallFilter=~@keyring syslog perf_event_open \
          io_uring_setup io_uring_enter io_uring_register",

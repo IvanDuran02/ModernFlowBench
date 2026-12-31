@@ -64,15 +64,32 @@ def events(group):
             counter(group, "memory.events", "oom"))
 
 
-def processors(group):
-    """Seconds since the start of the computer that others used, and that all
-    processors had. What this service waits for is no evidence, because two of
-    its own threads on one processor look the same."""
+def processors(group, helpers):
+    """Seconds since the start of the computer: what other programs used, what
+    everything but this service used, and what all processors had. What this
+    service waits for is no evidence, because two of its own threads on one
+    processor look the same."""
     # user, nice, system, idle, iowait, irq, softirq and steal
     ticks = [int(n) for n in Path("/proc/stat").read_text().split(maxsplit=9)[1:9]]
-    second = os.sysconf("SC_CLK_TCK")
-    used = sum(ticks) - ticks[3] - ticks[4]
-    return used / second - counter(group, "cpu.stat", "usage_usec") / 1e6, sum(ticks) / second
+    ticks = [n / os.sysconf("SC_CLK_TCK") for n in ticks]
+    own, *helping = (counter(folder, "cpu.stat", "usage_usec") / 1e6 for folder in [group, *helpers])
+    # Nothing in the sandbox can start or ask a program in these groups. But it
+    # makes work for the helpers, a crash keeps the system's services busy, and
+    # packets the kernel, which charges them to nobody.
+    groups = [path.parent for path in Path("/sys/fs/cgroup").glob("*/cpu.stat")]
+    programs = sum(counter(other, "cpu.stat", "usage_usec") for other in groups
+                   if other.name not in ("init.scope", "system.slice")) / 1e6
+    return programs - own - sum(helping) + ticks[7], sum(ticks) - ticks[3] - ticks[4] - own, sum(ticks)
+
+
+def crowded(used, every):
+    """Below a tenth, others hardly slow a program down. And on a small computer,
+    half a processor can be the usual work of the system."""
+    return used > max(every / 10, every / os.cpu_count() / 2)
+
+
+def outside(used, every):
+    return Outside({"processors": min(100, round(100 * used / every))})
 
 
 def prefer_sandbox():
@@ -276,30 +293,34 @@ def collect(job, run):
     return {"answers": answers}
 
 
-def observe(group, args, job, seconds, per_question, strict=False):
+def observe(group, args, job, seconds, per_question, strict=False, helpers=()):
     """In a grade, a program that a limit stops gives no answer. When examples
     show what the checks can do, it shows nothing, so a strict run is lost.
-    Every run is lost if others on the computer can be the reason."""
+    Every run is lost if others on the computer can be the reason. These are
+    not the groups in `helpers`, which work for this service."""
+    def since(start):
+        return [now - then for now, then in zip(processors(group, helpers), start)]
+
     # The manifest helper shares the regression build's deadline.
     build_end = time.monotonic() + seconds
-    build_start = processors(group)
+    build_start = processors(group, helpers)
 
     def run(command, data, bound, binary=None, manifest=None):
         # Everything before the first question shares the build's deadline.
         until = time.monotonic() + per_question if command == ["/probe"] else build_end
-        start = processors(group) if command == ["/probe"] else build_start
+        start = processors(group, helpers) if command == ["/probe"] else build_start
+        doubt = None
         try:
             if time.monotonic() >= until:
                 raise Late()
             result = launch_target(group, args, until, command, data, bound, binary, manifest)
         except Stopped as limit:
             if isinstance(limit, Late):
-                others, every = (now - then for now, then in zip(processors(group), start))
-                # Below a tenth, others hardly slow a program down. And on a
-                # small computer, half a processor can be the kernel's own work
-                # for the program.
-                if others > max(every / 10, every / os.cpu_count() / 2):
-                    raise Outside({"processors": min(100, round(100 * others / every))}) from None
+                programs, others, every = since(start)
+                if crowded(programs, every):
+                    raise outside(programs, every) from None
+                if crowded(others, every):
+                    doubt = outside(others, every)
             if strict:
                 raise
             result = None
@@ -311,14 +332,29 @@ def observe(group, args, job, seconds, per_question, strict=False):
             if time.monotonic() > cleanup:
                 raise RuntimeError("sandbox teardown exceeded the service allowance")
             if remaining == 1:
-                return result
+                break
             time.sleep(0.01)
+        if doubt:
+            # The program can have caused this load itself. Then it ends with it,
+            # apart from a short rest. Only load that goes on is from outside.
+            time.sleep(0.5)
+            start = processors(group, helpers)
+            time.sleep(0.5)
+            _, others, every = since(start)
+            if crowded(others, every):
+                raise doubt
+        return result
 
     return collect(job, run)
 
 
+def folder(line):
+    """Where the control group in a file like /proc/self/cgroup is."""
+    return Path("/sys/fs/cgroup" + line.strip().split("::")[1])
+
+
 def main():
-    group = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().strip().split("::")[1])
+    group = folder(Path("/proc/self/cgroup").read_text())
     limits = json.loads(sys.argv[1])
     if not enforced(group, limits):
         sys.exit(1)
@@ -327,8 +363,11 @@ def main():
     seconds = job.pop("stage_seconds")
     per_question = job.pop("question_seconds")
     strict = job.pop("strict")
+    # Whoever asked for this, and the user's service manager.
+    helpers = [folder(job.pop("controller")),
+               *(parent / "init.scope" for parent in group.parents if parent.name.startswith("user@"))]
     try:
-        answer = observe(group, sys.argv[2:], job, seconds, per_question, strict)
+        answer = observe(group, sys.argv[2:], job, seconds, per_question, strict, helpers)
     except Outside as reason:
         answer = {"outside": reason.args[0]}
     json.dump(answer, sys.stdout)

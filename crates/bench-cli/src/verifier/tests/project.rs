@@ -543,6 +543,7 @@ fn load_from_outside_is_no_fault_of_a_solution() {
     "#;
     let hang = "while n == 10 { std::thread::park() }";
     let optional = "while n == 1000 { std::thread::park() }";
+    let prints = "while n == 10 { println!(\"{}\", \"x\".repeat(9999)) }";
     // The kernel works for this program, partly outside its service. That must
     // not look like load from others.
     let kernel = r#"
@@ -558,6 +559,40 @@ fn load_from_outside_is_no_fault_of_a_solution() {
             loop { std::thread::park() }
         }
     "#;
+    // The kernel copies each packet to every one of these sockets and charges
+    // that to nobody, so it looks like others used the processors.
+    let packets = r#"
+        if n == 10 {
+            extern "C" {
+                fn socket(family: i32, kind: i32, protocol: i32) -> i32;
+                fn setsockopt(s: i32, level: i32, name: i32, value: &i32, size: u32) -> i32;
+                fn bind(s: i32, address: &[u16; 8], size: u32) -> i32;
+            }
+            for _ in 0..900 {
+                let port = [2, 7777u16.to_be(), 0, 0, 0, 0, 0, 0];
+                unsafe {
+                    let s = socket(2, 2, 0);
+                    assert_eq!(setsockopt(s, 1, 2, &1, 4), 0);
+                    assert_eq!(bind(s, &port, 16), 0);
+                }
+            }
+            for _ in 0..16 {
+                std::thread::spawn(|| {
+                    let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+                    s.set_broadcast(true).unwrap();
+                    loop { let _ = s.send_to(&[0; 64], "127.255.255.255:7777"); }
+                });
+            }
+            loop { std::thread::park() }
+        }
+    "#;
+    // How long the kernel worked on packets, in hundredths of a second.
+    let packet_time = || {
+        let text = std::fs::read_to_string("/proc/stat").unwrap();
+        let field = text.split_whitespace().nth(7).unwrap();
+        field.parse::<usize>().unwrap()
+    };
+    let cpus = std::thread::available_parallelism().unwrap().get();
     with_limits(&tree, probe, limits, 2, |driver| {
         let draft = f.propose(request(), driver).unwrap();
         let id = draft.digest().to_owned();
@@ -578,6 +613,8 @@ fn load_from_outside_is_no_fault_of_a_solution() {
             (hang, true, "grader"),
             (optional, false, "verified"),
             (kernel, false, "requirement"),
+            (packets, false, "requirement"),
+            (prints, false, "requirement"),
         ]
         .into_iter()
         .enumerate()
@@ -589,7 +626,13 @@ fn load_from_outside_is_no_fault_of_a_solution() {
             let trial = run.record(&plan, report(i), Some(&edited)).unwrap();
             edit.replace(if load { source } else { vec![] });
             times.set(0);
+            let before = packet_time();
             let grade = grader.grade(&trial).unwrap().unwrap();
+            if body == packets {
+                // Two questions of two seconds, and a tenth of all processors.
+                let spent = packet_time() - before;
+                assert!(spent > 400 * cpus / 10, "{spent}");
+            }
             let outcome = &grade.record()["outcome"];
             println!("{body}\nload {load}: {outcome}, {:?}", grade.outside());
             assert_eq!(times.get(), if load { 2 } else { 0 });

@@ -510,9 +510,9 @@ for inputs in (["big"] * 112 + ["small"], ["small"] + ["big"] * 112):
     assert rows == ["ok" if s == "small" else None for s in inputs], "equal shares of seven MiB"
 
 
-def quiet(_):
+def quiet(*_):
     """Nobody else uses a processor."""
-    return 0, time.perf_counter()
+    return 0, 0, time.perf_counter()
 
 
 def time_slices(stuck, build=3):
@@ -621,15 +621,62 @@ strict_limits()
 
 
 def the_processors():
-    """Everything counts that is neither idle nor from this service."""
-    files = {"/proc/stat": "cpu  100 20 30 5000 700 4 5 6 80 90\ncpu0 1 1 1 1 1 1 1 1 1 1\n",
-             "/group/cpu.stat": "usage_usec 400000\nuser_usec 1\n"}
-    with patch.object(Path, "read_text", lambda path: files[str(path)]), patch("os.sysconf", {"SC_CLK_TCK": 100}.get):
-        others, every = observer["processors"](Path("/group"))
-    assert round(others, 6) == 1.25 and every == 58.65, "user, nice, system, irq, softirq and steal of the others"
+    """Programs in other groups count for sure. Crashes give the system's
+    services work, and the kernel's own work belongs to no group."""
+    ticks = "cpu  100 20 30 5000 700 4 5 6 80 90\ncpu0 1 1 1 1 1 1 1 1 1 1\n"
+    groups = {"user.slice": 900_000, "machine.slice": 200_000, "system.slice": 300_000, "init.scope": 100_000}
+    inner = {"user.slice/unit": 400_000, "user.slice/bench": 50_000, "user.slice/init.scope": 20_000}
+    files = {f"/sys/fs/cgroup/{name}/cpu.stat": f"usage_usec {used}\nuser_usec 1\n"
+             for name, used in {**groups, **inner}.items()}
+    files["/proc/stat"] = ticks
+
+    def find(folder, pattern):
+        assert (str(folder), pattern) == ("/sys/fs/cgroup", "*/cpu.stat"), "the first groups contain all others"
+        return [Path(f"{folder}/{name}/cpu.stat") for name in groups]
+
+    with patch.object(Path, "read_text", lambda path: files[str(path)]), patch.object(Path, "glob", find), \
+            patch("os.sysconf", {"SC_CLK_TCK": 100}.get):
+        unit, *helpers = (Path("/sys/fs/cgroup") / name for name in inner)
+        seen = observer["processors"](unit, helpers)
+    programs, others, every = (round(seconds, 6) for seconds in seen)
+    assert programs == 0.69, "programs of users and machines without the helpers, and what the host of this computer took"
+    assert others == 1.25, "user, nice, system, irq, softirq and steal of the others"
+    assert every == 58.65, "the time of all processors"
 
 
 the_processors()
+
+
+def no_guess():
+    """Without one of its counters the observer ends with an error, and the
+    observation is lost."""
+    whole = {"pids.events": "max 0\n", "memory.events": "max 0\noom 0\noom_kill 0\n", "cpu.stat": "usage_usec 1\n",
+             "stat": "cpu  1 1 1 1 1 1 1 1 1 1\n"}
+
+    def read(files):
+        def text(path):
+            if path.name not in files:
+                raise FileNotFoundError(path)
+            return files[path.name]
+
+        with patch.object(Path, "read_text", text), patch.object(Path, "glob", return_value=[]):
+            return observer["events"](Path("/unit")), observer["processors"](Path("/unit"), [])
+
+    assert read(whole)[0] == (0, 0, 0), "all counters are there"
+    for name, text in whole.items():
+        lines = text.splitlines(True)
+        for cut in [None, *range(len(lines))] if name != "stat" else [None]:
+            files = {key: value for key, value in whole.items() if key != name}
+            if cut is not None:
+                files[name] = "other 0\n" + "".join(lines[:cut] + lines[cut + 1:])
+            try:
+                seen = read(files)
+            except (FileNotFoundError, KeyError):
+                continue
+            assert name == "memory.events" and cut == 0, f"a guess without {name}, line {cut}: {seen}"
+
+
+no_guess()
 
 
 def load_from_outside():
@@ -638,11 +685,12 @@ def load_from_outside():
     observe = observer["observe"]
     stages = ["build", "libraries", b"one", b"two", b"three"]
 
-    def run(stopped, share, crowded=None, limit="Late", strict=False, tests=False, build=1, count=10):
+    def run(stopped, share, crowded=None, limit="Late", strict=False, tests=False, build=1, count=10, rest=None):
         """`share` of all processors belongs to others, only in the stages in
-        `crowded` if there are any."""
+        `crowded` if there are any. These are other programs, or with `rest` the
+        kernel. Its shares are for each half second after a stopped program."""
         now = others = 0
-        seen = []
+        seen, rest, kernel = [], rest and iter(rest), rest is not None
 
         def launch(group, args, until, command, data, bound, program=None, manifest=None):
             nonlocal now, others
@@ -656,13 +704,24 @@ def load_from_outside():
                 return b"manifest"
             return libraries if seen[-1] == "libraries" else b"ok" if program else libraries + binary
 
-        with patch.dict(observe.__globals__, launch_target=launch, processors=lambda _: (others, now * count)), \
+        def sleep(seconds):
+            nonlocal now, others
+            assert kernel, "other programs count at once"
+            now += seconds
+            others += seconds * count * next(rest)
+
+        def processors(*_):
+            return 0 if kernel else others, others, now * count
+
+        with patch.dict(observe.__globals__, launch_target=launch, processors=processors), \
                 patch("time.monotonic", lambda: now), patch("os.cpu_count", lambda: count), \
-                patch.object(Path, "read_text", return_value="1"):
+                patch("time.sleep", sleep), patch.object(Path, "read_text", return_value="1"):
             try:
                 return observe(Path("unit"), [], dict(job, manifest=source) if tests else hidden(), 7, 2, strict)
             except observer["Outside"] as reason:
                 return reason.args[0]["processors"]
+            except observer["Stopped"]:
+                return "lost"
 
     missing = {"answers": ["ok", None, "ok"]}
     for stopped, counts in [("build", "broken"), ("libraries", "broken"), (b"two", missing)]:
@@ -675,6 +734,14 @@ def load_from_outside():
             for strict in [False, True]:
                 assert run(stopped, share, strict=strict) == told, f"{stopped!r} was stopped by load"
         assert run(stopped, 1, limit="Stopped") == counts, "load does not use the memory of a program"
+        # A program can give the kernel this work. Then it ends with the program,
+        # at the latest after half a second.
+        ends, goes_on = (0, 0) * 5, (0, 0.11) * 5
+        for rest in [ends, (1, 0) * 5, (1, 0.1) * 5]:
+            assert run(stopped, 1, rest=rest, count=16) == counts, f"{stopped!r} caused the load itself, {rest[:2]}"
+        assert run(stopped, 1, rest=ends, strict=True) == "lost", "an example edit shows nothing then"
+        assert run(stopped, 0.3, rest=goes_on, count=16) == 30, f"load goes on without {stopped!r}"
+        assert run(stopped, 0.09, rest=(1, 1) * 5, count=16) == counts, "load only after the end is no reason"
     assert run(None, 1) == {"answers": ["ok"] * 3}, "every answer in time counts"
     assert run(None, 0, build=7) == "broken" and run(None, 1, build=7) == 100, "no time left for the next stage"
     # 1 s of the build belongs to the time in which the libraries were late.
@@ -701,7 +768,7 @@ def a_name_is_never_lost():
         now = until
         raise observer["Late"]()
 
-    with patch.dict(observe.__globals__, launch_target=launch, processors=lambda _: (now, now)), \
+    with patch.dict(observe.__globals__, launch_target=launch, processors=lambda *_: (now, now, now)), \
             patch("time.monotonic", lambda: now), patch.object(Path, "read_text", return_value="1"):
         assert observe(Path("unit"), [], hidden(), 7, 2) == "broken", "the build failed by itself"
 
@@ -713,13 +780,15 @@ def the_job_decides():
     """The service reads the deadlines and the mode from the job."""
     for strict in [False, True]:
         seen = []
-        sent = dict(stage_seconds=7, question_seconds=2, strict=strict, inputs=[])
+        sent = dict(stage_seconds=7, question_seconds=2, strict=strict, inputs=[], controller="0::/user.slice/bench\n")
         with patch.dict(observer["main"].__globals__, enforced=lambda *_: True, observe=lambda *args: seen.append(args)), \
-                patch.object(Path, "read_text", return_value="0::/unit"), patch("signal.signal"), \
+                patch.object(Path, "read_text", return_value="0::/user.slice/user@7.service/unit\n"), patch("signal.signal"), \
                 patch("sys.argv", ["", "{}", "launcher"]), patch("sys.stdin", io.StringIO(json.dumps(sent))), \
                 patch("sys.stdout", io.StringIO()):
             observer["main"]()
-        assert seen == [(Path("/sys/fs/cgroup/unit"), ["launcher"], dict(inputs=[]), 7, 2, strict)], seen
+        users = Path("/sys/fs/cgroup/user.slice")
+        helpers = [users / "bench", users / "user@7.service/init.scope"]
+        assert seen == [(users / "user@7.service/unit", ["launcher"], dict(inputs=[]), 7, 2, strict, helpers)], seen
 
     def crowded(*_):
         raise observer["Outside"]("memory")

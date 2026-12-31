@@ -164,16 +164,21 @@ Time limits are wall time, so other programs can make a correct solution miss on
 | `Processors(n)` | A time limit stopped a build, a test run or a question, while others used `n` percent of all processors. That is more than a tenth of them and more than half of one. |
 | `Memory` | The kernel killed a program for lack of memory, but the service had not reached its own limit. |
 
-- **Others** are everything in `/proc/stat` except idle time, minus the service itself. In a virtual machine this includes time that its host took away. Only the time of the stopped build, test run or question counts.
-- **A solution that hangs** gets the same grade on a busy computer, because nobody can tell it from a slow one there. On a quiet computer it loses. It cannot fake the load: in our measurements the kernel's work for such a program looked like at most 0.43 processors.
+- **Other programs** are those in other control groups, and in a virtual machine the time that its host took away. A project cannot start or ask a program there, so this load counts at once. Only the time of the stopped build, test run or question matters.
+- **Work that a project can cause itself** counts only if it goes on without the project. The kernel charges packets to nobody, a crash keeps the crash handler in `system.slice` busy, and `bench` and the service managers work for every sandbox. If the load is only above the limit together with this work, the verifier stops the program, waits half a second and measures the next half second. Load that ended with the program is no excuse.
+- **A solution that hangs** gets the same grade on a busy computer, because nobody can tell it from a slow one there. On a quiet computer it loses, even if it floods the kernel with packets or crashes all the time.
+- **The rule never looks at an answer or at the arm.** It applies when a limit stops a program, for solutions and controls alike. An answer in time always counts, also on a busy computer.
 - **If the service also reached its own memory limit,** the missing answer counts.
 
 **Set each time limit to at least three times what the slowest correct solution needs on a quiet computer.** A tenth of the processors can already slow a solution down without making the grade invalid. On 24 processors that was up to 36% for mixed work and 2.7 times for a program that only moves memory while another one does the same. A busy disk matters only for a build whose tools are no longer in memory. There the first one took 3.9 instead of 0.5 seconds.
 
 **Memory that runs short without a kill has no rule of its own.** We filled a limited group of 900 MiB with the files of other programs. A program with 300 MiB and a small build then took at most 0.15 seconds longer. A time limit chosen as above makes up for that. We did not test a computer that moves memory to swap, so do not grade on one that does.
 
-**Two cases that nobody notices:**
+**If the kernel does not count kills or processor time** for the service, the observer stops, and the grade is `invalid/grader`. It never guesses.
 
+**Three cases that nobody notices:**
+
+- Work of the kernel or of a system service that slows a solution down and ends in the same moment, in both observations.
 - A project test that measures time itself can fail under load. Do not select such a test for a task.
 - If a container or the whole user session has its own processor limit, other programs in there can use it up and still stay below a tenth of the computer. Grade without such a limit.
 

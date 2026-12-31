@@ -214,6 +214,7 @@ fn only_a_grade_counts_a_limit_as_a_missing_answer() {
     sent["stage_seconds"] = json!(30);
     sent["question_seconds"] = json!(2);
     sent["strict"] = json!(false);
+    sent["controller"] = json!(std::fs::read_to_string("/proc/self/cgroup").unwrap());
     assert_eq!(grade.job(ask.clone()), sent);
     let qualify = json!({"recipe":record.recipe,"qualify":"rates"});
     assert_eq!(grade.job(qualify)["strict"], true, "no grade yet");
@@ -789,7 +790,8 @@ fn only_the_own_memory_limit_counts_against_a_program() {
         let nonce = std::process::id().into();
         let service = command(&tools, &source, &packages, &pin, 2, nonce);
         let job = json!({"recipe":record.recipe,"probe":"executable","inputs":[need, "1"],
-            "stage_seconds":30,"question_seconds":5,"strict":false});
+            "stage_seconds":30,"question_seconds":5,"strict":false,
+            "controller":std::fs::read_to_string("/proc/self/cgroup").unwrap()});
         let seen = match group.ask(&service, &job) {
             Response::Answers(rows) => Ok(rows),
             Response::Outside(outside) => Err(outside),

@@ -123,7 +123,7 @@ impl Pooled {
         Systemd::launch(spec, Some((pin, group)))
     }
 
-    pub(super) fn reserve(&self, turn: &Turn, limits: &Limits, seconds: u64) -> Result<()> {
+    pub(super) fn reserve(&self, turn: &Turn, limits: Resources, seconds: u64) -> Result<()> {
         let owner = self.controller()?;
         let attempt = Id::bind(("trial", &*turn.attempt));
         let group = owner.job(self.identity, &service(&turn.attempt))?;
@@ -134,7 +134,7 @@ impl Pooled {
             .ok_or(admission::Error::Expired)?;
         owner.reserve_job(&Claim {
             attempt,
-            limits: demand(limits)?,
+            limits,
             deadline_boot_ms: deadline,
             scratch: Some(self.dir.clone()),
         })?;
@@ -827,7 +827,7 @@ mod tests {
                 worker,
             }),
         };
-        pool.reserve(&turn, &limits, 60).unwrap();
+        pool.reserve(&turn, demand(&limits).unwrap(), 60).unwrap();
         let room = pool.open(&spec).unwrap();
         room.stop(None).unwrap();
         assert_eq!(shell.metadata().unwrap().blocks(), 0);

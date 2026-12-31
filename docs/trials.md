@@ -52,7 +52,7 @@ If nobody knows whether a reply is still on its way, the attempt ends as `unsett
 
 | | |
 | --- | --- |
-| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, the [tools of a prepared project](#tools-of-a-prepared-project) and, for an installed worker, `/tools/agent` are read-only. `/etc` has only the three small files for [`localhost`](prepare.md#review-a-rust-build) and at most two [links to approved compilers](prepare.md#which-tools-are-pinned). No other folder takes files. |
+| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, the [tools](#tools-of-a-prepared-project) and [packages](#registry-packages) of a prepared project and, for an installed worker, `/tools/agent` are read-only. `/etc` has only the three small files for [`localhost`](prepare.md#review-a-rust-build) and at most two [links to approved compilers](prepare.md#which-tools-are-pinned). No other folder takes files. |
 | Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, no [other kind of socket](prepare.md#review-a-rust-build) than Unix, IPv4, IPv6 and Netlink, no io_uring, and no variable except `HOME`, `LANG`, `PATH`, those for a [supplied Cargo](#tools-of-a-prepared-project) and what a shell adds. |
 | Rights | No capabilities, no new user namespaces, and no access to processes outside. |
 | Limits | Memory including all files, free space in each folder, processor time, processes and time. The same for all trials of a run and for every arm. The files of the largest arm are taken off the memory of all of them, so that no arm has less for its work because it starts with more. This stays so even if a worker deletes them. |
@@ -74,7 +74,7 @@ If Cargo is among them, `cargo test`, `cargo clippy` and `cargo fmt` work withou
 | `CARGO_NET_OFFLINE` | `true` | A dependency that is not in the lock fails at once with the name of the package. |
 | `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` | The compiler of the approved recipe | Cargo links with the approved file itself, not through `/etc/alternatives`. |
 
-A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. The coordinator supplies [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`. Projects with registry packages are refused for now, because no worker gets the archives yet.
+A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. The coordinator supplies [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`.
 
 A worker still sees everything in `/usr/bin`. If the system has its own `cargo-clippy` or `cargo-nextest` there, `cargo clippy` or `cargo nextest` starts it, although the preparation does not include it. Every arm finds the same program, but nobody checks it. An update of it leaves only a [sign](#earlier-formats-and-edits).
 
@@ -91,6 +91,34 @@ The coordinator checks the tools four times:
 
 The checks hash hundreds of megabytes once per run and read only metadata after that. They assume a trusted installation. An update of tools in `/usr` stops the run until their approved version is back.
 
+### Registry packages
+
+If the lockfile of a prepared project lists registry packages, every worker finds [the same files at the same places](prepare.md#unpacked-packages) as both builds and the verifier: the packages in `/packages` and Cargo's settings in `/.cargo/config.toml`, both read-only. `cargo build`, `cargo test` and `cargo clippy` then compile them as in grading, without a network. The coordinator unpacks the approved archives once when it creates or opens a run, and deletes the files when the run is closed. The digest of the sandbox covers the archives and the code that unpacks them, so every trial of a run has the same.
+
+Cargo reads the settings of the project first. An agent can therefore still use its own source, for example a folder in the project. What it can do with others was tried with Cargo 1.100:
+
+| Command or edit | Result |
+| --- | --- |
+| `cargo update`, or `cargo test` without `Cargo.lock` | Works and gives the approved versions. |
+| `cargo add` with a prepared package | Works and changes `Cargo.toml` and `Cargo.lock`. |
+| `cargo add`, `cargo install` or a dependency with any other package, version or Git source | Fails at once with status 101. The message names the package. Nothing waits for a network. |
+
+**A task that needs a new package cannot be solved this way.** Prepare the project with a lockfile that already has it.
+
+The packages have no approved digest for each file, as the tools do. Any change to them therefore stops the runner until the run is opened again, even if the bytes are the same. The coordinator looks at the same four times as for tools, and the error or `detail` names `/packages`.
+
+**Compiling packages needs much more space than the project itself.** All files in `/work` count against `project_bytes` and against the memory. This is one clean `cargo test --workspace --no-run` of this repository, with 58 registry packages, Cargo 1.100 and an AMD Ryzen 9 7900X:
+
+| | 2 jobs | 24 jobs | 2 jobs, without incremental files |
+| --- | ---: | ---: | ---: |
+| `target` | 2,072 MiB | 2,072 MiB | 933 MiB |
+| Most memory of the programs | 1,657 MiB | 1,837 MiB | 1,728 MiB |
+| Most memory with all files | 3,106 MiB | 2,876 MiB | 2,473 MiB |
+| Processes and threads | 35 | 185 | 35 |
+| Time | 34 s | 20 s | 37 s |
+
+Agents build more than once and with different settings, for example for `cargo clippy`, and each kind of build adds to `target`. For a project of this size, 4 GiB in `project_bytes` and 8 GiB in `memory_bytes` leave enough room. Cargo starts as many jobs as the computer has processors, whatever `cpu_percent` says, so `tasks` has to grow with them. 512 is enough for this computer with 24. If the folder is full, commands fail with `No space left on device`. [The record does not say so yet](https://github.com/IvanDuran02/ModernFlowBench/issues/188).
+
 ### Copies of tools
 
 A worker can read in `/proc/self/mountinfo` where each of its files comes from. A toolchain or program is often in a home folder, so its path would tell an agent the login name of the user. The coordinator therefore copies everything outside `/usr` to `/var/tmp/modernflowbench-1/` and mounts it from there. This holds for the tools of a prepared project and for an [installed program](#private-executable-protocol-v3), in every arm. If another user of the computer has this folder, the number is the next one up to 64.
@@ -101,7 +129,8 @@ A worker can read in `/proc/self/mountinfo` where each of its files comes from. 
 | Complete | Each list of files has one folder, named by its digest. The files are hashed while they are copied to a temporary folder and once more after they were moved into place. Runs that start at once share one copy. |
 | Checked | Creating or opening a run hashes the whole copy. A missing or damaged file is made again from the installation, for example after `systemd-tmpfiles` deleted it. That service removes files in `/var/tmp` after 30 days by default, but leaves a folder alone while a run has it open. |
 | Never replaced by other bytes | An update of the toolchain does not affect a run with a complete copy. If a file is lost as well, opening gives `Tools` with its place. Install the old version, or prepare the project again and start a new run. |
-| Bounded | All copies together take at most 2 GiB, enough for three Rust toolchains, and 2 GiB of the disk stay free. A damaged file does not count while its replacement is made, but the disk needs space for both. The copies unused for longest go first, but never one that an open run uses. The toolchain and the installed program of one run have to fit together. If that is not enough, nothing is created or deleted, and `Space` says how many bytes are missing. |
+| Only while a run is open | [Registry packages](#registry-packages) have their own folder there, `packages-<n>`, for each open run. It is deleted when the run is closed. If the coordinator is killed, the next run that needs this place deletes it. When the same run is opened again, its last worker is stopped first. |
+| Bounded | All copies and packages together take at most 2 GiB, enough for three Rust toolchains, and 2 GiB of the disk stay free. A damaged file does not count while its replacement is made, but the disk needs space for both. The copies unused for longest go first, but never one that an open run uses. The packages of an open run count as well. The toolchain and the installed program of one run have to fit together. If that is not enough, nothing is created or deleted, and `Space` says how many bytes are missing. |
 
 A new copy of a Rust toolchain took 1.1 seconds on [the measured host](prepare.md#what-the-lab-measured), and checking it again 0.3 seconds. It has 98 files with 646 MB.
 

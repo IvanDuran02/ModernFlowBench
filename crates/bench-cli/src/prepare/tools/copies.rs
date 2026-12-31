@@ -1,8 +1,13 @@
-//! Copies of tools that are installed outside `/usr`. A worker can read where
-//! each of its files comes from, and a toolchain is often in a home folder.
+//! Copies of tools that are installed outside `/usr`, and the registry packages
+//! of open runs. A worker can read where each of its files comes from, and a
+//! toolchain or suite is often in a home folder.
 use super::*;
-use crate::broker::storage::{self, DirectoryLock, is_at};
-use modernflowbench_core::inventory::digest;
+use crate::{
+    broker::storage::{self, DirectoryLock, is_at},
+    prepare::rust::offline::{Kept, Place},
+    suite,
+};
+use modernflowbench_core::{inventory::digest, suite::Tree};
 use rustix::fs::{StatVfs, StatVfsMountFlags, fstatvfs};
 use serde_json::json;
 use std::{
@@ -16,12 +21,14 @@ const MOUNTED: &str = "/tools/";
 const SYSTEM: &str = "/usr";
 /// Everything is made here first. Whoever has the lock of all copies owns it.
 const NEW: &str = "new";
+/// The files of one open run, with a number. Nobody uses them after its end.
+const OWN: &str = "packages-";
 /// Other users of this computer can have some of the names.
 const FOLDERS: usize = 64;
 const PRIVATE: Error = Error::Copies("the folder for copies of tools is not private");
 const BUSY: Error = Error::Copies("another program keeps the copies of tools locked");
 const NOEXEC: Error = Error::Copies("the disk with the copies of tools permits no programs");
-const FULL: Error = Error::Copies("open runs need all the space for copies of tools");
+const FULL: Error = Error::Copies("open runs need all the space for copies of tools and packages");
 const DAMAGED: Error = Error::Copies("the copies of tools change while they are made");
 
 pub(crate) struct Copies {
@@ -61,6 +68,69 @@ impl Default for Copies {
 pub(super) struct Used {
     folder: PathBuf,
     _lock: DirectoryLock,
+}
+
+/// Only one run at a time looks for copies, makes or removes them.
+struct Turn {
+    root: PathBuf,
+    disk: StatVfs,
+    _lock: DirectoryLock,
+}
+
+/// Files that belong to one open run alone.
+struct Own {
+    folder: PathBuf,
+    source: PathBuf,
+    home: PathBuf,
+    _lock: DirectoryLock,
+}
+
+impl Kept for Own {
+    fn source(&self) -> &Path {
+        &self.source
+    }
+    fn home(&self) -> &Path {
+        &self.home
+    }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        // The next turn tries again, and reports it if that fails.
+        let _ = discard(&self.folder);
+    }
+}
+
+impl Place<'static> for &Copies {
+    fn hold(self, files: &Tree) -> Result<Box<dyn Kept>> {
+        let turn = self.turn()?;
+        // Whole blocks, as every small file takes one.
+        let sizes = files.files().values().map(|file| file.bytes().len() as u64);
+        let bytes = sizes.map(|size| size.next_multiple_of(4096)).sum();
+        self.room(&turn, bytes, |_| false)?;
+        // The turn has removed all that nobody uses.
+        let free = (1..).map(|n| turn.root.join(format!("{OWN}{n}")));
+        let folder = free
+            .into_iter()
+            .find(|folder| fs::symlink_metadata(folder).is_err())
+            .expect("a free number");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&folder)
+            .map_err(storage)?;
+        let own = Own {
+            source: folder.join("source"),
+            home: folder.join("home"),
+            _lock: self.lock(&folder, DirectoryLock::new)?,
+            folder,
+        };
+        suite::write(&own.source, &Tree::default()).map_err(storage)?;
+        suite::write(&own.home, files).map_err(storage)?;
+        Ok(Box::new(own))
+    }
+    fn tidy(self) -> Result<()> {
+        self.turn().map(drop)
+    }
 }
 
 /// The name of a copy, its contents and one place that needs it.
@@ -131,22 +201,41 @@ impl Copies {
         self.supply(&tools.pins, &Installation(files.collect()))
     }
 
-    fn copied(
-        &self,
-        files: &Files<'_>,
-        sources: &BTreeMap<String, PathBuf>,
-    ) -> Result<(Used, BTreeMap<String, Identity>)> {
+    /// Leads to the disk with the copies.
+    pub(crate) fn folder(&self) -> Result<File> {
+        File::open(self.root()?).map_err(storage)
+    }
+
+    /// Wait for the turn, and remove what a crash has left.
+    fn turn(&self) -> Result<Turn> {
         let root = self.root()?;
-        // Only one run at a time looks for copies, makes or removes them.
-        let turn = self.lock(&root, DirectoryLock::new)?;
-        let disk = (self.disk)(turn.folder()).map_err(|_| Error::Storage)?;
+        let lock = self.lock(&root, DirectoryLock::new)?;
+        let disk = (self.disk)(lock.folder()).map_err(|_| Error::Storage)?;
         // A sandbox keeps this rule of the disk, and no tool would start.
         if disk.f_flag.contains(StatVfsMountFlags::NOEXEC) {
             return Err(NOEXEC);
         }
         discard(&root.join(NEW))?;
+        for entry in fs::read_dir(&root).map_err(storage)? {
+            let entry = entry.map_err(storage)?;
+            let own = entry.file_name().to_string_lossy().starts_with(OWN);
+            // An open run has a lock on its own.
+            if own && let Ok(_lock) = File::open(entry.path()).and_then(DirectoryLock::new) {
+                discard(&entry.path())?;
+            }
+        }
+        let _lock = lock;
+        Ok(Turn { root, disk, _lock })
+    }
+
+    fn copied(
+        &self,
+        files: &Files<'_>,
+        sources: &BTreeMap<String, PathBuf>,
+    ) -> Result<(Used, BTreeMap<String, Identity>)> {
+        let turn = self.turn()?;
         let names: Vec<_> = files.keys().collect();
-        let folder = root.join(digest(&json!(names)));
+        let folder = turn.root.join(digest(&json!(names)));
         for repaired in [false, true] {
             let lock = match fs::symlink_metadata(&folder) {
                 Ok(_) => Some(self.lock(&folder, DirectoryLock::shared)?),
@@ -174,7 +263,7 @@ impl Copies {
                 }
                 _ if repaired => break,
                 // Nobody may remove what is left of it meanwhile.
-                _lock => self.make(&disk, &root, &folder, &missing, sources)?,
+                _lock => self.make(&turn, &folder, &missing, sources)?,
             }
         }
         Err(DAMAGED)
@@ -223,8 +312,7 @@ impl Copies {
     /// Fill in what is missing. Each file and each new folder appears complete.
     fn make(
         &self,
-        disk: &StatVfs,
-        root: &Path,
+        turn: &Turn,
         folder: &Path,
         missing: &Files<'_>,
         sources: &BTreeMap<String, PathBuf>,
@@ -238,11 +326,11 @@ impl Copies {
             check(source(place)?, pin).ok_or_else(|| Error::Tool((*place).clone()))?;
         }
         let bytes = missing.values().map(|(pin, _)| pin.bytes).sum();
-        self.room(disk, root, bytes, |path| {
+        self.room(turn, bytes, |path| {
             let name = path.file_name().and_then(|name| name.to_str());
             path.parent() == Some(folder) && name.is_some_and(|name| missing.contains_key(name))
         })?;
-        let new = root.join(NEW);
+        let new = turn.root.join(NEW);
         let made = (|| {
             DirBuilder::new()
                 .mode(0o700)
@@ -265,27 +353,15 @@ impl Copies {
 
     /// Remove the copies unused for longest until this many bytes fit. The
     /// files they replace stay until then, but do not count toward the limit.
-    fn room(
-        &self,
-        disk: &StatVfs,
-        root: &Path,
-        bytes: u64,
-        replaced: impl Fn(&Path) -> bool,
-    ) -> Result<()> {
+    fn room(&self, turn: &Turn, bytes: u64, replaced: impl Fn(&Path) -> bool) -> Result<()> {
         let mut total = bytes;
         let mut idle = Vec::new();
-        for entry in fs::read_dir(root).map_err(storage)? {
+        for entry in fs::read_dir(&turn.root).map_err(storage)? {
             let entry = entry.map_err(storage)?;
-            let Ok(files) = fs::read_dir(entry.path()) else {
+            if !entry.file_type().map_err(storage)?.is_dir() {
                 continue;
-            };
-            let mut size = 0;
-            for file in files {
-                let file = file.map_err(storage)?;
-                if !replaced(&file.path()) {
-                    size += file.metadata().map_err(storage)?.len();
-                }
             }
+            let size = size(&entry.path(), &replaced)?;
             total += size;
             // An open run has a lock on its own.
             if let Ok(lock) = File::open(entry.path()).and_then(DirectoryLock::new) {
@@ -293,7 +369,7 @@ impl Copies {
                 idle.push((last.map_err(storage)?, size, entry.path(), lock));
             }
         }
-        let free = disk.f_bavail.saturating_mul(disk.f_frsize);
+        let free = turn.disk.f_bavail.saturating_mul(turn.disk.f_frsize);
         let over = total.saturating_sub(self.limit);
         let short = (bytes + self.reserve).saturating_sub(free);
         let unused: u64 = idle.iter().map(|(_, size, ..)| size).sum();
@@ -314,6 +390,26 @@ impl Copies {
         }
         Ok(())
     }
+}
+
+/// Everything below a folder. Its owner may delete it meanwhile.
+fn size(folder: &Path, skipped: &impl Fn(&Path) -> bool) -> Result<u64> {
+    let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    let files = match fs::read_dir(folder) {
+        Err(error) if gone(&error) => return Ok(0),
+        files => files.map_err(storage)?,
+    };
+    let mut total = 0;
+    for file in files {
+        let path = file.map_err(storage)?.path();
+        total += match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => size(&path, skipped)?,
+            Ok(meta) if !skipped(&path) => meta.len(),
+            Err(error) if !gone(&error) => return Err(storage(error)),
+            _ => 0,
+        };
+    }
+    Ok(total)
 }
 
 fn storage(_: io::Error) -> Error {

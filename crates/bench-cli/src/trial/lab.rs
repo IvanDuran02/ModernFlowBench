@@ -1,7 +1,7 @@
 //! Hostile workers in the real sandbox. None of them uses the network or any
 //! account. Ordinary tests here never start a sandbox.
 mod neutral;
-mod prepared;
+pub(super) mod prepared;
 use super::{
     tests::{Account, Fake, check_end_with_detail, demand, hasty, never, setup},
     *,
@@ -1346,7 +1346,7 @@ sys.stdin.readline()
             .host
             .pool()
             .unwrap()
-            .reserve(&turn, &limits, 60)
+            .reserve(&turn, pooled::demand(&limits).unwrap(), 60)
             .unwrap();
         // Both claims must fit before either controller writes its files.
         together();

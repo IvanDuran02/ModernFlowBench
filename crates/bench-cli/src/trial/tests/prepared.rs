@@ -3,14 +3,18 @@ use super::{
     subscriptions::{limited, next, quota, signed_in},
     *,
 };
-use modernflowbench_core::suite::{Request as Proposed, fixture::Prepared, prepared::Tool};
+use modernflowbench_core::suite::{
+    File, Request as Proposed,
+    fixture::{Prepared, cargo_lock},
+    prepared::Tool,
+};
 use std::collections::BTreeMap;
 
-const CARGO: &str = "/tools/bin/cargo";
-const RUSTDOC: &str = "/tools/bin/rustdoc";
+pub(super) const CARGO: &str = "/tools/bin/cargo";
+pub(super) const RUSTDOC: &str = "/tools/bin/rustdoc";
 const DRIVER: &str = "/tools/lib/driver.so";
 const CC: &str = "/usr/bin/gcc-14";
-const LD: &str = "/usr/bin/ld";
+pub(super) const LD: &str = "/usr/bin/ld";
 const TOOLS: [&str; 4] = [CARGO, RUSTDOC, DRIVER, CC];
 const LINKER: &str = r#"target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc-14""#;
 
@@ -29,8 +33,19 @@ pub(in crate::trial) fn lock_prepared(
     argv: Vec<String>,
     request: Proposed,
 ) -> Locked {
+    lock_packages(project, BTreeMap::new(), tools, argv, request)
+}
+
+/// The same for a project whose lockfile lists these archives.
+pub(in crate::trial) fn lock_packages(
+    project: Fixture,
+    archives: BTreeMap<String, File>,
+    tools: BTreeMap<String, Tool>,
+    argv: Vec<String>,
+    request: Proposed,
+) -> Locked {
     let origin = json!({"vcs":"git","source":"commit","history":"full"});
-    let mut project = Prepared::of(project, &origin, BTreeMap::new(), None);
+    let mut project = Prepared::of(project, &origin, archives, None);
     project.parts.record.tools = tools;
     project.parts.record.recipe.argv = argv;
     project.pin = project.verifier(2);
@@ -41,11 +56,23 @@ pub(in crate::trial) fn lock_prepared(
 
 /// The bytes of each tool are its own place.
 fn plan(places: &[&str], argv: &[&str]) -> Locked {
+    plan_with(BTreeMap::new(), places, argv)
+}
+
+pub(super) fn plan_with(
+    archives: BTreeMap<String, File>,
+    places: &[&str],
+    argv: &[&str],
+) -> Locked {
     let tools = places.iter().map(|p| ((*p).into(), tool(p.as_bytes())));
     let argv = argv.iter().map(|arg| (*arg).into()).collect();
     let mut request = request();
     request.expected.model_id = Some("gpt-5".to_owned().try_into().unwrap());
-    lock_prepared(Fixture::load(), tools.collect(), argv, request)
+    let mut project = Fixture::load();
+    if !archives.is_empty() {
+        project.0["project"]["Cargo.lock"] = json!(cargo_lock(&archives));
+    }
+    lock_packages(project, archives, tools.collect(), argv, request)
 }
 
 fn project() -> Locked {
@@ -56,10 +83,10 @@ fn project() -> Locked {
 }
 
 /// One copy of these tools on this computer.
-struct Copy(Scratch, Vec<&'static str>);
+pub(super) struct Copy(Scratch, Vec<&'static str>);
 
 impl Copy {
-    fn new(places: &[&'static str]) -> Self {
+    pub(super) fn new(places: &[&'static str]) -> Self {
         let copy = Self(Scratch::new(), places.into());
         for place in places {
             executable(&copy.file(place), place.as_bytes());
@@ -69,7 +96,7 @@ impl Copy {
     fn file(&self, place: &str) -> PathBuf {
         self.0.0.join(place.replace('/', "_"))
     }
-    fn tools(&self) -> Installation {
+    pub(super) fn tools(&self) -> Installation {
         crate::prepare::tests::installation(self.1.iter().map(|p| (*p, self.file(p))))
     }
 }
@@ -113,11 +140,11 @@ pub(in crate::trial) fn start<'p>(
     create(host, &fake.dir(), plan, WORKER, tools, setup().limits)
 }
 
-fn open<'p>(fake: &Fake, plan: &'p Locked, tools: Installation) -> Result<Runner<'p>> {
+pub(super) fn open<'p>(fake: &Fake, plan: &'p Locked, tools: Installation) -> Result<Runner<'p>> {
     Runner::open_worker(Box::new(fake.clone()), &fake.dir(), plan, None, tools)
 }
 
-fn wrong(place: &str) -> Option<Error> {
+pub(super) fn wrong(place: &str) -> Option<Error> {
     Some(Error::Tools(prepare::Error::Tool(place.into())))
 }
 
@@ -312,7 +339,7 @@ fn a_mount_needs_a_place_that_names_nobody() {
 }
 
 /// Everything in the journal of this run.
-fn journal(fake: &Fake) -> Vec<u8> {
+pub(super) fn journal(fake: &Fake) -> Vec<u8> {
     fs::read(fake.dir().join("run.sqlite3")).unwrap()
 }
 
@@ -604,18 +631,6 @@ fn a_record_cannot_replace_the_installed_program() {
         with_program(&[CARGO, RUSTDOC, "/tools/agent"]).err(),
         wrong("/tools/agent")
     );
-}
-
-#[test]
-fn a_project_with_registry_packages_does_not_start_yet() {
-    let draft = Prepared::load().propose(request()).unwrap();
-    let digest = draft.digest().to_owned();
-    let plan = draft.lock(&digest).unwrap();
-    let fake = Fake::new(|_, _| {});
-    let refused = start(&fake, &plan, copy().tools()).err();
-    let reason = "cannot supply registry packages yet";
-    assert_eq!(refused, Some(Error::Sandbox(reason)));
-    assert!(!fake.dir().exists());
 }
 
 #[test]

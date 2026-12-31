@@ -8,10 +8,15 @@ use super::{
     journal::computer::Computer,
     wire,
 };
-use crate::{broker::boot_ms, prepare::Copies, suite::write};
+use crate::{
+    admission,
+    broker::boot_ms,
+    prepare::{self, Copies, Offline, Tools},
+    suite::write,
+};
 use modernflowbench_core::{
     inventory::digest,
-    suite::{Limits, Proof, Start, Tree},
+    suite::{Limits, Proof, Start, Tree, prepared::Preparation},
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -74,6 +79,13 @@ pub(super) trait Host {
     /// Where tools from outside `/usr` get a path that names nobody.
     fn copies(&self) -> Copies {
         Copies::default()
+    }
+    /// Unpack the registry packages of a project next to these copies.
+    fn unpack(&self, tools: &Tools, prepared: &Preparation) -> Result<Offline<'static>> {
+        let copies = self.copies();
+        let free = admission::free(&copies.folder().map_err(Error::Tools)?)?;
+        let (record, archives) = (&prepared.record, &prepared.packages);
+        Offline::open(&copies, tools, record, archives, prepare::room(free)).map_err(Error::Tools)
     }
     /// Prepare a sandbox. The worker does not run before it gets a line. An
     /// error can leave something behind for [`Host::clear`].
@@ -1000,10 +1012,10 @@ fn installed_launch_binds_the_program_read_only() {
     let expected = modernflowbench_core::suite::fixture::request().expected;
     let mut agent = super::Installed::labelled(Path::new(file), &expected, None).unwrap();
     let plan = modernflowbench_core::suite::fixture::locked();
-    let mut extra = Extra::new(&plan).unwrap();
-    let (copies, none) = (Copies::default(), Default::default());
+    let mut extra = Extra::new(&plan);
+    let none = Default::default();
     extra
-        .supply(&copies, &plan, Some(&mut agent), &none)
+        .supply(&Systemd, &plan, Some(&mut agent), &none)
         .unwrap();
     let limits = super::tests::setup().limits;
     let installed = (&extra, wire::INSTALLED);

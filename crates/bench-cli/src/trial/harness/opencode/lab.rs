@@ -3,15 +3,17 @@
 use super::{activity::kernel_tells, *};
 use crate::{
     broker::tests::Scratch,
+    prepare::rust,
     trial::{
         End, Installation, Limits, Runner, Systemd, Trial,
         harness::model_id,
+        lab::prepared::{archives, library, toolchain},
         tests::{Account, demand, setup},
     },
 };
 use modernflowbench_core::suite::{
     activity::{Activity, Reason, Status},
-    fixture::subscription_request,
+    fixture::{Fixture, request, subscription_request},
 };
 use std::{
     ffi::OsString,
@@ -120,14 +122,27 @@ fn record(
     cancel: &AtomicBool,
     reply: &mut dyn FnMut(usize) -> Value,
 ) -> (Trial, Vec<Value>, Activity) {
+    let own = (program, Installation::default());
+    run_on(own, plan, room, change, cancel, reply)
+}
+
+/// The same in a project with these tools, and with another room.
+fn run_on(
+    (program, tools): (Installed, Installation),
+    plan: &Locked,
+    room: fn(Limits) -> Limits,
+    change: &dyn Fn(&str) -> String,
+    cancel: &AtomicBool,
+    reply: &mut dyn FnMut(usize) -> Value,
+) -> (Trial, Vec<Value>, Activity) {
     let scratch = Scratch::new();
     let account = Account::new(20, 20);
     let limits = room(account.limits());
     let dir = scratch.0.join("run");
     let relay = change(std::str::from_utf8(&program.relay()).unwrap());
     let worker = (relay.as_bytes(), Some(program));
-    let (host, stamp, none) = (Box::new(Systemd), setup().stamp, Installation::default());
-    let mut runner = Runner::create_worker(host, &dir, plan, stamp, worker, none, limits).unwrap();
+    let (host, stamp) = (Box::new(Systemd), setup().stamp);
+    let mut runner = Runner::create_worker(host, &dir, plan, stamp, worker, tools, limits).unwrap();
     let turn = runner.turn().unwrap().unwrap();
     let mut seen = Vec::new();
     let mut provider = |input: &str| {
@@ -236,6 +251,56 @@ fn opencode_from_a_home_folder_runs_as_a_neutral_copy() {
     assert!(text.starts_with(BUILD), "{text}");
     assert!(text.contains("/modernflowbench-"), "{text}");
     assert!(!text.contains("ann-lee"), "{text}");
+}
+
+#[test]
+#[ignore = "requires OpenCode 2.6.7, installed Rust and the dedicated Linux lab for trials"]
+fn opencode_builds_and_tests_with_the_prepared_packages() {
+    let root = toolchain();
+    let (mut project, mut request) = (Fixture::load(), request());
+    tests::portable(&mut project);
+    request.expected.model_id = Some(model_id(MODEL).unwrap());
+    request.expected.effort = Some("high".to_owned().try_into().unwrap());
+    let plan = library(&root, archives(), project, request);
+    let script = [
+        shell("cargo build && cargo test && cargo clippy && echo all three"),
+        shell("cargo add gamma"),
+        calls(&[(
+            "edit",
+            json!({"path":"src/lib.rs","oldString":"    beta::double(n)\n",
+                   "newString":"    beta::double(n + 1) - 2\n"}),
+        )]),
+        shell("cargo test && echo still"),
+        says("ok"),
+    ];
+    let room = |limits| Limits {
+        memory_bytes: 1536 << 20,
+        project_bytes: 128 << 20,
+        scratch_bytes: 128 << 20,
+        tasks: 192,
+        ..room(limits)
+    };
+    let (_, tools) = rust::library(&root, "units").unwrap();
+    let (own, same) = ((agent(&plan), tools), str::to_owned);
+    let (trial, seen, _) = run_on(own, &plan, room, &same, &NEVER, &mut |n| script[n].clone());
+    let report = trial.report();
+    assert_eq!(report.end, End::Collected, "{report:?}");
+    let edit = trial.edit().unwrap().patch();
+    assert_eq!(edit.paths().collect::<Vec<_>>(), ["src/lib.rs"]);
+    // Cargo names what nobody prepared at once.
+    for (request, texts) in seen[1..].iter().zip([
+        &["Compiling beta v2.0.0", "test outside ... ok", "all three"][..],
+        &["the crate `gamma` could not be found", "Exit code: 101"],
+        &["src/lib.rs"],
+        &["test outside ... ok", "still"],
+    ]) {
+        let [text] = results(request)[..] else {
+            panic!("{request}")
+        };
+        for expected in texts {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+    }
 }
 
 #[test]

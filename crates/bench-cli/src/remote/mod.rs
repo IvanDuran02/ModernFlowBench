@@ -16,3 +16,9 @@ pub use connection::Connection;
 pub use curl::{Ask, MAX_BODY, MAX_REPLY, MAX_STREAM, NotReady, Reason, Sender, Sent};
 pub use go::{Case, End, OpenCodeGo, Window};
 pub use key::{Key, NoKey};
+
+/// What one unit of the allowance is for the provider at this address. That is
+/// how it counts, not what somebody has paid.
+pub(crate) fn quota_unit(destination: &str) -> Option<&'static str> {
+    (destination == curl::GO).then_some("usd_micros")
+}

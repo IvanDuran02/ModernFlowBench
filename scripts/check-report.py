@@ -96,6 +96,10 @@ def tokens(calls):
     return {key: total([c[key] for c in worked]) for key in TOKENS}
 
 
+def allowance(calls):
+    return total([c["quota_units"] for c in calls if c["outcome"] in WORKED])
+
+
 def answers(calls):
     outcomes = Counter(c["outcome"] for c in calls)
     names = Counter(c["model"]["value"] for c in calls if c["outcome"] in WORKED)
@@ -109,7 +113,8 @@ def used(rows):
     raw = [record for row in rows for record in row["raw"]]
     calls = [call for record in raw for call in record["calls"]]
     return dict(second_attempts=sum(record["retry_of"] is not None for record in raw),
-                waiting_ms=total([record["allowance_wait_ms"] for record in raw]), **tokens(calls), **answers(calls))
+                waiting_ms=total([record["allowance_wait_ms"] for record in raw]), quota_units=allowance(calls),
+                **tokens(calls), **answers(calls))
 
 
 def elapsed_time(evidence):
@@ -163,7 +168,7 @@ def schedule(plan, run, grades, sealed, key, agent=None):
                 assert grade["outcome"]["drift"] == min(found, default="unknown"), found
                 shown["provider"] = dict(elapsed=elapsed_time([evidence]), gap_ms=evidence["gap_ms"],
                                          waiting_ms=evidence["allowance_wait_ms"], limit=evidence["provider_limit"],
-                                         **answers(evidence["calls"]))
+                                         quota_units=allowance(evidence["calls"]), **answers(evidence["calls"]))
             row["attempts"].append(shown)
             row["raw"].append(evidence)
         row["elapsed"] = elapsed_time(row["raw"])
@@ -267,9 +272,11 @@ def expected(plan, run, grades, mode, agent):
             shown["provider"] = used(values)
     for row in rows:
         del row["raw"]
-    more = dict(agent=dict(harness_id=agent["harness"], harness_version=None, model=agent["model"],
-                           effort=agent["effort"], provider=agent["subscription"]["provider"],
-                           account=agent["subscription"]["account"])) if agent else {}
+    # The program of these examples is no approved build, and nobody knows how its provider counts.
+    more = dict(tasks=len({r["task"] for r in places}),
+                agent=dict(harness_id=agent["harness"], harness_version=None, harness_version_source=None,
+                           model=agent["model"], effort=agent["effort"], provider=agent["subscription"]["provider"],
+                           account=agent["subscription"]["account"], quota_unit=None)) if agent else {}
     return dict(more, format="private-report-2" if agent else "private-report-1", reducer=plan["reducer"], run_id="run_"+setup["setup"]["stamp"]["namespace"],
                 plan_digest=setup["plan_digest"], sealed=sealed, secondary=mode == "secondary", regrade=key,
                 basis="subscription" if agent else "synthetic", evaluation_exit_code=code, arms=arms, places=places, delta_ppm=None,
@@ -332,10 +339,15 @@ def check(folder, run, grades, plan, agent=None):
         attempts = max((place["attempts"] for place in report["places"]), key=len)
         for change in [lambda p: p.pop("tokens"), lambda p: p["attempts"][0].pop("provider"),
                        lambda p: p["attempts"].extend(attempts * 2), lambda p: p["tokens"].update(cost=1),
-                       lambda p: p["tokens"]["input_tokens"].update(value=1, reason="partial")]:
+                       lambda p: p["tokens"]["input_tokens"].update(value=1, reason="partial"),
+                       lambda p: p["attempts"][0]["provider"].pop("quota_units")]:
             wrong = deepcopy(report)
             change(wrong["places"][0])
             assert not reader.is_valid(wrong)
+        known = dict(harness_version="2.6.7", harness_version_source="approved_build", quota_unit="usd_micros")
+        reader.validate({**report, "agent": {**report["agent"], **known}})
+        for key in ["harness_version", "harness_version_source"]:
+            assert not reader.is_valid({**report, "agent": {**report["agent"], **known, key: None}}), key
 
 
 with tempfile.TemporaryDirectory() as tmp:

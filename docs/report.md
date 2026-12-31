@@ -59,18 +59,20 @@ A run of `bench run` goes through a subscription and can give a place a second a
 
 | Fields | Meaning |
 | --- | --- |
-| `agent` | What the plan asks for. `model` is the provider's own spelling, as in every request. `effort` is null if the plan sets none and the provider decides. `provider` and `account` are the names that you chose, and nobody has checked the account. An unknown `harness_version` is null |
+| `agent` | What the plan asks for. `model` is the provider's own spelling, as in every request. `effort` is null if the plan sets none and the provider decides. `provider` and `account` are the names that you chose, and nobody has checked the account. `harness_version` is known if the checksum in the plan belongs to an approved build. Then `harness_version_source` is `approved_build`, because the run itself reports no version. Otherwise both are null. `quota_unit` says what one of the `quota_units` below is. With OpenCode Go it is `usd_micros`, a millionth of a dollar as this provider counts its allowance, not what you paid. For any other provider it is null |
+| `tasks` | Number of tasks in this comparison. With only one, the report cannot show whether an arm is better, whatever the results are. Text and HTML say that first |
 | Place `elapsed`, `tokens` | Sums over both attempts. The time between them is not included. `cached_input_tokens` is part of `input_tokens` and `reasoning_tokens` part of `output_tokens` |
 | Place `status`, `reason` | From the last attempt. `infra` means that a limit of the provider ended it, or that the time ran out after some waiting for the provider, even a short one. The model may then just have been too slow. A minute without a connection, or replies that kept breaking off, give `uncertain` |
 | `attempts` | Up to two entries. The second exists only if a limit of the provider ended the first |
-| Attempt `provider.elapsed`, `waiting_ms` | Time of this attempt, and the part of it spent [waiting until the provider could take a request](trials.md#subscription-trials). A call whose [reply broke off](trials.md#a-reply-that-breaks-off) counts as waiting, with the pause after it. Waiting for an ordinary answer does not |
+| Attempt `provider.elapsed`, `waiting_ms` | Time of this attempt, and the part of it spent [waiting until the provider could take a request](trials.md#subscription-trials). A call whose [reply broke off](trials.md#a-reply-that-breaks-off) counts as waiting, with the pause after it. Waiting for an ordinary answer does not. That is the time in the model, which `activity.split` has as `model_ms` |
+| Attempt `provider.quota_units` | How much of the allowance the calls of this attempt used, as the provider says |
 | `provider.gap_ms` | From the end of the first attempt to the start of the second. Not applicable for the first, missing if the computer was restarted |
 | `provider.limit` | `rate` or `allowance` if the provider clearly refused a call because of that limit and this ended the attempt, otherwise null. With OpenCode Go, a status 429 counts as a [reply that broke off](trials.md#a-reply-that-breaks-off) unless it says that the allowance is used up |
 | `calls` | Number of calls that the provider accepted or refused, that were never sent, whose [reply broke off](trials.md#a-reply-that-breaks-off), or whose end is unknown |
 | `models`, `unnamed_calls` | The names that the provider gives in its answers, each with its number of calls. Accepted calls without a usable name are unnamed, and so are those whose reply broke off or whose end is unknown |
-| Arm `provider` | `second_attempts`, `waiting_ms`, tokens, calls and names over all attempts of this arm |
+| Arm `provider` | `second_attempts`, `waiting_ms`, `quota_units`, tokens, calls and names over all attempts of this arm |
 
-Each of these numbers has a `value` or a `reason`. As soon as one call lacks a number, the total is unknown, and `partial` if other calls have it. Refused and unsent calls use no tokens. The [reasons of a trial](trials.md#reported-usage) explain the rest.
+Each of these numbers has a `value` or a `reason`. As soon as one call lacks a number, the total is unknown, and `partial` if other calls have it. Refused and unsent calls use no tokens and none of the allowance. The [reasons of a trial](trials.md#reported-usage) explain the rest.
 
 Text and HTML say so if the arms got answers under different names. Compare the name in the answers with the one in the requests yourself. A provider can leave out a prefix or add a release, and its name does not prove which release worked. That is why such a run has no matched difference yet.
 

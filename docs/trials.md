@@ -434,6 +434,8 @@ A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. On
 
 Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user session, and Bubblewrap 0.8. The service manager of the user needs the `cpu`, `memory` and `pids` controllers, which it has unless someone changed `Delegate=` or the options of the kernel. `Runner::create` checks most of this before it makes a folder, and `Runner::run` checks it again before it records an attempt. They do not check the version of Bubblewrap, or whether user namespaces are allowed. If one of these is wrong, the sandbox does not start.
 
+Only one part of the [activity record of OpenCode](opencode.md#where-its-time-goes) needs more: how a command in the background ended is unknown before Linux 6.15.
+
 ## Limits
 
 - **Trust.** The kernel, systemd, Bubblewrap and the user account of the coordinator are trusted. A bug in the kernel could let a worker out. For projects that you do not trust, a [virtual machine](vm-lab.md) is the stronger boundary, and it is not connected yet.

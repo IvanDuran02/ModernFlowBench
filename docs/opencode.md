@@ -63,17 +63,18 @@ The [activity record](roadmap/activity.md) shows how long the agent spent on che
 | A tool is over | Its start and end by OpenCode's clock. Both must lie between the reply that asked for it and the event. If they do not, or if the clock of the computer was set in between, its time is unknown |
 | A command exits with 0, or with 1 to 125 | `passed`, or `failed` |
 | It is killed, exits with 126 or more, or OpenCode could not start it | `unfinished`. A check did not come to a result |
-| It moves to the background | It runs until its process ends. How it ended is in a later message of OpenCode to the model. If the process still runs by then, its time is unknown. The message says nothing special about an exit with 0, so the relay knows every other form of 2.6.7. A command that OpenCode stopped or lost is `unfinished` |
+| It runs in the background, or moves there | It runs until its process ends. The kernel says how, with the same meaning as above. OpenCode tells it only in a message to the model, which the command could imitate, so the relay does not read that. This needs [Linux 6.15](https://github.com/torvalds/linux/blob/v6.15/include/uapi/linux/pidfd.h) or newer (`PIDFD_INFO_EXIT`). On an older one the outcome of these commands stays unknown |
+| OpenCode may have stopped it, because it has `background` and a `timeout` and ran at least that long | `unfinished` if a signal ended it. Otherwise unknown, because a program can answer the signal with 0. This begins 0.1 seconds before the limit |
 | It still runs at the deadline or a cancellation | `running`. Until its end OpenCode says nothing about it, so the relay looks for its process among those that OpenCode started, first half a second after the reply. It counts as unfinished until the stop |
 | The model calls a tool that does not exist, or `shell` without a command | Nothing, because nothing ran |
 
-The relay writes the report anew after each change, because a deadline comes without a warning. A fault in it removes the report (`not_reported`). It never costs the answer. At the end of the program it has one second to finish. If that is not enough, the report is removed too, because an old one would look complete.
+The relay writes the report anew after each change, because a deadline comes without a warning. A fault in it removes the report (`not_reported`). It never costs the answer. At the end of the program it has one second to finish, and up to one more for the outcome of commands in the background that have just ended. If that is not enough, the report is removed too, because an old one would look complete.
 
 Some things stay unknown or can mislead:
 
 - The outcome of `cargo test | tail`. OpenCode knows only the status of the whole line.
 - Everything after a command without a known end, unless another tool ran at that moment. Whenever OpenCode and the relay contradict each other, nobody picks one of them. The same happens to a command that was asked for less than half a second before the deadline, and to several at once if only some of them still run and the relay cannot tell which.
-- A command in the background that itself prints an empty line and `Exit code: 1` at the very end, without a line feed. OpenCode reports a failure in the same way. If `Exit code:` is in the command line, the outcome is unknown. If a script prints it, it counts as the exit code.
+- A command in the background that is over before the relay has read that it moved there.
 - A process that a command leaves behind on its own. OpenCode ends the others together with their shell. Its time counts as idle, and nothing shows that it changes a file.
 - The start of OpenCode, about one second, counts as idle.
 - Calls in one reply run at the same time. A check next to an edit has no clear version, unless no file changed.

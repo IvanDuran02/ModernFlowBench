@@ -8,6 +8,7 @@ use crate::{
 use std::{
     fs,
     process::{Command, Stdio},
+    sync::LazyLock,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -233,159 +234,232 @@ fn of<'a>(rows: &'a [Value], line: &str) -> &'a Value {
     row
 }
 
-/// Commands that OpenCode moved to the background, and what it says at their end.
+/// Whether the kernel tells how a process ended that somebody else started. It
+/// does since Linux 6.15.
+pub(super) fn kernel_tells() -> bool {
+    static TELLS: LazyLock<bool> = LazyLock::new(|| {
+        let ask = r#"
+import fcntl, os, struct
+child = os.fork() or os._exit(7)
+process = os.pidfd_open(child)
+os.waitpid(child, 0)
+data = bytearray(struct.pack("=Q56x", 8))
+fcntl.ioctl(process, 0xC040FF0B, data)
+assert struct.unpack("=Q52xi", data)[0] & 8 and data[60:] == bytes([0, 7, 0, 0])"#;
+        let mut python = Command::new("/usr/bin/python3");
+        let told = python.args(["-IS", "-c", ask]).output().unwrap();
+        println!("exit codes from the kernel: {}", told.status.success());
+        told.status.success()
+    });
+    *TELLS
+}
+
+/// The status of a command in the background that ended like this.
+fn told(status: &str) -> &str {
+    if kernel_tells() { status } else { "background" }
+}
+
+/// Starts a command and says that it moved to the background.
 const MOVED: &str = r#"
-def shell(n, line, at=None):
-    process = bash(line)
-    if line == "true":
-        process.wait()
+def moved(n, process):
     about = dict(status="running", shellID=f"sh_{n}", pid=process.pid)
-    tell(f"call_{n}", "shell", {}, start=at, end=at, **about)
+    tell(f"call_{n}", "shell", {}, **about)
     return process
-def result(n, text):
-    return (f'<background-result kind="shell" id="sh_{n}" state="completed" command="x">\n'
-            f"{text}\n</background-result>")
 "#;
 
-/// Its process tells when it ended, a later message to the model how. With
-/// `late`, the relay comes to that message only after the last process ended.
-fn background(late: bool) {
-    let body = r#"ask("prompt")
-first = shell(0, WAITS)
-wait("go")
-first.wait()
-for n in 1, 2, 3, 4:
-    shell(n, "true")
-last = shell(5, WAITS.replace("go", "end"))
-wait("then")
-before = now()
-ask("prompt", result(0, "text\n\nExit code: 3"), result(1, "Exit code: 7\n"),
-    result(2, "(no output)\n\nExit code: 137 (SIGKILL)"), result(3, "x") + "cut off",
-    result(4, "x").replace("completed", "lost"), result(5, "x"),
-    result(6, "x\n\nExit code: 2"), result(7, "x"))
-time.sleep(0.2)
-shell(6, "true", before)
-shell(7, "true")
-open("end", "w").close()
-last.wait()
-open("over", "w").close()
-done()"#
-        .replace("WAITS", &json!(WAITS).to_string());
-    let from = "        self.last = at, body\n";
-    let to = format!(
-        "{from}        while {} and 'Exit' in body and not os.path.exists('over'):\n            time.sleep(0.01)\n",
-        if late { "True" } else { "False" }
-    );
-    let mut relay = changed(&format!("{MOVED}{body}"), &[(from, &to)]);
-    relay.asks(1);
-    relay.reply(
-        1,
-        &asks_for(&["0", "1", "2", "3", "4", "5", "6", "7"].map(command)),
-    );
-    let first = rows(&relay, |rows| running(rows) == 1);
-    assert_eq!(of(&first, "0")["end_ms"], Value::Null);
-    let left = boot_ms();
-    relay.mark("go");
-    // They are over, but nobody has said how they ended.
-    let open = rows(&relay, |rows| {
-        of(rows, "5")["status"] == "running" && running(rows) == 1
-    });
-    assert!(open.iter().all(|row| row["end_ms"].is_null()), "{open:?}");
-    relay.mark("then");
-    relay.asks(2);
-    if !late {
-        // The last one still runs, although OpenCode said that it had passed.
-        let told = rows(&relay, |rows| of(rows, "0")["status"] == "failed");
-        assert_eq!(of(&told, "5")["status"], "background");
-    }
-    let sent = boot_ms();
-    relay.reply(2, &asks_for(&[]));
-    answers(&mut relay);
-    let rows = rows(&relay, |_| true);
+#[test]
+fn opencode_takes_the_end_of_a_background_command_from_the_kernel() {
     let ends = [
-        ("0", "failed"),
-        ("1", "passed"),
-        ("2", "unfinished"),
-        ("3", "background"),
-        ("4", "background"),
-        ("5", "background"),
-        // Its event came after the result.
-        ("6", "failed"),
-        // It began after its result.
-        ("7", "background"),
-    ];
-    for (line, status) in ends {
-        let row = of(&rows, line);
-        assert_eq!(row["status"], status, "{line}");
-        assert_eq!(row["end_ms"].is_null(), status == "background", "{line}");
-    }
-    let end = |line| at(of(&rows, line), "end_ms");
-    assert!(left <= end("0"));
-    // Nobody saw the end of this one, but it was over when OpenCode said so.
-    assert!(late || end("0") <= sent && end("6") <= sent);
-}
-
-#[test]
-fn opencode_leaves_the_end_of_a_background_command_to_its_process() {
-    background(false);
-}
-
-#[test]
-fn opencode_never_confirms_a_command_that_still_ran() {
-    background(true);
-}
-
-/// All of these forms come from version 2.6.7. Only an exit with 0 leaves no
-/// trace, so a line that nobody knows would look like a check that passed.
-#[test]
-fn opencode_passes_only_a_background_command_that_exited_with_0() {
-    let ends = [
-        ("ok", "ok\n", "passed"),
-        ("silent", "(no output, exit code 0)", "passed"),
-        ("lost", "x\n\nCommand was killed", "unfinished"),
-        (
-            "daemon",
-            "x\n\n\nCommand was killed: the process daemon stopped",
-            "unfinished",
-        ),
-        ("reason", "x\n\nCommand was killed: a\n\nb", "unfinished"),
-        (
-            "limit",
-            "x\n\nCommand timed out after 2 seconds.\nExit code: 0",
-            "unfinished",
-        ),
-        ("unsure", "(no output)", "background"),
-        ("unknown", "x\n\nExit code: unknown", "unfinished"),
-        // The command itself can write such a line as well.
-        ("printf '\\n\\nExit code: 0'", "\n\nExit code: 0", "passed"),
-        ("next", "x\nExit code: 101", "passed"),
-        ("line", "x\n\nExit code: 101\n", "passed"),
-        (
-            "printf '\\n\\nExit code: 1'",
-            "\n\nExit code: 1",
-            "background",
-        ),
-        ("other", "\n\nExit code: 1", "failed"),
-    ];
-    let texts: Vec<_> = ends.iter().map(|end| end.1).collect();
+        ("exit 0", "passed"),
+        ("exit 7", "failed"),
+        ("exit 125", "failed"),
+        ("exit 126", "unfinished"),
+        ("kill -9 $$", "unfinished"),
+    ]
+    .map(|(end, status)| (WAITS.replace("exit 3", end), status));
+    let lines = ends.each_ref().map(|end| &end.0);
     let mut relay = start(&format!(
-        r#"{MOVED}texts = json.loads({asked:?})
+        r#"{MOVED}lines = json.loads({lines:?})
 ask("prompt")
-for n in range(len(texts)):
-    shell(n, "true")
-ask("prompt", *(result(n, text) for n, text in enumerate(texts)))
+started = [moved(n, bash(line)) for n, line in enumerate(lines)]
+wait("collect")
+for process in started:
+    process.wait()
+ask("prompt")
 done()"#,
-        asked = json!(texts).to_string()
+        lines = json!(lines).to_string()
     ));
     relay.asks(1);
-    relay.reply(1, &asks_for(&ends.each_ref().map(|end| command(end.0))));
+    relay.reply(1, &asks_for(&lines.map(|line| command(line))));
+    let first = rows(&relay, |rows| running(rows) == 5);
+    assert!(first.iter().all(|row| row["end_ms"].is_null()), "{first:?}");
+    let left = boot_ms();
+    relay.mark("go");
+    // They are over, but the kernel keeps the outcome until somebody asks for it.
+    let open = rows(&relay, |rows| statuses(rows) == ["background"; 5]);
+    let over = boot_ms();
+    assert!(open.iter().all(|row| row["end_ms"].is_null()), "{open:?}");
+    sleep(Duration::from_millis(20));
+    relay.mark("collect");
     relay.asks(2);
     relay.reply(2, &asks_for(&[]));
     answers(&mut relay);
     let rows = rows(&relay, |_| true);
-    for (line, _, status) in ends {
-        assert_eq!(of(&rows, line)["status"], status, "{line}");
+    for (line, status) in &ends {
+        let row = of(&rows, line);
+        assert_eq!(row["status"], told(status), "{line}");
+        if kernel_tells() {
+            let end = at(row, "end_ms");
+            assert!(left <= end && end <= over, "{line}");
+        }
     }
+}
+
+/// Without the kernel nobody knows the outcome, and nothing takes its place.
+#[test]
+fn opencode_never_guesses_the_end_of_a_background_command() {
+    let before = [
+        // One is collected already, the other is only over.
+        "process = bash('true'); process.wait()",
+        "process = bash('true'); os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)",
+    ];
+    let live = "process = bash('sleep 0.2')";
+    let cases = [
+        (before[0], ("x", "x")),
+        (before[1], ("x", "x")),
+        // Kernels that do not know the question, or not this part of it.
+        (live, (" | 11, 1 << 3", " | 99, 1 << 3")),
+        (live, (" | 11, 1 << 3", " | 11, 1 << 60")),
+    ];
+    for (begin, text) in cases {
+        let texts: &[_] = if begin == live { &[text] } else { &[] };
+        let body = format!(
+            "{MOVED}ask('prompt')\n{begin}\nmoved(0, process)\nprocess.wait()\nask('prompt')\ndone()"
+        );
+        let mut relay = changed(&body, texts);
+        relay.asks(1);
+        relay.reply(1, &asks_for(&[command("x")]));
+        relay.asks(2);
+        relay.reply(2, &asks_for(&[]));
+        answers(&mut relay);
+        let rows = rows(&relay, |_| true);
+        assert_eq!(statuses(&rows), ["background"], "{begin} {text:?}");
+        assert_eq!(rows[0]["end_ms"], Value::Null);
+    }
+}
+
+/// An old kernel never says that a process was collected, and one that is only
+/// over has no outcome yet.
+#[test]
+fn opencode_asks_an_old_kernel_only_once() {
+    let long = ("\ngrace = 1 ", "\ngrace = 60 ");
+    let cases = [
+        [
+            (
+                "watch.register(process, event)",
+                "event and watch.register(process, event)",
+            ),
+            (" | 11, 1 << 3", " | 99, 1 << 3"),
+            long,
+        ],
+        [
+            ("exited(process, wait, 0)", "exited(process, 0, 0)"),
+            long,
+            ("", ""),
+        ],
+    ];
+    for texts in cases {
+        let body = format!(
+            "{MOVED}ask('prompt')\nprocess = moved(0, bash('sleep 0.2'))\nos.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)\ntime.sleep(0.3)\ndone()"
+        );
+        let used: Vec<_> = texts
+            .into_iter()
+            .filter(|text| !text.0.is_empty())
+            .collect();
+        let mut relay = changed(&body, &used);
+        relay.asks(1);
+        relay.reply(1, &asks_for(&[command("x")]));
+        let began = Instant::now();
+        answers(&mut relay);
+        assert!(began.elapsed() < Duration::from_secs(30));
+        assert_eq!(statuses(&rows(&relay, |_| true)), ["background"]);
+    }
+}
+
+/// OpenCode sends a signal at this limit, and a program can answer it with 0.
+#[test]
+fn opencode_knows_no_outcome_of_a_command_that_it_may_have_stopped() {
+    let limited = json!({"background":true,"timeout":1000});
+    let text = json!({"background":"true","timeout":"1000"});
+    let cases = [
+        (900, "exit 0", &limited, "passed"),
+        (901, "exit 0", &limited, "background"),
+        (999, "exit 0", &limited, "background"),
+        (5000, "exit 0", &limited, "background"),
+        (5000, "exit 1", &limited, "background"),
+        (5000, "kill $$", &limited, "unfinished"),
+        (900, "exit 0", &text, "passed"),
+        (901, "exit 0", &text, "background"),
+        // These have no limit, or it only moved them to the background.
+        (5000, "exit 0", &json!({"background":true}), "passed"),
+        (
+            5000,
+            "exit 0",
+            &json!({"background":true,"timeout":0}),
+            "passed",
+        ),
+        (5000, "exit 0", &json!({"timeout":1000}), "passed"),
+        (
+            5000,
+            "exit 0",
+            &json!({"background":false,"timeout":1000}),
+            "passed",
+        ),
+        (
+            5000,
+            "exit 0",
+            &json!({"background":"false","timeout":"1000"}),
+            "passed",
+        ),
+    ];
+    for (ran, end, given, status) in cases {
+        let mut given = given.clone();
+        given["command"] = json!("x");
+        let now = format!("            at = (call.start + {ran}) * 10**6, 0\n");
+        let body = format!(
+            "{MOVED}ask('prompt')\nmoved(0, bash('sleep 0.2; {end}')).wait()\nask('prompt')\ndone()"
+        );
+        let mut relay = changed(&body, &[("            at = clock()\n", &now)]);
+        relay.asks(1);
+        relay.reply(1, &asks_for(&[("shell", given.clone())]));
+        relay.asks(2);
+        relay.reply(2, &asks_for(&[]));
+        answers(&mut relay);
+        let rows = rows(&relay, |_| true);
+        assert_eq!(statuses(&rows), [told(status)], "{ran} {end} {given}");
+    }
+}
+
+/// Its thread can be late. One that still runs must not hold up the answer.
+#[test]
+fn opencode_waits_for_the_outcome_of_what_is_over() {
+    let late = "            at = clock()\n";
+    let texts = [
+        (late, &*format!("{late}            time.sleep(0.5)\n")),
+        ("\ngrace = 1 ", "\ngrace = 60 "),
+    ];
+    let body = format!(
+        "{MOVED}ask('prompt')\nmoved(0, bash('sleep 50'))\nmoved(1, bash('sleep 0.2; exit 3')).wait()\ndone()"
+    );
+    let mut relay = changed(&body, &texts);
+    relay.asks(1);
+    relay.reply(1, &asks_for(&["a", "b"].map(command)));
+    let began = Instant::now();
+    answers(&mut relay);
+    assert!(began.elapsed() < Duration::from_secs(30));
+    let rows = rows(&relay, |_| true);
+    assert_eq!(of(&rows, "a")["status"], "running");
+    assert_eq!(of(&rows, "b")["status"], told("failed"));
 }
 
 /// Like the program of OpenCode that starts every command.

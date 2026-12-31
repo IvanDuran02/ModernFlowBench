@@ -7,11 +7,13 @@ import sys
 # that it could not start.
 sys.excepthook = lambda *_: os._exit(127)
 
+import fcntl
 import io
 import json
 import queue
 import select
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -146,10 +148,34 @@ def outcome(code):
     return "passed" if code == 0 else "failed" if 0 < code < 126 else "unfinished"
 
 
-def exited(process, wait=None):
+def exited(process, wait=None, event=select.POLLIN):
     watch = select.poll()
-    watch.register(process, select.POLLIN)
+    watch.register(process, event)
     return bool(watch.poll(wait))
+
+
+def exit_code(process):
+    """How a process ended that somebody else started, or None if nobody can say.
+    Since Linux 6.15 an open pidfd tells it, as soon as the process is collected."""
+    get, known = 3 << 30 | 64 << 16 | 0xFF << 8 | 11, 1 << 3  # PIDFD_GET_INFO, PIDFD_INFO_EXIT
+    for wait in 0, None:
+        # Only POLLHUP is left, which comes after that. An old kernel has neither.
+        exited(process, wait, 0)
+        data = bytearray(struct.pack("=Q56x", known))
+        try:
+            fcntl.ioctl(process, get, data)
+        except OSError:
+            return None
+    mask, status = struct.unpack("=Q52xi", data)
+    return os.waitstatus_to_exitcode(status) if mask & known else None
+
+
+def limit(given):
+    """After how many milliseconds OpenCode stops this command. It takes both
+    values as text as well. Without `background` a command only moves there after
+    its timeout, and without a timeout it has no limit."""
+    moves = given.get("background") in (None, False, "false")
+    return 0 if moves else float(given.get("timeout") or 0)
 
 
 class Call:
@@ -160,9 +186,7 @@ class Call:
         self.asked, self.shift = asked
         self.start, self.end = self.asked // 10**6, None
         self.status = "background"
-        # Of one in the background: its id, when it moved there, when its process
-        # ended and whether anyone saw that, how it ended and when that was told.
-        self.shell = self.moved = self.over = self.seen = self.result = self.told = None
+        self.given = given
         line, folder = given.get("command"), given.get("workdir")
         self.line = line if name in ("shell", "bash") and isinstance(line, str) else None
         self.folder = "/"
@@ -189,19 +213,6 @@ class Call:
         self.start = min(max(start, self.asked), now) // 10**6
         self.end = min(max(end, self.asked), now) // 10**6
         return True
-
-    def compare(self):
-        """Its process tells when it ended, and OpenCode tells the model how. If
-        one of them contradicts the other, nobody knows either."""
-        slack = 5 * 10**6
-        if self.result is None:
-            self.status = "running" if self.over is None else "background"
-        elif (self.over is None or self.seen and self.over > self.told + slack
-                or self.told < self.moved - slack):
-            self.status = "background"
-        else:
-            self.end = max(self.start, min(self.over, self.told) // 10**6)
-            self.status = self.result
 
     def row(self):
         known = self.status not in ("running", "background")
@@ -236,7 +247,7 @@ class Activity:
     def __init__(self, path):
         self.path, self.todo = path, queue.SimpleQueue()
         self.calls, self.waiting = [], []  # All, and those without an event.
-        self.last, self.text = ((0, 0), ""), None
+        self.watched, self.text = [], None  # Its threads for the background.
         self.look, self.pause = None, 0
         self.known = set()  # The processes whose call is known.
         self.over, self.lock = threading.Event(), threading.Lock()
@@ -368,48 +379,50 @@ class Activity:
         elif call.line is None:
             call.status = "passed" if done else "failed"
         elif about.get("status") == "running":
-            call.shell, call.moved = about["shellID"], call.end * 10**6
             self.follow(call, about["pid"])
-            self.results(*self.last)
         else:
             cut = "exit" not in about or about.get("killed") or about.get("timeout")
             call.status = "unfinished" if cut else outcome(about["exit"])
 
     def follow(self, call, process):
-        """Watch a command in the background until it ends."""
+        """Watch a command in the background until it ends. OpenCode tells only the
+        model how it ended, in a text that the command can write as well."""
         self.known.add(str(process))
         try:
             watched = os.pidfd_open(process)
         except ProcessLookupError:
-            watched = None
-        if watched is None or exited(watched, 0):
-            self.gone(clock(), call, False)
             return
-        call.compare()
+        if exited(watched, 0):
+            return  # Nobody saw when.
+        call.status = "running"
 
         def wait():
             exited(watched)
-            self.note(self.gone, call, True)
-        threading.Thread(target=self.guard, args=(wait,), daemon=True).start()
+            at = clock()
+            self.note(self.gone, call, at[0], None)
+            self.note(self.gone, call, at[0], exit_code(watched))
+        thread = threading.Thread(target=self.guard, args=(wait,), daemon=True)
+        self.watched.append((watched, thread))
+        thread.start()
 
-    def gone(self, at, call, seen):
-        call.over, call.seen = at[0], seen
-        call.compare()
+    def gone(self, _, call, over, code):
+        call.end = max(call.start, over // 10**6)
+        call.status = "background" if code is None else outcome(code)
+        # At its limit OpenCode stops it, and a program can answer that with 0.
+        # The start is not exact, so this begins a little before.
+        stops = limit(call.given)
+        if stops and call.end - call.start > stops - 100 and call.status != "unfinished":
+            call.status = "background"
 
-    def results(self, at, body):
-        """OpenCode tells the model how a command in the background ended."""
-        self.last = at, body
-        unknown = [call for call in self.calls if call.shell and not call.result]
-        messages = json.loads(body)["messages"] if unknown and body else []
-        texts = [message["content"] for message in messages if message["role"] == "user"]
-        close = "\n</background-result>"
-        for call in unknown:
-            start = f'<background-result kind="shell" id="{call.shell}" state="completed" '
-            for text in texts:
-                if text.startswith(start) and text.endswith(close):
-                    call.result = result(call.line, text.removesuffix(close))
-                    call.told = at[0]
-                    call.compare()
+    def settle(self):
+        """Write down what is over already."""
+        end = time.monotonic() + grace
+        for watched, thread in self.watched:
+            if exited(watched, 0):
+                thread.join(max(0, end - time.monotonic()))
+        self.note(None)
+        if not self.over.wait(grace):
+            self.drop()
 
 
 def note(what, *args):
@@ -419,9 +432,7 @@ def note(what, *args):
 
 def settle_activity():
     if activity:
-        activity.note(None)
-        if not activity.over.wait(grace):
-            activity.drop()
+        activity.settle()
 
 
 def events(reply, number):
@@ -508,7 +519,6 @@ class Handler(BaseHTTPRequestHandler):
             kept.clear()
             settled.clear()
             write(request)
-        note("results", body)
         try:
             # The program can close its connection and go on without a reply.
             # The coordinator sends nothing before it has read the request.

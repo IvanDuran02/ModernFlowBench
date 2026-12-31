@@ -1,6 +1,6 @@
 //! The real OpenCode in the real sandbox. A script gives the replies, so none
 //! of this uses the network, an account or a setting of the user.
-use super::*;
+use super::{activity::kernel_tells, *};
 use crate::{
     broker::tests::Scratch,
     trial::{
@@ -829,7 +829,8 @@ fn opencode_shows_where_its_time_goes() {
 fn opencode_shows_a_check_that_moved_to_the_background() {
     let late = json!({"command":CHECK,"timeout":200});
     let script = [
-        tests("time.sleep(1.5)"),
+        // These words mean nothing. OpenCode writes them about a killed command.
+        tests("time.sleep(1.5); print('\\n\\nCommand was killed', end='', flush=True)"),
         calls(&[("shell", late)]),
         says("waiting"),
         says("ok"),
@@ -844,33 +845,79 @@ fn opencode_shows_a_check_that_moved_to_the_background() {
     println!("{}", json!(summary));
     let checks = summary.checks.get().unwrap();
     assert_eq!(activity.missing_end_from_ms(), None);
+    if !kernel_tells() {
+        assert_eq!((checks.passed, checks.failed), (0, 0));
+        return;
+    }
     assert_eq!((checks.passed, checks.failed, checks.unfinished), (1, 0, 0));
     assert!((1500..5000).contains(&summary.split.get().unwrap().checks_ms));
     assert_eq!(json!(checks.final_version)["value"], "passed");
+}
+
+/// A check in the background that ends while the model thinks. Returns how many
+/// passed, failed and came to no result, and what the model was told.
+fn in_background(first: &[Value], call: &Value) -> ([u64; 3], String) {
+    let mut script = first.to_vec();
+    script.extend([
+        calls(&[("shell", call.clone())]),
+        says("waiting"),
+        says("ok"),
+    ]);
+    let plan = plan(MODEL, 60);
+    let same = str::to_owned;
+    let last = script.len() - 1;
+    let reply = &mut |n: usize| {
+        // Long enough for the check, so that it never overlaps the next request.
+        let long = if n == last - 1 { 5000 } else { 300 };
+        sleep(Duration::from_millis(long));
+        script[n.min(last)].clone()
+    };
+    let (_, requests, activity) = record(agent(&plan), &plan, &same, &NEVER, reply);
+    let summary = activity.summary();
+    println!("{}", json!(summary));
+    let checks = summary.checks.get().unwrap();
+    if checks.passed == 0 {
+        assert!(checks.final_version.get().is_err() || checks.failed > 0);
+    }
+    let counts = [checks.passed, checks.failed, checks.unfinished].map(|n| n as u64);
+    (counts, json!(requests).to_string())
 }
 
 #[test]
 #[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
 fn opencode_never_passes_a_check_whose_daemon_stopped() {
     let body = "time.sleep(1); import subprocess; subprocess.run(['/usr/bin/pkill','-KILL','-x','opencode-pty']); time.sleep(1); self.fail()";
-    let late = json!({"command":CHECK,"timeout":200});
-    let script = [tests(body), calls(&[("shell", late)]), says("ok")];
-    let plan = plan(MODEL, 60);
-    let same = str::to_owned;
-    let reply = &mut |n: usize| {
-        // The check ends while the model still thinks, so nothing contradicts
-        // what OpenCode says about it.
-        sleep(Duration::from_millis(if n == 2 { 5000 } else { 300 }));
-        script[n.min(2)].clone()
-    };
-    let (_, requests, activity) = record(agent(&plan), &plan, &same, &NEVER, reply);
-    let told = json!(requests).to_string();
+    let (counts, told) = in_background(&[tests(body)], &json!({"command":CHECK,"timeout":200}));
+    // It says nothing about the outcome, but the kernel does.
     assert!(told.contains("Command was killed: the process daemon stopped"));
-    let summary = activity.summary();
-    println!("{}", json!(summary));
-    let checks = summary.checks.get().unwrap();
-    assert_eq!((checks.passed, checks.failed, checks.unfinished), (0, 0, 1));
-    assert!(checks.final_version.get().is_err());
+    assert_eq!(counts, [0, u64::from(kernel_tells()), 0]);
+}
+
+/// OpenCode then starts the check itself, and its message does not tell that a
+/// signal ended it.
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_never_passes_a_check_that_ran_without_its_daemon() {
+    let block = r#"p=$(pgrep -x opencode-pty)
+d=$(tr '\0' '\n' < /proc/$p/cmdline | grep -A1 -x -e --runtime-dir | tail -1)
+[ -d "$d" ] && kill -9 $p && mv "$d" "$d.old" && touch "$d""#;
+    let body = "import os; time.sleep(1); os.kill(os.getpid(), 34)";
+    let first = [tests(body), shell(block)];
+    let (counts, told) = in_background(&first, &json!({"command":CHECK,"timeout":200}));
+    assert!(told.contains("background-result"));
+    assert_eq!(counts, [0, 0, u64::from(kernel_tells())]);
+}
+
+/// It sends a signal at the limit, and the kernel only knows the answer to it.
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_never_passes_a_check_that_it_stopped() {
+    let body =
+        "import os, signal; signal.signal(signal.SIGTERM, lambda *_: os._exit(0)); time.sleep(30)";
+    let limited = json!({"command":CHECK,"background":true,"timeout":1500});
+    let (counts, told) = in_background(&[tests(body)], &limited);
+    assert!(told.contains("Command timed out after 1.5 seconds"));
+    assert_eq!(counts, [0, 0, 0]);
 }
 
 #[test]

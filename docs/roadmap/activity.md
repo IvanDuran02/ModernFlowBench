@@ -239,6 +239,8 @@ A failed walk is skipped if a further one still counts. Otherwise the measure is
 
 This relies on a complete report. What a command leaves running is not in it, so such a process can change a file between a check and the next walk without a trace.
 
+The summary is calculated again from the stored record each time. So a record from before this rule can now show a value where it had `missing_state` or `different_sources`. From the first comparison in M3.7 on, the rule is fixed.
+
 Run `cargo test --locked -p modernflowbench-core --lib suite::activity` and `.venv/bin/python -I scripts/check-activity.py`. The [Python calculation](../../scripts/check-activity.py) counts individual milliseconds. The Rust calculation visits only interval boundaries. Both check the same private document digests, hand answers and [shell examples](../../crates/bench-core/src/suite/activity/shell-examples.json) ([second revision](../../crates/bench-core/src/suite/activity/shell-examples-2.json)). Each shell example gives the input step, reported status, expected group, stored status and retained labels in that order. The [examples of readings](../../crates/bench-core/src/suite/activity/reading-examples.json) give the commands, the readings, the final version and the number of repeats.
 
 ### Recording cost

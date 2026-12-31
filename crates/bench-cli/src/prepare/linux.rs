@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-pub(crate) const CHECK: &str = include_str!("limits.py");
+pub(crate) const CHECK: &str = concat!(names!(python), include_str!("limits.py"));
 const BUILD: &str = concat!(
     "QUERY = r'''\n",
     include_str!("python/query.py"),

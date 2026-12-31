@@ -17,7 +17,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub(crate) const SANDBOX: &str = include_str!("sandbox.py");
+pub(crate) const SANDBOX: &str = concat!(names!(python), include_str!("sandbox.py"));
 const SERVICES: &str = include_str!("services.py");
 const LIMITS: [&str; 14] = [
     "MemoryMax=256M",

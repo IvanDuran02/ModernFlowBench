@@ -140,6 +140,8 @@ def check_unmodified(root):
     assert error == "Missing tests in cli : ['second']", error
     error = prepared(entries, ignored="tests::first: test\n")
     assert error == "Missing tests in cli : ['first']", error
+    error = prepared(entries, names={**names, "--list": ""})
+    assert error == "Missing tests in core memory.rs: ['memory.rs']", error
 
 
 with tempfile.TemporaryDirectory() as directory:
@@ -161,16 +163,17 @@ def check_limits(root):
 
     # Children of Cargo outlive a time limit and can write while their folder is deleted.
     main, reason = runner["main"], "cli needs over 600 seconds without a mistake"
-    busy = OSError(39, "Directory not empty")
-    with patch.dict(os.environ, TMPDIR=str(root)), patch.object(sys, "argv", ["check-mutations.py", "--grading"]), \
-            patch.dict(main.__globals__, prepare=Mock(side_effect=RuntimeError(reason))), \
-            patch.object(os, "rmdir", side_effect=busy):
+    busy, first = OSError(39, "Directory not empty"), Mock(side_effect=RuntimeError(reason))
+    with patch.dict(os.environ, TMPDIR=str(root), GITHUB_EVENT_NAME="schedule"), redirect_stdout(None), \
+            patch.object(sys, "argv", ["check-mutations.py", "--shard", "2"]), \
+            patch.dict(main.__globals__, prepare=first), patch.object(os, "rmdir", side_effect=busy):
         try:
             main()
             error = None
         except Exception as raised:
             error = str(raised)
     assert error == reason, error
+    assert first.call_args.args[1] == cases[1::12], "check the tests of this share without a mistake"
 
 
 with tempfile.TemporaryDirectory() as directory:
@@ -590,12 +593,16 @@ setup = yaml.load((ROOT / ".github/workflows/setup.yml").read_text(), Loader=yam
 assert setup["on"] == {"push": {"branches": ["main"]}, "workflow_call": ""}, "run setup on every merge"
 assert "concurrency" not in setup and "concurrency" not in setup["jobs"]["setup"], "never coalesce setup"
 # The shares run only what they need, so a test that fails beside others shows up only here.
-steps = "".join((ROOT / file).read_text() for file in ("setup", "scripts/check-rust.sh"))
-for check in ("./scripts/check-rust.sh", "cargo test --locked --workspace", "scripts/check-mutations.py --check-catalog"):
-    assert re.search(rf"^(?: *|.* ){re.escape(check)}$", steps, re.M), f"setup must run {check}"
-steps += (ROOT / "scripts/check-suite.py").read_text()  # It runs check-verifier.py.
-for script in sorted({case[4] for case in cases if case[4].endswith(".py")}):
-    assert f"scripts/{script}" in steps, f"setup must run {script}"
+# Compare whole lines. One that is commented out or ignores a failure checks nothing.
+steps = {line.strip() for file in ("setup", "scripts/check-rust.sh", "scripts/check-suite.py")
+         for line in (ROOT / file).read_text().splitlines()}
+python = ".venv/bin/python3 -I scripts/"
+needed = {"./scripts/check-rust.sh", "cargo test --locked --workspace", f"{python}check-mutations.py --check-catalog",
+          'runpy.run_path(str(ROOT / "scripts/check-verifier.py"))'}
+assert needed <= steps, f"setup must run {needed - steps}"
+for script in sorted({case[4] for case in cases if case[4].endswith(".py")} - {"check-verifier.py"}):
+    lines = {f"{python}{script}", f'{python}{script} "${{CARGO_TARGET_DIR:-target}}/release/bench"'}
+    assert not lines.isdisjoint(steps), f"setup must run {script}"
 release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
 allowed = {"contents": "read", "actions": "read"}
 assert jobs["regressions"]["permissions"] == release["jobs"]["checks"]["permissions"] == allowed, (

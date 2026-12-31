@@ -334,17 +334,21 @@ fn opencode_never_guesses_the_end_of_a_background_command() {
     for (begin, text) in cases {
         let texts: &[_] = if begin == live { &[text] } else { &[] };
         let body = format!(
-            "{MOVED}ask('prompt')\n{begin}\nmoved(0, process)\nprocess.wait()\nask('prompt')\ndone()"
+            "{MOVED}ask('prompt')\n{begin}\nmoved(0, process)\ntell('call_1', 'shell', {{}}, exit=0)\nwait('collect')\nprocess.wait()\nask('prompt')\ndone()"
         );
         let mut relay = changed(&body, texts);
         relay.asks(1);
-        relay.reply(1, &asks_for(&[command("x")]));
+        relay.reply(1, &asks_for(&[command("x"), command("next")]));
+        // The relay takes one event after the other, so it has seen the first.
+        rows(&relay, |rows| statuses(rows).contains(&"passed"));
+        relay.mark("collect");
         relay.asks(2);
         relay.reply(2, &asks_for(&[]));
         answers(&mut relay);
         let rows = rows(&relay, |_| true);
-        assert_eq!(statuses(&rows), ["background"], "{begin} {text:?}");
-        assert_eq!(rows[0]["end_ms"], Value::Null);
+        let row = of(&rows, "x");
+        assert_eq!(row["status"], "background", "{begin} {text:?}");
+        assert_eq!(row["end_ms"], Value::Null);
     }
 }
 
@@ -640,7 +644,12 @@ fn opencode_answers_without_a_report() {
     for event in [bad, &stranger, "os.mkdir('mfb-activity-1.json.new')"] {
         let body =
             format!("ask('prompt')\n{good}\nwait('go')\n{event}\nask('prompt')\n{good}\ndone()");
-        let mut relay = start(&body);
+        // The answer waits for this, however long it takes.
+        let slow = (
+            "os.unlink(self.path)",
+            "time.sleep(0.2) or os.unlink(self.path)",
+        );
+        let mut relay = changed(&body, &[slow]);
         relay.asks(1);
         relay.reply(1, &asks_for(&[command("a")]));
         rows(&relay, |rows| statuses(rows) == ["passed"]);

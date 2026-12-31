@@ -220,24 +220,6 @@ class Call:
                     cwd=self.folder, status=self.status, start_state=None, end_state=None)
 
 
-def result(line, text):
-    """How a command in the background ended, by the message to the model. OpenCode
-    adds nothing if it exits with 0, so every other end must be known here. Its
-    own words come after an empty line and have no line feed at the end."""
-    last = text.rsplit("\n\n", 1)[-1]
-    # A program can answer the signal at a time limit with 0.
-    if "\nCommand was killed" in text or last.startswith("Command timed out"):
-        return "unfinished"
-    if text.endswith(">\n(no output)"):
-        return None  # With 0 it would say so.
-    code = last.removeprefix("Exit code: ")
-    if code == last or code == "0" or "\n" in last:
-        return "passed"  # OpenCode never writes this, so the command did.
-    if "Exit code:" in line:
-        return None  # Either of them can have written it.
-    return outcome(int(code)) if code.isdecimal() else "unfinished"
-
-
 class Activity:
     """What OpenCode says about its tools, for the coordinator to read after the
     stop. A claim, like everything from here. It has its own thread, and no fault
@@ -266,11 +248,11 @@ class Activity:
     def drop(self):
         """Better no report than a wrong or an old one."""
         with self.lock:
-            self.over.set()
             try:
                 os.unlink(self.path)
             except OSError:
                 pass
+            self.over.set()  # Only now, because the relay ends after that.
 
     def work(self):
         while not self.over.is_set():

@@ -975,6 +975,8 @@ CASES = [
      "opencode_shows_what_still_runs"),
     ("cli", "trial/harness/relay.py", '        except Exception:\n            self.drop()', '        except KeyError:\n            self.drop()',
      "opencode_answers_without_a_report"),
+    ("cli", "trial/harness/relay.py", 'with self.lock:\n            try:', 'with self.lock:\n            self.over.set()\n            try:',
+     "opencode_answers_without_a_report"),
     ("cli", "trial/harness/relay.py", 'os.unlink(self.path)', 'pass',
      "opencode_answers_without_a_report"),
     ("cli", "trial/harness/relay.py", '        if not self.over.wait(grace):\n            self.drop()', '        self.over.wait(grace)',

@@ -1882,6 +1882,60 @@ mod subscriptions {
     }
 
     #[test]
+    fn only_an_answer_that_did_not_arrive_cuts_an_attempt_off() {
+        use CallOutcome::{Accepted as A, Broken as B, Refused as R, Uncertain as U, Unsent as N};
+        let plan = subscription_plan();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let limit = Some(ProviderLimit::Allowance);
+        for (outcomes, end, limit, cut) in [
+            (&[A, U][..], End::Unsettled, None, true),
+            (&[B, B, B], End::Unsettled, None, true),
+            // There was no connection for too long.
+            (&[A, N], End::Interrupted, None, true),
+            // The provider said that it does not go on for now.
+            (&[A, R], End::Interrupted, limit, false),
+            (&[A, N], End::Interrupted, limit, false),
+            // Something on this computer went wrong.
+            (&[A], End::Interrupted, None, false),
+            (&[A, U], End::Interrupted, None, false),
+            // The model was provably still at work.
+            (&[A, U], End::Timeout, None, false),
+            (&[A, N], End::Timeout, None, false),
+            // It was up to the user or the worker.
+            (&[A, U], End::Cancelled, None, false),
+            (&[A, N], End::Exited, None, false),
+        ] {
+            let trial = with_calls(&plan, &run, outcomes, end, limit).unwrap();
+            assert_eq!(trial.cut_off(), cut, "{outcomes:?} {end:?} {limit:?}");
+            assert!(!trial.paid_outside());
+        }
+    }
+
+    #[test]
+    fn a_disputed_bill_says_that_a_call_was_paid_outside() {
+        let plan = subscription_plan();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let disputed = Measure::unknown(Missing::Disputed);
+        for (units, tokens, paid) in [
+            (disputed, Measure::known(20), true),
+            // The numbers of a reply can contradict each other as well.
+            (Measure::known(1), disputed, false),
+        ] {
+            let (mut row, mut provider) = attempted();
+            provider.provider_limit = None;
+            let next = "e".repeat(64).try_into().unwrap();
+            let last = ProviderCall::unreported(next, CallOutcome::Accepted, Measure::known(1));
+            let first = &mut provider.calls[0];
+            first.outcome = CallOutcome::Accepted;
+            (first.quota_units, first.input_tokens) = (units, tokens);
+            row.operations.push(last.operation.clone());
+            provider.calls.push(last);
+            let trial = run.record_subscription(&plan, row, None, provider);
+            assert_eq!(trial.unwrap().paid_outside(), paid);
+        }
+    }
+
+    #[test]
     fn replies_that_break_off_have_limits_of_their_own() {
         use CallOutcome::{Accepted as A, Broken as B, Refused as R, Uncertain as U, Unsent as N};
         let mut request = crate::suite::fixture::subscription_request();

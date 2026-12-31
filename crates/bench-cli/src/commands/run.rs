@@ -135,7 +135,9 @@ fn say(
     result["progress"] =
         json!({"places":places,"launched":progress.launched,"graded":progress.graded});
     let next = match (code, halt) {
-        (Some(_), _) | (_, Some(Halt::Model { .. })) => Some(("inspect_report", "report")),
+        (Some(_), _) | (_, Some(Halt::Model { .. } | Halt::Paid)) => {
+            Some(("inspect_report", "report"))
+        }
         // Going on needs another plan or other files.
         (_, Some(Halt::Withdrawn | Halt::Storage)) => None,
         _ => Some(("resume", "resume")),
@@ -148,8 +150,12 @@ fn say(
     }
     lines.push(String::new());
     lines.push(format!("Run         {run_id}   Local only"));
+    let left = match code {
+        Some(_) => String::new(),
+        None => format!(", {} left", places - progress.launched),
+    };
     lines.push(format!(
-        "Places      {places}, {} used, {} graded",
+        "Places      {places}, {} used, {} graded{left}",
         progress.launched, progress.graded
     ));
     if let Some((_, command)) = next {
@@ -185,7 +191,9 @@ mod tests {
         let other = Halt::Model {
             asked: "Model-5".into(),
             named: ["Model-4".into()].into(),
+            paid: false,
         };
+        let stuck = Halt::Stuck("The last call: no bill.".into());
         for (ran, code, next, line) in [
             (shown(Some(0), None), 0, json!(["inspect_report"]), "Every"),
             (shown(Some(1), None), 1, json!(["inspect_report"]), "Every"),
@@ -202,10 +210,29 @@ mod tests {
                 json!(["inspect_report"]),
                 "Asked for: Model-5. Named in the answers: Model-4.",
             ),
+            (
+                shown(None, Some(Halt::Paid)),
+                3,
+                json!(["inspect_report"]),
+                "A call was paid",
+            ),
+            (
+                shown(None, Some(Halt::Lost)),
+                3,
+                json!(["resume"]),
+                "The last run",
+            ),
+            (
+                shown(None, Some(stuck)),
+                3,
+                json!(["resume"]),
+                "The last call: no bill.",
+            ),
             (shown(None, Some(Halt::Withdrawn)), 3, json!([]), "Somebody"),
             (shown(None, Some(Halt::Storage)), 4, json!([]), "The files"),
         ] {
             let mut result = json!({});
+            let open = ran.code.is_none();
             let (text, problem) = say(&request(How::First), Ok(ran), &mut result);
             let text = text.unwrap();
             assert_eq!((problem.0, &result["next"]), (code, &next));
@@ -215,6 +242,7 @@ mod tests {
                 json!({"places":6,"launched":3,"graded":2})
             );
             assert!(text.starts_with(line), "{text}");
+            assert_eq!(text.contains("3 used, 2 graded, 3 left"), open, "{text}");
             let command = match next[0].as_str() {
                 Some("resume") => "bench resume --run run_a",
                 Some(_) => "bench report --run run_a",

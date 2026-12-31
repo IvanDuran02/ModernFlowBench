@@ -158,11 +158,12 @@ impl run::Provider for Connection {
         Ok(())
     }
 
+    fn stopped(&self) -> Option<String> {
+        let end = self.provider.as_ref().and_then(OpenCodeGo::stopped)?;
+        Some(format!("The last call to OpenCode Go: {end}."))
+    }
+
     fn ready(&mut self, broker: &Broker) -> Result<(), String> {
-        let end = self.provider.as_ref().and_then(OpenCodeGo::stopped);
-        if let Some(end) = end {
-            return Err(format!("The last call to OpenCode Go: {end}."));
-        }
         let (route, window) = self.signed.ok_or("There is no connection.")?;
         self.look()?;
         if open(broker, route)? != window {

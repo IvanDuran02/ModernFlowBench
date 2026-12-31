@@ -1721,7 +1721,7 @@ fn only_replies_that_broke_off_leave_room_for_another_request() {
     let unclear = Outcome::Uncertain {
         retry_at_boot_ms: None,
     };
-    for outcome in [unclear, Outcome::Late { answering: true }] {
+    for outcome in [unclear, Outcome::Late] {
         let (_dir, b, lease) = start_plan(p);
         let peer = b.reserve_subscription(p, id(22)).unwrap();
         assert_eq!(send(&b, &peer, 1, broke(None)), (lost, true));

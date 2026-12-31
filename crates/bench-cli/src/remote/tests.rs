@@ -210,6 +210,32 @@ fn remote_reply_that_broke_off_still_shows_what_came() {
 }
 
 #[test]
+fn remote_reply_that_comes_too_late_shows_when_its_parts_came() {
+    let dir = Scratch::new();
+    let mark = dir.0.join("sent");
+    let todo = json!({"early":"a","mark":mark,"pieces":[[1.0, "bc"]],"wait":20});
+    // The deadline passes a moment after the first part.
+    let mut left = || {
+        let since = fs::metadata(&mark)
+            .ok()
+            .map(|file| file.modified().unwrap());
+        let since = since.map_or(Duration::ZERO, |at| at.elapsed().unwrap());
+        let until = |ms| Duration::from_millis(ms).saturating_sub(since);
+        let (send, reply) = (until(300), until(2_500));
+        (!reply.is_zero()).then_some(Left { send, reply })
+    };
+    let sent = sender(&script()).send(&chat(&todo.to_string()), &mut left);
+    let Sent::Late { body, came } = sent else {
+        panic!("{sent:?}")
+    };
+    assert_eq!(body, b"abc");
+    let [(first, 1), (second, 3)] = came[..] else {
+        panic!("{came:?}")
+    };
+    assert!((-2_500..=0).contains(&first) && (1..2_500).contains(&second));
+}
+
+#[test]
 fn remote_reply_is_complete_and_never_contains_the_key() {
     for (line, status, retry_after) in [
         ("200 300 0.001 ", 200, None),

@@ -101,6 +101,65 @@ pub(super) fn trace(bytes: &[u8]) -> Trace {
     }
 }
 
+/// How long a model that is still writing may be silent. One that streams its
+/// reply says something several times a second.
+const GAP_MS: i64 = 5_000;
+/// What came during a sleep, or waited in a pipe, is here long before that.
+const LATE_MS: i64 = 2_000;
+
+/// Whether the model was provably still writing when the time ran out. It wrote
+/// shortly before the deadline and again some time after it, without a longer
+/// pause in between. So neither the connection nor the provider was gone.
+/// `came` says when how many bytes were here, with the deadline at zero.
+pub(super) fn still_writing(bytes: &[u8], came: &[(i64, usize)]) -> bool {
+    let mut last = None;
+    for end in written(bytes) {
+        let at = came.partition_point(|(_, size)| *size < end);
+        let Some((now, _)) = came.get(at) else {
+            return false;
+        };
+        if *now > 0 {
+            if last.is_none_or(|last| now - last > GAP_MS) {
+                return false;
+            }
+            if *now >= LATE_MS {
+                return true;
+            }
+        }
+        last = Some(*now);
+    }
+    false
+}
+
+/// Where each complete event ends that adds to the answer: a text, a thought or
+/// a part of a call. Everything else can also come from a server in between,
+/// although the model is gone.
+fn written(bytes: &[u8]) -> impl Iterator<Item = usize> {
+    let (mut end, mut event) = (0, String::new());
+    let mut joined = Joined::default();
+    bytes
+        .split_inclusive(|b| *b == b'\n')
+        .filter_map(move |line| {
+            end += line.len();
+            let (line, _) = decoded(line);
+            event += &line;
+            if line != "\n" {
+                return None;
+            }
+            let before = joined.size();
+            pieces(&std::mem::take(&mut event)).for_each(|piece| _ = joined.add(&piece));
+            (joined.size() > before).then_some(end)
+        })
+}
+
+/// Whether what came contains the key, also split over its pieces.
+pub(super) fn contains(bytes: &[u8], key: &Key) -> bool {
+    let (text, _) = decoded(bytes);
+    let mut joined = Joined::default();
+    pieces(&text).for_each(|piece| _ = joined.add(&piece));
+    key.is_in(bytes) || joined.has(key) || key.is_in(joined.whole("").as_bytes())
+}
+
 /// Whether this name with its quotes is there, even at the very end. A quote in
 /// a text of the model has an escape, unless the whole text is this word.
 fn has_field(text: &str, name: &str) -> bool {
@@ -375,6 +434,13 @@ impl Joined {
         }
         call.arguments += arguments;
         Ok(())
+    }
+
+    /// It grows with everything that the model writes.
+    fn size(&self) -> usize {
+        let texts = self.texts.values().map(String::len);
+        let parts = |call: &Call| call.id.len() + call.name.len() + call.arguments.len();
+        texts.chain(self.calls.iter().map(parts)).sum()
     }
 
     /// What counts towards the allowance, or the name of what is missing.

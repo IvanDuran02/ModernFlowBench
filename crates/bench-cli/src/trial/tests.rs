@@ -1437,6 +1437,17 @@ fn a_pause_during_the_final_read_is_seen() {
     assert!(talk.watch.absent());
 }
 
+/// This whole process, for more than a second. A sleep looks the same.
+fn stand_still() {
+    let process = std::process::id();
+    let wake = format!("sleep 1.3; kill -CONT {process}");
+    let mut waker = std::process::Command::new("/bin/sh");
+    let mut waker = waker.args(["-c", &wake]).spawn().unwrap();
+    let signal = rustix::process::Signal::STOP;
+    rustix::process::kill_process(rustix::process::getpid(), signal).unwrap();
+    waker.wait().unwrap();
+}
+
 /// Only a process of its own can stand still without disturbing others.
 #[test]
 fn a_pause_is_not_the_time_of_a_provider() {
@@ -1451,16 +1462,7 @@ fn a_pause_is_not_the_time_of_a_provider() {
     let fake = Fake::new(|inside, _| assert_eq!(inside.ask(1), None));
     let account = Account::new(1, 1);
     let mut runner = fake.create_for(&plan, &account).unwrap();
-    let stop = || {
-        let process = std::process::id();
-        let wake = format!("sleep 1.3; kill -CONT {process}");
-        let mut waker = std::process::Command::new("/bin/sh");
-        let mut waker = waker.args(["-c", &wake]).spawn().unwrap();
-        let signal = rustix::process::Signal::STOP;
-        rustix::process::kill_process(rustix::process::getpid(), signal).unwrap();
-        waker.wait().unwrap();
-    };
-    RECORDED.set(Some(Box::new(stop)));
+    RECORDED.set(Some(Box::new(stand_still)));
     let trial = run_asking(&mut runner, &account).unwrap();
     RECORDED.take();
     assert!(trial.report().paused_ms >= Some(1_000));
@@ -1479,7 +1481,7 @@ fn a_pause_is_not_the_time_of_a_provider() {
             let mut runner = fake.create_for(&plan, &account).unwrap();
             run_asking(&mut runner, &account).unwrap()
         },
-        stop,
+        stand_still,
     );
     let report = trial.report();
     assert!(report.paused_ms.unwrap() >= 1_000);

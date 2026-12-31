@@ -128,7 +128,7 @@ fn remote_connection_leads_only_to_its_own_address() {
         "asks for your API key",
         "usage page",
         "Use balance",
-        "breaks off cannot say so",
+        "breaks off or comes too late cannot say so",
     ] {
         assert!(notes.contains(part), "{notes}");
     }

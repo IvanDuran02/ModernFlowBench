@@ -1,5 +1,9 @@
 //! A whole run through the connection to OpenCode Go. Only curl is a script.
-use super::{other::LITE, report::twice, *};
+use super::{
+    other::LITE,
+    report::{read, twice},
+    *,
+};
 use crate::remote::tests::{
     connection::{Go, offline, page, paid, status, told},
     planted,
@@ -241,6 +245,76 @@ fn a_broken_reply_of_go_is_asked_for_again_in_the_same_place() {
         first.iter().any(|line| line.ends_with("(curl 56)")),
         "{kept}"
     );
+}
+
+/// It writes twice a second. Later the provider may only say that it is there.
+fn too_slow(later: Option<&str>, window: &str) -> Option<(Bench, Go, Shown)> {
+    let word = json!({"choices":[{"delta":{"content":"word "}}]});
+    let word = format!("data: {word}\n\n");
+    let bench = planned(4, solve)?;
+    let go = Go::new();
+    let mut pieces = vec![(0.5, &word[..]); 60];
+    if let Some(later) = later {
+        pieces[4..].fill((0.5, later));
+    }
+    go.chat(&[json!({ "pieces": pieces }), paid("go")]);
+    // The sign-in and the first launch.
+    let open = page(["ok"; 3]);
+    go.usage(&[open.clone(), open, page(["ok", window, "ok"])]);
+    // This leaves about four seconds for the end of a late reply.
+    OPENING_MS.set(16_000);
+    let (shown, _) = visit(&bench, &go, How::First);
+    Some((bench, go, shown))
+}
+
+#[test]
+fn a_model_of_go_that_is_still_writing_loses_its_place() {
+    let Some((bench, go, shown)) = too_slow(None, "ok") else {
+        return;
+    };
+    assert_eq!((shown.halt, places(shown.progress)), (None, (6, 6)));
+    let mut expected = vec!["usage"];
+    expected.extend(["usage", "chat"].repeat(6));
+    assert_eq!(go.sent(), expected);
+    let why = "not complete in time, the model was still writing";
+    assert!(kept(&bench).starts_with(&format!("1 Calls: 1 {why}\n2 Calls: 1 answered\n")));
+
+    // It counts as a call, and nobody knows what it has used.
+    let folder = bench.desk.lab.case.dir.0.join("report");
+    read(&bench, None).export(&folder).unwrap();
+    let report = fs::read(folder.join("report.json")).unwrap();
+    let report: Value = serde_json::from_slice(&report).unwrap();
+    let rows = |name: &str| report[name].as_array().unwrap().iter();
+    let slow = rows("places").find(|place| place["position"] == 1).unwrap();
+    assert_eq!(slow["attempts"].as_array().unwrap().len(), 1);
+    let call = &slow["attempts"][0]["provider"];
+    assert_eq!(call["calls"]["uncertain"], 1);
+    assert_eq!(call["quota_units"]["reason"], "missing");
+    let arm = rows("arms").find(|arm| arm["provider"]["calls"]["uncertain"] == 1);
+    assert_eq!(arm.unwrap()["provider"]["quota_units"]["reason"], "partial");
+}
+
+#[test]
+fn a_model_of_go_that_only_seems_to_be_there_stops_the_run() {
+    for later in [": keep-alive\n\n", ""] {
+        let Some((bench, _, shown)) = too_slow(Some(later), "ok") else {
+            return;
+        };
+        assert_eq!(shown.halt, Some(Halt::Lost), "{later:?}");
+        assert_eq!(places(shown.progress), (1, 1));
+        let why = "no complete reply until the wait was over";
+        assert_eq!(kept(&bench), format!("1 Calls: 1 {why}\n"));
+    }
+}
+
+/// Its reply never got as far as the bill, so only the usage page can say it.
+#[test]
+fn a_used_up_allowance_stops_the_run_after_a_model_that_was_too_slow() {
+    let Some((_bench, go, shown)) = too_slow(None, "rate-limited") else {
+        return;
+    };
+    assert!(text(&shown).contains("used up"), "{}", text(&shown));
+    assert_eq!((places(shown.progress), chats(&go)), ((1, 1), 1));
 }
 
 /// Otherwise every place that is left would be used up without an answer.

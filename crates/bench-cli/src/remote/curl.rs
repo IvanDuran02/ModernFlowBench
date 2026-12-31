@@ -1,6 +1,6 @@
 use super::Key;
 use crate::{
-    broker::{Id, Left},
+    broker::{Id, Left, boot_ms},
     prepare::{Error, Installation, Tools},
 };
 use rustix::{
@@ -61,6 +61,14 @@ pub enum Sent {
     /// These are the bytes that came. They can end anywhere and contain the
     /// key, so they are only good for finding out who paid.
     Unknown(Reason, Vec<u8>),
+    /// The same, because nobody waits any more after the deadline.
+    Late {
+        body: Vec<u8>,
+        /// When how many of these bytes were here, in milliseconds after we
+        /// first saw that the deadline had passed. Before that it is negative.
+        /// The clock goes on while the computer sleeps.
+        came: Vec<(i64, usize)>,
+    },
 }
 
 /// Our own names. The provider's text and curl's messages are never shown.
@@ -174,8 +182,13 @@ impl Sender {
         // until `connects` at most, and only then a request can still start.
         let mut handed = false;
         let mut connects = Instant::now();
+        let (mut came, mut passed) = (Vec::new(), None);
         loop {
+            let before = reply.bytes.len();
             let open = reply.read() | report.read();
+            if reply.bytes.len() > before {
+                came.push((boot_ms(), reply.bytes.len()));
+            }
             if reply.over || report.over {
                 let reason = if reply.over {
                     Reason::TooLarge
@@ -192,8 +205,18 @@ impl Sender {
             }
             let asked = Instant::now();
             let Some(now) = left().filter(|now| !now.reply.is_zero()) else {
-                return ended(handed, Reason::Stopped, reply.bytes);
+                let Some(passed) = passed.filter(|_| handed) else {
+                    return ended(handed, Reason::Stopped, reply.bytes);
+                };
+                came.iter_mut().for_each(|(at, _)| *at -= passed);
+                return Sent::Late {
+                    body: reply.bytes,
+                    came,
+                };
             };
+            if now.send.is_zero() {
+                passed.get_or_insert_with(boot_ms);
+            }
             if now.send.is_zero() && handed && reply.bytes.is_empty() && Instant::now() < connects {
                 // curl's clock stands still while the computer sleeps. It would
                 // go on connecting and send the request after the deadline.

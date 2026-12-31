@@ -3,7 +3,7 @@
 use super::planted;
 use crate::remote::{
     Key,
-    reply::{Told, Trace, read, trace},
+    reply::{Told, Trace, contains, read, still_writing, trace},
 };
 use serde_json::{Value, json};
 
@@ -521,4 +521,128 @@ fn remote_reply_hides_no_key_in_its_pieces() {
     let key = Key::new("only_letters").unwrap();
     let text = events(&[delta(json!({"only_letters":"x"})), done()]);
     assert_eq!(read(text.as_bytes(), &key), Told::Key);
+}
+
+/// Whether a model was still writing, if these bytes came at these times, in
+/// milliseconds after the deadline.
+fn late(came: &[(i64, &str)]) -> bool {
+    let (mut bytes, mut times) = (Vec::new(), Vec::new());
+    for (at, text) in came {
+        bytes.extend(text.bytes());
+        times.push((*at, bytes.len()));
+    }
+    still_writing(&bytes, &times)
+}
+
+#[test]
+fn remote_model_is_too_slow_only_if_it_wrote_across_the_deadline() {
+    let word = events(&[delta(json!({"content":" word"}))]);
+    for (times, slow) in [
+        (&[-1, 2_000][..], true),
+        // Only this can come from before the deadline.
+        (&[-1, 1_999], false),
+        (&[-1, 10, 20, 1_999], false),
+        (&[-1], false),
+        (&[], false),
+        // The connection or the model was gone before the deadline.
+        (&[1, 2_000, 9_000], false),
+        (&[-30_000, 3_000, 3_001, 3_100], false),
+        (&[-30_000, -4_000, 500, 2_500], true),
+        // At most five seconds between two pieces, until there is proof.
+        (&[-3_000, 2_000], true),
+        (&[-3_001, 2_000], false),
+        (&[-4_000, 1_001, 2_500], false),
+        (&[-1, 1_000, 6_000], true),
+        (&[-1, 1_000, 6_001], false),
+        (&[-1, 2_000, 19_000], true),
+    ] {
+        let came: Vec<_> = times.iter().map(|at| (*at, &word[..])).collect();
+        assert_eq!(late(&came), slow, "{times:?}");
+    }
+    // Two at once, and one that takes two reads.
+    let two = word.repeat(2);
+    assert!(late(&[(-1, &two), (2_000, &two)]));
+    let (first, second) = word.split_at(word.len() / 2);
+    assert!(late(&[(-1, &word), (1_000, first), (2_000, second)]));
+    assert!(!late(&[(-1, first), (1, second), (2_000, &word)]));
+    let old = word.replace('\n', "\r\n");
+    assert!(late(&[(-1, &old), (2_000, &old)]));
+}
+
+#[test]
+fn remote_signs_of_life_are_no_work_of_the_model() {
+    let call = |part: Value| delta(json!({"tool_calls":[part]}));
+    let begun = call(json!({"index":0,"id":"call_1","type":"function",
+        "function":{"name":"shell","arguments":""}}));
+    let start = events(std::slice::from_ref(&begun));
+    let word = events(&[delta(json!({"content":"x"}))]);
+    let around = |text: &str| {
+        // Long before the deadline, so it proves nothing on its own.
+        let after = late(&[(-60_000, &start), (-1, &word), (2_000, text)]);
+        let before = late(&[(-60_000, &start), (-1, text), (2_000, &word)]);
+        assert_eq!(after, before, "{text}");
+        after
+    };
+    let texts = [
+        "content",
+        "refusal",
+        "reasoning_content",
+        "reasoning",
+        "reasoning_text",
+    ];
+    for name in texts {
+        assert!(around(&events(&[delta(json!({name:" "}))])), "{name}");
+    }
+    let more = call(json!({"index":0,"function":{"arguments":"{"}}));
+    let other = call(json!({"index":1,"id":"call_2"}));
+    assert!(around(&events(&[more])) && around(&events(&[other])));
+    for nothing in [
+        delta(json!({})),
+        delta(json!({"role":"assistant"})),
+        delta(json!({"role":"assistant","content":"","reasoning_content":null})),
+        delta(json!({"tool_calls":[]})),
+        delta(json!({"reasoning_details":[{"text":"x"}]})),
+        // A server may repeat it.
+        begun,
+        end("stop"),
+        bill(usage()),
+        done(),
+        json!(null),
+        json!({"choices":[]}),
+        json!(": keep-alive"),
+        json!("data: : keep-alive"),
+        json!("event: ping"),
+        json!("data:"),
+        json!(""),
+    ] {
+        let text = events(&[nothing]);
+        assert!(!around(&text) && !around(&text.repeat(3)), "{text}");
+    }
+    // Not complete without the empty line.
+    assert!(!around(&word[..word.len() - 1]) && !around(&word[..word.len() - 2]));
+}
+
+#[test]
+fn remote_key_is_found_in_an_unfinished_reply() {
+    let key = planted();
+    let (first, second) = key.split_at(9);
+    let escaped = key.replacen('o', "\\u006f", 1);
+    let call = |text: &str| json!({"tool_calls":[{"index":0,"function":{"arguments":text}}]});
+    for text in [
+        format!("x{key}"),
+        events(&[json!({ "error": key })]),
+        events(&[
+            delta(json!({ "content": first })),
+            delta(json!({ "content": second })),
+        ]),
+        events(&[delta(call(first)), delta(call(second))]),
+        events(&[delta(json!({"content":"KEY"}))]).replace("KEY", &escaped),
+        events(&[delta(call(&format!("{{\"a\":\"{escaped}\"}}")))]),
+    ] {
+        let unfinished = format!("{text}data: {{\"cho");
+        assert!(contains(unfinished.as_bytes(), &self::key()), "{text}");
+        assert!(!contains(&unfinished.as_bytes()[..12], &self::key()));
+    }
+    let halves = [first, second].map(|half| delta(json!({ "content": half })));
+    assert!(!contains(events(&halves[..1]).as_bytes(), &self::key()));
 }

@@ -37,7 +37,7 @@ pub(super) fn agent(path: &Path) -> Installed {
 }
 
 /// Run this Python text in a folder with these files.
-pub(super) fn relay(files: &[&str], body: &str) -> Relay {
+fn relay(files: &[&str], body: &str) -> Relay {
     let scratch = Scratch::new();
     for name in files {
         fs::write(scratch.0.join(name), "rules").unwrap();

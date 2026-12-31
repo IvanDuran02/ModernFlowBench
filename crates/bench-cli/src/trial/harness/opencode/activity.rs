@@ -417,10 +417,7 @@ done()"#
     );
     relay.asks(1);
     relay.reply(1, &asks_for(&calls));
-    let end = Instant::now() + Duration::from_secs(30);
-    while !relay.path("started").exists() && Instant::now() < end {
-        sleep(Duration::from_millis(5));
-    }
+    relay.wait_for("started");
     // Two of the first three run, and nobody can tell which.
     let first = rows(&relay, |_| true);
     for line in ["a", "b", "c"] {
@@ -529,18 +526,43 @@ fn only_opencode_gets_a_report_from_the_relay() {
 
 #[test]
 fn opencode_never_waits_long_for_its_report() {
-    let good = r#"tell("call_0", "shell", {"command": "a"}, status="completed", exit=0)"#;
-    let body = format!("ask('prompt')\n{good}\nask('prompt')\ndone()");
-    let slow = (
-        "            os.replace(",
-        "            time.sleep(60)\n            os.replace(",
+    let ended =
+        |n, exit| format!("tell('call_{n}', 'shell', {{}}, status='completed', exit={exit})");
+    // Nobody reads from this pipe, so the second row is never written.
+    let body = format!(
+        "ask('prompt')\n{}\nwait('go')\nos.mkfifo('{NAME}.new')\n{}\ndone()",
+        ended(0, 0),
+        ended(1, 1)
     );
-    let mut relay = changed(&body, &[slow]);
+    let mut relay = start(&body);
     relay.asks(1);
-    relay.reply(1, &asks_for(&[command("a")]));
-    relay.asks(2);
-    relay.reply(2, &asks_for(&[]));
+    relay.reply(1, &asks_for(&["a", "b"].map(command)));
+    rows(&relay, |rows| {
+        rows.len() == 2 && of(rows, "a")["status"] == "passed"
+    });
+    relay.mark("go");
     answers(&mut relay);
+    // The one from before would look complete.
+    assert!(!relay.path(NAME).exists());
+}
+
+#[test]
+fn opencode_leaves_no_report_that_comes_too_late() {
+    let texts = [
+        (
+            "            with self.lock:\n                if not",
+            "            time.sleep(1.5)\n            with self.lock:\n                if not",
+        ),
+        (
+            "    settle_activity()\n    fields = ",
+            "    settle_activity()\n    time.sleep(2)\n    fields = ",
+        ),
+    ];
+    let mut relay = changed("ask('prompt')\ndone()", &texts);
+    relay.asks(1);
+    relay.reply(1, &asks_for(&[]));
+    answers(&mut relay);
+    assert!(!relay.path(NAME).exists());
 }
 
 #[test]
@@ -557,8 +579,8 @@ for n in range(300):
             (NAME, &*format!("../{folder}/{NAME}")),
             // The last rows are never written before the program ends.
             (
-                "            os.replace(",
-                "            time.sleep(0.5)\n            os.replace(",
+                "            with self.lock:\n                if not",
+                "            time.sleep(0.5)\n            with self.lock:\n                if not",
             ),
             ("\ngrace = 1 ", "\ngrace = 60 "),
         ];

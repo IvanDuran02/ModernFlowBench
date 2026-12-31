@@ -221,7 +221,7 @@ class Activity:
         self.last, self.text = ((0, 0), ""), None
         self.look, self.pause = None, 0
         self.known = set()  # The processes whose call is known.
-        self.over = threading.Event()
+        self.over, self.lock = threading.Event(), threading.Lock()
         threading.Thread(target=self.guard, args=(self.work,), daemon=True).start()
 
     def note(self, *what):
@@ -232,9 +232,14 @@ class Activity:
         try:
             return work(*args)
         except Exception:
+            self.drop()
+
+    def drop(self):
+        """Better no report than a wrong or an old one."""
+        with self.lock:
             self.over.set()
             try:
-                os.unlink(self.path)  # Better no report than a wrong one.
+                os.unlink(self.path)
             except OSError:
                 pass
 
@@ -261,7 +266,9 @@ class Activity:
         if text != self.text:
             with open(self.path + ".new", "wb") as file:
                 file.write(text)
-            os.replace(self.path + ".new", self.path)
+            with self.lock:
+                if not self.over.is_set():
+                    os.replace(self.path + ".new", self.path)
             self.text = text
 
     def asked(self, at, calls):
@@ -398,7 +405,8 @@ def note(what, *args):
 def settle_activity():
     if activity:
         activity.note(None)
-        activity.over.wait(grace)
+        if not activity.over.wait(grace):
+            activity.drop()
 
 
 def events(reply, number):

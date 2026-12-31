@@ -67,7 +67,7 @@ The [activity record](roadmap/activity.md) shows how long the agent spent on che
 | It still runs at the deadline or a cancellation | `running`. Until its end OpenCode says nothing about it, so the relay looks for its process among those that OpenCode started, first half a second after the reply. It counts as unfinished until the stop |
 | The model calls a tool that does not exist, or `shell` without a command | Nothing, because nothing ran |
 
-The relay writes the report anew after each change, because a deadline comes without a warning. A fault in it removes the report (`not_reported`). It never costs the answer. At the end of the program it has one second to finish.
+The relay writes the report anew after each change, because a deadline comes without a warning. A fault in it removes the report (`not_reported`). It never costs the answer. At the end of the program it has one second to finish. If that is not enough, the report is removed too, because an old one would look complete.
 
 Some things stay unknown or can mislead:
 

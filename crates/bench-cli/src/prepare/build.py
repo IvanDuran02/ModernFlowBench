@@ -10,7 +10,7 @@ from pathlib import Path
 
 def fingerprint(fd):
     size = os.fstat(fd)
-    if not stat.S_ISREG(size.st_mode) or not 0 < size.st_size <= 16 << 20:
+    if not stat.S_ISREG(size.st_mode) or not 0 < size.st_size <= 256 << 20:
         return None
     digest = hashlib.sha256()
     with open(f"/proc/self/fd/{fd}", "rb") as stream:

@@ -22,6 +22,7 @@ LABS = [
     "--exact remote::lab::real_curl_against_a_fake_provider",
     "--exact supervisor::tests::isolated_cold_warm_build",
     "--exact prepare::tests::rust_library",
+    "--exact prepare::tests::packages::archives_are_unpacked_in_the_sandbox",
     "--exact prepare::tests::http::python_api",
     "trial::lab::",
     "verifier::tests::",

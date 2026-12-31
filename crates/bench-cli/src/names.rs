@@ -1,6 +1,7 @@
-//! Small files that every sandbox has in `/etc`, so that tests can start a
-//! server at `localhost`. Only this place has their content. The trial passes
-//! it through a shell, all other sandboxes through Python.
+//! Small files that every sandbox with code of a project has in `/etc`, so that
+//! tests can start a server at `localhost`. Only this place has their content.
+//! The trial passes it through a shell, all others through Python. Only the
+//! sandbox that unpacks archives goes without them. It runs our own helper.
 
 /// Without `host_conf`, glibc gives only the first address. Without `gai_conf`,
 /// a server at this name is at ::1, and a client of 127.0.0.1 misses it.

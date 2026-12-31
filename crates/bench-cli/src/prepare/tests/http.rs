@@ -472,7 +472,7 @@ fn transcript(store: &Store, migration: &str, checks: &str) {
         &mut launch,
         &tools,
         &copy.source().canonicalize().unwrap(),
-        None,
+        &super::packages::offline(store, &[]),
         std::process::id().into(),
         &LIMITS,
     );

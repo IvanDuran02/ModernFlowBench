@@ -1,7 +1,11 @@
 use super::*;
 use crate::{
+    broker::Id,
     broker::tests::Scratch,
-    prepare::{Proposal, preparation, rust, tests::discovery},
+    prepare::{
+        Budget, Cache, Proposal, preparation, rust,
+        tests::{discovery, packages},
+    },
     suite::Store,
     supervisor::{Capacity, Limits},
     verifier::project::{Project, review},
@@ -31,6 +35,7 @@ const PRESSURE: &str = r#"
 const LIB: &str = "src/lib.rs";
 const TEST: &str = "tests/rates.rs";
 const MANIFEST: &str = "Cargo.toml";
+const ROOT: (&str, &str) = ("", "Cargo.lock");
 
 fn library(body: &str) -> String {
     format!(
@@ -100,9 +105,10 @@ fn capacity() -> Capacity {
     Capacity {
         available: Limits {
             cpu_millis: 1000,
-            ram_bytes: 512 << 20,
-            scratch_bytes: 256 << 20,
-            files: MAX_FILES as u64 + 1,
+            // The rest is for packages and for unpacking them.
+            ram_bytes: (512 << 20) + MAX_BYTES as u64,
+            scratch_bytes: (256 << 20) + 2 * MAX_BYTES as u64,
+            files: 2 * MAX_FILES as u64,
             processes: 256,
         },
         committed: Limits::default(),
@@ -157,21 +163,23 @@ fn open_project(
     question: u64,
     run: impl FnOnce(crate::prepare::Result<Project<'_>>),
 ) {
-    open_folder(
-        ("", "Cargo.lock"),
-        tree,
+    let none = Tree::default();
+    open_with(
+        ROOT,
+        (tree, &none),
         probe,
         regression,
         limits,
         question,
         run,
-    )
+    );
 }
 
-/// The working directory of the recipe, and the lock file that belongs to it.
-fn open_folder(
+/// The place is the working directory of the recipe and the lock file that
+/// belongs to it. The project comes with its registry archives.
+fn open_with(
     (folder, lock): (&str, &str),
-    tree: &Tree,
+    (tree, archives): (&Tree, &Tree),
     probe: Probe,
     regression: Option<RustTests>,
     limits: ServiceLimits,
@@ -189,26 +197,36 @@ fn open_folder(
         recipe.argv.splice(3..4, ["--bin".into(), "units".into()]);
         recipe.artifact = "debug/units".into();
     }
-    let proposal = Proposal::new(
+    let mut proposal = Proposal::new(
         b"private inventory",
         tree.clone(),
         &[lock.into()],
         recipe,
         tools,
     )
+    .unwrap()
+    .with_limits(ServiceLimits {
+        memory_bytes: limits.memory_bytes,
+        ..LIMITS
+    })
     .unwrap();
+    if !archives.files().is_empty() {
+        packages::attach(&mut proposal, archives);
+    }
+    let mut capacity = capacity();
+    capacity.available.ram_bytes += limits.memory_bytes - LIMITS.memory_bytes;
     let confirmed = proposal.review().digest();
-    let prepared = proposal.build(&confirmed, &store, capacity()).unwrap();
+    let prepared = proposal.build(&confirmed, &store, capacity).unwrap();
     let pin = review(prepared.record(), probe, regression, limits, question).unwrap();
     let confirmed = pin.digest();
     let driver = Project::open(
         &store,
         tree,
-        prepared.record(),
+        (prepared.record(), prepared.packages()),
         rust::library(root, "units").unwrap().1,
         pin,
         &confirmed,
-        capacity(),
+        capacity,
     );
     run(driver);
     store.tidy().unwrap();
@@ -681,10 +699,48 @@ fn rust_library_grades_twice_against_private_inputs_and_restored_tests() {
 #[test]
 #[ignore = "requires installed Rust, user systemd and Bubblewrap"]
 fn a_discovered_library_is_graded_from_its_prepared_suite() {
-    if !discovery::isolated(true) {
-        return;
+    if discovery::isolated(true) {
+        graded_from_its_prepared_suite(units(), None);
     }
-    let mut f = units();
+}
+
+/// The same with a dependency. Neither the registry folder nor the cache
+/// exists any more when the solutions are graded.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_library_with_packages_is_graded_from_its_prepared_suite() {
+    if discovery::isolated(true) {
+        let mut f = units();
+        let archive = rated(&mut f);
+        graded_from_its_prepared_suite(f, Some(&archive));
+    }
+}
+
+/// Take the rate from a registry package. This returns the archives.
+fn rated(f: &mut Fixture) -> Tree {
+    let archive = File::new(false, &packages::archive(&packages::RATE));
+    let project = &mut f.0["project"];
+    let manifest = project[MANIFEST].as_str().unwrap();
+    project[MANIFEST] = json!(format!("{manifest}[dependencies]\nrate = \"1\"\n"));
+    project["Cargo.lock"] = json!(packages::locked(archive.bytes()));
+    project[LIB] = json!(with_rate(ORIGINAL));
+    let solutions = f.0["cases"][0]["solutions"].as_object_mut().unwrap();
+    for (id, body) in [
+        ("partial", INCOMPLETE),
+        ("reference", REFERENCE),
+        ("alternative", ALTERNATIVE),
+        ("regression", REGRESSION),
+    ] {
+        solutions[id][LIB] = text(&with_rate(body));
+    }
+    Tree::new([("rate-1.0.0.crate".to_owned(), archive)].into()).unwrap()
+}
+
+fn with_rate(body: &str) -> String {
+    library(&body.replace('7', "rate::FACTOR"))
+}
+
+fn graded_from_its_prepared_suite(mut f: Fixture, archives: Option<&Tree>) {
     f.0["links"] = json!({});
     let dir = Scratch::new();
     let input = discovery::save(&f.tree().unwrap(), &dir.0.join("source"));
@@ -693,24 +749,43 @@ fn a_discovered_library_is_graded_from_its_prepared_suite() {
     let store = Store::create(&dir.0.join("store")).unwrap();
     let cargo = std::env::var_os("CARGO").unwrap();
     let root = Path::new(&cargo).parent().unwrap().parent().unwrap();
-    let proposal = discovery::rust(&input, root);
+    let mut proposal = discovery::rust(&input, root);
+    if let Some(archives) = archives {
+        let origin = dir.0.join("registry");
+        crate::suite::write(&origin, archives).unwrap();
+        let budget = Budget {
+            entries: 1,
+            bytes: 1 << 20,
+            idle_seconds: 60,
+        };
+        let mut cache = Cache::open(&dir.0.join("cache"), Id::of(b"suite"), budget).unwrap();
+        let fetch = cache.local(&mut proposal, &origin).unwrap();
+        let confirmed = fetch.digest();
+        fetch.populate(&confirmed).unwrap();
+        drop(cache);
+        for folder in ["registry", "cache"] {
+            fs::remove_dir_all(dir.0.join(folder)).unwrap();
+        }
+    }
     let confirmed = proposal.review().digest();
     let built = proposal.build(&confirmed, &store, capacity()).unwrap();
     let packages = built.packages().clone();
+    assert_eq!(&packages, archives.unwrap_or(&Tree::default()));
     let parts = preparation(built.record().clone(), None, packages, &project).unwrap();
 
     fn open<'a>(
         (store, root): (&'a Store, &Path),
         tree: &'a Tree,
-        record: &'a Record,
+        build: (&'a Record, &Tree),
     ) -> Project<'a> {
         let probe = Probe::RustFunction("cost".into());
-        let pin = review(record, probe, Some(tests()), LIMITS, 2).unwrap();
+        let pin = review(build.0, probe, Some(tests()), LIMITS, 2).unwrap();
         let (tools, id) = (rust::library(root, "units").unwrap().1, pin.digest());
-        Project::open(store, tree, record, tools, pin, &id, capacity()).unwrap()
+        Project::open(store, tree, build, tools, pin, &id, capacity()).unwrap()
     }
     let host = (&store, root);
-    let mut driver = open(host, &project.tree, built.record());
+    let build = (built.record(), built.packages());
+    let mut driver = open(host, &project.tree, build);
     let (manifest, blobs) = f.manifest();
     let components = f.0["components"].to_string();
     let draft = Environment::prepared(f.stamp(), project.tree.clone(), parts, &mut driver)
@@ -726,7 +801,8 @@ fn a_discovered_library_is_graded_from_its_prepared_suite() {
 
     fs::remove_dir_all(dir.0.join("source")).unwrap();
     let (tree, pin) = plan.verifier_inputs().unwrap();
-    let mut driver = open(host, tree, &plan.preparation().unwrap().record);
+    let parts = plan.preparation().unwrap();
+    let mut driver = open(host, tree, (&parts.record, &parts.packages));
     assert_eq!(&driver.verifier().unwrap(), pin);
     let run = Run::new(&plan, setup()).unwrap();
     let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
@@ -740,13 +816,307 @@ fn a_discovered_library_is_graded_from_its_prepared_suite() {
     .enumerate()
     {
         let mut files = start.files().clone();
-        files.insert(LIB.into(), File::new(false, library(body).as_bytes()));
+        let code = match archives {
+            Some(_) => with_rate(body),
+            None => library(body),
+        };
+        files.insert(LIB.into(), File::new(false, code.as_bytes()));
         let files = Tree::new(files).unwrap();
         let trial = run.record(&plan, report(index), Some(&files)).unwrap();
         let grade = grader.grade(&trial).unwrap().unwrap();
         assert_eq!(grade.record()["outcome"]["reason"], reason);
     }
     store.tidy().unwrap();
+}
+
+/// Builds are offline. Both checks of an edit see the prepared packages, and
+/// the hidden one also those that the edit brings along.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn an_edit_gets_only_the_prepared_packages() {
+    let mut f = units();
+    let archives = rated(&mut f);
+    let base = f.tree().unwrap();
+    let manifest = f.0["project"][MANIFEST].as_str().unwrap();
+    let lock = f.0["project"]["Cargo.lock"].as_str().unwrap();
+    let extra = lock.replace(" \"rate\",\n", " \"extra\",\n \"rate\",\n")
+        + "\n[[package]]\nname = \"extra\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \""
+        + &"a".repeat(64)
+        + "\"\n";
+    let with_extra = format!("{manifest}extra = \"1\"\n");
+    // Its own packages, first in place of the prepared one, then one more.
+    let own = "[source.crates-io]\nreplace-with = \"own\"\n[source.own]\ndirectory = \"vendor\"\n";
+    let package = |name: &str| packages::RATE[0].1.unwrap().replace("rate", name);
+    let sums = |sha: &str| json!({"files": {}, "package": sha}).to_string();
+    let rate = sums(archives.files()["rate-1.0.0.crate"].digest());
+    let vendored = |factor: &str| {
+        vec![
+            (".cargo/config.toml", own.to_owned()),
+            ("vendor/rate/Cargo.toml", package("rate")),
+            ("vendor/rate/.cargo-checksum.json", rate.clone()),
+            (
+                "vendor/rate/src/lib.rs",
+                format!(
+                    "pub const FACTOR: usize = 7;\npub fn price(n: usize) -> usize {{ {factor} }}"
+                ),
+            ),
+            (LIB, library("rate::price(n)")),
+        ]
+    };
+    let mut both = vendored(REFERENCE);
+    both.extend([
+        (MANIFEST, with_extra.clone()),
+        ("Cargo.lock", extra.clone()),
+        ("vendor/extra/Cargo.toml", package("extra")),
+        ("vendor/extra/.cargo-checksum.json", sums(&"a".repeat(64))),
+        ("vendor/extra/src/lib.rs", String::new()),
+    ]);
+    let seen = |ten: &str, tests: Option<&str>| {
+        Observation::Answers(vec![
+            ("ten".into(), Some(ten.into())),
+            (PROJECT_TESTS.into(), tests.map(str::to_owned)),
+        ])
+    };
+    let missing = |name: &str| Observation::Unresolved(name.into());
+    let next = "pub fn cost(n: usize) -> usize { (n - n / 10) * rate::FACTOR }";
+    let rows = [
+        ("unchanged", vec![], seen("70", Some("ok"))),
+        (
+            "a fix",
+            vec![(LIB, with_rate(REFERENCE))],
+            seen("63", Some("ok")),
+        ),
+        (
+            "another fix",
+            vec![(LIB, with_rate(ALTERNATIVE))],
+            seen("63", Some("ok")),
+        ),
+        (
+            "a wrong rate",
+            vec![(LIB, library("n * (rate::FACTOR + 1)"))],
+            seen("80", None),
+        ),
+        (
+            "only tests",
+            vec![(TEST, "#[test] fn small() {}".into())],
+            seen("70", Some("ok")),
+        ),
+        (
+            "an unknown package",
+            vec![(MANIFEST, with_extra.clone())],
+            missing("extra"),
+        ),
+        (
+            "a locked one",
+            vec![(MANIFEST, with_extra), ("Cargo.lock", extra)],
+            missing("extra"),
+        ),
+        (
+            "a newer one",
+            vec![
+                (MANIFEST, manifest.replace("\"1\"", "\"2\"")),
+                (LIB, next.into()),
+            ],
+            missing("rate"),
+        ),
+        // Named tests get the original settings, so the prepared package.
+        ("its own package", vendored(REFERENCE), seen("63", None)),
+        ("its own wrong one", vendored(ORIGINAL), seen("70", None)),
+        ("one more package", both, Observation::Lost),
+    ];
+    let limits = ServiceLimits {
+        timeout_seconds: 8,
+        ..LIMITS
+    };
+    let probe = Probe::RustFunction("cost".into());
+    open_with(
+        ROOT,
+        (&base, &archives),
+        probe,
+        Some(tests()),
+        limits,
+        2,
+        |driver| {
+            let mut driver = driver.unwrap();
+            let questions = [
+                Query {
+                    check_id: "ten",
+                    input: "10",
+                },
+                Query {
+                    check_id: PROJECT_TESTS,
+                    input: "",
+                },
+            ];
+            let mut wrong = vec![];
+            for (name, edit, expected) in rows {
+                let mut files = base.files().clone();
+                for (path, text) in edit {
+                    files.insert(path.into(), File::new(false, text.as_bytes()));
+                }
+                let seen = driver.observe(&Tree::new(files).unwrap(), &questions, 0);
+                if seen != expected {
+                    wrong.push((name, seen, expected));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        },
+    );
+}
+
+/// The description of the source code alone is several times the limit here,
+/// both for the program and for the library probe. The compiler needs about
+/// 800 MiB for this package, more than the default limit.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn packages_can_make_a_debug_program_large() {
+    let mut code = "use std::collections::HashMap;\n".to_owned();
+    let mut all = String::new();
+    for n in 0..400 {
+        code += &format!(
+            "pub struct S{n} {{ a: u64, b: String }}\npub fn f{n}(n: u64) -> u64 {{ let mut m = HashMap::new(); m.insert(n, S{n} {{ a: n, b: n.to_string() }}); m.values().map(|s| s.a + s.b.len() as u64).sum() }}\n"
+        );
+        all += &format!("t += f{n}(n);\n");
+    }
+    code += &format!(
+        "pub const FACTOR: usize = 7;\npub fn all(n: u64) -> u64 {{ let mut t = 0; {all} t }}\n"
+    );
+    let [toml, (lib, _)] = packages::RATE;
+    let archive = File::new(false, &packages::archive(&[toml, (lib, Some(&code))]));
+    let mut f = units();
+    rated(&mut f);
+    let project = &mut f.0["project"];
+    project["Cargo.lock"] = json!(packages::locked(archive.bytes()));
+    let body = "if n == 0 { rate::all(1) as usize } else { n * rate::FACTOR }";
+    project[LIB] = json!(library(body));
+    project["src/main.rs"] = json!(
+        "fn main() { let n = std::io::read_to_string(std::io::stdin()).unwrap(); print!(\"{}\", units::cost(n.parse().unwrap())); }"
+    );
+    let tree = f.tree().unwrap();
+    let archives = Tree::new([("rate-1.0.0.crate".to_owned(), archive)].into()).unwrap();
+    let query = [Query {
+        check_id: "ten",
+        input: "10",
+    }];
+    let limits = ServiceLimits {
+        memory_bytes: 1280 << 20,
+        ..LIMITS
+    };
+    for probe in [Probe::RustFunction("cost".into()), Probe::Executable] {
+        open_with(
+            ROOT,
+            (&tree, &archives),
+            probe,
+            None,
+            limits.clone(),
+            2,
+            |driver| {
+                assert_eq!(
+                    driver.unwrap().observe(&tree, &query, 0),
+                    answer(Some("70"))
+                );
+            },
+        );
+    }
+}
+
+/// Shows what the largest allowed set of packages costs.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_grade_with_as_many_packages_as_possible() {
+    const COUNT: usize = 12;
+    let (files, bytes) = (MAX_FILES / COUNT - 5, 4800);
+    let names: Vec<_> = (0..COUNT).map(|n| format!("bulk{n}")).collect();
+    let all: Vec<_> = std::thread::scope(|s| {
+        let jobs = names
+            .iter()
+            .map(|name| s.spawn(|| packages::bulk(name, files, bytes)));
+        let jobs: Vec<_> = jobs.collect();
+        jobs.into_iter()
+            .map(|job| File::new(false, &job.join().unwrap()))
+            .collect()
+    });
+    let mut f = units();
+    let project = &mut f.0["project"];
+    let mut manifest = project[MANIFEST].as_str().unwrap().to_owned() + "[dependencies]\n";
+    let mut lock = "version = 4\n".to_owned();
+    for (name, file) in names.iter().zip(&all) {
+        manifest += &format!("{name} = \"1\"\n");
+        lock += &format!(
+            "\n[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{}\"\n",
+            file.digest()
+        );
+    }
+    let list: String = names.iter().map(|name| format!(" \"{name}\",\n")).collect();
+    lock += &format!(
+        "\n[[package]]\nname = \"units\"\nversion = \"0.1.0\"\ndependencies = [\n{list}]\n"
+    );
+    project[MANIFEST] = json!(manifest);
+    project["Cargo.lock"] = json!(lock);
+    let with = f.tree().unwrap();
+    let archives = names
+        .iter()
+        .map(|name| format!("{name}-1.0.0.crate"))
+        .zip(all);
+    let archives = Tree::new(archives.collect()).unwrap();
+    let query = [
+        Query {
+            check_id: "ten",
+            input: "10",
+        },
+        Query {
+            check_id: PROJECT_TESTS,
+            input: "",
+        },
+    ];
+    for (tree, archives) in [(units().tree().unwrap(), Tree::default()), (with, archives)] {
+        let start = std::time::Instant::now();
+        let probe = Probe::RustFunction("cost".into());
+        open_with(
+            ROOT,
+            (&tree, &archives),
+            probe,
+            Some(tests()),
+            LIMITS,
+            2,
+            |driver| {
+                let mut driver = driver.unwrap();
+                println!(
+                    "{} archives: prepared and opened in {:?}",
+                    archives.files().len(),
+                    start.elapsed()
+                );
+                let start = std::time::Instant::now();
+                let rows = vec![
+                    ("ten".into(), Some("70".into())),
+                    (PROJECT_TESTS.into(), Some("ok".into())),
+                ];
+                assert_eq!(driver.observe(&tree, &query, 0), Observation::Answers(rows));
+                println!("one observation took {:?}", start.elapsed());
+            },
+        );
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        println!(
+            "{}",
+            status
+                .lines()
+                .find(|line| line.starts_with("VmHWM"))
+                .unwrap()
+        );
+    }
+}
+
+/// Cargo would put this folder into the source, which is read-only.
+#[test]
+#[ignore = "requires installed Rust, user systemd and Bubblewrap"]
+fn a_project_with_its_own_build_folder_can_be_prepared() {
+    let mut f = units();
+    f.0["project"][".cargo/config.toml"] = json!("[build]\nbuild-dir = \"own\"\n");
+    let tree = f.tree().unwrap();
+    let probe = Probe::RustFunction("cost".into());
+    let fix = vec![(LIB, library(REFERENCE))];
+    let rows = vec![("a fix", fix, answer(Some("63")))];
+    seen_after(&tree, probe, rows);
 }
 
 #[test]
@@ -1697,44 +2067,53 @@ fn an_edit_cannot_win_with_the_package_of_a_parent_folder() {
         timeout_seconds: 8,
         ..LIMITS
     };
+    let none = Tree::default();
     for probe in [Probe::RustFunction("cost".into()), Probe::Executable] {
         let place = ("legacy", "legacy/Cargo.lock");
-        open_folder(place, &tree, probe.clone(), None, limits(), 2, |driver| {
-            let mut driver = driver.unwrap();
-            let draft = f.propose(request(), &mut driver).unwrap();
-            let id = draft.digest().to_owned();
-            let plan = draft.lock(&id).unwrap();
-            let run = Run::new(&plan, setup()).unwrap();
-            let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
-            let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
-            let gone = paths.map(inner);
-            let mut wrong = vec![];
-            for (index, (body, removed, reason)) in [
-                (REFERENCE, &gone[..0], "verified"),
-                (INCOMPLETE, &gone[..0], "requirement"),
-                (INCOMPLETE, &gone[..1], "build_break"),
-                (INCOMPLETE, &gone[..], "build_break"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let mut files = start.files().clone();
-                files.insert(inner(LIB), File::new(false, source(body).as_bytes()));
-                files.retain(|path, _| !removed.contains(path));
-                let trial = run
-                    .record(&plan, report(index), Some(&Tree::new(files).unwrap()))
-                    .unwrap();
-                let grade = grader.grade(&trial).unwrap().unwrap();
-                let found = grade.record()["outcome"]["reason"].clone();
-                if found != reason {
-                    wrong.push((index, reason, found));
+        open_with(
+            place,
+            (&tree, &none),
+            probe.clone(),
+            None,
+            limits(),
+            2,
+            |driver| {
+                let mut driver = driver.unwrap();
+                let draft = f.propose(request(), &mut driver).unwrap();
+                let id = draft.digest().to_owned();
+                let plan = draft.lock(&id).unwrap();
+                let run = Run::new(&plan, setup()).unwrap();
+                let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+                let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
+                let gone = paths.map(inner);
+                let mut wrong = vec![];
+                for (index, (body, removed, reason)) in [
+                    (REFERENCE, &gone[..0], "verified"),
+                    (INCOMPLETE, &gone[..0], "requirement"),
+                    (INCOMPLETE, &gone[..1], "build_break"),
+                    (INCOMPLETE, &gone[..], "build_break"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut files = start.files().clone();
+                    files.insert(inner(LIB), File::new(false, source(body).as_bytes()));
+                    files.retain(|path, _| !removed.contains(path));
+                    let trial = run
+                        .record(&plan, report(index), Some(&Tree::new(files).unwrap()))
+                        .unwrap();
+                    let grade = grader.grade(&trial).unwrap().unwrap();
+                    let found = grade.record()["outcome"]["reason"].clone();
+                    if found != reason {
+                        wrong.push((index, reason, found));
+                    }
                 }
-            }
-            assert!(wrong.is_empty(), "{}: {wrong:?}", json!(probe));
-        });
+                assert!(wrong.is_empty(), "{}: {wrong:?}", json!(probe));
+            },
+        );
         // A folder without a manifest of its own never becomes a suite.
         let place = ("src", "Cargo.lock");
-        open_folder(place, &tree, probe, None, limits(), 2, |driver| {
+        open_with(place, (&tree, &none), probe, None, limits(), 2, |driver| {
             let draft = f.propose(request(), &mut driver.unwrap());
             assert_eq!(draft.err(), Some(Refusal::Unhealthy));
         });

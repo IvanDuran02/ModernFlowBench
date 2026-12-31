@@ -1098,7 +1098,8 @@ fn every_sandbox_knows_the_same_names() {
          127.0.0.1 localhost\n::1 localhost\nEND\n\
          multi on\nCONF\nprecedence ::ffff:0:0/96 100\nGAI\nIFS="
     ));
-    // The project verifier runs both the first script and its own.
+    // The project verifier runs both the first script and its own. The helper
+    // that unpacks archives gets no names, because it runs no code of a project.
     for script in [crate::prepare::linux::CHECK, crate::verifier::SANDBOX] {
         assert!(script.starts_with(
             "NAMES = {'/etc/hosts': b'''127.0.0.1 localhost\n::1 localhost\n''', \

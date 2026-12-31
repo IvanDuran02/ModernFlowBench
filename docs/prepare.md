@@ -20,9 +20,9 @@ The [metadata reader](../crates/bench-cli/src/prepare/detect.py) uses isolated s
 ## Review a Rust build
 
 1. Reserve one dedicated Linux runner with the [sandbox prerequisites](trials.md#requirements), system Python, GCC as the system C compiler and an installed x86-64 Rust toolchain. Locate its trusted absolute sysroot outside the project. The host queries the compiler in `/` with an empty environment to locate support files. Tool discovery never invokes rustup or searches user package caches.
-2. For a crate named `units`, `rust::library(root, "units")` takes the sysroot and returns an editable recipe and the installation. Edit the working directory, argument list and expected output together. Preparation accepts any recipe, but the [verifier](grading.md#prepared-project-verifier) only two: this default, and the same command with `--bin <name>` instead of `--lib` and the output `debug/<name>`. In both the working directory, the name and the pinned linker can differ. On a system where `cc` resolves to `/usr/bin/gcc`, the default runs `/tools/bin/cargo build --frozen --lib --config profile.dev.incremental=false --config 'target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc"' --jobs 1 --target-dir /tmp/out`. Supply the manifest bytes, [tree](suite.md#private-formats), lockfile paths, recipe and installation to `Proposal::new`. Only use synthetic inputs that you control. The caller is responsible for matching the tree to the manifest at this stage. A suite checks it later.
+2. For a crate named `units`, `rust::library(root, "units")` takes the sysroot and returns an editable recipe and the installation. Edit the working directory, argument list and expected output together. Preparation accepts any recipe, but the [verifier](grading.md#prepared-project-verifier) only two: this default, and the same command with `--bin <name>` instead of `--lib` and the output `debug/<name>`. In both the working directory, the name, the packages and the pinned linker can differ. On a system where `cc` resolves to `/usr/bin/gcc`, the default runs `/tools/bin/cargo build --frozen --lib --config profile.dev.incremental=false --config 'target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc"' --jobs 1 --target-dir /tmp/out --config 'build.build-dir="/tmp/out"'`. Supply the manifest bytes, [tree](suite.md#private-formats), lockfile paths, recipe and installation to `Proposal::new`. Only use synthetic inputs that you control. The caller is responsible for matching the tree to the manifest at this stage. A suite checks it later.
 3. For registry dependencies, attach the verified archives below. Show the entire `Proposal::review()` privately. Confirm its digest only after checking the inputs, tools, unpinned files, arguments and limits. Give `Proposal::build` that confirmation, a private [suite store](suite.md#reopen-and-recheck) outside the project, and the available [capacity](supervisor.md#from-approval-to-release). A changed recipe needs a fresh confirmation. A decoded record carries no permission.
-4. Each build receives a fresh read-only copy in `/work`, read-only tools, a private network namespace with only loopback and an empty `/tmp` for home and scratch. The system call `socket` can only open Unix, IPv4, IPv6 and Netlink sockets, because others such as vsock can leave that namespace. `socketpair` is not limited, but the kernel offers it for few kinds of sockets, and both ends stay in the sandbox. Programs cannot use io_uring, which could open such sockets without this call. So a project that requires io_uring cannot be prepared. The same rules hold for every arm and for grading. Three small files, `/etc/hosts`, `/etc/host.conf` and `/etc/gai.conf`, are the same in all sandboxes. They lead `localhost` first to 127.0.0.1 and then to ::1, so tests can start a server at either address. The last two only count for programs that ask glibc. Go reads `/etc/hosts` itself and also puts 127.0.0.1 first. Three effects are no mistake of the project. A client that tries only the first address misses a server at ::1. At any free port, Python's asyncio opens both addresses in random order with a port for each, so a test that uses the first of these ports with 127.0.0.1 fails about half the time. And a program that asks only for IPv4 addresses gets 127.0.0.1 twice. `/etc` has nothing else except at most two [links to approved compilers](#which-tools-are-pinned). The host passes the argument list over standard input to a fixed helper inside Bubblewrap. The helper starts the program directly with no input and discards its output. Only a bounded file digest or a failure signal comes back. The two SHA-256 digests must match. A reproducible artifact alone gives no evidence of correctness. The project controls its contents.
+4. Each build receives a fresh read-only copy in `/work`, read-only tools, a private network namespace with only loopback and an empty `/tmp` for home and scratch. The system call `socket` can only open Unix, IPv4, IPv6 and Netlink sockets, because others such as vsock can leave that namespace. `socketpair` is not limited, but the kernel offers it for few kinds of sockets, and both ends stay in the sandbox. Programs cannot use io_uring, which could open such sockets without this call. So a project that requires io_uring cannot be prepared. The same rules hold for every arm and for grading. Three small files, `/etc/hosts`, `/etc/host.conf` and `/etc/gai.conf`, are the same in all sandboxes that run code of a project. They lead `localhost` first to 127.0.0.1 and then to ::1, so tests can start a server at either address. The last two only count for programs that ask glibc. Go reads `/etc/hosts` itself and also puts 127.0.0.1 first. Three effects are no mistake of the project. A client that tries only the first address misses a server at ::1. At any free port, Python's asyncio opens both addresses in random order with a port for each, so a test that uses the first of these ports with 127.0.0.1 fails about half the time. And a program that asks only for IPv4 addresses gets 127.0.0.1 twice. `/etc` has nothing else except at most two [links to approved compilers](#which-tools-are-pinned). The host passes the argument list over standard input to a fixed helper inside Bubblewrap. The helper starts the program directly with no input and discards its output. Only a bounded file digest or a failure signal comes back. The two SHA-256 digests must match. A reproducible artifact alone gives no evidence of correctness. The project controls its contents.
 
 The service checks CPU, memory, swap and task limits before starting Bubblewrap. Outside the sandbox it checks the control group's `pids.events` for denied tasks after the build. The helper can report full scratch space only if it survives to inspect the filesystem and finds no free blocks or inodes at exit. It can miss a transient shortage if the program frees space before exiting. A nonzero exit alone cannot establish that a task should be excluded.
 
@@ -83,11 +83,46 @@ Start with `recipe.packages_digest` empty. Supply one regular `Cargo.lock` in th
 1. Use [`Cache::open`](../crates/bench-cli/src/prepare/cache.rs) with a new or empty private folder outside the project or an existing cache for the same trust scope. Choose `Budget` in archive bytes, archive count and positive idle seconds. For example, 256 MiB, 2,048 archives and 604,800 seconds keep at most a week of idle packages.
 2. Call `Cache::restore` on a fresh proposal. A hit attaches verified copies without any source access. A miss returns `false`. A damaged entry produces an error. Both a miss and a damaged entry require a separate decision to fetch.
 3. For a [local fetch](../crates/bench-cli/src/prepare/packages.rs), pass `Cache::local` an absolute directory containing `name-version.crate` files. This can be the chosen registry folder of an existing Cargo cache. Review `Fetch::review()` privately for the directory, names, versions, sizes and lockfile checksums. Only metadata is read at this point. Confirm `Fetch::digest()` with `Fetch::populate` to read and verify those files, cache the complete set and attach it. Links and special files are refused. The source stays read-only. No package manager or installer runs on the host.
-4. Review the updated build digest separately. Each build receives fresh archives in read-only `/packages`. The [sandbox helper](../crates/bench-cli/src/prepare/rust/vendor.py) copies regular members into a new Cargo directory source in scratch. Both compressed and extracted files are limited to 16 MiB each and 96 MiB in total per set, with at most 20,000 archive members. The helper refuses links, escaping paths and duplicate files. The private database, original registry directory and other archives stay outside the sandbox.
+4. Review the updated build digest separately. The build then unpacks the archives once, as described below. The private database, original registry directory and other archives stay outside every sandbox.
 
 The key covers the trust scope, platform, recipe, driver, limits, tool pins and lockfile hashes. Source-only edits can reuse a set. Reads verify every archive again against the lockfile. No build has a write path back to the cache. Active builds own immutable copies. Keep `Prepared::packages()` with any replay inputs that need to outlive the cache.
 
 `Cache::usage()` shows retained bytes and entries plus the database size including SQLite overhead. On open, inspection, insertion and lookup, idle entries expire and the least recently used sets go first until both limits hold. The limits apply to retained archive payloads. Allow separate space for database pages, the rollback journal, incoming archives and build copies. To reclaim space, close the cache and reopen it with lower limits. Zero entries clears the archive payloads.
+
+### Unpacked packages
+
+[`Offline`](../crates/bench-cli/src/prepare/rust/offline.rs) unpacks the approved archives for everything that runs offline. Both builds and the [verifier](grading.md#registry-packages) use it, so they get the same files, byte for byte, at the same places:
+
+| Place in the sandbox | Contents |
+| --- | --- |
+| `/packages/<name>-<version>/` | The files of one archive exactly as Cargo unpacks them, with its marker `.cargo-ok`. The list of checksums `.cargo-checksum.json` is added, because Cargo asks for it here. |
+| `/.cargo/config.toml` | The settings that send Cargo there instead of to crates.io. Cargo reads them after those of the project, so a project can still set its own source. |
+
+1. A [helper](../crates/bench-cli/src/prepare/rust/vendor.py) reads the archives in a sandbox with the limits of the build, without the project. It sends every file to the controller and never writes to a folder of the host. Any archive that `cargo package` would not write [stops the preparation](#which-archives-are-accepted).
+2. The controller checks each file before it keeps it. The package has to be one of the approved archives. The path has to be a valid project path and may occur only once.
+3. The controller adds the checksums and settings and writes everything to a private folder of the suite store. Every sandbox mounts it read-only.
+4. Before and after each use, `Offline::check` compares the metadata of every file and folder. Any change is an error, also a new file or the same bytes in another one.
+
+An archive can have 16 MiB and all of them 96 MiB. The unpacked files have the limits of a project tree: 16 MiB each, 96 MiB together and 20,000 files, including the marker and the list of checksums of each package. Unpacking that needs more memory or time than a build has gives `Sandbox`. While it unpacks, the controller claims another 96 MiB of memory for the files. Afterwards every claim includes their disk space, files and folders.
+
+#### Which archives are accepted
+
+Programs disagree about unusual archives, often without an error. A file could then be missing or have another name than with Cargo, and a correct edit that uses the package would lose. So the helper reads the archive itself and accepts only what `cargo package` writes, now or in an old version. **Everything else is refused, even if Cargo can read it:**
+
+| Part | Accepted |
+| --- | --- |
+| Compressed data | One complete gzip part and nothing after it |
+| Header | GNU or ustar format with the right checksum and plain octal numbers |
+| Entry | A regular file. A long name of up to 4 KiB can come before it. No folders, links or extended (pax) headers. |
+| Path | UTF-8 below the folder of the package, without empty parts, `.`, `..` or a `/` at the end |
+| Mode | The owner can read and write the file. Only the owner's right to execute it is kept. |
+| End | The end of the data or an empty block, then up to 64 KiB of zeros |
+
+A file named `.cargo-ok` in an archive is left out, as Cargo does. Times and other rights are not kept. We compared the result with the real Cargo 1.100, with folders and modes, for the 58 packages of this repository, one made by `cargo package`, 89 odd archives and 5,300 random ones. Whatever the helper accepted was the same.
+
+**Compiling the packages can need more than the default limits.** A project with one synthetic package of 400 small generic functions already needed about 780 MiB, while a build has 512 MiB by default. It then ends with `Sandbox`, and `bench prepare` suggests a higher `--memory-mib` or `--timeout-seconds`. The build folder counts against `scratch_bytes`.
+
+The folder with the unpacked files is deleted at the end. If the process crashes, the store deletes it the next time that it is opened. Without registry packages there is no folder and nothing is mounted.
 
 ## Which tools are pinned
 
@@ -109,9 +144,11 @@ Preparation streams at most 2 GiB of tools through SHA-256. `Installation::verif
 
 On one Arch Linux x86-64 host with Rust 1.100.0, the release controller took 621 ms to resolve and hash 93 files (608,714,031 bytes) and construct the proposal. Checking their metadata took 67 µs on average over 100 calls in the same process. This was one run with no attempt to clear the filesystem cache. With rustdoc, Clippy and rustfmt it was 98 files (646,233,143 bytes) in 478 ms, and 77 µs per check.
 
-With the default development profile the same source gave different Rust archives in two clean builds. The template disables incremental compilation. Both fresh builds then produced the same archive. The synthetic build script checked the read-only work tree and created a marker that must be absent at the start of each build. Removing the required README caused a build failure. That standalone case also passed on [hosted Ubuntu](https://github.com/IvanDuran02/ModernFlowBench/actions/runs/52596215922).
+With the default development profile the same source gave different Rust archives in two clean builds. The template disables incremental compilation. It also sets Cargo's build folder, because a project can move that folder into its read-only source. Both fresh builds then produced the same archive. The synthetic build script checked the read-only work tree and created a marker that must be absent at the start of each build. Removing the required README caused a build failure. That standalone case also passed on [hosted Ubuntu](https://github.com/IvanDuran02/ModernFlowBench/actions/runs/52596215922).
 
 A second case on Arch Linux compiled a synthetic dependency from a local registry archive. The lab then removed the registry directory, reopened the cache and rebuilt without a fetch. The cold and warm runs produced identical records and artifacts. No real package cache was read.
+
+A third case used as many packages as possible: 12 archives with 19,956 files and 91 MiB of contents. Preparing the project, opening its verifier and one grading observation took 5.2 s instead of 1.8 s without packages, on an AMD Ryzen 9 7900X. Of that, the observation took 1.1 s instead of 0.6 s. The peak memory of the controller rose from 108 to 212 MiB. These files only have to be read. Real packages take longer because Cargo compiles them in every build.
 
 The build script also checked Cargo's choice of GCC and saw only loopback interfaces. Separate synthetic programs linked the output directory to `/usr/bin`, used up the task allowance and filled the scratch disk. The controller refused the linked output and identified each exhausted resource.
 
@@ -130,7 +167,7 @@ All fields and file names are private. Keep them out of reports. Use the [suite 
 | `lockfiles` | Up to 1,024 project-relative paths mapped to SHA-256 of the file bytes. |
 | `recipe.root` | Project-relative working directory. Empty means the project root. |
 | `recipe.argv` | 1 to 128 UTF-8 strings of at most 4,096 bytes each, without NUL. The first names a pinned executable. |
-| `recipe.artifact` | Path below `/tmp/out`. The build must produce a regular file of 1 byte to 16 MiB. The helper refuses links from `out` through the final component. |
+| `recipe.artifact` | Path below `/tmp/out`. The build must produce a regular file of 1 byte to 256 MiB. The debug program of a project with packages is often far above 16 MiB. The helper refuses links from `out` through the final component. |
 | `recipe.packages_digest`, `recipe.services_digest` | The package pin is null or the [tree digest](suite.md#private-formats) of the verified archive filenames and bytes as ordinary files. The service pin is null or the SHA-256 of the [service document](#private-http-sqlite-1). The controller supports one of these inputs at a time. |
 | `tools` | Up to 4,096 absolute paths under `/usr` or `/tools`. Each names `sha256` of the exact contents, positive file size `bytes` and Boolean `executable`. A Rust toolchain takes about 100 of them and 20 KB of the record. |
 | `unpinned` | `["/usr"]`. The paths in `tools` are exceptions. |
@@ -177,12 +214,13 @@ All fields and files are private. Use the same canonical encoding as the prepare
 
 ## Reproduce
 
-Ordinary checks require no sandbox. The last two commands run the opt-in synthetic labs on a trusted, disposable machine.
+Ordinary checks require no sandbox. The last three commands run the opt-in synthetic labs on a trusted, disposable machine.
 
 ```sh
 cargo test --locked -p modernflowbench-core --lib suite::prepared
 cargo test --locked -p modernflowbench --lib prepare::
 .venv/bin/python -I scripts/check-prepared.py
 cargo test --release --locked -p modernflowbench --lib prepare::tests::rust_library -- --exact --ignored --nocapture
+cargo test --release --locked -p modernflowbench --lib prepare::tests::packages::archives_are_unpacked_in_the_sandbox -- --exact --ignored
 cargo test --release --locked -p modernflowbench --lib prepare::tests::http::python_api -- --exact --ignored --nocapture
 ```

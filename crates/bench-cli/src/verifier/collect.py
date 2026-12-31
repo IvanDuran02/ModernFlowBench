@@ -12,7 +12,7 @@ from pathlib import Path
 ANSWER = 65536
 # The build helper sends a digest of the program's libraries, then the program.
 LIBRARIES = 64
-BINARY = LIBRARIES + (16 << 20)
+BINARY = LIBRARIES + (64 << 20)
 # How Cargo names a package that it could not get. Builds are offline.
 UNRESOLVED = re.compile(rb"^error: (?:no matching package named|failed to select a version for the requirement|"
                         rb"failed to get|failed to load source for dependency) `([A-Za-z0-9_-]{1,64})(?:`| = )", re.M)
@@ -116,6 +116,11 @@ def settings(recipe):
     return [arg for i, name in enumerate(argv) if name == "--config" for arg in (name, argv[i + 1])]
 
 
+def overrides(*values):
+    return [arg for name in ("dev", "release") for value in values
+            for arg in ("--config", f"profile.{name}.{value}")]
+
+
 def metadata(recipe, *options):
     # Ask Cargo itself, before any build script or test. Do not invoke a
     # project's compiler wrappers while resolving the package graph.
@@ -189,9 +194,7 @@ def collect(job, run):
         job = dict(job, recipe=recipe)
     # The probe is a separate Rust consumer. Its dependency must supply
     # linkable object code and use the same panic strategy as rustc.
-    profile = [arg for name in ("dev", "release")
-               for setting in ('panic="unwind"', 'lto="off"')
-               for arg in ("--config", f"profile.{name}.{setting}")]
+    profile = overrides('panic="unwind"', 'lto="off"')
     if "tests" in job or "qualify" in job:
         return regressions(job, profile, run)
 
@@ -204,6 +207,10 @@ def collect(job, run):
         return {"answers": []} if built == b"built" else "broken"
     if job["probe"] != "executable":
         job["recipe"] = dict(recipe, argv=recipe["argv"] + profile)
+    elif cargo:
+        # Most of a debug program describes its source code, above all that
+        # of its packages. No answer needs it.
+        job["recipe"] = dict(recipe, argv=recipe["argv"] + overrides('strip="symbols"'))
     built = run(command, json.dumps(job).encode(), BINARY)
     if built == b"probe-unavailable" and job["probe"] != "executable":
         return {"answers": [None] * len(inputs)}

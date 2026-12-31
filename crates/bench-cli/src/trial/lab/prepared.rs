@@ -35,9 +35,19 @@ own = [cargo("/work", *command) for command in (["test"], ["clippy"], ["fmt", "-
 shutil.copytree("/work", "/tmp/extra", ignore=shutil.ignore_patterns("target"))
 with open("/tmp/extra/Cargo.toml", "a") as file:
     file.write('\n[dependencies]\nextra = "1"\n')
+def compiled(name, text):
+    with open("/tmp/source." + name, "w") as file:
+        file.write(text)
+    if not os.path.exists("/usr/bin/" + name):
+        return 7
+    subprocess.run(["/etc/alternatives/" + name, "-xc++" if name == "c++" else "-xc",
+                    "/tmp/source." + name, "-o", "/tmp/program"], check=True)
+    return subprocess.run(["/tmp/program"]).returncode
+compilers = [compiled("cc", "int main(void) { return 7; }"),
+             compiled("c++", '#include <string>\nint main() { return std::string(7, 65).size(); }')]
 places = ["/tools/bin/cargo", "/tools/bin/new", "/new"]
 answer({"own": own, "extra": cargo("/tmp/extra", "test"), "root": sorted(os.listdir("/")),
-        "tools": sorted(os.listdir("/tools/bin")),
+        "tools": sorted(os.listdir("/tools/bin")), "compilers": compilers,
         "written": [errno(lambda: open(place, "w")) for place in places]})
 "#;
 
@@ -137,9 +147,11 @@ fn the_usual_cargo_commands_work_in_every_arm() {
     assert!(error.contains(missing), "{error}");
     let refused = "Read-only file system";
     assert_eq!(answer["written"], json!([refused, refused, refused]));
+    // Debian's `cc` and `c++` lead there.
+    assert_eq!(answer["compilers"], json!([7, 7]));
     let names = json!([
-        "adapter", "bin", "dev", "home", "lib", "lib64", "proc", "sbin", "tmp", "tools", "usr",
-        "work"
+        "adapter", "bin", "dev", "etc", "home", "lib", "lib64", "proc", "sbin", "tmp", "tools",
+        "usr", "work"
     ]);
     assert_eq!(answer["root"], names);
 }

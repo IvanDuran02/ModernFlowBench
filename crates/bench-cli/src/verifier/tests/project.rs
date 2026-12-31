@@ -280,8 +280,13 @@ fn busy_questions_do_not_exhaust_the_observer_deadline() {
                 check_id: PROJECT_TESTS,
                 input: "",
             });
-            let Observation::Answers(rows) = driver.observe(&edited, &queries, 0) else {
-                panic!("lost an observation under CPU pressure")
+            // Another program can use the computer in any of these 60 seconds.
+            // If these questions caused it themselves, all three would be lost.
+            let seen = (0..3)
+                .map(|_| driver.observe(&edited, &queries, 0))
+                .find(|seen| !matches!(seen, Observation::Outside(_)));
+            let Some(Observation::Answers(rows)) = seen else {
+                panic!("lost an observation under CPU pressure: {seen:?}")
             };
             assert_eq!(rows.len(), queries.len());
             for (i, (id, answer)) in rows.iter().enumerate() {

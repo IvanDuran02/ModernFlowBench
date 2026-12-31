@@ -148,7 +148,7 @@ With the default development profile the same source gave different Rust archive
 
 A second case on Arch Linux compiled a synthetic dependency from a local registry archive. The lab then removed the registry directory, reopened the cache and rebuilt without a fetch. The cold and warm runs produced identical records and artifacts. No real package cache was read.
 
-A third case used as many packages as possible: 12 archives with 19,956 files and 91 MiB of contents. Preparing the project, opening its verifier and one grading observation took 5.9 s instead of 1.9 s without packages, on an AMD Ryzen 9 7900X. Of that, the observation took 1.2 s instead of 0.6 s. The peak memory of the controller rose from 107 to 212 MiB. These files only have to be read. Real packages take longer because Cargo compiles them in every build.
+A third case used as many packages as possible: 12 archives with 19,956 files and 91 MiB of contents. Preparing the project, opening its verifier and one grading observation took 5.2 s instead of 1.8 s without packages, on an AMD Ryzen 9 7900X. Of that, the observation took 1.1 s instead of 0.6 s. The peak memory of the controller rose from 108 to 212 MiB. These files only have to be read. Real packages take longer because Cargo compiles them in every build.
 
 The build script also checked Cargo's choice of GCC and saw only loopback interfaces. Separate synthetic programs linked the output directory to `/usr/bin`, used up the task allowance and filled the scratch disk. The controller refused the linked output and identified each exhausted resource.
 

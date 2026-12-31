@@ -281,7 +281,11 @@ fn a_model_of_go_that_is_still_writing_loses_its_place() {
 
     // It counts as a call, and nobody knows what it has used.
     let folder = bench.desk.lab.case.dir.0.join("report");
-    read(&bench, None).export(&folder).unwrap();
+    // Each plan has its own order, and the file compares only two arms.
+    let plan = stages::plan(bench.state(), &format!("plan_{}", &*bench.id)).unwrap();
+    let arm = &*plan.schedule()[0].arm_id;
+    let report = read(&bench, Some(arm).filter(|arm| *arm != "ordinary"));
+    report.export(&folder).unwrap();
     let report = fs::read(folder.join("report.json")).unwrap();
     let report: Value = serde_json::from_slice(&report).unwrap();
     let rows = |name: &str| report[name].as_array().unwrap().iter();

@@ -25,7 +25,7 @@ use crate::{
     supervisor::{Error as Short, Limits, Pool},
     trial::{
         self, Runner, Visible,
-        grading::{Grades, Progress},
+        grading::{Barred, Grades, Progress},
         harness::Installed,
     },
     verifier::project::claim,
@@ -67,6 +67,9 @@ pub trait Provider: broker::Provider {
     /// for a key, which it keeps to itself. Ctrl+C only sets the flag of
     /// [`Hands`] by then, so a question has to look at it.
     fn connect(&mut self, broker: &Broker, route: Route, to: &Account) -> Result<(), String>;
+    /// Why this connection sends nothing more, if it has found a reason. A new
+    /// command has a new connection, which does not know it.
+    fn stopped(&self) -> Option<String>;
     /// Whether another attempt can start. Asked before every launch, so that
     /// no attempt is lost to a limit that is already known, or to a missing
     /// connection. Without this, each place would be used up as interrupted.
@@ -115,7 +118,15 @@ pub enum Halt {
     Model {
         asked: String,
         named: BTreeSet<String>,
+        /// The same as [`Halt::Paid`].
+        paid: bool,
     },
+    /// A call was paid by something other than the subscription.
+    Paid,
+    /// The last attempt ended because an answer did not arrive.
+    Lost,
+    /// The connection sends nothing more. Only this command knows why.
+    Stuck(String),
     /// Somebody took the approval back.
     Withdrawn,
     /// The sign-in does not last until the end of another attempt.
@@ -152,6 +163,8 @@ pub enum Event {
     Room(Pool),
     /// The provider asks to wait until this time of the boot clock.
     Pause(i64),
+    /// A call was paid by something other than the subscription.
+    Paid,
 }
 
 pub struct Shown {
@@ -434,17 +447,22 @@ fn unused(state: &Path) -> bool {
     missing(&state.join(LEDGER)) && missing(&state.join(RUNS))
 }
 
-fn renamed(plan: &Locked, named: &BTreeSet<String>) -> Halt {
-    let asked = plan.subscription().and_then(|route| route.model.clone());
-    Halt::Model {
-        asked: asked.unwrap_or_default(),
-        named: named.clone(),
+/// Why nothing more starts for this plan, whoever tries it.
+fn over(plan: &Locked, barred: &Barred) -> Option<Halt> {
+    if barred.models.is_empty() {
+        return barred.paid.then_some(Halt::Paid);
     }
+    let asked = plan.subscription().and_then(|route| route.model.clone());
+    Some(Halt::Model {
+        asked: asked.unwrap_or_default(),
+        named: barred.models.clone(),
+        paid: barred.paid,
+    })
 }
 
-/// What is known about a run without going on with it, and names of other
-/// models in the answers of an open one.
-fn status(run_id: String, dir: &Path, plan: &Locked) -> (Shown, BTreeSet<String>) {
+/// What is known about a run without going on with it, and why nothing more
+/// starts for an open one.
+fn status(run_id: String, dir: &Path, plan: &Locked) -> (Shown, Option<Halt>) {
     let read = || {
         let Some(grades) = Grades::open_existing(dir, plan)? else {
             return Ok(Default::default());
@@ -453,22 +471,19 @@ fn status(run_id: String, dir: &Path, plan: &Locked) -> (Shown, BTreeSet<String>
         Ok(match grades.sealed()? {
             true => {
                 let code = crate::report::finished(&grades)?;
-                (progress, Some(code), BTreeSet::new())
+                (progress, Some(code), None)
             }
-            false => (progress, None, grades.other_models()?),
+            false => (progress, None, over(plan, &grades.barred()?)),
         })
     };
     let places = plan.schedule().len();
-    let mut other = BTreeSet::new();
+    let mut over = None;
     let (progress, code, halt) = match turns(read) {
-        Ok((progress, code, named)) => {
-            other = named;
+        Ok((progress, code, found)) => {
+            over = found;
             // Until then `resume` still has something to do.
-            let over = progress.graded == progress.launched && progress.launched < places;
-            let halt = match over && !other.is_empty() {
-                true => renamed(plan, &other),
-                false => Halt::Open,
-            };
+            let done = progress.graded == progress.launched && progress.launched < places;
+            let halt = over.clone().filter(|_| done).unwrap_or(Halt::Open);
             (progress, code, code.is_none().then_some(halt))
         }
         Err(trial::Error::Busy) => (Progress::default(), None, Some(Halt::Busy)),
@@ -481,7 +496,7 @@ fn status(run_id: String, dir: &Path, plan: &Locked) -> (Shown, BTreeSet<String>
         code,
         halt,
     };
-    (shown, other)
+    (shown, over)
 }
 
 /// Run a locked plan or go on with its open run. There is one run per plan, so
@@ -508,11 +523,11 @@ fn run_with(
     if how == How::Again && missing(&dir) {
         return Err(Stop::Unknown);
     }
-    let mut other = BTreeSet::new();
+    let mut over = None;
     if !missing(&dir) {
         let (plan, _) = stages::launch(state, &format!("plan_{}", &**id))?;
         let shown;
-        (shown, other) = status(run_id.clone(), &dir, &plan);
+        (shown, over) = status(run_id.clone(), &dir, &plan);
         if how == How::First || shown.halt != Some(Halt::Open) {
             return Ok(shown);
         }
@@ -528,9 +543,9 @@ fn run_with(
         let notes = provider.notes(&job.agent.subscription);
         Ok(job.subject(id, &notes.ok_or(Stop::Unreachable)?))
     };
-    // After an answer of another model nothing more is sent. What has ended
-    // still gets its grade, and nobody is asked for that.
-    let over = !other.is_empty();
+    // Then nothing more is sent. What has ended still gets its grade, and
+    // nobody is asked for that.
+    let over = over.is_some();
     let job = match over {
         true => Job::read(machine, state, id)?,
         false => permission::obtain(state, Operation::Run, ask, derive)?.value,
@@ -576,7 +591,8 @@ fn run_with(
         controls: None,
         idle_ms: 0,
         failed: 0,
-        other,
+        barred: Barred::default(),
+        lost: false,
     };
     let mut halt = match over {
         true => None,
@@ -614,8 +630,9 @@ struct Course<'a> {
     /// Waited since the last recheck.
     idle_ms: i64,
     failed: usize,
-    /// Names in the answers that cannot mean the model of the plan.
-    other: BTreeSet<String>,
+    barred: Barred,
+    /// The last attempt ended because an answer did not arrive.
+    lost: bool,
 }
 
 impl Course<'_> {
@@ -657,7 +674,7 @@ impl Course<'_> {
     /// Grade, launch, and so on, until every place has a grade.
     fn go(&mut self, judge: &mut dyn Judge) -> Result<(), Halt> {
         // The sign-in has settled an attempt that a crash left open.
-        self.other = turns(|| Grades::open(self.dir, &self.job.plan)?.other_models())?;
+        self.barred = turns(|| Grades::open(self.dir, &self.job.plan)?.barred())?;
         loop {
             self.grade(judge)?;
             if !self.launch()? {
@@ -765,13 +782,22 @@ impl Course<'_> {
         kept.map_err(|_| Halt::Storage)
     }
 
+    /// Why the last attempt was the last one of this command. It depends only
+    /// on how attempts end, never on a grade or an arm.
+    fn stop(&self) -> Option<Halt> {
+        over(&self.job.plan, &self.barred)
+            .or_else(|| self.provider.stopped().map(Halt::Stuck))
+            .or_else(|| self.lost.then_some(Halt::Lost))
+    }
+
     /// Give the next task to an agent. `false` if every place was used.
     fn launch(&mut self) -> Result<bool, Halt> {
-        if !self.other.is_empty() {
-            // Another model needs a new plan. This holds for every arm.
+        if let Some(halt) = self.stop() {
+            // This holds for every arm. After the last place nothing is left
+            // to stop.
             let runner = turns(|| self.machine.open(self.dir, self.job))?;
             return match runner.turn()? {
-                Some(_) => Err(renamed(&self.job.plan, &self.other)),
+                Some(_) => Err(halt),
                 None => Ok(false),
             };
         }
@@ -817,8 +843,12 @@ impl Course<'_> {
             }
             trial => trial?,
         };
-        let named = trial.other_models(&self.job.plan);
-        self.other.extend(named.into_iter().map(str::to_owned));
+        self.barred.add(&trial, &self.job.plan);
+        self.lost = trial.cut_off();
+        if trial.paid_outside() {
+            // The last place says it nowhere else.
+            (self.tell)(Event::Paid);
+        }
         let report = trial.report();
         let worked = report.duration_ms.unwrap_or_default() as i64;
         self.idle_ms += (self.machine.now() - began - worked).max(0);

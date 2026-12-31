@@ -537,6 +537,26 @@ If the allowance is used up, the command stops with what the provider said.
 `resume` goes on once the connection reports that calls are possible again. An
 attempt that a limit ended is repeated once if the plan allows it.
 
+If a run of the agent ends because an answer of the provider did not arrive, the
+command stops after its grade. That is every `unsettled` end and every end after
+a minute without a connection. Otherwise a bad connection would use up one place
+after the other. This place counts as used and gets no verdict. `resume` goes on
+with the next one. If that stops right away as well, try again later. Before
+[#200](https://github.com/IvanDuran02/ModernFlowBench/issues/200) this also
+happens if the time runs out during a call, because nobody can tell a slow model
+from a dead connection. A limit of the provider is no such end, and neither is
+Ctrl+C.
+
+Some answers mean that the next call would most likely end in the same way, for
+example an [unknown form](remote.md#what-an-answer-means) or a refused key. The
+command then names the reason. A later command does not know it. **`resume` takes
+the next place and will most likely stop there again**, so go on only once the
+reason is gone.
+
+If a call was paid by something other than the subscription, nothing more is sent
+for this account, also not for another plan. Look at the billing page of the
+provider. `resume` then asks nothing and only grades what has no grade yet.
+
 If an answer names [another model](trials.md#another-model) than the plan, that
 attempt still ends and gets its grade, but no further one starts in any arm. The
 command names the model that was asked for and the ones that answered. `resume`
@@ -555,7 +575,7 @@ The program never reads it.
 | 0 | `ok` | Every run has ended and is graded. |
 | 1 | `regression` | The same, but there is a new regression and the plan forbids them. |
 | 2 | `approval_required`, `config`, `busy`, `missing_dependency`, `invalid_artifact`, `unsupported`, `usage` | This command started nothing. The message names the next step. |
-| 3 | `provider` | The provider does not go on for now, it answered with another model, or the sign-in does not fit. The run is open. |
+| 3 | `provider` | The provider does not go on for now, an answer did not arrive, it came from another model or was paid outside the subscription, or the sign-in does not fit. The run is open. |
 | 3 | `cancelled` | Ctrl+C. The run is open. |
 | 3 | `incomplete`, `busy`, `approval_required`, `missing_dependency` | The run is open, or it is closed and not every place has a usable grade. |
 | 4 | `internal` | The run, the plan or the record of calls is damaged or cannot be written. |
@@ -565,7 +585,8 @@ the [result schema 2.0](../crates/bench-cli/src/commands/run-result.schema.json)
 ([example](../crates/bench-cli/src/commands/run-result.example.json)).
 `progress` counts the places of the plan, those whose task an agent got, and
 those of them with a grade. `next` is `resume` for an open run that can go on
-and `inspect_report` for a closed one or after an answer of another model. Progress goes to the error output.
+and `inspect_report` for a closed one, after an answer of another model or after
+a call paid outside the subscription. Progress goes to the error output.
 
 ### Reproduce a run
 

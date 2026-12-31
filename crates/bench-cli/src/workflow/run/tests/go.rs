@@ -1,5 +1,5 @@
 //! A whole run through the connection to OpenCode Go. Only curl is a script.
-use super::*;
+use super::{other::LITE, report::twice, *};
 use crate::remote::tests::{
     connection::{Go, offline, page, paid, status, told},
     planted,
@@ -7,12 +7,16 @@ use crate::remote::tests::{
 
 /// A plan for the address of OpenCode Go.
 fn bench() -> Option<Bench> {
+    working(solve)
+}
+
+fn working(work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static) -> Option<Bench> {
     let desk = Desk::new()?;
     let file = &desk.selection.agent;
     let mut agent: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
     agent["subscription"]["destination"] = json!("https://opencode.ai/inference/go");
     fs::write(file, agent.to_string()).unwrap();
-    Bench::at(desk, solve)
+    Bench::at(desk, work)
 }
 
 fn visit(bench: &Bench, go: &Go, how: How) -> (Shown, Visit) {
@@ -27,6 +31,11 @@ fn typing(bench: &Bench, go: &Go, how: How, typed: &str) -> (Shown, Visit) {
         .through(Some(&mut connection), how, &mut visit)
         .unwrap();
     (shown, visit)
+}
+
+/// What the connection says after a call that ended like this.
+fn stuck(why: &str) -> Option<Halt> {
+    Some(Halt::Stuck(format!("The last call to OpenCode Go: {why}.")))
 }
 
 fn chats(go: &Go) -> usize {
@@ -78,21 +87,55 @@ fn a_call_that_something_else_paid_ends_the_account() {
     let Some(bench) = bench() else { return };
     let go = Go::new();
     go.chat(&[paid("go"), paid("balance")]);
-    let (shown, _) = visit(&bench, &go, How::First);
-    assert_eq!((places(shown.progress).0, chats(&go)), (2, 2));
+    let (shown, visit) = visit(&bench, &go, How::First);
+    assert_eq!((shown.halt, shown.code), (Some(Halt::Paid), None));
+    assert_eq!((places(shown.progress), chats(&go)), ((2, 2), 2));
+    assert!(visit.events().contains(&"paid".to_owned()));
     let why = "paid by something other than the subscription (usage.opencode.billing_source)";
-    assert_eq!(
-        text(&shown),
-        format!("The last call to OpenCode Go: {why}.")
-    );
     assert_eq!(
         kept(&bench),
         format!("1 Calls: 1 answered\n2 Calls: 1 {why}\n")
     );
 
-    let (shown, _) = visit(&bench, &go, How::Again);
+    // Nobody has to type a key to hear the same.
+    for how in [How::First, How::Again] {
+        let (shown, visit) = self::visit(&bench, &go, how);
+        assert_eq!((shown.halt, shown.code), (Some(Halt::Paid), None));
+        assert!(visit.asked.is_empty() && visit.log.is_empty());
+        assert_eq!((go.asked.get(), go.sent().len()), (1, 0));
+    }
+
+    // Another plan for the same account hears it before its first agent.
+    let Some(other) = self::bench() else { return };
+    let ledger = [&bench, &other].map(|bench| bench.state().join(LEDGER));
+    fs::rename(&ledger[0], &ledger[1]).unwrap();
+    let (shown, _) = self::visit(&other, &go, How::First);
     assert!(text(&shown).contains("paid outside the subscription"));
-    assert_eq!(chats(&go), 0);
+    assert_eq!((places(shown.progress), chats(&go)), ((0, 0), 0));
+}
+
+/// The first answer of the attempt names another model, and the second one was
+/// paid from the balance.
+#[test]
+fn another_model_does_not_hide_a_call_that_something_else_paid() {
+    let Some(bench) = working(twice) else { return };
+    let go = Go::new();
+    let mut other = paid("go");
+    let answer = other["answer"].as_str().unwrap();
+    let named = format!("{{\"model\":\"{LITE}\",\"choices\"");
+    other["answer"] = json!(answer.replacen("{\"choices\"", &named, 1));
+    go.chat(&[other, paid("balance")]);
+    let over = Some(Halt::Model {
+        asked: "example/Model-1.5".into(),
+        named: [LITE.to_owned()].into(),
+        paid: true,
+    });
+    let (shown, visit) = visit(&bench, &go, How::First);
+    assert_eq!((shown.halt, chats(&go)), (over.clone(), 2));
+    assert!(visit.events().contains(&"paid".to_owned()));
+    let (shown, _) = self::visit(&bench, &go, How::Again);
+    assert_eq!((shown.halt, places(shown.progress)), (over, (1, 1)));
+    assert_eq!((go.asked.get(), go.sent().len()), (1, 0));
 }
 
 #[test]
@@ -102,12 +145,13 @@ fn a_reply_without_a_bill_stops_and_names_the_field() {
     go.chat(&[told(&json!({"prompt_tokens":1,"cost":0}))]);
     let (shown, _) = visit(&bench, &go, How::First);
     let why = "reply did not say clearly who paid (usage.opencode.billing_source)";
-    assert_eq!(
-        text(&shown),
-        format!("The last call to OpenCode Go: {why}.")
-    );
-    assert_eq!(chats(&go), 1);
+    assert_eq!((shown.halt, chats(&go)), (stuck(why), 1));
     assert_eq!(kept(&bench), format!("1 Calls: 1 {why}\n"));
+
+    // The next command does not know it and uses up another place.
+    let (shown, _) = visit(&bench, &go, How::Again);
+    assert_eq!((shown.halt, chats(&go)), (stuck(why), 1));
+    assert_eq!(places(shown.progress), (2, 2));
 }
 
 #[test]

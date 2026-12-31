@@ -75,6 +75,9 @@ impl Provider for Script<'_> {
             .sign_in(session)
             .map_err(|error| format!("{error:?}"))
     }
+    fn stopped(&self) -> Option<String> {
+        None
+    }
     fn ready(&mut self, _: &Broker) -> Result<(), String> {
         Ok(())
     }

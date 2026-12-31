@@ -3268,7 +3268,26 @@ CASES = [
      'stderr=subprocess.STDOUT, text=True, timeout=limit', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'timeout=' 'limit,\n    )', 'timeout=None,\n    )', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'limit=' 'REPLAY', 'limit=UNCHANGED', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'test, ' 'UNCHANGED)', 'test)', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", ', limit=' 'UNCHANGED)', ')', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", ', ignore_' 'cleanup_errors=True', '', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'check_compiled(assigned, ' 'base, environment(base))', 'pass',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'check_compiled(assigned, ' 'base, environment(base))', 'check_compiled(assigned)',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if baseline.' 'returncode:', 'if False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'run(base, crate, ' '*sorted(tests),', 'run(base, crate, min(tests),',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'run(base, crate, ' '*sorted(tests),', 'run(base, crate, binary,',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"repo" if ' 'script else crate', 'crate', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'why.append(' '"source")', 'why.append(' '"test")', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'why.append(' '"entry")', 'why.append(' '"source")', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'why.append(' '"test")', 'why.append(' '"source")', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if not ' 'runs:', 'if False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-rust.sh", "cargo test --locked --workspace", "cargo test --locked --workspace --lib",
+     "check-mutation-shards.py"),
+    ("repo", "setup", "    ./scripts/check-rust.sh\n", "", "check-mutation-shards.py"),
+    ("repo", "setup", "    .venv/bin/python3 -I scripts/check-prepared.py\n", "", "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'except subprocess.' 'TimeoutExpired as error:',
      'except ZeroDivisionError as error:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'AssertionError: " in ' 'result.stderr', 'AssertionError: " in result.stdout + result.stderr',
@@ -3280,8 +3299,6 @@ CASES = [
     ("repo", "scripts/check-mutations.py", 'jobs["result"] ' '!= "success"', "False",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'jobs["outputs"] ' '!= expected', "False",
-     "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'always + [("repo", test) ' 'for test in sorted(scripts)]', "always",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", "if caught " "!= indices:", "if False:",
      "check-mutation-shards.py"),
@@ -6900,27 +6917,44 @@ def verify_shards(jobs, indices):
         raise RuntimeError("Missing or incorrect mutation results. Check each share's completed indices.")
 
 
-def command(crate, test):
+def targets(cases):
+    """Group the tests of entries by what runs them: a script, an integration test or the library of a crate."""
+    found = defaultdict(set)
+    for crate, *_, test in cases:
+        script = test.endswith(".py")
+        found["repo" if script else crate, test if script or test.endswith(".rs") else ""].add(test)
+    return sorted(found.items())
+
+
+def command(crate, *tests):
+    """Only library tests can run together. Each name selects all tests that contain it."""
+    first = tests[0]
+    if first.endswith(".py"):
+        return [sys.executable, "-I", f"scripts/{first}"]
     package = "modernflowbench" if crate == "cli" else f"modernflowbench-{crate}"
-    command = ["cargo", "test", "--offline", "--locked", "-p", package, "--lib", test]
-    if test.endswith(".rs"):
-        command[-2:] = ["--features", "fixture-tests", "--test", test.removesuffix(".rs")]
-    if test.endswith(".py"):
-        command = [sys.executable, "-I", f"scripts/{test}"]
-    return command
+    target = ["--lib", "--", *tests]
+    if first.endswith(".rs"):
+        target = ["--features", "fixture-tests", "--test", first.removesuffix(".rs"), "--"]
+    return ["cargo", "test", "--offline", "--locked", "-p", package, *target]
 
 
-def check_compiled(cases):
-    # Setup has already built the libraries. Catch disabled modules, ignored
-    # tests and orphaned files even when this PR selects no replays.
-    targets = defaultdict(set)
-    for crate, *_, name in cases:
-        if not name.endswith(".py"):
-            targets[crate, name if name.endswith(".rs") else ""].add(name)
-    for (crate, binary), required in targets.items():
+def environment(work):
+    # Copies stay small without debug information. A test that fails can
+    # leave files behind, so its temporary folder is deleted with the copy.
+    return {**os.environ, "CARGO_TARGET_DIR": str(work / "target"), "CARGO_PROFILE_DEV_DEBUG": "0",
+            "TMPDIR": str(work / "tmp")}
+
+
+def check_compiled(cases, work=ROOT, env=None):
+    # The libraries are already built. Catch disabled modules, ignored tests
+    # and orphaned files. Setup does this even when a PR selects no replays.
+    for (crate, binary), required in targets(cases):
+        if binary.endswith(".py"):
+            continue
+
         def listing(*args):
-            output = subprocess.check_output([*command(crate, binary), "--", "--list", *args],
-                                             cwd=ROOT, text=True, timeout=120)
+            output = subprocess.check_output([*command(crate, *sorted(required)), "--list", *args],
+                                             cwd=work, env=env, text=True, timeout=120)
             return set(re.findall(r"^(.+): test$", output, re.M))
 
         names = {test.rsplit("::", 1)[-1] for test in listing() - listing("--ignored")}
@@ -6928,40 +6962,35 @@ def check_compiled(cases):
             raise RuntimeError(f"Missing tests in {crate} {binary}: {sorted(required - names)}")
 
 
-def run(work, crate, test, limit=REPLAY):
+def run(work, crate, *tests, limit=REPLAY):
     return subprocess.run(
-        command(crate, test), cwd=work,
-        # Copies stay small without debug information. A test that fails can
-        # leave files behind, so its temporary folder is deleted with the copy.
-        env={**os.environ, "CARGO_TARGET_DIR": str(work / "target"), "CARGO_PROFILE_DEV_DEBUG": "0",
-             "TMPDIR": str(work / "tmp")},
+        command(crate, *tests), cwd=work, env=environment(work),
         # Children of a test inherit stderr and can write into the middle of a
         # line. Libtest reports on stdout, so keep the two apart.
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=limit,
     )
 
 
-def prepare(base, assigned=()):
-    """Copy the sources and require that every test passes without a mistake.
+def prepare(base, assigned):
+    """Copy the sources and require that every test the entries need passes without a mistake.
 
-    A script that already fails here would seem to catch each of its mistakes."""
+    One that already fails or is missing here would seem to catch each of its mistakes.
+    These are the commands of the replays, so the copies have nothing else to build.
+    Setup runs all tests, once for each pull request and each merge."""
     base.mkdir()
     (base / "tmp").mkdir(mode=0o700)
     for filename in ["Cargo.toml", "Cargo.lock", "CONTRIBUTING.md", "setup"]:
         shutil.copy(ROOT / filename, base)
     for folder in ["crates", "plan", "scripts", ".github"]:
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)
-    always = [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"),
-              ("core", "check-suite.py"), ("repo", "check-mutation-shards.py"),
-              ("repo", "check-linux-labs.py"), ("repo", "check-scan-memory.py")]
-    scripts = {test for *_, test in assigned if test.endswith(".py")} - {test for _, test in always}
-    for crate, test in always + [("repo", test) for test in sorted(scripts)]:
+    for (crate, binary), tests in targets(assigned):
         try:
-            baseline = run(base, crate, test, UNCHANGED)
+            baseline = run(base, crate, *sorted(tests), limit=UNCHANGED)
         except subprocess.TimeoutExpired as error:
-            raise RuntimeError(f"{test or crate} needs over {UNCHANGED} seconds without a mistake") from error
+            raise RuntimeError(f"{binary or crate} needs over {UNCHANGED} seconds without a mistake") from error
         if baseline.returncode:
-            raise RuntimeError(f"{test or crate} fails without a mistake\n{baseline.stdout}\n{baseline.stderr}")
+            raise RuntimeError(f"{binary or crate} fails without a mistake\n{baseline.stdout}\n{baseline.stderr}")
+    check_compiled(assigned, base, environment(base))
 
 
 def caught_failure(result, test):
@@ -7020,7 +7049,7 @@ def annotate(level, title, text):
 
 
 def merges(repository, head):
-    """Find what a full run on main covers: each merge since the last full run that passed."""
+    """Name what a full run on main covers, as a title and a text: each merge since the last one that passed."""
     def read(path):
         return json.loads(subprocess.check_output(["gh", "api", f"repos/{repository}/{path}"], timeout=60))
 
@@ -7029,9 +7058,13 @@ def merges(repository, head):
     for event in ("schedule", "workflow_dispatch"):
         query = f"branch=main&event={event}&status=success&per_page=1"
         runs += read(f"actions/workflows/ci.yml/runs?{query}")["workflow_runs"]
+    title = "Merges since the last full run that passed"
+    if not runs:
+        return title, "No full run has passed yet"
     passed = max(runs, key=lambda run: run["created_at"])["head_sha"]
     commits = read(f"compare/{passed}...{head}")["commits"]
-    return passed, [commit["commit"]["message"].partition("\n")[0] for commit in commits]
+    titles = [commit["commit"]["message"].partition("\n")[0] for commit in commits]
+    return f"{title} ({passed[:7]})", "\n".join(titles) or "None"
 
 
 def main():
@@ -7052,8 +7085,7 @@ def main():
         return
 
     if args.merges:
-        passed, titles = merges(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"])
-        annotate("notice", f"Merges since the last full run that passed ({passed[:7]})", "\n".join(titles) or "None")
+        annotate("notice", *merges(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]))
         return
 
     if args.matrix or args.verify_shards or args.shard:
@@ -7079,8 +7111,9 @@ def main():
         return
     if args.shard is not None:
         indices = select(indices, args.shard)
-    # On disk, because /tmp is often kept in memory.
-    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/var/tmp")) as directory:
+    # On disk, because /tmp is often kept in memory. After a time limit, children
+    # of Cargo can still write here. That must not replace the reason.
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/var/tmp"), ignore_cleanup_errors=True) as directory:
         base = Path(directory).resolve() / "base"
         prepare(base, [cases[i] for i in indices])
         copies = [base.with_name(f"copy{n}") for n in range(WORKERS)]

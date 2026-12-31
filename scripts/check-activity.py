@@ -90,6 +90,12 @@ def chain(line, bash):
     return parts + [(before, words, file_redirect)]
 
 
+def matches(rule, argv):
+    first, _, last = rule.partition(" ... ")
+    words = first.split()
+    return argv[:len(words)] == words and (not last or last in argv[len(words):])
+
+
 def program(rules, argv, failed, allow_shell):
     timeout = argv[0] == "timeout"
     if timeout:
@@ -103,7 +109,7 @@ def program(rules, argv, failed, allow_shell):
     else:
         if argv[0] == "find" and {"-exec", "-execdir", "-ok", "-okdir"}.intersection(argv):
             raise ValueError
-        label = next((p for p in rules["checks"] + rules["other_tools"] if argv[:len(p.split())] == p.split()), None)
+        label = next((p for p in rules["checks"] + rules["other_tools"] if matches(p, argv)), None)
         if not label:
             raise ValueError
         labels, hidden = [label], False

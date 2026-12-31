@@ -61,18 +61,21 @@ pub enum Group {
     Unknown,
 }
 
+/// The first rule with these words. `...` in it stands for any other arguments.
 fn recognize(rules: &Rules, argv: &[String]) -> Option<String> {
-    rules
-        .checks
-        .iter()
-        .chain(&rules.other_tools)
-        .find(|program| {
-            program
-                .split(' ')
-                .enumerate()
-                .all(|(i, word)| argv.get(i).is_some_and(|arg| arg == word))
+    let matches = |rule: &&String| {
+        let (mut args, mut gap) = (argv.iter(), false);
+        rule.split(' ').all(|word| {
+            let same = |arg: &String| arg == word;
+            match std::mem::replace(&mut gap, word == "...") {
+                _ if gap => true,
+                true => args.any(same),
+                false => args.next().is_some_and(same),
+            }
         })
-        .cloned()
+    };
+    let mut programs = rules.checks.iter().chain(&rules.other_tools);
+    programs.find(matches).cloned()
 }
 
 fn classify(rules: &Rules, programs: &[Option<String>]) -> Option<Group> {

@@ -24,9 +24,8 @@
     "phpunit", "vendor/bin/phpunit", "./vendor/bin/phpunit", "php artisan test", "composer test",
     "cmake --build", "ctest", "swift build", "swift test",
     "make test", "make check", "make build", "make lint", "make all",
-    "cargo fmt --check", "cargo fmt --all --check", "cargo fmt -- --check", "cargo fmt --all -- --check",
-    "cargo nextest run", "black --check", "node --test", "prettier --check", "npx prettier --check",
-    "python -m mypy", "python3 -m mypy", "ruff format --check", "uv run pytest"
+    "cargo fmt ... --check", "cargo nextest run", "black ... --check", "node --test", "prettier ... --check",
+    "npx prettier ... --check", "python -m mypy", "python3 -m mypy", "ruff format ... --check", "uv run pytest"
   ],
   "other_tools": [
     "apply_patch", "cat", "cd", "echo", "find", "git add", "git commit", "git diff",

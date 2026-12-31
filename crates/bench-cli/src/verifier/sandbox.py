@@ -26,8 +26,6 @@ assert int((group / "pids.max").read_text()) == 32
 for name in ["RLIMIT_AS", "RLIMIT_DATA", "RLIMIT_FSIZE", "RLIMIT_CPU"]:
     assert resource.getrlimit(getattr(resource, name))[0] == resource.RLIM_INFINITY
 job = json.load(sys.stdin)
-# The same as in every other sandbox.
-NAMES = {"/etc/hosts": b"127.0.0.1 localhost\n::1 localhost\n", "/etc/host.conf": b"multi on\n"}
 
 
 def sandbox(command, files, stdin, seconds, limit, scratch, database=None):
@@ -64,7 +62,7 @@ def sandbox(command, files, stdin, seconds, limit, scratch, database=None):
                 pass
 
     try:
-        for path, content in NAMES.items():
+        for path, content in NAMES.items():  # From names.rs.
             args += ["--perms", "0444", "--ro-bind-data", str(handle(content)), path]
         for path, (mode, data) in files.items():
             args += ["--perms", mode, "--ro-bind-data", str(handle(data)), path]

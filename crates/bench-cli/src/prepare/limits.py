@@ -5,10 +5,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-# Tests often start a server at this name. The same as in every other sandbox.
-# Without the second file, only the first address counts.
-NAMES = {"/etc/hosts": b"127.0.0.1 localhost\n::1 localhost\n", "/etc/host.conf": b"multi on\n"}
-
 
 def enforced(group, limits):
     quota, period = map(int, (group / "cpu.max").read_text().split())
@@ -24,7 +20,7 @@ def launch(group, limits, args):
     # Keep one observer outside the sandbox. A denied fork can look like
     # an ordinary build failure, even when the command handles the error.
     options, files = [], []
-    for path, content in NAMES.items():
+    for path, content in NAMES.items():  # From names.rs.
         files.append(os.memfd_create("names"))
         os.write(files[-1], content)
         os.lseek(files[-1], 0, os.SEEK_SET)

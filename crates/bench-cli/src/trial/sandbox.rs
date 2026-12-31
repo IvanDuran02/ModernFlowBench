@@ -140,13 +140,15 @@ pub(super) fn shut(mut stream: &UnixStream) -> bool {
 /// everything in the sandbox could read that of Bubblewrap. If the worker ends
 /// on its own, add what the kernel has counted before the socket closes.
 /// Tests often start a server at `localhost`, a name that needs a file.
-const START: &str = "cd / && exec 3>&2 2>/dev/null 4<\"$1\" 6<<'END' 7<<'CONF' && shift && /usr/bin/env -i \"$@\"
-127.0.0.1 localhost
-::1 localhost
-END
-multi on
-CONF
-IFS=: read -r _ _ group </proc/self/cgroup && exec /usr/bin/cat \"/sys/fs/cgroup$group/memory.events\" >&3";
+const START: &str = concat!(
+    "cd / && exec 3>&2 2>/dev/null 4<\"$1\" 6<<'END' 7<<'CONF' 8<<'GAI' && shift && /usr/bin/env -i \"$@\"\n",
+    names!(hosts),
+    "END\n",
+    names!(host_conf),
+    "CONF\n",
+    names!(gai_conf),
+    "GAI\nIFS=: read -r _ _ group </proc/self/cgroup && exec /usr/bin/cat \"/sys/fs/cgroup$group/memory.events\" >&3"
+);
 /// The worker takes the place of this shell when the first line arrives.
 const WAIT: &str = "echo ready && read -r _ && exec \"$@\"";
 
@@ -360,7 +362,11 @@ fn arguments(
     ]));
     args.extend(text(&["--ro-bind", "/usr", "/usr"]));
     args.extend(files);
-    for (file, place) in [("6", "/etc/hosts"), ("7", "/etc/host.conf")] {
+    for (file, place) in [
+        ("6", "/etc/hosts"),
+        ("7", "/etc/host.conf"),
+        ("8", "/etc/gai.conf"),
+    ] {
         args.extend(text(&["--perms", "0444", "--ro-bind-data", file, place]));
     }
     for (target, link) in [
@@ -1088,24 +1094,22 @@ fn only_known_places_in_proc_stay_visible() {
 #[test]
 fn every_sandbox_knows_the_same_names() {
     assert!(START.contains(
-        " 6<<'END' 7<<'CONF' && shift && /usr/bin/env -i \"$@\"\n\
-         127.0.0.1 localhost\n::1 localhost\nEND\nmulti on\nCONF\n"
+        " 6<<'END' 7<<'CONF' 8<<'GAI' && shift && /usr/bin/env -i \"$@\"\n\
+         127.0.0.1 localhost\n::1 localhost\nEND\n\
+         multi on\nCONF\nprecedence ::ffff:0:0/96 100\nGAI\nIFS="
     ));
-    let line = concat!(
-        r#"NAMES = {"/etc/hosts": b"127.0.0.1 localhost\n::1 localhost\n", "#,
-        r#""/etc/host.conf": b"multi on\n"}"#
-    );
-    for script in [
-        include_str!("../prepare/limits.py"),
-        include_str!("../verifier/collect.py"),
-        include_str!("../verifier/sandbox.py"),
-    ] {
-        assert!(script.contains(&format!("\n{line}\n")));
+    // The project verifier runs both the first script and its own.
+    for script in [crate::prepare::linux::CHECK, crate::verifier::SANDBOX] {
+        assert!(script.starts_with(
+            "NAMES = {'/etc/hosts': b'''127.0.0.1 localhost\n::1 localhost\n''', \
+             '/etc/host.conf': b'''multi on\n''', \
+             '/etc/gai.conf': b'''precedence ::ffff:0:0/96 100\n'''}\n\"\"\""
+        ));
     }
     // Other checks run the first two scripts, but only labs run this one.
     assert!(include_str!("../verifier/sandbox.py").contains(
         r#"
-        for path, content in NAMES.items():
+        for path, content in NAMES.items():  # From names.rs.
             args += ["--perms", "0444", "--ro-bind-data", str(handle(content)), path]
 "#
     ));
@@ -1114,7 +1118,8 @@ fn every_sandbox_knows_the_same_names() {
     let args = arguments("unit", "worker", &limits, 1, none, &[]).join(" ");
     let hosts = "--perms 0444 --ro-bind-data 6 /etc/hosts";
     let conf = "--perms 0444 --ro-bind-data 7 /etc/host.conf";
-    assert!(args.contains(&format!(" {hosts} {conf} ")));
+    let order = "--perms 0444 --ro-bind-data 8 /etc/gai.conf";
+    assert!(args.contains(&format!(" {hosts} {conf} {order} ")));
 }
 
 #[test]

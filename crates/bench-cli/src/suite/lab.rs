@@ -95,6 +95,19 @@ extern char **environ;
 
 static int readable(const char *path) { return open(path, O_RDONLY) >= 0; }
 
+// Whether a client of the second address finds a server at the first one.
+static int reaches(struct sockaddr_in at, struct sockaddr_in to) {
+    socklen_t size = sizeof at;
+    int server = socket(AF_INET, SOCK_STREAM, 0), client = socket(AF_INET, SOCK_STREAM, 0);
+    int ready = !bind(server, (struct sockaddr *)&at, size) && !listen(server, 1)
+        && !getsockname(server, (struct sockaddr *)&at, &size);
+    to.sin_port = at.sin_port;
+    ready = ready && !connect(client, (struct sockaddr *)&to, sizeof to);
+    close(server);
+    close(client);
+    return ready;
+}
+
 int main(void) {
     char line[32] = "";
     if (!fgets(line, sizeof line, stdin)) return 1;
@@ -116,10 +129,14 @@ int main(void) {
         inet_pton(AF_INET, "1.1.1.1", &to.sin_addr);
         int s = socket(AF_INET, SOCK_DGRAM, 0);
         found = s >= 0 && !connect(s, (struct sockaddr *)&to, sizeof to);
-        // Both addresses have to be there, so that every server can be found.
+        // Both addresses have to be there, so that every server can be found. A
+        // server at the name takes the first one, and so do some clients.
         struct addrinfo *row = NULL;
+        struct sockaddr_in home = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
         int families = 0;
-        found |= getaddrinfo("localhost", NULL, NULL, &row) != 0;
+        if (getaddrinfo("localhost", NULL, NULL, &row) || row->ai_family != AF_INET) return 1;
+        struct sockaddr_in first = *(struct sockaddr_in *)row->ai_addr;
+        found |= !reaches(first, home) || !reaches(home, first);
         for (; row; row = row->ai_next)
             families |= row->ai_family == AF_INET ? 1 : row->ai_family == AF_INET6 ? 2 : 4;
         found |= families != 3;

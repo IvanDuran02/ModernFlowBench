@@ -396,7 +396,7 @@ fn approval_binds_manifest_and_driver_contents() {
     );
     assert_ne!(record.digest(), make(b"changed").review().digest());
     let driver = serde_json::json!([
-        include_str!("limits.py"),
+        concat!(names!(python), include_str!("limits.py")),
         concat!(
             "QUERY = r'''\n",
             include_str!("python/query.py"),
@@ -622,11 +622,14 @@ def missing(family):
         socket.socket(family, socket.SOCK_DGRAM).close()
     except OSError as error:
         return error.errno == errno.EAFNOSUPPORT
-socket.create_server(("localhost", 0)).close()
-with socket.create_server(("::1", 0), family=socket.AF_INET6) as server:
-    socket.create_connection(("localhost", server.getsockname()[1])).close()
+# A server at the name takes the first address, and so do some clients.
+names = [row[4][0] for row in socket.getaddrinfo("localhost", 0, type=socket.SOCK_STREAM)]
+for at, to in [("::1", "localhost"), (names[0], "127.0.0.1"), ("127.0.0.1", names[0])]:
+    family = socket.AF_INET6 if ":" in at else socket.AF_INET
+    with socket.create_server((at, 0), family=family) as server:
+        socket.create_connection((to, server.getsockname()[1])).close()
 families = [n for n in (1, 2, 16, 17, 38, 40) if not missing(n)]
-if families == [1, 2, 16] and calls == [(-1, errno.EPERM)] * 2:
+if names == ["127.0.0.1", "::1"] and families == [1, 2, 16] and calls == [(-1, errno.EPERM)] * 2:
     signal.raise_signal(signal.SIGUSR1)
 "#,
             Error::Signal(10),
@@ -816,7 +819,7 @@ fn launch_only_uses_the_confined_helper() {
             "-p", "SystemCallErrorNumber=EPERM", "-p", "SystemCallArchitectures=native",
             "-p", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
             "/usr/bin/env", "-i", "/usr/bin/python3", "-I", "-S", "-c",
-            include_str!("limits.py"), &limits,
+            concat!(names!(python), include_str!("limits.py")), &limits,
             "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user",
             "--disable-userns", "--clearenv",
             "--setenv", "PATH", "/tools/bin:/usr/bin",

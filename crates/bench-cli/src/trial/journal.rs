@@ -34,6 +34,17 @@ const V4_SUBSCRIPTION: &str = concat!(
     include_str!("v3.sql"),
     include_str!("v4.sql")
 );
+const V5: &str = concat!(
+    include_str!("v1.sql"),
+    include_str!("v2.sql"),
+    include_str!("v5.sql")
+);
+const V5_SUBSCRIPTION: &str = concat!(
+    include_str!("v1.sql"),
+    include_str!("v2.sql"),
+    include_str!("v3.sql"),
+    include_str!("v5.sql")
+);
 
 /// Digests of the records of one attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +69,7 @@ pub(super) fn install(
     setup: &str,
     objects: &Objects,
     retries: Option<u64>,
+    installed: bool,
     computer: &computer::Computer,
 ) -> Result<DirectoryLock> {
     let lock = storage::lock(dir)?;
@@ -67,17 +79,17 @@ pub(super) fn install(
     let mut db = connect(&path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let schema = match retries {
-        Some(_) => V4_SUBSCRIPTION,
-        None => V4,
+        Some(_) => V5_SUBSCRIPTION,
+        None => V5,
     };
     tx.execute_batch(schema)?;
     keep(&tx, objects)?;
     if let Some(max) = retries {
-        tx.execute("INSERT INTO run VALUES(1,?,?)", (setup, max))?;
+        tx.execute("INSERT INTO run VALUES(1,?,?,?)", (setup, max, installed))?;
     } else {
-        tx.execute("INSERT INTO run VALUES(1,?)", [setup])?;
+        tx.execute("INSERT INTO run VALUES(1,?,?)", (setup, installed))?;
     }
-    computer::insert(&tx, 0, computer)?;
+    computer::insert(&tx, 0, None, computer)?;
     tx.commit()?;
     file.sync_all()?;
     for folder in dir.ancestors().take(2) {
@@ -113,6 +125,8 @@ pub(super) fn open(dir: &Path) -> Result<Connection> {
         3 => V3,
         4 if subscribed(&db)? => V4_SUBSCRIPTION,
         4 => V4,
+        5 if subscribed(&db)? => V5_SUBSCRIPTION,
+        5 => V5,
         _ => return Err(Error::Version),
     };
     Ok(storage::database(&path, schema)?)
@@ -134,6 +148,14 @@ pub(super) fn open_for(dir: &Path, plan: &super::Locked) -> Result<Connection> {
 
 pub(super) fn setup(db: &Connection) -> Result<String> {
     Ok(db.query_row("SELECT setup FROM run", [], |row| row.get(0))?)
+}
+
+/// Whether the worker is an installed program. Older journals do not say it.
+pub(super) fn installed(db: &Connection) -> Result<Option<bool>> {
+    if version(db)? < 5 {
+        return Ok(None);
+    }
+    Ok(db.query_row("SELECT installed FROM run", [], |row| row.get(0))?)
 }
 
 pub(super) fn object(db: &Connection, id: &str) -> Option<Vec<u8>> {

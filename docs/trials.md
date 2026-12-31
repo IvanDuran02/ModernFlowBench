@@ -52,8 +52,8 @@ If nobody knows whether a reply is still on its way, the attempt ends as `unsett
 
 | | |
 | --- | --- |
-| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, the [tools of a prepared project](#tools-of-a-prepared-project) and, for an installed worker, `/tools/agent` are read-only. `/etc` has at most two [links to approved compilers](prepare.md#which-tools-are-pinned). No other folder takes files. |
-| Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, no kind of socket except Unix, IPv4, IPv6 and Netlink, no [io_uring](prepare.md#review-a-rust-build), and no variable except `HOME`, `LANG`, `PATH`, those for a [supplied Cargo](#tools-of-a-prepared-project) and what a shell adds. |
+| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, the [tools of a prepared project](#tools-of-a-prepared-project) and, for an installed worker, `/tools/agent` are read-only. `/etc` has only a small `hosts` file and at most two [links to approved compilers](prepare.md#which-tools-are-pinned). No other folder takes files. |
+| Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, no [other kind of socket](prepare.md#review-a-rust-build) than Unix, IPv4, IPv6 and Netlink, no io_uring, and no variable except `HOME`, `LANG`, `PATH`, those for a [supplied Cargo](#tools-of-a-prepared-project) and what a shell adds. |
 | Rights | No capabilities, no new user namespaces, and no access to processes outside. |
 | Limits | Memory including all files, free space in each folder, processor time, processes and time. The same for all trials of a run and for every arm. The files of the largest arm are taken off the memory of all of them, so that no arm has less for its work because it starts with more. This stays so even if a worker deletes them. |
 
@@ -74,7 +74,11 @@ If Cargo is among them, `cargo test`, `cargo clippy` and `cargo fmt` work withou
 | `CARGO_NET_OFFLINE` | `true` | A dependency that is not in the lock fails at once with the name of the package. |
 | `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` | The compiler of the approved recipe | Cargo links with the approved file itself, not through `/etc/alternatives`. |
 
-A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. Workers get [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`, even if this computer or the project has them. Projects with registry packages are refused for now, because no worker gets the archives yet. A [pooled run](admission.md) takes no installation, so a plan that needs tools from outside `/usr` gives `Tools` unless their [copy](#copies-of-tools) is complete.
+A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. The coordinator supplies [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`. Projects with registry packages are refused for now, because no worker gets the archives yet.
+
+A worker still sees everything in `/usr/bin`. If the system has its own `cargo-clippy` or `cargo-nextest` there, `cargo clippy` or `cargo nextest` starts it, although the preparation does not include it. Every arm finds the same program, but nobody checks it. An update of it leaves only a [sign](#earlier-formats-and-edits).
+
+A new run needs the installation of every tool below `/tools`. Without one it gives `Tools`, even if another run has left a [copy](#copies-of-tools) of it. A [pooled run](admission.md) takes no installation, so it cannot start with such a plan.
 
 The coordinator checks the tools four times:
 
@@ -97,7 +101,7 @@ A worker can read in `/proc/self/mountinfo` where each of its files comes from. 
 | Complete | Each list of files has one folder, named by its digest. The files are hashed while they are copied to a temporary folder and once more after they were moved into place. Runs that start at once share one copy. |
 | Checked | Creating or opening a run hashes the whole copy. A missing or damaged file is made again from the installation, for example after `systemd-tmpfiles` deleted it. That service removes files in `/var/tmp` after 30 days by default, but leaves a folder alone while a run has it open. |
 | Never replaced by other bytes | An update of the toolchain does not affect a run with a complete copy. If a file is lost as well, opening gives `Tools` with its place. Install the old version, or prepare the project again and start a new run. |
-| Bounded | All copies together take at most 2 GiB, enough for three Rust toolchains, and 2 GiB of the disk stay free. The ones unused for longest go first, but never one that an open run uses. The toolchain and the installed program of one run have to fit together. If that is not enough, nothing is created or deleted, and `Space` says how many bytes are missing. |
+| Bounded | All copies together take at most 2 GiB, enough for three Rust toolchains, and 2 GiB of the disk stay free. A damaged file does not count while its replacement is made, but the disk needs space for both. The copies unused for longest go first, but never one that an open run uses. The toolchain and the installed program of one run have to fit together. If that is not enough, nothing is created or deleted, and `Space` says how many bytes are missing. |
 
 A new copy of a Rust toolchain took 1.1 seconds on [the measured host](prepare.md#what-the-lab-measured), and checking it again 0.3 seconds. It has 98 files with 646 MB.
 
@@ -294,7 +298,7 @@ If both cases were `unsettled`, the arm with the slower model would lose too few
 
 ## Private formats
 
-**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3` and versions 3 and 4 of the run journal, since a trial with OpenCode records its model, tokens and calls. `trial-3` becomes fixed with the first comparison in M3.7. The real calls in M3.6 are tests, and nobody has to be able to read their records later. The format was changed twice, to allow a `timeout` whose last call is `uncertain` and to allow `broken` calls. Earlier records keep their original bytes and digests.
+**All fields are private.** A changed field in a fixed format needs a new format name. `trial-2` is fixed. So are the [protocol v3](#private-executable-protocol-v3), `run-setup-3` and versions 3 to 5 of the run journal, since a trial with OpenCode records its model, tokens and calls. `trial-3` becomes fixed with the first comparison in M3.7. The real calls in M3.6 are tests, and nobody has to be able to read their records later. The format was changed twice, to allow a `timeout` whose last call is `uncertain` and to allow `broken` calls. Earlier records keep their original bytes and digests.
 
 The conventions are those of the [suite formats](suite.md#private-formats), and the [schema](../crates/bench-core/src/suite/schema.json) is shared with them. The frozen `run`, `attempt` and `capture` records are derived from these documents. They claim nothing that nobody observed. The first two versions have unknown agent identity and provenance, and no token reporting. In the third the [provider's own numbers](#reported-usage) count.
 
@@ -408,15 +412,21 @@ Earlier trials could list the same change under both `managed` and `protected`. 
 
 Version 2 of the run journal adds one append-only table. Its `activity.record` names the frozen attempt digest and `activity.digest` names the private activity object. These rows are committed with the result. Version 1 journals reopen without migration. The receipt and trial fields do not change.
 
-New runs of either kind use [version 4](../crates/bench-cli/src/trial/v4.sql). It adds the append-only table `computer` to the tables of version 2, or of version 3 for a subscription. The first row is from the start of the run. Another one follows before a launch if anything differs from the last row. It never stops a run. Read the rows with `Grades::computers`. Versions 1 to 3 continue without migration and have no such rows.
+New runs of either kind use [version 5](../crates/bench-cli/src/trial/v5.sql). It adds the append-only table `computer` to the tables of version 2, or of version 3 for a subscription. The first row is from the start of the run. The coordinator looks again before each launch and after each attempt that was launched, before it records the result. If anything differs from the last row, it adds another one. This never stops a run. Read the rows with `Grades::computers`.
 
 | Field | Meaning |
 | --- | --- |
-| `cell` | Zero-based place in the schedule whose launch came next. |
+| `cell` | Zero-based place in the schedule. Without an `attempt` it is the one whose launch came next. |
+| `attempt` | The attempt that had been launched when somebody noticed the change. Its worker may have seen both states. For an attempt whose coordinator was lost, the change can also have come later, until the run was opened again. |
 | `kernel` | Release of the running kernel, as in `uname -r`. |
 | `bin_ns`, `lib_ns` | When `/usr/bin` and `/usr/lib` last changed (`ctime`), in nanoseconds since 1970. |
+| `lib64_ns`, `multiarch_ns` | The same for `/usr/lib64` and `/usr/lib/x86_64-linux-gnu`, where Fedora and Debian have most libraries. Empty if there is no such folder. |
 
-A new row is a sign and no proof. Most system updates replace files in these two folders, but so does the installation of an unrelated program. A file rewritten in place or changed in a subfolder leaves no sign.
+A new row is a sign and no proof. Most system updates replace files in these folders, but so does the installation of an unrelated program. A file rewritten in place or changed in another subfolder leaves no sign.
+
+`run.installed` is 1 for a run with an [installed program](#private-executable-protocol-v3) and 0 for a script. After an update of the program, a lost attempt is recorded first even if a worker has left a copy of the program in its project.
+
+Earlier runs continue without migration. [Version 4](../crates/bench-cli/src/trial/v4.sql) looks only before a launch and only at the kernel, `/usr/bin` and `/usr/lib`, so its rows have no attempt and no other folders. Versions 1 to 3 have no such rows. None of them says which kind of worker a run has. If a worker has left an exact copy of the installed program, open such a run with the old program first.
 
 A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
 

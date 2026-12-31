@@ -104,6 +104,7 @@ fn record(dir: &Path, plan: &Locked, count: usize, example: Example) {
         run.digest(),
         run.objects(),
         None,
+        false,
         &computer("one", 1, 1),
     )
     .unwrap();
@@ -691,6 +692,7 @@ fn a_pending_attempt_needs_recovery() {
             run.digest(),
             run.objects(),
             None,
+            false,
             &computer("one", 1, 1),
         )
         .unwrap();
@@ -719,6 +721,7 @@ fn older_journals_keep_pause_warnings_on_both_summaries() {
             run.digest(),
             run.objects(),
             None,
+            false,
             &computer("one", 1, 1),
         )
         .unwrap();

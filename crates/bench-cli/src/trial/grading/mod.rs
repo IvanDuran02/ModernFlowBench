@@ -5,7 +5,7 @@
 
 mod cells;
 
-use super::{Computer, Error, Receipt, Result, journal};
+use super::{Error, Noted, Receipt, Result, journal};
 use crate::broker::storage::{self, DirectoryLock};
 use modernflowbench_core::suite::{
     Controls, Driver, End, Grade, Grader, Locked, Refusal, Run, Stamp, Trial,
@@ -185,10 +185,10 @@ impl<'p> Grades<'p> {
         )
     }
 
-    /// Signs of a change on the computer of this run, each with the first
-    /// place after it. The first one is from the start. A run of an earlier
-    /// version has none. A change of any other file in `/usr` stays unseen.
-    pub fn computers(&self) -> Result<Option<Vec<(usize, Computer)>>> {
+    /// Signs of a change on the computer of this run, in order. The first one
+    /// is from the start. The oldest runs have none. A change of any other file
+    /// in `/usr` stays unseen.
+    pub fn computers(&self) -> Result<Option<Vec<Noted>>> {
         journal::computer::noted(&self.trials()?)
     }
 

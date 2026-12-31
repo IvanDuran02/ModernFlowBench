@@ -571,7 +571,7 @@ CASES = [
      "a_mount_needs_a_place_that_names_nobody"),
     ("cli", "trial/extra.rs", "program.tools = copies.keep(&program.tools).map_err(Error::Tools)?;", "let _ = copies;",
      "installed_program_is_never_a_trial_copy"),
-    ("cli", "trial/mod.rs", "        runner.recover()?;\n        if !same {", "        Extra::new(plan)?.supply(&runner.host.copies(), plan, None, &tools)?;\n        runner.recover()?;\n        if !same {",
+    ("cli", "trial/mod.rs", "        runner.recover()?;\n        if !same {", "        Extra::new(plan).supply(&*runner.host, plan, None, &tools)?;\n        runner.recover()?;\n        if !same {",
      "a_lost_attempt_is_recorded_before_the_tools_are_checked"),
     ("cli", "trial/mod.rs", "Some(route) => &route.settings_digest,", "Some(_) => agent.settings_digest(),",
      "a_lost_attempt_is_recorded_before_the_program_is_checked"),

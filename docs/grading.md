@@ -157,16 +157,16 @@ The sandbox has a higher out-of-memory kill priority than the outside observer. 
 
 ### When other programs get in the way
 
-Time limits are wall time, so other programs can make a correct solution miss one. They can also use up the memory that it needs. **Neither counts against a solution.** The observation is lost, the grade is `invalid/grader`, and the same trial can be graded again when the computer is quiet.
+Time limits are wall time, so other programs can make a correct solution miss one. They can also use up the memory that it needs. **Neither counts against a solution.** The observation is lost, the grade is `invalid/grader`, and the same trial can be graded again when the computer is quiet. `bench run` [does not do that yet](https://github.com/IvanDuran02/ModernFlowBench/issues/244): it keeps the first grade, so such a place stays without a verdict.
 
 | `Grade::outside()` | When |
 | --- | --- |
 | `Processors(n)` | A time limit stopped a build, a test run or a question, while others used `n` percent of all processors. That is more than a tenth of them and more than half of one. |
 | `Memory` | The kernel killed a program for lack of memory, but the service had not reached its own limit. |
 
-- **Other programs** are those in other control groups, and in a virtual machine the time that its host took away. A project cannot start or ask a program there, so this load counts at once. Only the time of the stopped build, test run or question matters.
-- **Work that a project can cause itself** counts only if it goes on without the project. The kernel charges packets to nobody, a crash keeps the crash handler in `system.slice` busy, and `bench` and the service managers work for every sandbox. If the load is only above the limit together with this work, the verifier stops the program, waits half a second and then measures at most two half seconds. If one of them is quiet, the load ended with the program and is no excuse. After a program whose processes crashed all the time with 20 MiB each, the crash handler was quiet after one second.
-- **A solution that hangs** gets the same grade on a busy computer, because nobody can tell it from a slow one there. On a quiet computer it loses, even if it floods the kernel with packets or crashes all the time.
+- **Other programs** count at once, also those that you started next to `bench` in the same terminal. A project cannot start or ask any of them. In a virtual machine the time that its host took away counts too. Only the time of the stopped build, test run or question matters.
+- **Work that a project can cause itself** counts only if it goes on without the project. The kernel charges packets to nobody, a crash keeps the crash handler among the system services (`system.slice`) busy, and `bench` itself and the service managers work for every sandbox. If the load is only above the limit together with this work, the verifier stops the program, waits half a second and then measures at most two half seconds. If one of them is quiet, the load ended with the program and is no excuse. After a program whose processes crashed all the time with 20 MiB each, the crash handler was quiet after one second.
+- **A solution that hangs** gets the same grade on a busy computer, because nobody can tell it from a slow one there. On a quiet computer it loses. That also held for every program with which we tried to cause load, for example with packets or constant crashes, on one computer with 24 processors. A project that still finds a way, such as work that goes on for more than a second after it, or a virtual machine whose host takes away time because the project asks for so much, gets `invalid/grader` instead of a loss. It never gets a pass.
 - **The rule never looks at an answer or at the arm.** It applies when a limit stops a program, for solutions and controls alike. An answer in time always counts, also on a busy computer.
 - **If the service also reached its own memory limit,** the missing answer counts.
 
@@ -178,7 +178,7 @@ Time limits are wall time, so other programs can make a correct solution miss on
 
 **Three cases that nobody notices:**
 
-- Work of the kernel or of a system service that slows a solution down and ends in the same moment, in both observations.
+- Load from the kernel or a system service that ends, or pauses for about half a second, within one and a half seconds after the limit, in both observations. Containers of Docker usually run among the system services too, so stop them before you grade.
 - A project test that measures time itself can fail under load. Do not select such a test for a task.
 - If a container or the whole user session has its own processor limit, other programs in there can use it up and still stay below a tenth of the computer. Grade without such a limit.
 

@@ -626,10 +626,13 @@ def the_processors():
     services work, and the kernel's own work belongs to no group."""
     ticks = "cpu  100 20 30 5000 700 4 5 6 80 90\ncpu0 1 1 1 1 1 1 1 1 1 1\n"
     groups = {"user.slice": 900_000, "machine.slice": 200_000, "system.slice": 300_000, "init.scope": 100_000}
-    inner = {"user.slice/unit": 400_000, "user.slice/bench": 50_000, "user.slice/init.scope": 20_000}
+    inner = {"user.slice/unit": 400_000, "user.slice/init.scope": 20_000}
     files = {f"/sys/fs/cgroup/{name}/cpu.stat": f"usage_usec {used}\nuser_usec 1\n"
              for name, used in {**groups, **inner}.items()}
     files["/proc/stat"] = ticks
+    # The program can choose its name. Then come its state, ten other fields,
+    # its own time and that of the kernel for it, and the time of its children.
+    files["/proc/7/stat"] = f"7 (a) S 1 2) S {'9 ' * 10}3 2 40 50 {'9 ' * 30}"
 
     def find(folder, pattern):
         assert (str(folder), pattern) == ("/sys/fs/cgroup", "*/cpu.stat"), "the first groups contain all others"
@@ -637,10 +640,10 @@ def the_processors():
 
     with patch.object(Path, "read_text", lambda path: files[str(path)]), patch.object(Path, "glob", find), \
             patch("os.sysconf", {"SC_CLK_TCK": 100}.get):
-        unit, *helpers = (Path("/sys/fs/cgroup") / name for name in inner)
-        seen = observer["processors"](unit, helpers)
+        unit, manager = (Path("/sys/fs/cgroup") / name for name in inner)
+        seen = observer["processors"](unit, [Path("/proc/7"), manager])
     programs, others, every = (round(seconds, 6) for seconds in seen)
-    assert programs == 0.69, "programs of users and machines without the helpers, and what the host of this computer took"
+    assert programs == 0.69, "programs of users and machines without this service and its helpers, and what the host took"
     assert others == 1.25, "user, nice, system, irq, softirq and steal of the others"
     assert every == 58.65, "the time of all processors"
 
@@ -652,21 +655,22 @@ def no_guess():
     """Without one of its counters the observer ends with an error, and the
     observation is lost."""
     whole = {"pids.events": "max 0\n", "memory.events": "max 0\noom 0\noom_kill 0\n", "cpu.stat": "usage_usec 1\n",
-             "stat": "cpu  1 1 1 1 1 1 1 1 1 1\n"}
+             "stat": "cpu  1 1 1 1 1 1 1 1 1 1\n", "7": f"7 (bench) S {'1 ' * 40}"}
 
     def read(files):
         def text(path):
-            if path.name not in files:
+            name = "7" if path == Path("/proc/7/stat") else path.name
+            if name not in files:
                 raise FileNotFoundError(path)
-            return files[path.name]
+            return files[name]
 
         with patch.object(Path, "read_text", text), patch.object(Path, "glob", return_value=[]):
-            return observer["events"](Path("/unit")), observer["processors"](Path("/unit"), [])
+            return observer["events"](Path("/unit")), observer["processors"](Path("/unit"), [Path("/proc/7")])
 
     assert read(whole)[0] == (0, 0, 0), "all counters are there"
     for name, text in whole.items():
         lines = text.splitlines(True)
-        for cut in [None, *range(len(lines))] if name != "stat" else [None]:
+        for cut in [None, *range(len(lines))] if name not in ("stat", "7") else [None]:
             files = {key: value for key, value in whole.items() if key != name}
             if cut is not None:
                 files[name] = "other 0\n" + "".join(lines[:cut] + lines[cut + 1:])
@@ -781,14 +785,14 @@ def the_job_decides():
     """The service reads the deadlines and the mode from the job."""
     for strict in [False, True]:
         seen = []
-        sent = dict(stage_seconds=7, question_seconds=2, strict=strict, inputs=[], controller="0::/user.slice/bench\n")
+        sent = dict(stage_seconds=7, question_seconds=2, strict=strict, inputs=[], controller=7)
         with patch.dict(observer["main"].__globals__, enforced=lambda *_: True, observe=lambda *args: seen.append(args)), \
                 patch.object(Path, "read_text", return_value="0::/user.slice/user@7.service/unit\n"), patch("signal.signal"), \
                 patch("sys.argv", ["", "{}", "launcher"]), patch("sys.stdin", io.StringIO(json.dumps(sent))), \
                 patch("sys.stdout", io.StringIO()):
             observer["main"]()
         users = Path("/sys/fs/cgroup/user.slice")
-        helpers = [users / "bench", users / "user@7.service/init.scope"]
+        helpers = [Path("/proc/7"), users / "user@7.service/init.scope"]
         assert seen == [(users / "user@7.service/unit", ["launcher"], dict(inputs=[]), 7, 2, strict, helpers)], seen
 
     def crowded(*_):

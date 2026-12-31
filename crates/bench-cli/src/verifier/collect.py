@@ -62,6 +62,15 @@ def events(group):
             counter(group, "memory.events", "oom"))
 
 
+def spent(place):
+    """Processor time in seconds of a control group, or of one process in /proc."""
+    if place.parent == Path("/proc"):
+        # The name of the program is in brackets and can contain anything.
+        user, system = (place / "stat").read_text().rpartition(")")[2].split()[11:13]
+        return (int(user) + int(system)) / os.sysconf("SC_CLK_TCK")
+    return counter(place, "cpu.stat", "usage_usec") / 1e6
+
+
 def processors(group, helpers):
     """Seconds since the start of the computer: what other programs used, what
     everything but this service used, and what all processors had. What this
@@ -70,14 +79,13 @@ def processors(group, helpers):
     # user, nice, system, idle, iowait, irq, softirq and steal
     ticks = [int(n) for n in Path("/proc/stat").read_text().split(maxsplit=9)[1:9]]
     ticks = [n / os.sysconf("SC_CLK_TCK") for n in ticks]
-    own, *helping = (counter(folder, "cpu.stat", "usage_usec") / 1e6 for folder in [group, *helpers])
+    own, helping = spent(group), sum(map(spent, helpers))
     # Nothing in the sandbox can start or ask a program in these groups. But it
     # makes work for the helpers, a crash keeps the system's services busy, and
     # packets the kernel, which charges them to nobody.
     groups = [path.parent for path in Path("/sys/fs/cgroup").glob("*/cpu.stat")]
-    programs = sum(counter(other, "cpu.stat", "usage_usec") for other in groups
-                   if other.name not in ("init.scope", "system.slice")) / 1e6
-    return programs - own - sum(helping) + ticks[7], sum(ticks) - ticks[3] - ticks[4] - own, sum(ticks)
+    programs = sum(spent(other) for other in groups if other.name not in ("init.scope", "system.slice"))
+    return programs - own - helping + ticks[7], sum(ticks) - ticks[3] - ticks[4] - own, sum(ticks)
 
 
 def crowded(used, every):
@@ -297,7 +305,7 @@ def observe(group, args, job, seconds, per_question, strict=False, helpers=()):
     """In a grade, a program that a limit stops gives no answer. When examples
     show what the checks can do, it shows nothing, so a strict run is lost.
     Every run is lost if others on the computer can be the reason. These are
-    not the groups in `helpers`, which work for this service."""
+    not the `helpers`, which work for this service."""
     def since(start):
         return [now - then for now, then in zip(processors(group, helpers), start)]
 
@@ -352,13 +360,8 @@ def observe(group, args, job, seconds, per_question, strict=False, helpers=()):
     return collect(job, run)
 
 
-def folder(line):
-    """Where the control group in a file like /proc/self/cgroup is."""
-    return Path("/sys/fs/cgroup" + line.strip().split("::")[1])
-
-
 def main():
-    group = folder(Path("/proc/self/cgroup").read_text())
+    group = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().strip().split("::")[1])
     limits = json.loads(sys.argv[1])
     if not enforced(group, limits):
         sys.exit(1)
@@ -367,8 +370,9 @@ def main():
     seconds = job.pop("stage_seconds")
     per_question = job.pop("question_seconds")
     strict = job.pop("strict")
-    # Whoever asked for this, and the user's service manager.
-    helpers = [folder(job.pop("controller")),
+    # The process that asked for this, but nothing that runs beside it, and the
+    # user's service manager.
+    helpers = [Path("/proc") / str(job.pop("controller")),
                *(parent / "init.scope" for parent in group.parents if parent.name.startswith("user@"))]
     try:
         answer = observe(group, sys.argv[2:], job, seconds, per_question, strict, helpers)

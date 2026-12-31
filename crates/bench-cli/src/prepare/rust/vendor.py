@@ -55,7 +55,7 @@ def entries(data):
     """The path, mode and size of each file. Whoever gets one has to read the
     bytes of the file before the next one."""
     long = None
-    while any(head := data.read(512)):
+    while (head := data.read(512)) and head != bytes(512):
         # The checksum counts its own field as spaces.
         if number(head[148:156]) != sum(head[:148]) + 8 * ord(" ") + sum(head[156:]) or len(head) != 512:
             raise ValueError("wrong checksum of a header")

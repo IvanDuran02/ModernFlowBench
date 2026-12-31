@@ -116,9 +116,9 @@ Programs disagree about unusual archives, often without an error. A file could t
 | Entry | A regular file. A long name of up to 4 KiB can come before it. No folders, links or extended (pax) headers. |
 | Path | UTF-8 below the folder of the package, without empty parts, `.`, `..` or a `/` at the end |
 | Mode | The owner can read and write the file. Only the owner's right to execute it is kept. |
-| End | Up to 64 KiB of zeros |
+| End | The end of the data or an empty block, then up to 64 KiB of zeros |
 
-A file named `.cargo-ok` in an archive is left out, as Cargo does. Times and other rights are not kept. We compared the result with the real Cargo 1.100, with folders and modes, for the 58 packages of this repository, one made by `cargo package`, 86 odd archives and 4,400 random ones. Whatever the helper accepted was the same.
+A file named `.cargo-ok` in an archive is left out, as Cargo does. Times and other rights are not kept. We compared the result with the real Cargo 1.100, with folders and modes, for the 58 packages of this repository, one made by `cargo package`, 89 odd archives and 5,300 random ones. Whatever the helper accepted was the same.
 
 **Compiling the packages can need more than the default limits.** A project with one synthetic package of 400 small generic functions already needed about 780 MiB, while a build has 512 MiB by default. It then ends with `Sandbox`, and `bench prepare` suggests a higher `--memory-mib` or `--timeout-seconds`. The build folder counts against `scratch_bytes`.
 

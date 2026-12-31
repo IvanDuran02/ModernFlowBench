@@ -334,7 +334,7 @@ for name, change in {
         "negative size": second(124, b"\xff" * 12), "binary mode": second(100, b"\x80\0\0\0\0\0\x01\xed"),
         "cut padding": lambda whole: whole[:1600], "cut file": lambda whole: whole[:1538],
         "file after the end": lambda whole: whole[:1024] + bytes(512) + whole[1024:],
-        "long end": lambda whole: whole[:2048] + bytes(512 + 65537)}.items():
+        "cut end": lambda whole: whole[:2048] + bytes(300), "long end": lambda whole: whole[:2048] + bytes(512 + 65537)}.items():
     assert sent(plain, program, change=change) is None, f"accepted: {name}"
 assert sent(plain, program, data=b"", change=lambda whole: whole[:812]) is None, "cut header"
 

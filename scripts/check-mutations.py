@@ -4296,6 +4296,8 @@ CASES = [
      "check-prepared.py"),
     ("cli", "prepare/rust/vendor.py", "if magic == USTAR and start:", "if False:",
      "check-prepared.py"),
+    ("cli", "prepare/rust/vendor.py", "while (head := data.read(512)) and head != bytes(512):", "while any(head := data.read(512)):",
+     "check-prepared.py"),
     ("cli", "prepare/rust/vendor.py", "if long is not None or any(data.read(65536))", "if any(data.read(65536))",
      "check-prepared.py"),
     ("cli", "prepare/rust/vendor.py", "any(data.read(65536)) or data.read(1)", "data.read(65536) is None or data.read(1)",

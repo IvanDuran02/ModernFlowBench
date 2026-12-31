@@ -398,7 +398,7 @@ fn approval_binds_manifest_and_driver_contents() {
     );
     assert_ne!(record.digest(), make(b"changed").review().digest());
     let driver = serde_json::json!([
-        include_str!("limits.py"),
+        concat!(names!(python), include_str!("limits.py")),
         concat!(
             "QUERY = r'''\n",
             include_str!("python/query.py"),
@@ -616,7 +616,7 @@ fn rust_library() {
         ),
         // The signal says that a build gets no other kinds of sockets, and none
         // of these calls. The kernel itself would only miss an address. But a
-        // test can start a server at `localhost`.
+        // test can start a server at either address of `localhost`.
         (
             r#"import ctypes, errno, signal, socket
 libc = ctypes.CDLL(None, use_errno=True)
@@ -627,9 +627,14 @@ def missing(family):
         socket.socket(family, socket.SOCK_DGRAM).close()
     except OSError as error:
         return error.errno == errno.EAFNOSUPPORT
-socket.create_server(("localhost", 0)).close()
+# A server at the name takes the first address, and so do some clients.
+names = [row[4][0] for row in socket.getaddrinfo("localhost", 0, type=socket.SOCK_STREAM)]
+for at, to in [("::1", "localhost"), (names[0], "127.0.0.1"), ("127.0.0.1", names[0])]:
+    family = socket.AF_INET6 if ":" in at else socket.AF_INET
+    with socket.create_server((at, 0), family=family) as server:
+        socket.create_connection((to, server.getsockname()[1])).close()
 families = [n for n in (1, 2, 16, 17, 38, 40) if not missing(n)]
-if families == [1, 2, 16] and calls == [(-1, errno.EPERM)] * 2:
+if names == ["127.0.0.1", "::1"] and families == [1, 2, 16] and calls == [(-1, errno.EPERM)] * 2:
     signal.raise_signal(signal.SIGUSR1)
 "#,
             Error::Signal(10),
@@ -814,13 +819,14 @@ fn launch_only_uses_the_confined_helper() {
         assert_eq!(launch.get_current_dir(), Some(Path::new("/")));
         assert!(launch.get_envs().next().is_none());
         let limits = serde_json::json!(custom).to_string();
-        let observer = include_str!("limits.py");
-        let stream = format!("__name__ = 'unpack'\n{observer}\nsys.exit(main(stream))");
+        let observer = concat!(names!(python), include_str!("limits.py"));
+        let stream = concat!(
+            "__name__ = 'unpack'\n",
+            include_str!("limits.py"),
+            "\nsys.exit(main(stream))"
+        );
         let (unit, observer) = match job {
-            "unpack" => (
-                "--unit=mfb-unpack-00000000000000000000000000000001",
-                &*stream,
-            ),
+            "unpack" => ("--unit=mfb-unpack-00000000000000000000000000000001", stream),
             _ => (
                 "--unit=mfb-prepare-00000000000000000000000000000001",
                 observer,

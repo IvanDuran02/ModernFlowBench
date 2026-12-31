@@ -183,7 +183,8 @@ folder = {"app.py": code, "db/seed.sql": "x", "db/migrations/README.md": "x"}
 expect([("migration", [])], folder, "app.py")
 expect("db/migrations", {**folder, "db/migrations/1.sql": "x"}, "app.py", key="migration")
 
-observer = runpy.run_path(str(helpers / "limits.py"))
+etc = {f"/etc/{name}": name.encode() for name in ["hosts", "host.conf", "gai.conf"]}
+observer = runpy.run_path(str(helpers / "limits.py"), init_globals={"NAMES": etc})
 launch, stream = observer["launch"], observer["stream"]
 outcome = runpy.run_path(str(helpers / "build.py"))["outcome"]
 with tempfile.TemporaryDirectory() as folder:
@@ -203,10 +204,12 @@ with tempfile.TemporaryDirectory() as folder:
             assert not start.called, f"launched with changed {name}"
             (group / name).write_text(value)
         assert launch(group, expected["limits"], []) == b"failed", "matching limits"
-        hosts, = start.call_args.kwargs["pass_fds"]
-        assert start.call_args.args[0] == [
-            "/usr/bin/bwrap", "--perms", "0444", "--ro-bind-data", str(hosts), "/etc/hosts"], "wrong launcher"
-        assert os.read(hosts, 99) == b"127.0.0.1 localhost\n::1 localhost\n", "names in the sandbox"
+        files = start.call_args.kwargs["pass_fds"]
+        assert len(files) == len(etc), "every file for the names"
+        mounts = [part for path, file in zip(etc, files)
+                  for part in ("--perms", "0444", "--ro-bind-data", str(file), path)]
+        assert start.call_args.args[0] == ["/usr/bin/bwrap", *mounts], "wrong launcher"
+        assert [os.read(file, 99) for file in files] == [*etc.values()], "names in the sandbox"
         events.write_text("max 1\n")
         assert launch(group, expected["limits"], []) == b"tasks", "denied fork"
         child.wait.return_value = 1

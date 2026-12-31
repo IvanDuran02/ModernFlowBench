@@ -1308,7 +1308,16 @@ fn main() {
         "slow" => std::thread::sleep(std::time::Duration::from_secs(60)),
         "crash" => { println!("PASS"); std::process::exit(2); }
         "large" => print!("{}", "x".repeat(65537)),
-        "local" => print!("{}", std::net::TcpListener::bind("localhost:0").is_ok()),
+        "local" => {
+            use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+            // Some clients only take the first address.
+            let first = ("localhost", 0).to_socket_addrs().unwrap().next().unwrap().ip().to_string();
+            let pairs = [("127.0.0.1", "localhost"), ("::1", "localhost"), ("localhost", "127.0.0.1"), ("127.0.0.1", &first)];
+            print!("{}", pairs.iter().all(|(at, to)| {
+                let server = TcpListener::bind((*at, 0)).unwrap();
+                TcpStream::connect((*to, server.local_addr().unwrap().port())).is_ok()
+            }))
+        }
         _ => print!("{}", units::cost(question.parse().unwrap())),
     }
 }"#

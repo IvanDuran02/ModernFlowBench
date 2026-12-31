@@ -1,4 +1,7 @@
 //! Single-worker offline controller for the pinned inventory benchmark.
+#[macro_use]
+mod names;
+
 pub mod adapters;
 pub mod admission;
 pub mod broker;

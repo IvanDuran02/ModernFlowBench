@@ -38,7 +38,8 @@ with open("/tmp/extra/Cargo.toml", "a") as file:
 def compiled(name, text):
     with open("/tmp/source." + name, "w") as file:
         file.write(text)
-    if not os.path.exists("/usr/bin/" + name):
+    # On Debian this is a link, which leads nowhere if the sandbox lacks its place.
+    if not os.path.lexists("/usr/bin/" + name):
         return 7
     subprocess.run(["/etc/alternatives/" + name, "-xc++" if name == "c++" else "-xc",
                     "/tmp/source." + name, "-o", "/tmp/program"], check=True)

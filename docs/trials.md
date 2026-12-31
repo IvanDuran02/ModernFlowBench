@@ -52,7 +52,7 @@ If nobody knows whether a reply is still on its way, the attempt ends as `unsett
 
 | | |
 | --- | --- |
-| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, the [tools of a prepared project](#tools-of-a-prepared-project) and, for an installed worker, `/tools/agent` are read-only. `/etc` has only a small `hosts` file and at most two [links to approved compilers](prepare.md#which-tools-are-pinned). No other folder takes files. |
+| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, the [tools of a prepared project](#tools-of-a-prepared-project) and, for an installed worker, `/tools/agent` are read-only. `/etc` has only the three small files for [`localhost`](prepare.md#review-a-rust-build) and at most two [links to approved compilers](prepare.md#which-tools-are-pinned). No other folder takes files. |
 | Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, no [other kind of socket](prepare.md#review-a-rust-build) than Unix, IPv4, IPv6 and Netlink, no io_uring, and no variable except `HOME`, `LANG`, `PATH`, those for a [supplied Cargo](#tools-of-a-prepared-project) and what a shell adds. |
 | Rights | No capabilities, no new user namespaces, and no access to processes outside. |
 | Limits | Memory including all files, free space in each folder, processor time, processes and time. The same for all trials of a run and for every arm. The files of the largest arm are taken off the memory of all of them, so that no arm has less for its work because it starts with more. This stays so even if a worker deletes them. |
@@ -426,7 +426,7 @@ A new row is a sign and no proof. Most system updates replace files in these fol
 
 `run.installed` is 1 for a run with an [installed program](#private-executable-protocol-v3) and 0 for a script. After an update of the program, a lost attempt is recorded first even if a worker has left a copy of the program in its project.
 
-Earlier runs continue without migration. [Version 4](../crates/bench-cli/src/trial/v4.sql) looks only before a launch and only at the kernel, `/usr/bin` and `/usr/lib`, so its rows have no attempt and no other folders. Versions 1 to 3 have no such rows. None of them says which kind of worker a run has. If a worker has left an exact copy of the installed program, open such a run with the old program first.
+Earlier runs need no migration. But a build with [another sandbox](#when-something-is-refused) refuses them with `Version`, so finish a run with the build that started it. [Version 4](../crates/bench-cli/src/trial/v4.sql) looks only before a launch and only at the kernel, `/usr/bin` and `/usr/lib`, so its rows have no attempt and no other folders. Versions 1 to 3 have no such rows. None of them says which kind of worker a run has. If a worker has left an exact copy of the installed program, open such a run with the old program first.
 
 A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
 

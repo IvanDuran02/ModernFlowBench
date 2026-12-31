@@ -1,71 +1,112 @@
 """Inside Bubblewrap. Send the files of registry archives to the host, which
-checks every path and size again and writes them itself. The files have to be
-the ones that Cargo unpacks. So an archive is refused if Python could read it
-differently. Cargo itself never writes such an archive."""
-import gzip
+checks every path and size again and writes them itself. They have to be exactly
+what Cargo unpacks. So this accepts only the few forms of an archive that
+`cargo package` writes. General readers accept more and take some of it
+differently from Cargo, without an error."""
+import io
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
+import re
 import sys
-import tarfile
 import zlib
 
-MAX_MEMBERS = 20_000
+MAX_FILES = 20_000
+MAX_NAME = 4096
+GNU, USTAR = b"ustar  \0", b"ustar\x0000"
 # Never in the output, where it could pass for the end of a file.
 REFUSED = 3
 
 
-class Entry(tarfile.TarInfo):
-    @classmethod
-    def fromtarfile(cls, archive):
-        """At a header that Python cannot read, the list of files would just
-        end. Cargo reads on or reports an error."""
-        try:
-            return super().fromtarfile(archive)
-        except (tarfile.InvalidHeaderError, tarfile.TruncatedHeaderError) as error:
-            raise ValueError("unreadable entry") from error
+class Unpacked(io.RawIOBase):
+    """The contents of a file that is exactly one complete gzip part."""
+
+    def __init__(self, file):
+        self.file, self.part = file, zlib.decompressobj(wbits=31)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        data = b""
+        while not data and not self.part.eof:
+            packed = self.part.unconsumed_tail or self.file.read(4096)
+            data = self.part.decompress(packed, len(buffer))
+            if not packed and not data:
+                raise ValueError("the compressed data is cut")
+        if not data and (self.part.unused_data or self.file.read(1)):
+            raise ValueError("something follows the compressed data")
+        buffer[:len(data)] = data
+        return len(data)
 
 
-def complete(archive):
-    """Cargo ignores what follows the first compressed part, Python does not."""
-    part = zlib.decompressobj(wbits=31)
-    with archive.open("rb") as file:
-        # One block can grow to 4 MiB.
-        while block := file.read(4096):
-            part.decompress(block)
-    if not part.eof or part.unused_data:
-        raise ValueError("expected one complete compressed part")
+def exactly(data, size):
+    if len(block := data.read(size)) != size:
+        raise ValueError("the archive is cut")
+    return block
+
+
+def number(field):
+    if not (digits := re.fullmatch(rb"([0-7]+)[ \0]*", field)):
+        raise ValueError("not an octal number")
+    return int(digits[1], 8)
+
+
+def entries(data):
+    """The path, mode and size of each file. Whoever gets one has to read the
+    bytes of the file before the next one."""
+    long = None
+    while any(head := data.read(512)):
+        # The checksum counts its own field as spaces.
+        if number(head[148:156]) != sum(head[:148]) + 8 * ord(" ") + sum(head[156:]) or len(head) != 512:
+            raise ValueError("wrong checksum of a header")
+        kind, magic, size = head[156:157], head[257:265], number(head[124:136])
+        if magic not in (GNU, USTAR):
+            raise ValueError("unknown format")
+        if kind == b"L" and long is None and size <= MAX_NAME:
+            long = exactly(data, size).removesuffix(b"\0")
+            exactly(data, -size % 512)
+            continue
+        if kind not in (b"0", b"\0"):
+            raise ValueError("not a regular file")
+        name, start = (field.split(b"\0")[0] for field in (head[:100], head[345:500]))
+        if magic == USTAR and start:
+            name = start + b"/" + name
+        yield (name if long is None else long).decode(), number(head[100:108]), size
+        exactly(data, -size % 512)
+        long = None
+    # Cargo stops at the first empty block too.
+    if long is not None or any(data.read(65536)) or data.read(1):
+        raise ValueError("something follows the last file")
 
 
 def send(archives, output):
     """Before the bytes of each file comes a line with its package folder, its
     path in there, whether it is executable and its size."""
-    members = 0
+    count = 0
     for archive in sorted(archives.iterdir()):
-        complete(archive)
-        with gzip.open(archive) as packed, tarfile.open(fileobj=packed, mode="r|", tarinfo=Entry) as source:
-            for member in source:
-                members += 1
-                package, *path = PurePosixPath(member.name).parts or [""]
-                # Python also applies a field for the start of a path to formats
-                # that do not have it. Then the package folder comes twice.
-                if members > MAX_MEMBERS or package != archive.stem or package in path or member.pax_headers:
-                    raise ValueError("invalid archive entry")
-                if member.isdir() and not member.size:
-                    continue
-                if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or member.name.endswith("/"):
-                    raise ValueError("expected a regular package file")
-                if path[-1:] == [".cargo-ok"]:
-                    # Cargo leaves it out, because it writes its own.
-                    continue
-                header = [package, "/".join(path), bool(member.mode & 0o111), member.size]
-                output.write(json.dumps(header).encode() + b"\n")
-                with source.extractfile(member) as data:
-                    while block := data.read(65536):
+        with archive.open("rb") as file, io.BufferedReader(Unpacked(file), 1 << 16) as data:
+            for name, mode, size in entries(data):
+                count += 1
+                package, *path = name.split("/")
+                if count > MAX_FILES or package != archive.stem or not path or {"", ".", ".."} & {*path} or "\0" in name:
+                    raise ValueError("invalid path")
+                # Old versions of Cargo also store the type of the file here.
+                if mode & ~0o100777 or mode & 0o600 != 0o600:
+                    raise ValueError("unusual mode")
+                # Cargo leaves this name out in every folder. The host adds its own.
+                kept = path[-1] != ".cargo-ok"
+                if kept:
+                    header = [package, "/".join(path), bool(mode & 0o100), size]
+                    output.write(json.dumps(header).encode() + b"\n")
+                while size:
+                    block = exactly(data, min(size, 65536))
+                    size -= len(block)
+                    if kept:
                         output.write(block)
 
 
 if __name__ == "__main__":
     try:
         send(Path("/packages"), sys.stdout.buffer)
-    except (ValueError, tarfile.TarError, zlib.error):
+    except (ValueError, zlib.error):
         sys.exit(REFUSED)

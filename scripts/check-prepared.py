@@ -255,93 +255,121 @@ unpack = runpy.run_path(str(helpers / "rust/vendor.py"))
 
 
 def sent(*members, data=b"unit", change=lambda raw: raw, form=tarfile.GNU_FORMAT):
-    """What the helper sends for one archive, or None if it refuses it."""
+    """What the helper sends for one archive, or None if it refuses it. The
+    change gets the bytes before they are compressed."""
+    whole = io.BytesIO()
+    with tarfile.open(fileobj=whole, mode="w", format=form) as archive:
+        for name, kind, mode in members:
+            member = tarfile.TarInfo(name)
+            member.type, member.mode, member.linkname = kind, mode, "marker"
+            member.size = len(data) if kind == tarfile.REGTYPE else 0
+            archive.addfile(member, io.BytesIO(data))
+    return received(gzip.compress(change(whole.getvalue())))
+
+
+def received(raw):
     with tempfile.TemporaryDirectory() as folder:
-        file = Path(folder, "unit-1.crate")
-        with tarfile.open(file, "w:gz", format=form) as archive:
-            for name, kind, mode in members:
-                member = tarfile.TarInfo(name)
-                member.type, member.mode, member.linkname = kind, mode, "marker"
-                member.size = len(data) if kind == tarfile.REGTYPE else 0
-                archive.addfile(member, io.BytesIO(data))
-        file.write_bytes(change(file.read_bytes()))
+        Path(folder, "unit-1.crate").write_bytes(raw)
         output = io.BytesIO()
         try:
             unpack["send"](Path(folder), output)
         except (ValueError, zlib.error):
             return None
-        except (tarfile.TarError, KeyError, EOFError) as error:
-            raise AssertionError("an invalid member or archive was opened") from error
+        except Exception as error:
+            raise AssertionError("the helper failed without a refusal") from error
     return output.getvalue()
-
-
-plain, program = ("unit-1/marker", tarfile.REGTYPE, 0o644), ("unit-1/bin/run", tarfile.REGTYPE, 0o755)
-directory = ("unit-1/bin", tarfile.DIRTYPE, 0o755)
-rows = [b'["unit-1", "marker", false, 4]\nunit', b'["unit-1", "bin/run", true, 4]\nunit']
-assert sent(plain, directory, program) == b"".join(rows), "valid archive"
-assert sent(("unit-1/./marker", tarfile.REGTYPE, 0o644)) == rows[0], "path with a dot"
-# The host refuses this path, so it has to see it.
-assert sent(("unit-1/../marker", tarfile.REGTYPE, 0o644)) == rows[0].replace(b"marker", b"../marker"), "hidden escape"
-marks = [(f"unit-1/{folder}.cargo-ok", tarfile.REGTYPE, 0o644) for folder in ["", "bin/"]]
-assert sent(plain, *marks, program) == b"".join(rows), "a file that Cargo leaves out"
-large = b"0123456789abcdef" * 10_000
-assert sent(plain, data=large) == b'["unit-1", "marker", false, 160000]\n' + large, "large file"
-for name in ["other/marker", "marker", "/unit-1/marker", "unit-10/marker"]:
-    assert sent((name, tarfile.REGTYPE, 0o644)) is None, f"wrong package folder {name}"
-for kind in [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE]:
-    assert sent(("unit-1/other", kind, 0o644)) is None, f"special member {kind}"
 
 
 def second(at, new, valid=True):
     """Change the header of the second file."""
-    def change(raw):
-        whole = bytearray(gzip.decompress(raw))
+    def change(whole):
+        whole = bytearray(whole)
         whole[1024 + at:1024 + at + len(new)] = new
         if valid:
             whole[1172:1180] = b" " * 8
             whole[1172:1180] = b"%06o\0 " % sum(whole[1024:1536])
-        return gzip.compress(whole)
+        return bytes(whole)
     return change
 
 
-# Each of these is an archive that Python and Cargo read differently.
-assert sent(plain, program, change=second(0, b"")) == b"".join(rows), "valid change"
-long = "unit-1/" + "folder/" * 30 + "marker"
-assert sent((long, tarfile.REGTYPE, 0o644)) == b'["unit-1", "%s", false, 4]\nunit' % long[7:].encode(), "long path"
+def file(name, mode=0o644):
+    return name, tarfile.REGTYPE, mode
+
+
+# What Cargo writes, now or in an old version. Everything else is refused, even
+# if Cargo can read it, because readers do not agree on it.
+plain, program = file("unit-1/marker"), file("unit-1/bin/run", 0o755)
+rows = [b'["unit-1", "marker", false, 4]\nunit', b'["unit-1", "bin/run", true, 4]\nunit']
+both = b"".join(rows)
+assert sent(plain, program) == both, "valid archive"
+assert sent(plain, program, change=second(100, b"0100755\0")) == both, "mode with the type of the file"
+assert sent(plain, program, change=second(156, b"\0")) == both, "old type of a file"
+assert sent(plain, program, change=second(108, b"junk!!!")) == both, "owner that nobody reads"
+assert sent(plain, program, change=second(345, b"unit-1")) == both, "GNU header with a start of the path"
+assert sent(plain, program, change=lambda whole: whole[:2048]) == both, "no empty block at the end"
+assert sent(plain, file("unit-1/bin/run", 0o645)) == both.replace(b"true", b"false"), "only others can execute it"
+marks = [file(f"unit-1/{folder}.cargo-ok") for folder in ["", "bin/"]]
+assert sent(plain, *marks, program) == both, "a file that Cargo leaves out"
+large = b"0123456789abcdef" * 10_000
+assert sent(plain, data=large) == b'["unit-1", "marker", false, 160000]\n' + large, "large file"
+long = "unit-1/" + "folder/" * 20 + "marker"
+for form in [tarfile.GNU_FORMAT, tarfile.USTAR_FORMAT]:
+    assert sent(file(long), form=form) == b'["unit-1", "%s", false, 4]\nunit' % long[7:].encode(), "long path"
+assert sent(file("unit-1/\u00e4/unit-1/a")) == b'["unit-1", "\\u00e4/unit-1/a", false, 4]\nunit', "other letters"
+
+for name in ["other/marker", "marker", "/unit-1/marker", "unit-10/marker", "unit-1", "./unit-1/marker", "unit-1//marker",
+             "unit-1/./marker", "unit-1/../marker", "unit-1/marker/"]:
+    assert sent(file(name)) is None, f"wrong path {name}"
+for kind in [tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE, tarfile.CONTTYPE, tarfile.GNUTYPE_SPARSE]:
+    assert sent(plain, ("unit-1/other", kind, 0o644)) is None, f"special member {kind}"
+for mode in [0o444, 0o244, 0o4755, 0o40755, 0]:
+    assert sent(plain, program, change=second(100, b"%07o\0" % mode)) is None, f"unusual mode {mode:o}"
+assert sent(file("unit-1/\u00e4"), form=tarfile.PAX_FORMAT) is None, "extended header"
 for name, change in {
-        "no number": second(108, b"junk!!!"), "wrong header checksum": second(148, b"000000", valid=False),
-        "negative size": second(124, b"\xff" * 12), "cut header": lambda raw: gzip.compress(gzip.decompress(raw)[:1100]),
-        "file like a folder": second(0, b"unit-1/bin/run/"),
-        "start of a path": second(345, b"unit-1"), "contiguous file": second(156, b"7"), "sparse file": second(156, b"S"),
-        "second part": lambda raw: raw + raw, "end in a second part": lambda raw: raw + gzip.compress(b"")}.items():
+        "wrong header checksum": second(148, b"000000", valid=False), "no format": second(257, bytes(8)),
+        "letter in a number": second(100, b"0000755x"), "number after an end": second(124, b"\x0000000000004"),
+        "negative size": second(124, b"\xff" * 12), "binary mode": second(100, b"\x80\0\0\0\0\0\x01\xed"),
+        "cut padding": lambda whole: whole[:1600], "cut file": lambda whole: whole[:1538],
+        "file after the end": lambda whole: whole[:1024] + bytes(512) + whole[1024:],
+        "long end": lambda whole: whole[:2048] + bytes(512 + 65537)}.items():
     assert sent(plain, program, change=change) is None, f"accepted: {name}"
-# Python would read the contents of a folder as the next entry.
-hidden = tarfile.TarInfo("unit-1/hidden").tobuf(tarfile.GNU_FORMAT)
-assert sent(plain, program, data=hidden, change=second(156, b"5")) is None, "folder with contents"
-assert sent(("unit-1/\u00e4", tarfile.REGTYPE, 0o644)), "other letters"
-assert sent(("unit-1/\u00e4", tarfile.REGTYPE, 0o644), form=tarfile.PAX_FORMAT) is None, "extended header"
+assert sent(plain, program, data=b"", change=lambda whole: whole[:812]) is None, "cut header"
 
 
-# A cut or changed archive, even if its list of files still looks complete.
-def shorter(raw):
-    """Valid entries, but the compressed data stops before the second one."""
-    whole = gzip.decompress(raw)
-    packer = zlib.compressobj(wbits=31)
-    return packer.compress(whole[:1024]) + packer.flush(zlib.Z_FULL_FLUSH)
+def renamed(*names):
+    """Two files. Entries with long names come before the second one."""
+    extra = b""
+    for name in names:
+        head = tarfile.TarInfo("././@LongLink")
+        head.type, head.size = tarfile.GNUTYPE_LONGNAME, len(name)
+        extra += head.tobuf(tarfile.GNU_FORMAT) + name + bytes(-len(name) % 512)
+    return sent(plain, program, change=lambda whole: whole[:1024] + extra + whole[1024:])
 
 
-assert sent(plain, program, change=shorter) is None, "missing entry"
-assert sent(plain, change=lambda raw: raw[:-9]) is None, "missing end"
-assert sent(plain, change=lambda raw: raw[:-8] + bytes(8)) is None, "wrong checksum"
-with patch.dict(unpack["send"].__globals__, MAX_MEMBERS=2):
-    assert sent(plain, program), "as many members as allowed"
-    assert sent(plain, directory, program) is None, "ignored MAX_MEMBERS"
+for name in [b"unit-1/new\0", b"unit-1/new"]:
+    assert renamed(name) == both.replace(b"bin/run", b"new"), "long name"
+for names in [(b"unit-1/one\0", b"unit-1/two\0"), (b"unit-1/new\0more\0",), (b"unit-1/new/\0",), (b"unit-1/" + b"n" * 4090,), (b"unit-1/\xff",)]:
+    assert renamed(*names) is None, f"accepted long names {names!r:.40}"
+# The file of this long name is missing.
+alone = tarfile.TarInfo(long).tobuf(tarfile.GNU_FORMAT)[:-512]
+assert sent(plain, change=lambda whole: whole[:1024] + alone) is None, "long name without a file"
+
+# The compressed data has to be one complete part and nothing else.
+whole = gzip.compress(tarfile.TarInfo("unit-1/a").tobuf(tarfile.GNU_FORMAT), mtime=0)
+empty = b'["unit-1", "a", false, 0]\n'
+# With a name in its header, the first part ends exactly where a read ends.
+filled = whole[:3] + b"\x08" + whole[4:10] + b"n" * (4095 - len(whole)) + b"\0" + whole[10:]
+assert received(whole) == received(filled) == empty and len(filled) == 4096, "one part"
+for name, raw in {"missing end": whole[:-1], "wrong checksum": whole[:-8] + bytes(8), "second part": whole + whole,
+                  "second part after a full read": filled + whole, "zeros after the end": whole + bytes(9)}.items():
+    assert received(raw) is None, f"accepted: {name}"
+with patch.dict(unpack["send"].__globals__, MAX_FILES=2):
+    assert sent(plain, program) == both, "as many files as allowed"
+    assert sent(plain, program, file("unit-1/more")) is None, "ignored MAX_FILES"
 
 # Only the exit status can say that something is wrong. Output could pass for
 # the end of a file.
-# The file of this long name is missing.
-alone = tarfile.TarInfo("unit-1/" + "long" * 30).tobuf(tarfile.GNU_FORMAT)[:-512]
-for data, status in [(None, None), (b"junk", 3), (gzip.compress(alone), 3), (gzip.compress(b"")[:-1], 3)]:
+for data, status in [(None, None), (b"junk", 3), (gzip.compress(alone), 3)]:
     with tempfile.TemporaryDirectory() as folder, patch("sys.stdout", SimpleNamespace(buffer=io.BytesIO())) as output:
         archive = Path(folder, "unit-1.crate")
         archive.write_bytes(data or b"")

@@ -95,15 +95,30 @@ The key covers the trust scope, platform, recipe, driver, limits, tool pins and 
 
 | Place in the sandbox | Contents |
 | --- | --- |
-| `/packages/<name>-<version>/` | The files of one archive and Cargo's list of their checksums |
+| `/packages/<name>-<version>/` | The files of one archive exactly as Cargo unpacks them, with its marker `.cargo-ok`. The list of checksums `.cargo-checksum.json` is added, because Cargo asks for it here. |
 | `/.cargo/config.toml` | The settings that send Cargo there instead of to crates.io. Cargo reads them after those of the project, so a project can still set its own source. |
 
-1. A [helper](../crates/bench-cli/src/prepare/rust/vendor.py) reads the archives in a sandbox with the limits of the build, without the project. It sends every file to the controller and never writes to a folder of the host. A link, a special file, a file outside its package folder or a damaged archive stops the preparation. So does every archive that Python could read differently from Cargo: extended (pax) headers, more than one compressed part, a header that Python cannot read, or a folder with contents. `cargo package` writes none of these. A file named `.cargo-ok` is left out, as Cargo does.
+1. A [helper](../crates/bench-cli/src/prepare/rust/vendor.py) reads the archives in a sandbox with the limits of the build, without the project. It sends every file to the controller and never writes to a folder of the host. Any archive that `cargo package` would not write [stops the preparation](#which-archives-are-accepted).
 2. The controller checks each file before it keeps it. The package has to be one of the approved archives. The path has to be a valid project path and may occur only once.
 3. The controller adds the checksums and settings and writes everything to a private folder of the suite store. Every sandbox mounts it read-only.
 4. Before and after each use, `Offline::check` compares the metadata of every file and folder. Any change is an error, also a new file or the same bytes in another one.
 
-An archive can have 16 MiB and all of them 96 MiB. The unpacked files have the limits of a project tree: 16 MiB each, 96 MiB together and 20,000 files, including one list of checksums per package. An archive that needs more memory or time than the build has gives `Sandbox`, for example because of a huge header. While it unpacks, the controller claims another 96 MiB of memory for the files. Afterwards every claim includes their disk space, files and folders.
+An archive can have 16 MiB and all of them 96 MiB. The unpacked files have the limits of a project tree: 16 MiB each, 96 MiB together and 20,000 files, including the marker and the list of checksums of each package. Unpacking that needs more memory or time than a build has gives `Sandbox`. While it unpacks, the controller claims another 96 MiB of memory for the files. Afterwards every claim includes their disk space, files and folders.
+
+#### Which archives are accepted
+
+Programs disagree about unusual archives, often without an error. A file could then be missing or have another name than with Cargo, and a correct edit that uses the package would lose. So the helper reads the archive itself and accepts only what `cargo package` writes, now or in an old version. **Everything else is refused, even if Cargo can read it:**
+
+| Part | Accepted |
+| --- | --- |
+| Compressed data | One complete gzip part and nothing after it |
+| Header | GNU or ustar format with the right checksum and plain octal numbers |
+| Entry | A regular file. A long name of up to 4 KiB can come before it. No folders, links or extended (pax) headers. |
+| Path | UTF-8 below the folder of the package, without empty parts, `.`, `..` or a `/` at the end |
+| Mode | The owner can read and write the file. Only the owner's right to execute it is kept. |
+| End | Up to 64 KiB of zeros |
+
+A file named `.cargo-ok` in an archive is left out, as Cargo does. Times and other rights are not kept. We compared the result with the real Cargo 1.100, with folders and modes, for the 58 packages of this repository, one made by `cargo package`, 86 odd archives and @R@ random ones. Whatever the helper accepted was the same.
 
 **Compiling the packages can need more than the default limits.** A project with one synthetic package of 400 small generic functions already needed about 780 MiB, while a build has 512 MiB by default. It then ends with `Sandbox`, and `bench prepare` suggests a higher `--memory-mib` or `--timeout-seconds`. The build folder counts against `scratch_bytes`.
 

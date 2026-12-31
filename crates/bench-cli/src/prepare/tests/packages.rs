@@ -94,7 +94,7 @@ pub(crate) fn archive(members: &[(&str, Option<&str>)]) -> Vec<u8> {
             "-c",
             r#"
 import io, json, sys, tarfile
-with tarfile.open(mode="w|gz", fileobj=sys.stdout.buffer) as tar:
+with tarfile.open(mode="w|gz", fileobj=sys.stdout.buffer, format=tarfile.GNU_FORMAT) as tar:
     for path, text in json.load(sys.stdin):
         member = tarfile.TarInfo(path)
         if text is None:
@@ -358,9 +358,9 @@ fn fetch_binds_origin_sizes_and_locked_bytes() {
     );
     assert!(cache.restore(&mut p).is_err());
     // The unpacked files stay next to the source: one with its list of
-    // checksums, the settings and five folders.
+    // checksums and Cargo's marker, the settings and five folders.
     let mut available = roomy();
-    available.available.files = p.start.source.files().len() as u64 + 8;
+    available.available.files = p.start.source.files().len() as u64 + 9;
     let confirm = p.review().digest();
     assert_eq!(
         p.build_with(
@@ -634,6 +634,8 @@ fn unpacked_packages_stay_as_they_are_until_the_end() {
         serde_json::from_slice::<serde_json::Value>(&list).unwrap(),
         serde_json::json!({"files": {"src/lib.rs": sha}, "package": sha})
     );
+    let mark = fs::read_to_string(root.join("rate-1.0.0/.cargo-ok"));
+    assert_eq!(mark.unwrap(), r#"{"v":1}"#);
     assert_eq!(
         fs::read_to_string(settings.join("config.toml")).unwrap(),
         "[source.crates-io]\nreplace-with = \"prepared\"\n[source.prepared]\ndirectory = \"/packages\"\n"
@@ -713,8 +715,8 @@ fn unpacking_needs_room_for_the_archives_and_the_files() {
     let short = |change: fn(&mut supervisor::Limits)| {
         let mut room = roomy();
         // Exactly what the unpacked files need next to a service.
-        room.available.scratch_bytes = (256 << 20) + 3 * 4096;
-        room.available.files = 1 + 8;
+        room.available.scratch_bytes = (256 << 20) + 4 * 4096;
+        room.available.files = 1 + 9;
         change(&mut room.available);
         let result = unpacked(&store, &record, &archives, room);
         store.tidy().unwrap();
@@ -823,6 +825,8 @@ fn the_host_checks_everything_that_the_helper_sends() {
         "rate-1.0.0",
         "other-1.0.0/src/lib.rs",
         "rate-1.0.0/.cargo-checksum.json",
+        "rate-1.0.0/.cargo-ok",
+        "rate-1.0.0/.cargo-ok/a",
         "rate-1.0.0/.git/config",
     ] {
         assert_eq!(arrange(&["rate-1.0.0/a", path]), refused, "{path}");

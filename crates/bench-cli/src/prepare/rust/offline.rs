@@ -28,6 +28,7 @@ replace-with = "prepared"
 directory = "/packages"
 "#;
 const HELPER: &str = include_str!("vendor.py");
+const UNPACKED: &str = r#"{"v":1}"#;
 /// The helper's exit status for an archive that it does not take.
 const REFUSED: i32 = 3;
 
@@ -247,6 +248,7 @@ pub(in crate::prepare) fn read(
 
 /// Add what Cargo needs to use the packages: a list of checksums for each, and
 /// the settings that lead to them. The tree has the usual limits of a project.
+/// Each package also gets the file that Cargo leaves in it after unpacking.
 fn arrange(files: Files, archives: &Tree) -> Result<Tree> {
     let mut sums = BTreeMap::new();
     for (name, archive) in archives.files() {
@@ -263,12 +265,12 @@ fn arrange(files: Files, archives: &Tree) -> Result<Tree> {
     }
     for (package, (archive, files)) in &sums {
         let list = json!({"files": files, "package": archive}).to_string();
-        let path = format!("{root}/{package}/.cargo-checksum.json");
-        if tree
-            .insert(path, File::new(false, list.as_bytes()))
-            .is_some()
-        {
-            return Err(refused());
+        for (name, text) in [(".cargo-checksum.json", &*list), (".cargo-ok", UNPACKED)] {
+            let path = format!("{root}/{package}/{name}");
+            let file = File::new(false, text.as_bytes());
+            if tree.insert(path, file).is_some() {
+                return Err(refused());
+            }
         }
     }
     let settings = format!("{}/config.toml", &SETTINGS[1..]);

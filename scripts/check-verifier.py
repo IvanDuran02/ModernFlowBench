@@ -147,6 +147,7 @@ for content in [b"", b"normalized"]:
                                 (runner, b"", 1 << 20, overlay, body.encode())]) == {"tests": True}, "named project tests"
 
 
+small = ["--config", 'profile.dev.strip="symbols"', "--config", 'profile.release.strip="symbols"']
 seen = []
 binary = b"\x7fELFprogram"
 libraries = b"5" * 64
@@ -156,8 +157,9 @@ build_helper = ["/usr/bin/python3", "-I", "-S", "-c", "trusted helper"]
 def target(command, data, bound, program=None):
     if program is None:
         assert command == build_helper, "fixed build helper"
-        assert json.loads(data) == dict(recipe=redirected, probe="executable"), "no questions for the build"
-        assert bound == (16 << 20) + 64, "bounded executable"
+        build = dict(redirected, argv=redirected["argv"] + small)
+        assert json.loads(data) == dict(recipe=build, probe="executable"), "no questions for the build"
+        assert bound == (64 << 20) + 64, "bounded executable"
         return libraries + binary
     if command == build_helper:
         assert program == binary and not seen, "ask about the libraries before any question"
@@ -359,8 +361,22 @@ def cargo_layouts():
         assert without_artifact(build, Path(directory)) == "missing", "another profile is not another target"
 
 
+def program_sizes():
+    """Nothing is read from a file that is too large or not a program."""
+    build = dict(recipe=rust, probe="executable")
+    assert compiler["LARGEST"] == 64 << 20, "documented size of a program"
+    with TemporaryDirectory() as directory, patch.dict(compiler["main"].__globals__, LARGEST=10):
+        path = Path(directory, rust["artifact"])
+        path.parent.mkdir()
+        for size, answers in [(0, False), (1, True), (10, True), (11, False)]:
+            path.write_bytes(b"x" * size)
+            code, output, _ = compile_job(build, Path(directory))
+            assert (code == 0, output.endswith(b"x" * size) and output != b"") == (answers, answers), "size of the program"
+
+
 health_artifacts()
 cargo_layouts()
+program_sizes()
 
 
 def probes():
@@ -391,8 +407,9 @@ def probes():
         paths = [f"dependency={Path(name).parent}" if name else "native=/tmp/out/c" for name in folders]
         args = compiled[0][0]
         assert args[1:6] == ["--edition=2021", "--crate-name", "probe", "--extern", f"subject={found}"], "the host's library"
-        assert args[6:16] == [*[arg for path in paths for arg in ("-L", path)], "-C", "linker=/usr/bin/cc"], "every reported folder"
-        assert args[16:] == ["-o", "/tmp/probe", "-"], "keep the normal panic strategy first"
+        assert args[6:16] == [*[arg for path in paths for arg in ("-L", path)], "-C", "strip=symbols"], "every reported folder"
+        assert args[16:18] == ["-C", "linker=/usr/bin/cc"], "the linker of the recipe"
+        assert args[18:] == ["-o", "/tmp/probe", "-"], "keep the normal panic strategy first"
 
     many = b"".join(produced(f"/tmp/out/{n}/x.rlib") for n in range(5000)) + produced(library)
     assert job(many)[1][0][0].count("-L") == 4096, "bounded compiler command"

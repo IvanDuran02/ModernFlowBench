@@ -14,14 +14,14 @@ use std::{
 };
 
 #[derive(Clone, Copy, PartialEq)]
-struct Identity {
+pub(super) struct Identity {
     device: u64,
     inode: u64,
     bytes: u64,
     changed: (i64, i64),
 }
 
-fn identity(meta: &Metadata) -> Identity {
+pub(super) fn identity(meta: &Metadata) -> Identity {
     Identity {
         device: meta.dev(),
         inode: meta.ino(),
@@ -203,6 +203,14 @@ impl Tools {
             }
         }
         Ok(())
+    }
+
+    /// A result only counts with the same tools before and after it.
+    pub(crate) fn during<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.check()?;
+        let result = run();
+        self.check()?;
+        result
     }
 
     /// Read whatever was written since the last check once more. The same

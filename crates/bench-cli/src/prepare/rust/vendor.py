@@ -1,66 +1,112 @@
-"""Turn verified registry archives into a fresh Cargo directory source in scratch."""
-import hashlib
+"""Inside Bubblewrap. Send the files of registry archives to the host, which
+checks every path and size again and writes them itself. They have to be exactly
+what Cargo unpacks. So this accepts only the few forms of an archive that
+`cargo package` writes. General readers accept more and take some of it
+differently from Cargo, without an error."""
+import io
 import json
 from pathlib import Path
+import re
 import sys
-import tarfile
+import zlib
 
-
-MAX_BYTES = 96 << 20
 MAX_FILES = 20_000
-MAX_FILE = 16 << 20
+MAX_NAME = 4096
+GNU, USTAR = b"ustar  \0", b"ustar\x0000"
+# Never in the output, where it could pass for the end of a file.
+REFUSED = 3
 
 
-def vendor(archives, home):
-    packages = home / "vendor"
-    packages.mkdir()
-    remaining = MAX_BYTES
-    entries = MAX_FILES
+class Unpacked(io.RawIOBase):
+    """The contents of a file that is exactly one complete gzip part."""
+
+    def __init__(self, file):
+        self.file, self.part = file, zlib.decompressobj(wbits=31)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        data = b""
+        while not data and not self.part.eof:
+            packed = self.part.unconsumed_tail or self.file.read(4096)
+            data = self.part.decompress(packed, len(buffer))
+            if not packed and not data:
+                raise ValueError("the compressed data is cut")
+        if not data and (self.part.unused_data or self.file.read(1)):
+            raise ValueError("something follows the compressed data")
+        buffer[:len(data)] = data
+        return len(data)
+
+
+def exactly(data, size):
+    if len(block := data.read(size)) != size:
+        raise ValueError("the archive is cut")
+    return block
+
+
+def number(field):
+    if not (digits := re.fullmatch(rb"([0-7]+)[ \0]*", field)):
+        raise ValueError("not an octal number")
+    return int(digits[1], 8)
+
+
+def entries(data):
+    """The path, mode and size of each file. Whoever gets one has to read the
+    bytes of the file before the next one."""
+    long = None
+    while (head := data.read(512)) and head != bytes(512):
+        # The checksum counts its own field as spaces.
+        if number(head[148:156]) != sum(head[:148]) + 8 * ord(" ") + sum(head[156:]) or len(head) != 512:
+            raise ValueError("wrong checksum of a header")
+        kind, magic, size = head[156:157], head[257:265], number(head[124:136])
+        if magic not in (GNU, USTAR):
+            raise ValueError("unknown format")
+        if kind == b"L" and long is None and size <= MAX_NAME:
+            long = exactly(data, size).removesuffix(b"\0")
+            exactly(data, -size % 512)
+            continue
+        if kind not in (b"0", b"\0"):
+            raise ValueError("not a regular file")
+        name, start = (field.split(b"\0")[0] for field in (head[:100], head[345:500]))
+        if magic == USTAR and start:
+            name = start + b"/" + name
+        yield (name if long is None else long).decode(), number(head[100:108]), size
+        exactly(data, -size % 512)
+        long = None
+    # Cargo stops at the first empty block too.
+    if long is not None or any(data.read(65536)) or data.read(1):
+        raise ValueError("something follows the last file")
+
+
+def send(archives, output):
+    """Before the bytes of each file comes a line with its package folder, its
+    path in there, whether it is executable and its size."""
+    count = 0
     for archive in sorted(archives.iterdir()):
-        dest = packages / archive.stem
-        dest.mkdir()
-        files = {}
-        with tarfile.open(archive, "r|gz") as source:
-            for member in source:
-                entries -= 1
-                remaining -= member.size
-                parts = Path(member.name).parts
-                if (entries < 0 or remaining < 0 or not 0 <= member.size <= MAX_FILE
-                        or not parts or parts[0] != archive.stem or ".." in parts):
-                    raise ValueError("invalid archive entry")
-                if member.isdir():
-                    continue
-                if not member.isfile() or len(parts) < 2:
-                    raise ValueError("expected a regular package file")
-                relative = Path(*parts[1:])
-                target = dest / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                digest = hashlib.sha256()
-                with source.extractfile(member) as data, target.open("xb") as output:
-                    while block := data.read(65536):
+        with archive.open("rb") as file, io.BufferedReader(Unpacked(file), 1 << 16) as data:
+            for name, mode, size in entries(data):
+                count += 1
+                package, *path = name.split("/")
+                if count > MAX_FILES or package != archive.stem or not path or {"", ".", ".."} & {*path} or "\0" in name:
+                    raise ValueError("invalid path")
+                # Old versions of Cargo also store the type of the file here.
+                if mode & ~0o100777 or mode & 0o600 != 0o600:
+                    raise ValueError("unusual mode")
+                # Cargo leaves this name out in every folder. The host adds its own.
+                kept = path[-1] != ".cargo-ok"
+                if kept:
+                    header = [package, "/".join(path), bool(mode & 0o100), size]
+                    output.write(json.dumps(header).encode() + b"\n")
+                while size:
+                    block = exactly(data, min(size, 65536))
+                    size -= len(block)
+                    if kept:
                         output.write(block)
-                        digest.update(block)
-                if member.mode & 0o111:
-                    target.chmod(0o700)
-                files[str(relative)] = digest.hexdigest()
-        with archive.open("rb") as stream:
-            checksum = hashlib.sha256()
-            while block := stream.read(65536):
-                checksum.update(block)
-        with (dest / ".cargo-checksum.json").open("x") as out:
-            json.dump(dict(files=files, package=checksum.hexdigest()), out)
-    cargo = home / ".cargo"
-    cargo.mkdir()
-    (cargo / "config.toml").write_text(
-        '[source.crates-io]\nreplace-with = "prepared"\n'
-        '[source.prepared]\ndirectory = "/tmp/vendor"\n'
-    )
 
 
 if __name__ == "__main__":
     try:
-        vendor(Path("/packages"), Path("/tmp"))
-    except (OSError, ValueError, tarfile.TarError, EOFError):
-        sys.stdin.read()
-        sys.stdout.write("archive")
-        sys.exit(0)
+        send(Path("/packages"), sys.stdout.buffer)
+    except (ValueError, zlib.error):
+        sys.exit(REFUSED)

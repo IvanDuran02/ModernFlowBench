@@ -17,7 +17,7 @@ use modernflowbench_core::{
     suite::{
         Driver, Environment, Namespace, Refusal, Rejection, Sha, Stamp, Suite, Tree,
         authored::{Authored, Fault, HEALTH_CALLS, Regression, candidate},
-        prepared::{Preparation, Record},
+        prepared::Preparation,
         verification::{Probe, Verification},
     },
 };
@@ -85,6 +85,8 @@ impl From<Error> for Stop {
         match error {
             Error::Tool(name) => Self::Tool(Some(name)),
             Error::Unsupported(text) => Self::Unsupported(text),
+            // Registry packages need room before the first build.
+            Error::Capacity(_) => Self::Room,
             _ => Self::Lost(vec![]),
         }
     }
@@ -346,7 +348,7 @@ fn start<'a>(
         pin,
         ..
     } = check;
-    let project = verifier(toolchain, tree, &parts.record, pin, store, free, place)?;
+    let project = verifier(toolchain, tree, parts, pin, store, free, place)?;
     // Otherwise a busy computer could turn a right answer into a missing one.
     Ok(project.strict())
 }
@@ -354,7 +356,7 @@ fn start<'a>(
 fn verifier<'a>(
     toolchain: &Path,
     tree: &'a Tree,
-    record: &'a Record,
+    parts: &'a Preparation,
     pin: &Verification,
     store: &'a Store,
     free: Limits,
@@ -366,7 +368,7 @@ fn verifier<'a>(
     Ok(Project::open(
         store,
         tree,
-        record,
+        (&parts.record, &parts.packages),
         place(installed),
         pin.clone(),
         &pin.digest(),
@@ -378,7 +380,7 @@ fn verifier<'a>(
 pub(in crate::workflow) struct Grading {
     pub toolchain: PathBuf,
     pub tree: Tree,
-    pub record: Record,
+    pub parts: Preparation,
     pub pin: Verification,
 }
 
@@ -403,12 +405,12 @@ pub(in crate::workflow) fn grade<T>(
     let Grading {
         toolchain,
         tree,
-        record,
+        parts,
         pin,
     } = grading;
     let store = folder(state)?;
     let place: Place = &|tools| tools;
-    let mut project = verifier(toolchain, tree, record, pin, &store, free(state)?, place)?;
+    let mut project = verifier(toolchain, tree, parts, pin, &store, free(state)?, place)?;
     Ok(work(&mut project))
 }
 

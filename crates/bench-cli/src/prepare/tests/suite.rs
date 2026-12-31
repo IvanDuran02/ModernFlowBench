@@ -72,7 +72,8 @@ fn handover(input: &Inventory, dir: &Path) -> (Preparation, Tree) {
     fetch.populate(&confirmed).unwrap();
     let store = Store::create(&dir.join("store")).unwrap();
     let confirmed = proposal.review().digest();
-    let built = proposal.build_with(&confirmed, &store, capacity(), |_, _, _, _| {
+    let room = packages::roomy();
+    let built = proposal.build_with(&confirmed, &store, room, |_, _, _, _| {
         Ok("c".repeat(64).try_into().unwrap())
     });
     let built = built.unwrap();

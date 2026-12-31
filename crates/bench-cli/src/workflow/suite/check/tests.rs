@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    prepare::tests::discovery::{isolated, without_sandbox},
+    prepare::tests::{
+        discovery::{isolated, without_sandbox},
+        packages,
+    },
     stages::Error::{Damaged, Unknown},
     workflow::{
         prepare::tests::{Case, prepared, stored},
@@ -706,9 +709,9 @@ fn a_check_starts_only_alone_and_with_enough_room() {
         scratch_bytes: (256 << 20) + (2 << 30),
         files: 4 + 10_000,
     };
-    let project = start(&check, &store, enough, &place);
-    let Ok(project) = project else {
-        panic!("{:?}", project.err());
+    let project = match start(&check, &store, enough, &place) {
+        Ok(project) => project,
+        Err(stop) => panic!("{stop:?}"),
     };
     assert!(project.strict, "a limit is no evidence about an edit");
     drop(project);
@@ -723,6 +726,14 @@ fn a_check_starts_only_alone_and_with_enough_room() {
         let refused = start(&check, &store, free, &place).err();
         assert!(matches!(refused, Some(Stop::Room)), "{refused:?}");
     }
+    // The same room is too little to unpack registry packages as well.
+    let mut packed = lab.allowed(&selection).value;
+    packed.parts.packages = packages::archives(&["rate-1.0.0"]);
+    let sha = packed.parts.packages.digest().to_owned();
+    packed.parts.record.recipe.packages_digest = Some(sha.try_into().unwrap());
+    packed.pin = suite::pin(&packed.authored, &packed.parts.record).unwrap();
+    let refused = start(&packed, &store, enough, &place).err();
+    assert!(matches!(refused, Some(Stop::Room)), "{refused:?}");
     let refused = lab.validate(&selection, &mut Fake::default()).err();
     assert!(matches!(refused, Some(Stop::Busy)), "{refused:?}");
     drop(store);

@@ -52,7 +52,7 @@ If nobody knows whether a reply is still on its way, the attempt ends as `unsett
 
 | | |
 | --- | --- |
-| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, the [tools of a prepared project](#tools-of-a-prepared-project) and, for an installed worker, `/tools/agent` are read-only. No other folder takes files. |
+| Files | The project in `/work`, the files of the arm in `/home`, and an empty `/tmp` and `/dev/shm`. All four stay in memory, have a size limit and disappear with the sandbox. The programs in `/usr` of this computer, the [tools of a prepared project](#tools-of-a-prepared-project) and, for an installed worker, `/tools/agent` are read-only. `/etc` has at most two [links to approved compilers](prepare.md#which-tools-are-pinned). No other folder takes files. |
 | Outside | Standard input and output, which lead to the coordinator. No network, no other handle, no socket, no key of the user, no kind of socket except Unix, IPv4, IPv6 and Netlink, no [io_uring](prepare.md#review-a-rust-build), and no variable except `HOME`, `LANG`, `PATH`, those for a [supplied Cargo](#tools-of-a-prepared-project) and what a shell adds. |
 | Rights | No capabilities, no new user namespaces, and no access to processes outside. |
 | Limits | Memory including all files, free space in each folder, processor time, processes and time. The same for all trials of a run and for every arm. The files of the largest arm are taken off the memory of all of them, so that no arm has less for its work because it starts with more. This stays so even if a worker deletes them. |
@@ -61,7 +61,9 @@ The worker runs its own tools inside the sandbox. It cannot ask the coordinator 
 
 ### Tools of a prepared project
 
-A plan with a [prepared project](suite.md#use-a-prepared-project) names every tool of the approved build with its digest. Pass the installation, for example from `rust::library`, to `Runner::create_installed` or `Runner::open_installed`. It must lead to the files in the record. Others are ignored. Workers find those below `/tools` at the same place, read-only and alike in every arm. Tools in `/usr` are checked too, but a worker already has them. A project whose tools are all in `/usr` needs no mount and keeps the sandbox digest of an ordinary run.
+A plan with a [prepared project](suite.md#use-a-prepared-project) names every tool of the approved build with its digest. Pass the installation, for example from `rust::library`, to `Runner::create_installed` or `Runner::open_installed`. It must lead to the files in the record. Others are ignored. Workers find those below `/tools` at the same place, read-only and alike in every arm. Tools in `/usr` are checked too, but a worker already has them. A project whose tools are all in `/usr` needs no mount.
+
+If GCC is approved, `/etc/alternatives/cc` and `/etc/alternatives/c++` lead to the approved compilers in every arm. On Debian and Ubuntu, `/usr/bin/cc` and `/usr/bin/c++` need [these two places](prepare.md#which-tools-are-pinned). A project without mounted tools and without these links keeps the sandbox digest of an ordinary run. Without a prepared project, `cc` may not work there. Call `gcc` instead.
 
 If Cargo is among them, `cargo test`, `cargo clippy` and `cargo fmt` work without further settings:
 
@@ -70,7 +72,7 @@ If Cargo is among them, `cargo test`, `cargo clippy` and `cargo fmt` work withou
 | `PATH` | `/tools/bin:/usr/bin` | The approved toolchain comes before any other in `/usr`. |
 | `CARGO_HOME` | `/tmp/cargo` | Locks and caches stay out of `/home`, which belongs to the arm. |
 | `CARGO_NET_OFFLINE` | `true` | A dependency that is not in the lock fails at once with the name of the package. |
-| `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` | The compiler of the approved recipe | `/usr/bin/cc` can lead through `/etc`, which no sandbox has. |
+| `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` | The compiler of the approved recipe | Cargo links with the approved file itself, not through `/etc/alternatives`. |
 
 A toolchain can lack Clippy or rustfmt. The [approval screen](commands.md#prepare-a-discovered-project) says so and the record shows it. Workers get [no other Cargo tools](https://github.com/IvanDuran02/ModernFlowBench/issues/141), such as `cargo nextest` or `cargo deny`, even if this computer or the project has them. Projects with registry packages are refused for now, because no worker gets the archives yet. A [pooled run](admission.md) takes no installation, so a plan that needs tools from outside `/usr` gives `Tools` unless their [copy](#copies-of-tools) is complete.
 

@@ -336,12 +336,16 @@ def observe(group, args, job, seconds, per_question, strict=False, helpers=()):
             time.sleep(0.01)
         if doubt:
             # The program can have caused this load itself. Then it ends with it,
-            # apart from a short rest. Only load that goes on is from outside.
+            # but a crash with a lot of memory keeps the system busy for about a
+            # second more. Only load that goes on is from outside.
             time.sleep(0.5)
-            start = processors(group, helpers)
-            time.sleep(0.5)
-            _, others, every = since(start)
-            if crowded(others, every):
+            for _ in range(2):
+                start = processors(group, helpers)
+                time.sleep(0.5)
+                _, others, every = since(start)
+                if not crowded(others, every):
+                    break
+            else:
                 raise doubt
         return result
 

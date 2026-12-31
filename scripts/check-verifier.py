@@ -735,13 +735,13 @@ def load_from_outside():
                 assert run(stopped, share, strict=strict) == told, f"{stopped!r} was stopped by load"
         assert run(stopped, 1, limit="Stopped") == counts, "load does not use the memory of a program"
         # A program can give the kernel this work. Then it ends with the program,
-        # at the latest after half a second.
-        ends, goes_on = (0, 0) * 5, (0, 0.11) * 5
-        for rest in [ends, (1, 0) * 5, (1, 0.1) * 5]:
-            assert run(stopped, 1, rest=rest, count=16) == counts, f"{stopped!r} caused the load itself, {rest[:2]}"
+        # at the latest after a second.
+        ends, goes_on = (0,) * 9, (0, 0.11, 0.11, 0)
+        for rest in [ends, (1, 0, 1), (1, 0.09, 1), (1, 1, 0), (1, 1, 0.09)]:
+            assert run(stopped, 1, rest=rest, count=16) == counts, f"{stopped!r} caused the load itself, {rest}"
         assert run(stopped, 1, rest=ends, strict=True) == "lost", "an example edit shows nothing then"
         assert run(stopped, 0.3, rest=goes_on, count=16) == 30, f"load goes on without {stopped!r}"
-        assert run(stopped, 0.09, rest=(1, 1) * 5, count=16) == counts, "load only after the end is no reason"
+        assert run(stopped, 0.09, rest=(1,) * 9, count=16) == counts, "load only after the end is no reason"
     assert run(None, 1) == {"answers": ["ok"] * 3}, "every answer in time counts"
     assert run(None, 0, build=7) == "broken" and run(None, 1, build=7) == 100, "no time left for the next stage"
     # 1 s of the build belongs to the time in which the libraries were late.

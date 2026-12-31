@@ -360,7 +360,7 @@ fn opencode_never_guesses_the_end_of_a_background_command() {
         "process = bash('true'); process.wait()",
         "process = bash('true'); os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)",
     ];
-    let live = "process = bash('sleep 0.2')";
+    let live = "process = bash('until [ -e collect ]; do sleep 0.01; done')";
     let cases = [
         (before[0], ("x", "x")),
         (before[1], ("x", "x")),
@@ -411,7 +411,7 @@ fn opencode_asks_an_old_kernel_only_once() {
     ];
     for texts in cases {
         let body = format!(
-            "{MOVED}ask('prompt')\nprocess = moved(0, bash('sleep 0.2'))\nos.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)\ntime.sleep(0.3)\ndone()"
+            "{MOVED}ask('prompt')\nprocess = moved(0, bash({WAITS:?}))\nos.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)\ntime.sleep(0.3)\ndone()"
         );
         let used: Vec<_> = texts
             .into_iter()
@@ -420,7 +420,9 @@ fn opencode_asks_an_old_kernel_only_once() {
         let mut relay = changed(&body, &used);
         relay.asks(1);
         relay.reply(1, &asks_for(&[command("x")]));
+        rows(&relay, |rows| running(rows) == 1);
         let began = Instant::now();
+        relay.mark("go");
         answers(&mut relay);
         assert!(began.elapsed() < Duration::from_secs(30));
         assert_eq!(statuses(&rows(&relay, |_| true)), ["background"]);
@@ -467,12 +469,14 @@ fn opencode_knows_no_outcome_of_a_command_that_it_may_have_stopped() {
         let mut given = given.clone();
         given["command"] = json!("x");
         let now = format!("            at = (call.start + {ran}) * 10**6, 0\n");
-        let body = format!(
-            "{MOVED}ask('prompt')\nmoved(0, bash('sleep 0.2; {end}')).wait()\nask('prompt')\ndone()"
-        );
+        let line = WAITS.replace("exit 3", end);
+        let body =
+            format!("{MOVED}ask('prompt')\nmoved(0, bash({line:?})).wait()\nask('prompt')\ndone()");
         let mut relay = changed(&body, &[("            at = clock()\n", &now)]);
         relay.asks(1);
         relay.reply(1, &asks_for(&[("shell", given.clone())]));
+        rows(&relay, |rows| running(rows) == 1);
+        relay.mark("go");
         relay.asks(2);
         relay.reply(2, &asks_for(&[]));
         answers(&mut relay);
@@ -490,12 +494,14 @@ fn opencode_waits_for_the_outcome_of_what_is_over() {
         ("\ngrace = 1 ", "\ngrace = 60 "),
     ];
     let body = format!(
-        "{MOVED}ask('prompt')\nmoved(0, bash('sleep 50'))\nmoved(1, bash('sleep 0.2; exit 3')).wait()\ndone()"
+        "{MOVED}ask('prompt')\nmoved(0, bash('sleep 50'))\nmoved(1, bash({WAITS:?})).wait()\ndone()"
     );
     let mut relay = changed(&body, &texts);
     relay.asks(1);
     relay.reply(1, &asks_for(&["a", "b"].map(command)));
+    rows(&relay, |rows| running(rows) == 2);
     let began = Instant::now();
+    relay.mark("go");
     answers(&mut relay);
     assert!(began.elapsed() < Duration::from_secs(30));
     let rows = rows(&relay, |_| true);

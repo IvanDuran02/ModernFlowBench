@@ -545,10 +545,9 @@ fn run_with(
     };
     // Then nothing more is sent. What has ended still gets its grade, and
     // nobody is asked for that.
-    let over = over.is_some();
     let job = match over {
-        true => Job::read(machine, state, id)?,
-        false => permission::obtain(state, Operation::Run, ask, derive)?.value,
+        Some(_) => Job::read(machine, state, id)?,
+        None => permission::obtain(state, Operation::Run, ask, derive)?.value,
     };
     let broker = match held {
         Some(broker) => broker,
@@ -594,21 +593,7 @@ fn run_with(
         barred: Barred::default(),
         lost: false,
     };
-    let mut halt = match over {
-        true => None,
-        false => course.sign_in().err(),
-    };
-    if halt.is_none() {
-        let judged = machine.judge(state, &job.grading, &mut |judge| course.go(judge).err());
-        halt = judged.unwrap_or_else(|stop| {
-            Some(match stop {
-                suite::Stop::Tool(name) => Halt::Tool(name),
-                suite::Stop::Busy => Halt::Busy,
-                suite::Stop::Room | suite::Stop::Unmeasured => Halt::Unmeasured,
-                _ => Halt::Storage,
-            })
-        });
-    }
+    let halt = course.all().err();
     let (mut shown, _) = status(run_id, &dir, &job.plan);
     if shown.code.is_none() {
         shown.halt = halt.or(shown.halt);
@@ -643,14 +628,54 @@ impl Course<'_> {
         }
     }
 
-    fn sign_in(&mut self) -> Result<(), Halt> {
-        self.calm()?;
+    /// Grade what has ended, sign in, and then go on until nothing is left.
+    fn all(&mut self) -> Result<(), Halt> {
+        // This settles an attempt that a crash left open.
         let runner = turns(|| self.machine.open(self.dir, self.job))?;
         let terms = runner.subscription(principal())?;
+        let left = runner.turn()?.is_some();
         drop(runner);
+        let grades = turns(|| Grades::open(self.dir, &self.job.plan))?;
+        self.barred = grades.barred()?;
+        let pending = grades.pending()?.is_some();
+        drop(grades);
+        if left && self.stop().is_none() {
+            // A grade needs no key, and the sign-in can fail for good.
+            if pending {
+                self.judged(Self::grade)?;
+            }
+            self.sign_in(terms)?;
+        }
+        self.judged(Self::go)
+    }
+
+    /// Open the verifier for this. It holds a folder that other commands need,
+    /// so nobody is asked for anything in the meantime.
+    fn judged(
+        &mut self,
+        work: impl Fn(&mut Self, &mut dyn Judge) -> Result<(), Halt>,
+    ) -> Result<(), Halt> {
+        let (machine, state, job) = (self.machine, self.state, self.job);
+        let judged = machine.judge(state, &job.grading, &mut |judge| work(self, judge).err());
+        let halt = judged.unwrap_or_else(|stop| {
+            Some(match stop {
+                suite::Stop::Tool(name) => Halt::Tool(name),
+                suite::Stop::Busy => Halt::Busy,
+                suite::Stop::Room | suite::Stop::Unmeasured => Halt::Unmeasured,
+                _ => Halt::Storage,
+            })
+        });
+        halt.map_or(Ok(()), Err)
+    }
+
+    fn sign_in(&mut self, terms: Subscription) -> Result<(), Halt> {
+        self.calm()?;
+        let began = self.machine.now();
         let to = &self.job.agent.subscription;
         let signed = self.provider.connect(self.broker, terms.route, to);
         signed.map_err(|text| self.refused(text))?;
+        let asked_ms = self.machine.now() - began;
+        self.idle_ms += asked_ms;
         self.approve(terms)
     }
 
@@ -673,8 +698,6 @@ impl Course<'_> {
 
     /// Grade, launch, and so on, until every place has a grade.
     fn go(&mut self, judge: &mut dyn Judge) -> Result<(), Halt> {
-        // The sign-in has settled an attempt that a crash left open.
-        self.barred = turns(|| Grades::open(self.dir, &self.job.plan)?.barred())?;
         loop {
             self.grade(judge)?;
             if !self.launch()? {

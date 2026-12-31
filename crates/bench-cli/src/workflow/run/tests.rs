@@ -367,6 +367,18 @@ impl Bench {
     fn go(&self, how: How, visit: &mut Visit) -> Result<Shown, Stop> {
         self.through(None, how, visit)
     }
+    /// After the attempt at this place there is too little memory for its
+    /// grade, and somebody stops.
+    fn stop_before_grade(&self, place: usize, visit: &Visit) {
+        // Two looks at the start, then one each for the controls and the
+        // launch. Each other place needs three.
+        let mut looks = vec![MUCH; 4 + 3 * (place - 1)];
+        looks.push(LITTLE);
+        self.room(&looks);
+        let cancel = visit.cancel.clone();
+        let stop = move || cancel.store(true, Ordering::Relaxed);
+        self.waited.replace(Some(Box::new(stop)));
+    }
     /// Another provider can stand in for the model of the visit.
     fn through(
         &self,
@@ -542,13 +554,8 @@ fn after(
 #[test]
 fn a_result_without_a_grade_is_graded_before_anything_else_starts() {
     let Some(bench) = Bench::new() else { return };
-    // Two looks at the start, then one each for the controls and the launch.
-    // After the trial there is too little for its grade, and somebody stops.
-    bench.room(&[MUCH, MUCH, MUCH, MUCH, LITTLE]);
     let mut visit = Visit::saying(true);
-    let cancel = visit.cancel.clone();
-    let stop = move || cancel.store(true, Ordering::Relaxed);
-    bench.waited.replace(Some(Box::new(stop)));
+    bench.stop_before_grade(1, &visit);
     let shown = bench.go(How::First, &mut visit).unwrap();
     assert_eq!((shown.halt, shown.code), (Some(Halt::Cancelled), None));
     assert_eq!(places(shown.progress), (1, 0));
@@ -568,6 +575,61 @@ fn a_result_without_a_grade_is_graded_before_anything_else_starts() {
     expected.extend((2..=6).flat_map(turn));
     assert_eq!(visit.events(), expected);
     assert_eq!(visit.model.calls, 5);
+}
+
+/// The sign-in asks a person, and it can be refused for good.
+#[test]
+fn a_grade_needs_no_sign_in() {
+    let Some(bench) = Bench::new() else { return };
+    let mut visit = Visit::saying(true);
+    bench.stop_before_grade(1, &visit);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(places(shown.progress), (1, 0));
+    let refused = || {
+        let mut visit = Visit::alone();
+        visit.model.refuse = Some("Nobody can type a key here.".into());
+        visit
+    };
+    let mut visit = refused();
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!(text(&shown), "Nobody can type a key here.");
+    assert_eq!((places(shown.progress), visit.model.connected), ((1, 1), 1));
+    assert_eq!(visit.events(), ["controls", "checked", "graded 1"]);
+
+    // After the last place nothing is left to sign in for.
+    let Some(bench) = Bench::new() else { return };
+    let mut visit = Visit::saying(true);
+    bench.stop_before_grade(6, &visit);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(places(shown.progress), (6, 5));
+    let mut visit = refused();
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!(visit.events(), ["controls", "checked", "graded 6"]);
+    assert_eq!(visit.model.connected, 0);
+}
+
+#[test]
+fn a_long_sign_in_makes_the_controls_old() {
+    for long in [false, true] {
+        let Some(bench) = Bench::new() else { return };
+        let bench = std::rc::Rc::new(bench);
+        let mut visit = Visit::saying(true);
+        bench.stop_before_grade(1, &visit);
+        bench.go(How::First, &mut visit).unwrap();
+        let mut visit = Visit::alone();
+        let inside = bench.clone();
+        let typed = move |_: &mut Session| inside.late.update(|ms| ms + i64::from(long) * OLD_MS);
+        visit.model.session = Box::new(typed);
+        let shown = bench.go(How::Again, &mut visit).unwrap();
+        assert_eq!((shown.halt, shown.code), (None, Some(0)));
+        let mut expected = vec!["controls".to_owned(), "checked".into(), "graded 1".into()];
+        if long {
+            expected.extend(["controls".into(), "checked".into()]);
+        }
+        expected.extend((2..=6).flat_map(turn));
+        assert_eq!(visit.events(), expected);
+    }
 }
 
 #[test]

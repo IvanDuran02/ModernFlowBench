@@ -64,12 +64,8 @@ fn another_model_ends_the_run_in_every_arm() {
 #[test]
 fn a_missing_grade_follows_without_a_question() {
     let Some(bench) = Bench::new() else { return };
-    // Too little is free for the grade, and somebody stops.
-    bench.room(&[MUCH, MUCH, MUCH, MUCH, LITTLE]);
     let mut visit = other_at(1);
-    let cancel = visit.cancel.clone();
-    let stop = move || cancel.store(true, Ordering::Relaxed);
-    bench.waited.replace(Some(Box::new(stop)));
+    bench.stop_before_grade(1, &visit);
     let shown = bench.go(How::First, &mut visit).unwrap();
     assert_eq!(shown.halt, Some(Halt::Cancelled));
     assert_eq!(places(shown.progress), (1, 0));
@@ -131,15 +127,8 @@ fn a_limit_after_another_model_leads_to_no_second_attempt() {
 #[test]
 fn another_model_in_the_last_place_still_closes_the_run() {
     let Some(bench) = Bench::new() else { return };
-    // The last grade has to wait, and somebody stops there. There are four
-    // looks before the first grade and three more before each other one.
-    let mut looks = vec![MUCH; 4 + 5 * 3];
-    looks.push(LITTLE);
-    bench.room(&looks);
     let mut visit = other_at(6);
-    let cancel = visit.cancel.clone();
-    let stop = move || cancel.store(true, Ordering::Relaxed);
-    bench.waited.replace(Some(Box::new(stop)));
+    bench.stop_before_grade(6, &visit);
     let shown = bench.go(How::First, &mut visit).unwrap();
     assert_eq!(places(shown.progress), (6, 5));
     assert_eq!(shown.halt, Some(Halt::Cancelled));

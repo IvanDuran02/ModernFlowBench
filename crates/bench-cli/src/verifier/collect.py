@@ -10,7 +10,8 @@ from contextlib import ExitStack
 from pathlib import Path
 
 # Tests often start a server at this name. The same as in every other sandbox.
-HOSTS = b"127.0.0.1 localhost\n::1 localhost\n"
+# Without the second file, only the first address counts.
+NAMES = {"/etc/hosts": b"127.0.0.1 localhost\n::1 localhost\n", "/etc/host.conf": b"multi on\n"}
 ANSWER = 65536
 # The build helper sends a digest of the program's libraries, then the program.
 LIBRARIES = 64
@@ -67,9 +68,11 @@ def launch_target(group, args, until, command, data, bound, binary=None, manifes
 
         reader, writer = os.pipe2(os.O_CLOEXEC)
         report = stack.enter_context(os.fdopen(reader))
-        inherited = [writer, payload(HOSTS)]
-        names = ["--ro-bind-data", str(inherited[1]), "/etc/hosts"]
-        options = ["--json-status-fd", str(writer), "--perms", "0444", *names]
+        inherited = [writer]
+        options = ["--json-status-fd", str(writer)]
+        for path, content in NAMES.items():
+            inherited.append(payload(content))
+            options += ["--perms", "0444", "--ro-bind-data", str(inherited[-1]), path]
         if binary is not None:
             inherited.append(payload(binary))
             options += ["--perms", "0555", "--ro-bind-data", str(inherited[-1]), "/probe"]

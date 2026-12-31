@@ -611,7 +611,7 @@ fn rust_library() {
         ),
         // The signal says that a build gets no other kinds of sockets, and none
         // of these calls. The kernel itself would only miss an address. But a
-        // test can start a server at `localhost`.
+        // test can start a server at either address of `localhost`.
         (
             r#"import ctypes, errno, signal, socket
 libc = ctypes.CDLL(None, use_errno=True)
@@ -623,6 +623,8 @@ def missing(family):
     except OSError as error:
         return error.errno == errno.EAFNOSUPPORT
 socket.create_server(("localhost", 0)).close()
+with socket.create_server(("::1", 0), family=socket.AF_INET6) as server:
+    socket.create_connection(("localhost", server.getsockname()[1])).close()
 families = [n for n in (1, 2, 16, 17, 38, 40) if not missing(n)]
 if families == [1, 2, 16] and calls == [(-1, errno.EPERM)] * 2:
     signal.raise_signal(signal.SIGUSR1)

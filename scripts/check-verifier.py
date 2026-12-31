@@ -647,10 +647,12 @@ def simulate(status=0, output=b"answer", tasks=0, oom=0, timeout=False, launched
 
         def spawn(argv, **kwargs):
             assert argv[:2] == ["/usr/bin/bwrap", "--json-status-fd"], "observe sandbox exit"
-            assert argv[3:6] == ["--perms", "0444", "--ro-bind-data"] and argv[7] == "/etc/hosts", "names come first"
-            assert int(argv[6]) in kwargs["pass_fds"], "names reach the sandbox"
-            assert os.read(int(argv[6]), 100) == b"127.0.0.1 localhost\n::1 localhost\n", "names in the sandbox"
-            argv = argv[:3] + argv[8:]
+            for path, content in [("/etc/hosts", b"127.0.0.1 localhost\n::1 localhost\n"),
+                                  ("/etc/host.conf", b"multi on\n")]:
+                assert argv[3:6] == ["--perms", "0444", "--ro-bind-data"] and argv[7] == path, "names come first"
+                assert int(argv[6]) in kwargs["pass_fds"], "names reach the sandbox"
+                assert os.read(int(argv[6]), 100) == content, "names in the sandbox"
+                argv = argv[:3] + argv[8:]
             if overlay:
                 assert argv[3:7] == ["/work", "--perms", "0444", "--ro-bind-data"], "read-only manifest after tree"
                 assert argv[8:] == [overlay[0], "cargo"], "resolved manifest path"

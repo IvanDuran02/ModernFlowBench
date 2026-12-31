@@ -214,6 +214,13 @@ def missing(family):
     except OSError as error:
         return error.errno == 97  # EAFNOSUPPORT
 
+def served(address):
+    # A client that only knows the name finds a server at this address. "::" is both.
+    family, both = socket.AF_INET6 if ":" in address else socket.AF_INET, address == "::"
+    with socket.create_server((address, 0), family=family, dualstack_ipv6=both) as server:
+        with socket.create_connection(("localhost", server.getsockname()[1])) as client:
+            return both or client.getpeername()[0] == address
+
 with open("/proc/net/unix") as file:
     names = [line.split()[7] for line in file.readlines()[1:] if len(line.split()) > 7]
 answer({
@@ -229,7 +236,7 @@ answer({
     "links": [name for _, name in socket.if_nameindex()],
     "sockets": names,
     "families": [n for n in (1, 2, 16, 17, 38, 40) if not missing(n)],
-    "localhost": [socket.gethostbyname("localhost"), os.listdir("/etc")],
+    "localhost": [*map(served, ("127.0.0.1", "::1", "::")), sorted(os.listdir("/etc"))],
     "internet": errno(lambda: connect(socket.AF_INET, ("192.0.2.1", 443))),
     "manager": errno(lambda: connect(socket.AF_UNIX, "/run/user/1000/bus")),
     "usr": errno(lambda: open("/usr/new", "w")),
@@ -279,7 +286,7 @@ answer({
         // Local sockets, IPv4, and questions about the empty network. No raw
         // packets, kernel ciphers or vsock.
         "families": [1, 2, 16],
-        "localhost": ["127.0.0.1", ["hosts"]],
+        "localhost": [true, true, true, ["host.conf", "hosts"]],
         "internet": "Network is unreachable",
         "manager": "No such file or directory",
         "usr": "Read-only file system",

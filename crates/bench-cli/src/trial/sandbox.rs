@@ -140,10 +140,12 @@ pub(super) fn shut(mut stream: &UnixStream) -> bool {
 /// everything in the sandbox could read that of Bubblewrap. If the worker ends
 /// on its own, add what the kernel has counted before the socket closes.
 /// Tests often start a server at `localhost`, a name that needs a file.
-const START: &str = "cd / && exec 3>&2 2>/dev/null 4<\"$1\" 6<<'END' && shift && /usr/bin/env -i \"$@\"
+const START: &str = "cd / && exec 3>&2 2>/dev/null 4<\"$1\" 6<<'END' 7<<'CONF' && shift && /usr/bin/env -i \"$@\"
 127.0.0.1 localhost
 ::1 localhost
 END
+multi on
+CONF
 IFS=: read -r _ _ group </proc/self/cgroup && exec /usr/bin/cat \"/sys/fs/cgroup$group/memory.events\" >&3";
 /// The worker takes the place of this shell when the first line arrives.
 const WAIT: &str = "echo ready && read -r _ && exec \"$@\"";
@@ -358,8 +360,9 @@ fn arguments(
     ]));
     args.extend(text(&["--ro-bind", "/usr", "/usr"]));
     args.extend(files);
-    args.extend(text(&["--perms", "0444"]));
-    args.extend(text(&["--ro-bind-data", "6", "/etc/hosts"]));
+    for (file, place) in [("6", "/etc/hosts"), ("7", "/etc/host.conf")] {
+        args.extend(text(&["--perms", "0444", "--ro-bind-data", file, place]));
+    }
     for (target, link) in [
         ("usr/bin", "/bin"),
         ("usr/bin", "/sbin"),
@@ -1084,22 +1087,34 @@ fn only_known_places_in_proc_stay_visible() {
 
 #[test]
 fn every_sandbox_knows_the_same_names() {
-    let names = "127.0.0.1 localhost\n::1 localhost\n";
-    assert!(START.contains(&format!(
-        " 6<<'END' && shift && /usr/bin/env -i \"$@\"\n{names}END\n"
-    )));
-    let line = format!("\nHOSTS = b\"{}\"\n", names.replace('\n', "\\n"));
+    assert!(START.contains(
+        " 6<<'END' 7<<'CONF' && shift && /usr/bin/env -i \"$@\"\n\
+         127.0.0.1 localhost\n::1 localhost\nEND\nmulti on\nCONF\n"
+    ));
+    let line = concat!(
+        r#"NAMES = {"/etc/hosts": b"127.0.0.1 localhost\n::1 localhost\n", "#,
+        r#""/etc/host.conf": b"multi on\n"}"#
+    );
     for script in [
         include_str!("../prepare/limits.py"),
         include_str!("../verifier/collect.py"),
         include_str!("../verifier/sandbox.py"),
     ] {
-        assert!(script.contains(&line));
+        assert!(script.contains(&format!("\n{line}\n")));
     }
+    // Other checks run the first two scripts, but only labs run this one.
+    assert!(include_str!("../verifier/sandbox.py").contains(
+        r#"
+        for path, content in NAMES.items():
+            args += ["--perms", "0444", "--ro-bind-data", str(handle(content)), path]
+"#
+    ));
     let limits = super::tests::setup().limits;
     let none = (&Extra::default(), wire::SCRIPT);
     let args = arguments("unit", "worker", &limits, 1, none, &[]).join(" ");
-    assert!(args.contains(" --perms 0444 --ro-bind-data 6 /etc/hosts "));
+    let hosts = "--perms 0444 --ro-bind-data 6 /etc/hosts";
+    let conf = "--perms 0444 --ro-bind-data 7 /etc/host.conf";
+    assert!(args.contains(&format!(" {hosts} {conf} ")));
 }
 
 #[test]

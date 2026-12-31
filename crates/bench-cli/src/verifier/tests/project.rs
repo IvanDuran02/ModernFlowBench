@@ -938,7 +938,11 @@ fn main() {
         "slow" => std::thread::sleep(std::time::Duration::from_secs(60)),
         "crash" => { println!("PASS"); std::process::exit(2); }
         "large" => print!("{}", "x".repeat(65537)),
-        "local" => print!("{}", std::net::TcpListener::bind("localhost:0").is_ok()),
+        "local" => print!("{}", ["127.0.0.1:0", "[::1]:0"].iter().all(|address| {
+            let server = std::net::TcpListener::bind(address).unwrap();
+            let port = server.local_addr().unwrap().port();
+            std::net::TcpStream::connect(("localhost", port)).is_ok()
+        })),
         _ => print!("{}", units::cost(question.parse().unwrap())),
     }
 }"#

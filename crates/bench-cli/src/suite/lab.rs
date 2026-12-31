@@ -116,7 +116,13 @@ int main(void) {
         inet_pton(AF_INET, "1.1.1.1", &to.sin_addr);
         int s = socket(AF_INET, SOCK_DGRAM, 0);
         found = s >= 0 && !connect(s, (struct sockaddr *)&to, sizeof to);
-        found |= !gethostbyname("localhost");
+        // Both addresses have to be there, so that every server can be found.
+        struct addrinfo *row = NULL;
+        int families = 0;
+        found |= getaddrinfo("localhost", NULL, NULL, &row) != 0;
+        for (; row; row = row->ai_next)
+            families |= row->ai_family == AF_INET ? 1 : row->ai_family == AF_INET6 ? 2 : 4;
+        found |= families != 3;
         // Other kinds of sockets. The kernel refuses the first one as well, but
         // with another error. More of them could load drivers without the rule.
         int kinds[] = {AF_PACKET, AF_ALG, AF_VSOCK};

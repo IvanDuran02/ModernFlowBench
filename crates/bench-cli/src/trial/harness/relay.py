@@ -170,12 +170,29 @@ def exit_code(process):
     return os.waitstatus_to_exitcode(status) if mask & known else None
 
 
+def arguments(text):
+    """The arguments as OpenCode repairs them before it runs something. Its event
+    has them as the model wrote them."""
+    try:
+        given = json.loads(text)
+        if isinstance(given, str):
+            given = json.loads(given)
+        elif isinstance(given, dict) and "cwd" in given:
+            given.setdefault("workdir", given["cwd"])
+    except ValueError:
+        given = None
+    return given if isinstance(given, dict) else {}
+
+
 def limit(given):
     """After how many milliseconds OpenCode stops this command. It takes both
     values as text as well. Without `background` a command only moves there after
     its timeout, and without a timeout it has no limit."""
     moves = given.get("background") in (None, False, "false")
     return 0 if moves else float(given.get("timeout") or 0)
+
+
+shells = "shell", "bash", "Bash"  # OpenCode runs all of them as the first one.
 
 
 class Call:
@@ -188,7 +205,7 @@ class Call:
         self.status = "background"
         self.given = given
         line, folder = given.get("command"), given.get("workdir")
-        self.line = line if name in ("shell", "bash") and isinstance(line, str) else None
+        self.line = line if name in shells and isinstance(line, str) else None
         self.folder = "/"
         if self.line is None:
             self.step = ["harness", short(name, 100)]
@@ -285,11 +302,7 @@ class Activity:
     def asked(self, at, calls):
         for call in calls:
             function = call["function"]
-            try:
-                given = json.loads(function["arguments"])
-            except ValueError:
-                given = None
-            new = Call(at, function["name"], given if isinstance(given, dict) else {})
+            new = Call(at, function["name"], arguments(function["arguments"]))
             new.id = call["id"]
             self.calls.append(new)
             self.waiting.append(new)
@@ -350,7 +363,7 @@ class Activity:
         self.waiting.remove(call)
         done = state["status"] == "completed"
         # Nothing ran: there is no such tool, or this was no command.
-        if not done and (name in ("shell", "bash") and call.line is None
+        if not done and (name in shells and call.line is None
                          or state["error"].startswith("No tool named ")):
             self.calls.remove(call)
             return
@@ -384,8 +397,8 @@ class Activity:
             self.note(self.gone, call, at[0], None)
             self.note(self.gone, call, at[0], exit_code(watched))
         thread = threading.Thread(target=self.guard, args=(wait,), daemon=True)
-        self.watched.append((watched, thread))
         thread.start()
+        self.watched.append((watched, thread))
 
     def gone(self, _, call, over, code):
         call.end = max(call.start, over // 10**6)
@@ -414,7 +427,7 @@ def note(what, *args):
 
 def settle_activity():
     if activity:
-        activity.settle()
+        activity.guard(activity.settle)
 
 
 def events(reply, number):

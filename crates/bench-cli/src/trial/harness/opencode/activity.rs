@@ -7,6 +7,7 @@ use crate::{
 };
 use std::{
     fs,
+    path::PathBuf,
     process::{Command, Stdio},
     sync::LazyLock,
     thread::sleep,
@@ -217,6 +218,42 @@ done()"#,
     }
     relay.reply(2, &asks_for(&[]));
     answers(&mut relay);
+}
+
+/// OpenCode repairs these before it runs them. The lab compares that with the
+/// real one.
+#[test]
+fn opencode_repairs_arguments_before_it_runs_them() {
+    let text = |given: Value| json!(given.to_string());
+    let calls = [
+        ("shell", json!({"command":"a","cwd":"src"})),
+        ("shell", json!({"command":"b","cwd":"src","workdir":"lib"})),
+        ("shell", json!({"command":"c","cwd":"src","workdir":null})),
+        ("Bash", json!({"command":"d"})),
+        ("shell", text(json!({"command":"e","workdir":"src"}))),
+        ("shell", text(json!({"command":"f","cwd":"src"}))),
+        // Nothing runs for these two.
+        ("shell", text(text(json!({"command":"g"})))),
+        ("Bash", json!({"cmd":"h"})),
+    ];
+    let body = r#"ask("prompt")
+for n in range(6):
+    tell(f"call_{n}", "shell", {}, exit=0)
+tell("call_6", "shell", {}, ended="error", error="Invalid arguments")
+tell("call_7", "Bash", {}, ended="error", error="Invalid arguments")
+done()"#;
+    let mut relay = start(body);
+    relay.asks(1);
+    relay.reply(1, &asks_for(&calls));
+    answers(&mut relay);
+    let rows = rows(&relay, |_| true);
+    let home = fs::canonicalize(relay.path("")).unwrap();
+    let folders = [("a", "src"), ("b", "lib"), ("c", ""), ("d", "")];
+    for (line, folder) in folders.into_iter().chain([("e", "src"), ("f", "")]) {
+        let folder: PathBuf = home.join(folder).components().collect();
+        assert_eq!(of(&rows, line)["cwd"], json!(folder), "{line}");
+    }
+    assert_eq!(rows.len(), 6);
 }
 
 fn at(row: &Value, key: &str) -> i64 {
@@ -659,6 +696,62 @@ fn opencode_answers_without_a_report() {
         answers(&mut relay);
         assert!(!relay.path(NAME).exists(), "{event}");
     }
+}
+
+/// Also at the very end, where the answer is waiting for it.
+#[test]
+fn opencode_answers_although_the_end_of_its_report_fails() {
+    let faults = [
+        // No room for another thread.
+        ("        thread.start()\n", "        raise RuntimeError\n"),
+        ("        self.note(None)\n", "        raise RuntimeError\n"),
+    ];
+    for (n, fault) in faults.into_iter().enumerate() {
+        let body = format!(
+            "{MOVED}ask('prompt')\nprocess = moved(0, bash({WAITS:?}))\nprocess.wait()\ndone()"
+        );
+        let mut relay = changed(&body, &[fault]);
+        relay.asks(1);
+        relay.reply(1, &asks_for(&[command("a")]));
+        if n == 0 {
+            while relay.path(NAME).exists() {
+                sleep(Duration::from_millis(5));
+            }
+        } else {
+            rows(&relay, |rows| running(rows) == 1);
+        }
+        relay.mark("go");
+        answers(&mut relay);
+        assert!(!relay.path(NAME).exists(), "{fault:?}");
+    }
+}
+
+/// All of them share the time that is left.
+#[test]
+fn opencode_waits_only_once_for_many_outcomes() {
+    let body = format!(
+        r#"{MOVED}ask("prompt")
+started = [moved(n, bash("sleep 50")) for n in range(20)]
+wait("go")
+for process in started:
+    process.kill()
+    process.wait()
+done()"#
+    );
+    let outcome = "self.note(self.gone, call, at[0], exit_code(watched))";
+    let texts = [
+        (outcome, "time.sleep(60)"),
+        ("\ngrace = 1 ", "\ngrace = 2 "),
+    ];
+    let mut relay = changed(&body, &texts);
+    relay.asks(1);
+    relay.reply(1, &asks_for(&vec![command("a"); 20]));
+    rows(&relay, |rows| running(rows) == 20);
+    let began = Instant::now();
+    relay.mark("go");
+    answers(&mut relay);
+    assert!(began.elapsed() < Duration::from_secs(30));
+    assert_eq!(statuses(&rows(&relay, |_| true)), ["background"; 20]);
 }
 
 #[test]

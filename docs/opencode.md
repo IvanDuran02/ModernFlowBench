@@ -68,6 +68,8 @@ The [activity record](roadmap/activity.md) shows how long the agent spent on che
 | It still runs at the deadline or a cancellation | `running`. Until its end OpenCode says nothing about it, so the relay looks for its process among those that OpenCode started, first half a second after the reply. It counts as unfinished until the stop |
 | The model calls a tool that does not exist, or `shell` without a command | Nothing, because nothing ran |
 
+OpenCode repairs some calls before it runs them, but its events show what the model wrote. So the relay repeats this: `bash` and `Bash` are `shell`, `cwd` is the folder if there is no `workdir`, and arguments can be a text with JSON.
+
 The relay writes the report anew after each change, because a deadline comes without a warning. A fault in it removes the report (`not_reported`). It never costs the answer. At the end of the program it has one second to finish, and up to one more for the outcome of commands in the background that have just ended. If that is not enough, the report is removed too, because an old one would look complete.
 
 Some things stay unknown or can mislead:
@@ -75,6 +77,8 @@ Some things stay unknown or can mislead:
 - The outcome of `cargo test | tail`. OpenCode knows only the status of the whole line.
 - Everything after a command without a known end, unless another tool ran at that moment. Whenever OpenCode and the relay contradict each other, nobody picks one of them. The same happens to a command that was asked for less than half a second before the deadline, and to several at once if only some of them still run and the relay cannot tell which.
 - A command in the background that is over before the relay has read that it moved there.
+- A command in the background whose first thread ends itself just before another one ends the program. The kernel can then tell the code of that thread, which may be 0. We know of no check that does this.
+- One folder with two names, such as `~` or a link. A second check there does not count as a repeat.
 - A process that a command leaves behind on its own. OpenCode ends the others together with their shell. Its time counts as idle, and nothing shows that it changes a file.
 - The start of OpenCode, about one second, counts as idle.
 - Calls in one reply run at the same time. A check next to an edit has no clear version, unless no file changed.
@@ -94,4 +98,4 @@ The ordinary tests use a stand-in that prints the events of OpenCode. The lab ne
 cargo test --locked --release -p modernflowbench --lib -- --ignored --test-threads=4 harness::opencode::lab
 ```
 
-Set `BENCH_TEST_OPENCODE` if the program is not `/usr/bin/opencode`. The lab edits with both kinds of tools, runs a failing command and answers. It also covers a program from a home folder, unknown tools, processes left behind, idle connections, also after the end, a deadline, a cancellation, three signals during an open call, replies that OpenCode cannot use, that [broke off](trials.md#a-reply-that-breaks-off) or that stop for a call without having one, and an end while the call for a title is open, late or only half sent. Three trials check the [record of its time](#where-its-time-goes): failing, passing and repeated tests between edits, tests that move to the background, and tests that the deadline cuts off. Models with a dot, a slash, a colon and capitals in their name are asked for by exactly this name, with and without an effort. One trial on a subscription plan checks that the stored run has the model, tokens and calls of the script and nothing else ([reported usage](trials.md#reported-usage)).
+Set `BENCH_TEST_OPENCODE` if the program is not `/usr/bin/opencode`. The lab edits with both kinds of tools, runs a failing command and answers. It also covers a program from a home folder, unknown tools, processes left behind, idle connections, also after the end, a deadline, a cancellation, three signals during an open call, replies that OpenCode cannot use, that [broke off](trials.md#a-reply-that-breaks-off) or that stop for a call without having one, and an end while the call for a title is open, late or only half sent. Seven trials check the [record of its time](#where-its-time-goes): failing, passing and repeated tests between edits, tests that move to the background, that the deadline or OpenCode cuts off, or that run while the process that starts all commands is gone, and calls that OpenCode repairs. Models with a dot, a slash, a colon and capitals in their name are asked for by exactly this name, with and without an effort. One trial on a subscription plan checks that the stored run has the model, tokens and calls of the script and nothing else ([reported usage](trials.md#reported-usage)).

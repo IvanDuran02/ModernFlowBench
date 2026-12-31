@@ -16,6 +16,7 @@ use modernflowbench_core::suite::{
 use std::{
     ffi::OsString,
     fs,
+    slice::from_ref,
     sync::atomic::{AtomicBool, Ordering},
     thread::sleep,
     time::{Duration, Instant},
@@ -291,6 +292,39 @@ fn opencode_survives_calls_that_nobody_offered() {
         );
     }
     assert_eq!(results(&seen[3]), ["/tmp\n/work/src/rates.def\n"]);
+}
+
+/// A check is repeated only if it runs in the same folder. OpenCode takes that
+/// from more fields than it says, and its events do not tell which one it was.
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_repairs_arguments_like_the_relay() {
+    let text = |given: Value| json!(json!(given.to_string()).to_string());
+    let forms = [
+        ("shell", json!({"command":"pwd"})),
+        ("shell", json!({"command":"pwd","cwd":"src"})),
+        ("bash", json!({"command":"pwd","workdir":"/work/src"})),
+        ("Bash", json!({"command":"pwd","cwd":"/work/src/"})),
+        ("shell", json!({"command":"pwd","cwd":"src","workdir":""})),
+        ("shell", json!({"command":"pwd","cwd":"src","workdir":null})),
+        ("shell", text(json!({"command":"pwd","workdir":"src"}))),
+        ("shell", text(json!({"command":"pwd","cwd":"src"}))),
+    ];
+    let mut script: Vec<_> = forms.iter().map(|form| calls(from_ref(form))).collect();
+    script.push(says("ok"));
+    let plan = plan(MODEL, 60);
+    let same = str::to_owned;
+    let reply = &mut |n: usize| script[n].clone();
+    let (trial, seen, activity) = record(agent(&plan), &plan, &same, &NEVER, reply);
+    assert_eq!(trial.report().end, End::Collected);
+    let folder = |request| results(request)[0].lines().last().unwrap().to_owned();
+    let folders: Vec<_> = seen[1..].iter().map(folder).collect();
+    let (root, src) = ("/work", "/work/src");
+    assert_eq!(folders, [root, src, src, src, root, root, src, root]);
+    let commands = activity.commands().unwrap();
+    let invocations: Vec<_> = commands.iter().map(|c| c.invocation).collect();
+    assert_eq!(invocations, [1, 2, 2, 2, 1, 1, 2, 1]);
+    assert!(commands.iter().all(|c| c.status == Status::Passed));
 }
 
 /// Holds a connection to the relay for two seconds without a request.

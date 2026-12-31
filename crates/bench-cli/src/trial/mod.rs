@@ -53,7 +53,10 @@ use std::{
 use watch::{Reading, Watch};
 
 pub use disks::{Visible, visible};
-pub use journal::{Receipt, computer::Computer};
+pub use journal::{
+    Receipt,
+    computer::{Computer, Noted},
+};
 pub(crate) use pooled::demand;
 
 /// Memory that a worker needs at least, besides its own file and those of its
@@ -283,6 +286,7 @@ impl<'p> Runner<'p> {
         clean(plan, worker)?;
         host.ready()?;
         let mut extra = Extra::new(plan)?;
+        extra.require(&tools)?;
         let sha = |hex: String| Sha::try_from(hex).map_err(Refusal::from);
         let settings = program.as_ref().map(Installed::settings_digest);
         let setup = Setup {
@@ -313,6 +317,7 @@ impl<'p> Runner<'p> {
             run.digest(),
             &objects,
             plan.subscription().map(|r| r.max_retries),
+            program.is_some(),
             &computer,
         );
         Ok(Self {
@@ -348,7 +353,11 @@ impl<'p> Runner<'p> {
         grading::require_open(dir, &run)?;
         let extra = Extra::new(plan)?;
         let digest = run.setup().worker_digest.clone();
-        let script = object(&digest).filter(|b| format!("{:x}", Sha256::digest(b)) == *digest);
+        // A worker can leave a copy of the installed program among the objects.
+        let script = match journal::installed(&db)? {
+            Some(true) => None,
+            _ => object(&digest).filter(|b| format!("{:x}", Sha256::digest(b)) == *digest),
+        };
         // Later trials would not be comparable with the earlier ones.
         let settings = program.as_ref().map(|agent| match plan.subscription() {
             Some(route) => &route.settings_digest,
@@ -356,8 +365,8 @@ impl<'p> Runner<'p> {
         });
         let same = extra.sandbox(&*host, settings) == *run.setup().sandbox_digest;
         // An ordinary plan does not pin its installed program, so an update of
-        // that looks like another sandbox. The journal has only scripts, and
-        // only they run in a pool, which stops a sandbox in its own way.
+        // that looks like another sandbox. A script never changes, and only
+        // scripts run in a pool, which stops a sandbox in its own way.
         if !same && (script.is_some() || host.pool().is_some()) {
             return Err(Error::Version);
         }
@@ -664,7 +673,7 @@ impl<'p> Runner<'p> {
             }
         };
         self.point("opened")?;
-        journal::computer::note(&db, turn.cell, &self.host.computer()?)?;
+        journal::computer::note(&db, turn.cell, None, &self.host.computer()?)?;
         // Opening can consume the time needed to run and stop the worker.
         if let Err((_, detail)) = pooled::before_launch(
             pool,
@@ -985,12 +994,13 @@ impl<'p> Runner<'p> {
         let activity = pin
             .map(|pin| recording::document(&trial, pin, evidence))
             .transpose()?;
-        journal::finish(
-            &mut self.database()?,
-            &trial,
-            activity.as_ref(),
-            timing.stopped_ms,
-        )?;
+        let mut db = self.database()?;
+        // Nothing may launch after the last trial, so this cannot wait.
+        if trial.report().end != End::NotStarted {
+            let (cell, attempt) = (trial.report().cell, &trial.report().attempt);
+            journal::computer::note(&db, cell, Some(attempt), &self.host.computer()?)?;
+        }
+        journal::finish(&mut db, &trial, activity.as_ref(), timing.stopped_ms)?;
         self.point("committed")?;
         Ok(trial)
     }

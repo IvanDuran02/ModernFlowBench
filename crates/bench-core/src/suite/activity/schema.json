@@ -9,12 +9,16 @@
     "rules": {
       "type":"object","additionalProperties":false,"required":["format","reader","filters","checks","other_tools"],
       "properties":{
-        "format":{"const":"activity-rules-1"},
-        "reader":{"const":"literal-shell-1"},
+        "format":true,
+        "reader":true,
         "filters":{"$ref":"#/$defs/labels"},
         "checks":{"$ref":"#/$defs/labels"},
         "other_tools":{"$ref":"#/$defs/labels"}
-      }
+      },
+      "oneOf":[
+        {"properties":{"format":{"const":"activity-rules-1"},"reader":{"const":"literal-shell-1"}}},
+        {"properties":{"format":{"const":"activity-rules-2"},"reader":{"const":"literal-shell-2"}}}
+      ]
     },
     "labels":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","pattern":"^[a-z0-9_./ -]+$"}},
     "program":{"enum":[null,"cargo build","cargo check","cargo clippy","cargo test","go build",
@@ -35,7 +39,17 @@
       "make test","make check","make build","make lint","make all","apply_patch",
       "cat","cd","echo","find","git add","git commit",
       "git diff","git status","grep","head","ls","printf",
-      "rg","sed","tail","tee","true"]},
+      "rg","sed","tail","tee","true",
+      "cargo fmt ... --check","cargo nextest run","black ... --check","node --test","prettier ... --check",
+      "npx prettier ... --check","python -m mypy","python3 -m mypy","ruff format ... --check","uv run pytest","harness edit",
+      "harness glob","harness grep","harness patch","harness read","harness write","basename",
+      "cargo --version","cargo clean","cargo fmt","cargo metadata","cargo tree","chmod","cmp","cp",
+      "cut","date","df","diff","dirname","du","false","file","git --no-pager diff",
+      "git --no-pager log","git --no-pager show","git --no-pager status","git blame","git branch",
+      "git checkout","git grep","git log","git ls-files","git mv","git reset","git restore",
+      "git rev-parse","git rm","git show","git stash","ln","mkdir","mv","nl","pwd","readlink",
+      "realpath","rm","rmdir","rustc --version","sha256sum","sleep","sort","stat","touch","tr",
+      "tree","uniq","wc","which"]},
     "reading":{
       "type":"object","additionalProperties":false,"required":["value","reason"],
       "properties":{"value":true,"reason":true}

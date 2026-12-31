@@ -33,6 +33,25 @@ fn identity(meta: &Metadata) -> Identity {
 #[derive(Default)]
 pub struct Installation(pub(super) BTreeMap<String, PathBuf>);
 
+/// On Debian `/usr/bin/cc` and `/usr/bin/c++` lead through `/etc/alternatives`,
+/// which no sandbox has. Each gets these two links instead, on every system and
+/// only to approved files: the link, and where it leads.
+pub(crate) fn links(approved: &BTreeMap<String, Tool>) -> Vec<(&'static str, &str)> {
+    let compiler = |part: &str| {
+        let mut places = approved.keys().map(String::as_str);
+        places.find(|place| {
+            let name = place.strip_prefix("/usr/bin/");
+            name.is_some_and(|name| name.contains(part) && !name.contains('/'))
+        })
+    };
+    let links = [
+        ("/etc/alternatives/cc", "gcc"),
+        ("/etc/alternatives/c++", "++"),
+    ];
+    let links = links.map(|(link, part)| Some((link, compiler(part)?)));
+    links.into_iter().flatten().collect()
+}
+
 /// A new preparation and each new run require a full content check. Within
 /// that session only unchanged files may stand in for their hashes.
 #[derive(Default)]
@@ -46,6 +65,11 @@ pub struct Tools {
 impl Installation {
     pub(super) fn host(&mut self, path: &str) {
         self.0.insert(path.to_owned(), path.into());
+    }
+
+    /// Whether it says where this tool is.
+    pub(crate) fn names(&self, place: &str) -> bool {
+        self.0.contains_key(place)
     }
 
     pub(super) fn inspect(self) -> Result<Tools> {

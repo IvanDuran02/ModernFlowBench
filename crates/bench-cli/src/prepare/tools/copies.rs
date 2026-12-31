@@ -237,7 +237,11 @@ impl Copies {
         for (pin, place) in missing.values() {
             check(source(place)?, pin).ok_or_else(|| Error::Tool((*place).clone()))?;
         }
-        self.room(disk, root, missing.values().map(|(pin, _)| pin.bytes).sum())?;
+        let bytes = missing.values().map(|(pin, _)| pin.bytes).sum();
+        self.room(disk, root, bytes, |path| {
+            let name = path.file_name().and_then(|name| name.to_str());
+            path.parent() == Some(folder) && name.is_some_and(|name| missing.contains_key(name))
+        })?;
         let new = root.join(NEW);
         let made = (|| {
             DirBuilder::new()
@@ -259,8 +263,15 @@ impl Copies {
         made.and(discard(&new))
     }
 
-    /// Remove the copies unused for longest until this many bytes fit.
-    fn room(&self, disk: &StatVfs, root: &Path, bytes: u64) -> Result<()> {
+    /// Remove the copies unused for longest until this many bytes fit. The
+    /// files they replace stay until then, but do not count toward the limit.
+    fn room(
+        &self,
+        disk: &StatVfs,
+        root: &Path,
+        bytes: u64,
+        replaced: impl Fn(&Path) -> bool,
+    ) -> Result<()> {
         let mut total = bytes;
         let mut idle = Vec::new();
         for entry in fs::read_dir(root).map_err(storage)? {
@@ -270,7 +281,10 @@ impl Copies {
             };
             let mut size = 0;
             for file in files {
-                size += file.and_then(|f| f.metadata()).map_err(storage)?.len();
+                let file = file.map_err(storage)?;
+                if !replaced(&file.path()) {
+                    size += file.metadata().map_err(storage)?.len();
+                }
             }
             total += size;
             // An open run has a lock on its own.

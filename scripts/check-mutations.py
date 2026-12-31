@@ -599,6 +599,16 @@ CASES = [
      "a_program_gets_no_keys_and_only_four_kinds_of_sockets"),
     ("cli", "verifier/mod.rs", '~@keyring syslog perf_event_open', '~@keyring syslog',
      "a_program_gets_no_keys_and_only_four_kinds_of_sockets"),
+    ("cli", "trial/sandbox.rs", '::1 localhost\nEND', 'END',
+     "every_sandbox_knows_the_same_names"),
+    ("cli", "trial/sandbox.rs", '"--ro-bind-data", "6", "/etc/hosts"', '"--ro-bind-data", "6", "/etc/names"',
+     "every_sandbox_knows_the_same_names"),
+    ("cli", "prepare/limits.py", '127.0.0.1 localhost\\n::1', '::1',
+     "every_sandbox_knows_the_same_names"),
+    ("cli", "verifier/collect.py", '127.0.0.1 localhost\\n::1', '::1',
+     "every_sandbox_knows_the_same_names"),
+    ("cli", "verifier/sandbox.py", '127.0.0.1 localhost\\n::1', '::1',
+     "every_sandbox_knows_the_same_names"),
     ("cli", "trial/sandbox.rs", '"RestrictAddressFamilies=AF_UNIX', '"RestrictAddressFamilies=AF_VSOCK AF_UNIX',
      "only_known_places_in_proc_stay_visible"),
     ("cli", "trial/sandbox.rs", 'digest(&json!(["sandbox-1", arguments, known]))', 'digest(&json!(["sandbox-1", arguments]))',
@@ -3268,7 +3278,26 @@ CASES = [
      'stderr=subprocess.STDOUT, text=True, timeout=limit', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'timeout=' 'limit,\n    )', 'timeout=None,\n    )', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'limit=' 'REPLAY', 'limit=UNCHANGED', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'test, ' 'UNCHANGED)', 'test)', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", ', limit=' 'UNCHANGED)', ')', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", ', ignore_' 'cleanup_errors=True', '', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'check_compiled(assigned, ' 'base, environment(base))', 'pass',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'check_compiled(assigned, ' 'base, environment(base))', 'check_compiled(assigned)',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if baseline.' 'returncode:', 'if False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'run(base, crate, ' '*sorted(tests),', 'run(base, crate, min(tests),',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'run(base, crate, ' '*sorted(tests),', 'run(base, crate, binary,',
+     "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", '"repo" if ' 'script else crate', 'crate', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'why.append(' '"source")', 'why.append(' '"test")', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'why.append(' '"entry")', 'why.append(' '"source")', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'why.append(' '"test")', 'why.append(' '"source")', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'if not ' 'runs:', 'if False:', "check-mutation-shards.py"),
+    ("repo", "scripts/check-rust.sh", "cargo test --locked --workspace", "cargo test --locked --workspace --lib",
+     "check-mutation-shards.py"),
+    ("repo", "setup", "    ./scripts/check-rust.sh\n", "", "check-mutation-shards.py"),
+    ("repo", "setup", "    .venv/bin/python3 -I scripts/check-prepared.py\n", "", "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'except subprocess.' 'TimeoutExpired as error:',
      'except ZeroDivisionError as error:', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'AssertionError: " in ' 'result.stderr', 'AssertionError: " in result.stdout + result.stderr',
@@ -3280,8 +3309,6 @@ CASES = [
     ("repo", "scripts/check-mutations.py", 'jobs["result"] ' '!= "success"', "False",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'jobs["outputs"] ' '!= expected', "False",
-     "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'always + [("repo", test) ' 'for test in sorted(scripts)]', "always",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", "if caught " "!= indices:", "if False:",
      "check-mutation-shards.py"),
@@ -3443,6 +3470,7 @@ CASES = [
     ("cli", "trial/sandbox.rs", '"--symlink", target, link', '"--symlink", link, target', "check-linux-labs.py"),
     ("repo", "scripts/lab/pilot-library.py", '"usr/lib64"', '"usr/lib"', "check-linux-labs.py"),
     ("repo", ".github/workflows/labs.yml", "27 4 * * *", "27 4 * * 1", "check-linux-labs.py"),
+    ("repo", ".github/workflows/labs.yml", "timeout-minutes: 45", "timeout-minutes: 30", "check-linux-labs.py"),
     ("cli", "tests.rs", "fn offline_replay()", "#[ignore]\nfn offline_replay()", "check-linux-labs.py"),
     ("core", "lib.rs", "pub mod suite;",
      "pub mod suite;\n#[cfg(test)] mod trial { mod lab { #[test] #[ignore] fn missing() {} } }",
@@ -3586,7 +3614,7 @@ CASES = [
      "shell_lines_match_the_hand_labels_and_outcomes"),
     ("core", "suite/activity/commands/shell.rs", 'pipeline = filter || item.checks(rules);', 'pipeline = filter || item.checks(rules) || trailer;',
      "shell_lines_match_the_hand_labels_and_outcomes"),
-    ("core", "suite/activity/commands/shell.rs", 'after.is_some() || skipped', 'skipped',
+    ("core", "suite/activity/commands/shell.rs", 'after.is_some() && !proven', 'false',
      "shell_lines_match_the_hand_labels_and_outcomes"),
     ("core", "suite/activity/commands/shell.rs", 'if before != "|" {', 'if true {',
      "shell_lines_match_the_hand_labels_and_outcomes"),
@@ -3776,8 +3804,32 @@ CASES = [
      "replay_checks_all_three_pins_and_the_exact_format"),
     ("core", "suite/activity/mod.rs", 'doc.activity_rules_digest != rules', 'false',
      "replay_checks_all_three_pins_and_the_exact_format"),
-    ("core", "suite/activity/commands.rs", 'if id == rules_digest() {', 'if true {',
+    ("core", "suite/activity/commands.rs", '.find(|(digest, _)| digest == id)', '.find(|_| true)',
      "replay_checks_all_three_pins_and_the_exact_format"),
+    ("core", "suite/activity/commands.rs", 'REVISIONS[1].0.clone()', 'REVISIONS[0].0.clone()',
+     "a_new_rule_set_does_not_reinterpret_an_old_plan_or_attempt"),
+    ("core", "suite/activity/commands.rs", 'self.reader == "literal-shell-2"', 'true',
+     "shell_lines_match_the_hand_labels_and_outcomes"),
+    ("core", "suite/activity/commands.rs", 'self.reader == "literal-shell-2"', 'false',
+     "shell_lines_match_the_hand_labels_and_outcomes"),
+    ("core", "suite/activity/commands/shell.rs", 'status == Status::Passed && after == Some("&&")', 'after == Some("&&")',
+     "shell_lines_match_the_hand_labels_and_outcomes"),
+    ("core", "suite/activity/commands/shell.rs", 'status == Status::Passed && after == Some("&&")', 'status == Status::Passed',
+     "shell_lines_match_the_hand_labels_and_outcomes"),
+    ("core", "suite/activity/commands/shell.rs", '|| skipped ||', '|| (skipped && !proven) ||',
+     "shell_lines_match_the_hand_labels_and_outcomes"),
+    ("core", "suite/activity/commands/shell.rs", 'chained |= item.checks(rules) && proven', 'chained |= proven',
+     "shell_lines_match_the_hand_labels_and_outcomes"),
+    ("core", "suite/activity/commands.rs", 'true => args.any(same)', 'true => args.next().is_some_and(same)',
+     "shell_lines_match_the_hand_labels_and_outcomes"),
+    ("core", "suite/activity/commands.rs", 'args.any(same)', 'true',
+     "shell_lines_match_the_hand_labels_and_outcomes"),
+    ("core", "suite/activity/commands.rs", 'args.next().is_some_and(same)', 'args.any(same)',
+     "shell_lines_match_the_hand_labels_and_outcomes"),
+    ("core", "suite/activity/commands/shell.rs", 'matches!(after, Some("||" | ";"))', 'matches!(after, Some("||"))',
+     "shell_lines_match_the_hand_labels_and_outcomes"),
+    ("core", "suite/activity/commands/shell.rs", 'matches!(after, Some("||" | ";"))', 'matches!(after, Some(";"))',
+     "shell_lines_match_the_hand_labels_and_outcomes"),
     ("core", "suite/activity/mod.rs", 'activity.bytes() != bytes', 'false',
      "replay_checks_all_three_pins_and_the_exact_format"),
     ("core", "suite/activity/mod.rs", '|r| r.valid(seen, reader)', '|_| true',
@@ -4236,8 +4288,18 @@ CASES = [
      "approval_covers_the_exact_recipe_and_capacity_is_required"),
     ("cli", "prepare/rust.rs", "profile.dev.incremental=false", "profile.dev.incremental=true",
      "approval_covers_the_exact_recipe_and_capacity_is_required"),
-    ("cli", "prepare/rust.rs", 'usr.join("bin/cc").canonicalize()', 'Ok::<_, std::io::Error>(usr.join("bin/cc"))',
+    ("cli", "prepare/rust.rs", 'usr.join("bin").join(name).canonicalize().ok()?', 'usr.join("bin").join(name)',
      "rust_pins_include_a_linker_without_system_alternatives"),
+    ("cli", "prepare/rust.rs", 'tools.host(&compiler);', '',
+     "rust_pins_include_a_linker_without_system_alternatives"),
+    ("cli", "prepare/linux.rs", 'run.args(["--symlink", file, link]);', 'let _ = (link, file);',
+     "launch_only_uses_the_confined_helper"),
+    ("cli", "prepare/tools.rs", '("/etc/alternatives/cc", "gcc")', '("/etc/alternatives/cc", "cc")',
+     "links_lead_only_to_approved_compilers"),
+    ("cli", "prepare/tools.rs", """name.contains(part) && !name.contains('/')""", 'name.contains(part)',
+     "links_lead_only_to_approved_compilers"),
+    ("cli", "prepare/tools.rs", 'place.strip_prefix("/usr/bin/")', "place.rsplit_once('/').map(|(_, name)| name)",
+     "links_lead_only_to_approved_compilers"),
     ("cli", "prepare/rust.rs", "file.strip_prefix(usr)", 'file.strip_prefix("/")',
      "rust_pins_include_a_linker_without_system_alternatives"),
     ("cli", "prepare/rust.rs", ".linker=", ".other=",
@@ -6053,15 +6115,24 @@ CASES += [
     ('cli', 'trial/extra.rs', 'if !self.tools.contains_key(CARGO) {',
      'if false {',
      'only_mounted_tools_change_the_sandbox'),
-    ('cli', 'trial/extra.rs', '"--ro-bind", self.tools, env]',
-     '"--ro-bind", env]',
+    ('cli', 'trial/extra.rs', '            tools,\n',
+     '',
      'only_mounted_tools_change_the_sandbox'),
-    ('cli', 'trial/extra.rs', '"--ro-bind", self.tools, env]',
-     '"--ro-bind", self.tools]',
+    ('cli', 'trial/extra.rs', '            links,\n            env\n',
+     '            links\n',
      'only_mounted_tools_change_the_sandbox'),
-    ('cli', 'trial/extra.rs', 'if self.tools.is_empty() {',
+    ('cli', 'trial/extra.rs', '            links,\n            env\n',
+     '            env\n',
+     'only_mounted_tools_change_the_sandbox'),
+    ('cli', 'trial/extra.rs', 'if self.tools.is_empty() && self.links.is_empty() {',
      'if false {',
      'only_mounted_tools_change_the_sandbox'),
+    ('cli', 'trial/extra.rs', ' && self.links.is_empty()',
+     '',
+     'only_mounted_tools_change_the_sandbox'),
+    ('cli', 'trial/extra.rs', 'files.extend(["--symlink".into(), file.clone(), (*link).into()]);',
+     'let _ = (link, file);',
+     'every_arm_gets_exactly_the_checked_tools'),
     ('cli', 'trial/mod.rs', 'self.tools.borrow_mut().refresh().map_err(Error::Tools)?;',
      '',
      'tools_are_read_again_before_a_launch_if_somebody_wrote_them'),
@@ -6106,49 +6177,112 @@ CASES += [
      'a_cargo_project_needs_rustdoc_for_its_own_tests'),
     ('cli', 'trial/journal.rs', '4 if subscribed(&db)? => V4_SUBSCRIPTION,',
      '',
+     'version_4_goes_on_without_later_kinds_of_notes'),
+    ('cli', 'trial/journal.rs', '5 if subscribed(&db)? => V5_SUBSCRIPTION,',
+     '',
      'a_repeated_place_can_follow_a_change'),
     ('cli', 'trial/journal.rs', 'if subscribed(&db)? != plan.subscription().is_some() {',
      'if false {',
      'a_journal_belongs_to_one_kind_of_plan'),
-    ('cli', 'trial/journal.rs', 'computer::insert(&tx, 0, computer)?;',
+    ('cli', 'trial/journal.rs', 'computer::insert(&tx, 0, None, computer)?;',
      '',
      'each_change_of_the_computer_is_noted_once_and_stops_nothing'),
-    ('cli', 'trial/mod.rs', 'journal::computer::note(&db, turn.cell, &self.host.computer()?)?;',
-     '',
-     'each_change_of_the_computer_is_noted_once_and_stops_nothing'),
-    ('cli', 'trial/journal/computer.rs', 'if version(db)? < 4 {',
+    ('cli', 'trial/journal.rs', 'if version(db)? < 5 {',
      'if false {',
      'older_journals_go_on_without_notes_and_unknown_ones_do_not'),
+    ('cli', 'trial/journal.rs', '"SELECT installed FROM run"',
+     '"SELECT 0 FROM run"',
+     'a_copy_of_the_program_in_a_project_is_no_script'),
+    ('cli', 'trial/mod.rs', '            program.is_some(),\n            &computer,',
+     '            false,\n            &computer,',
+     'a_copy_of_the_program_in_a_project_is_no_script'),
+    ('cli', 'trial/mod.rs', 'Some(true) => None,\n            _ => object(&digest)',
+     '_ => object(&digest)',
+     'a_copy_of_the_program_in_a_project_is_no_script'),
+    ('cli', 'trial/mod.rs', 'journal::computer::note(&db, turn.cell, None, &self.host.computer()?)?;',
+     '',
+     'each_change_of_the_computer_is_noted_once_and_stops_nothing'),
+    ('cli', 'trial/mod.rs', 'if trial.report().end != End::NotStarted {',
+     'if false {',
+     'a_change_during_a_trial_names_its_attempt'),
+    ('cli', 'trial/mod.rs', 'if trial.report().end != End::NotStarted {',
+     'if true {',
+     'a_change_during_a_trial_names_its_attempt'),
+    ('cli', 'trial/journal/computer.rs', '        ..4 => return Ok(None),\n',
+     '',
+     'older_journals_go_on_without_notes_and_unknown_ones_do_not'),
+    ('cli', 'trial/journal/computer.rs', 'if attempt.is_some() {',
+     'if false {',
+     'version_4_goes_on_without_later_kinds_of_notes'),
+    ('cli', 'trial/journal/computer.rs', '(now.lib64_ns, now.multiarch_ns) = (None, None);',
+     '',
+     'version_4_goes_on_without_later_kinds_of_notes'),
     ('cli', 'trial/journal/computer.rs', 'if rows.is_empty() {',
      'if false {',
      'notes_are_append_only_and_keep_their_order'),
-    ('cli', 'trial/journal/computer.rs', 'is_some_and(|(_, last)| last == now)',
+    ('cli', 'trial/journal/computer.rs', 'is_some_and(|last| last.computer == now)',
      'is_some_and(|_| false)',
      'each_change_of_the_computer_is_noted_once_and_stops_nothing'),
-    ('cli', 'trial/journal/computer.rs', 'is_some_and(|(_, last)| last == now)',
-     'is_some_and(|(_, last)| last.kernel == now.kernel)',
+    ('cli', 'trial/journal/computer.rs', 'is_some_and(|last| last.computer == now)',
+     'is_some_and(|last| last.computer.kernel == now.kernel)',
      'each_change_of_the_computer_is_noted_once_and_stops_nothing'),
-    ('cli', 'trial/journal/computer.rs', 'changed("/usr/lib")',
-     'changed("/usr/bin")',
-     'a_state_is_the_running_kernel_and_both_folders'),
+    ('cli', 'trial/journal/computer.rs', 'changed("lib")',
+     'changed("bin")',
+     'a_state_is_the_running_kernel_and_the_folders_of_the_system'),
+    ('cli', 'trial/journal/computer.rs', 'changed("lib64")?',
+     'None',
+     'an_update_shows_wherever_a_system_has_its_libraries'),
+    ('cli', 'trial/journal/computer.rs', 'changed("lib/x86_64-linux-gnu")?',
+     'None',
+     'an_update_shows_wherever_a_system_has_its_libraries'),
+    ('cli', 'trial/journal/computer.rs', 'error.kind() == ErrorKind::NotFound',
+     'error.kind() != ErrorKind::PermissionDenied',
+     'an_update_shows_wherever_a_system_has_its_libraries'),
     ('cli', 'trial/journal/computer.rs', ' + meta.ctime_nsec()',
      '',
-     'a_state_is_the_running_kernel_and_both_folders'),
+     'a_state_is_the_running_kernel_and_the_folders_of_the_system'),
     ('cli', 'trial/journal/computer.rs', '/proc/sys/kernel/osrelease',
      '/proc/sys/kernel/version',
-     'a_state_is_the_running_kernel_and_both_folders'),
+     'a_state_is_the_running_kernel_and_the_folders_of_the_system'),
     ('cli', 'trial/v4.sql', 'cell>NEW.cell OR ',
      '',
-     'notes_are_append_only_and_keep_their_order'),
-    ('cli', 'trial/v4.sql', ' OR (kernel=NEW.kernel AND bin_ns=NEW.bin_ns AND lib_ns=NEW.lib_ns)',
+     'the_tables_of_a_version_never_change'),
+    ('cli', 'trial/v5.sql', 'cell>NEW.cell OR ',
      '',
      'notes_are_append_only_and_keep_their_order'),
-    ('cli', 'trial/v4.sql', 'BEFORE UPDATE ON computer BEGIN',
+    ('cli', 'trial/v5.sql', 'kernel=NEW.kernel AND',
+     '0 AND',
+     'notes_are_append_only_and_keep_their_order'),
+    ('cli', 'trial/v5.sql', 'AND lib64_ns IS NEW.lib64_ns',
+     '',
+     'notes_are_append_only_and_keep_their_order'),
+    ('cli', 'trial/v5.sql', ' AND multiarch_ns IS NEW.multiarch_ns',
+     '',
+     'notes_are_append_only_and_keep_their_order'),
+    ('cli', 'trial/v5.sql', 'attempt TEXT REFERENCES launch(attempt)',
+     'attempt TEXT',
+     'a_note_names_only_a_launched_attempt_at_its_own_place'),
+    ('cli', 'trial/v5.sql', 'multiarch_ns INTEGER,\n    FOREIGN KEY(attempt,cell) REFERENCES lease(attempt,cell)',
+     'multiarch_ns INTEGER',
+     'a_note_names_only_a_launched_attempt_at_its_own_place'),
+    ('cli', 'trial/v5.sql', 'BEFORE UPDATE ON computer BEGIN',
      'BEFORE UPDATE ON computer WHEN 0 BEGIN',
      'notes_are_append_only_and_keep_their_order'),
-    ('cli', 'trial/v4.sql', 'BEFORE DELETE ON computer BEGIN',
+    ('cli', 'trial/v5.sql', 'BEFORE DELETE ON computer BEGIN',
      'BEFORE DELETE ON computer WHEN 0 BEGIN',
      'notes_are_append_only_and_keep_their_order'),
+    ('cli', 'trial/mod.rs', 'extra.require(&tools)?;',
+     '',
+     'a_copy_of_another_run_does_not_replace_the_installation'),
+    ('cli', 'prepare/tools/copies.rs', 'if !replaced(&file.path()) {',
+     'if true {',
+     'a_repair_needs_no_room_for_the_damaged_file'),
+    ('cli', 'prepare/tools/copies.rs', 'path.parent() == Some(folder) && ',
+     '',
+     'a_repair_needs_no_room_for_the_damaged_file'),
+    ('cli', 'prepare/tools/copies.rs', 'name.is_some_and(|name| missing.contains_key(name))',
+     'name.is_some()',
+     'a_repair_needs_no_room_for_the_damaged_file'),
     ('core', 'suite/authored.rs', 'most_calls: 2 + 4 * edits',
      'most_calls: 2 + 2 * edits',
      'an_outline_names_the_most_calls_and_what_guards_old_behavior'),
@@ -6955,27 +7089,44 @@ def verify_shards(jobs, indices):
         raise RuntimeError("Missing or incorrect mutation results. Check each share's completed indices.")
 
 
-def command(crate, test):
+def targets(cases):
+    """Group the tests of entries by what runs them: a script, an integration test or the library of a crate."""
+    found = defaultdict(set)
+    for crate, *_, test in cases:
+        script = test.endswith(".py")
+        found["repo" if script else crate, test if script or test.endswith(".rs") else ""].add(test)
+    return sorted(found.items())
+
+
+def command(crate, *tests):
+    """Only library tests can run together. Each name selects all tests that contain it."""
+    first = tests[0]
+    if first.endswith(".py"):
+        return [sys.executable, "-I", f"scripts/{first}"]
     package = "modernflowbench" if crate == "cli" else f"modernflowbench-{crate}"
-    command = ["cargo", "test", "--offline", "--locked", "-p", package, "--lib", test]
-    if test.endswith(".rs"):
-        command[-2:] = ["--features", "fixture-tests", "--test", test.removesuffix(".rs")]
-    if test.endswith(".py"):
-        command = [sys.executable, "-I", f"scripts/{test}"]
-    return command
+    target = ["--lib", "--", *tests]
+    if first.endswith(".rs"):
+        target = ["--features", "fixture-tests", "--test", first.removesuffix(".rs"), "--"]
+    return ["cargo", "test", "--offline", "--locked", "-p", package, *target]
 
 
-def check_compiled(cases):
-    # Setup has already built the libraries. Catch disabled modules, ignored
-    # tests and orphaned files even when this PR selects no replays.
-    targets = defaultdict(set)
-    for crate, *_, name in cases:
-        if not name.endswith(".py"):
-            targets[crate, name if name.endswith(".rs") else ""].add(name)
-    for (crate, binary), required in targets.items():
+def environment(work):
+    # Copies stay small without debug information. A test that fails can
+    # leave files behind, so its temporary folder is deleted with the copy.
+    return {**os.environ, "CARGO_TARGET_DIR": str(work / "target"), "CARGO_PROFILE_DEV_DEBUG": "0",
+            "TMPDIR": str(work / "tmp")}
+
+
+def check_compiled(cases, work=ROOT, env=None):
+    # The libraries are already built. Catch disabled modules, ignored tests
+    # and orphaned files. Setup does this even when a PR selects no replays.
+    for (crate, binary), required in targets(cases):
+        if binary.endswith(".py"):
+            continue
+
         def listing(*args):
-            output = subprocess.check_output([*command(crate, binary), "--", "--list", *args],
-                                             cwd=ROOT, text=True, timeout=120)
+            output = subprocess.check_output([*command(crate, *sorted(required)), "--list", *args],
+                                             cwd=work, env=env, text=True, timeout=120)
             return set(re.findall(r"^(.+): test$", output, re.M))
 
         names = {test.rsplit("::", 1)[-1] for test in listing() - listing("--ignored")}
@@ -6983,40 +7134,35 @@ def check_compiled(cases):
             raise RuntimeError(f"Missing tests in {crate} {binary}: {sorted(required - names)}")
 
 
-def run(work, crate, test, limit=REPLAY):
+def run(work, crate, *tests, limit=REPLAY):
     return subprocess.run(
-        command(crate, test), cwd=work,
-        # Copies stay small without debug information. A test that fails can
-        # leave files behind, so its temporary folder is deleted with the copy.
-        env={**os.environ, "CARGO_TARGET_DIR": str(work / "target"), "CARGO_PROFILE_DEV_DEBUG": "0",
-             "TMPDIR": str(work / "tmp")},
+        command(crate, *tests), cwd=work, env=environment(work),
         # Children of a test inherit stderr and can write into the middle of a
         # line. Libtest reports on stdout, so keep the two apart.
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=limit,
     )
 
 
-def prepare(base, assigned=()):
-    """Copy the sources and require that every test passes without a mistake.
+def prepare(base, assigned):
+    """Copy the sources and require that every test the entries need passes without a mistake.
 
-    A script that already fails here would seem to catch each of its mistakes."""
+    One that already fails or is missing here would seem to catch each of its mistakes.
+    These are the commands of the replays, so the copies have nothing else to build.
+    Setup runs all tests, once for each pull request and each merge."""
     base.mkdir()
     (base / "tmp").mkdir(mode=0o700)
     for filename in ["Cargo.toml", "Cargo.lock", "CONTRIBUTING.md", "setup"]:
         shutil.copy(ROOT / filename, base)
     for folder in ["crates", "plan", "scripts", ".github"]:
         shutil.copytree(ROOT / folder, base / folder, symlinks=True)
-    always = [("cli", ""), ("core", ""), ("environment", ""), ("core", "memory.rs"),
-              ("core", "check-suite.py"), ("repo", "check-mutation-shards.py"),
-              ("repo", "check-linux-labs.py"), ("repo", "check-scan-memory.py")]
-    scripts = {test for *_, test in assigned if test.endswith(".py")} - {test for _, test in always}
-    for crate, test in always + [("repo", test) for test in sorted(scripts)]:
+    for (crate, binary), tests in targets(assigned):
         try:
-            baseline = run(base, crate, test, UNCHANGED)
+            baseline = run(base, crate, *sorted(tests), limit=UNCHANGED)
         except subprocess.TimeoutExpired as error:
-            raise RuntimeError(f"{test or crate} needs over {UNCHANGED} seconds without a mistake") from error
+            raise RuntimeError(f"{binary or crate} needs over {UNCHANGED} seconds without a mistake") from error
         if baseline.returncode:
-            raise RuntimeError(f"{test or crate} fails without a mistake\n{baseline.stdout}\n{baseline.stderr}")
+            raise RuntimeError(f"{binary or crate} fails without a mistake\n{baseline.stdout}\n{baseline.stderr}")
+    check_compiled(assigned, base, environment(base))
 
 
 def caught_failure(result, test):
@@ -7075,7 +7221,7 @@ def annotate(level, title, text):
 
 
 def merges(repository, head):
-    """Find what a full run on main covers: each merge since the last full run that passed."""
+    """Name what a full run on main covers, as a title and a text: each merge since the last one that passed."""
     def read(path):
         return json.loads(subprocess.check_output(["gh", "api", f"repos/{repository}/{path}"], timeout=60))
 
@@ -7084,9 +7230,13 @@ def merges(repository, head):
     for event in ("schedule", "workflow_dispatch"):
         query = f"branch=main&event={event}&status=success&per_page=1"
         runs += read(f"actions/workflows/ci.yml/runs?{query}")["workflow_runs"]
+    title = "Merges since the last full run that passed"
+    if not runs:
+        return title, "No full run has passed yet"
     passed = max(runs, key=lambda run: run["created_at"])["head_sha"]
     commits = read(f"compare/{passed}...{head}")["commits"]
-    return passed, [commit["commit"]["message"].partition("\n")[0] for commit in commits]
+    titles = [commit["commit"]["message"].partition("\n")[0] for commit in commits]
+    return f"{title} ({passed[:7]})", "\n".join(titles) or "None"
 
 
 def main():
@@ -7107,8 +7257,7 @@ def main():
         return
 
     if args.merges:
-        passed, titles = merges(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"])
-        annotate("notice", f"Merges since the last full run that passed ({passed[:7]})", "\n".join(titles) or "None")
+        annotate("notice", *merges(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]))
         return
 
     if args.matrix or args.verify_shards or args.shard:
@@ -7134,8 +7283,9 @@ def main():
         return
     if args.shard is not None:
         indices = select(indices, args.shard)
-    # On disk, because /tmp is often kept in memory.
-    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/var/tmp")) as directory:
+    # On disk, because /tmp is often kept in memory. After a time limit, children
+    # of Cargo can still write here. That must not replace the reason.
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/var/tmp"), ignore_cleanup_errors=True) as directory:
         base = Path(directory).resolve() / "base"
         prepare(base, [cases[i] for i in indices])
         copies = [base.with_name(f"copy{n}") for n in range(WORKERS)]

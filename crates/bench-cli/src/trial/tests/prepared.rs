@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 const CARGO: &str = "/tools/bin/cargo";
 const RUSTDOC: &str = "/tools/bin/rustdoc";
 const DRIVER: &str = "/tools/lib/driver.so";
-const CC: &str = "/usr/bin/cc";
+const CC: &str = "/usr/bin/gcc-14";
+const LD: &str = "/usr/bin/ld";
 const TOOLS: [&str; 4] = [CARGO, RUSTDOC, DRIVER, CC];
 const LINKER: &str = r#"target.x86_64-unknown-linux-gnu.linker="/usr/bin/gcc-14""#;
 
@@ -166,6 +167,9 @@ fn every_arm_gets_exactly_the_checked_tools() {
         let file = file.into_os_string().into_string().unwrap();
         ["--ro-bind".into(), file, place.into()]
     });
+    // On Debian `cc` leads there.
+    let link = ["--symlink", CC, "/etc/alternatives/cc"].map(String::from);
+    let files = [&files[..], &[link]].concat();
     let supplied = fake.0.supplied.lock().unwrap();
     assert_eq!(supplied.len(), plan.schedule().len());
     for worker in &*supplied {
@@ -177,7 +181,7 @@ fn every_arm_gets_exactly_the_checked_tools() {
 fn a_run_needs_the_tools_of_its_preparation() {
     let (plan, copy) = (project(), copy());
     let fake = Fake::new(|inside, _| inside.answer());
-    assert_eq!(fake.create(&plan).err(), wrong(CC));
+    assert_eq!(fake.create(&plan).err(), wrong(CARGO));
     // Even a tool that no worker gets on its own.
     for place in [DRIVER, CC] {
         executable(&copy.file(place), b"other");
@@ -192,7 +196,7 @@ fn a_run_needs_the_tools_of_its_preparation() {
     // The record decides what a worker gets, not the installation.
     let more = Copy::new(&[CARGO, RUSTDOC, DRIVER, CC, "/tools/more"]);
     let runner = start(&fake, &plan, more.tools()).unwrap();
-    assert_eq!(runner.extra.arguments()[1].len(), 3 * 3);
+    assert_eq!(runner.extra.arguments()[1].len(), 4 * 3);
     drop(runner);
     executable(&copy.file(CC), b"other");
     assert_eq!(open(&fake, &plan, copy.tools()).err(), wrong(CC));
@@ -200,6 +204,45 @@ fn a_run_needs_the_tools_of_its_preparation() {
     let kept = self::copy();
     let mut runner = open(&fake, &plan, kept.tools()).unwrap();
     assert_eq!(run_next(&mut runner).unwrap().report().end, End::Collected);
+}
+
+/// The same way as a pooled run, which takes no installation.
+#[test]
+fn a_copy_of_another_run_does_not_replace_the_installation() {
+    let (plan, copy) = (project(), copy());
+    let fake = Fake::new(|_, _| {});
+    let refused = |tools| {
+        let host = Box::new(fake.clone());
+        let dir = fake.0.scratch.0.join("other");
+        let runner = create(host, &dir, &plan, WORKER, tools, setup().limits);
+        assert!(!dir.exists());
+        runner.err()
+    };
+    let without = |place: &'static str| {
+        let rest = TOOLS.into_iter().filter(|other| *other != place);
+        let files = rest.map(|other| (other, copy.file(other)));
+        crate::prepare::tests::installation(files)
+    };
+    let mut made = None;
+    for _ in 0..2 {
+        assert_eq!(refused(Installation::default()), wrong(CARGO));
+        for place in [CARGO, RUSTDOC, DRIVER] {
+            assert_eq!(refused(without(place)), wrong(place));
+        }
+        // Now a complete copy of all tools exists.
+        made.get_or_insert_with(|| start(&fake, &plan, copy.tools()).unwrap());
+    }
+    drop(made);
+    // The run itself goes on with it.
+    executable(&copy.file(DRIVER), b"new");
+    drop(open(&fake, &plan, without(DRIVER)).unwrap());
+
+    // Tools in `/usr` have only one place, so such a project needs no list.
+    let system = "/usr/bin/true".to_owned();
+    let pin = tool(&fs::read(&system).unwrap());
+    let tools = [(system.clone(), pin)].into();
+    let plan = lock_prepared(Fixture::load(), tools, vec![system], request());
+    Fake::new(|_, _| {}).create(&plan).unwrap();
 }
 
 #[test]
@@ -387,6 +430,53 @@ fn a_changed_program_of_an_ordinary_plan_leaves_no_attempt_open() {
     }
 }
 
+/// Files of a worker are stored next to scripts, under their own digests.
+#[test]
+fn a_copy_of_the_program_in_a_project_is_no_script() {
+    let plan = super::installed::plan("gpt-5");
+    for version in [5, 4] {
+        let fake = Fake::new(|inside, _| {
+            executable(&inside.project.join("program"), b"installed");
+            let answer = json!({"version":3,"session":inside.session,"answer":"done"});
+            inside.write(format!("{answer}\n").as_bytes());
+        });
+        let path = fake.0.scratch.0.join("program");
+        executable(&path, b"installed");
+        let agent = || Installed::labelled(&path, plan.expected(), None).unwrap();
+        let open = |program| {
+            let (host, none) = (Box::new(fake.clone()), Installation::default());
+            Runner::open_worker(host, &fake.dir(), &plan, program, none)
+        };
+        let mut runner = super::installed::start(&fake, &plan, agent(), setup().limits);
+        if version == 4 {
+            super::computer::older(&runner.database().unwrap(), version);
+        }
+        let trial = run_next(&mut runner).unwrap();
+        assert!(trial.edit().is_some(), "{:?}", trial.report());
+        let digest = &*runner.run.setup().worker_digest;
+        let copy = journal::object(&runner.database().unwrap(), digest);
+        assert_eq!(copy.as_deref(), Some(b"installed".as_slice()));
+        runner.crash = Some("launched");
+        assert!(run_next(&mut runner).is_err());
+        drop(runner);
+        fake.events();
+        // Without the program it is still no script that anybody may run.
+        executable(&path, b"new version");
+        for program in [None, Some(agent())] {
+            assert_eq!(open(program).err(), Some(Error::Version));
+        }
+        // The older format cannot tell, so it still needs the old program.
+        let recorded = usize::from(version == 5);
+        assert_eq!(fake.events().len(), recorded);
+        let store = grading::Grades::open(&fake.dir(), &plan).unwrap();
+        assert_eq!(store.receipts().unwrap().len(), 1 + recorded);
+        drop(store);
+        executable(&path, b"installed");
+        let runner = open(Some(agent())).unwrap();
+        assert_eq!(runner.receipts().unwrap().len(), 2);
+    }
+}
+
 /// Another sandbox or pool might not find what the lost coordinator started.
 #[test]
 fn only_the_same_sandbox_ends_a_lost_script() {
@@ -535,19 +625,24 @@ fn only_mounted_tools_change_the_sandbox() {
         let runner = start(&fake, plan, tools).unwrap();
         // The settings of Cargo belong to the Cargo that somebody supplied.
         let [env, files] = runner.extra.arguments();
-        assert_eq!(env.contains(&"CARGO_HOME".into()), !files.is_empty());
+        let cargo = files.iter().any(|argument| argument == CARGO);
+        assert_eq!(env.contains(&"CARGO_HOME".into()), cargo);
         runner.run.setup().sandbox_digest.clone()
     };
     let host = Fake::new(|_, _| {}).digest();
     assert_eq!(*digest(&locked(), Installation::default()), *host);
     // Everything that this build used is in `/usr`.
-    let system = plan(&[CC], &[CC]);
-    assert_eq!(*digest(&system, Copy::new(&[CC]).tools()), *host);
+    let system = plan(&[LD], &[LD]);
+    assert_eq!(*digest(&system, Copy::new(&[LD]).tools()), *host);
     let mut seen = vec![host.try_into().unwrap()];
     for (tools, argv) in [
         (&[CARGO, RUSTDOC][..], &[CARGO][..]),
         (&[CARGO, RUSTDOC, DRIVER], &[CARGO]),
         (&[CARGO, RUSTDOC], &[CARGO, LINKER]),
+        // Neither is mounted, but a link leads to each.
+        (&[CC], &[CC]),
+        (&[CC, "/usr/bin/g++-14"], &[CC]),
+        (&[CARGO, RUSTDOC, CC], &[CARGO]),
     ] {
         let digest = digest(&plan(tools, argv), Copy::new(tools).tools());
         assert!(!seen.contains(&digest));

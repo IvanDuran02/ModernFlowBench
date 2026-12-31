@@ -1000,7 +1000,7 @@ CASES = [
     ("cli", "trial/harness/relay.py", '        except Exception:\n            self.drop()', '        except KeyError:\n            self.drop()',
      "opencode_answers_without_a_report"),
     ("cli", "trial/harness/relay.py", 'with self.lock:\n            try:', 'with self.lock:\n            self.over.set()\n            try:',
-     "opencode_answers_without_a_report"),
+     "opencode_answers_although_the_end_of_its_report_fails"),
     ("cli", "trial/harness/relay.py", 'activity.guard(activity.settle)', 'activity.settle()',
      "opencode_answers_although_the_end_of_its_report_fails"),
     ("cli", "trial/harness/relay.py", 'max(0, end - time.monotonic())', 'grace',

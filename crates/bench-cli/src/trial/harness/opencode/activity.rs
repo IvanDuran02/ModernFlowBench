@@ -687,12 +687,7 @@ fn opencode_answers_without_a_report() {
     for event in [bad, &stranger, "os.mkdir('mfb-activity-1.json.new')"] {
         let body =
             format!("ask('prompt')\n{good}\nwait('go')\n{event}\nask('prompt')\n{good}\ndone()");
-        // The answer waits for this, however long it takes.
-        let slow = (
-            "os.unlink(self.path)",
-            "time.sleep(0.2) or os.unlink(self.path)",
-        );
-        let mut relay = changed(&body, &[slow]);
+        let mut relay = start(&body);
         relay.asks(1);
         relay.reply(1, &asks_for(&[command("a")]));
         rows(&relay, |rows| statuses(rows) == ["passed"]);
@@ -711,12 +706,21 @@ fn opencode_answers_although_the_end_of_its_report_fails() {
         // No room for another thread.
         ("        thread.start()\n", "        raise RuntimeError\n"),
         ("        self.note(None)\n", "        raise RuntimeError\n"),
+        // The other thread is waiting for this one, however long it takes.
+        (
+            "            if act is None:\n",
+            "            if act is None:\n                raise RuntimeError\n",
+        ),
     ];
+    let slow = (
+        "os.unlink(self.path)",
+        "time.sleep(0.5) or os.unlink(self.path)",
+    );
     for (n, fault) in faults.into_iter().enumerate() {
         let body = format!(
             "{MOVED}ask('prompt')\nprocess = moved(0, bash({WAITS:?}))\nprocess.wait()\ndone()"
         );
-        let mut relay = changed(&body, &[fault]);
+        let mut relay = changed(&body, &[fault, slow]);
         relay.asks(1);
         relay.reply(1, &asks_for(&[command("a")]));
         if n == 0 {

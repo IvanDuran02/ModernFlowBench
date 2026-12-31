@@ -6,6 +6,7 @@ use modernflowbench::{
     output, permission,
     remote::Connection,
     stages,
+    trial::grading::Progress,
     workflow::run::{
         Event, Halt, Hands, How, Shown, Stop,
         answer::{answer, detail, event, reason, refused},
@@ -132,8 +133,11 @@ fn say(
         halt,
     } = &shown;
     result["refs"] = json!({"plan_id":format!("plan_{}", &*request.name),"run_id":run_id});
-    result["progress"] =
-        json!({"places":places,"launched":progress.launched,"graded":progress.graded});
+    result["progress"] = json!({ "places": places });
+    if let Some(Progress { launched, graded }) = progress {
+        result["progress"]["launched"] = json!(launched);
+        result["progress"]["graded"] = json!(graded);
+    }
     let next = match (code, halt) {
         (Some(_), _) | (_, Some(Halt::Model { .. } | Halt::Paid)) => {
             Some(("inspect_report", "report"))
@@ -150,14 +154,16 @@ fn say(
     }
     lines.push(String::new());
     lines.push(format!("Run         {run_id}   Local only"));
-    let left = match code {
-        Some(_) => String::new(),
-        None => format!(", {} left", places - progress.launched),
-    };
-    lines.push(format!(
-        "Places      {places}, {} used, {} graded{left}",
-        progress.launched, progress.graded
-    ));
+    lines.push(match (progress, code) {
+        (None, _) => format!("Places      {places}, not known how many are used and graded"),
+        (Some(Progress { launched, graded }), Some(_)) => {
+            format!("Places      {places}, {launched} used, {graded} graded")
+        }
+        (Some(Progress { launched, graded }), None) => format!(
+            "Places      {places}, {launched} used, {graded} graded, {} left",
+            places - launched
+        ),
+    });
     if let Some((_, command)) = next {
         lines.push(format!("Next        bench {command} --run {run_id}"));
     }
@@ -167,7 +173,6 @@ fn say(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use modernflowbench::trial::grading::Progress;
 
     fn request(how: How) -> Request {
         let kind = if how == How::First { "plan" } else { "run" };
@@ -180,10 +185,10 @@ mod tests {
         let shown = |code, halt| Shown {
             run_id: format!("run_{}", "a".repeat(32)),
             places: 6,
-            progress: Progress {
+            progress: Some(Progress {
                 launched: 3,
                 graded: 2,
-            },
+            }),
             code,
             halt,
         };
@@ -249,6 +254,24 @@ mod tests {
                 None => "graded",
             };
             assert!(text.lines().last().unwrap().contains(command), "{text}");
+        }
+    }
+
+    #[test]
+    fn unknown_counts_are_not_zero() {
+        for halt in [Halt::Busy, Halt::Storage] {
+            let shown = Shown {
+                run_id: format!("run_{}", "a".repeat(32)),
+                places: 6,
+                progress: None,
+                code: None,
+                halt: Some(halt),
+            };
+            let mut result = json!({});
+            let (text, _) = say(&request(How::Again), Ok(shown), &mut result);
+            assert_eq!(result["progress"], json!({"places":6}));
+            let line = "Places      6, not known how many are used and graded";
+            assert!(text.unwrap().lines().any(|shown| shown == line));
         }
     }
 

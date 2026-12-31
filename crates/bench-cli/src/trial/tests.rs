@@ -33,7 +33,8 @@ type OnStop = Box<dyn FnOnce(&mut Stopped, i64)>;
 
 thread_local! {
     pub(super) static UNSENT_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    pub(super) static OFFLINE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    /// Since when the next attempt has had no connection.
+    pub(crate) static OFFLINE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
     /// Replies that broke off before the first request.
     pub(super) static BROKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(crate) static OPENING_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };

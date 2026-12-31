@@ -1,7 +1,7 @@
 //! What only a run through a subscription has: the names behind its plan,
 //! second attempts, calls, tokens and the time spent waiting.
 use super::{Place, Result, Time};
-use crate::preset::Preset;
+use crate::{preset::Preset, remote::quota_unit, trial::harness::approved_version};
 use modernflowbench_core::suite::{
     CallOutcome, CellRecord, Id, Locked, Measure, ProviderLimit, Refusal, Trial,
 };
@@ -13,23 +13,30 @@ use std::collections::BTreeMap;
 #[derive(Serialize)]
 pub(super) struct Agent {
     pub harness_id: Option<Id>,
-    pub harness_version: Option<Id>,
+    pub harness_version: Option<&'static str>,
+    /// Where the version comes from. The run itself does not report one.
+    pub harness_version_source: Option<&'static str>,
     pub model: String,
     pub effort: Option<Id>,
     pub provider: String,
     pub account: String,
+    /// What one unit of the allowance is, if this program knows it.
+    pub quota_unit: Option<&'static str>,
 }
 
 impl Agent {
     pub fn new(plan: &Locked, agent: &Preset) -> Self {
-        let program = plan.expected();
+        let route = plan.subscription();
+        let version = route.and_then(|route| approved_version(&route.harness_build_digest));
         Self {
-            harness_id: program.harness_id.clone(),
-            harness_version: program.harness_version.clone(),
+            harness_id: plan.expected().harness_id.clone(),
+            harness_version: version,
+            harness_version_source: version.map(|_| "approved_build"),
             model: agent.model.clone(),
             effort: agent.effort.clone(),
             provider: agent.subscription.provider.clone(),
             account: agent.subscription.account.clone(),
+            quota_unit: quota_unit(&agent.subscription.destination),
         }
     }
 }
@@ -100,6 +107,8 @@ pub(super) struct Provider {
     pub gap_ms: Measure<u64>,
     /// Part of the elapsed time.
     pub waiting_ms: Measure<u64>,
+    /// How much of the allowance the calls used, in the provider's own unit.
+    pub quota_units: Measure<u64>,
     /// The limit that ended this attempt.
     pub limit: Option<ProviderLimit>,
     #[serde(flatten)]
@@ -107,8 +116,10 @@ pub(super) struct Provider {
 }
 
 impl Provider {
-    pub fn new(trial: &Trial) -> Option<Self> {
-        let provider = trial.provider()?;
+    pub fn new(trial: &Trial) -> Result<Option<Self>> {
+        let Some(provider) = trial.provider() else {
+            return Ok(None);
+        };
         let report = trial.report();
         let mut answers = Answers::default();
         for call in &provider.calls {
@@ -128,13 +139,14 @@ impl Provider {
             }
         }
         answers.models = named(models);
-        Some(Self {
+        Ok(Some(Self {
             elapsed: Time::new(report.duration_ms, report.paused_ms, report.pause_reason()),
             gap_ms: provider.gap_ms,
             waiting_ms: provider.allowance_wait_ms,
+            quota_units: Measure::sum(provider.work().map(|call| call.quota_units))?,
             limit: provider.provider_limit,
             answers,
-        })
+        }))
     }
 }
 
@@ -175,6 +187,7 @@ impl Tokens {
 pub(super) struct Usage {
     pub second_attempts: usize,
     pub waiting_ms: Measure<u64>,
+    pub quota_units: Measure<u64>,
     #[serde(flatten)]
     pub tokens: Tokens,
     #[serde(flatten)]
@@ -195,9 +208,11 @@ impl Usage {
                 tokens.push(place.tokens.as_ref().ok_or(Refusal::Mismatch)?);
             }
         }
+        let worked = attempts.iter().filter(|a| a.answers.worked());
         Ok(Self {
             second_attempts,
             waiting_ms: Measure::sum(attempts.iter().map(|a| a.waiting_ms))?,
+            quota_units: Measure::sum(worked.map(|a| a.quota_units))?,
             tokens: Tokens::sum(&tokens)?,
             answers: Answers::sum(attempts.iter().map(|a| &a.answers)),
         })
@@ -207,8 +222,13 @@ impl Usage {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::preset::tests::example;
     use crate::report::Attempt;
-    use modernflowbench_core::suite::{End, Missing};
+    use modernflowbench_core::suite::{
+        End, Missing,
+        fixture::{self, Fixture, Parcel},
+    };
+    use serde_json::json;
 
     pub(in crate::report) fn known(value: u64) -> Measure<u64> {
         Measure::known(value)
@@ -216,11 +236,16 @@ pub(super) mod tests {
 
     pub(in crate::report) fn attempt(calls: Calls, waiting_ms: Measure<u64>) -> Attempt {
         let worked = calls.accepted + calls.broken + calls.uncertain;
+        let accepted = calls.accepted;
         Attempt {
             provider: Some(Provider {
                 elapsed: Time::new(Some(1500), Some(0), None),
                 gap_ms: Measure::unknown(Missing::NotApplicable),
                 waiting_ms,
+                quota_units: match worked == accepted {
+                    true => known(5 * accepted as u64),
+                    false => Measure::unknown(Missing::Missing),
+                },
                 limit: None,
                 answers: Answers {
                     calls,
@@ -263,6 +288,34 @@ pub(super) mod tests {
         }
     }
 
+    /// Only the plan and the settings are needed for it, never the run.
+    #[test]
+    fn only_an_approved_build_has_a_version() {
+        let approved = "cff1806e924875ca92d97f15c9c50d3a61c85a8d7d5a6a5f1d5ab3e82ccab9f1";
+        for (build, version, source) in [
+            (approved.to_owned(), Some("2.6.7"), Some("approved_build")),
+            ("c".repeat(64), None, None),
+        ] {
+            let mut request = fixture::subscription_request();
+            let route = request.config.subscription.as_mut().unwrap();
+            route.harness_build_digest = build.try_into().unwrap();
+            let draft = Fixture::load().propose(request, &mut Parcel).unwrap();
+            let digest = draft.digest().to_owned();
+            let plan = draft.lock(&digest).unwrap();
+            for (address, unit) in [
+                ("https://opencode.ai/inference/go", Some("usd_micros")),
+                ("https://opencode.ai/inference", None),
+            ] {
+                let mut settings = example();
+                settings["subscription"]["destination"] = json!(address);
+                let agent = Agent::new(&plan, &serde_json::from_value(settings).unwrap());
+                assert_eq!(agent.harness_version, version);
+                assert_eq!(agent.harness_version_source, source);
+                assert_eq!(agent.quota_unit, unit);
+            }
+        }
+    }
+
     #[test]
     fn an_attempt_without_work_leaves_the_totals_of_an_arm_alone() {
         let accepted = Calls {
@@ -290,7 +343,7 @@ pub(super) mod tests {
         let worked = |tokens| place(tokens, vec![attempt(accepted, known(100))]);
         let used = sum(&[worked(known(10)), idle(), worked(known(7))]);
         assert_eq!(used.tokens.input_tokens, known(17));
-        assert_eq!(used.waiting_ms, known(250));
+        assert_eq!((used.waiting_ms, used.quota_units), (known(250), known(10)));
         assert_eq!((used.second_attempts, used.answers.unnamed_calls), (0, 2));
         let calls = used.answers.calls;
         assert_eq!((calls.accepted, calls.refused, calls.unsent), (2, 3, 1));
@@ -305,13 +358,18 @@ pub(super) mod tests {
         let lost = place(missing, vec![attempt(uncertain, missing)]);
         let used = sum(&[lost, idle()]);
         assert_eq!(used.tokens.cached_input_tokens, missing);
-        assert_eq!(used.waiting_ms, partial);
+        assert_eq!((used.waiting_ms, used.quota_units), (partial, missing));
         assert_eq!(used.answers.calls.uncertain, 1);
 
         // Nothing but replies that broke off may have used something, too.
         let lost = || place(missing, vec![attempt(broken, known(3000))]);
+        let used = sum(&[lost(), worked(known(10))]);
+        assert_eq!(used.quota_units, partial);
         let used = sum(&[lost(), idle(), lost()]);
-        assert_eq!(used.tokens.input_tokens, missing);
+        assert_eq!(
+            (used.tokens.input_tokens, used.quota_units),
+            (missing, missing)
+        );
         assert_eq!(
             (used.answers.calls.broken, used.answers.unnamed_calls),
             (6, 6)

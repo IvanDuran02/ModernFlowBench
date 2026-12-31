@@ -7,7 +7,7 @@ use crate::{
     broker::{Billing, Call, Outcome, Refusal as Declined, Session, Simulated},
     prepare::tests::discovery::without_sandbox,
     trial::tests::{
-        OPENING_MS,
+        OFFLINE, OPENING_MS,
         agent::{Agents, Worker},
     },
     workflow::{
@@ -81,6 +81,8 @@ struct Model {
     reply: Box<dyn FnMut(usize) -> (Simulated, String)>,
     /// The replies to the calls with these numbers break off.
     breaks: Vec<usize>,
+    /// At this call the model is still at work when the time runs out.
+    slow: Option<usize>,
     /// After this many calls the connection sends nothing more.
     stuck: Option<usize>,
     calls: usize,
@@ -102,6 +104,13 @@ impl broker::Provider for Model {
             return Outcome::Broken {
                 retry_at_boot_ms: None,
             };
+        }
+        if self.slow == Some(self.calls + 1) {
+            self.calls += 1;
+            while call.left().is_some_and(|left| !left.send.is_zero()) {
+                sleep(Duration::from_millis(10));
+            }
+            return Outcome::Late { answering: true };
         }
         broker::Provider::send(&mut |input: &str| self.reply(input), input, call)
     }
@@ -187,6 +196,7 @@ impl Visit {
             model: Model {
                 reply: Box::new(accepted),
                 breaks: vec![],
+                slow: None,
                 stuck: None,
                 calls: 0,
                 connected: 0,
@@ -318,6 +328,12 @@ impl Bench {
     fn with(work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static) -> Option<Self> {
         Self::at(Desk::new()?, work)
     }
+    /// Each attempt has only this much time.
+    fn within(seconds: u64) -> Option<Self> {
+        let mut desk = Desk::new()?;
+        desk.selection.timeout_seconds = seconds;
+        Self::at(desk, solve)
+    }
     fn at(
         desk: Desk,
         work: impl Fn(&mut Worker<'_>, &str) + Send + Sync + 'static,
@@ -350,6 +366,18 @@ impl Bench {
     }
     fn go(&self, how: How, visit: &mut Visit) -> Result<Shown, Stop> {
         self.through(None, how, visit)
+    }
+    /// After the attempt at this place there is too little memory for its
+    /// grade, and somebody stops.
+    fn stop_before_grade(&self, place: usize, visit: &Visit) {
+        // Two looks at the start, then one each for the controls and the
+        // launch. Each other place needs three.
+        let mut looks = vec![MUCH; 4 + 3 * (place - 1)];
+        looks.push(LITTLE);
+        self.room(&looks);
+        let cancel = visit.cancel.clone();
+        let stop = move || cancel.store(true, Ordering::Relaxed);
+        self.waited.replace(Some(Box::new(stop)));
     }
     /// Another provider can stand in for the model of the visit.
     fn through(
@@ -386,7 +414,8 @@ impl Bench {
     }
 }
 
-fn places(progress: Progress) -> (usize, usize) {
+fn places(progress: Option<Progress>) -> (usize, usize) {
+    let progress = progress.expect("known counts");
     (progress.launched, progress.graded)
 }
 
@@ -526,13 +555,8 @@ fn after(
 #[test]
 fn a_result_without_a_grade_is_graded_before_anything_else_starts() {
     let Some(bench) = Bench::new() else { return };
-    // Two looks at the start, then one each for the controls and the launch.
-    // After the trial there is too little for its grade, and somebody stops.
-    bench.room(&[MUCH, MUCH, MUCH, MUCH, LITTLE]);
     let mut visit = Visit::saying(true);
-    let cancel = visit.cancel.clone();
-    let stop = move || cancel.store(true, Ordering::Relaxed);
-    bench.waited.replace(Some(Box::new(stop)));
+    bench.stop_before_grade(1, &visit);
     let shown = bench.go(How::First, &mut visit).unwrap();
     assert_eq!((shown.halt, shown.code), (Some(Halt::Cancelled), None));
     assert_eq!(places(shown.progress), (1, 0));
@@ -552,6 +576,61 @@ fn a_result_without_a_grade_is_graded_before_anything_else_starts() {
     expected.extend((2..=6).flat_map(turn));
     assert_eq!(visit.events(), expected);
     assert_eq!(visit.model.calls, 5);
+}
+
+/// The sign-in asks a person, and it can be refused for good.
+#[test]
+fn a_grade_needs_no_sign_in() {
+    let Some(bench) = Bench::new() else { return };
+    let mut visit = Visit::saying(true);
+    bench.stop_before_grade(1, &visit);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(places(shown.progress), (1, 0));
+    let refused = || {
+        let mut visit = Visit::alone();
+        visit.model.refuse = Some("Nobody can type a key here.".into());
+        visit
+    };
+    let mut visit = refused();
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!(text(&shown), "Nobody can type a key here.");
+    assert_eq!((places(shown.progress), visit.model.connected), ((1, 1), 1));
+    assert_eq!(visit.events(), ["controls", "checked", "graded 1"]);
+
+    // After the last place nothing is left to sign in for.
+    let Some(bench) = Bench::new() else { return };
+    let mut visit = Visit::saying(true);
+    bench.stop_before_grade(6, &visit);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(places(shown.progress), (6, 5));
+    let mut visit = refused();
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!(visit.events(), ["controls", "checked", "graded 6"]);
+    assert_eq!(visit.model.connected, 0);
+}
+
+#[test]
+fn a_long_sign_in_makes_the_controls_old() {
+    for long in [false, true] {
+        let Some(bench) = Bench::new() else { return };
+        let bench = std::rc::Rc::new(bench);
+        let mut visit = Visit::saying(true);
+        bench.stop_before_grade(1, &visit);
+        bench.go(How::First, &mut visit).unwrap();
+        let mut visit = Visit::alone();
+        let inside = bench.clone();
+        let typed = move |_: &mut Session| inside.late.update(|ms| ms + i64::from(long) * OLD_MS);
+        visit.model.session = Box::new(typed);
+        let shown = bench.go(How::Again, &mut visit).unwrap();
+        assert_eq!((shown.halt, shown.code), (None, Some(0)));
+        let mut expected = vec!["controls".to_owned(), "checked".into(), "graded 1".into()];
+        if long {
+            expected.extend(["controls".into(), "checked".into()]);
+        }
+        expected.extend((2..=6).flat_map(turn));
+        assert_eq!(visit.events(), expected);
+    }
 }
 
 #[test]
@@ -918,6 +997,19 @@ fn a_changed_tool_grades_and_launches_nothing() {
     fs::write(&cargo, tool).unwrap();
     let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
     assert_eq!((shown.halt, shown.code), (None, Some(0)));
+}
+
+#[test]
+fn counts_that_nobody_can_read_are_unknown() {
+    let Some(bench) = begun() else { return };
+    let known = bench.go(How::First, &mut Visit::alone()).unwrap();
+    assert_eq!(places(known.progress), (1, 1));
+    fs::write(bench.dir().join("run.sqlite3"), "damaged").unwrap();
+    for how in [How::First, How::Again] {
+        let shown = bench.go(how, &mut Visit::alone()).unwrap();
+        assert_eq!((shown.halt, shown.places), (Some(Halt::Storage), 6));
+        assert_eq!(shown.progress, None);
+    }
 }
 
 #[test]

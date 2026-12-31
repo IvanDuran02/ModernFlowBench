@@ -12,7 +12,7 @@
     },
     "report": {
       "type":"object","additionalProperties":false,
-      "required":["format","reducer","run_id","plan_digest","sealed","regrade","secondary","basis","evaluation_exit_code","arms","delta_ppm","lower_ppm","upper_ppm","paired_tasks","paired_rounds","reported_rounds","places","agent"],
+      "required":["format","reducer","run_id","plan_digest","sealed","regrade","secondary","basis","evaluation_exit_code","arms","delta_ppm","lower_ppm","upper_ppm","paired_tasks","paired_rounds","reported_rounds","places","agent","tasks"],
       "properties":{
         "format": {"const":"private-report-2"},
         "reducer": {"const":"paired-subscription-1"},
@@ -31,20 +31,27 @@
         "paired_rounds": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/paired_rounds"},
         "reported_rounds": {"$ref":"urn:mfb:private-report:1#/$defs/report/properties/reported_rounds"},
         "places": {"type":"array","items":{"$ref":"#/$defs/place"},"minItems":2,"maxItems":50000},
-        "agent": {"$ref":"#/$defs/agent"}
+        "agent": {"$ref":"#/$defs/agent"},
+        "tasks": {"type":"integer","minimum":1,"maximum":25000}
       }
     },
     "agent": {
       "type":"object","additionalProperties":false,
-      "required":["harness_id","harness_version","model","effort","provider","account"],
+      "required":["harness_id","harness_version","harness_version_source","model","effort","provider","account","quota_unit"],
       "properties":{
         "harness_id": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
         "harness_version": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
         "model": {"type":"string","minLength":1,"maxLength":256},
         "effort": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
         "provider": {"type":"string","minLength":1,"maxLength":64},
-        "account": {"type":"string","minLength":1,"maxLength":64}
-      }
+        "account": {"type":"string","minLength":1,"maxLength":64},
+        "harness_version_source": {"enum":[null,"approved_build"]},
+        "quota_unit": {"enum":[null,"usd_micros"]}
+      },
+      "oneOf":[
+        {"properties":{"harness_version":{"type":"null"},"harness_version_source":{"type":"null"}}},
+        {"properties":{"harness_version":{"type":"string"},"harness_version_source":{"type":"string"}}}
+      ]
     },
     "arm": {
       "type":"object","additionalProperties":false,
@@ -109,11 +116,12 @@
     },
     "provider": {
       "type":"object","additionalProperties":false,
-      "required":["elapsed","gap_ms","waiting_ms","limit","calls","models","unnamed_calls"],
+      "required":["elapsed","gap_ms","waiting_ms","quota_units","limit","calls","models","unnamed_calls"],
       "properties":{
         "elapsed": {"$ref":"urn:mfb:private-report:1#/$defs/elapsed"},
         "gap_ms": {"$ref":"#/$defs/measure"},
         "waiting_ms": {"$ref":"#/$defs/measure"},
+        "quota_units": {"$ref":"#/$defs/measure"},
         "limit": {"enum":[null,"rate","allowance"]},
         "calls": {"$ref":"#/$defs/calls"},
         "models": {"type":"array","items":{"$ref":"#/$defs/model"},"maxItems":44096},
@@ -122,10 +130,11 @@
     },
     "usage": {
       "type":"object","additionalProperties":false,
-      "required":["second_attempts","waiting_ms","input_tokens","cached_input_tokens","output_tokens","reasoning_tokens","calls","models","unnamed_calls"],
+      "required":["second_attempts","waiting_ms","quota_units","input_tokens","cached_input_tokens","output_tokens","reasoning_tokens","calls","models","unnamed_calls"],
       "properties":{
         "second_attempts": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
         "waiting_ms": {"$ref":"#/$defs/measure"},
+        "quota_units": {"$ref":"#/$defs/measure"},
         "input_tokens": {"$ref":"#/$defs/measure"},
         "cached_input_tokens": {"$ref":"#/$defs/measure"},
         "output_tokens": {"$ref":"#/$defs/measure"},

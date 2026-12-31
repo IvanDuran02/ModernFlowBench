@@ -941,18 +941,20 @@ impl Trial {
     /// This attempt has no result because an answer of the provider did not
     /// arrive, whatever the reason was. A limit is not among them, because the
     /// provider has said so, and neither is a model that was provably too slow.
+    /// If the last call never left, the connection was still missing at the end.
     #[must_use]
     pub fn cut_off(&self) -> bool {
         let Some(provider) = self.provider() else {
             return false;
         };
         let last = provider.calls.last().map(|call| call.outcome);
+        let unconnected = last == Some(CallOutcome::Unsent);
         match self.report.end {
             End::Unsettled => true,
             // There was no connection for too long.
-            End::Interrupted => {
-                provider.provider_limit.is_none() && last == Some(CallOutcome::Unsent)
-            }
+            End::Interrupted => provider.provider_limit.is_none() && unconnected,
+            // It was still missing when the time ran out.
+            End::Timeout => provider.waited() && unconnected,
             _ => false,
         }
     }

@@ -123,10 +123,12 @@ halted = load(commands / "run-result.example.json")
 done = dict(halted, exit_code=0, reason="ok", next=["inspect_report"])
 no = dict({name: value for name, value in halted.items() if name != "progress"}, exit_code=2, reason="approval_required", refs={}, next=["authorize"])
 for fine in [halted, done, dict(done, exit_code=1, reason="regression"), dict(done, exit_code=3, reason="incomplete"), no, dict(no, refs={"run_id": halted["refs"]["run_id"]}),
-             dict(no, exit_code=3, reason="incomplete", next=[]), dict(no, exit_code=4, reason="internal", next=[]), dict(halted, exit_code=4, reason="internal", next=[])]:
+             dict(no, exit_code=3, reason="incomplete", next=[]), dict(no, exit_code=4, reason="internal", next=[]), dict(halted, exit_code=4, reason="internal", next=[]),
+             dict(halted, reason="busy", progress={"places": 30})]:
     validators["run"].validate(fine)
 for change in [dict(done, exit_code=1), dict(done, reason="regression"), dict(done, next=["resume"]), dict(done, refs={}), dict(halted, exit_code=2),
                dict(no, progress=halted["progress"]), dict(no, reason="provider"), dict(no, next=["resume"]), dict(halted, verdicts=[]), dict(halted, command="plan"),
+               dict(done, progress={"places": 30}), dict(halted, progress={"places": 30, "graded": 1}),
                dict(halted, progress={"places": 0, "launched": 0, "graded": 0}), dict(halted, files=["report.json"])]:
     assert not validators["run"].is_valid(change), f"the result of run accepts {change}"
 

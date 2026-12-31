@@ -76,12 +76,10 @@
     },
     "progress": {
       "type": "object",
-      "description": "Places of the plan, those whose task an agent got, and those of them with a grade.",
+      "description": "Places of the plan, those whose task an agent got, and those of them with a grade. The last two are missing if the files of the run could not be read.",
       "additionalProperties": false,
       "required": [
-        "places",
-        "launched",
-        "graded"
+        "places"
       ],
       "properties": {
         "places": {
@@ -99,6 +97,14 @@
           "minimum": 0,
           "maximum": 100000
         }
+      },
+      "dependentRequired": {
+        "launched": [
+          "graded"
+        ],
+        "graded": [
+          "launched"
+        ]
       }
     },
     "files": {
@@ -142,6 +148,12 @@
           "progress"
         ],
         "properties": {
+          "progress": {
+            "required": [
+              "launched",
+              "graded"
+            ]
+          },
           "refs": {
             "required": [
               "plan_id",

@@ -214,6 +214,13 @@ pub struct ProviderReport {
 }
 
 impl ProviderReport {
+    /// A part of the time went to limits, a missing connection or replies that
+    /// broke off. Then running out of time is no result of the worker.
+    #[must_use]
+    pub fn waited(&self) -> bool {
+        self.allowance_wait_ms.value().is_some_and(|&ms| ms > 0)
+    }
+
     /// This attempt could not go on, because its replies kept breaking off.
     /// A single one right at the deadline is not enough.
     #[must_use]

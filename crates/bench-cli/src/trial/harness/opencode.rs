@@ -4,7 +4,7 @@
 use super::Locked;
 use super::{AGENT, Installed, Policy, Refusal, Result, Start, tools};
 use crate::trial::Error;
-use modernflowbench_core::suite::Identity;
+use modernflowbench_core::suite::{Identity, Sha};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -15,7 +15,8 @@ mod lab;
 #[cfg(test)]
 mod tests;
 
-/// The standalone Linux x86-64 program of version 2.6.7. No other build has
+const VERSION: &str = "2.6.7";
+/// The standalone Linux x86-64 program of this version. No other build has
 /// passed the offline lab.
 const BUILD: &str = "cff1806e924875ca92d97f15c9c50d3a61c85a8d7d5a6a5f1d5ab3e82ccab9f1";
 /// Its search tools start this and would otherwise try to download it.
@@ -38,6 +39,12 @@ impl Installed {
         let start = start(&policy);
         Ok(Self::pinned(tools, policy, Some(start)))
     }
+}
+
+/// The version of an approved build. Its checksum is enough to know it, so no
+/// run has to report one.
+pub(crate) fn approved_version(build: &Sha) -> Option<&'static str> {
+    (**build == *BUILD).then_some(VERSION)
 }
 
 fn needs_search(program: &Path) -> Result<()> {

@@ -243,21 +243,31 @@ impl Watch {
     /// The worker has got nothing for its time since `since`, and that goes on
     /// until `until` at most. Whoever notices this only after the deadline is
     /// too late, except in an outage that was `known` before. A wait that goes
-    /// on already only gets another end.
+    /// on already only gets another end. With a later one, the time since the
+    /// last one belongs to it as well.
     pub(super) fn wait(&self, since: Mark, until: i64, known: bool) {
         let (mut log, now) = self.observed();
         // Without a worker nobody waits.
         if log.ended.is_some() {
             return;
         }
-        if let Some(wait) = &mut log.wait {
-            wait.until = until;
-            let most = until.saturating_sub(wait.from).max(0);
-            let most = most.saturating_add(wait.before);
-            log.waited_ms = log.waited_ms.min(most);
+        let late = log.limit.back.is_some() && !known && now >= log.deadline();
+        let paused_ns = log.paused_ns - since.paused_ns;
+        if let Some(mut wait) = log.wait.take() {
+            if until <= wait.until {
+                wait.until = until;
+                let most = until.saturating_sub(wait.from).max(0);
+                let most = most.saturating_add(wait.before);
+                log.waited_ms = log.waited_ms.min(most);
+            } else if !late {
+                let from = log.counted(&wait, now).max(wait.from);
+                wait.until = until;
+                log.waited_ms += log.wait_ms(&wait, from, now, paused_ns);
+            }
+            log.wait = Some(wait);
             return;
         }
-        if log.limit.back.is_some() && !known && now >= log.deadline() {
+        if late {
             return;
         }
         let (from, before) = (since.at, log.waited_ms);
@@ -266,7 +276,6 @@ impl Watch {
             until,
             before,
         };
-        let paused_ns = log.paused_ns - since.paused_ns;
         log.waited_ms += log.wait_ms(&wait, from, now, paused_ns).max(0);
         log.wait = Some(wait);
     }
@@ -673,6 +682,43 @@ mod tests {
             assert_eq!(watch.waited_ms(), 700 + waited, "{until}");
             watch.look();
             assert_eq!(watch.waited_ms(), 700 + waited, "{until}");
+        }
+    }
+
+    #[test]
+    fn a_later_end_counts_if_anybody_hears_of_it_before_the_deadline() {
+        // It waits from 9000 to 9500 and has 500 ms after that. Then it lasts
+        // until 12,000. Each look gives boot and awake milliseconds.
+        for (asked, heard, waited) in [
+            ((9200, 9200), (9300, 9300), 3000),
+            ((9600, 9600), (10_499, 10_499), 3000),
+            // That is too late.
+            ((9600, 9600), (10_500, 10_500), 500),
+            // The computer has slept for 300 ms in between. Nobody knows on
+            // which side of the first end, so neither of them counts it.
+            ((9200, 9200), (10_000, 9700), 2400),
+        ] {
+            for limit in [TIMED, TimeLimit::at(10_000)] {
+                // A plan of an earlier version has the same deadline as before.
+                if limit.back.is_none() && heard.0 == 10_500 {
+                    continue;
+                }
+                let later = (1..8).map(|n| (heard.0 + 500 * n, heard.1 + 500 * n));
+                let looks: Vec<_> = [(9000, 9000), (9000, 9000), asked, heard]
+                    .into_iter()
+                    .chain(later)
+                    .collect();
+                let watch = Watch::scripted(&looks, limit);
+                watch.wait(watch.mark(), 9500, false);
+                watch.wait(watch.mark(), 12_000, false);
+                for _ in 1..7 {
+                    watch.look();
+                }
+                if waited > 500 {
+                    assert_eq!(watch.go_on().1, Some((9000, 12_000)), "{heard:?}");
+                }
+                assert_eq!(watch.waited_ms(), waited, "{asked:?} {heard:?}");
+            }
         }
     }
 

@@ -239,23 +239,48 @@ impl Talk<'_> {
         }
         if now.at < until {
             (self.on_wait.get_mut())(Wait::Pause(until));
-            while !self.is_over(Some(to.approval())) {
-                // This pause would have left time for the worker. A late wakeup
-                // cannot turn it into a terminal provider limit.
-                self.check(Some(to))?;
-                if boot_ms() >= until {
-                    break;
-                }
-                // Another trial may have exhausted the window or extended the pause.
-                match to.broker.subscription_ready(&to.lease) {
-                    Ok(()) => break,
-                    Err(Limit::Throttled(_)) => sleep_until(until),
-                    Err(reason) => return Err(self.limited(reason)),
-                }
-            }
+            self.pause(to, until, true)?;
         }
         if !outage {
             self.go_on();
+        }
+        Ok(())
+    }
+
+    /// Nothing is sent before `until`. Another attempt on this account can move
+    /// that to a later time. Then all of it counts, as long as anybody hears of
+    /// it before the deadline. Like any wait it ends as soon as the worker needs
+    /// no reply any more.
+    fn pause(&mut self, to: &Inference<'_>, mut until: i64, refused: bool) -> Ended<()> {
+        while !self.is_over(Some(to.approval())) {
+            // This pause would have left time for the worker. A late wakeup
+            // cannot turn it into a terminal provider limit.
+            self.check(Some(to))?;
+            let before = self.watch.mark();
+            let end = match to.broker.subscription_ready(&to.lease) {
+                Err(Limit::Throttled(end)) => end,
+                // After a broken reply there is a pause even if the broker knows
+                // of none. Whoever sends the next request looks at the rest.
+                _ if !refused => until,
+                Ok(()) => break,
+                // Another attempt may have used up the window.
+                Err(reason) => return Err(self.limited(reason)),
+            };
+            if end > until {
+                if !self.watch.fits(end) {
+                    self.valid()?;
+                    return Err(self.limited(Limit::RetryTooLate(end)));
+                }
+                until = end;
+                if self.offline.get().is_none() {
+                    self.watch.wait(before, until, false);
+                }
+                (self.on_wait.get_mut())(Wait::Pause(until));
+            } else if boot_ms() >= until {
+                break;
+            } else {
+                sleep_until(until);
+            }
         }
         Ok(())
     }
@@ -293,11 +318,10 @@ impl Talk<'_> {
         if retry_at.is_some() {
             (self.on_wait.get_mut())(Wait::Pause(until));
         }
-        self.rest(to, until)
+        self.pause(to, until, false)
     }
 
-    /// Nothing is sent before `until`. Like any wait it ends as soon as the
-    /// worker needs no reply any more.
+    /// The same without a connection, when no pause of the account matters.
     fn rest(&mut self, to: &Inference<'_>, until: i64) -> Ended<()> {
         while !self.is_over(Some(to.approval())) {
             self.check(Some(to))?;

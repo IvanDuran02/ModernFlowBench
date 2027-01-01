@@ -625,7 +625,9 @@ somebody could stop because of a result. A place counts as graded after its
 first grade, also if it gets another one later. Before they ask for a key, and
 before each launch and each grade, they wait until enough memory, processes and
 disk space are free. With registry packages this includes the disk with
-`/var/tmp`. After such a wait they look at all of it again.
+`/var/tmp`. After such a wait they look at all of it again. If the provider
+still asks to wait when the next agent could start, this wait comes before the
+looks at the free space and at the age of the checks in step 5.
 
 **Ctrl+C** ends the agent and stops the command. The place of that agent counts
 as used and gets no verdict, because only the edits of an agent that has

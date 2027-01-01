@@ -2,6 +2,7 @@ mod again;
 mod copies;
 mod lost;
 mod other;
+mod pause;
 mod power;
 mod report;
 

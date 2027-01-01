@@ -980,6 +980,30 @@ impl<'a> Course<'a> {
         Ok(())
     }
 
+    /// Wait until the provider takes calls again, if the ledger knows of a pause.
+    /// Only a call can begin another one, and no other command can make one now.
+    fn paused(&mut self) -> Result<(), Halt> {
+        let until = self.broker.pause(plan_id(&self.job.plan));
+        let began = self.machine.now();
+        let Some(until) = until
+            .map_err(|_| Halt::Storage)?
+            .filter(|until| *until > began)
+        else {
+            return Ok(());
+        };
+        // After the last place there is nothing to wait for.
+        if !turns(|| Grades::open(self.dir, &self.job.plan))?.due()? {
+            return Ok(());
+        }
+        (self.tell)(Event::Wait(Wait::Pause(until)));
+        while self.machine.now() < until {
+            self.calm()?;
+            self.machine.wait();
+        }
+        self.idle_ms += self.machine.now() - began;
+        Ok(())
+    }
+
     /// Wait until this much is free, with the disk of this folder. A place is
     /// only taken after that. `true` if this had to wait.
     fn room(&mut self, folder: &Path, claim: Limits) -> Result<bool, Halt> {
@@ -1102,6 +1126,8 @@ impl<'a> Course<'a> {
                 None => Ok(false),
             };
         }
+        // This can take so long that the looks below would be old.
+        self.paused()?;
         let claim = self.job.trial().map_err(|_| Halt::Unmeasured)?;
         self.roomy(&[claim])?;
         if self.idle_ms >= OLD_MS {
@@ -1109,7 +1135,8 @@ impl<'a> Course<'a> {
             // may no longer work.
             return Ok(true);
         }
-        // Nothing may wait from here on, or the looks above are old.
+        // From here on only the connection is asked. Nothing waits for space or
+        // for the provider any more, or the looks above would be old.
         let mut runner = self.open()?;
         let Some(turn) = runner.turn()? else {
             return Ok(false);

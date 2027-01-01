@@ -8189,6 +8189,24 @@ CASES += [
      'a_yes_that_may_be_used_up_is_mentioned_and_asked_for_again'),
     ('cli', 'permission/mod.rs', 'known.filter(|_| before)', 'known.filter(|_| false)',
      'a_yes_that_may_be_used_up_is_mentioned_and_asked_for_again'),
+    # A pause that the record already knows comes before the last looks.
+    ('cli', 'workflow/run.rs', '        self.paused()?;\n', '',
+     'a_known_pause_ends_before_the_last_look_at_the_memory'),
+    ('cli', 'workflow/run.rs', '        self.paused()?;\n        let claim = self.job.trial().map_err(|_| Halt::Unmeasured)?;\n        self.roomy(&[claim])?;\n',
+     '        let claim = self.job.trial().map_err(|_| Halt::Unmeasured)?;\n        self.roomy(&[claim])?;\n        self.paused()?;\n',
+     'a_known_pause_ends_before_the_last_look_at_the_memory'),
+    ('cli', 'workflow/run.rs', '            self.machine.wait();\n        }\n        self.idle_ms += self.machine.now() - began;\n        Ok(())', '            self.machine.wait();\n        }\n        Ok(())',
+     'a_known_pause_of_hours_makes_the_controls_old'),
+    ('cli', 'workflow/run.rs', '        while self.machine.now() < until {\n            self.calm()?;\n', '        while self.machine.now() < until {\n',
+     'nobody_has_to_sit_out_a_known_pause'),
+    ('cli', 'workflow/run.rs', '        if !turns(|| Grades::open(self.dir, &self.job.plan))?.due()? {\n            return Ok(());\n        }\n        (self.tell)(Event::Wait(Wait::Pause', '        (self.tell)(Event::Wait(Wait::Pause',
+     'a_pause_after_the_last_place_ends_nothing'),
+    ('cli', 'broker/subscription.rs', 'if stopped(db, &pool, plan, boot)?.is_some()\n            || !db', 'if !db',
+     'a_known_pause_lasts_as_long_as_no_attempt_can_start'),
+    ('cli', 'broker/subscription.rs', '"calls", i64::MAX, s.now(), boot)', '"calls", i64::MAX, 0, boot)',
+     'a_known_pause_lasts_as_long_as_no_attempt_can_start'),
+    ('cli', 'broker/subscription.rs', '                .prepare("SELECT 1 FROM pause WHERE account_pool=?")?\n                .exists([&pool])?', '                .prepare("SELECT 1 FROM pause WHERE account_pool=?")?\n                .exists([&pool]).is_ok()',
+     'a_known_pause_lasts_as_long_as_no_attempt_can_start'),
 ]
 CASES += GRADING
 

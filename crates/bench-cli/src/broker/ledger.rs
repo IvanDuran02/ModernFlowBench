@@ -76,7 +76,7 @@ impl Lease {
     }
 }
 
-fn check_pool(
+pub(super) fn check_pool(
     db: &Connection,
     id: &str,
     unit: &str,

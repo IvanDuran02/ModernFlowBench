@@ -2070,7 +2070,7 @@ CASES = [
      'nobody_waits_for_a_reply_without_time_or_memory'),
     ('cli', 'trial/mod.rs',
      'send: left(self.watch.deadline()),',
-     'send: left(self.offline.map_or(self.watch.deadline(), |since| since + OFFLINE_MS)),',
+     'send: left(self.offline.get().map_or(self.watch.deadline(), |since| since + OFFLINE_MS)),',
      'an_attempt_gives_up_after_a_minute_without_a_connection'),
     ("cli", "trial/mod.rs", "pooled::latest_stop(pool, inference.as_deref(), service_end)", "pooled::latest_stop(pool, None, service_end)",
      "nobody_waits_for_a_late_reply_longer_than_the_approval_lasts"),

@@ -159,7 +159,7 @@ fn either(stream: &UnixStream, other: Option<&UnixStream>) -> bool {
         tv_sec: 0,
         tv_nsec: sandbox::TICK.as_nanos() as _,
     };
-    let stream = PollFd::new(stream, PollFlags::IN | PollFlags::RDHUP);
+    let stream = PollFd::new(stream, PollFlags::IN);
     let mut ready = vec![stream];
     ready.extend(other.map(|other| PollFd::new(other, PollFlags::IN)));
     let _ = poll(&mut ready, Some(&tick));
@@ -200,7 +200,7 @@ impl Ear<'_> {
                 Ok(0) => (heard.shut, heard.gone) = (true, true),
                 Ok(n) => heard.received.extend(&part[..n]),
                 Err(error) if again(&error) => {
-                    heard.shut |= sandbox::shut(self.stream);
+                    heard.shut |= sandbox::deaf(self.stream);
                     return true;
                 }
                 Err(_) => (heard.shut, heard.gone) = (true, true),

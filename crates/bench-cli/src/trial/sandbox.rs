@@ -150,15 +150,11 @@ pub(super) fn queued(mut stream: &UnixStream, part: &mut [u8]) -> std::io::Resul
     }
 }
 
-/// Whether the worker has shut the connection in one direction or both. It may
-/// still run, but no reply could lead to an answer any more.
-pub(super) fn shut(mut stream: &UnixStream) -> bool {
-    let mut ended = [PollFd::new(stream, PollFlags::RDHUP)];
-    let now = Timespec::default();
-    // If it only stopped reading, just a write can tell. An empty one sends
-    // nothing, but fails like a reply.
-    poll(&mut ended, Some(&now)).is_ok_and(|n| n > 0)
-        || stream.write(&[]).is_err_and(|error| !super::again(&error))
+/// Whether the worker reads nothing any more. It may still run, but no reply
+/// could lead to an answer. Only a write can tell. An empty one sends nothing,
+/// but fails like a reply.
+pub(super) fn deaf(mut stream: &UnixStream) -> bool {
+    stream.write(&[]).is_err_and(|error| !super::again(&error))
 }
 
 /// Pass the status of Bubblewrap through standard error, and the worker through

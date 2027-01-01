@@ -313,6 +313,10 @@ impl Host for Fake {
 
 impl Room for FakeRoom {
     fn sample_root(&self) -> Option<File> {
+        if self.halted.get().is_some() {
+            // A copy after the answer takes time, which is not the worker's.
+            sleep(Duration::from_millis(20));
+        }
         File::open(&self.project).ok()
     }
     fn stream(&self) -> &UnixStream {
@@ -2111,8 +2115,8 @@ fn no_grader_marker_reaches_a_worker() {
     }
 
     // The worker writes a marker only after the coordinator has started
-    // the callback. It closes its socket before the reply, or the reply is
-    // too late and only a look after the stop can find the marker.
+    // the callback. It closes its socket before the reply, or the marker comes
+    // after the deadline and only a look after the stop can find it.
     for closes in [true, false] {
         let (start, ready) = mpsc::channel();
         let ready = Mutex::new(ready);
@@ -2137,11 +2141,11 @@ fn no_grader_marker_reaches_a_worker() {
         let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
         let mut script = |_: &str| {
-            start.send(()).unwrap();
-            wrote.recv_timeout(Duration::from_secs(5)).unwrap();
             if !closes {
                 sleep(Duration::from_millis(1_100));
             }
+            start.send(()).unwrap();
+            wrote.recv_timeout(Duration::from_secs(5)).unwrap();
             (demand(), "reply".into())
         };
         let inference = account.inference(&turn, &mut script).unwrap();

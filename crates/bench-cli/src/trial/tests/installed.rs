@@ -718,6 +718,12 @@ fn installed_leftovers_never_cost_the_answer() {
     assert!(line.contains(&format!(r#","dropped":"{}""#, "x".repeat(most))));
     assert!((6 * wire::MAX_FRAME + most..wire::MAX_REQUEST).contains(&line.len()));
     relay.ends(0);
+    // A program that fails leaves no more than that, also if JSON needs more.
+    let fails = format!("{}\nos._exit(3)", print(300_000));
+    // It gives up soon if nobody reads. Here the computer may only be busy.
+    let (soon, late) = ("[], [peer], [], 0.1)", "[], [peer], [], 60)");
+    let relay = Relay::changed(&program(&fails, "b'x'"), soon, late);
+    assert_eq!(relay.drops(3).len(), most - 1);
     // Nobody waits for a process that the program has left behind. The relay
     // has a minute here, and this test does not.
     for (first, then, rest) in [

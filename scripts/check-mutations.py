@@ -439,7 +439,7 @@ CASES = [
     ("cli", "trial/harness/relay.py", "leave(1)", "os._exit(1)",
      "installed_leftovers_are_checked_for_markers"),
     ("cli", "trial/harness/relay.py", "[:most - 1]", "",
-     "installed_leftovers_are_checked_for_markers"),
+     "installed_leftovers_never_cost_the_answer"),
     ("cli", "trial/harness/relay.py", ".rstrip(b\"\\n\")", "",
      "installed_leftovers_are_checked_for_markers"),
     ("cli", "trial/harness/relay.py", "peer.send(data, socket.MSG_DONTWAIT)", "peer.sendall(data) or len(data)",

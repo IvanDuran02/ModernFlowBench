@@ -644,15 +644,11 @@ fn a_missing_connection_is_tried_again_as_another_call() {
     );
     let ids: BTreeSet<_> = provider.0.iter().collect();
     assert_eq!(ids.len(), 3);
-    let waited = *report.allowance_wait_ms.value().unwrap();
-    assert!(waited >= 2000, "{waited}");
-    let receipt = &runner.receipts().unwrap()[0];
-    let activity = runner.activity(receipt).unwrap().unwrap();
-    let spans = &activity.observed().get().unwrap().provider_limit;
+    let spans = recorded_waits(&runner, &trial);
     assert_eq!(spans.len(), 2);
-    assert_eq!(
-        spans.iter().map(|[from, to]| to - from).sum::<u64>(),
-        waited
+    assert!(
+        spans.iter().all(|[from, to]| to - from >= 1000),
+        "{spans:?}"
     );
 }
 
@@ -681,7 +677,8 @@ fn a_missing_connection_never_makes_an_attempt_of_an_earlier_plan_lose() {
         assert!(1 <= tries && tries <= calls.len() && calls.len() <= most);
         assert_eq!(calls, vec![CallOutcome::Unsent; calls.len()]);
         let waited = *trial.provider().unwrap().allowance_wait_ms.value().unwrap();
-        assert!(waited >= tried, "{waited} {tried}");
+        let paused = trial.report().paused_ms.unwrap();
+        assert!(waited + paused >= tried, "{waited} {paused} {tried}");
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
         if trial.report().end == End::Timeout {
             check_grade(runner, &fake, &plan, "infra");

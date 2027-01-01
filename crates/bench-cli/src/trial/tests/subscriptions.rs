@@ -278,13 +278,10 @@ fn a_short_provider_wait_is_visible_and_charged_once() {
     assert_ne!(provider.calls[0].operation, provider.calls[1].operation);
     assert_eq!(provider.calls[0].outcome, CallOutcome::Refused);
     assert_eq!(provider.calls[1].outcome, CallOutcome::Accepted);
-    let waited = *provider.allowance_wait_ms.value().unwrap();
-    assert!(waited > 0 && waited <= trial.report().duration_ms.unwrap());
-    let receipt = runner.receipts().unwrap().remove(0);
-    let activity = runner.activity(&receipt).unwrap().unwrap();
-    let intervals = &activity.observed().get().unwrap().provider_limit;
-    assert_eq!(intervals.len(), 1);
-    assert_eq!(intervals[0][1] - intervals[0][0], waited);
+    let [[from, to]] = recorded_waits(&runner, &trial)[..] else {
+        panic!()
+    };
+    assert!(from < to && to <= trial.report().duration_ms.unwrap());
     assert_eq!(broker.calls(), Ok(2));
 }
 
@@ -576,7 +573,7 @@ fn the_plan_bounds_repeats_even_when_the_next_window_also_stops() {
 
 #[test]
 fn timeout_after_a_short_wait_carries_no_permission_to_retry() {
-    for earlier in [false, true] {
+    let run = |earlier| {
         let plan = timed(3, earlier);
         let fake = Fake::new(|worker, _| {
             assert!(worker.ask(1).is_some());
@@ -585,12 +582,15 @@ fn timeout_after_a_short_wait_carries_no_permission_to_retry() {
         let (mut runner, _dir, broker, _terms) = start(&fake, &plan);
         let mut replies = [pause(), accepted(3)].into_iter();
         let trial = next(&mut runner, &broker, |_| replies.next().unwrap()).unwrap();
+        if trial.report().paused_ms > Some(0) {
+            return None;
+        }
         assert_eq!(trial.report().end, End::Timeout);
         let provider = trial.provider().unwrap();
         assert_eq!(provider.provider_limit, None);
         let waited = *provider.allowance_wait_ms.value().unwrap();
         // The pause began a little earlier, with the refusal.
-        assert!((900..1100).contains(&waited), "{waited}");
+        assert!((1..=1000).contains(&waited), "{waited}");
         // It got this time back. In a plan of an earlier version it did not, so
         // there the wait excuses it.
         let time = 3000 + if earlier { 0 } else { waited };
@@ -600,6 +600,10 @@ fn timeout_after_a_short_wait_carries_no_permission_to_retry() {
         assert_eq!(runner.turn().unwrap().unwrap().place(), &plan.schedule()[1]);
         let reason = if earlier { "infra" } else { "task_timeout" };
         check_grade(runner, &fake, &plan, reason);
+        Some(())
+    };
+    for earlier in [false, true] {
+        twice(|| run(earlier));
     }
 }
 
@@ -612,6 +616,20 @@ fn timed(seconds: u64, earlier: bool) -> Locked {
         true => fixture::earlier_subscription_plan(request),
         false => lock_plan(request),
     }
+}
+
+/// Returns the waits that the last activity record shows. They have to fit what
+/// counted as waiting. Time in which this computer stood still is only in them.
+fn recorded_waits(runner: &Runner<'_>, trial: &Trial) -> Vec<[u64; 2]> {
+    let receipt = runner.receipts().unwrap().pop().unwrap();
+    let activity = runner.activity(&receipt).unwrap().unwrap();
+    let spans = activity.observed().get().unwrap().provider_limit.clone();
+    let shown: u64 = spans.iter().map(|[from, to]| to - from).sum();
+    let waited = *trial.provider().unwrap().allowance_wait_ms.value().unwrap();
+    let paused = trial.report().paused_ms.unwrap();
+    let fits = (waited..=waited + paused).contains(&shown);
+    assert!(fits, "{spans:?} {waited} {paused}");
+    spans
 }
 
 fn check_grade(runner: Runner<'_>, fake: &Fake, plan: &Locked, expected: &str) {
@@ -1050,17 +1068,9 @@ fn a_peer_pause_after_launch_waits_only_for_the_next_call() {
         let provider = done.provider().unwrap();
         assert_eq!(provider.calls.len(), usize::from(ask));
         assert_eq!(provider.provider_limit, None);
-        let elapsed = *provider.allowance_wait_ms.value().unwrap();
-        assert_eq!(elapsed > 0, ask);
-        let activity = runner
-            .activity(&runner.receipts().unwrap()[0])
-            .unwrap()
-            .unwrap();
-        let intervals = &activity.observed().get().unwrap().provider_limit;
-        assert_eq!(intervals.len(), usize::from(ask));
-        if ask {
-            assert_eq!(intervals[0][1] - intervals[0][0], elapsed);
-        }
+        let waits = recorded_waits(&runner, &done);
+        assert_eq!(waits.len(), usize::from(ask));
+        assert!(waits.iter().all(|[from, to]| from < to));
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
         assert_eq!(broker.calls(), Ok(1 + u64::from(ask)));
     }

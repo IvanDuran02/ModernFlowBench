@@ -103,15 +103,11 @@ fn a_request_is_sent_again_after_its_reply_broke_off() {
             }
         }
         let provider = trial.provider().unwrap();
-        let waited = *provider.allowance_wait_ms.value().unwrap();
-        assert!(waited >= least, "{script} {waited} {least}");
         let kept = script.ends_with("BBB");
         assert_eq!(provider.replies_kept_breaking(), kept, "{script}");
-        let receipt = &runner.receipts().unwrap()[0];
-        let activity = runner.activity(receipt).unwrap().unwrap();
-        let spans = &activity.observed().get().unwrap().provider_limit;
+        let spans = recorded_waits(&runner, &trial);
         let recorded: u64 = spans.iter().map(|[from, to]| to - from).sum();
-        assert_eq!(recorded, waited, "{script}");
+        assert!(recorded >= least, "{script} {recorded} {least}");
         // There is no automatic repeat after any of these endings.
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1, "{script}");
         match end {

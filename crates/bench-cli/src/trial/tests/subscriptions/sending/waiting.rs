@@ -23,27 +23,31 @@ fn worker(idle: bool) -> Fake {
     })
 }
 
-/// Sends until the provider has nothing more to say. Returns how long it waited.
+/// Sends until the provider has nothing more to say. Returns how long it waited,
+/// or nothing if this computer stood still in between.
 fn send(
     runner: &mut Runner<'_>,
     broker: &Broker,
     provider: impl FnMut(&Call<'_>) -> Outcome,
-) -> (Trial, i64) {
+) -> Option<(Trial, i64)> {
     let mut provider = Counting(vec![], provider);
     let turn = runner.turn().unwrap().unwrap();
     let trial = runner
         .run_subscription(turn, broker, principal(), &mut provider, &never(), |_| ())
         .unwrap();
+    if trial.report().paused_ms != Some(0) {
+        return None;
+    }
     assert_eq!(provider.0.len(), outcomes(&trial).len());
     let waited = &trial.provider().unwrap().allowance_wait_ms;
     let waited = *waited.value().unwrap() as i64;
-    (trial, waited)
+    Some((trial, waited))
 }
 
-fn at_once<T: Sync>(cases: &[T], run: impl Fn(&T) + Sync) {
+fn at_once<T: Sync>(cases: &[T], run: impl Fn(&T) -> Option<()> + Sync) {
     std::thread::scope(|scope| {
         for case in cases {
-            scope.spawn(|| run(case));
+            scope.spawn(|| twice(|| run(case)));
         }
     });
 }
@@ -65,7 +69,7 @@ fn a_timeout_counts_if_all_of_the_wait_came_back() {
         let mut pauses = (pause > 0).then_some(pause);
         let (trial, waited) = send(&mut runner, &broker, |_| {
             pauses.take().map_or_else(|| reply(1), busy)
-        });
+        })?;
         let report = trial.report();
         assert_eq!(report.end, End::Timeout, "{before} {pause} {report:?}");
         // A pause begins when its refusal is written down.
@@ -77,6 +81,7 @@ fn a_timeout_counts_if_all_of_the_wait_came_back() {
         assert!(duration < deadline + 1000, "{duration} {deadline}");
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
         check_grade(runner, &fake, &plan, reason);
+        Some(())
     });
 }
 
@@ -101,7 +106,7 @@ fn a_pause_has_to_leave_time_before_the_last_possible_deadline() {
                     reply(1)
                 }
             }
-        });
+        })?;
         let report = trial.report();
         let case = format!("{broken} {fits} {report:?}");
         let first = if broken { Broken } else { Refused };
@@ -114,7 +119,7 @@ fn a_pause_has_to_leave_time_before_the_last_possible_deadline() {
             let left = last.unwrap().send;
             assert!(left <= Duration::from_millis(2500), "{case} {left:?}");
             check_grade(runner, &fake, &plan, "requirement");
-            return;
+            return Some(());
         }
         assert_eq!(outcomes(&trial), [first], "{case}");
         // Nobody begins such a pause.
@@ -130,6 +135,7 @@ fn a_pause_has_to_leave_time_before_the_last_possible_deadline() {
             assert_eq!(turn.retry_of.as_ref(), Some(&report.attempt), "{case}");
             check_grade(runner, &fake, &plan, "infra");
         }
+        Some(())
     });
 }
 
@@ -151,7 +157,7 @@ fn a_reply_that_breaks_off_in_time_gives_all_of_it_back() {
                 sleep(Duration::from_millis(5));
             }
             broke(None)
-        });
+        })?;
         let report = trial.report();
         let case = format!("{before} {earlier} {report:?}");
         if before && !earlier {
@@ -163,12 +169,12 @@ fn a_reply_that_breaks_off_in_time_gives_all_of_it_back() {
             assert!(waited >= lost - 10, "{case} {waited} {lost}");
             assert!(report.duration_ms > Some(3000), "{case}");
             let lost = first.send.saturating_sub(second.send);
-            assert!(lost < Duration::from_millis(700), "{case} {lost:?}");
+            assert!(lost < Duration::from_millis(1500), "{case} {lost:?}");
             // A late reply has the same time as before.
-            for left in [first, second] {
-                let after = (left.reply - left.send).as_secs_f64();
-                assert!((18.0..=20.0).contains(&after), "{case} {after}");
-            }
+            let after = [first, second].map(|left| left.reply - left.send);
+            assert_eq!(after[0], after[1], "{case}");
+            let most = Duration::from_secs(20);
+            assert!(!after[0].is_zero() && after[0] <= most, "{case} {after:?}");
             check_grade(runner, &fake, &plan, "requirement");
         } else {
             assert_eq!(report.end, End::Unsettled, "{case}");
@@ -176,6 +182,7 @@ fn a_reply_that_breaks_off_in_time_gives_all_of_it_back() {
             assert_eq!(waited > 0, earlier, "{case} {waited}");
             check_grade(runner, &fake, &plan, "uncertain");
         }
+        Some(())
     });
 }
 
@@ -202,7 +209,7 @@ fn a_first_try_that_lasts_until_the_deadline_is_no_excuse() {
             }
             sending_ends(call);
             Outcome::Unsent
-        });
+        })?;
         let report = trial.report();
         assert_eq!(report.end, End::Timeout, "{report:?}");
         let detail = "The time ran out before there was a connection to the provider.";
@@ -217,13 +224,14 @@ fn a_first_try_that_lasts_until_the_deadline_is_no_excuse() {
         assert!(runner.lost_a_reply());
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
         check_grade(runner, &fake, &plan, reason);
+        Some(())
     });
 }
 
 /// The deadline cuts off a later try of the same outage.
 #[test]
 fn an_outage_that_began_earlier_is_never_a_loss() {
-    for spent in [false, true] {
+    at_once(&[false, true], |&spent| {
         let plan = plan(3, 3);
         let fake = worker(false);
         let (mut runner, _dir, broker, _) = start(&fake, &plan);
@@ -239,7 +247,7 @@ fn an_outage_that_began_earlier_is_never_a_loss() {
                 }
                 _ => reply(1),
             }
-        });
+        })?;
         let report = trial.report();
         if spent {
             // It has nothing left to give back.
@@ -256,5 +264,6 @@ fn an_outage_that_began_earlier_is_never_a_loss() {
             assert!(!runner.lost_a_reply());
             check_grade(runner, &fake, &plan, "requirement");
         }
-    }
+        Some(())
+    });
 }

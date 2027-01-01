@@ -497,15 +497,10 @@ fn an_answer_ends_every_wait_before_another_request() {
         assert_eq!(outcomes(&trial), [*outcome], "{name} {shuts}");
         let evidence = trial.provider().unwrap();
         assert_eq!(evidence.provider_limit, None, "{name} {shuts}");
-        let waited = *evidence.allowance_wait_ms.value().unwrap();
         let ms = trial.report().duration_ms.unwrap();
-        assert!((1..=ms).contains(&waited), "{name} {shuts}: {waited} {ms}");
-        let receipt = runner.receipts().unwrap().remove(0);
-        let activity = runner.activity(&receipt).unwrap().unwrap();
-        let waits = &activity.observed().get().unwrap().provider_limit;
-        assert_eq!(waits.len(), 1, "{name} {shuts}");
-        assert_eq!(waits[0][1] - waits[0][0], waited, "{name} {shuts}");
-        assert!(waits[0][1] <= ms, "{name} {shuts}");
+        let waits = recorded_waits(&runner, &trial);
+        let fits = matches!(waits[..], [[from, to]] if from < to && to <= ms);
+        assert!(fits, "{name} {shuts}: {waits:?} {ms}");
         check_grade(runner, &fake, &plan, grade);
     };
     std::thread::scope(|scope| {

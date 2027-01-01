@@ -1901,7 +1901,7 @@ CASES = [
     ('cli', 'broker/ledger.rs',
      'subscription::Pause::TooLate => Error::RetryTooLate(until),',
      'subscription::Pause::TooLate => Error::Throttled(until),',
-     'an_unproven_throttle_pauses_peers_without_retrying_the_unknown_call'),
+     'a_peer_with_time_left_can_continue_on_the_same_plan'),
     ('cli', 'broker/ledger.rs',
      '(Err(Error::Throttled(until)), Some(grant)) => Err(',
      '(Err(Error::Throttled(until)), Some(grant)) if false => Err(',

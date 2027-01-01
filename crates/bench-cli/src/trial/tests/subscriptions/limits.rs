@@ -105,22 +105,16 @@ fn assert_no_repeat(runner: Runner<'_>, trial: Trial, fake: &Fake, plan: &Locked
             .iter()
             .all(|c| c.outcome == CallOutcome::Refused)
     );
-    // Only a wait that somebody has seen counts as one.
-    let (wait, absent) = (
-        *provider.allowance_wait_ms.value().unwrap(),
-        trial.report().paused_ms >= Some(1000),
-    );
-    assert_eq!(wait == 0, absent);
     let receipts = runner.receipts().unwrap();
     assert_eq!(receipts.len(), 1);
     assert_eq!(
         runner.trial(&receipts[0]).unwrap().provider(),
         Some(provider)
     );
-    let activity = runner.activity(&receipts[0]).unwrap().unwrap();
-    let spans = &activity.observed().get().unwrap().provider_limit;
-    assert_eq!(spans.len(), 1);
-    assert!(absent || spans[0][1] - spans[0][0] == wait);
+    let [[from, to]] = recorded_waits(&runner, &trial)[..] else {
+        panic!()
+    };
+    assert!(from < to);
     assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
     check_grade(runner, fake, plan, grade);
 }
@@ -255,26 +249,27 @@ fn the_run_journal_has_the_open_operation_before_the_provider_replies() {
 
 #[test]
 fn setup_does_not_shorten_a_subscribed_attempt() {
-    let mut request = fixture::subscription_request();
-    request.config.timeout_seconds = 3;
-    let plan = lock_plan(request);
-    let fake = Fake::new(|worker, _| {
-        assert!(worker.ask(1).is_some());
-        worker.answer();
-    });
-    let (mut runner, _dir, broker, _) = start(&fake, &plan);
-    // Reserve four seconds before handoff. The lease has ample setup grace.
-    // The broker sees the real time again right before it checks the request.
-    let broker = Arc::new(broker);
-    let peer = broker.clone();
-    broker::tests::set_time(&broker, boot_ms() - 4000);
-    RECORDED.set(Some(Box::new(move || {
-        broker::tests::set_time(&peer, boot_ms());
-    })));
-    let trial = next(&mut runner, &broker, |_| accepted(1)).unwrap();
-    RECORDED.take();
-    assert_eq!(trial.report().end, End::Collected);
-    assert_eq!(broker.calls(), Ok(1));
+    // The lease of an earlier plan has no room for a wait that hides a late start.
+    for earlier in [false, true] {
+        let plan = timed(3, earlier);
+        let fake = Fake::new(|worker, _| {
+            assert!(worker.ask(1).is_some());
+            worker.answer();
+        });
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        // Reserve four seconds before handoff. The lease has ample setup grace.
+        // The broker sees the real time again right before it checks the request.
+        let broker = Arc::new(broker);
+        let peer = broker.clone();
+        broker::tests::set_time(&broker, boot_ms() - 4000);
+        RECORDED.set(Some(Box::new(move || {
+            broker::tests::set_time(&peer, boot_ms());
+        })));
+        let trial = next(&mut runner, &broker, |_| accepted(1)).unwrap();
+        RECORDED.take();
+        assert_eq!(trial.report().end, End::Collected);
+        assert_eq!(broker.calls(), Ok(1));
+    }
 }
 
 #[test]

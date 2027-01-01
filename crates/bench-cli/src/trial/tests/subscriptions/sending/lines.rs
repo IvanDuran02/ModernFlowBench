@@ -160,26 +160,17 @@ fn an_answer_larger_than_a_socket_counts_however_its_call_ends() {
     }
 }
 
-/// After a limit the coordinator waits for the rest of a line, but not for ever
-/// and never past the deadline.
+/// After a limit the coordinator waits for the rest of a line, but not for ever.
 #[test]
 fn an_unfinished_line_delays_the_end_only_for_a_moment() {
     scope(|scope| {
         for installed in [false, true] {
-            for (name, line, seconds, after, least, most) in [
-                ("no line", "", 60, 0, 0, 20_000),
-                ("a beginning", "{", 60, 0, 1_500, 20_000),
-                ("the deadline", "{", 5, 3_800, 5_000, 5_250),
-            ] {
+            for (name, line, least) in [("no line", "", 0), ("a beginning", "{", 1_500)] {
                 scope.spawn(move || {
                     let work = move |speaker: &mut Speaker<'_>| {
                         speaker.ask();
                         speaker.worker.write(line.as_bytes());
                         speaker.rest();
-                    };
-                    let send = |_: &Call<'_>| {
-                        sleep(Duration::from_millis(after));
-                        refusal()
                     };
                     // A beginning is no mistake and no answer, so the limit
                     // stays the reason.
@@ -189,16 +180,58 @@ fn an_unfinished_line_delays_the_end_only_for_a_moment() {
                         grade: "infra",
                         calls: &[Refused],
                     };
-                    let case = (installed, seconds, None);
-                    let trial = check(case, work, send, |_| (), &expected);
+                    let case = (installed, 60, None);
+                    let trial = check(case, work, |_| refusal(), |_| (), &expected);
                     let evidence = trial.provider().unwrap();
                     assert_eq!(evidence.provider_limit, Some(ProviderLimit::Allowance));
                     let ms = trial.report().duration_ms.unwrap();
-                    assert!((least..most).contains(&ms), "{name} {installed}: {ms}");
+                    assert!((least..20_000).contains(&ms), "{name} {installed}: {ms}");
                 });
             }
         }
     });
+}
+
+/// The deadline wins over that wait. A connection that has ended needs none.
+#[test]
+fn nobody_waits_for_the_rest_of_a_line_that_cannot_count() {
+    let plan = plan(60, 3);
+    for closed in [false, true] {
+        let (stream, mut worker) = UnixStream::pair().unwrap();
+        worker.write_all(b"{\"version\":2,").unwrap();
+        // A worker that is still there, unless this drops it.
+        let kept = (!closed).then_some(worker);
+        let begun = boot_ms();
+        let deadline = begun + if closed { 60_000 } else { 50 };
+        let mut quiet = |_| {};
+        let mut talk = Talk {
+            program: None,
+            pool: None,
+            db: &Connection::open_in_memory().unwrap(),
+            plan: &plan,
+            stream: &stream,
+            session: "one",
+            heard: Default::default(),
+            halt: &|_| panic!("no answer"),
+            deadline,
+            last_reply: deadline,
+            offline: None,
+            breaks: Default::default(),
+            cancel: &never(),
+            watch: Watch::new(watch::Reading::now()),
+            timing: Default::default(),
+            on_wait: RefCell::new(&mut quiet),
+            remaining: 1,
+            pending: Some((1, 3)),
+            operations: 1,
+            recorder: None,
+        };
+        let end = talk.rest_of_line(None);
+        // Without the deadline this takes one and a half seconds.
+        assert!(boot_ms() - begun < 1_400, "{closed}");
+        assert_eq!(end.is_some(), closed);
+        drop(kept);
+    }
 }
 
 /// The worker reads only the beginning of the reply, and then it is done.

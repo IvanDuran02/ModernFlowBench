@@ -1,5 +1,6 @@
 //! Hostile workers in the real sandbox. None of them uses the network or any
 //! account. Ordinary tests here never start a sandbox.
+mod early;
 mod neutral;
 pub(super) mod prepared;
 use super::{

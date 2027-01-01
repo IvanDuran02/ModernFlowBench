@@ -30,6 +30,7 @@ use std::{
 pub struct Request {
     how: How,
     name: Namespace,
+    stop_after: Option<usize>,
     /// A person reads the error output and can answer.
     attended: bool,
 }
@@ -51,13 +52,28 @@ pub fn parse(how: How, args: &[String], ci: bool, json: bool) -> Result<Request,
         How::First => ("--plan", "plan_"),
         How::Again => ("--run", "run_"),
     };
-    let [flag, id] = args else {
-        return Err("usage");
-    };
-    let name = id.strip_prefix(kind).filter(|_| flag == option);
+    let (mut id, mut stop_after) = (None, None);
+    for pair in args.chunks(2) {
+        let [flag, value] = pair else {
+            return Err("usage");
+        };
+        let twice = match flag.as_str() {
+            "--stop-after" => {
+                let last = value.parse().ok().filter(|last| *last > 0);
+                stop_after.replace(last.ok_or("usage")?).is_some()
+            }
+            flag if flag == option => id.replace(value).is_some(),
+            _ => true,
+        };
+        if twice {
+            return Err("usage");
+        }
+    }
+    let name = id.and_then(|id| id.strip_prefix(kind));
     Ok(Request {
         how,
         name: Namespace::try_from(name.ok_or("usage")?.to_owned()).map_err(|_| "usage")?,
+        stop_after,
         attended: !ci && !json && permission::attended(),
     })
 }
@@ -93,6 +109,7 @@ pub fn execute(request: &Request, result: &mut Value) -> (Option<String>, Proble
                 provider: &mut provider,
                 cancel: &cancel,
                 tell: &mut tell,
+                stop_after: request.stop_after,
             };
             run(&state, &request.name, request.how, hands)
         });
@@ -164,8 +181,14 @@ fn say(
             places - launched
         ),
     });
-    if let Some((_, command)) = next {
-        lines.push(format!("Next        bench {command} --run {run_id}"));
+    if let Some((word, command)) = next {
+        // Who goes on as shown here still stops at the same place.
+        let last = request
+            .stop_after
+            .filter(|_| word == "resume" && *halt != Some(Halt::Enough));
+        let last = last.map(|last| format!(" --stop-after {last}"));
+        let last = last.unwrap_or_default();
+        lines.push(format!("Next        bench {command} --run {run_id}{last}"));
     }
     (Some(lines.join("\n")), problem)
 }
@@ -177,7 +200,9 @@ mod tests {
     fn request(how: How) -> Request {
         let kind = if how == How::First { "plan" } else { "run" };
         let id = format!("{kind}_{}", "a".repeat(32));
-        parse(how, &[format!("--{kind}"), id], true, false).unwrap()
+        let limit = ["--stop-after".into(), "4".into()];
+        let args = [limit, [format!("--{kind}"), id]].concat();
+        parse(how, &args, true, false).unwrap()
     }
 
     #[test]
@@ -228,6 +253,12 @@ mod tests {
                 "Two agents in a row",
             ),
             (
+                shown(None, Some(Halt::Enough)),
+                3,
+                json!(["resume"]),
+                "Stopped where --stop-after says.",
+            ),
+            (
                 shown(None, Some(stuck)),
                 3,
                 json!(["resume"]),
@@ -238,6 +269,7 @@ mod tests {
         ] {
             let mut result = json!({});
             let open = ran.code.is_none();
+            let keeps = next == json!(["resume"]) && ran.halt != Some(Halt::Enough);
             let (text, problem) = say(&request(How::First), Ok(ran), &mut result);
             let text = text.unwrap();
             assert_eq!((problem.0, &result["next"]), (code, &next));
@@ -254,6 +286,7 @@ mod tests {
                 None => "graded",
             };
             assert!(text.lines().last().unwrap().contains(command), "{text}");
+            assert_eq!(text.ends_with(" --stop-after 4"), keeps, "{text}");
         }
     }
 

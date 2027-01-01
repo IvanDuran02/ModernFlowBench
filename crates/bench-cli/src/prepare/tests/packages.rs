@@ -527,6 +527,8 @@ fn cache_rechecks_each_blob_and_separates_build_inputs() {
         }
         assert!(!saved(&other), "{change}");
     }
+    let scoped = Cache::open(&dir.0.join("other"), Id::of(b"other"), BUDGET).unwrap();
+    assert_ne!(scoped.key(p.review()), cache.key(p.review()));
     drop(cache);
     let other = Cache::open(&path, Id::of(b"other"), BUDGET);
     assert_eq!(other.err(), Some(Error::CacheOwner));

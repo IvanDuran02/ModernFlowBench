@@ -140,7 +140,7 @@ impl Cache {
     }
 
     /// No checkout or arm identity. The recipe names the exact archives.
-    fn key(&self, r: &Record) -> String {
+    pub(super) fn key(&self, r: &Record) -> String {
         let key = CacheKey {
             trust: self.trust,
             recipe: Id::bind((&r.recipe, &r.driver_digest, &r.limits)),

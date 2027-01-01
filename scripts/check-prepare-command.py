@@ -53,6 +53,7 @@ else:
 QUESTION = b"Build this source with these tools? [y/N] "
 CHECK = b"Run these example edits and checks? [y/N] "
 LOCK = b"Lock this plan? [y/N] "
+START = b"Start these runs and send this to the provider? [y/N] "
 asks = os.access("/usr/bin/bwrap", os.X_OK)
 assert asks or not lab, "the lab needs Bubblewrap"
 
@@ -539,7 +540,9 @@ fn main() {
             name = out.split()[1].decode()
             assert follow(out) == ["run", "--plan", name], out
             last = "a locked plan for its frozen suite with a graded run"
-            # The command itself would ask for a key and call a real model. A test runs the plan with scripts instead.
+            code, screen, _, asked = person(keys=b"n\n", step=["run", "--plan", name, "--stop-after", "1"], when=START)
+            assert asked and code == 2 and b"Runs       only the first of 6, for up to " in screen, screen
+            # After a yes the command would ask for a key and call a real model. A test runs the plan with scripts instead.
             print("Running the locked plan ...", flush=True)
             test = "workflow::run::lab::a_locked_plan_runs_stops_and_resumes_in_the_real_sandbox"
             # It reads the agent and the toolchain again before each step, which takes minutes without optimization.

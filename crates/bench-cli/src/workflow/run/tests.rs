@@ -4,6 +4,7 @@ mod limits;
 mod lost;
 mod other;
 mod pause;
+mod places;
 mod power;
 mod report;
 
@@ -95,6 +96,7 @@ struct Visit {
     asked: Vec<String>,
     /// This computer stands still for so long during each wait for the provider.
     stall: Duration,
+    stop_after: Option<usize>,
 }
 
 struct Model {
@@ -263,6 +265,7 @@ impl Visit {
             log: vec![],
             asked: vec![],
             stall: Duration::ZERO,
+            stop_after: None,
         }
     }
     fn saying(answer: bool) -> Self {
@@ -274,26 +277,30 @@ impl Visit {
             ..Self::alone()
         }
     }
-    /// Everything that happened, without the time of a recheck.
+    /// Everything that happened, without the time of a recheck. An agent ends
+    /// between each launch and its grade, and only the first test looks at it.
     fn events(&self) -> Vec<String> {
-        let line = |event: &Event| match event {
-            Event::Key => "key".into(),
-            Event::Controls => "controls".into(),
-            Event::Checked(_) => "checked".into(),
-            Event::Launch { place, of, again } => {
-                format!("{} {place}/{of}", if *again { "again" } else { "launch" })
-            }
-            Event::Graded(n) => format!("graded {n}"),
-            Event::Room(pool) => format!("{pool:?}"),
-            Event::Repeats => "repeats".into(),
-            Event::Crowded(seconds) => format!("crowded {seconds}"),
-            Event::Wait(Wait::Pause(_)) => "pause".into(),
-            Event::Wait(Wait::Bill(_)) => "bill".into(),
-            Event::Paid => "paid".into(),
-            Event::Lost => "lost".into(),
-            Event::Used(lines) => lines.join("\n"),
+        let line = |event: &Event| {
+            Some(match event {
+                Event::Ended { .. } => return None,
+                Event::Key => "key".into(),
+                Event::Controls => "controls".into(),
+                Event::Checked(_) => "checked".into(),
+                Event::Launch { place, of, again } => {
+                    format!("{} {place}/{of}", if *again { "again" } else { "launch" })
+                }
+                Event::Graded(n) => format!("graded {n}"),
+                Event::Room(pool) => format!("{pool:?}"),
+                Event::Repeats => "repeats".into(),
+                Event::Crowded(seconds) => format!("crowded {seconds}"),
+                Event::Wait(Wait::Pause(_)) => "pause".into(),
+                Event::Wait(Wait::Bill(_)) => "bill".into(),
+                Event::Paid => "paid".into(),
+                Event::Lost => "lost".into(),
+                Event::Used(lines) => lines.join("\n"),
+            })
         };
-        self.log.iter().map(line).collect()
+        self.log.iter().filter_map(line).collect()
     }
 }
 
@@ -480,6 +487,7 @@ impl Bench {
             log,
             asked,
             stall,
+            stop_after,
         } = visit;
         let person = answer.is_some();
         let told = model.told.clone();
@@ -513,6 +521,7 @@ impl Bench {
                 provider: provider.unwrap_or(model),
                 cancel,
                 tell: &mut tell,
+                stop_after: *stop_after,
             },
         )
     }
@@ -551,6 +560,18 @@ fn one_yes_grades_each_result_before_the_next_launch() {
     let mut expected = vec!["controls".to_owned(), "checked".into()];
     expected.extend((1..=6).flat_map(turn));
     assert_eq!(visit.events(), expected);
+    let told = |events: &&[Event]| {
+        let [
+            Event::Launch { .. },
+            Event::Ended { seconds, calls },
+            Event::Graded(_),
+        ] = events
+        else {
+            return false;
+        };
+        seconds.is_some() && *calls == Some(1)
+    };
+    assert_eq!(visit.log.windows(3).filter(told).count(), 6);
     assert_eq!((visit.asked.len(), visit.model.calls), (1, 6));
     assert_eq!(visit.model.connected, 1);
     assert_eq!(bench.desk.lab.grants(), grants + 1);
@@ -1291,7 +1312,7 @@ Keeps      Edits, answers and grades in private state, and this permission.",
     job.agent.max_retries = 0;
     job.visible = names();
     job.visible.disks.clear();
-    let screen = screen::screen(&bench.id, &job, &[]);
+    let screen = screen::screen(&bench.id, &job, &[], None);
     for line in [
         "Model      example/Model-1.5, effort not set, the provider decides",
         "At most    300 calls in 2 h 30 min, plus the checks",
@@ -1306,5 +1327,15 @@ Keeps      Edits, answers and grades in private state, and this permission.",
         "Connection",
     ] {
         assert!(!screen.contains(word), "{word}");
+    }
+
+    let screen = screen::screen(&bench.id, &job, &[], Some(1));
+    for line in [
+        "Runs       only the first of 6, for up to 15 min and 40 calls to the model",
+        "           Then this command stops. Your yes covers no other run.",
+        "           no other try.",
+        "At most    50 calls in 25 min, plus the checks",
+    ] {
+        assert!(screen.lines().any(|shown| shown == line), "{screen}");
     }
 }

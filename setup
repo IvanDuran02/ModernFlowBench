@@ -91,7 +91,9 @@ main() {
     .venv/bin/python3 -I scripts/check-scan-memory.py
     .venv/bin/python3 -I scripts/check-preflight.py "${CARGO_TARGET_DIR:-target}/release/bench"
     .venv/bin/python3 -I scripts/check-stages.py
-    printf '\nAll Rust, specification and offline demo checks passed in %s\n' "$PWD"
+    local checks='All Rust, specification and offline demo checks'
+    [[ ${1-} != --without-tests ]] || checks='All checks except the Rust tests'
+    printf '\n%s passed in %s\n' "$checks" "$PWD"
     printf 'Try the demo with: cargo run --locked --release --bin bench -- demo --fixture inventory-v1\n'
 }
 

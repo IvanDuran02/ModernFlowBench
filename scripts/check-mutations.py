@@ -3742,6 +3742,17 @@ CASES = [
     ("repo", "scripts/check-rust.sh", "cargo test --locked --workspace", "cargo test --locked --workspace || true",
      "check-mutation-shards.py"),
     ("repo", "scripts/check-rust.sh", "== --without-tests", "!= --without-tests", "check-mutation-shards.py"),
+    ("repo", "scripts/check-rust.sh", "== --without-tests", "== --without-tests*", "check-mutation-shards.py"),
+    ("repo", "scripts/check-rust.sh", "== --without-tests", "== --without-tests || -n ${CI-}", "check-mutation-shards.py"),
+    ("repo", "setup", '    PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh\n', "", "check-mutation-shards.py"),
+    ("repo", "setup", "scripts/check-routes.py\n", "scripts/check-routes.py\n    return\n", "check-mutation-shards.py"),
+    ("repo", "setup", "set -euo pipefail", "set -uo pipefail", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/setup.yml", "-- --ignored --exact", "-- --ignored --exact || true", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/setup.yml", "check-preflight.py --large", "check-preflight.py", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/setup.yml", "# Both jobs together",
+     "defaults: {run: {shell: \"bash -c 'bash {0} || true'\"}}\n# Both jobs together", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/setup.yml", "        working-directory:", "        continue-on-error: true\n        working-directory:",
+     "check-mutation-shards.py"),
     ("repo", "setup", '    ./scripts/check-rust.sh "$@"\n', '    # ./scripts/check-rust.sh "$@"\n', "check-mutation-shards.py"),
     ("repo", "setup", 'main "$@"', "main", "check-mutation-shards.py"),
     ("repo", ".github/workflows/setup.yml", "run: cargo test --locked --workspace", "run: cargo test --locked --workspace --lib",
@@ -3919,7 +3930,7 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "--matrix", "--help", "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "needs.selection.result", "needs.shards.result", "check-mutation-shards.py"),
-    ("repo", ".github/workflows/ci.yml", "timeout-minutes: 90", "timeout-minutes: 60",
+    ("repo", ".github/workflows/ci.yml", "timeout-minutes: 120", "timeout-minutes: 90",
      "check-mutation-shards.py"),
     ("repo", ".github/workflows/ci.yml", "--shard ${{ matrix.shard }}", "--shard 1",
      "check-mutation-shards.py"),
@@ -9716,15 +9727,15 @@ def environment(work):
 
 
 def check_compiled(cases, work=ROOT, env=None):
-    # The libraries are already built. Catch disabled modules, ignored tests
-    # and orphaned files. Setup does this even when a PR selects no replays.
+    # Catch disabled modules, ignored tests and orphaned files. Setup does this even when
+    # a PR selects no replays. The first listing builds the tests if nothing has done it yet.
     for (crate, binary), required in targets(cases):
         if binary.endswith(".py"):
             continue
 
         def listing(*args):
             output = subprocess.check_output([*command(crate, *sorted(required)), "--list", *args],
-                                             cwd=work, env=env, text=True, timeout=120)
+                                             cwd=work, env=env, text=True, timeout=UNCHANGED)
             return set(re.findall(r"^(.+): test$", output, re.M))
 
         names = {test.rsplit("::", 1)[-1] for test in listing() - listing("--ignored")}

@@ -1,7 +1,7 @@
 //! The private copy of the archives between `prepare` and `freeze`.
 use super::*;
 use crate::{
-    prepare::Unusable,
+    prepare::{Recipe, Unusable},
     workflow::packages::{Again, Problem, listed},
 };
 use modernflowbench_core::suite::fixture::archives;
@@ -23,6 +23,8 @@ fn gone(lab: &Lab, stop: Option<Stop>) {
     let environment = stages::environment(lab.state(), &lab.environment).unwrap();
     let expected = Again {
         inventory: environment.inventory_id,
+        entry: "Cargo.toml".into(),
+        target: "lib:prices".into(),
         toolchain: environment.toolchain,
         limits: LIMITS,
     };
@@ -63,61 +65,98 @@ fn a_full_disk_while_packages_are_unpacked_is_no_lost_answer() {
 
 #[test]
 fn the_printed_command_makes_the_saved_ids_work_again() {
-    let Some(mut lab) = Lab::needing(&[], &archives()) else {
-        return;
-    };
-    lab.case.selection.limits = Limits {
-        memory_bytes: 256 << 20,
-        scratch_bytes: 128 << 20,
-        timeout_seconds: 600,
-        ..LIMITS
-    };
-    lab.environment = lab.case.build();
-    let selection = lab.save(&example(), &[1, 2]);
-    fs::remove_dir_all(lab.copies()).unwrap();
-    let stop = lab.review(&selection, None).err();
-    let Some(Stop::Packages(Problem::Unknown(_), again)) = stop else {
-        panic!("{stop:?}");
-    };
-    let old = lab.case.selection.clone();
-    let (id, tools) = (&old.inventory, lab.file("../rust").canonicalize().unwrap());
-    let line = |tools: &str| {
-        format!(
-            "bench prepare --inventory {id} --toolchain {tools} --packages DIR --memory-mib 256 --timeout-seconds 600"
-        )
-    };
-    assert_eq!(again.command(false), line("DIR"));
-    let command = again.command(true);
-    assert_eq!(command, line(tools.to_str().unwrap()));
-
-    // Somebody types exactly that, with the folder of the archives.
-    let words: Vec<_> = command.split(' ').skip(2).collect();
-    let option = |name: &str| words[words.iter().position(|word| *word == name).unwrap() + 1];
-    let memory_bytes = option("--memory-mib").parse::<u64>().unwrap() << 20;
-    lab.case.selection = crate::workflow::prepare::Selection {
-        inventory: option("--inventory").into(),
-        entry: None,
-        target: None,
-        toolchain: Some(option("--toolchain").into()),
-        packages: old.packages,
-        limits: Limits {
-            memory_bytes,
-            scratch_bytes: memory_bytes / 2,
-            timeout_seconds: option("--timeout-seconds").parse().unwrap(),
+    let program = ("src/main.rs", "fn main() {}");
+    let crate_ = (
+        "other/Cargo.toml",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\n",
+    );
+    for more in [&[][..], &[program], &[crate_], &[program, crate_]] {
+        let Some(mut lab) = Lab::needing(more, &archives()) else {
+            return;
+        };
+        lab.case.selection.limits = Limits {
+            memory_bytes: 256 << 20,
+            scratch_bytes: 128 << 20,
+            timeout_seconds: 600,
             ..LIMITS
-        },
-    };
-    lab.case.build();
-    assert!(lab.review(&selection, Some(&mut |_| true)).is_ok());
+        };
+        lab.environment = lab.case.build();
+        let selection = lab.save(&example(), &[1, 2]);
+        fs::remove_dir_all(lab.copies()).unwrap();
+        let stop = lab.review(&selection, None).err();
+        let Some(Stop::Packages(Problem::Unknown(_), again)) = stop else {
+            panic!("{stop:?}");
+        };
+        let old = lab.case.selection.clone();
+        let (id, tools) = (&old.inventory, lab.file("../rust").canonicalize().unwrap());
+        let line = |entry: &str, target: &str, tools: &str| {
+            format!(
+                "bench prepare --inventory {id} --entry {entry} --target {target} --toolchain {tools} --packages DIR --memory-mib 256 --timeout-seconds 600"
+            )
+        };
+        assert_eq!(again.command(false), line("FILE", "KIND:NAME", "DIR"));
+        let command = again.command(true);
+        let tools = tools.to_str().unwrap();
+        assert_eq!(command, line("Cargo.toml", "lib:prices", tools));
 
-    // Nothing that the defaults say already, and no folder that nobody chose.
-    let again = Again {
-        inventory: id.clone(),
-        toolchain: None,
-        limits: LIMITS,
+        // Somebody types exactly that, with the folder of the archives.
+        let words: Vec<_> = command.split(' ').skip(2).collect();
+        let option = |name: &str| words[words.iter().position(|word| *word == name).unwrap() + 1];
+        let memory_bytes = option("--memory-mib").parse::<u64>().unwrap() << 20;
+        lab.case.selection = crate::workflow::prepare::Selection {
+            inventory: option("--inventory").into(),
+            entry: Some(option("--entry").into()),
+            target: Some(option("--target").into()),
+            toolchain: Some(option("--toolchain").into()),
+            packages: old.packages,
+            limits: Limits {
+                memory_bytes,
+                scratch_bytes: memory_bytes / 2,
+                timeout_seconds: option("--timeout-seconds").parse().unwrap(),
+                ..LIMITS
+            },
+        };
+        lab.case.build();
+        assert!(lab.review(&selection, Some(&mut |_| true)).is_ok());
+    }
+}
+
+#[test]
+fn the_printed_command_is_safe_to_paste() {
+    let recipe = |root: &str, artifact: &str| Recipe {
+        root: root.into(),
+        argv: vec![],
+        artifact: artifact.into(),
+        packages_digest: None,
+        services_digest: None,
     };
-    let command = format!("bench prepare --inventory {id} --packages DIR");
-    assert_eq!(again.command(true), command);
+    let command = |recipe: Recipe, toolchain: Option<&str>| {
+        let toolchain = toolchain.map(Into::into);
+        Again::new("inventory_1", &recipe, toolchain, LIMITS).command(true)
+    };
+    // Nothing that the defaults say already, and no folder that nobody chose.
+    let text = command(recipe("a b/c", "debug/tool-x"), None);
+    let (start, end) = (
+        "bench prepare --inventory inventory_1 --entry",
+        "--packages DIR",
+    );
+    assert_eq!(
+        text,
+        format!("{start} 'a b/c/Cargo.toml' --target bin:tool-x {end}")
+    );
+    let library = || recipe("", "debug/libmy_unit.rlib");
+    for (folder, word) in [
+        ("/opt/rust", "/opt/rust"),
+        ("/a$HOME/`id`", "'/a$HOME/`id`'"),
+        ("/it's \"ö\"\\", r#"'/it'\''s "ö"\'"#),
+        // A terminal would hide or move these.
+        ("/a\u{1b}[2J", "DIR"),
+        ("/a\nb", "DIR"),
+        ("/a\u{202e}b", "DIR"),
+    ] {
+        let expected = format!("{start} Cargo.toml --target lib:my_unit --toolchain {word} {end}");
+        assert_eq!(command(library(), Some(folder)), expected);
+    }
 }
 
 #[test]

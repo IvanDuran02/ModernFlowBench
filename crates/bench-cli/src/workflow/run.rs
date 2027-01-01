@@ -758,7 +758,7 @@ impl<'a> Course<'a> {
                     Ok(())
                 })?;
             }
-            // Nobody types a key and then waits.
+            // Nobody types a key and then waits, or after Ctrl+C.
             self.roomy(&[
                 self.job.trial().map_err(|_| Halt::Unmeasured)?,
                 self.job.grade(),
@@ -794,6 +794,11 @@ impl<'a> Course<'a> {
     /// Open the journal of the agents. This also unpacks their packages.
     fn runner(&mut self) -> Result<Runner<'a>, Halt> {
         self.unpacked()?;
+        self.open()
+    }
+
+    /// The same without a wait, right after a look at all space.
+    fn open(&self) -> Result<Runner<'a>, Halt> {
         let (machine, dir, job) = (self.machine, self.dir, self.job);
         Ok(turns(|| machine.open(dir, job))?)
     }
@@ -823,7 +828,6 @@ impl<'a> Course<'a> {
     }
 
     fn sign_in(&mut self, terms: Subscription) -> Result<(), Halt> {
-        self.calm()?;
         let began = self.machine.now();
         let to = &self.job.agent.subscription;
         let signed = self.provider.connect(self.broker, terms.route, to);
@@ -1058,7 +1062,8 @@ impl<'a> Course<'a> {
             // may no longer work.
             return Ok(true);
         }
-        let mut runner = self.runner()?;
+        // Nothing may wait from here on, or the looks above are old.
+        let mut runner = self.open()?;
         let Some(turn) = runner.turn()? else {
             return Ok(false);
         };

@@ -52,7 +52,8 @@ fn discovered(tree: &Tree) -> Case {
 /// A library that was prepared with stand-ins for all tools. The toolchain is
 /// the folder `rust` next to the source.
 ///
-/// Its registry packages come from the folder `crates` next to it.
+/// Its registry packages come from the folder `crates` next to it. If there are
+/// several crates or targets, this takes the library at the top.
 pub(in crate::workflow) fn prepared(
     tree: &Tree,
     archives: &BTreeMap<String, Content>,
@@ -64,6 +65,9 @@ pub(in crate::workflow) fn prepared(
     let tools = case.root.with_file_name("rust");
     discovery::toolchain(&tools);
     case.selection.toolchain = Some(tools);
+    let has = |path: &str| tree.files().contains_key(path);
+    case.selection.entry = has("other/Cargo.toml").then(|| "Cargo.toml".into());
+    case.selection.target = has("src/main.rs").then(|| "lib:prices".into());
     let id = case.build();
     (case, id)
 }

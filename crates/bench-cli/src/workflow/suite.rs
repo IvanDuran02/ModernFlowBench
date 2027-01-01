@@ -136,11 +136,8 @@ fn examine(
     pin: &Verification,
 ) -> Result<Preparation, Stop> {
     let archives = held.archives(state, &source.record, &project.tree);
-    let again = || Again {
-        inventory: source.inventory.id.clone(),
-        toolchain: source.toolchain.clone(),
-        limits: source.record.limits.clone(),
-    };
+    let (id, Record { recipe, limits, .. }) = (&source.inventory.id, &source.record);
+    let again = || Again::new(id, recipe, source.toolchain.clone(), limits.clone());
     let archives = archives.map_err(|problem| Stop::Packages(problem, Box::new(again())))?;
     let parts = prepare::preparation(source.record.clone(), None, archives, project);
     let parts = parts.map_err(|_| Stop::Ungradable)?;

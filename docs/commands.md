@@ -123,7 +123,7 @@ and private state on a local disk.
 | Option | Meaning |
 | --- | --- |
 | `--entry FILE` | `Cargo.toml` or `app.py` inside the project, if there are several. |
-| `--target KIND:NAME` | `lib:NAME` or `bin:NAME` of that crate, if there are several. Also names the program to build without a library that is not supported. |
+| `--target KIND:NAME` | `lib:NAME` or `bin:NAME` of that crate, if there are several. In the name of a library `-` and `_` are the same. Also names the program to build without a library that is not supported. |
 | `--toolchain DIR` | Installed Rust toolchain outside the project, if there are several. |
 | `--packages DIR` | Folder with the archives of the project's [registry packages](#projects-with-registry-packages). |
 | `--memory-mib N` | Memory of each build, 64 to 65,536, default 512. Half of it can hold new files. |
@@ -194,9 +194,10 @@ also lists the files in `DIR` that are missing or unusable. Each list has up to
   `prepare` with the same tools and options, `suite build` and `suite validate`
   work without `DIR` for as long as it is there. If it is gone or changed, they
   say so, and the other two print the `prepare` command that brings it back. It
-  has the toolchain and the limits of that build, because other ones would make
-  another build. With the same archives the earlier IDs then work again. If
-  `prepare` finds a folder and a copy, it uses the folder and says so.
+  names everything that you chose for that build, because another crate, target,
+  toolchain or limit would make another build. Only `DIR` is left for you. With
+  the same archives the earlier IDs then work again. If `prepare` finds a folder
+  and a copy, it uses the folder and says so.
 - **A suite brings its packages along.** `suite freeze`, `plan`, `run` and
   `resume` never read the private copy or `DIR`.
 - **The default limits are often too low.** They fit a project without

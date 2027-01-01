@@ -74,27 +74,29 @@ fn unpacked_packages_need_room_on_their_own_disk() {
 
 #[test]
 fn memory_that_runs_out_during_another_wait_delays_the_launch() {
-    let Some(bench) = Desk::needing(&archives()).and_then(|desk| Bench::at(desk, solve)) else {
-        return;
-    };
-    let bench = std::rc::Rc::new(bench);
     // Two looks at the start, one before the run opens and one before the
-    // sign-in. The next one belongs to the first launch.
-    bench.elsewhere.replace([vec![MUCH; 4], vec![0]].concat());
-    let inside = bench.clone();
-    let full = move || inside.room(&[LITTLE]);
-    bench.waited.replace(Some(Box::new(full)));
-    let mut visit = Visit::saying(true);
-    let shown = bench.go(How::First, &mut visit).unwrap();
-    assert_eq!((shown.halt, shown.code), (None, Some(0)));
-    let expected = [
-        "controls",
-        "checked",
-        "ScratchBytes",
-        "RamBytes",
-        "launch 1/6",
-    ];
-    assert_eq!(visit.events()[..5], expected);
+    // sign-in. Then there is exactly one for each launch, so nothing can wait
+    // between the last look at everything and the agent.
+    for place in [1, 2] {
+        let Some(bench) = Desk::needing(&archives()).and_then(|desk| Bench::at(desk, solve)) else {
+            return;
+        };
+        let bench = std::rc::Rc::new(bench);
+        bench
+            .elsewhere
+            .replace([vec![MUCH; 3 + place], vec![0]].concat());
+        let inside = bench.clone();
+        let full = move || inside.room(&[LITTLE]);
+        bench.waited.replace(Some(Box::new(full)));
+        let mut visit = Visit::saying(true);
+        let shown = bench.go(How::First, &mut visit).unwrap();
+        assert_eq!((shown.halt, shown.code), (None, Some(0)));
+        let events = visit.events();
+        let first = events.iter().position(|event| event == "ScratchBytes");
+        let launch = format!("launch {place}/6");
+        let expected = ["ScratchBytes", "RamBytes", &launch];
+        assert_eq!(events[first.unwrap()..][..3], expected);
+    }
 }
 
 #[test]

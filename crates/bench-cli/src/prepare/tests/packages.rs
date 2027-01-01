@@ -304,7 +304,6 @@ fn retry_empty_cache_but_never_adopt_unmarked_files() {
     assert!(!cache.join("owner").exists());
 }
 
-/// One approval covers everything, because Cargo.lock names each checksum.
 #[test]
 fn a_first_copy_that_ends_at_any_moment_needs_no_help() {
     let dir = Scratch::new();
@@ -345,6 +344,7 @@ fn a_first_copy_that_ends_at_any_moment_needs_no_help() {
     }
 }
 
+/// One approval covers everything, because Cargo.lock names each checksum.
 #[test]
 fn only_the_bytes_that_were_checked_are_used() {
     let dir = Scratch::new();

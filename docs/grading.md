@@ -170,7 +170,7 @@ Time limits are wall time, so other programs can make a correct solution miss on
 - **The rule never looks at an answer or at the arm.** It applies when a limit stops a program, for solutions and controls alike. An answer in time always counts, also on a busy computer.
 - **If the service also reached its own memory limit,** the missing answer counts.
 
-**Set each time limit to at least three times what the slowest correct solution needs on a quiet computer.** A tenth of the processors can already slow a solution down without making the grade invalid. On 24 processors that was up to 36% for mixed work and 2.7 times for a program that only moves memory while another one does the same. A busy disk matters only for a build whose tools are no longer in memory. There the first one took 3.9 instead of 0.5 seconds.
+**Set each time limit to at least three times what the slowest correct solution needs on a quiet computer.** [`bench suite validate`](commands.md#when-a-time-limit-is-too-tight) warns if an example shows that a limit is lower. A tenth of the processors can already slow a solution down without making the grade invalid. On 24 processors that was up to 36% for mixed work and 2.7 times for a program that only moves memory while another one does the same. A busy disk matters only for a build whose tools are no longer in memory. There the first one took 3.9 instead of 0.5 seconds.
 
 **Memory that runs short without a kill has no rule of its own.** We filled a limited group of 900 MiB with the files of other programs. A program with 300 MiB and a small build then took at most 0.15 seconds longer. A time limit chosen as above makes up for that. We did not test a computer that moves memory to swap, so do not grade on one that does.
 

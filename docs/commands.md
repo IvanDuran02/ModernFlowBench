@@ -370,6 +370,28 @@ like one that gives no answer. It has to happen at the same place in both runs t
 change a result. Do not run `suite validate` or `bench plan` while such a guard
 is stopping programs.
 
+### When a time limit is too tight
+
+Other programs on the computer slow a solution down, and the verifier can't
+always notice that. So
+[each limit should be at least three times](grading.md#when-other-programs-get-in-the-way)
+what the slowest correct solution needs. The command measures its reference and
+alternative edits anyway. If one of them needed more than a third of a limit, it
+says so:
+
+```text
+Slow        candidate1_0123456789abcdef0123456789abcdef   free_tenth
+            A correct edit took 0.9 s for the question. The limit is 2 s.
+            That is more than a third. With other programs on the computer, a correct solution can miss such a limit.
+            Set question_timeout_seconds to 3 in the cases file and run bench suite build again. If the computer was busy just now, run this command again first.
+```
+
+`timeout_seconds` is the limit for a build and, on its own, for the project's
+own tests together with their build. `question_timeout_seconds` is the limit for
+one question. In the JSON result the same is in `tight[]`. It is only a warning.
+The cases stay eligible and you can freeze them. The times aren't saved, so
+`suite freeze` doesn't show them again.
+
 ### What the result does not show
 
 The checks only had to tell your example edits apart. That does not show that

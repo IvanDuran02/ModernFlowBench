@@ -761,6 +761,42 @@ def load_from_outside():
 load_from_outside()
 
 
+def longest_times():
+    """What counts against each limit, with the start of a sandbox and without
+    its end. Two questions never add up."""
+    observe = observer["observe"]
+    now = 0
+    costs = iter([])
+
+    def launch(group, args, until, command, data, bound, program=None, manifest=None):
+        nonlocal now
+        now += next(costs)
+        if command == ["/probe"]:
+            return b"ok"
+        return libraries if program else libraries + binary if "tests" not in sent else b"manifest"
+
+    def tasks(_):
+        nonlocal now
+        now += 0.25
+        return "1"
+
+    for sent, spent, expected in [
+        (hidden(), [3, 1, 0.5, 1.5, 1], {"build": 4.25, "question": 1.5}),
+        (dict(job, manifest=source), [3, 1], {"tests": 4.25}),
+    ]:
+        now, costs, found = 0, iter(spent), {}
+        with patch.dict(observe.__globals__, launch_target=launch, processors=quiet), \
+                patch("time.monotonic", lambda: now), patch.object(Path, "read_text", tasks):
+            try:
+                observe(Path("unit"), [], sent, 7, 2, slowest=found)
+            except (RuntimeError, ValueError):
+                assert "tests" in expected, "only the made-up metadata ends a run"
+        assert found == expected, (found, expected)
+
+
+longest_times()
+
+
 def a_name_is_never_lost():
     """Cargo already failed. Load while it says why cannot change that."""
     observe = observer["observe"]
@@ -793,9 +829,10 @@ def the_job_decides():
             observer["main"]()
         users = Path("/sys/fs/cgroup/user.slice")
         helpers = [Path("/proc/7"), users / "user@7.service/init.scope"]
-        assert seen == [(users / "user@7.service/unit", ["launcher"], dict(inputs=[]), 7, 2, strict, helpers)], seen
+        assert seen == [(users / "user@7.service/unit", ["launcher"], dict(inputs=[]), 7, 2, strict, helpers, {})], seen
 
-    def crowded(*_):
+    def crowded(*args):
+        args[-1].update(build=1.2346, question=0.5)
         raise observer["Outside"]("memory")
 
     with patch.dict(observer["main"].__globals__, enforced=lambda *_: True, observe=crowded), \
@@ -806,7 +843,8 @@ def the_job_decides():
             observer["main"]()
         except observer["Outside"] as error:
             raise AssertionError("the service has to tell the reason") from error
-    assert told.getvalue() == '{"outside": "memory"}', "the reason"
+    reply = {"answer": {"outside": "memory"}, "slowest": {"build": 1235, "question": 500}}
+    assert json.loads(told.getvalue()) == reply, "the reason, and the times in milliseconds beside it"
 
 
 the_job_decides()

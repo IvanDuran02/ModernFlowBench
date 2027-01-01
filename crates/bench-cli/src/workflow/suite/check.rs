@@ -10,19 +10,20 @@ use crate::{
     stages::{self, Tried},
     suite::{self, Store},
     supervisor::Limits,
-    verifier::project::{Project, claim, longest},
+    verifier::project::{Project, Slowest, Timed, claim, longest},
     workflow::prepare::{SANDBOX, limits, origin, room, shown, tools, work},
 };
 use modernflowbench_core::{
     inventory::digest,
     suite::{
-        Driver, Environment, Namespace, Refusal, Rejection, Sha, Stamp, Suite, Tree,
+        Driver, Environment, Namespace, Observation, Query, Refusal, Rejection, Sha, Stamp, Suite,
+        Tree,
         authored::{Authored, Fault, HEALTH_CALLS, Regression, candidate},
         prepared::Preparation,
         verification::{Probe, Verification},
     },
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -62,11 +63,26 @@ pub struct Rejected {
     pub reason: &'static str,
 }
 
+/// A correct example that needed more than a third of a time limit.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Tight {
+    pub candidate_id: String,
+    pub task: String,
+    /// What took so long: `build`, `tests` or `question`.
+    pub kind: &'static str,
+    pub took_ms: u64,
+    pub limit_seconds: u64,
+    /// Three times as long as it took, or the highest limit.
+    pub better_seconds: u64,
+}
+
 /// Every selected case, with a visible reason if it is not eligible.
 pub struct Shown {
     pub environment_id: String,
     pub eligible: Vec<Eligible>,
     pub rejected: Vec<Rejected>,
+    /// Only a validation measures times, and it doesn't save them.
+    pub tight: Vec<Tight>,
 }
 
 impl From<Refused<Stop>> for Stop {
@@ -319,8 +335,34 @@ fn screen(project: String, check: &Check) -> String {
     lines.join("\n")
 }
 
+/// The longest times of each project that was built, by its digest.
+type Times = BTreeMap<String, Slowest>;
+type Measured = (Suite, Times);
+/// The highest time limit that a file with cases can have.
+const MOST_SECONDS: u64 = 3600;
 /// Tries the cases with one driver.
-type Attempt<'a> = &'a dyn Fn(&mut dyn Driver) -> Result<Suite, Stop>;
+type Attempt<'a> = &'a dyn Fn(&mut dyn Timed) -> Result<Measured, Stop>;
+
+/// Notes how long each example takes, beside everything that is saved.
+struct Watch<'a> {
+    driver: &'a mut dyn Timed,
+    times: Times,
+}
+
+impl Driver for Watch<'_> {
+    fn identity(&self) -> String {
+        self.driver.identity()
+    }
+    fn verifier(&self) -> Option<Value> {
+        self.driver.verifier()
+    }
+    fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+        let seen = self.driver.observe(tree, queries, seed);
+        let times = self.times.entry(tree.digest().to_owned()).or_default();
+        *times = times.max(self.driver.slowest());
+        seen
+    }
+}
 
 /// Build the project and every example edit. The result is saved only if the
 /// verifier answered for each case and at least one is eligible.
@@ -441,15 +483,24 @@ pub(in crate::workflow) fn grade<T>(
 fn validate_with(
     state: &Path,
     check: Allowed<Check>,
-    run: impl FnOnce(&Check, &Store, Attempt) -> Result<Suite, Stop>,
+    run: impl FnOnce(&Check, &Store, Attempt) -> Result<Measured, Stop>,
 ) -> Result<Shown, Stop> {
     let check = check.value;
     let store = folder(state)?;
     let random = stages::random().map_err(stages::Error::from)?;
     let namespace = Namespace::try_from(random).expect("32 hexadecimal digits");
-    let suite = run(&check, &store, &|driver| check.attempt(&namespace, driver))?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let stamp = Stamp {
+        namespace: namespace.clone(),
+        created_ms: now.map_or(0, |now| now.as_millis() as u64),
+    };
+    let attempt = |driver: &mut dyn Timed| check.attempt(&stamp, driver);
+    let (suite, times) = run(&check, &store, &attempt)?;
     stages::patient(|| stages::save_validation(state, &namespace, &check.tried, &suite))?;
-    Ok(check.shown(&suite))
+    Ok(Shown {
+        tight: check.tight(&suite, &times),
+        ..check.shown(&suite)
+    })
 }
 
 impl Check {
@@ -461,16 +512,16 @@ impl Check {
         bound(&self.pin, 0, cases.map(|case| (4 * arms, case.questions)))
     }
 
-    fn attempt(&self, namespace: &Namespace, driver: &mut dyn Driver) -> Result<Suite, Stop> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let stamp = Stamp {
-            namespace: namespace.clone(),
-            created_ms: now.map_or(0, |now| now.as_millis() as u64),
+    fn attempt(&self, stamp: &Stamp, driver: &mut dyn Timed) -> Result<Measured, Stop> {
+        let mut driver = Watch {
+            driver,
+            times: Times::new(),
         };
+        let (tree, parts) = (self.tree.clone(), self.parts.clone());
         // This verifier does not use the seed.
-        let tried = Environment::prepared(stamp, self.tree.clone(), self.parts.clone(), driver)
+        let tried = Environment::prepared(stamp.clone(), tree, parts, &mut driver)
             .and_then(|environment| self.authored.import(environment, &self.tried.set))
-            .and_then(|cases| cases.validate(driver, 0));
+            .and_then(|cases| cases.validate(&mut driver, 0));
         if driver.identity() != self.pin.digest() {
             return Err(Stop::Tool(None));
         }
@@ -487,7 +538,36 @@ impl Check {
         if !lost.is_empty() {
             return Err(Stop::Lost(lost));
         }
-        tried.freeze().map_err(why)
+        Ok((tried.freeze().map_err(why)?, driver.times))
+    }
+
+    /// Other programs can slow a correct solution down without using enough of
+    /// the processors to be noticed. Only a generous limit helps then.
+    fn tight(&self, suite: &Suite, times: &Times) -> Vec<Tight> {
+        let cases = self.cases();
+        let rows = suite.solutions().flat_map(|(id, trees)| {
+            let task = cases[id].0;
+            let times = trees.iter().filter_map(|tree| times.get(tree));
+            let took = times.fold(Slowest::default(), |most, next| most.max(*next));
+            let whole = self.pin.limits.timeout_seconds;
+            let rows = [
+                ("build", took.build, whole),
+                ("tests", took.tests, whole),
+                ("question", took.question, self.pin.question_timeout_seconds),
+            ];
+            let tight = rows
+                .into_iter()
+                .filter(|(_, took, limit)| 3 * took > 1000 * limit);
+            tight.map(move |(kind, took_ms, limit_seconds)| Tight {
+                candidate_id: id.into(),
+                task: task.into(),
+                kind,
+                took_ms,
+                limit_seconds,
+                better_seconds: (3 * took_ms).div_ceil(1000).min(MOST_SECONDS),
+            })
+        });
+        rows.collect()
     }
 
     /// Task and regression checks by candidate ID.
@@ -521,6 +601,7 @@ impl Check {
             environment_id: self.tried.environment_id.clone(),
             eligible: suite.eligible().map(row).collect(),
             rejected: self.rejected(suite.rejected()),
+            tight: Vec::new(),
         }
     }
 }

@@ -164,6 +164,9 @@ pub(in crate::workflow) struct Fake {
     pub outside: Vec<Option<Outside>>,
     /// Happens during the next grade.
     pub during: Option<Box<dyn FnOnce()>>,
+    /// How long the next observations of these bodies take.
+    times: Vec<(&'static str, Slowest)>,
+    took: Slowest,
 }
 
 fn cost(source: &str, n: usize) -> Option<usize> {
@@ -205,6 +208,12 @@ impl Judge for Fake {
     }
 }
 
+impl Timed for Fake {
+    fn slowest(&self) -> Slowest {
+        self.took
+    }
+}
+
 impl Driver for Fake {
     fn identity(&self) -> String {
         if CHANGED.get() || self.changed.is_some_and(|call| self.calls > call) {
@@ -232,6 +241,11 @@ impl Driver for Fake {
             }
         }
         let source = std::str::from_utf8(tree.files()["src/lib.rs"].bytes()).unwrap();
+        let next = self
+            .times
+            .iter()
+            .position(|(body, _)| source.contains(body));
+        self.took = next.map(|n| self.times.remove(n).1).unwrap_or_default();
         if cost(source, 1).is_none() {
             return Observation::Broken;
         }
@@ -503,6 +517,81 @@ fn only_what_the_verifier_showed_gets_into_a_suite() {
     assert_eq!(lab.saved(), before);
     // The same yes is enough for the next try.
     assert!(lab.review(&selection, None).is_ok());
+}
+
+#[test]
+fn a_correct_edit_warns_about_a_tight_limit_and_the_evidence_stays_the_same() {
+    let Some(lab) = Lab::new() else { return };
+    let selection = lab.save(&example(), &[1, 2]);
+    let check = lab.allowed(&selection);
+    let limits = (
+        check.value.pin.limits.timeout_seconds,
+        check.value.pin.question_timeout_seconds,
+    );
+    assert_eq!(limits, (30, 2));
+    let took = |build, tests, question| Slowest {
+        build,
+        tests,
+        question,
+    };
+    const REFERENCE: &str = "(n - n / 10) * 7\n";
+    const ALTERNATIVE: &str = "(n / 10 * 9 + n % 10) * 7";
+    let with = |times: &[(&'static str, Slowest)]| {
+        let mut fake = Fake {
+            times: times.to_vec(),
+            ..Fake::default()
+        };
+        let shown = lab.validate(&selection, &mut fake).unwrap();
+        assert!(fake.times.is_empty(), "{:?}", fake.times);
+        shown.tight
+    };
+    // A third is fine, and a wrong edit may take as long as it wants.
+    let quick = [
+        (REFERENCE, took(10_000, 10_000, 666)),
+        ("    n * 7\n", took(29_000, 29_000, 1999)),
+        ("if n == 10 { 63 }", took(29_000, 29_000, 1999)),
+    ];
+    assert_eq!(with(&quick), []);
+    // Every kind is seen, in both correct edits and in each of their two runs.
+    let slow = [
+        (REFERENCE, took(10_001, 1, 1)),
+        (REFERENCE, took(9000, 12_625, 1)),
+        (ALTERNATIVE, took(1, 1, 1)),
+        (ALTERNATIVE, took(1, 1, 667)),
+    ];
+    let rows = with(&slow);
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let case = (&*row.candidate_id, &*row.task);
+            let limits = (row.limit_seconds, row.better_seconds);
+            (case, row.kind, row.took_ms, limits)
+        })
+        .collect();
+    let case = (&*candidate(&selection.set, 1), "free_tenth");
+    let expected = [
+        (case, "build", 10_001, (30, 31)),
+        (case, "tests", 12_625, (30, 38)),
+        (case, "question", 667, (2, 3)),
+    ];
+    assert_eq!(rows, expected);
+
+    let stamp = Stamp {
+        namespace: selection.set.clone(),
+        created_ms: 1,
+    };
+    let digest = |times: &[(&'static str, Slowest)]| {
+        let mut fake = Fake {
+            pin: Some(check.value.pin.clone()),
+            times: times.to_vec(),
+            ..Fake::default()
+        };
+        let (suite, times) = check.value.attempt(&stamp, &mut fake).unwrap();
+        (suite.digest().to_owned(), times)
+    };
+    let (quick, slow) = (digest(&quick), digest(&slow));
+    assert!(quick.1 != slow.1);
+    assert_eq!(quick.0, slow.0);
 }
 
 #[test]

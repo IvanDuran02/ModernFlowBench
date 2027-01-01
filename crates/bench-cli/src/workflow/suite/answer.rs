@@ -2,7 +2,7 @@
 //! tasks are private. Everything else here can go to a log.
 use super::{
     Stop,
-    check::{Rejected, Shown},
+    check::{Rejected, Shown, Tight},
 };
 use modernflowbench_core::suite::authored::Regression;
 
@@ -153,6 +153,45 @@ pub fn rejected(rows: &[Rejected], private: bool) -> String {
     rows.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
+/// Correct examples that came close to a time limit, and what to do about it.
+fn tight(rows: &[Tight], private: bool) -> Vec<String> {
+    let setting = |row: &Tight| match row.kind {
+        "question" => "question_timeout_seconds",
+        _ => "timeout_seconds",
+    };
+    let line = |row: &Tight| {
+        let took = row.took_ms.div_ceil(100);
+        let head = format!("Slow        {}", row.candidate_id);
+        let head = self::row(&head, &row.task, private);
+        format!(
+            "{head}\n            A correct edit took {}.{} s for the {}. The limit is {} s.",
+            took / 10,
+            took % 10,
+            row.kind,
+            row.limit_seconds
+        )
+    };
+    let mut lines: Vec<_> = rows.iter().map(line).collect();
+    let better = ["timeout_seconds", "question_timeout_seconds"].map(|name| {
+        let rows = rows.iter().filter(|row| setting(row) == name);
+        let higher = rows.filter(|row| row.better_seconds > row.limit_seconds);
+        let most = higher.map(|row| row.better_seconds).max();
+        most.map(|seconds| format!("{name} to {seconds}"))
+    });
+    let better: Vec<_> = better.into_iter().flatten().collect();
+    if !lines.is_empty() {
+        lines.push("            That is more than a third. With other programs on the computer, a correct solution can miss such a limit.".into());
+        lines.push(match better.is_empty() {
+            true => "            No limit can be higher. Make the builds or the questions faster.".into(),
+            false => format!(
+                "            Set {} in the cases file and run bench suite build again. If the computer was busy just now, run this command again first.",
+                better.join(" and ")
+            ),
+        });
+    }
+    lines
+}
+
 /// Every case with what its result does not show.
 #[must_use]
 pub fn result(shown: &Shown, private: bool) -> String {
@@ -173,6 +212,7 @@ pub fn result(shown: &Shown, private: bool) -> String {
     if left > 0 {
         lines.push(rejected(&shown.rejected, private));
     }
+    lines.extend(tight(&shown.tight, private));
     lines.push(
         "Not shown   That the checks notice every mistake. They only had to tell the example edits apart."
             .into(),
@@ -205,6 +245,7 @@ mod tests {
             environment_id: "environment_0".into(),
             eligible: vec![case(regression)],
             rejected: vec![left("regression_missed")],
+            tight: vec![],
         };
         let text = result(&shown(Regression::External), true);
         for part in [
@@ -233,6 +274,43 @@ mod tests {
             ),
             "{log}"
         );
+    }
+
+    #[test]
+    fn a_tight_limit_comes_with_a_better_one() {
+        let row = |kind, took_ms, limit_seconds, better_seconds| Tight {
+            candidate_id: "candidate1_0".into(),
+            task: "free_tenth".into(),
+            kind,
+            took_ms,
+            limit_seconds,
+            better_seconds,
+        };
+        assert!(tight(&[], true).is_empty());
+        let rows = [
+            row("build", 4001, 10, 13),
+            row("tests", 5000, 10, 15),
+            row("question", 700, 2, 3),
+        ];
+        let text = tight(&rows, true).join("\n");
+        for part in [
+            "Slow        candidate1_0   free_tenth\n            A correct edit took 4.1 s for the build. The limit is 10 s.\n",
+            "A correct edit took 5.0 s for the tests. The limit is 10 s.\n",
+            "A correct edit took 0.7 s for the question. The limit is 2 s.\n",
+            "Set timeout_seconds to 15 and question_timeout_seconds to 3 in the cases file",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        assert!(!tight(&rows, false).concat().contains("free_tenth"));
+        let text = tight(&rows[2..], true).join("\n");
+        assert!(
+            text.contains("Set question_timeout_seconds to 3 in"),
+            "{text}"
+        );
+        // There is nothing to raise.
+        let text = tight(&[row("build", 1_300_000, 3600, 3600)], true).join("\n");
+        assert!(text.contains("No limit can be higher."), "{text}");
+        assert!(!text.contains("Set "), "{text}");
     }
 
     #[test]

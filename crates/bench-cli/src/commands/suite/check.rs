@@ -10,7 +10,7 @@ use modernflowbench::{
         suite::{
             Stop,
             answer::{self, failed},
-            check::{Eligible, Rejected, Selection, Shown, freeze, review, time, validate},
+            check::{Eligible, Rejected, Selection, Shown, Tight, freeze, review, time, validate},
         },
     },
 };
@@ -188,6 +188,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
                 .map(|case| &case.validation_id)
                 .collect();
             list(result, &shown);
+            result["tight"] = shown.tight.iter().map(tight).collect();
             result["next"] = json!(["freeze_suite"]);
             let text = answer::result(&shown, request.private);
             Ok((
@@ -221,6 +222,12 @@ fn check(state: &Path, selection: &Selection, attended: bool) -> Result<Shown, S
         eprintln!("Checking, at most {builds} builds in {} …", time(seconds));
     }
     validate(state, check)
+}
+
+/// A correct example that came close to a time limit.
+fn tight(row: &Tight) -> Value {
+    json!({"candidate_id":row.candidate_id,"kind":row.kind,"took_ms":row.took_ms,
+        "limit_seconds":row.limit_seconds,"better_seconds":row.better_seconds})
 }
 
 /// Every selected case with its result. None of these fields is private.

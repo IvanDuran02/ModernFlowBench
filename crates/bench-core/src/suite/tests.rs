@@ -94,6 +94,34 @@ fn every_control_fails_exactly_the_hand_written_checks() {
 }
 
 #[test]
+fn only_the_edits_that_a_case_has_to_accept_are_solutions() {
+    let f = Fixture::load();
+    let base = f.tree().unwrap();
+    let edited = |case: &Value, id: &str| {
+        let mut files = base.files().clone();
+        for (path, file) in case["solutions"][id].as_object().unwrap() {
+            let data = file["data"].as_str().unwrap();
+            let file = File::new(file["exec"] == true, data.as_bytes());
+            files.insert(path.clone(), file);
+        }
+        Tree::new(files).unwrap().digest().to_owned()
+    };
+    let suite = f.suite(&mut Parcel).unwrap();
+    let left = suite.rejected().iter().map(|row| &*row.candidate_id);
+    let left: Vec<_> = left.collect();
+    assert_eq!(left, ["candidate_settled"]);
+    let cases = f.0["cases"].as_array().unwrap().iter().map(|case| {
+        let id = case["candidate"]["candidate_id"].as_str().unwrap();
+        let edits = ["reference", "alternative"].map(|id| edited(case, id));
+        (id, edits.to_vec())
+    });
+    let cases = cases.filter(|(id, _)| !left.contains(id));
+    // A suite has its cases in the order of their tasks.
+    let found: BTreeMap<_, _> = suite.solutions().collect();
+    assert_eq!(found, cases.collect());
+}
+
+#[test]
 fn python_and_rust_agree_on_candidate_digests() {
     let fixture = Fixture::load();
     let pinned = fixture.0["cases"].as_array().unwrap().iter();

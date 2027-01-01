@@ -15,6 +15,7 @@ use modernflowbench_core::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     fs::File,
     io::{Read, Write},
@@ -92,6 +93,34 @@ pub fn longest(pin: &Verification, questions: usize) -> u64 {
     pin.limits.timeout_seconds + questions as u64 * (pin.question_timeout_seconds + 5) + 10
 }
 
+/// The longest time in milliseconds that counted against each kind of limit.
+/// It is no part of any evidence, because it is another one in every run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Slowest {
+    /// Everything before the first question.
+    pub build: u64,
+    /// The project's own tests, with their build.
+    pub tests: u64,
+    pub question: u64,
+}
+
+impl Slowest {
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            build: self.build.max(other.build),
+            tests: self.tests.max(other.tests),
+            question: self.question.max(other.question),
+        }
+    }
+}
+
+/// A driver that knows how long the steps of its last observation took.
+pub trait Timed: Driver {
+    fn slowest(&self) -> Slowest;
+}
+
 /// A single read-only source copy is live at any one time. Reserve capacity
 /// for that copy outside the service, as for preparation.
 pub struct Project<'a> {
@@ -104,6 +133,7 @@ pub struct Project<'a> {
     identity: String,
     capacity: Capacity,
     pub(crate) strict: bool,
+    slowest: Cell<Slowest>,
 }
 
 impl<'a> Project<'a> {
@@ -144,6 +174,7 @@ impl<'a> Project<'a> {
             identity,
             capacity,
             strict: false,
+            slowest: Cell::default(),
         };
         qualify(project.pin.regression.as_ref(), |target| {
             let job = json!({"recipe":project.recipe,"qualify":target});
@@ -202,7 +233,9 @@ impl<'a> Project<'a> {
 
     fn service(&self, source: &Path, job: Value) -> Option<Response> {
         let job = self.job(job);
-        service(&self.tools, source, &self.packages, &self.pin, job)
+        let reply = service(&self.tools, source, &self.packages, &self.pin, job)?;
+        self.slowest.set(self.slowest.get().max(reply.slowest));
+        Some(reply.answer)
     }
 }
 
@@ -304,6 +337,7 @@ impl Driver for Project<'_> {
     }
 
     fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], _: u64) -> Observation {
+        self.slowest.take();
         collect(
             self.base,
             self.recipe,
@@ -314,6 +348,18 @@ impl Driver for Project<'_> {
         )
         .unwrap_or(Observation::Lost)
     }
+}
+
+impl Timed for Project<'_> {
+    fn slowest(&self) -> Slowest {
+        self.slowest.get()
+    }
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    answer: Response,
+    slowest: Slowest,
 }
 
 #[derive(Deserialize)]
@@ -366,7 +412,7 @@ fn service(
     packages: &Offline<'_>,
     pin: &Verification,
     job: Value,
-) -> Option<Response> {
+) -> Option<Reply> {
     let mut random = [0; 16];
     File::open("/dev/urandom")
         .ok()?

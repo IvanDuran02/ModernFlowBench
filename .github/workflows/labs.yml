@@ -12,8 +12,12 @@ jobs:
   labs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
-    # They need about 26 minutes. Split them into two jobs before raising this again.
+    # Each half needs about 23 minutes. Split them again before raising this.
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [grading, others]
     steps:
       - name: Check the hosted runner before checkout
         run: |
@@ -36,4 +40,4 @@ jobs:
         run: |
           /usr/bin/python3 -m venv .venv
           .venv/bin/python3 -I -m pip --disable-pip-version-check install --quiet -r requirements-dev.txt
-          PATH="$PWD/.venv/bin:$PATH" bash scripts/lab/linux.sh
+          PATH="$PWD/.venv/bin:$PATH" bash scripts/lab/linux.sh ${{ matrix.part }}

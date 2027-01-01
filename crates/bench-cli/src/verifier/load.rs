@@ -56,6 +56,7 @@ os.cpu_count, slept = lambda: {cpus}, []
 time.sleep = slept.append
 def processors(own, caller):
     assert (str(own), [str(path) for path in caller]) == ("/proc/self", ["/proc/" + sys.argv[1]])
+    assert slept in ([], [1])
     return [7 + n * sum(slept) for n in ({programs}, {others}, {cpus})]
 "#
             );

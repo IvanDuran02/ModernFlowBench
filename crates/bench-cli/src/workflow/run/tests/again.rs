@@ -4,6 +4,8 @@ use super::{
     report::{copy, counted, read},
     *,
 };
+use crate::report::Report;
+use modernflowbench_core::suite::{Driver, Outside, Sha};
 
 /// Graded for the first time, the first two after the controls.
 fn first() -> Vec<String> {
@@ -17,7 +19,8 @@ const ROUND: [&str; 2] = ["controls", "checked"];
 /// Whether other programs get in the way of each of the next grades. One grade
 /// looks at an edit twice.
 fn disturb(bench: &Bench, grades: &[bool]) {
-    let looks = grades.iter().flat_map(|grade| [*grade; 2]);
+    let busy = Some(Outside::Processors(40));
+    let looks = grades.iter().flat_map(|grade| [busy.filter(|_| *grade); 2]);
     bench.verifier.borrow_mut().outside = looks.collect();
 }
 
@@ -151,6 +154,27 @@ fn the_wait_can_be_stopped_and_the_run_goes_on_without_a_key() {
 }
 
 #[test]
+fn an_interrupted_round_ends_before_the_next_one() {
+    let Some(bench) = Bench::new() else { return };
+    // The second and the fifth place. The second one never gets a verdict.
+    disturb(
+        &bench,
+        &[false, true, false, false, true, false, true, false, true],
+    );
+    bench.crowded.replace(vec![Some(false), Some(true)]);
+    let mut visit = Visit::saying(true);
+    let cancel = visit.cancel.clone();
+    let stop = move || cancel.store(true, Ordering::Relaxed);
+    bench.waited.replace(Some(Box::new(stop)));
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(shown.halt, Some(Halt::Cancelled));
+    assert_eq!(grades(&bench).0, [1, 2, 1, 1, 1, 1]);
+    let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(3)));
+    assert_eq!(grades(&bench).1, [1, 2, 3, 4, 5, 6, 2, 5, 2]);
+}
+
+#[test]
 fn a_run_that_can_go_on_repeats_nothing_yet() {
     let Some(bench) = Bench::new() else { return };
     disturb(&bench, &[true]);
@@ -252,7 +276,10 @@ fn a_tool_that_changes_during_a_grade_costs_no_place() {
     let before = fs::read(bench.dir().join("grades.sqlite3")).unwrap();
     let text = read(&bench, None).text();
     let line = |start: &str| text.lines().find(|line| line.starts_with(start)).unwrap();
-    assert!(line("#1  ").contains("   pass (verified)   "), "{text}");
+    // Each plan has its own order, and the agent solves only one of the tasks.
+    let first = line("#1  ");
+    let verdict = ["   pass (verified)   ", "   fail (regression)   "];
+    assert!(verdict.iter().any(|end| first.contains(end)), "{text}");
     assert!(
         line("#2  ").contains("   invalid (grader, not final)   "),
         "{text}"
@@ -282,6 +309,10 @@ fn a_report_compares_how_far_other_programs_got_in_the_way() {
         &bench,
         &first.chain(second).chain([true]).collect::<Vec<_>>(),
     );
+    // And the last time in another way.
+    for look in bench.verifier.borrow_mut().outside.iter_mut().rev().take(2) {
+        *look = Some(Outside::Memory);
+    }
 
     let scratch = bench.desk.lab.case.dir.0.join("kept");
     let kept = std::env::var_os("MFB_SUBSCRIPTION_EXAMPLE").map(PathBuf::from);
@@ -322,7 +353,7 @@ fn a_report_compares_how_far_other_programs_got_in_the_way() {
         "bare   graded again 0 attempts   without a verdict because of other programs 0 attempts",
         "  Graded 2 times, because other programs on the computer got in the way. The last grade counts.",
         "  Graded 3 times, because other programs on the computer got in the way. The last grade counts.",
-        "  Other programs kept the processors busy during the last grade, so there is no verdict.",
+        "  Other programs used up the memory during the last grade, so there is no verdict.",
     ] {
         let found = text.lines().filter(|found| *found == line).count();
         assert_eq!(found, 1, "{line}\n{text}");
@@ -333,4 +364,21 @@ fn a_report_compares_how_far_other_programs_got_in_the_way() {
     let record = plan.objects().get(plan.draft().digest()).unwrap().to_vec();
     fs::write(root.join("plan.json"), record).unwrap();
     copy(bench.state(), &root.join("state"));
+
+    // A regrade of all this says nothing about the grades of the run.
+    let grades = Grades::open(&bench.dir(), &plan).unwrap();
+    let mut driver = bench.verifier.borrow_mut();
+    let mut checked = grades.check(stamp(fresh().unwrap()), &mut *driver).unwrap();
+    for receipt in grades.receipts().unwrap() {
+        let original = grades.lookup(&receipt, None).unwrap().unwrap();
+        checked.regrade(original.digest()).unwrap();
+    }
+    drop(checked);
+    let driver: Sha = driver.identity().try_into().unwrap();
+    grades.close(Some(&driver)).unwrap();
+    let agent = stages::launch(bench.state(), &id).unwrap().1.agent;
+    let regrade = Report::read_subscription(&grades, &agent, Some(&driver), None).unwrap();
+    let text = serde_json::to_string(&regrade).unwrap();
+    assert!(text.contains("\"provisional\":false"), "{text}");
+    assert!(!text.contains("\"grading\""), "{text}");
 }

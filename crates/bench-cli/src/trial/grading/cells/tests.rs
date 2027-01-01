@@ -49,10 +49,29 @@ fn a_snapshot_does_not_close_or_skip_a_place() {
     assert_eq!(bytes(), before);
     drop(store);
 
-    let runner = Runner::open_on(Box::new(host.clone()), &dir, &plan).unwrap();
-    assert_eq!(runner.turn().unwrap().unwrap().place(), &plan.schedule()[1]);
+    let mut runner = Runner::open_on(Box::new(host.clone()), &dir, &plan).unwrap();
+    let job = runner.turn().unwrap().unwrap();
+    assert_eq!(job.place(), &plan.schedule()[1]);
+    runner.run(job, None, &never()).unwrap();
     drop(runner);
+    // The view shows the second place as well, but nothing can close without
+    // its grade, and a report of this kind has no mark for it.
     let store = Grades::open(&dir, &plan).unwrap();
+    let before = bytes();
+    let view = store.snapshot(None).unwrap();
+    let marks: Vec<_> = (view.cells.iter().filter(|cell| cell.selected().is_some()))
+        .flat_map(|cell| view.attempts(cell).unwrap())
+        .map(|found| (found.grades, found.provisional))
+        .collect();
+    assert_eq!(marks, [(1, false), (0, true)]);
+    let refused = |error| matches!(error, Error::Refused(Refusal::Config("not graded yet")));
+    assert!(Report::read(&store, None, None).is_err_and(refused));
+    assert!(store.close(None).is_err_and(refused));
+    assert_eq!(bytes(), before);
+    let receipt = &store.receipts().unwrap()[1];
+    let mut driver = Parcel;
+    let mut checked = store.check(setup().stamp, &mut driver).unwrap();
+    checked.grade(receipt).unwrap().unwrap();
     store.close(None).unwrap();
     assert!(store.snapshot(None).unwrap().sealed);
     assert!(store.snapshot(Some(&key)).is_err());

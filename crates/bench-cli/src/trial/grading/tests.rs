@@ -983,6 +983,11 @@ impl Driver for Script {
 
 const BUSY: Observation = Observation::Outside(Outside::Processors(42));
 
+/// Refused before any work, and not only by the database at its end.
+fn mismatch<T>(result: Result<T>) -> bool {
+    matches!(result, Err(Error::Refused(Refusal::Mismatch)))
+}
+
 #[test]
 fn other_programs_leave_room_for_two_more_grades() {
     let mut driver = Script::new();
@@ -1016,13 +1021,13 @@ fn other_programs_leave_room_for_two_more_grades() {
     // The verdict of a quiet computer stays.
     driver.seen = None;
     let mut checked = store.check(stamp(6), &mut driver).unwrap();
-    assert!(checked.regrade(first.digest()).is_err());
+    assert!(mismatch(checked.regrade(first.digest())));
     let last = checked.repeat(receipt).unwrap();
     assert_eq!(last.record()["outcome"]["status"], "pass");
     assert_eq!(last.original(), None);
     assert!(store.disturbed().unwrap().is_empty());
     let mut checked = store.check(stamp(7), &mut driver).unwrap();
-    assert!(checked.repeat(receipt).is_err());
+    assert!(mismatch(checked.repeat(receipt)));
     assert_eq!(
         checked.grade(receipt).unwrap().unwrap().digest(),
         last.digest()
@@ -1093,6 +1098,21 @@ fn nothing_else_replaces_an_original_grade() {
     assert_eq!(refused.as_deref(), Some("graded three times"));
     let found = store.lookup(receipt, None).unwrap().unwrap();
     assert_eq!(found.digest(), last.digest());
+
+    // A closed run never changes.
+    let dir = stored(&plan, 3);
+    let store = Grades::open(&dir.0, &plan).unwrap();
+    driver.seen = Some(BUSY);
+    let mut checked = store.check(stamp(4), &mut driver).unwrap();
+    for receipt in store.receipts().unwrap() {
+        checked.grade(&receipt).unwrap();
+    }
+    assert_eq!(store.disturbed().unwrap().len(), 1);
+    store.close(None).unwrap();
+    driver.seen = None;
+    assert!(store.disturbed().unwrap().is_empty());
+    let mut checked = store.check(stamp(5), &mut driver).unwrap();
+    assert!(mismatch(checked.repeat(receipt)));
 
     // A conclusive grade is final.
     let dir = stored(&plan, 3);

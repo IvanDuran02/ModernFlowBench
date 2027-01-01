@@ -160,8 +160,8 @@ pub(in crate::workflow) struct Fake {
     pub strict: bool,
     /// Whether it held in each call.
     pub stricts: Vec<bool>,
-    /// Whether other programs get in the way of the next grades.
-    pub outside: Vec<bool>,
+    /// What other programs do during the next grades.
+    pub outside: Vec<Option<Outside>>,
     /// Happens during the next grade.
     pub during: Option<Box<dyn FnOnce()>>,
 }
@@ -225,8 +225,10 @@ impl Driver for Fake {
             if let Some(action) = self.during.take() {
                 action();
             }
-            if !self.outside.is_empty() && self.outside.remove(0) {
-                return Observation::Outside(Outside::Processors(40));
+            if !self.outside.is_empty()
+                && let Some(what) = self.outside.remove(0)
+            {
+                return Observation::Outside(what);
             }
         }
         let source = std::str::from_utf8(tree.files()["src/lib.rs"].bytes()).unwrap();

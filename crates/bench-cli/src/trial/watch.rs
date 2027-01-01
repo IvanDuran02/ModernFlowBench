@@ -53,12 +53,18 @@ struct Observations {
     // End of a gap and the cumulative pause at that point, in milliseconds.
     pauses: Vec<(u64, u64)>,
     absent: bool,
+    /// When nothing of the worker ran any more.
+    ended: Option<i64>,
     #[cfg(test)]
     readings: std::collections::VecDeque<Reading>,
 }
 
 impl Observations {
     fn observe(&mut self, now: Reading) {
+        // Later gaps take nothing from anybody.
+        if self.ended.is_some() {
+            return;
+        }
         let elapsed = now.boot - self.last.boot;
         let awake = now.after - self.last.before;
         let asleep = (elapsed - awake).max(0);
@@ -94,6 +100,7 @@ impl Watch {
             record: super::recording::enabled(),
             pauses: Vec::new(),
             absent: false,
+            ended: None,
             #[cfg(test)]
             readings: Default::default(),
         }))
@@ -119,6 +126,18 @@ impl Watch {
         let now = log.readings.pop_front().unwrap_or(now);
         log.observe(now);
         now.ms()
+    }
+
+    /// The time of the worker is over, although the coordinator may still wait
+    /// for something.
+    pub(super) fn end(&self, at: i64) {
+        self.0.lock().unwrap().ended = Some(at);
+    }
+
+    /// The end of that time, if it came before this one.
+    pub(super) fn within(&self, at: i64) -> i64 {
+        let ended = self.0.lock().unwrap().ended;
+        ended.map_or(at, |ended| at.min(ended))
     }
 
     pub(super) fn absent(&self) -> bool {
@@ -326,8 +345,8 @@ mod tests {
 
     #[test]
     fn the_provider_heartbeat_records_a_gap() {
-        use crate::{broker::CallMonitor, trial::Talk};
-        use std::{os::unix::net::UnixStream, sync::atomic::AtomicBool};
+        use crate::trial::{CallMonitor, Calling, Talk};
+        use std::{cell::RefCell, os::unix::net::UnixStream, sync::atomic::AtomicBool};
 
         // Simulate a process stop immediately before the first heartbeat.
         let mut start = Reading::now();
@@ -335,21 +354,26 @@ mod tests {
         start.boot -= gap;
         start.before -= gap;
         start.after -= gap;
+        let mut quiet = |_| {};
+        // Nobody listens to a worker that has gone, so that keeps no time.
+        let (stream, worker) = UnixStream::pair().unwrap();
+        drop(worker);
         let talk = Talk {
             program: None,
             pool: None,
             db: &rusqlite::Connection::open_in_memory().unwrap(),
             plan: &modernflowbench_core::suite::fixture::locked(),
-            stream: &UnixStream::pair().unwrap().0,
+            stream: &stream,
             session: "session",
-            received: Vec::new(),
+            heard: Default::default(),
+            halt: &|_| true,
             deadline: i64::MAX,
             last_reply: i64::MAX,
             offline: None,
             breaks: Default::default(),
             cancel: &AtomicBool::new(false),
             timing: Default::default(),
-            on_wait: &mut |_| {},
+            on_wait: RefCell::new(&mut quiet),
             remaining: 0,
             pending: None,
             summary: None,
@@ -358,13 +382,21 @@ mod tests {
             watch: Watch::new(start),
         };
         let watch = &talk.watch;
-        talk.during_reply(|| {
+        let call = Calling {
+            talk: &talk,
+            approval: None,
+        };
+        call.during_reply(|| {
             // If the provider finishes first, the coordinator can observe
             // the gap itself and hide a heartbeat that lost the pause.
             let until = Instant::now() + Duration::from_secs(5);
-            while watch.0.lock().unwrap().last.boot == start.boot {
-                assert!(Instant::now() < until, "no provider heartbeat");
-                sleep(sandbox::TICK);
+            let mut last = start.boot;
+            for _ in 0..8 {
+                while watch.0.lock().unwrap().last.boot == last {
+                    assert!(Instant::now() < until, "no provider heartbeat");
+                    sleep(Duration::from_millis(1));
+                }
+                last = watch.0.lock().unwrap().last.boot;
             }
         });
         assert!(watch.absent());

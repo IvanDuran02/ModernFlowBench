@@ -6,6 +6,7 @@ use crate::{
     permission,
     stages::Error,
     supervisor::Pool,
+    trial::Wait,
     workflow::suite::{self, check::time},
 };
 
@@ -128,7 +129,7 @@ pub fn halted(halt: &Halt) -> Answer {
         Halt::Cancelled => (
             3,
             "cancelled",
-            "Stopped. If an agent was at work, its edits are lost and its place counts as used.",
+            "Stopped. If an agent was still at work, its edits are lost and its place counts as used.",
         ),
         Halt::Provider(_) => (3, PROVIDER, "The provider does not go on for now."),
         Halt::Ended => (
@@ -154,7 +155,7 @@ pub fn halted(halt: &Halt) -> Answer {
         Halt::Lost => (
             3,
             PROVIDER,
-            "The last run of the agent ended because an answer of the provider did not arrive. That can be the connection, the provider or a slow model. Its place counts as used. bench resume goes on with the next one. If that stops right away as well, try again later.",
+            "An answer of the provider to the last run of the agent did not arrive. That can be the connection, the provider or a slow model. Its place counts as used, also if the agent was not done yet. bench resume goes on with the next one. If that stops right away as well, try again later.",
         ),
         Halt::Stuck(_) => (
             3,
@@ -329,9 +330,13 @@ pub fn event(event: &Event, now_ms: i64) -> String {
             "Waiting until other programs use less of the processors, for up to {} …",
             time(*seconds)
         ),
-        Event::Pause(until) => {
-            let seconds = ((until - now_ms).max(0) as u64).div_ceil(1000);
-            format!("The provider asks to wait {} …", time(seconds))
+        Event::Wait(wait) => {
+            let (Wait::Pause(until) | Wait::Bill(until)) = wait;
+            let most = time(((until - now_ms).max(0) as u64).div_ceil(1000));
+            match wait {
+                Wait::Pause(_) => format!("The provider asks to wait {most} …"),
+                Wait::Bill(_) => format!("The agent is done and its work counts. Waiting for the bill of its last model call, at most {most}. Ctrl+C skips this wait and stops the run …"),
+            }
         }
         Event::Paid => "A call was paid by something other than the subscription. Look at the billing page of the provider.".into(),
     }
@@ -407,10 +412,18 @@ mod tests {
             "Run 3 of 6, again after a limit of the provider …"
         );
         assert_eq!(
-            text(Event::Pause(61_001)),
+            text(Event::Wait(Wait::Pause(61_001))),
             "The provider asks to wait 61 s …"
         );
-        assert_eq!(text(Event::Pause(0)), "The provider asks to wait 0 s …");
+        assert_eq!(
+            text(Event::Wait(Wait::Pause(0))),
+            "The provider asks to wait 0 s …"
+        );
+        // The time of the agent has ended, and its bill is a different matter.
+        let bill = text(Event::Wait(Wait::Bill(61_001)));
+        for part in ["its work counts", "at most 61 s", "Ctrl+C skips this wait"] {
+            assert!(bill.contains(part), "{bill}");
+        }
         assert_eq!(
             text(Event::Room(Pool::Processes)),
             "Waiting for free processes …"

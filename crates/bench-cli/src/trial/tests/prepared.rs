@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use modernflowbench_core::suite::{
-    File, Request as Proposed,
+    CallOutcome, File, ProviderLimit, Request as Proposed,
     fixture::{Prepared, cargo_lock},
     prepared::Tool,
 };
@@ -599,11 +599,53 @@ fn a_provider_limit_permits_no_repeat_after_a_tool_changed() {
         }));
         let (mut runner, _ledger, broker, _) = signed_in(runner);
         let trial = next(&mut runner, &broker, |_| limited()).unwrap();
-        assert_eq!(trial.report().end, End::Interrupted);
-        assert_eq!(trial.provider().unwrap().provider_limit.is_none(), changed);
-        let detail = trial.report().detail.as_deref().unwrap();
-        assert_eq!(detail == format!("prepared tool changed: {CC}"), changed);
+        let (report, limit) = (trial.report(), trial.provider().unwrap().provider_limit);
+        let (expected, reason) = match changed {
+            true => (None, format!("prepared tool changed: {CC}")),
+            false => (
+                Some(ProviderLimit::Allowance),
+                "Subscription allowance used up.".into(),
+            ),
+        };
+        // Together, so that a failure names its reason.
+        let detail = report.detail.as_deref().unwrap();
+        assert!(
+            report.end == End::Interrupted && limit == expected && detail.starts_with(&reason),
+            "expected {expected:?} {reason:?}, got {limit:?} {report:?}"
+        );
     }
+}
+
+/// The work does not count any more, but the call is as open as before.
+#[test]
+fn a_changed_tool_does_not_hide_that_a_reply_was_lost() {
+    let (copy, request) = (Copy::new(&[CC]), fixture::subscription_request());
+    let tools = [(CC.into(), tool(CC.as_bytes()))].into();
+    let plan = lock_prepared(Fixture::load(), tools, vec![CC.into()], request);
+    let fake = Fake::new(|worker, _| {
+        worker.send("infer", &json!({"id":1,"input":"question"}));
+        worker.answer();
+        assert_eq!(worker.line(), None);
+    });
+    let host = Box::new(fake.clone());
+    let limits = quota(&plan);
+    let runner = create(host, &fake.dir(), &plan, WORKER, copy.tools(), limits).unwrap();
+    let (mut runner, _ledger, broker, _) = signed_in(runner);
+    let trial = next(&mut runner, &broker, |_| {
+        let stopped = |event: &String| event.starts_with("stop");
+        while !fake.0.events.lock().unwrap().iter().any(stopped) {
+            sleep(Duration::from_millis(2));
+        }
+        rewrite(&copy.file(CC), CC.as_bytes());
+        (Simulated::Lost { units: 1 }, String::new())
+    });
+    let trial = trial.unwrap();
+    let (report, calls) = (trial.report(), &trial.provider().unwrap().calls);
+    assert_eq!(report.end, End::Interrupted);
+    let detail = format!("prepared tool changed: {CC}");
+    assert_eq!(report.detail, Some(detail));
+    assert_eq!(calls[0].outcome, CallOutcome::Uncertain);
+    assert!(runner.lost_a_reply());
 }
 
 #[test]

@@ -390,7 +390,7 @@ fn a_peer_pause_before_launch_keeps_the_place_free() {
             &never(),
             |at| {
                 notices.push(at);
-                broker::tests::set_time(&broker, at);
+                broker::tests::set_time(&broker, pause_until(at));
             },
         )
         .unwrap();
@@ -889,6 +889,25 @@ fn subscription_turns_require_matching_approvals_and_time_for_cleanup() {
     assert!(fake.events().is_empty());
 }
 
+/// The provider asks another plan on the same account to wait until then.
+fn pause_of_another_plan(peer: &Broker, terms: Subscription, until: i64) -> Limit {
+    let mut other = terms;
+    other.plan = Id::of(b"other plan");
+    peer.approve_subscription(other, true, true, true).unwrap();
+    let lease = peer.reserve_subscription(other, Id::of(b"peer")).unwrap();
+    let request = Request {
+        scope: lease.scope(),
+        request: Id::of(b"pause"),
+        request_cap: 1,
+    };
+    let limit = Simulated::Refused(Declined::Rate {
+        retry_at_boot_ms: Some(until),
+    });
+    let limit = peer.infer(&lease, request, limit).unwrap_err();
+    peer.revoke(&lease).unwrap();
+    limit
+}
+
 #[test]
 fn a_peer_limit_between_calls_never_reaches_the_provider_again() {
     let plan = fixture::subscription_plan();
@@ -904,20 +923,9 @@ fn a_peer_limit_between_calls_never_reaches_the_provider_again() {
             if allowance {
                 peer.end_window(terms.route, Id::of(b"one"), None).unwrap();
             } else {
-                let mut other = terms;
-                other.plan = Id::of(b"other plan");
-                peer.approve_subscription(other, true, true, true).unwrap();
-                let lease = peer.reserve_subscription(other, Id::of(b"peer")).unwrap();
-                let request = Request {
-                    scope: lease.scope(),
-                    request: Id::of(b"pause"),
-                    request_cap: 1,
-                };
-                let limit = Simulated::Refused(Declined::Rate {
-                    retry_at_boot_ms: Some(boot_ms() + 1000 * (60 + other.timeout_seconds as i64)),
-                });
-                assert_eq!(peer.infer(&lease, request, limit), Err(Limit::RateLimit));
-                peer.revoke(&lease).unwrap();
+                let until = boot_ms() + 1000 * (60 + terms.timeout_seconds as i64);
+                let limit = pause_of_another_plan(&peer, terms, until);
+                assert_eq!(limit, Limit::RateLimit);
             }
         });
         let mut scripts = 0;
@@ -1001,7 +1009,7 @@ fn a_peer_pause_after_launch_waits_only_for_the_next_call() {
                 |at| {
                     waits.push(at);
                     sleep(Duration::from_millis(2));
-                    broker::tests::set_time(&broker, at);
+                    broker::tests::set_time(&broker, pause_until(at));
                 },
             )
             .unwrap();
@@ -1123,7 +1131,7 @@ fn a_full_journal_stops_before_the_next_send() {
             principal(),
             &mut |_: &str| script.take().unwrap(),
             &never(),
-            |at| broker::tests::set_time(&broker, at),
+            |at| broker::tests::set_time(&broker, pause_until(at)),
         )
         .unwrap();
     assert_eq!(done.report().end, End::Interrupted);
@@ -1188,7 +1196,7 @@ fn a_single_call_can_survive_an_unsent_race_and_three_refusals() {
             |at| {
                 waits += 1;
                 sleep(Duration::from_millis(5));
-                broker::tests::set_time(&broker, at)
+                broker::tests::set_time(&broker, pause_until(at))
             },
         )
         .unwrap();

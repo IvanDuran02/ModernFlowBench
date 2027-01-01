@@ -44,10 +44,6 @@ impl Provider for Script {
     }
 }
 
-fn broke(retry_at_boot_ms: Option<i64>) -> Outcome {
-    Outcome::Broken { retry_at_boot_ms }
-}
-
 /// Each of its requests is different and has to get its own reply.
 fn curious(times: u64) -> Fake {
     Fake::new(move |worker, _| {
@@ -161,7 +157,8 @@ fn a_provider_can_say_when_to_ask_again() {
         reply(1)
     });
     let mut notices = Vec::new();
-    let notice = |until| {
+    let notice = |wait| {
+        let until = pause_until(wait);
         // Nobody else uses this account window before.
         let peer = broker.reserve_subscription(terms, Id::of(b"peer"));
         assert_eq!(peer.err(), Some(Limit::Throttled(until)));

@@ -21,6 +21,7 @@ use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
     os::unix::fs::PermissionsExt,
+    rc::Rc,
     sync::Arc,
 };
 
@@ -101,6 +102,10 @@ struct Model {
     unsent: Vec<usize>,
     /// At this call the model is still at work when the time runs out.
     slow: Option<usize>,
+    /// Nothing comes back before the agent is done, and only the bill is
+    /// missing.
+    after: bool,
+    told: Rc<Cell<bool>>,
     /// After this many calls the connection sends nothing more.
     stuck: Option<usize>,
     calls: usize,
@@ -117,6 +122,10 @@ struct Model {
 
 impl broker::Provider for Model {
     fn send(&mut self, input: &str, call: &Call<'_>) -> Outcome {
+        while self.after && !self.told.take() {
+            assert!(call.left().is_some(), "nobody listened to the agent");
+            sleep(Duration::from_millis(5));
+        }
         if self.breaks.contains(&(self.calls + 1)) {
             self.calls += 1;
             return Outcome::Broken {
@@ -223,6 +232,8 @@ impl Visit {
                 breaks: vec![],
                 unsent: vec![],
                 slow: None,
+                after: false,
+                told: Rc::default(),
                 stuck: None,
                 calls: 0,
                 connected: 0,
@@ -262,7 +273,8 @@ impl Visit {
             Event::Room(pool) => format!("{pool:?}"),
             Event::Repeats => "repeats".into(),
             Event::Crowded(seconds) => format!("crowded {seconds}"),
-            Event::Pause(_) => "pause".into(),
+            Event::Wait(Wait::Pause(_)) => "pause".into(),
+            Event::Wait(Wait::Bill(_)) => "bill".into(),
             Event::Paid => "paid".into(),
         };
         self.log.iter().map(line).collect()
@@ -454,6 +466,7 @@ impl Bench {
             stall,
         } = visit;
         let person = answer.is_some();
+        let told = model.told.clone();
         // Looks before the command or before the last yes.
         let looks = Cell::new(self.looks.get());
         let mut ask = |screen: &str| {
@@ -467,8 +480,10 @@ impl Bench {
             if matches!(event, Event::Key) {
                 assert_eq!(self.looks.get(), looks.get());
             }
-            if matches!(event, Event::Pause(_)) {
-                sleep(*stall);
+            match event {
+                Event::Wait(Wait::Pause(_)) => sleep(*stall),
+                Event::Wait(Wait::Bill(_)) => told.set(true),
+                _ => (),
             }
             log.push(event);
         };

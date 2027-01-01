@@ -1,6 +1,8 @@
 //! Both journals know a request before a provider gets it. A provider gets it
 //! once, whatever happens then.
 mod broken;
+mod early;
+mod lines;
 use super::*;
 use broker::{Call, Outcome};
 use tests::installed::{pinned_for, start as start_installed};
@@ -27,6 +29,10 @@ fn unclear() -> Outcome {
     Outcome::Uncertain {
         retry_at_boot_ms: None,
     }
+}
+
+fn broke(retry_at_boot_ms: Option<i64>) -> Outcome {
+    Outcome::Broken { retry_at_boot_ms }
 }
 
 fn try_next(

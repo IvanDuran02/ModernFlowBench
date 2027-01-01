@@ -24,7 +24,7 @@ use crate::{
     stages,
     supervisor::{Error as Short, Limits, Pool},
     trial::{
-        self, Receipt, Runner, Visible,
+        self, Receipt, Runner, Visible, Wait,
         grading::{Barred, Grades, Progress},
         harness::Installed,
     },
@@ -185,8 +185,8 @@ pub enum Event {
     /// Other programs keep the processors busy. The wait ends after this many
     /// seconds at the latest.
     Crowded(u64),
-    /// The provider asks to wait until this time of the boot clock.
-    Pause(i64),
+    /// A model call has to wait, or only its bill is missing.
+    Wait(Wait),
     /// A call was paid by something other than the subscription.
     Paid,
 }
@@ -1086,7 +1086,7 @@ impl<'a> Course<'a> {
             principal(),
             provider,
             self.cancel,
-            |until| tell(Event::Pause(until)),
+            |wait| tell(Event::Wait(wait)),
         );
         self.note(place)?;
         let trial = match trial {
@@ -1098,7 +1098,7 @@ impl<'a> Course<'a> {
             trial => trial?,
         };
         self.barred.add(&trial, &self.job.plan);
-        self.lost = trial.cut_off();
+        self.lost = trial.cut_off() || runner.lost_a_reply();
         if trial.paid_outside() {
             // The last place says it nowhere else.
             (self.tell)(Event::Paid);

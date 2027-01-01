@@ -27,7 +27,7 @@ use modernflowbench_core::suite::{
 use serde_json::{Value, json};
 use std::{
     os::unix::fs::PermissionsExt,
-    sync::{Arc, Mutex, atomic::AtomicU64, mpsc},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicU64, mpsc},
     thread::{JoinHandle, sleep, spawn},
     time::{Duration, Instant},
 };
@@ -49,9 +49,18 @@ thread_local! {
     static LINGERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static ON_LINGER: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static LAUNCHED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// Runs once, when the coordinator waits for the provider or for the rest of
+    /// a line.
+    static ON_PAUSE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     /// Runs whenever the journal of the run has a request that the broker does
     /// not know yet.
     pub(super) static RECORDED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn waiting() {
+    if let Some(action) = ON_PAUSE.take() {
+        action();
+    }
 }
 
 pub(super) fn recorded() {
@@ -203,7 +212,23 @@ struct FakeRoom {
     fake: Fake,
     stream: UnixStream,
     project: PathBuf,
-    worker: Option<JoinHandle<()>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    halted: OnceLock<i64>,
+}
+
+impl FakeRoom {
+    fn end(&self, watch: Option<&Watch>) -> i64 {
+        *self.halted.get_or_init(|| {
+            self.fake.0.note("stop");
+            self.stream.shutdown(std::net::Shutdown::Both).unwrap();
+            if let Some(check) = &*self.fake.0.stopping.lock().unwrap() {
+                check();
+            }
+            let worker = self.worker.lock().unwrap().take();
+            worker.unwrap().join().expect("worker");
+            watch.map_or_else(boot_ms, Watch::look)
+        })
+    }
 }
 
 impl Host for Fake {
@@ -276,7 +301,8 @@ impl Host for Fake {
             fake: self.clone(),
             stream,
             project,
-            worker: Some(worker),
+            worker: Mutex::new(Some(worker)),
+            halted: OnceLock::new(),
         }))
     }
     fn clear(&self, _: &str) -> Result<Proof> {
@@ -287,6 +313,10 @@ impl Host for Fake {
 
 impl Room for FakeRoom {
     fn sample_root(&self) -> Option<File> {
+        if self.halted.get().is_some() {
+            // A copy after the answer takes time, which is not the worker's.
+            sleep(Duration::from_millis(20));
+        }
         File::open(&self.project).ok()
     }
     fn stream(&self) -> &UnixStream {
@@ -299,14 +329,11 @@ impl Room for FakeRoom {
         }
         !self.fake.0.lasting.load(Ordering::Relaxed)
     }
-    fn stop(mut self: Box<Self>, watch: Option<&Watch>) -> Result<Stopped> {
-        self.fake.0.note("stop");
-        self.stream.shutdown(std::net::Shutdown::Both)?;
-        if let Some(check) = &*self.fake.0.stopping.lock().unwrap() {
-            check();
-        }
-        self.worker.take().unwrap().join().expect("worker");
-        let at = watch.map_or_else(boot_ms, Watch::look);
+    fn halt(&self, watch: &Watch) -> Option<i64> {
+        Some(self.end(Some(watch)))
+    }
+    fn stop(self: Box<Self>, watch: Option<&Watch>) -> Result<Stopped> {
+        let at = self.end(watch);
         let (exit_code, oom_kills) = *self.fake.0.exit.lock().unwrap();
         let (unread, more) = sandbox::unread(&self.stream);
         let mut stopped = Stopped {
@@ -326,6 +353,14 @@ impl Room for FakeRoom {
     }
 }
 
+/// Until when the provider asks to wait. No test that uses this has a worker
+/// that is done early.
+pub(super) fn pause_until(wait: Wait) -> i64 {
+    let Wait::Pause(until) = wait else {
+        panic!("only the bill is missing")
+    };
+    until
+}
 pub(super) fn never() -> AtomicBool {
     AtomicBool::new(false)
 }
@@ -1328,6 +1363,52 @@ fn cancellation_counts_until_the_worker_has_stopped() {
     }
 }
 
+/// The record of an older plan has no place for the outcome of a single call, so
+/// an answer next to an open one cannot count there. What a settled reply says
+/// does not matter, because the worker never got it.
+#[test]
+fn an_older_plan_counts_an_early_answer_only_if_its_call_is_settled() {
+    let plan = locked();
+    for (settled, text) in [
+        (true, "text".into()),
+        (true, subscriptions::canary()),
+        (false, "text".into()),
+    ] {
+        let fake = Fake::new(|inside, _| {
+            inside.send("infer", &json!({"id":1,"input":"question"}));
+            inside.answer();
+            assert_eq!(inside.line(), None);
+        });
+        let account = Account::new(1, 1);
+        let mut runner = fake.create_for(&plan, &account).unwrap();
+        let shared = fake.clone();
+        broker::tests::concurrent::before_reply(&account.broker, move || {
+            let stopped = |event: &String| event.starts_with("stop");
+            let start = Instant::now();
+            while !shared.0.events.lock().unwrap().iter().any(stopped) {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                sleep(Duration::from_millis(5));
+            }
+        });
+        let turn = runner.turn().unwrap().unwrap();
+        let mut script = |_: &str| match settled {
+            true => (demand(), text.clone()),
+            false => (Simulated::Lost { units: 1 }, text.clone()),
+        };
+        let inference = account.inference(&turn, &mut script).unwrap();
+        let trial = runner.run(turn, Some(inference), &never()).unwrap();
+        let end = if settled {
+            End::Collected
+        } else {
+            End::Unsettled
+        };
+        assert_eq!(trial.report().end, end);
+        assert_eq!(trial.report().answer.is_some(), settled);
+        assert_eq!(account.broker.calls(), Ok(1));
+        assert!(!runner.lost_a_reply());
+    }
+}
+
 /// Somebody else can use a journal for longer than a trial may take. The worker
 /// cannot do anything about that.
 #[test]
@@ -1411,6 +1492,7 @@ fn a_pause_during_the_final_read_is_seen() {
         worker.read_exact(&mut start).unwrap();
         sleep(Duration::from_millis(ABSENT_MS as u64 + 200));
     });
+    let mut quiet = |_| {};
     let mut talk = Talk {
         program: None,
         pool: None,
@@ -1418,14 +1500,15 @@ fn a_pause_during_the_final_read_is_seen() {
         plan: &plan,
         stream: &stream,
         session: "session",
-        received: Vec::new(),
+        heard: Default::default(),
+        halt: &|_| true,
         deadline: boot_ms() + 10_000,
         last_reply: i64::MAX,
         offline: None,
         breaks: Default::default(),
         cancel: &never(),
         timing: Default::default(),
-        on_wait: &mut |_| {},
+        on_wait: RefCell::new(&mut quiet),
         remaining: 0,
         pending: None,
         summary: None,
@@ -2033,8 +2116,8 @@ fn no_grader_marker_reaches_a_worker() {
     }
 
     // The worker writes a marker only after the coordinator has started
-    // the callback. It closes its socket before the reply, or the reply is
-    // too late and only a look after the stop can find the marker.
+    // the callback. It closes its socket before the reply, or the marker comes
+    // after the deadline and only a look after the stop can find it.
     for closes in [true, false] {
         let (start, ready) = mpsc::channel();
         let ready = Mutex::new(ready);
@@ -2059,11 +2142,11 @@ fn no_grader_marker_reaches_a_worker() {
         let mut runner = fake.create_for(&plan, &account).unwrap();
         let turn = runner.turn().unwrap().unwrap();
         let mut script = |_: &str| {
-            start.send(()).unwrap();
-            wrote.recv_timeout(Duration::from_secs(5)).unwrap();
             if !closes {
                 sleep(Duration::from_millis(1_100));
             }
+            start.send(()).unwrap();
+            wrote.recv_timeout(Duration::from_secs(5)).unwrap();
             (demand(), "reply".into())
         };
         let inference = account.inference(&turn, &mut script).unwrap();
@@ -2503,6 +2586,32 @@ fn a_refused_or_unsettled_request_ends_the_trial() {
             assert_eq!(next, left, "{n}");
         }
     }
+}
+
+/// The same worker must not pass by chance, because its answer was already here
+/// when somebody looked.
+#[test]
+fn a_request_beyond_the_approved_units_comes_before_an_answer() {
+    let plan = locked();
+    let fake = Fake::new(|inside, _| {
+        assert!(inside.ask(1).is_some());
+        let line = |name: &str, value: Value| {
+            let line = json!({"version":2,"session":inside.session,name:value});
+            line.to_string() + "\n"
+        };
+        let ask = line("infer", json!({"id":2,"input":"question"}));
+        let both = ask + &line("answer", json!("done"));
+        inside.write(both.as_bytes());
+        assert_eq!(inside.line(), None);
+    });
+    let account = Account::new(1, 1);
+    let mut runner = fake.create_for(&plan, &account).unwrap();
+    let trial = run_asking(&mut runner, &account).unwrap();
+    let report = trial.report();
+    let ended = (report.end, report.detail.as_deref());
+    assert_eq!(ended, (End::Refused, Some("Exhausted")));
+    assert_eq!(report.operations.len(), 2);
+    assert_eq!(account.broker.calls(), Ok(1));
 }
 
 /// A request that nobody could write down is not sent.

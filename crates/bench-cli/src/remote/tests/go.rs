@@ -3,7 +3,7 @@ use super::{HOUR, planted, script, unknown};
 use crate::{
     broker::{Call, Id, Outcome, Provider, Refusal, tests::Scratch},
     remote::{
-        Case, End, Key, MAX_BODY, OpenCodeGo, Reason, Sender, Sent, Window,
+        Case, End, Key, MAX_BODY, OpenCodeGo, Reason, Sender, Sent, Used, Window,
         go::{judge, streamed, window},
     },
     trial::MAX_REQUEST,
@@ -25,6 +25,7 @@ fn brief(outcome: &Outcome) -> String {
         }
         Outcome::Refused(refusal) => format!("{refusal:?}"),
         Outcome::Unsent => "unsent".into(),
+        Outcome::NoTime => "no time".into(),
         Outcome::Late => "late".into(),
         Outcome::Broken { retry_at_boot_ms } => format!("broken {retry_at_boot_ms:?}"),
         Outcome::Uncertain { retry_at_boot_ms } => format!("uncertain {retry_at_boot_ms:?}"),
@@ -175,6 +176,7 @@ fn remote_answer_counts_only_with_proof() {
             "unsent",
         ),
         (Sent::Unsent(Reason::Stopped), Case::TooLate, "unsent"),
+        (Sent::Unsent(Reason::NoTime), Case::TooLate, "no time"),
         (Sent::Unsent(Reason::Tool), Case::Program, "unsent"),
         (Sent::Unsent(Reason::Request), Case::BadRequest, "unsent"),
         (unknown(Reason::Stopped), Case::Slow, nothing),
@@ -461,20 +463,36 @@ fn remote_window_is_open_only_if_the_page_says_so() {
         )
     };
     let limit = |status: &str, at: &str| json!({"status":status,"percent":30,"resetsAt":at});
+    let bare = |percent: Value| json!({"status":"ok","percent":percent});
     let [one, two] = ["2026-11-21T15:07:00.000Z", "2026-11-23T00:00:00Z"];
     let ok = || limit("ok", one);
-    let used = |at| limit("rate-limited", at);
-    let until = |at: &str| Ok(Window::UsedUp(at.into()));
+    let over = |at| limit("rate-limited", at);
+    let known = Used([Some(30); 3]);
+    let until = |at: &str| Ok((Window::UsedUp(at.into()), known));
+    let open = |used| Ok((Window::Open, Used(used)));
     let stop = |case, detail: &str| {
         let detail = detail.into();
         Err(End { case, detail })
     };
     let unreadable = |field| stop(Case::Unreadable, field);
     for (sent, expected) in [
-        (page([ok(), ok(), ok()]), Ok(Window::Open)),
-        (page([used(one), ok(), ok()]), until("2026-11-21 15:07")),
+        (page([ok(), ok(), ok()]), open([Some(30); 3])),
+        // A strange number of percent stops nothing.
         (
-            page([used(two), ok(), used(one)]),
+            page([bare(json!(0)), bare(json!(100)), json!({"status":"ok"})]),
+            open([Some(0), Some(100), None]),
+        ),
+        (
+            page([bare(json!(101)), bare(json!("30")), bare(json!(-1))]),
+            open([None; 3]),
+        ),
+        (
+            page([bare(json!(0.5)), bare(Value::Null), bare(json!(7))]),
+            open([None, None, Some(7)]),
+        ),
+        (page([over(one), ok(), ok()]), until("2026-11-21 15:07")),
+        (
+            page([over(two), ok(), over(one)]),
             until("2026-11-23 00:00"),
         ),
         (
@@ -486,19 +504,19 @@ fn remote_window_is_open_only_if_the_page_says_so() {
             unreadable("usage.weekly.status"),
         ),
         (
-            page([used("soon"), ok(), ok()]),
+            page([over("soon"), ok(), ok()]),
             unreadable("usage.rolling.resetsAt"),
         ),
         (
-            page([used("2026-11-21T15:07:00+01:00"), ok(), ok()]),
+            page([over("2026-11-21T15:07:00+01:00"), ok(), ok()]),
             unreadable("usage.rolling.resetsAt"),
         ),
         (
-            page([used("2026-11-21 15:07:00.000Z"), ok(), ok()]),
+            page([over("2026-11-21 15:07:00.000Z"), ok(), ok()]),
             unreadable("usage.rolling.resetsAt"),
         ),
         (
-            page([used("Z"), ok(), ok()]),
+            page([over("Z"), ok(), ok()]),
             unreadable("usage.rolling.resetsAt"),
         ),
         (answer(200, None, "<html>"), unreadable("JSON")),

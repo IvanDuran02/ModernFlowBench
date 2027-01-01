@@ -6,7 +6,7 @@ use crate::workflow::{
     prepare::shown,
     suite::check::{LISTED, exact, time},
 };
-use modernflowbench_core::suite::{Draft, MAX_BROKEN_REPLIES, Profile};
+use modernflowbench_core::suite::{Draft, MAX_BROKEN_REPLIES, PROVIDER_WAIT_SECONDS, Profile};
 use serde_json::Value;
 
 const INDENT: &str = "           ";
@@ -184,6 +184,12 @@ pub(super) fn screen(selection: &Selection, inputs: &Inputs, draft: &Draft) -> S
         limits.processes,
         limits.cpu_percent
     ));
+    let longest = selection.timeout_seconds + PROVIDER_WAIT_SECONDS;
+    lines.push(format!(
+        "{INDENT}plus up to {} if it waits for the provider, so {} at most",
+        exact(PROVIDER_WAIT_SECONDS),
+        exact(longest)
+    ));
     lines.push(format!(
         "{INDENT}{} MiB new files in the project, {} at home, {} in each temporary folder",
         limits.project_mib, limits.home_mib, limits.scratch_mib
@@ -193,7 +199,7 @@ pub(super) fn screen(selection: &Selection, inputs: &Inputs, draft: &Draft) -> S
     list(&mut lines, "Packages", &packages);
     lines.push(format!(
         "At most    {calls} calls to the model in {}, plus the checks of each result",
-        time(attempts * selection.timeout_seconds)
+        time(attempts * longest)
     ));
     lines.push(format!(
         "{INDENT}and up to {} more if replies break off",

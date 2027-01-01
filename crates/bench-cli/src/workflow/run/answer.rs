@@ -89,7 +89,7 @@ pub fn refused(stop: &Stop) -> Answer {
             MISSING,
             "A tool of the project is missing or no longer the one that bench prepare used. Restore it, or start again with bench prepare. Nothing was sent.",
         ),
-        Stop::Suite(suite::Stop::Room) | Stop::Early(Halt::Room(_) | Halt::Space(_)) => (
+        Stop::Suite(suite::Stop::Room(_)) | Stop::Early(Halt::Room(_) | Halt::Space(_)) => (
             3,
             INCOMPLETE,
             "Not enough free memory, processes or disk space for a run right now. Nothing was started. Close something or try again later.",
@@ -165,7 +165,7 @@ pub fn halted(halt: &Halt) -> Answer {
         Halt::Lost => (
             3,
             PROVIDER,
-            "An answer of the provider to the last run of the agent did not arrive. That can be the connection, the provider or a slow model. Its place counts as used, also if the agent was not done yet. bench resume goes on with the next one. If that stops right away as well, try again later.",
+            "Two agents in a row did not get their last answer from the provider. That can be the connection, the provider or a slow model. Both places count as used, also if an agent was not done yet. bench resume goes on with the next one and counts from the start. If that stops soon as well, try again later.",
         ),
         Halt::Stuck(_) => (
             3,
@@ -287,7 +287,7 @@ pub fn detail(halt: &Halt) -> Option<String> {
         Halt::Tool(Some(name)) => format!("Changed tool: {name}"),
         Halt::Sandbox(needs) => format!("The sandbox {needs}."),
         Halt::NotStarted(Some(text)) => format!("The last reason: {text}"),
-        Halt::Room(Some(pool)) => format!("Too little {} is free.", named(*pool)),
+        Halt::Room(Some(lack)) => lack.to_string(),
         Halt::Space(Some(0)) => "The disk with /var/tmp is full, or a quota is used up.".into(),
         Halt::Space(Some(bytes)) => format!(
             "At least {} MiB more have to be free on the disk with /var/tmp.",
@@ -304,6 +304,7 @@ pub fn detail(halt: &Halt) -> Option<String> {
 pub fn reason(stop: &Stop) -> Option<String> {
     match stop {
         Stop::Suite(suite::Stop::Tool(name)) => detail(&Halt::Tool(name.clone())),
+        Stop::Suite(suite::Stop::Room(lack)) => detail(&Halt::Room(*lack)),
         Stop::Program(needs) => Some(format!("The agent {needs}.")),
         Stop::Early(halt) => detail(halt),
         _ => None,
@@ -349,6 +350,11 @@ pub fn event(event: &Event, now_ms: i64) -> String {
             }
         }
         Event::Paid => "A call was paid by something other than the subscription. Look at the billing page of the provider.".into(),
+        Event::Lost => "The last answer of the provider to this agent did not arrive. If the next agent does not get its last one either, the command stops.".into(),
+        Event::Used(lines) => {
+            let lines: Vec<_> = lines.iter().map(|text| permission::line(text, 200)).collect();
+            lines.join("\n")
+        }
     }
 }
 
@@ -393,7 +399,7 @@ mod tests {
         }
         assert_eq!([0, 1, 3].map(|code| closed(code).0), [0, 1, 3]);
         assert_eq!(refused(&Stop::Ledger).0, 4);
-        assert_eq!(refused(&Stop::Suite(suite::Stop::Room)).0, 3);
+        assert_eq!(refused(&Stop::Suite(suite::Stop::Room(None))).0, 3);
         for stop in [
             Stop::Unattended,
             Stop::Declined,

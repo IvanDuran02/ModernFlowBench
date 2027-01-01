@@ -142,7 +142,9 @@ fn check(case: &Case<'_>) {
     };
     assert_eq!(evidence.calls[0].outcome, call, "{name}");
     assert_eq!(evidence.provider_limit, None, "{name}");
-    assert!(!runner.lost_a_reply(), "{name}");
+    // With its own answer an agent leaves the same record after a lost reply.
+    let open = call == CallOutcome::Uncertain && case.end != End::Timeout;
+    assert_eq!(trial.cut_off(), Some(open), "{name}");
     let next = runner.turn().unwrap().unwrap();
     assert_eq!((next.cell, next.retry_of.is_some()), (1, false), "{name}");
     let gone = Systemd.clear(&service(&report.attempt));

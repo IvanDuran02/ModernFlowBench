@@ -44,6 +44,8 @@ thread_local! {
     /// Replies that broke off before the first request.
     pub(super) static BROKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(crate) static OPENING_MS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// The attempt began this much earlier, and it only waited so far.
+    pub(super) static WAITED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     static ON_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static STOPPED: std::cell::Cell<Option<OnStop>> = const { std::cell::Cell::new(None) };
     /// How often the runner waited for a sandbox to end on its own.
@@ -53,6 +55,16 @@ thread_local! {
     /// Runs once, when the coordinator waits for the provider or for the rest of
     /// a line.
     static ON_PAUSE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// Runs once, after the next look at what the worker has sent.
+    static ON_LOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// Runs once, when the provider has returned and nothing is written down.
+    pub(super) static RETURNED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// Runs once, when a reply is sent and the worker may already have read it.
+    static SENT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// The pauses before a request is sent again. Tests don't wait as long.
+    pub(crate) static RESEND_MS: std::cell::Cell<[i64; 2]> = const { std::cell::Cell::new([1_000, 2_000]) };
+    /// The next call finds nobody who can listen meanwhile.
+    static UNHEARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Runs whenever the journal of the run has a request that the broker does
     /// not know yet.
     pub(super) static RECORDED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
@@ -61,6 +73,31 @@ thread_local! {
 pub(super) fn waiting() {
     if let Some(action) = ON_PAUSE.take() {
         action();
+    }
+}
+
+pub(super) fn looked() {
+    if let Some(action) = ON_LOOK.take() {
+        action();
+    }
+}
+
+pub(super) fn returned() {
+    if let Some(action) = RETURNED.take() {
+        action();
+    }
+}
+
+pub(super) fn sent() {
+    if let Some(action) = SENT.take() {
+        action();
+    }
+}
+
+pub(super) fn listening() -> std::io::Result<()> {
+    match UNHEARD.take() {
+        true => Err(std::io::ErrorKind::WouldBlock.into()),
+        false => Ok(()),
     }
 }
 
@@ -133,6 +170,8 @@ struct Shared {
     lasting: AtomicBool,
     /// What each worker got.
     memory: Mutex<Vec<u64>>,
+    /// How long the last sandbox may live.
+    seconds: AtomicU64,
     supplied: Mutex<Vec<[Vec<String>; 2]>>,
     computer: Mutex<Computer>,
     /// Bytes that have to stay free next to copies of tools.
@@ -175,6 +214,7 @@ impl Fake {
             exit: Mutex::new((Some(0), Some(0))),
             lasting: AtomicBool::new(false),
             memory: Mutex::default(),
+            seconds: AtomicU64::new(0),
             supplied: Mutex::default(),
             computer: Mutex::new(computer("one", 1, 1)),
             reserve: AtomicU64::new(0),
@@ -263,6 +303,7 @@ impl Host for Fake {
             assert_eq!(spec.worker, WORKER);
         }
         self.0.memory.lock().unwrap().push(spec.memory);
+        self.0.seconds.store(spec.seconds, Ordering::Relaxed);
         let supplied = spec.extra.arguments();
         self.0.supplied.lock().unwrap().push(supplied);
         if self.0.broken.swap(false, Ordering::Relaxed) {
@@ -1421,7 +1462,7 @@ fn an_older_plan_counts_an_early_answer_only_if_its_call_is_settled() {
         assert_eq!(trial.report().end, end);
         assert_eq!(trial.report().answer.is_some(), settled);
         assert_eq!(account.broker.calls(), Ok(1));
-        assert!(!runner.lost_a_reply());
+        assert_eq!(trial.cut_off(), None);
     }
 }
 
@@ -1518,9 +1559,8 @@ fn a_pause_during_the_final_read_is_seen() {
         session: "session",
         heard: Default::default(),
         halt: &|_| true,
-        deadline: boot_ms() + 10_000,
-        last_reply: i64::MAX,
-        offline: None,
+        after: 60_000,
+        offline: Default::default(),
         breaks: Default::default(),
         cancel: &never(),
         timing: Default::default(),
@@ -1530,7 +1570,7 @@ fn a_pause_during_the_final_read_is_seen() {
         summary: None,
         operations: 0,
         recorder: None,
-        watch: Watch::new(Reading::now()),
+        watch: Watch::new(Reading::now(), TimeLimit::at(boot_ms() + 10_000)),
     };
     assert_eq!(talk.run(b"x", None).unwrap_err().0, End::Exited);
     child.join().unwrap();
@@ -3076,6 +3116,8 @@ mod activity {
             inside.answer();
         });
         let mut runner = fake.create_for(&plan, &account).unwrap();
+        // The check starts before the coordinator does anything else.
+        SENT.set(Some(Box::new(|| sleep(Duration::from_millis(15)))));
         let trial = run_asking(&mut runner, &account).unwrap();
         assert_eq!(trial.report().end, End::Collected);
         let activity = first(&runner);

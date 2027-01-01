@@ -489,15 +489,14 @@ fn observe(
             disturbed = disturbed.take().or(control.outside.map(|_| control));
         }
         if seen.what == Observation::Broken {
-            healthy &= session
-                .calls
-                .last()
-                .is_some_and(|call| call.seen_digest == entry.noop);
+            // The control was the last call. Its stored document can have a
+            // reason, and that never decides.
+            healthy &= session.last == entry.noop;
         }
         Ok(seen)
     };
     let (first, second) = (run()?, run()?);
-    let (calls, explained) = (session.calls, session.explained);
+    let (calls, explained, short) = (session.calls, session.explained, session.short);
     // A repeated answer can still contradict the same request during
     // calibration. This includes an edit that changed nothing.
     let changed = entry
@@ -520,12 +519,22 @@ fn observe(
     } else {
         score(case, &first.what)?
     };
+    // A refusal counts like any other missing answer, but the grade never
+    // hides it, whatever became of the call.
+    let refused = |edit| {
+        let mut short = short.iter();
+        short.find(|one| (one.tree == tree.digest()) == edit)
+    };
+    let used_up = refused(true).and_then(|one| one.reason.clone());
     // A missing package cannot explain why a control failed.
     decision.explanation = match decision.reason {
         _ if !pinned => None,
-        "build_break" => both.iter().find_map(|seen| seen.reason.clone()),
-        "grader" => lost.and_then(|seen| seen.reason.clone()),
-        _ => None,
+        "build_break" => used_up.or_else(|| both.iter().find_map(|seen| seen.reason.clone())),
+        "grader" => lost
+            .and_then(|seen| seen.reason.clone())
+            .or_else(|| refused(false).map(|one| format!("The control, a project without this edit, used up all {} processes and threads that the verifier allows. This says nothing about the edit.", one.processes)))
+            .or(used_up),
+        _ => used_up,
     };
     decision.outside = lost.and_then(|seen| seen.outside).filter(|_| pinned);
     Ok((decision, calls, session.objects, explained))
@@ -586,7 +595,11 @@ fn derive(
         End::Interrupted if trial.provider().is_some_and(|p| p.provider_limit.is_some()) => {
             Decision::adjudicate("infra")
         }
-        End::Timeout if trial.provider().is_some_and(|p| p.waited()) => {
+        End::Timeout
+            if trial
+                .provider()
+                .is_some_and(|p| plan.excuses(p.waited_ms())) =>
+        {
             Decision::adjudicate("infra")
         }
         End::Timeout => Decision::adjudicate("task_timeout"),

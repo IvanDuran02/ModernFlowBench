@@ -104,6 +104,8 @@ struct Model {
     unsent: Vec<usize>,
     /// At this call the model is still at work when the time runs out.
     slow: Option<usize>,
+    /// At these calls there is still no connection when the time runs out.
+    unconnected: Vec<usize>,
     /// Nothing comes back before the agent is done, and only the bill is
     /// missing.
     after: bool,
@@ -138,12 +140,16 @@ impl broker::Provider for Model {
             self.calls += 1;
             return Outcome::Unsent;
         }
-        if self.slow == Some(self.calls + 1) {
+        let slow = self.slow == Some(self.calls + 1);
+        if slow || self.unconnected.contains(&(self.calls + 1)) {
             self.calls += 1;
             while call.left().is_some_and(|left| !left.send.is_zero()) {
                 sleep(Duration::from_millis(10));
             }
-            return Outcome::Late;
+            return match slow {
+                true => Outcome::Late,
+                false => Outcome::NoTime,
+            };
         }
         broker::Provider::send(&mut |input: &str| self.reply(input), input, call)
     }
@@ -199,6 +205,10 @@ impl Provider for Model {
         self.ready = left.ok_or("The weekly limit is used up.")?;
         Ok(())
     }
+    /// Most tests are about something else.
+    fn used(&mut self, _: bool) -> Vec<String> {
+        vec![]
+    }
     fn seen(&mut self) -> Vec<String> {
         std::mem::take(&mut self.seen)
     }
@@ -234,6 +244,7 @@ impl Visit {
                 breaks: vec![],
                 unsent: vec![],
                 slow: None,
+                unconnected: vec![],
                 after: false,
                 told: Rc::default(),
                 stuck: None,
@@ -278,6 +289,8 @@ impl Visit {
             Event::Wait(Wait::Pause(_)) => "pause".into(),
             Event::Wait(Wait::Bill(_)) => "bill".into(),
             Event::Paid => "paid".into(),
+            Event::Lost => "lost".into(),
+            Event::Used(lines) => lines.join("\n"),
         };
         self.log.iter().map(line).collect()
     }
@@ -585,7 +598,10 @@ fn nothing_starts_without_a_yes_to_this_screen() {
     // Little memory now would only make the person wait after the yes.
     bench.room(&[LITTLE]);
     let room = refused(Visit::saying(true));
-    assert!(matches!(room, Stop::Suite(suite::Stop::Room)), "{room:?}");
+    assert!(
+        matches!(room, Stop::Suite(suite::Stop::Room(Some(_)))),
+        "{room:?}"
+    );
 }
 
 #[test]
@@ -894,13 +910,15 @@ fn a_frozen_account_is_no_question_of_the_sign_in() {
         )
     });
     let shown = bench.go(How::First, &mut visit).unwrap();
-    assert_eq!((shown.halt, visit.model.calls), (Some(Halt::Lost), 2));
+    let text = text(&shown);
+    assert!(text.contains("contradict the approval"), "{text}");
+    assert_eq!((places(shown.progress), visit.model.calls), ((2, 2), 2));
 
     // Not even a new window helps.
     let mut visit = Visit::alone();
     visit.model.window = 2;
     let shown = bench.go(How::Again, &mut visit).unwrap();
-    let text = text(&shown);
+    let text = self::text(&shown);
     assert!(text.contains("contradict the approval"), "{text}");
     assert!(text.contains("Nothing more is sent on this account."));
     assert_eq!((places(shown.progress), visit.model.calls), ((2, 2), 0));
@@ -1244,18 +1262,23 @@ Also seen  Names of this computer. An agent can read and send them:
            but they identify this computer across runs.
 Runs       6, each for up to 15 min and 40 calls to the model
            and up to 6 more if a limit of the provider ends one
+           Each can take 10 min more if it waits for the provider, so 25 min
 Repeats    If a reply breaks off, the same request is sent again, at most twice in
            a row and 9 times in each run. Both the broken call and the new one can
            use up allowance or cost extra.
+Lost       If the last answer of the provider to an agent never arrives, its place gets
+           no other try and the next agent starts, but two in a row stop the command.
 Grades     If other programs on this computer get in the way, a result is graded again
            after the last run. No result is graded more than 3 times, for any arm.
-At most    600 calls in 3 h, plus the checks
+At most    600 calls in 5 h, plus the checks
 Costs      You declare this as a subscription. It can still cost extra, for example
            when the included usage is used up. This program cannot prevent that.
 Connection A stand-in that costs nothing.
 Sandbox    The agent has no network of its own and no access to your home folder.
            Its edits are built and tested without network as well.
 Meanwhile  Do not update the system or its tools before the run is closed.
+           Keep this computer awake, for example with systemd-inhibit, because a sleep
+           can cost an agent its run.
            Ctrl+C stops it. What an agent at work did is then lost, but its run counts.
 Keeps      Edits, answers and grades in private state, and this permission.",
         program.display()
@@ -1270,7 +1293,7 @@ Keeps      Edits, answers and grades in private state, and this permission.",
     let screen = screen::screen(&bench.id, &job, &[]);
     for line in [
         "Model      example/Model-1.5, effort not set, the provider decides",
-        "At most    300 calls in 1 h 30 min, plus the checks",
+        "At most    300 calls in 2 h 30 min, plus the checks",
     ] {
         assert!(screen.lines().any(|shown| shown == line), "{screen}");
     }

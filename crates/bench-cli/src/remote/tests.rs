@@ -154,6 +154,17 @@ fn remote_unsent_needs_every_sign() {
         }
     }
     let report = format!("mfb-1 000 0 {unsecured} \n");
+    // It gave up connecting early, because the time of the attempt was over.
+    for (seconds, code, reason) in [
+        (14, 28, Reason::NoTime),
+        (14, 7, Reason::Curl(Some(7))),
+        (16, 28, Reason::Curl(Some(28))),
+    ] {
+        let send = Duration::from_secs(seconds);
+        let todo = json!({"exit":code,"report":report}).to_string();
+        let sent = sender(&script()).send(&chat(&todo), &mut || Some(Left { send, ..HOUR }));
+        assert_eq!(sent, Sent::Unsent(reason), "{seconds} {code}");
+    }
     for code in [1, 2, 16, 18, 23, 52, 55, 56, 92] {
         assert_eq!(
             send(&json!({"exit":code,"report":report})),
@@ -332,26 +343,32 @@ fn remote_reply_is_complete_and_never_contains_the_key() {
 fn remote_stops_when_nobody_waits() {
     let dir = Scratch::new();
     let mut sender = sender(&script());
-    // Before curl has the address, nothing can have left.
+    // Before curl has the address, nothing can have left. Only the deadline of
+    // the attempt says that there was no time.
     let none = Duration::ZERO;
     let brief = Duration::from_micros(20_999);
-    for left in [
-        None,
-        Some(Left { send: none, ..HOUR }),
-        Some(Left {
+    let (send, short, reply) = (
+        Left { send: none, ..HOUR },
+        Left {
             send: brief,
             ..HOUR
-        }),
-        Some(Left {
+        },
+        Left {
             reply: none,
             ..HOUR
-        }),
+        },
+    );
+    for (left, reason) in [
+        (None, Reason::Stopped),
+        (Some(send), Reason::NoTime),
+        (Some(short), Reason::NoTime),
+        (Some(reply), Reason::Stopped),
     ] {
         let mark = dir.0.join("never");
         let body = json!({"mark":mark}).to_string();
         assert_eq!(
             sender.send(&chat(&body), &mut || left),
-            Sent::Unsent(Reason::Stopped)
+            Sent::Unsent(reason)
         );
         assert!(!mark.exists());
     }

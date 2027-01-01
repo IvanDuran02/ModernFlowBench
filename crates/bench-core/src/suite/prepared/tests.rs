@@ -38,6 +38,13 @@ fn a_prepared_record_matches_the_independent_example() {
         )
     };
     let record = make("Cargo.lock").unwrap();
+    // New records get more processes. This one is older and stays valid.
+    assert_eq!(record.limits.tasks, 1024);
+    let older = Limits {
+        tasks: 48,
+        ..LIMITS
+    };
+    let record = record.with_limits(older).unwrap();
     assert_eq!(json!(record), case["record"]);
     assert_eq!(record.digest(), case["digest"]);
     assert_eq!(
@@ -55,11 +62,17 @@ fn a_prepared_record_matches_the_independent_example() {
 fn prepared_inputs_must_be_canonical_and_bounded() {
     let original = example()["record"].clone();
     let refuse = |bytes: &[u8]| assert!(Record::read(bytes, &hash(bytes)).is_err());
+    for tasks in [8, 1024] {
+        let mut good = original.clone();
+        good["limits"]["tasks"] = json!(tasks);
+        let good = good.to_string();
+        assert!(Record::read(good.as_bytes(), &hash(good.as_bytes())).is_ok());
+    }
     for (path, value) in [
         ("/format", json!("prepared-environment-2")),
         ("/platform", json!("other")),
         ("/unpinned", json!([])),
-        ("/limits/tasks", json!(129)),
+        ("/limits/tasks", json!(1025)),
         ("/limits/tasks", json!(7)),
         ("/limits/memory_bytes", json!(67104768)),
         ("/limits/memory_bytes", json!(68719480832_u64)),

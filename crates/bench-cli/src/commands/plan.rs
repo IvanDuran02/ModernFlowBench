@@ -8,10 +8,10 @@ use modernflowbench::{
             answer::{failed, list, points},
             lock, propose,
         },
-        suite::check::time,
+        suite::{self, check::time},
     },
 };
-use modernflowbench_core::suite::{Namespace, Profile};
+use modernflowbench_core::suite::{MAX_TIMEOUT_SECONDS, Namespace, Profile};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -30,6 +30,8 @@ const LATER: [&str; 5] = [
     "--max-spend-usd-micros",
     "--fail-on-new-regression",
 ];
+
+pub const TIME: &str = "--timeout-seconds is 1 to 85740. Waiting for the provider can add 10 minutes to a run, and all of it has to fit into one day.";
 
 /// A log or a program never gets a question, even in a terminal.
 fn asks(ci: bool, json: bool, person: bool) -> bool {
@@ -89,8 +91,7 @@ pub fn parse(args: &[String], ci: bool, json: bool) -> Result<Request, &'static 
             setup: PathBuf::from(setup.ok_or("usage")?),
             profiles: profiles(arms.unwrap_or("bare,ordinary,current")).ok_or("usage")?,
             repetitions: number(*repetitions, 1, 100)?,
-            // A run also needs a minute to stop a worker within one day.
-            timeout_seconds: number(*seconds, 900, 86_340)?,
+            timeout_seconds: number(*seconds, 900, MAX_TIMEOUT_SECONDS).map_err(|_| TIME)?,
         },
         attended: asks(ci, json, permission::attended()),
         json,
@@ -112,6 +113,9 @@ fn problem(stop: &Stop, request: &Request, result: &mut Value) -> Problem {
     let list = seen(stop, request);
     if let Some(list) = &list {
         eprintln!("{list}\n");
+    }
+    if let Stop::Suite(suite::Stop::Room(Some(lack))) = stop {
+        eprintln!("{lack}");
     }
     let problem = failed(stop, list.is_some());
     result["next"] = match problem.1 {
@@ -153,6 +157,30 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrong_time_gets_the_range() {
+        let given = |seconds: &str| {
+            let suite = format!("suite_{}", "a".repeat(32));
+            let args = [
+                "--suite",
+                &suite,
+                "--agent",
+                "a",
+                "--setup",
+                "s",
+                "--timeout-seconds",
+                seconds,
+            ];
+            let args: Vec<_> = args.map(str::to_owned).into();
+            parse(&args, false, false).map(|request| request.selection.timeout_seconds)
+        };
+        assert!(TIME.contains(&format!("1 to {MAX_TIMEOUT_SECONDS}.")));
+        assert_eq!(given("85740"), Ok(85_740));
+        for wrong in ["0", "85741", "x"] {
+            assert_eq!(given(wrong), Err(TIME), "{wrong}");
+        }
+    }
 
     #[test]
     fn a_log_gets_no_names() {

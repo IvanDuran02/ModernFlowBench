@@ -9,7 +9,11 @@ const MIB: u64 = 1 << 20;
 /// Everything that keeps the tools and packages from an agent, what is said,
 /// and whether that goes away without help.
 fn short() -> Vec<(Error, Halt, &'static str, bool)> {
-    let pool = Short::Insufficient(Pool::RamBytes, 7);
+    let lack = Lack {
+        pool: Pool::RamBytes,
+        needs: 7 * MIB,
+        free: 6 * MIB,
+    };
     let (file, why) = ("rate-1.0.0.crate".into(), "is cut off");
     let refused = Error::Archive(prepare::Unusable { file, why });
     let unpacked = [Error::Sandbox, refused, Error::Limit("packages")].map(|error| {
@@ -22,9 +26,9 @@ fn short() -> Vec<(Error, Halt, &'static str, bool)> {
     });
     let mut all = vec![
         (
-            Error::Capacity(pool),
-            Halt::Room(Some(Pool::RamBytes)),
-            "Too little memory is free.",
+            Error::Capacity(Short::Insufficient(lack)),
+            Halt::Room(Some(lack)),
+            "This needs 7 MiB of free memory, and only 6 MiB are free.",
             true,
         ),
         (
@@ -147,7 +151,11 @@ fn a_verifier_without_room_is_neither_a_failed_measurement_nor_damage() {
     bench.stop_before_grade(1, &visit);
     bench.go(How::First, &mut visit).unwrap();
     for (stop, halt, word) in [
-        (suite::Stop::Room, Halt::Room(None), "disk space to go on"),
+        (
+            suite::Stop::Room(None),
+            Halt::Room(None),
+            "disk space to go on",
+        ),
         (suite::Stop::Lost(vec![]), Halt::Verifier, "did not start"),
         (suite::Stop::Unmeasured, Halt::Unmeasured, "Cannot measure"),
     ] {

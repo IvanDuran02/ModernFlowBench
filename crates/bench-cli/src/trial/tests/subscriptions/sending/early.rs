@@ -1,8 +1,9 @@
 //! A worker can answer while its last request is still open. Its edit counts
 //! from then on, whatever the call costs or says.
+use super::lines::{long_reply, signal};
 use super::*;
 use CallOutcome::{Accepted, Broken, Refused, Uncertain, Unsent};
-use std::net::Shutdown;
+use std::{net::Shutdown, sync::atomic::AtomicI64};
 
 pub(super) const RATES: &str = "src/rates.def";
 
@@ -78,27 +79,31 @@ pub(super) fn ended(trial: &Trial) -> (End, &str) {
 /// before that, or a moment too late.
 #[test]
 fn an_answer_in_time_is_graded_however_long_the_call_takes() {
-    let plan = plan(3, 3);
+    let plan = plan(5, 3);
     let pass = solution(&plan);
     let wrong = pass.replacen("refused", "4", 1);
     assert_ne!(pass, wrong);
-    let (soon, late) = (Duration::from_millis(200), Duration::from_millis(3300));
+    let (soon, late) = (Duration::from_millis(200), Duration::from_millis(5300));
+    let moved = Duration::from_millis(500);
     let cases = [
-        (&pass, soon, true, End::Collected, "verified"),
-        (&wrong, soon, true, End::Collected, "requirement"),
-        (&pass, soon, false, End::Collected, "verified"),
+        (&pass, 0, soon, true, End::Collected, "verified"),
+        (&wrong, 0, soon, true, End::Collected, "requirement"),
+        (&pass, 0, soon, false, End::Collected, "verified"),
+        // In time only because of an earlier wait for the provider.
+        (&pass, 4800, moved, true, End::Collected, "verified"),
         // Nobody reads it, because it may have come too late.
-        (&pass, late, true, End::Timeout, "task_timeout"),
-        (&pass, late, false, End::Timeout, "task_timeout"),
+        (&pass, 0, late, true, End::Timeout, "task_timeout"),
+        (&pass, 0, late, false, End::Timeout, "task_timeout"),
     ];
     std::thread::scope(|scope| {
-        for (edit, after, complete, end, grade) in cases {
+        for (edit, waited, after, complete, end, grade) in cases {
             let plan = &plan;
             scope.spawn(move || {
-                twice(|| {
+                let run = || {
                     let fake = finishing(edit.clone(), after);
                     let (mut runner, _dir, broker, _) = start(&fake, plan);
                     let began = boot_ms();
+                    WAITED.set(waited);
                     let mut provider = Counting(vec![], |call: &Call<'_>| {
                         sending_ends(call);
                         sleep(Duration::from_millis(700));
@@ -122,15 +127,19 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
                     if trial.report().paused_ms >= Some(1_000) {
                         return None;
                     }
-                    assert!(boot_ms() - began >= 3_700);
+                    assert!(boot_ms() - began >= 5_700);
                     let name = format!("{after:?} {complete} {grade}");
-                    assert_eq!(ended(&trial).0, end, "{name}");
+                    assert_eq!(ended(&trial).0, end, "{name}: {:?}", trial.report());
                     assert_eq!(provider.0.len(), 1, "{name}");
                     let call = if complete { Accepted } else { Uncertain };
                     assert_eq!(outcomes(&trial), [call], "{name}");
-                    assert!(!runner.lost_a_reply(), "{name}");
+                    // The record does not say what became of the open call. Only
+                    // in a timeout it means that the model was too slow.
+                    let open = !complete && end != End::Timeout;
+                    assert_eq!(trial.cut_off(), Some(open), "{name}");
                     // The rest of the call was no time of the worker.
                     let ms = trial.report().duration_ms.unwrap();
+                    let waited = waited as u64;
                     let receipt = runner.receipts().unwrap().remove(0);
                     let activity = runner.activity(&receipt).unwrap().unwrap();
                     let observed = activity.observed().get().unwrap();
@@ -139,23 +148,28 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
                     assert!(busy[0][1] <= ms, "{name}: {busy:?} {ms}");
                     assert_eq!(
                         trial.provider().unwrap().allowance_wait_ms,
-                        Measure::known(0)
+                        Measure::known(waited)
                     );
                     assert_eq!(trial.report().paused_ms, Some(0), "{name}");
                     if end == End::Collected {
-                        assert!(ms < 3_000, "{name}: {ms}");
+                        assert!(ms < 5_000 + waited, "{name}: {ms}");
+                        // Without the wait this would be too late.
+                        assert!(waited == 0 || ms >= 5_000, "{name}: {ms}");
                         let [Wait::Bill(until)] = waits[..] else {
                             panic!("{name}: {waits:?}")
                         };
-                        assert!(until > began + 3_000, "{name}");
+                        assert!(until > began + 5_000, "{name}");
                     } else {
-                        assert!(ms >= 3_000, "{name}: {ms}");
+                        assert!(ms >= 5_000, "{name}: {ms}");
                         assert_eq!(waits, [], "{name}");
                     }
                     assert_eq!(runner.turn().unwrap().unwrap().cell, 1, "{name}");
                     check_grade(runner, &fake, plan, grade);
                     Some(())
-                })
+                };
+                // A busy computer can stall more than one of them.
+                let run = (0..5).find_map(|_| run());
+                run.expect("every trial was stalled");
             });
         }
     });
@@ -207,6 +221,134 @@ fn an_answer_does_not_count_if_its_sandbox_was_stopped_too_late() {
         for replied in [false, true] {
             let run = &run;
             scope.spawn(move || run(replied));
+        }
+    });
+}
+
+/// The worker answers while the coordinator waits for room in the socket. That
+/// wait takes 50 ms, so after it the time would be over.
+#[test]
+fn an_answer_right_before_the_deadline_is_heard_while_a_reply_is_written() {
+    let last_ms = 45;
+    let run = || {
+        let plan = plan(1, 3);
+        let needed = Arc::new(AtomicBool::new(false));
+        let answer = needed.clone();
+        let (answered, written) = signal();
+        let written = Arc::new(written);
+        let began = Arc::new(AtomicI64::new(0));
+        let start_ms = began.clone();
+        let fake = Fake::new(move |worker, _| {
+            start_ms.store(boot_ms(), Ordering::Relaxed);
+            worker.send("infer", &json!({"id":1,"input":"question"}));
+            // The time can be over before the coordinator has to wait.
+            while !needed.load(Ordering::Relaxed) {
+                if worker.stream.write(&[]).is_err() {
+                    return;
+                }
+                sleep(Duration::from_millis(1));
+            }
+            worker.answer();
+            answered();
+            while worker.stream.write(&[]).is_ok() {
+                sleep(Duration::from_millis(5));
+            }
+        });
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        let mut provider = Counting(vec![], |_: &Call<'_>| {
+            let (began, answer, written) = (began.clone(), answer.clone(), written.clone());
+            ON_PAUSE.set(Some(Box::new(move || {
+                let until = began.load(Ordering::Relaxed) + 1_000 - last_ms;
+                sleep(Duration::from_millis((until - boot_ms()).max(0) as u64));
+                answer.store(true, Ordering::Relaxed);
+                written();
+            })));
+            long_reply(false)
+        });
+        let waits = Waits::default();
+        let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+        trial.report().end
+    };
+    // On a busy computer one try can be too late for everybody.
+    let heard = |_| [End::Collected, End::Interrupted].contains(&run());
+    assert!((0..10).any(heard));
+}
+
+/// This computer could not start a thread for it. The worker may have answered
+/// in time, unless somebody looked for an answer after the call.
+#[test]
+fn a_call_to_which_nobody_listened_is_never_the_fault_of_the_worker() {
+    type Case = (&'static str, u64, End, &'static str, &'static str);
+    let cases: [Case; 4] = [
+        (
+            "late",
+            1,
+            End::Interrupted,
+            "nobody could listen",
+            "uncertain",
+        ),
+        (
+            "replied late",
+            1,
+            End::Interrupted,
+            "nobody could listen",
+            "uncertain",
+        ),
+        ("replied", 1, End::Collected, "", "verified"),
+        (
+            "busy later",
+            2,
+            End::Timeout,
+            "At the deadline",
+            "task_timeout",
+        ),
+    ];
+    let run = |&(name, calls, end, detail, grade): &Case| {
+        let plan = plan(3, 3);
+        let edit = solution(&plan);
+        let (wrote, written) = signal();
+        let fake = Fake::new(move |worker, _| {
+            fs::write(worker.project.join(RATES), &edit).unwrap();
+            for id in 1..calls {
+                worker.ask(id).unwrap();
+            }
+            worker.send("infer", &json!({"id":calls,"input":"question"}));
+            if calls == 1 {
+                worker.answer();
+            }
+            wrote();
+            while worker.stream.write(&[]).is_ok() {
+                sleep(Duration::from_millis(5));
+            }
+        });
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        UNHEARD.set(true);
+        let mut left = calls;
+        let mut provider = Counting(vec![], |call: &Call<'_>| {
+            left -= 1;
+            if left > 0 {
+                return reply(1);
+            }
+            written();
+            if name != "replied" {
+                sending_ends(call);
+            }
+            match name {
+                "late" | "busy later" => Outcome::Late,
+                _ => reply(2),
+            }
+        });
+        let waits = Waits::default();
+        let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+        assert!(!UNHEARD.get(), "{name}");
+        let (ended, said) = ended(&trial);
+        assert!(ended == end && said.starts_with(detail), "{name} {said}");
+        check_grade(runner, &fake, &plan, grade);
+    };
+    std::thread::scope(|scope| {
+        for case in &cases {
+            let run = &run;
+            scope.spawn(move || run(case));
         }
     });
 }
@@ -352,7 +494,7 @@ fn what_a_reply_says_after_the_answer_never_changes_the_verdict() {
         assert_eq!(evidence.provider_limit, None, "{name}");
         assert_eq!(evidence.allowance_wait_ms, Measure::known(0), "{name}");
         assert_eq!(trial.paid_outside(), name == "another bill", "{name}");
-        assert_eq!(runner.lost_a_reply(), lost, "{name}");
+        assert_eq!(trial.cut_off(), Some(lost), "{name}");
         let next = runner.turn().unwrap().unwrap();
         assert_eq!((next.cell, next.retry_of.is_some()), (1, false), "{name}");
         // The account says the same as without the answer.
@@ -436,7 +578,8 @@ fn ctrl_c_and_a_withdrawal_end_an_attempt_only_before_its_answer() {
         // Only the user can skip the bill.
         assert_eq!(left.unwrap().is_none(), cancels, "{name}");
         assert_eq!(outcomes(&trial), [Uncertain], "{name}");
-        assert_eq!(runner.lost_a_reply(), !before, "{name}");
+        let lost = !(cancels && before);
+        assert_eq!(trial.cut_off(), Some(lost), "{name}");
         let entry = &broker.journal(None).unwrap()[0];
         assert_eq!(entry.status, Status::Uncertain, "{name}");
         let grade = if before { "uncertain" } else { "verified" };
@@ -497,15 +640,10 @@ fn an_answer_ends_every_wait_before_another_request() {
         assert_eq!(outcomes(&trial), [*outcome], "{name} {shuts}");
         let evidence = trial.provider().unwrap();
         assert_eq!(evidence.provider_limit, None, "{name} {shuts}");
-        let waited = *evidence.allowance_wait_ms.value().unwrap();
         let ms = trial.report().duration_ms.unwrap();
-        assert!((1..=ms).contains(&waited), "{name} {shuts}: {waited} {ms}");
-        let receipt = runner.receipts().unwrap().remove(0);
-        let activity = runner.activity(&receipt).unwrap().unwrap();
-        let waits = &activity.observed().get().unwrap().provider_limit;
-        assert_eq!(waits.len(), 1, "{name} {shuts}");
-        assert_eq!(waits[0][1] - waits[0][0], waited, "{name} {shuts}");
-        assert!(waits[0][1] <= ms, "{name} {shuts}");
+        let waits = recorded_waits(&runner, &trial);
+        let fits = matches!(waits[..], [[from, to]] if from < to && to <= ms);
+        assert!(fits, "{name} {shuts}: {waits:?} {ms}");
         check_grade(runner, &fake, &plan, grade);
     };
     std::thread::scope(|scope| {

@@ -2,6 +2,7 @@
 use super::{
     Refusal, Result, hash,
     inventory::digest,
+    prepared::TASKS,
     records::{Objects, fetch},
     strict::{self, MAX_JSON},
     tree::Tree,
@@ -45,6 +46,30 @@ pub enum Observation {
     /// Decides like [`Self::Lost`]. A program was stopped, and others on the
     /// computer can be the reason, so this shows nothing about the program.
     Outside(Outside),
+    /// Decides like [`Self::Lost`]. The verifier's own limit stopped a program
+    /// while it showed what the checks can do. In a grade this is a missing
+    /// answer instead, because the same limit holds for every edit.
+    Stopped(Limit),
+    /// Decides like [`Self::Answers`], or like [`Self::Broken`] without them. The
+    /// verifier refused a process or thread, so something is missing.
+    Refused(Refused),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Limit {
+    Time,
+    Memory,
+    Processes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Refused {
+    /// As many processes and threads may exist at the same time.
+    pub processes: u64,
+    /// At least one is missing. `None` if the project did not build.
+    pub answers: Option<Vec<(String, Option<String>)>>,
 }
 
 /// What other programs on the computer did when one was stopped. Both go away by
@@ -61,6 +86,17 @@ pub enum Outside {
 }
 
 impl Observation {
+    /// The same result, which also says that the verifier allows this many
+    /// processes and threads and had to refuse one.
+    #[must_use]
+    pub fn refused(self, processes: u64) -> Self {
+        let answers = match self {
+            Self::Answers(rows) => Some(rows),
+            Self::Broken | Self::Unresolved(_) => None,
+            other => return other,
+        };
+        Self::Refused(Refused { processes, answers })
+    }
     /// Why an edit has no answers, for a person to read. It never decides.
     fn reason(&self) -> Option<String> {
         match self {
@@ -78,21 +114,43 @@ impl Observation {
                 "The computer had no memory left, although the program was below its own limit. This says nothing about the edit. Try again when others need less memory."
                     .into(),
             ),
+            Self::Stopped(limit) => {
+                let limit = match limit {
+                    Limit::Time => "its time limit",
+                    Limit::Memory => "its memory limit",
+                    Limit::Processes => "the limit on processes and threads",
+                };
+                Some(format!("A build or an answer reached {limit}. This says nothing about the edit."))
+            }
+            Self::Refused(Refused { processes, answers }) => {
+                let missing = match answers {
+                    Some(_) => "at least one answer does not count",
+                    None => "the build does not count",
+                };
+                Some(format!(
+                    "The edit used up all {processes} processes and threads that the verifier allows, so {missing}."
+                ))
+            }
             Self::Answers(_) | Self::Broken | Self::Lost => None,
         }
     }
     fn plain(self) -> Self {
         match self {
+            Self::Refused(Refused { answers, .. }) => answers.map_or(Self::Broken, Self::Answers),
             Self::Unresolved(_) => Self::Broken,
-            Self::Unlinked | Self::Outside(_) => Self::Lost,
+            Self::Unlinked | Self::Outside(_) | Self::Stopped(_) => Self::Lost,
             plain => plain,
         }
     }
-    /// A percentage or the name of a package. Other text is never repeated.
+    /// A number or the name of a package. Other text is never repeated.
     fn known(&self) -> bool {
         let name = match self {
             Self::Unresolved(name) => name,
             Self::Outside(Outside::Processors(share)) => return *share <= 100,
+            Self::Refused(Refused { processes, answers }) => {
+                let missing = |rows: &Vec<(_, Option<_>)>| rows.iter().any(|(_, a)| a.is_none());
+                return (1..=TASKS).contains(processes) && answers.as_ref().is_none_or(missing);
+            }
             _ => return true,
         };
         let known = |c: u8| c.is_ascii_alphanumeric() || b"-_".contains(&c);
@@ -194,6 +252,17 @@ pub(super) struct Session<'a> {
     /// Only grades store reasons. Suites and plans keep `observation-1`.
     explains: bool,
     pub(super) explained: bool,
+    /// `digest` of the last call.
+    pub(super) last: String,
+    /// Every call that was refused a process, also if nothing else is left of it.
+    pub(super) short: Vec<Short>,
+}
+
+pub(super) struct Short {
+    pub(super) tree: String,
+    /// As many as the verifier allows.
+    pub(super) processes: u64,
+    pub(super) reason: Option<String>,
 }
 
 impl<'a> Session<'a> {
@@ -216,6 +285,8 @@ impl<'a> Session<'a> {
             objects,
             explains: false,
             explained: false,
+            last: String::new(),
+            short: vec![],
         };
         session.same_driver()?;
         Ok(session)
@@ -268,7 +339,12 @@ impl<'a> Session<'a> {
     pub(super) fn call(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Result<Seen> {
         let mut what = self.driver.observe(tree, queries, seed);
         self.same_driver()?;
-        if let Observation::Answers(answers) = &what {
+        if let Observation::Answers(answers)
+        | Observation::Refused(Refused {
+            answers: Some(answers),
+            ..
+        }) = &what
+        {
             // A missing, repeated, extra or reordered check is a driver fault.
             let complete = answers.len() == queries.len()
                 && answers.iter().zip(queries).all(|((id, answer), query)| {
@@ -281,7 +357,17 @@ impl<'a> Session<'a> {
         if !what.known() {
             what = what.plain();
         }
+        let refused = match &what {
+            Observation::Refused(refused) => Some(refused.processes),
+            _ => None,
+        };
         let (seen, seen_digest) = self.keep(what)?;
+        self.last = seen.digest.clone();
+        self.short.extend(refused.map(|processes| Short {
+            tree: tree.digest().to_owned(),
+            processes,
+            reason: seen.reason.clone(),
+        }));
         self.calls.push(Call {
             request_digest: request(tree, queries, seed),
             seen_digest,

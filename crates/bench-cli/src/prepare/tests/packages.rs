@@ -529,8 +529,11 @@ fn unpacked_files_need_room_next_to_the_source() {
         )
         .err(),
         Some(Error::Capacity(supervisor::Error::Insufficient(
-            supervisor::Pool::Files,
-            1
+            supervisor::Lack {
+                pool: supervisor::Pool::Files,
+                needs: available.available.files + 1,
+                free: available.available.files,
+            }
         )))
     );
 }
@@ -905,8 +908,8 @@ fn unpacking_needs_room_for_the_archives_and_the_files() {
         store.tidy().unwrap();
         match result.err() {
             None => None,
-            Some(Error::Capacity(supervisor::Error::Insufficient(pool, missing))) => {
-                Some((pool, missing))
+            Some(Error::Capacity(supervisor::Error::Insufficient(lack))) => {
+                Some((lack.pool, lack.needs - lack.free))
             }
             other => panic!("{other:?}"),
         }
@@ -936,7 +939,7 @@ fn the_space_for_unknown_files_is_the_most_that_they_can_take() {
     let most = supervisor::Limits {
         cpu_millis: 1000,
         ram_bytes: (512 + 96) << 20,
-        processes: 48,
+        processes: LIMITS.tasks,
         scratch_bytes: (256 << 20) + blocks,
         files: 1 + 40_000,
     };
@@ -949,7 +952,7 @@ fn the_space_for_unknown_files_is_the_most_that_they_can_take() {
     let agent = supervisor::Limits {
         cpu_millis: 2000,
         ram_bytes: 1 << 20,
-        processes: 500,
+        processes: 2000,
         scratch_bytes: 1 << 30,
         files: 7,
     };

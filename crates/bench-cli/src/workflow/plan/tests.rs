@@ -165,8 +165,9 @@ Provider   \"Example Provider\", account personal
 Runs       6, which is 2 tasks in 3 arms, once each
            and up to 6 more if a limit of the provider ends one
 Each run   15 min, 40 calls, 2048 MiB memory, 128 processes, 200% of a core
+           plus up to 10 min if it waits for the provider, so 25 min at most
            512 MiB new files in the project, 64 at home, 256 in each temporary folder
-At most    480 calls to the model in 3 h, plus the checks of each result
+At most    480 calls to the model in 5 h, plus the checks of each result
            and up to 120 more if replies break off
            Each arm adds 2 runs and up to 160 calls. For fewer of them:
            --profiles ordinary,current
@@ -201,7 +202,8 @@ fn the_plan_keeps_the_chosen_runs_and_their_exact_time() {
     for part in [
         "\nRuns       12, which is 2 tasks in 2 arms, 3 times each\n",
         "\nEach run   91 s, 40 calls,",
-        "\nAt most    960 calls to the model in 37 min, plus",
+        " if it waits for the provider, so 691 s at most\n",
+        "\nAt most    960 calls to the model in 4 h 37 min, plus",
     ] {
         assert!(seen.contains(part), "{part}\n{seen}");
     }

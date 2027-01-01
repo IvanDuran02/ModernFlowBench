@@ -402,6 +402,26 @@ fn a_reason_is_told_but_never_frozen() {
             lost,
             "no memory left",
         ),
+        (
+            &Observation::Stopped(Limit::Time),
+            lost,
+            "reached its time limit",
+        ),
+        (
+            &Observation::Stopped(Limit::Memory),
+            lost,
+            "reached its memory limit",
+        ),
+        (
+            &Observation::Stopped(Limit::Processes),
+            lost,
+            "the limit on processes and threads",
+        ),
+        (
+            &Observation::Broken.refused(1024),
+            broken,
+            "all 1024 processes and threads that the verifier allows, so the build does not count.",
+        ),
     ] {
         let (told, plain) = (suite(7, what), suite(7, plain));
         assert_eq!(told.digest(), plain.digest());
@@ -421,6 +441,35 @@ fn a_reason_is_told_but_never_frozen() {
         let objects = told.objects().clone();
         let copy = Suite::reopen(told.digest(), |id| Some(objects.get(id)?.to_vec())).unwrap();
         assert!(details(&copy).is_empty());
+    }
+}
+
+#[test]
+fn a_refused_process_keeps_the_result_and_adds_its_reason() {
+    let rows = vec![("a".to_owned(), None)];
+    let refused = |answers| {
+        Observation::Refused(Refused {
+            processes: 9,
+            answers,
+        })
+    };
+    for (seen, expected) in [
+        (Observation::Answers(rows.clone()), refused(Some(rows))),
+        (Observation::Broken, refused(None)),
+        (Observation::Unresolved("ghost".into()), refused(None)),
+        // These decide nothing about the edit, and they have their own reason.
+        (Observation::Lost, Observation::Lost),
+        (Observation::Unlinked, Observation::Unlinked),
+        (
+            Observation::Outside(Outside::Memory),
+            Observation::Outside(Outside::Memory),
+        ),
+        (
+            Observation::Stopped(Limit::Time),
+            Observation::Stopped(Limit::Time),
+        ),
+    ] {
+        assert_eq!(seen.refused(9), expected);
     }
 }
 
@@ -463,6 +512,30 @@ fn an_observation_with_a_reason_needs_its_own_format_and_evidence() {
         (json!({"outside":{"memory":42}}), false),
         (json!({"outside":"disk"}), false),
         (json!("outside"), false),
+        (json!({"stopped":"time"}), true),
+        (json!({"stopped":"memory"}), true),
+        (json!({"stopped":"processes"}), true),
+        (json!({"stopped":"disk"}), false),
+        (json!("stopped"), false),
+        (json!({"refused":{"processes":1,"answers":null}}), true),
+        (
+            json!({"refused":{"processes":1024,"answers":[["a","1"],["b",null]]}}),
+            true,
+        ),
+        (json!({"refused":{"processes":0,"answers":null}}), false),
+        (json!({"refused":{"processes":1025,"answers":null}}), false),
+        // Nothing is missing, so this is no reason.
+        (
+            json!({"refused":{"processes":1024,"answers":[["a","1"]]}}),
+            false,
+        ),
+        (json!({"refused":{"processes":1024,"answers":[]}}), false),
+        (json!({"refused":{"answers":null}}), false),
+        (
+            json!({"refused":{"processes":1024,"answers":null,"by":"edit"}}),
+            false,
+        ),
+        (json!("refused"), false),
     ] {
         assert_eq!(load(&[two(seen.clone())], true), valid, "{seen}");
         assert!(!load(&[two(seen.clone())], false), "{seen}");
@@ -1491,6 +1564,34 @@ fn new_locks_require_settings_the_runner_can_honor() {
         let old = Locked::reopen(&digest, |id| objects.get(id).map(<[u8]>::to_vec)).unwrap();
         assert_eq!(old.timeout_seconds(), timeout);
         assert!(old.objects() == objects);
+    }
+}
+
+#[test]
+fn a_new_subscription_plan_leaves_room_for_the_wait() {
+    let propose = |timeout, wait| {
+        let mut request = subscription_request();
+        request.config.timeout_seconds = timeout;
+        request
+            .config
+            .subscription
+            .as_mut()
+            .unwrap()
+            .provider_wait_seconds = wait;
+        propose(&alone("heavy"), request)
+    };
+    let lock = |timeout| {
+        let draft = propose(timeout, Some(600)).unwrap();
+        let digest = draft.digest().to_owned();
+        draft.lock(&digest)
+    };
+    assert_eq!(lock(85_740).unwrap().longest_seconds(), 86_340);
+    let too_long = Some(Refusal::Config("timeout_seconds"));
+    assert_eq!(lock(85_741).err(), too_long);
+    // Only plans of earlier versions do not say it.
+    let refused = Some(Refusal::Config("provider_wait_seconds"));
+    for wait in [None, Some(0), Some(599), Some(601)] {
+        assert_eq!(propose(900, wait).err(), refused, "{wait:?}");
     }
 }
 

@@ -21,11 +21,19 @@ fn often(count: u64) -> String {
     }
 }
 
+/// A plan of an earlier version gives nothing back, and its text stays the same.
+fn waits(seconds: u64, longest: u64) -> Option<String> {
+    let (more, longest_time) = (exact(longest - seconds), exact(longest));
+    let text = format!("Each can take {more} more if it waits for the provider, so {longest_time}");
+    (longest > seconds).then_some(text)
+}
+
 pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
     let (agent, route) = (&job.agent, &job.agent.subscription);
     let places = job.plan.schedule().len() as u64;
     let attempts = places * (1 + agent.max_retries);
     let (seconds, calls) = (job.plan.timeout_seconds(), agent.calls_per_attempt);
+    let longest = job.plan.longest_seconds();
     let mut lines = Vec::new();
     let mut entry = |head: &str, text: &[&str]| {
         for (n, text) in text.iter().enumerate() {
@@ -77,8 +85,13 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
     let runs = format!("{places}, each for up to {runs} and {calls} calls to the model");
     let more = attempts - places;
     let more = format!("and up to {more} more if a limit of the provider ends one");
-    let runs = [runs.as_str(), &more];
-    entry("Runs", &runs[..1 + usize::from(attempts > places)]);
+    let mut runs = vec![runs.as_str()];
+    if attempts > places {
+        runs.push(&more);
+    }
+    let waits = waits(seconds, longest);
+    runs.extend(waits.as_deref());
+    entry("Runs", &runs);
     let row = format!(
         "If a reply breaks off, the same request is sent again, at most {} in",
         often(MAX_RESENDS)
@@ -89,6 +102,13 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
         often(MAX_BROKEN_REPLIES - 1)
     );
     entry("Repeats", &[&row, &all, "use up allowance or cost extra."]);
+    entry(
+        "Lost",
+        &[
+            "If the last answer of the provider to an agent never arrives, its place gets",
+            "no other try and the next agent starts, but two in a row stop the command.",
+        ],
+    );
     let most =
         format!("after the last run. No result is graded more than {MOST} times, for any arm.");
     entry(
@@ -99,7 +119,7 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
         ],
     );
     let all = attempts * (calls + MAX_BROKEN_REPLIES);
-    let most = time(attempts * seconds);
+    let most = time(attempts * longest);
     let most = format!("{all} calls in {most}, plus the checks");
     entry("At most", &[&most]);
     entry(
@@ -123,6 +143,8 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
         "Meanwhile",
         &[
             "Do not update the system or its tools before the run is closed.",
+            "Keep this computer awake, for example with systemd-inhibit, because a sleep",
+            "can cost an agent its run.",
             "Ctrl+C stops it. What an agent at work did is then lost, but its run counts.",
         ],
     );

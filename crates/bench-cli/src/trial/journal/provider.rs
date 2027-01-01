@@ -16,9 +16,8 @@ pub(in crate::trial) struct Timing {
     pub unchanged: bool,
     /// The attempt ran out of time during a call that is still open.
     pub late: bool,
-    /// The worker had answered, but its last call is open, and nobody knows
-    /// whether the connection was still there.
-    pub lost: bool,
+    /// The last request could not leave, because there was no connection.
+    pub unconnected: bool,
 }
 
 fn ident(s: String) -> Result<Namespace> {
@@ -219,7 +218,7 @@ fn indexed(db: &Connection, trial: &Trial) -> Result<()> {
         },
         unchanged: false,
         late: false,
-        lost: false,
+        unconnected: false,
     };
     let again = ProviderReport {
         observed: provider.observed.clone(),

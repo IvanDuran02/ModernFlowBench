@@ -147,8 +147,12 @@ impl OpenCodeGo {
         outcome
     }
 
-    /// Whether the allowance is used up. This is not a model call.
-    pub fn window(&mut self, left: &mut dyn FnMut() -> Option<Left>) -> Result<Window, End> {
+    /// Whether the allowance is used up, and how much of it. This is not a model
+    /// call.
+    pub fn window(
+        &mut self,
+        left: &mut dyn FnMut() -> Option<Left>,
+    ) -> Result<(Window, Used), End> {
         let sent = self.sender.send(&Ask::Usage, left);
         window(sent, self.sender.key())
     }
@@ -227,11 +231,15 @@ fn meaning(sent: Sent, key: &Key, provider_key: Id, now: i64) -> (End, Outcome) 
             let case = match reason {
                 Reason::Request => Case::BadRequest,
                 Reason::Tool | Reason::Start => Case::Program,
-                Reason::Stopped => Case::TooLate,
+                Reason::Stopped | Reason::NoTime => Case::TooLate,
                 _ => Case::Unconnected,
             };
+            let outcome = match reason {
+                Reason::NoTime => Outcome::NoTime,
+                _ => Outcome::Unsent,
+            };
             let detail = code(reason);
-            return (End { case, detail }, Outcome::Unsent);
+            return (End { case, detail }, outcome);
         }
         Sent::Unknown(reason, _) => {
             let (case, outcome) = match reason {
@@ -330,8 +338,33 @@ pub enum Window {
     UsedUp(String),
 }
 
+/// How much of each limit is used in percent, if the page says so. Only a person
+/// reads it, so an odd number stops nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Used(pub [Option<u64>; 3]);
+
+/// The limits as the page names them, and in our own words.
+const LIMITS: [(&str, &str); 3] = [
+    ("rolling", "5-hour"),
+    ("weekly", "weekly"),
+    ("monthly", "monthly"),
+];
+
+impl Used {
+    /// One line for each limit.
+    #[must_use]
+    pub fn lines(self) -> Vec<String> {
+        let rows = LIMITS.iter().zip(self.0);
+        rows.map(|((_, name), percent)| match percent {
+            Some(percent) => format!("The {name} limit of OpenCode Go: {percent} % used."),
+            None => format!("The {name} limit of OpenCode Go: not known how much is used."),
+        })
+        .collect()
+    }
+}
+
 /// What the usage page says. Anything but a clear answer stops.
-pub(super) fn window(sent: Sent, key: &Key) -> Result<Window, End> {
+pub(super) fn window(sent: Sent, key: &Key) -> Result<(Window, Used), End> {
     let (status, body) = match sent {
         Sent::Reply { status, body, .. } => (status, body),
         Sent::Unsent(Reason::Tool | Reason::Start) => return Err(Case::Program.into()),
@@ -355,9 +388,10 @@ pub(super) fn window(sent: Sent, key: &Key) -> Result<Window, End> {
         detail: field,
     };
     let page: Value = serde_json::from_slice(&body).map_err(|_| unreadable("JSON".into()))?;
-    let mut latest = None;
-    for name in ["rolling", "weekly", "monthly"] {
+    let (mut latest, mut used) = (None, Used::default());
+    for ((name, _), used) in LIMITS.iter().zip(&mut used.0) {
         let limit = &page["usage"][name];
+        *used = limit["percent"].as_u64().filter(|percent| *percent <= 100);
         match limit["status"].as_str() {
             Some("ok") => {}
             Some("rate-limited") => {
@@ -368,7 +402,7 @@ pub(super) fn window(sent: Sent, key: &Key) -> Result<Window, End> {
             _ => return Err(unreadable(format!("usage.{name}.status"))),
         }
     }
-    Ok(latest.map_or(Window::Open, Window::UsedUp))
+    Ok((latest.map_or(Window::Open, Window::UsedUp), used))
 }
 
 /// `2026-11-23T00:00:00.000Z` as `2026-11-23 00:00`, and nothing else.

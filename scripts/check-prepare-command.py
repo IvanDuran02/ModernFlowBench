@@ -365,7 +365,7 @@ fn main() {
         other = ["--inventory", discover(rust), "--toolchain", toolchain]
         code, screen, _, asked = person(*other, keys=b"y\n")
         assert asked and code == 2 and b"higher --memory-mib" in screen, screen
-        for threads, reason in [(1, "ok"), (200, "config")]:
+        for threads, reason in [(200, "ok"), (1100, "config")]:
             (rust / "build.rs").write_text(f"""fn main() {{
     let wait = || std::thread::sleep(std::time::Duration::from_millis(500));
     let all: Vec<_> = (0..{threads}).map(|_| std::thread::spawn(wait)).collect();
@@ -531,7 +531,7 @@ fn main() {
             code, screen, out, asked = person(keys=b"y\n", step=plan, when=LOCK)
             assert asked and code == 0, screen
             for text in [b"Trying every task in every arm, at most 24 builds in ", b"Tasks      free_tenth\n           price_cap\n",
-                         b"Model      example/Model-1.5, effort high", b"At most    480 calls to the model in 3 h",
+                         b"Model      example/Model-1.5, effort high", b"At most    480 calls to the model in 5 h",
                          b"Nothing was sent, and no agent has started."]:
                 assert text in screen, screen
             carried = b"Packages   The 2 registry packages of the prepared project, read-only."

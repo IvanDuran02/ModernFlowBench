@@ -40,7 +40,7 @@
     },
     "agent": {
       "type":"object","additionalProperties":false,
-      "required":["harness_id","harness_version","harness_version_source","model","effort","context_tokens","provider","account","quota_unit"],
+      "required":["harness_id","harness_version","harness_version_source","model","effort","context_tokens","provider","account","quota_unit","provider_wait_seconds"],
       "properties":{
         "harness_id": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
         "harness_version": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
@@ -50,7 +50,8 @@
         "provider": {"type":"string","minLength":1,"maxLength":64},
         "account": {"type":"string","minLength":1,"maxLength":64},
         "harness_version_source": {"enum":[null,"approved_build"]},
-        "quota_unit": {"enum":[null,"usd_micros"]}
+        "quota_unit": {"enum":[null,"usd_micros"]},
+        "provider_wait_seconds": {"enum":[null,600]}
       },
       "oneOf":[
         {"properties":{"harness_version":{"type":"null"},"harness_version_source":{"type":"null"}}},
@@ -137,11 +138,14 @@
     },
     "provider": {
       "type":"object","additionalProperties":false,
-      "required":["elapsed","gap_ms","waiting_ms","quota_units","summary_calls","limit","calls","models","unnamed_calls"],
+      "required":["elapsed","gap_ms","waiting_ms","returned_ms","excused_timeout","unanswered","quota_units","summary_calls","limit","calls","models","unnamed_calls"],
       "properties":{
         "elapsed": {"$ref":"urn:mfb:private-report:1#/$defs/elapsed"},
         "gap_ms": {"$ref":"#/$defs/measure"},
         "waiting_ms": {"$ref":"#/$defs/measure"},
+        "returned_ms": {"$ref":"#/$defs/measure"},
+        "excused_timeout": {"type":"boolean"},
+        "unanswered": {"type":"boolean"},
         "quota_units": {"$ref":"#/$defs/measure"},
         "summary_calls": {"$ref":"#/$defs/measure"},
         "limit": {"enum":[null,"rate","allowance"]},
@@ -152,10 +156,13 @@
     },
     "usage": {
       "type":"object","additionalProperties":false,
-      "required":["second_attempts","waiting_ms","quota_units","summary_calls","input_tokens","cached_input_tokens","output_tokens","reasoning_tokens","calls","models","unnamed_calls"],
+      "required":["second_attempts","waiting_ms","returned_ms","excused_timeouts","unanswered","quota_units","summary_calls","input_tokens","cached_input_tokens","output_tokens","reasoning_tokens","calls","models","unnamed_calls"],
       "properties":{
         "second_attempts": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
         "waiting_ms": {"$ref":"#/$defs/measure"},
+        "returned_ms": {"$ref":"#/$defs/measure"},
+        "excused_timeouts": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
+        "unanswered": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
         "quota_units": {"$ref":"#/$defs/measure"},
         "summary_calls": {"$ref":"#/$defs/measure"},
         "input_tokens": {"$ref":"#/$defs/measure"},

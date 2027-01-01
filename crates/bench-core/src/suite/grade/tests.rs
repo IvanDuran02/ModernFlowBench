@@ -975,7 +975,7 @@ mod project {
             ("/limits/timeout_seconds", json!(0)),
             ("/question_timeout_seconds", json!(0)),
             ("/limits/tasks", json!(7)),
-            ("/limits/tasks", json!(65)),
+            ("/limits/tasks", json!(1025)),
             ("/limits/cpu_percent", json!(99)),
             ("/limits/cpu_percent", json!(6401)),
             ("/probe", json!({"rust_function":"f()"})),
@@ -1149,8 +1149,24 @@ mod project {
         let queries = plan.draft().suite.entries[0].case.queries();
         let rows = queries.iter().map(|q| (q.check_id.to_owned(), None));
         let silent = &Observation::Answers(rows.collect());
+        // The same without an answer because of a process that was refused.
+        let (rows, refused) = (&silent.clone().refused(1024), &broken.clone().refused(1024));
+        let answered = queries
+            .iter()
+            .map(|q| (q.check_id.to_owned(), Some("1".into())));
+        let other_answers = &Observation::Answers(answered.collect());
+        let [crowd, crowded] = [
+            "all 1024 processes and threads that the verifier allows, so at least one answer",
+            "all 1024 processes and threads that the verifier allows, so the build",
+        ]
+        .map(Some);
+        let original = Some("The control, a project without this edit, used up all 1024 processes");
         let evidence = |grade: &Grade| {
-            let id = field(grade.record(), "adjudication_digest");
+            let record = grade.record();
+            let id = match record["adjudication_digest"].as_str() {
+                Some(id) => id,
+                None => field(&record["checks"][0], "evidence_digest"),
+            };
             fetch(id, &mut |id| Some(grade.objects().get(id)?.to_vec())).unwrap()
         };
         let plain = |grade: &Grade| {
@@ -1158,12 +1174,19 @@ mod project {
             for field in ["grade_id", "adjudication_digest"] {
                 record.as_object_mut().unwrap().remove(field);
             }
+            for check in record["checks"].as_array_mut().unwrap() {
+                check.as_object_mut().unwrap().remove("evidence_digest");
+            }
             record
         };
         let (build_break, grader_fault) =
             (grade([broken, broken], None), grade([lost, lost], None));
         assert_eq!(build_break.record()["outcome"]["reason"], "build_break");
         assert_eq!(grader_fault.record()["outcome"]["reason"], "grader");
+        let unanswered = grade([silent, silent], None);
+        assert_eq!(unanswered.record()["outcome"]["reason"], "regression");
+        let unclear = grade([silent, other_answers], None);
+        assert_eq!(unclear.record()["outcome"]["reason"], "uncertain");
         for (seen, base, expected, says) in [
             ([ghost, ghost], None, &build_break, Some("`ghost-2_x`")),
             ([ghost, broken], None, &build_break, Some("`ghost-2_x`")),
@@ -1213,6 +1236,25 @@ mod project {
             ([broken, broken], Some(busy), &grader_fault, load),
             ([silent, silent], Some(busy), &grader_fault, load),
             ([silent, unlinked], Some(busy), &grader_fault, load),
+            // It counts like the same result without this reason.
+            ([rows, rows], None, &unanswered, crowd),
+            ([rows, silent], None, &unanswered, crowd),
+            ([silent, rows], None, &unanswered, crowd),
+            ([rows, other_answers], None, &unclear, crowd),
+            ([refused, refused], None, &build_break, crowded),
+            ([broken, refused], None, &build_break, crowded),
+            ([ghost, refused], None, &build_break, crowded),
+            // The original project needs more than that too.
+            ([rows, rows], Some(rows), &grader_fault, original),
+            ([refused, refused], Some(refused), &grader_fault, original),
+            ([silent, rows], Some(rows), &grader_fault, original),
+            ([broken, broken], Some(refused), &grader_fault, original),
+            // Nobody knows why the other run was lost, but this is not hidden.
+            ([rows, lost], None, &grader_fault, crowd),
+            ([lost, refused], None, &grader_fault, crowded),
+            ([refused, refused], Some(broken), &grader_fault, crowded),
+            ([refused, refused], Some(lost), &grader_fault, crowded),
+            ([rows, busy], None, &grader_fault, load),
         ] {
             let grade = grade(seen, base);
             assert_eq!(plain(&grade), plain(expected), "{seen:?} {base:?}");
@@ -1231,20 +1273,110 @@ mod project {
             );
         }
         // Without a reason, every byte stays the same as before.
-        for grade in [&build_break, &grader_fault] {
+        for grade in [&build_break, &grader_fault, &unanswered, &unclear] {
             assert_eq!(evidence(grade)["format"], "isolated-grade-evidence-1");
             assert_eq!(grade.explanation(), None);
             assert_eq!(grade.outside(), None);
         }
-        let hidden = &Observation::Outside(Outside::Processors(101));
-        assert_eq!(
-            grade([hidden, hidden], None).digest(),
-            grader_fault.digest()
-        );
+        for most in [0, 1025] {
+            let hidden = &broken.clone().refused(most);
+            let grade = grade([hidden, hidden], None);
+            assert_eq!(grade.digest(), build_break.digest(), "{most}");
+        }
+        // One of the checks is not there at all, so the verifier is at fault.
+        let partial = Observation::Answers(vec![(queries[0].check_id.to_owned(), None)]);
+        for hidden in [
+            &partial.refused(1024),
+            &Observation::Outside(Outside::Processors(101)),
+        ] {
+            let grade = grade([hidden, hidden], None);
+            assert_eq!(grade.digest(), grader_fault.digest(), "{hidden:?}");
+        }
         for name in ["", "gh ost", "1", "-x", "über", &"g".repeat(65)] {
             let hidden = &Observation::Unresolved(name.into());
             let grade = grade([hidden, hidden], None);
             assert_eq!(grade.digest(), build_break.digest(), "{name}");
+        }
+    }
+
+    /// The original project crashes where the task repairs it, and the edit
+    /// does not compile.
+    struct Gap {
+        script: Script,
+        wrong: Vec<(String, Option<String>)>,
+        edit: Option<Tree>,
+        refused: Rc<Cell<bool>>,
+    }
+    impl Driver for Gap {
+        fn identity(&self) -> String {
+            self.script.identity()
+        }
+        fn verifier(&self) -> Option<Value> {
+            self.script.verifier()
+        }
+        fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
+            if self.edit.as_ref() == Some(tree) {
+                return Observation::Broken;
+            }
+            let seen = self.script.observe(tree, queries, seed);
+            let Observation::Answers(mut rows) = seen else {
+                return seen;
+            };
+            let gaps = rows.iter_mut().filter(|row| self.wrong.contains(row));
+            let gaps = gaps.map(|row| row.1 = None).count();
+            let seen = Observation::Answers(rows);
+            match gaps > 0 && self.refused.get() {
+                true => seen.refused(1024),
+                false => seen,
+            }
+        }
+    }
+
+    #[test]
+    fn a_reason_of_the_control_never_decides() {
+        let (mut f, mut script) = case();
+        let base = f.tree().unwrap();
+        let checks = f.case("heavy", "oracle")["checks"].clone();
+        let checks = checks.as_array().unwrap();
+        let text = |check: &Value, key: &str| check[key].as_str().unwrap().to_owned();
+        let asked = checks
+            .iter()
+            .map(|c| (text(c, "check_id"), text(c, "input")));
+        let asked: Vec<_> = asked.collect();
+        let queries = asked
+            .iter()
+            .map(|(check_id, input)| Query { check_id, input });
+        let queries: Vec<_> = queries.collect();
+        let Observation::Answers(mut wrong) = script.observe(&base, &queries, 0) else {
+            panic!()
+        };
+        wrong.retain(|(id, answer)| {
+            let check = checks.iter().find(|c| text(c, "check_id") == *id);
+            *answer != check.map(|c| text(c, "expected"))
+        });
+        assert!(!wrong.is_empty());
+        let refused = Rc::new(Cell::new(false));
+        let mut driver = Gap {
+            script,
+            wrong,
+            edit: None,
+            refused: Rc::clone(&refused),
+        };
+        let draft = f.propose(request(), &mut driver).unwrap();
+        let id = draft.digest().to_owned();
+        let plan = draft.lock(&id).unwrap();
+        let run = Run::new(&plan, setup()).unwrap();
+        let edit = novel_edit(&plan);
+        let trial = run.record(&plan, report(&plan), Some(&edit)).unwrap();
+        driver.edit = Some(trial.result().unwrap().clone());
+        let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
+        for refuses in [false, true] {
+            refused.set(refuses);
+            let grade = grader.grade(&trial).unwrap().unwrap();
+            assert_eq!(grade.record()["outcome"]["reason"], "build_break");
+            // Only the edit can explain why it lost.
+            assert_eq!(grade.explanation(), None);
+            reopened(&plan, &run, &trial, &grade);
         }
     }
 

@@ -35,6 +35,15 @@ pub(crate) fn page(limits: [&str; 3]) -> Value {
     json!({"answer":json!({ "usage": usage }).to_string()})
 }
 
+/// Nothing is used up, and this much is used in percent.
+pub(crate) fn filled(used: [Value; 3]) -> Value {
+    let limit =
+        |percent| json!({"status":"ok","percent":percent,"resetsAt":"2026-12-31T10:20:30.000Z"});
+    let [rolling, weekly, monthly] = used.map(limit);
+    let usage = json!({"rolling":rolling,"weekly":weekly,"monthly":monthly});
+    json!({"answer":json!({ "usage": usage }).to_string()})
+}
+
 /// An answer with this status instead.
 pub(crate) fn status(status: u16, answer: &Value) -> Value {
     json!({"answer":answer.to_string(),"report":format!("mfb-1 {status} 300 0.001200 \n")})
@@ -166,6 +175,7 @@ fn remote_connection_needs_a_key_and_an_open_allowance() {
         assert_eq!(go.sent(), vec!["usage"; looks]);
         // Nothing goes out through a connection that has not begun.
         assert!(connection.ready(&broker).is_err());
+        assert!(connection.used(false).is_empty() && connection.used(true).is_empty());
         go.sent();
         text
     };
@@ -236,7 +246,47 @@ fn remote_connection_starts_nothing_after_a_stop() {
     let why = "reply did not say clearly who paid (usage.opencode.billing_source)";
     let text = connection.stopped().unwrap();
     assert_eq!(text, format!("The last call to OpenCode Go: {why}."));
+    assert!(connection.used(true).is_empty());
     assert_eq!(go.sent(), ["usage", "chat"]);
+}
+
+#[test]
+fn remote_connection_shows_how_much_is_used_and_never_fails_for_it() {
+    let go = Go::new();
+    let dir = Scratch::new();
+    let broker = Broker::create(&dir.0, Id::of(b"runner")).unwrap();
+    let mut connection = go.connection(Some(&planted()));
+    let odd = filled([json!(100), json!("7"), json!(101)]);
+    let new = filled([json!(0), json!(12), json!(30.5)]);
+    go.usage(&[odd, new, offline()]);
+    connection.connect(&broker, route(), &account(GO)).unwrap();
+    let lines = |used: [&str; 3]| {
+        let names = ["5-hour", "weekly", "monthly"].into_iter().zip(used);
+        let line = |(name, used)| format!("The {name} limit of OpenCode Go: {used}.");
+        names.map(line).collect::<Vec<_>>()
+    };
+    let unknown = "not known how much is used";
+    let first = lines(["100 % used", unknown, unknown]);
+    // It does not read the page again without a reason.
+    assert_eq!(
+        [(); 2].map(|()| connection.used(false)),
+        [&first; 2].map(Vec::clone)
+    );
+    assert_eq!(go.sent(), ["usage"]);
+    assert_eq!(
+        connection.used(true),
+        lines(["0 % used", "12 % used", unknown])
+    );
+    // Without a connection there is one try, and then none.
+    for looks in [1, 0] {
+        go.sent();
+        assert_eq!(connection.used(true), lines([unknown; 3]));
+        assert_eq!(go.sent().len(), looks);
+    }
+    assert_eq!(connection.stopped(), None);
+    // After Ctrl+C nobody waits for it.
+    go.stop.store(true, Ordering::Relaxed);
+    assert!(connection.used(true).is_empty());
 }
 
 #[test]

@@ -150,6 +150,16 @@ pub(super) fn queued(mut stream: &UnixStream, part: &mut [u8]) -> std::io::Resul
     }
 }
 
+/// Write what fits now, without waiting for a slow reader. Once the kernel says
+/// that there is room, much more than this fits into an ordinary socket.
+pub(super) fn offered(mut stream: &UnixStream, bytes: &[u8]) -> std::io::Result<usize> {
+    let mut ready = [PollFd::new(stream, PollFlags::OUT)];
+    match poll(&mut ready, Some(&Timespec::default()))? {
+        0 => Err(std::io::ErrorKind::WouldBlock.into()),
+        _ => stream.write(&bytes[..bytes.len().min(1 << 16)]),
+    }
+}
+
 /// Whether the worker reads nothing any more. It may still run, but no reply
 /// could lead to an answer. Only a write can tell. An empty one sends nothing,
 /// but fails like a reply.
@@ -984,7 +994,7 @@ fn a_pause_after_the_last_poll_counts_until_the_stop() {
     let scratch = crate::broker::tests::Scratch::new();
     let unit = test_unit(&scratch.0, "populated 0\n");
     // One poll sees the empty group. The coordinator then stalls for 1.1 s.
-    let watch = Watch::scripted(&[(5, 5), (1_105, 1_105)]);
+    let watch = Watch::scripted(&[(5, 5), (1_105, 1_105)], super::TimeLimit::at(i64::MAX));
     let stopped = unit.stop(Some(&watch)).unwrap();
     assert_eq!(stopped.at, 1_105);
     assert_eq!(watch.paused_ms(stopped.at as u64), 1_100);
@@ -995,7 +1005,7 @@ fn a_sandbox_that_was_halted_keeps_its_time_and_its_counts() {
     let scratch = crate::broker::tests::Scratch::new();
     let unit = test_unit(&scratch.0, "populated 1\noom_kill 1\n");
     // Something still runs in it, so nobody may say that it has ended.
-    let begun = Watch::new(super::Reading::now());
+    let begun = Watch::new(super::Reading::now(), super::TimeLimit::at(i64::MAX));
     let ended = std::thread::scope(|scope| {
         scope.spawn(|| {
             sleep(Duration::from_millis(300));
@@ -1019,7 +1029,7 @@ fn polling_a_live_group_is_not_a_pause() {
     let events = scratch.0.join("cgroup.events");
     let unit = test_unit(&scratch.0, "populated 1\n");
     let start = super::Reading::now();
-    let watch = Watch::new(start);
+    let watch = Watch::new(start, super::TimeLimit::at(i64::MAX));
     // The worker closed its socket but the group is still populated.
     assert!(!unit.ended(&watch));
     // The group also takes time to empty after the final stop request.

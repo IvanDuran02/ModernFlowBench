@@ -57,7 +57,7 @@ pub fn failed(stop: &Stop) -> Option<(u8, &'static str, &'static str)> {
             "unsupported",
             "Cannot measure free memory or disk space. This needs cgroup v2, a systemd user session and private state on a local disk.",
         ),
-        Stop::Room => (
+        Stop::Room(_) => (
             3,
             INCOMPLETE,
             "Not enough free memory, processes or disk space for a build right now. Nothing ran. Close something or try again later.",
@@ -151,7 +151,11 @@ pub fn rejected(rows: &[Rejected], private: bool) -> String {
     let line = |row: &Rejected| {
         let head = format!("Rejected    {}   {}", row.candidate_id, row.reason);
         let head = self::row(&head, &row.task, private);
-        format!("{head}\n            {}", advice(row.reason))
+        // It can name a package.
+        let detail = row.detail.as_ref().filter(|_| private);
+        let detail = detail.map(|text| format!("\n            {text}"));
+        let detail = detail.unwrap_or_default();
+        format!("{head}{detail}\n            {}", advice(row.reason))
     };
     rows.iter().map(line).collect::<Vec<_>>().join("\n")
 }
@@ -270,6 +274,7 @@ mod tests {
             candidate_id: "candidate2_0".into(),
             task: "price_cap".into(),
             reason,
+            detail: None,
         }
     }
 
@@ -284,7 +289,10 @@ mod tests {
         let shown = |regression| Shown {
             environment_id: "environment_0".into(),
             eligible: vec![case(regression)],
-            rejected: vec![left("regression_missed")],
+            rejected: vec![Rejected {
+                detail: Some("regression: other_crate".into()),
+                ..left("regression_missed")
+            }],
             tight: Some(vec![Tight {
                 candidate_id: "candidate1_0".into(),
                 task: "free_tenth".into(),
@@ -296,7 +304,7 @@ mod tests {
         };
         let text = result(&shown(Regression::External), true);
         for part in [
-            "Cases       1 of 2 can be used\nEligible    validation1_0   free_tenth\nRejected    candidate2_0   regression_missed   price_cap\n            The regression edit",
+            "Cases       1 of 2 can be used\nEligible    validation1_0   free_tenth\nRejected    candidate2_0   regression_missed   price_cap\n            regression: other_crate\n            The regression edit",
             "\nSlow        candidate1_0   free_tenth\n            A correct edit took 0.7 s",
             "\nNot shown   That the checks notice every mistake.",
         ] {
@@ -332,10 +340,9 @@ mod tests {
             assert!(!result(&shown, true).contains("Slow"));
         }
         let log = result(&shown(Regression::External), false);
-        assert!(
-            !log.contains("free_tenth") && !log.contains("price_cap"),
-            "{log}"
-        );
+        for name in ["free_tenth", "price_cap", "other_crate"] {
+            assert!(!log.contains(name), "{log}");
+        }
         assert!(
             log.contains(
                 "\nEligible    validation1_0\nRejected    candidate2_0   regression_missed\n"
@@ -420,7 +427,7 @@ mod tests {
 
         let answer = |stop: Stop| failed(&stop).map(|(code, reason, _)| (code, reason));
         // Whoever repeats the command later can get a result.
-        for stop in [Stop::Room, Stop::Unhealthy, Stop::Lost(vec![])] {
+        for stop in [Stop::Room(None), Stop::Unhealthy, Stop::Lost(vec![])] {
             assert_eq!(answer(stop), Some((3, "incomplete")));
         }
         for stop in [Stop::Unattended, Stop::Declined] {

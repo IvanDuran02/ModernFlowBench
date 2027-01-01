@@ -135,7 +135,7 @@ def prepare(project, stack):
     blobs = sorted([sha("discovery"), *(inventory[f"{part}_digest"] for part in ("snapshot", "exclusions", "context_index"))])
     manifest = dict(schema_version="1.0", kind="manifest", producer="preflight_3", created_ms=2,
                     artifact_kind="inventory", artifact_digest=digest(inventory), inputs=[], blobs=blobs)
-    limits = dict(memory_bytes=512 << 20, scratch_bytes=256 << 20, tasks=48, cpu_percent=100, timeout_seconds=30)
+    limits = dict(memory_bytes=512 << 20, scratch_bytes=256 << 20, tasks=1024, cpu_percent=100, timeout_seconds=30)
     record = dict(
         format="prepared-environment-1", platform="linux-x86_64", unpinned=["/usr"], limits=limits,
         manifest_digest=digest(manifest), snapshot_digest=digest(tree(project)), driver_digest=sha("preparation"),
@@ -442,12 +442,16 @@ def derive_run(fixture, plan, plan_objects, setup):
     return dict(digest=root, setup=setup, trials=trials, objects=dict(objects), unrun=dict(digest=cell, objects=unused))
 
 
-def subscription_run(bundle, setup, fixture):
+def subscription_run(bundle, setup, fixture, waits):
     """Two attempts on the first place, with one reset in between. Then two that
-    ran out of time while the model was busy. The last worker had finished its
-    edit before the reply to its last request was there."""
+    ran out of time while the model was busy, after these waits. The last worker
+    had finished its edit before the reply to its last request was there."""
     plan = bundle["plan_digest"]
     record = json.loads(bundle["objects"][plan])
+    # Only a plan with this number gives back what an attempt had to wait.
+    config = json.loads(bundle["objects"][record["policy_digest"]])["config"]
+    back = 1000 * config["subscription"].get("provider_wait_seconds", 0)
+    waits = [1000, 0, *waits, 0]
     setup = deepcopy(setup)
     setup["limits"]["inference"].update(requests=3, units=3)
     run = "run_" + setup["stamp"]["namespace"]
@@ -476,7 +480,7 @@ def subscription_run(bundle, setup, fixture):
     calls += [[dict(early, operation=a * 64), dict(late, operation=b * 64)] for a, b in ("34", "56", "89")]
     # The same request was sent again after its first reply broke off.
     calls[3].insert(1, dict(late, outcome="broken", operation="7" * 64))
-    limit = record["cell_limit"]
+    limits = [record["cell_limit"] + min(wait, back) for wait in waits]
     known_tokens = [(known(8), known(4)), (known(16), known(8)), *[(dict(lost, reason="partial"), lost)] * 3]
     # The last worker adds the missing band. Nobody gave it a file to manage.
     band = 'UPTO(5, "4")\nUPTO(20, "9")\nUPTO(30, "15")\n'
@@ -487,7 +491,7 @@ def subscription_run(bundle, setup, fixture):
               json.loads(text).get("kind") == "suite")
     for ordinal, rows in enumerate(calls):
         repeat, late = ordinal == 1, ordinal > 1
-        found, duration = Objects(), [2000, 3000, limit + 20000, limit + 20000, 2500][ordinal]
+        found, duration = Objects(), [2000, 3000, limits[2] + 20000, limits[3], 2500][ordinal]
         name = "12569"[ordinal] * 32
         answer, edit_digest, blobs, tested = keep_work(found, nothing if ordinal < 4 else finished, fixture["project"])
         retry = "1" * 32 if repeat else None
@@ -502,7 +506,7 @@ def subscription_run(bundle, setup, fixture):
             managed=[], marked=None, **(dict(omitted=dict(files=0, bytes=0, folders=dict(
                 paths={}, caches={}, unlisted=0))) if edit_digest else dict(omitted_reason="no_capture")),
             window_digest=("8" if ordinal else "7") * 64, retry_of=retry,
-            gap_ms=known(60000) if repeat else na, allowance_wait_ms=known([1000, 0, 0, 1000, 0][ordinal]),
+            gap_ms=known(60000) if repeat else na, allowance_wait_ms=known(waits[ordinal]),
             provider_limit=None if ordinal else "allowance", observed=observed, calls=rows))
         # Only the accepted calls used tokens. No call reported the subsets.
         # Nobody knows what an open call or one with a broken reply used.
@@ -531,8 +535,8 @@ def subscription_run(bundle, setup, fixture):
     place = record["schedule"][0]
     rows = [dict(attempt="1" * 32, place=place, end="interrupted", provider_limit="allowance"),
             dict(attempt="2" * 32, place=place, end="exited", expected=dict(phase="failed")),
-            *(dict(attempt=name * 32, place=record["schedule"][cell], end="timeout", waited=waited,
-                   expected=dict(phase="failed")) for name, cell, waited in [("5", 1, False), ("6", 2, True)]),
+            *(dict(attempt=name * 32, place=record["schedule"][cell], end="timeout", excused=waits[cell + 1] > back,
+                   expected=dict(phase="failed")) for name, cell in [("5", 1), ("6", 2)]),
             dict(finished, attempt="9" * 32, place=record["schedule"][3], end="collected")]
     derive_grades(dict(fixture, trials=rows), result, regrade=False)
     # By hand: the 1 s wait is inside the first 2 s. Then 60 s away, then 3 s.
@@ -730,7 +734,7 @@ def derive_grades(fixture, run, regrade=True, pin=None):
                 reason = "verified" if all(r in met or not r["mandatory"] for r in required) else "requirement"
                 if regression == "major":
                     reason = "regression"
-        elif row.get("provider_limit") or row.get("waited"):
+        elif row.get("provider_limit") or row.get("excused"):
             reason = "infra"
         elif row["expected"]["phase"] == "failed":
             reason = "task_timeout" if row["end"] == "timeout" else "abandoned"
@@ -835,11 +839,16 @@ def validate(objects):
 portable = check(bundles["portable"], fixture, dict(request, config=dict(request["config"], repetitions=3)))
 declaration = dict(billing="subscription", provider_digest=sha("provider"), account_digest=sha("account"),
                    destination_digest=sha("destination"), harness_build_digest=sha("worker"),
-                   settings_digest=sha("settings"), repository="none", calls_per_attempt=3, max_retries=1)
+                   settings_digest=sha("settings"), repository="none", calls_per_attempt=3, max_retries=1,
+                   provider_wait_seconds=600)
 subscription_request = dict(request, expected=dict(request["expected"], effort="low"),
                             config=dict(request["config"], config_version="subscription-1",
                                         max_spend_usd_micros=None, subscription=declaration))
 assert check(bundles["subscription"], fixture, subscription_request) == portable
+# Earlier versions did not give back what an attempt had to wait for its provider.
+earlier = deepcopy(subscription_request)
+del earlier["config"]["subscription"]["provider_wait_seconds"]
+assert check(bundles["earlier"], fixture, earlier) == portable
 # A model without levels of effort. The provider decides, so nothing may claim a match.
 unset = dict(subscription_request, expected=dict(subscription_request["expected"], effort=None))
 assert check(bundles["unset_effort"], fixture, unset) == portable
@@ -924,7 +933,8 @@ for grade, actual in zip(pinned, bundles["pinned"], strict=True):
     named += broken
 assert named, "an example with a reason"
 
-subscribed = subscription_run(bundles["subscription"], setup, fixture)
+subscribed = subscription_run(bundles["subscription"], setup, fixture, [600_000, 600_001])
+earlier = subscription_run(bundles["earlier"], setup, fixture, [0, 1000])
 
 
 def is_valid(document):
@@ -944,18 +954,21 @@ for trial, end in zip(subscribed["trials"][2:], ["timeout", "timeout", "collecte
 unusable = dict(late, end="unusable", edit_digest=None, omitted_reason="no_capture")
 del unusable["omitted"]
 assert is_valid(unusable), "An edit that nobody can store is the worker's own as well"
-subscription_journal(subscribed)
-validate(subscribed["combined"]["objects"])
-for trial in subscribed["trials"]:
-    for grade in trial["grades"]:
-        validate(grade["objects"])
-        validate(grade["cell"]["objects"])
-for part, stored in zip([subscribed, *subscribed["trials"]],
-                        [bundles["subscription_run"], *bundles["subscription_run"]["trials"]], strict=True):
-    validate(part["objects"])
-    for id, text in part["objects"].items():
-        assert stored["objects"].get(id) == text, f"Rust did not store {text}"
-assert subscribed == bundles["subscription_run"]
+for derived, actual in [(subscribed, bundles["subscription_run"]), (earlier, bundles["earlier_run"])]:
+    subscription_journal(derived)
+    validate(derived["combined"]["objects"])
+    for trial in derived["trials"]:
+        for grade in trial["grades"]:
+            validate(grade["objects"])
+            validate(grade["cell"]["objects"])
+    for part, stored in zip([derived, *derived["trials"]], [actual, *actual["trials"]], strict=True):
+        validate(part["objects"])
+        for id, text in part["objects"].items():
+            assert stored["objects"].get(id) == text, f"Rust did not store {text}"
+    assert derived == actual
+    reasons = [json.loads(t["grades"][0]["objects"][t["grades"][0]["digest"]])["outcome"]["reason"]
+               for t in derived["trials"][2:4]]
+    assert reasons == ["task_timeout", "infra"]
 
 # Every private format has an example. These changes make each one invalid.
 samples["edit-2"] = dict(format="edit-2", files={"rates": "link " + sha("./src/parcel.c"),
@@ -975,20 +988,32 @@ previous["generated_dirs"]["names"] = [".cache", ".dart_tool", ".mypy_cache", ".
 private.validate(previous)
 private.validate(dict(early, omitted_reason="legacy_plan"))
 private.validate(samples["trial-1"])
+# With the usual minute, the longest attempt fills a day. Without the wait it has more time of its own.
+longest = deepcopy(samples["plan-policy-2"])
+longest["config"]["timeout_seconds"] = 85_740
+private.validate(longest)
+longest["config"]["timeout_seconds"] = 86_340
+del longest["config"]["subscription"]["provider_wait_seconds"]
+private.validate(longest)
 private.validate(dict(samples["verifier-1"], recipe="rewards"))
 private.validate(dict(samples["isolated-grade-evidence-1"], calls=None))
 private.validate(dict(samples["isolated-grade-evidence-1"], calls=[]))
-for seen in ["unlinked", dict(outside="memory"), *(dict(outside=dict(processors=share)) for share in [0, 100])]:
+for seen in ["unlinked", dict(outside="memory"), *(dict(outside=dict(processors=share)) for share in [0, 100]),
+             *(dict(stopped=limit) for limit in ["time", "memory", "processes"]),
+             dict(refused=dict(processes=1, answers=None)),
+             dict(refused=dict(processes=1024, answers=[["a", "1"], ["b", None]]))]:
     private.validate(dict(format="observation-2", seen=seen))
 pin = dict(format="verifier-2", question_timeout_seconds=2, prepared_digest="a" * 64, snapshot_digest="b" * 64,
            script_digest="c" * 64, isolation="bubblewrap", probe={"rust_function": "cost"},
            regression={"target": "rates", "names": ["small", "zero"]},
            limits=dict(memory_bytes=512 << 20, scratch_bytes=256 << 20, cpu_percent=100,
-                       tasks=48, timeout_seconds=30))
+                       tasks=1024, timeout_seconds=30))
 samples["verifier-2"] = pin
 assert bundles["verifier"] == pin and bundles["verifier_digest"] == digest(pin)
 private.validate(pin)
 private.validate(dict(pin, regression=None, probe="executable"))
+# An older suite keeps its own limit. New ones get the most that is allowed.
+private.validate(dict(pin, limits=dict(pin["limits"], tasks=48)))
 private.validate(dict(pin, probe={"rust_source": "fn main() {}"}))
 private.validate(dict(samples["frozen-suite-1"], format="frozen-suite-2", verifier=pin))
 samples["profile-components-1"] = fixture["components"]
@@ -1029,7 +1054,10 @@ invalid = {
         lambda d: d.update(format="observation-1"), lambda d: d.update(format="observation-3"),
         *(lambda d, seen=seen: d.update(seen=seen) for seen in [
             "broken", "lost", "unresolved", dict(answers=[]), dict(unlinked="ghost"), dict(unresolved=None),
-            "outside", dict(outside="disk"), dict(outside=dict(memory=1)),
+            "outside", dict(outside="disk"), dict(outside=dict(memory=1)), "stopped", dict(stopped="disk"), "refused",
+            *(dict(refused=dict(processes=most, answers=None)) for most in [0, 1025, None]),
+            *(dict(refused=dict(processes=1024, answers=rows)) for rows in [[], [["a", "1"]], "none"]),
+            dict(refused=dict(processes=1024)), dict(refused=dict(answers=None)),
             *(dict(outside=dict(processors=share)) for share in [-1, 101, 0.5, "42", None]),
             *(dict(unresolved=name) for name in ["", "gh ost", "2x", "-x", "g" * 65])])],
     "workflow-1": [lambda d: d.update(workflow="factory")],
@@ -1064,6 +1092,9 @@ invalid = {
         lambda d: d["config"]["subscription"].update(repository="commit"),
         lambda d: d["config"]["subscription"].update(billing="metered"),
         lambda d: d["config"]["subscription"].update(calls_per_attempt=10001),
+        lambda d: d["config"]["subscription"].update(provider_wait_seconds=601),
+        lambda d: d["config"]["subscription"].update(provider_wait_seconds=None),
+        lambda d: d["config"].update(timeout_seconds=85_741),
         lambda d: d["config"]["subscription"].update(max_retries=2)],
     "locked-plan-3": [
         lambda d: d.pop("activity_rules_digest"), lambda d: d.update(format="locked-plan-2"),
@@ -1169,7 +1200,7 @@ invalid = {
         lambda d: d.update(probe="rust_function"), lambda d: d["probe"].update(rust_function="cost()"),
         lambda d: d["regression"].update(names=[]), lambda d: d["regression"].update(target="--all"),
         lambda d: d["regression"].update(names=["same", "same"]), lambda d: d.pop("regression"),
-        lambda d: d["limits"].update(tasks=65), lambda d: d["limits"].update(cpu_percent=99),
+        lambda d: d["limits"].update(tasks=1025), lambda d: d["limits"].update(cpu_percent=99),
         lambda d: d["limits"].update(memory_bytes=500000000), lambda d: d["limits"].update(scratch_bytes=1048577),
         *(lambda d, k=k: d["limits"].update({k: 0}) for k in pin["limits"])],
     "verifier-1": [

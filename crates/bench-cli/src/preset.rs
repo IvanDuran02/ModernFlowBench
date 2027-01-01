@@ -8,8 +8,8 @@ use crate::trial::{
 use modernflowbench_core::{
     inventory::digest,
     suite::{
-        Billing, Id, Identity, Limits as Worker, Locked, MAX_OPERATIONS, Quota, Refusal,
-        Repository, Sha, Subscription, import_json,
+        Billing, Id, Identity, Limits as Worker, Locked, MAX_OPERATIONS, PROVIDER_WAIT_SECONDS,
+        Quota, Refusal, Repository, Sha, Subscription, import_json,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -239,6 +239,7 @@ impl Preset {
             calls_per_attempt: self.calls_per_attempt,
             max_retries: self.max_retries,
             model: Some(self.model.clone()),
+            provider_wait_seconds: Some(PROVIDER_WAIT_SECONDS),
         }
     }
 
@@ -248,8 +249,10 @@ impl Preset {
     pub fn belongs(&self, plan: &Locked) -> bool {
         plan.subscription().is_some_and(|route| {
             let mut own = self.subscription(&route.harness_build_digest, &route.settings_digest);
-            // Plans of earlier versions do not have the exact name.
+            // Plans of earlier versions do not have the exact name, or they
+            // count a wait as time of the attempt.
             own.model = own.model.filter(|_| route.model.is_some());
+            own.provider_wait_seconds = route.provider_wait_seconds;
             *route == own
         }) && *plan.expected() == self.identity()
     }

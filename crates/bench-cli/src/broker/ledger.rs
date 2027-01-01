@@ -306,12 +306,11 @@ impl Store {
         // A peer's pause can outlast this attempt even when it leaves
         // time for the peer. The unsent operation has been rolled back.
         match (status, lease.subscription) {
-            (Err(Error::Throttled(until)), Some(grant)) if until >= grant.deadline => {
-                if until.saturating_sub(now) >= grant.timeout_ms {
-                    return Err(subscription::stop_plan(&self.db, lease)?);
-                }
-                Err(Error::RetryTooLate(until))
-            }
+            (Err(Error::Throttled(until)), Some(grant)) => Err(match grant.pause(now, until) {
+                subscription::Pause::Fits => Error::Throttled(until),
+                subscription::Pause::TooLate => Error::RetryTooLate(until),
+                subscription::Pause::Never => subscription::stop_plan(&self.db, lease)?,
+            }),
             (result, _) => result,
         }
     }

@@ -13,7 +13,7 @@ use modernflowbench_core::{
     Outcome,
     score::{Observation, Reducer},
     suite::{
-        CellRecord, End, Grade, Outside, Refusal, Sha, Trial,
+        CellRecord, End, Grade, Locked, Outside, Refusal, Sha, Trial,
         activity::{Activity, Reading, Summary},
     },
 };
@@ -264,7 +264,12 @@ impl Place {
     }
 }
 
-fn details(trial: &Trial, grade: &Grade, activity: Option<Activity>) -> Result<Attempt> {
+fn details(
+    plan: &Locked,
+    trial: &Trial,
+    grade: &Grade,
+    activity: Option<Activity>,
+) -> Result<Attempt> {
     let record = grade.record();
     let checks = record["checks"]
         .as_array()
@@ -278,7 +283,7 @@ fn details(trial: &Trial, grade: &Grade, activity: Option<Activity>) -> Result<A
         })
         .collect::<Result<_>>()?;
     Ok(Attempt {
-        provider: Provider::new(trial)?,
+        provider: Provider::new(plan, trial)?,
         grading: None,
         end: trial.report().end,
         operations: trial.report().operations.len(),
@@ -433,7 +438,7 @@ impl Report {
             for found in view.attempts(cell)? {
                 provisional |= found.provisional;
                 let (grades, grade) = (found.grades, &found.grade);
-                let mut attempt = details(&found.trial, grade, found.activity)?;
+                let mut attempt = details(plan, &found.trial, grade, found.activity)?;
                 if agent.is_some() && view.sealed && regrade.is_none() {
                     attempt.grading = Some(Grading {
                         grades,

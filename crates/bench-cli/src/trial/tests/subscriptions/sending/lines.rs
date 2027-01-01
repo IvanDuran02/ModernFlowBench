@@ -429,16 +429,52 @@ fn a_worker_is_heard_again_when_there_is_room() {
     check((true, 60, None), work, send, tell, &expected);
 }
 
+/// What the coordinator makes of the rest of a line, with this many milliseconds
+/// left and after this was heard.
+fn rest_of_line(
+    program: Option<&Installed>,
+    plan: &Locked,
+    stream: &UnixStream,
+    left: i64,
+    heard: Heard,
+) -> Option<Ended<String>> {
+    let deadline = boot_ms() + left;
+    let mut quiet = |_| {};
+    let mut talk = Talk {
+        program,
+        pool: None,
+        db: &Connection::open_in_memory().unwrap(),
+        plan,
+        stream,
+        session: "one",
+        heard: Mutex::new(heard),
+        halt: &|_| true,
+        after: 0,
+        offline: Default::default(),
+        breaks: Default::default(),
+        cancel: &never(),
+        watch: Watch::new(Reading::now(), TimeLimit::at(deadline)),
+        timing: Default::default(),
+        on_wait: RefCell::new(&mut quiet),
+        remaining: 1,
+        pending: Some((1, 3)),
+        summary: None,
+        operations: 1,
+        recorder: None,
+    };
+    talk.rest_of_line(None)
+}
+
 /// The deadline wins over that wait. A connection that has ended needs none, and
 /// neither does more than anybody can check, or no line at all.
 #[test]
 fn nobody_waits_for_the_rest_of_a_line_that_cannot_count() {
     let plan = plan(60, 3);
-    for (case, seconds, over) in [
-        ("late", 0, false),
-        ("closed", 60, true),
-        ("full", 60, false),
-        ("nothing", 60, false),
+    for (case, left, over) in [
+        ("late", 50, false),
+        ("closed", 60_000, true),
+        ("full", 60_000, false),
+        ("nothing", 60_000, false),
     ] {
         let (stream, mut worker) = UnixStream::pair().unwrap();
         let mut heard = Heard::default();
@@ -450,37 +486,42 @@ fn nobody_waits_for_the_rest_of_a_line_that_cannot_count() {
         // A worker that is still there, unless this drops it.
         let kept = (case != "closed").then_some(worker);
         let begun = boot_ms();
-        let deadline = begun + 50 + 1000 * seconds;
-        let mut quiet = |_| {};
-        let mut talk = Talk {
-            program: None,
-            pool: None,
-            db: &Connection::open_in_memory().unwrap(),
-            plan: &plan,
-            stream: &stream,
-            session: "one",
-            heard: Mutex::new(heard),
-            halt: &|_| panic!("no answer"),
-            deadline,
-            last_reply: deadline,
-            offline: None,
-            breaks: Default::default(),
-            cancel: &never(),
-            watch: Watch::new(watch::Reading::now()),
-            timing: Default::default(),
-            on_wait: RefCell::new(&mut quiet),
-            remaining: 1,
-            pending: Some((1, 3)),
-            summary: None,
-            operations: 1,
-            recorder: None,
-        };
-        let end = talk.rest_of_line(None);
+        let end = rest_of_line(None, &plan, &stream, left, heard);
         // Without the deadline this takes one and a half seconds.
         assert!(boot_ms() - begun < 1_400, "{case}");
         assert_eq!(end.is_some(), over, "{case}");
         drop(kept);
     }
+}
+
+/// The relay can write at any moment between two steps of the coordinator. What
+/// it says is never lost because of that.
+#[test]
+fn one_look_decides_about_the_rest_of_a_line() {
+    let program = Path::new("/usr/bin/true");
+    let plan = pinned_for(program, 60);
+    let agent = Installed::labelled(program, plan.expected(), None).unwrap();
+    let begins = opening("one");
+    // It begins right after the look that finds nothing. The stop comes next, and
+    // it can close the connection as well. So this says nothing any more.
+    let (stream, mut worker) = UnixStream::pair().unwrap();
+    let line = begins.clone();
+    ON_LOOK.set(Some(Box::new(move || {
+        worker.write_all(line.as_bytes()).unwrap();
+        std::mem::forget(worker);
+    })));
+    let end = rest_of_line(Some(&agent), &plan, &stream, 60_000, Heard::default());
+    assert_eq!(end, None);
+    // The rest comes in time, but this computer stands still after a look.
+    let (stream, mut worker) = UnixStream::pair().unwrap();
+    worker.write_all(begins.as_bytes()).unwrap();
+    ON_LOOK.set(Some(Box::new(move || {
+        worker.write_all(b"\"answer\":\"done\"}\n").unwrap();
+        sleep(Duration::from_millis(1_600));
+        std::mem::forget(worker);
+    })));
+    let end = rest_of_line(Some(&agent), &plan, &stream, 60_000, Heard::default());
+    assert_eq!(end, Some(Ok("done".into())));
 }
 
 /// The worker reads only the beginning of the reply, and then it is done.

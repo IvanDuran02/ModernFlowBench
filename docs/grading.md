@@ -40,9 +40,9 @@ If the worker leaves exactly the same tree as a control, including the no-op, th
 | `fail` | `requirement` | A mandatory requirement lacks a passing answer. |
 | `fail` | `regression` | A check that passed on the unchanged project now fails. Every authored regression check vetoes success and counts as major. This reason takes precedence even when new behavior fails too. |
 | `fail` | `build_break` | The edit breaks the build twice. Both unchanged builds succeed and agree. |
-| `fail` | `task_timeout` | The trial timed out without a provider wait. |
+| `fail` | `task_timeout` | The trial timed out. If it had to wait for its provider, it [got all of that time back](trials.md#time-spent-waiting-for-the-provider). |
 | `fail` | `abandoned` | The trial ended as `exited`, `protocol`, `refused` or `unusable`. This follows the recorded `failed` phase. Even a request without prior approval ends as `refused`. Check the grants before launch. |
-| `invalid` | `infra` | The coordinator observed a provider limit end a [subscription trial](trials.md#subscription-trials), or the deadline expired after a measured provider wait. Only the first case can qualify for a repeat. |
+| `invalid` | `infra` | The coordinator observed a provider limit end a [subscription trial](trials.md#subscription-trials), or it timed out after [waiting longer for the provider than comes back](trials.md#time-spent-waiting-for-the-provider), which is 10 minutes. Only the first case can qualify for a repeat. In a plan of an earlier version nothing comes back, so there any wait excuses a timeout. |
 | `invalid` | `grader` | The driver was lost, changed identity, exceeded the answer limits, returned malformed checks or could not reproduce a healthy baseline. Check the driver and its tools. |
 | `invalid` | `uncertain` | The driver returned different complete observations or contradicted a calibrated control for the same tree. Inspect the edit for instability. |
 | `invalid` | `uncertain` | The trial ended as `out_of_memory`, `unsettled`, `interrupted` or `cancelled` after launch without evidence of a terminal provider limit. Review the [trial evidence](trials.md#how-a-trial-ends). |

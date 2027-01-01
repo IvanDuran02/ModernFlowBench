@@ -3,8 +3,8 @@
 use super::{Place, Result, Time};
 use crate::{preset::Preset, remote::quota_unit, trial::harness::approved_version};
 use modernflowbench_core::suite::{
-    CallOutcome, CellRecord, Id, Locked, Measure, Missing, ProviderCall, ProviderLimit, Refusal,
-    Trial,
+    CallOutcome, CellRecord, End, Id, Locked, Measure, Missing, ProviderCall, ProviderLimit,
+    Refusal, Trial,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -25,6 +25,9 @@ pub(super) struct Agent {
     pub account: String,
     /// What one unit of the allowance is, if this program knows it.
     pub quota_unit: Option<&'static str>,
+    /// Each attempt gets back so much of its time for waiting. Nothing in a plan
+    /// of an earlier version.
+    pub provider_wait_seconds: Option<u64>,
 }
 
 impl Agent {
@@ -41,6 +44,7 @@ impl Agent {
             provider: agent.subscription.provider.clone(),
             account: agent.subscription.account.clone(),
             quota_unit: quota_unit(&agent.subscription.destination),
+            provider_wait_seconds: route.and_then(|route| route.provider_wait_seconds),
         }
     }
 }
@@ -111,6 +115,10 @@ pub(super) struct Provider {
     pub gap_ms: Measure<u64>,
     /// Part of the elapsed time.
     pub waiting_ms: Measure<u64>,
+    /// How far that moved the deadline.
+    pub returned_ms: Measure<u64>,
+    /// It ran out of time, but it had to wait for longer than it got back.
+    pub excused_timeout: bool,
     /// How much of the allowance the calls used, in the provider's own unit.
     pub quota_units: Measure<u64>,
     /// Accepted calls in which the harness asked for a summary.
@@ -129,7 +137,7 @@ fn summary(call: &ProviderCall) -> Measure<u64> {
 }
 
 impl Provider {
-    pub fn new(trial: &Trial) -> Result<Option<Self>> {
+    pub fn new(plan: &Locked, trial: &Trial) -> Result<Option<Self>> {
         let Some(provider) = trial.provider() else {
             return Ok(None);
         };
@@ -154,10 +162,15 @@ impl Provider {
         answers.models = named(models);
         let accepted = provider.calls.iter();
         let accepted = accepted.filter(|call| call.outcome == CallOutcome::Accepted);
+        let waiting_ms = provider.allowance_wait_ms;
+        let waited = waiting_ms.value().copied();
         Ok(Some(Self {
             elapsed: Time::new(report.duration_ms, report.paused_ms, report.pause_reason()),
             gap_ms: provider.gap_ms,
-            waiting_ms: provider.allowance_wait_ms,
+            waiting_ms,
+            returned_ms: waited.map_or(waiting_ms, |ms| Measure::known(plan.given_back_ms(ms))),
+            excused_timeout: report.end == End::Timeout
+                && waited.is_some_and(|ms| plan.excuses(ms)),
             quota_units: Measure::sum(provider.work().map(|call| call.quota_units))?,
             summary_calls: Measure::sum(accepted.map(summary))?,
             limit: provider.provider_limit,
@@ -203,6 +216,8 @@ impl Tokens {
 pub(super) struct Usage {
     pub second_attempts: usize,
     pub waiting_ms: Measure<u64>,
+    pub returned_ms: Measure<u64>,
+    pub excused_timeouts: usize,
     pub quota_units: Measure<u64>,
     pub summary_calls: Measure<u64>,
     #[serde(flatten)]
@@ -230,6 +245,8 @@ impl Usage {
         Ok(Self {
             second_attempts,
             waiting_ms: Measure::sum(attempts.iter().map(|a| a.waiting_ms))?,
+            returned_ms: Measure::sum(attempts.iter().map(|a| a.returned_ms))?,
+            excused_timeouts: attempts.iter().filter(|a| a.excused_timeout).count(),
             quota_units: Measure::sum(worked.map(|a| a.quota_units))?,
             summary_calls: Measure::sum(answered.map(|a| a.summary_calls))?,
             tokens: Tokens::sum(&tokens)?,
@@ -244,7 +261,7 @@ pub(super) mod tests {
     use crate::preset::tests::example;
     use crate::report::Attempt;
     use modernflowbench_core::suite::{
-        End, Missing,
+        Locked, Missing, ObservedControls, Proof, ProviderReport, Quota, Report, Run,
         fixture::{self, Fixture, Parcel},
     };
     use serde_json::json;
@@ -261,6 +278,8 @@ pub(super) mod tests {
                 elapsed: Time::new(Some(1500), Some(0), None),
                 gap_ms: Measure::unknown(Missing::NotApplicable),
                 waiting_ms,
+                returned_ms: waiting_ms,
+                excused_timeout: false,
                 quota_units: match worked == accepted {
                     true => known(5 * accepted as u64),
                     false => Measure::unknown(Missing::Missing),
@@ -334,8 +353,72 @@ pub(super) mod tests {
                 assert_eq!(agent.harness_version, version);
                 assert_eq!(agent.harness_version_source, source);
                 assert_eq!(agent.quota_unit, unit);
+                assert_eq!(agent.provider_wait_seconds, Some(600));
             }
         }
+    }
+
+    /// An attempt in which somebody waited this long, and how it ended.
+    fn waited(plan: &Locked, ms: Measure<u64>, end: End) -> Provider {
+        let mut setup = fixture::setup();
+        setup.limits.inference = Some(Quota::calls(3));
+        let call = ProviderCall::unreported(
+            "a".repeat(64).try_into().unwrap(),
+            CallOutcome::Accepted,
+            known(1),
+        );
+        let report = Report {
+            attempt: "1".repeat(32).try_into().unwrap(),
+            cell: 0,
+            end,
+            detail: None,
+            duration_ms: ms.value().map(|_| 1000 * plan.longest_seconds()),
+            paused_ms: ms.value().map(|_| 0),
+            omitted: None,
+            operations: vec![call.operation.clone()],
+            answer: None,
+            exit_code: (end == End::Exited).then_some(1),
+            oom_kills: ms.value().map(|_| 0),
+            proof: Proof::Emptied,
+        };
+        let provider = ProviderReport {
+            window_digest: "8".repeat(64).try_into().unwrap(),
+            retry_of: None,
+            gap_ms: Measure::unknown(Missing::NotApplicable),
+            allowance_wait_ms: ms,
+            provider_limit: None,
+            observed: ObservedControls::default(),
+            calls: vec![call],
+        };
+        let run = Run::new(plan, setup).unwrap();
+        let trial = run.record_subscription(plan, report, None, provider);
+        Provider::new(plan, &trial.unwrap()).unwrap().unwrap()
+    }
+
+    #[test]
+    fn only_a_timeout_after_more_waiting_than_came_back_is_excused() {
+        let plan = fixture::subscription_plan();
+        let earlier = fixture::earlier_subscription_plan(fixture::subscription_request());
+        for (plan, ms, back, excused) in [
+            (&plan, 0, 0, false),
+            (&plan, 1, 1, false),
+            (&plan, 600_000, 600_000, false),
+            (&plan, 600_001, 600_000, true),
+            (&earlier, 0, 0, false),
+            (&earlier, 1, 0, true),
+        ] {
+            for end in [End::Timeout, End::Exited] {
+                let shown = waited(plan, known(ms), end);
+                let excused = excused && end == End::Timeout;
+                assert_eq!(shown.waiting_ms, known(ms));
+                assert_eq!(shown.returned_ms, known(back));
+                assert_eq!(shown.excused_timeout, excused, "{ms} {end:?}");
+            }
+        }
+        // After a crash nobody knows how long it took.
+        let unknown = Measure::unknown(Missing::Missing);
+        let shown = waited(&plan, unknown, End::Interrupted);
+        assert_eq!((shown.returned_ms, shown.excused_timeout), (unknown, false));
     }
 
     #[test]
@@ -404,6 +487,17 @@ pub(super) mod tests {
             (used.answers.calls.broken, used.answers.unnamed_calls),
             (6, 6)
         );
+
+        // Each attempt gets back what its plan allows.
+        let mut late = attempt(accepted, known(700_000));
+        let provider = late.provider.as_mut().unwrap();
+        (provider.returned_ms, provider.excused_timeout) = (known(600_000), true);
+        let used = sum(&[worked(known(1)), place(known(1), vec![late]), idle()]);
+        assert_eq!(
+            (used.waiting_ms, used.returned_ms),
+            (known(700_150), known(600_150))
+        );
+        assert_eq!(used.excused_timeouts, 1);
 
         let both = vec![attempt(refused, known(1)), attempt(accepted, known(2))];
         let used = sum(&[worked(known(10)), place(known(5), both)]);

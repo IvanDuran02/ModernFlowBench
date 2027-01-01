@@ -70,7 +70,8 @@ pub use freeze::{Cases, Environment, MAX_BLOB, Rejection, Suite, Validated};
 pub use grade::{Controls, Grade, Grader};
 pub use plan::{
     Billing, Cell, Config, Draft, Exclusion, GeneratedDirs, Identity, Locked, MAX_LEASE_SECONDS,
-    Repository, Request, Subscription, TRIAL_GRACE_SECONDS,
+    MAX_TIMEOUT_SECONDS, PROVIDER_WAIT_SECONDS, Repository, Request, Subscription,
+    TRIAL_GRACE_SECONDS,
 };
 pub use profile::{Profile, Start, unreviewed};
 pub use records::{Id, Namespace, Objects, Sha, Stamp};

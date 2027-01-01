@@ -6,7 +6,9 @@ use modernflowbench_core::suite::{
     CallOutcome, CellRecord, Draft, Driver, End, File, Grade, Grader, Locked, Measure, Missing,
     Objects, Observation, ObservedControls, Omitted, Profile, Proof, ProviderCall, ProviderLimit,
     ProviderReport, Query, Quota, Report, Request, Result, Run, Sha, Stamp, Tree, Trial,
-    fixture::{Fixture, Parcel, Prepared, request, setup, subscription_request},
+    fixture::{
+        Fixture, Parcel, Prepared, earlier_subscription_plan, request, setup, subscription_request,
+    },
     prepared::LIMITS,
     verification::{Probe, RustTests, Verification},
 };
@@ -27,9 +29,14 @@ fn confirm(draft: Draft) -> Result<(Locked, Value)> {
     let objects = draft.lock(&digest)?.objects();
     // Reopening has to work from the digest and these objects alone.
     let plan = Locked::reopen(&digest, |id| Some(objects.get(id)?.to_vec()))?;
-    let bundle =
-        json!({"plan_digest":plan.draft().digest(),"review":review,"objects":texts(&objects)});
+    let bundle = bundle(&plan);
+    assert_eq!(bundle["review"], review);
     Ok((plan, bundle))
+}
+
+fn bundle(plan: &Locked) -> Value {
+    let draft = plan.draft();
+    json!({"plan_digest":draft.digest(),"review":draft.review(),"objects":texts(&plan.objects())})
 }
 
 fn cell(row: &CellRecord) -> Value {
@@ -86,7 +93,8 @@ fn finished(plan: &Locked, run: &Run) -> Result<(Trial, String)> {
     Ok((trial, result))
 }
 
-fn subscribed(plan: &Locked) -> Result<Value> {
+/// Two of these attempts ran out of time after waiting this long.
+fn subscribed(plan: &Locked, waits: [u64; 2]) -> Result<Value> {
     let mut settings = setup();
     settings.limits.inference = Some(Quota::calls(3));
     let run = Run::new(plan, settings)?;
@@ -161,9 +169,10 @@ fn subscribed(plan: &Locked) -> Result<Value> {
         trials.push(graded(&trial, &grade));
     }
     // The model was still busy at the deadline, so nobody knows what the last
-    // call used. A measured wait before that is not the worker's fault. There
-    // the reply before broke off, and the same request was sent again.
-    for (cell, waited) in [(1, 0), (2, 1000)] {
+    // call used. A wait before that moved the deadline, if the plan says so. Only
+    // what did not come back is not the worker's fault. In the second one a
+    // reply broke off, and the same request was sent again.
+    for (cell, waited) in [(1, waits[0]), (2, waits[1])] {
         let ids = [2 * cell + 1, 2 * cell + 2].map(|n| n.to_string().repeat(64));
         let [first, last] = ids.map(Sha::try_from);
         let missing = Measure::unknown(Missing::Missing);
@@ -172,7 +181,7 @@ fn subscribed(plan: &Locked) -> Result<Value> {
         accepted.input_tokens = Measure::known(8);
         let open = ProviderCall::unreported(last?, CallOutcome::Uncertain, missing);
         let mut calls = vec![accepted, open];
-        if waited > 0 {
+        if cell == 2 {
             let id = "7".repeat(64).try_into()?;
             let broken = ProviderCall::unreported(id, CallOutcome::Broken, missing);
             calls.insert(1, broken);
@@ -182,7 +191,11 @@ fn subscribed(plan: &Locked) -> Result<Value> {
             cell,
             end: End::Timeout,
             detail: None,
-            duration_ms: Some(plan.timeout_seconds() * 1000 + 20_000),
+            duration_ms: Some(
+                plan.timeout_seconds() * 1000
+                    + plan.given_back_ms(waited)
+                    + if cell == 1 { 20_000 } else { 0 },
+            ),
             paused_ms: Some(0),
             omitted: None,
             operations: calls.iter().map(|c| c.operation.clone()).collect(),
@@ -335,12 +348,14 @@ fn main() -> Result<()> {
     let mut unset = subscription_request();
     unset.expected.effort = None;
     let (_, unset_effort) = lock(&fixture, unset)?;
-    let subscription_run = subscribed(&subscription_plan)?;
+    let subscription_run = subscribed(&subscription_plan, [600_000, 600_001])?;
+    let earlier_plan = earlier_subscription_plan(subscription_request());
+    let earlier_run = subscribed(&earlier_plan, [0, 1000])?;
     println!(
         "{}",
         json!({"portable":portable,"full":full,"run":run,"linked":linked,"prepared":prepared,"subscription":subscription,
             "unset_effort":unset_effort,
-            "subscription_run":subscription_run,"pinned":explained,"verifier":verifier,"verifier_digest":verifier.digest()})
+            "subscription_run":subscription_run,"earlier":bundle(&earlier_plan),"earlier_run":earlier_run,"pinned":explained,"verifier":verifier,"verifier_digest":verifier.digest()})
     );
     Ok(())
 }

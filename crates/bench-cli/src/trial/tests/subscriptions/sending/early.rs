@@ -78,27 +78,31 @@ pub(super) fn ended(trial: &Trial) -> (End, &str) {
 /// before that, or a moment too late.
 #[test]
 fn an_answer_in_time_is_graded_however_long_the_call_takes() {
-    let plan = plan(3, 3);
+    let plan = plan(5, 3);
     let pass = solution(&plan);
     let wrong = pass.replacen("refused", "4", 1);
     assert_ne!(pass, wrong);
-    let (soon, late) = (Duration::from_millis(200), Duration::from_millis(3300));
+    let (soon, late) = (Duration::from_millis(200), Duration::from_millis(5300));
+    let moved = Duration::from_millis(500);
     let cases = [
-        (&pass, soon, true, End::Collected, "verified"),
-        (&wrong, soon, true, End::Collected, "requirement"),
-        (&pass, soon, false, End::Collected, "verified"),
+        (&pass, 0, soon, true, End::Collected, "verified"),
+        (&wrong, 0, soon, true, End::Collected, "requirement"),
+        (&pass, 0, soon, false, End::Collected, "verified"),
+        // In time only because of an earlier wait for the provider.
+        (&pass, 4800, moved, true, End::Collected, "verified"),
         // Nobody reads it, because it may have come too late.
-        (&pass, late, true, End::Timeout, "task_timeout"),
-        (&pass, late, false, End::Timeout, "task_timeout"),
+        (&pass, 0, late, true, End::Timeout, "task_timeout"),
+        (&pass, 0, late, false, End::Timeout, "task_timeout"),
     ];
     std::thread::scope(|scope| {
-        for (edit, after, complete, end, grade) in cases {
+        for (edit, waited, after, complete, end, grade) in cases {
             let plan = &plan;
             scope.spawn(move || {
-                twice(|| {
+                let run = || {
                     let fake = finishing(edit.clone(), after);
                     let (mut runner, _dir, broker, _) = start(&fake, plan);
                     let began = boot_ms();
+                    WAITED.set(waited);
                     let mut provider = Counting(vec![], |call: &Call<'_>| {
                         sending_ends(call);
                         sleep(Duration::from_millis(700));
@@ -122,15 +126,16 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
                     if trial.report().paused_ms >= Some(1_000) {
                         return None;
                     }
-                    assert!(boot_ms() - began >= 3_700);
+                    assert!(boot_ms() - began >= 5_700);
                     let name = format!("{after:?} {complete} {grade}");
-                    assert_eq!(ended(&trial).0, end, "{name}");
+                    assert_eq!(ended(&trial).0, end, "{name}: {:?}", trial.report());
                     assert_eq!(provider.0.len(), 1, "{name}");
                     let call = if complete { Accepted } else { Uncertain };
                     assert_eq!(outcomes(&trial), [call], "{name}");
                     assert!(!runner.lost_a_reply(), "{name}");
                     // The rest of the call was no time of the worker.
                     let ms = trial.report().duration_ms.unwrap();
+                    let waited = waited as u64;
                     let receipt = runner.receipts().unwrap().remove(0);
                     let activity = runner.activity(&receipt).unwrap().unwrap();
                     let observed = activity.observed().get().unwrap();
@@ -139,23 +144,28 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
                     assert!(busy[0][1] <= ms, "{name}: {busy:?} {ms}");
                     assert_eq!(
                         trial.provider().unwrap().allowance_wait_ms,
-                        Measure::known(0)
+                        Measure::known(waited)
                     );
                     assert_eq!(trial.report().paused_ms, Some(0), "{name}");
                     if end == End::Collected {
-                        assert!(ms < 3_000, "{name}: {ms}");
+                        assert!(ms < 5_000 + waited, "{name}: {ms}");
+                        // Without the wait this would be too late.
+                        assert!(waited == 0 || ms >= 5_000, "{name}: {ms}");
                         let [Wait::Bill(until)] = waits[..] else {
                             panic!("{name}: {waits:?}")
                         };
-                        assert!(until > began + 3_000, "{name}");
+                        assert!(until > began + 5_000, "{name}");
                     } else {
-                        assert!(ms >= 3_000, "{name}: {ms}");
+                        assert!(ms >= 5_000, "{name}: {ms}");
                         assert_eq!(waits, [], "{name}");
                     }
                     assert_eq!(runner.turn().unwrap().unwrap().cell, 1, "{name}");
                     check_grade(runner, &fake, plan, grade);
                     Some(())
-                })
+                };
+                // A busy computer can stall more than one of them.
+                let run = (0..5).find_map(|_| run());
+                run.expect("every trial was stalled");
             });
         }
     });
@@ -497,15 +507,10 @@ fn an_answer_ends_every_wait_before_another_request() {
         assert_eq!(outcomes(&trial), [*outcome], "{name} {shuts}");
         let evidence = trial.provider().unwrap();
         assert_eq!(evidence.provider_limit, None, "{name} {shuts}");
-        let waited = *evidence.allowance_wait_ms.value().unwrap();
         let ms = trial.report().duration_ms.unwrap();
-        assert!((1..=ms).contains(&waited), "{name} {shuts}: {waited} {ms}");
-        let receipt = runner.receipts().unwrap().remove(0);
-        let activity = runner.activity(&receipt).unwrap().unwrap();
-        let waits = &activity.observed().get().unwrap().provider_limit;
-        assert_eq!(waits.len(), 1, "{name} {shuts}");
-        assert_eq!(waits[0][1] - waits[0][0], waited, "{name} {shuts}");
-        assert!(waits[0][1] <= ms, "{name} {shuts}");
+        let waits = recorded_waits(&runner, &trial);
+        let fits = matches!(waits[..], [[from, to]] if from < to && to <= ms);
+        assert!(fits, "{name} {shuts}: {waits:?} {ms}");
         check_grade(runner, &fake, &plan, grade);
     };
     std::thread::scope(|scope| {

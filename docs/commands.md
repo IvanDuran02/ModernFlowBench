@@ -13,8 +13,8 @@ bench --ci --format json report --run run_dddddddddddddddddddddddddddddddd --tre
 
 Both commands read stored runs. For a run of an installed agent through a
 subscription the report also shows the model that every request asked for,
-the names in the answers, tokens, second attempts and the time spent waiting
-for the provider. See [its fields](report.md#fields-of-private-report-2).
+the names in the answers, tokens, second attempts, the time spent waiting
+for the provider and the timeouts that this excuses. See [its fields](report.md#fields-of-private-report-2).
 Run the [offline check](../scripts/check-report-command.py) after setup
 to exercise the examples in temporary storage. Demo IDs and older unregistered
 journals are unsupported. The original demo and preflight commands still use
@@ -482,7 +482,7 @@ before it does.
 | `--setup FILE` | [What each arm keeps of your setup](suite.md#describe-the-current-setup), a file `profile-components-1`. |
 | `--profiles LIST` | `ordinary` with `bare`, `current` or both, separated by commas. Default `bare,ordinary,current`. |
 | `--repetitions N` | Runs of each task in each arm, 1 to 100, default 1. |
-| `--timeout-seconds N` | Time of each run of the agent, 1 to 86,340, default 900. |
+| `--timeout-seconds N` | Time of each run of the agent, 1 to 85,740, default 900. If it has to wait for the provider, it [gets up to 10 minutes back](trials.md#time-spent-waiting-for-the-provider), so a run with the default can take 25 minutes. |
 
 Keep both files outside of the project, so that the project cannot choose who
 does the work or what is compared. A project with a `README.md` and an

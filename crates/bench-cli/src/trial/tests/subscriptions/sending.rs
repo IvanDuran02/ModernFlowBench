@@ -3,6 +3,7 @@
 mod broken;
 mod early;
 mod lines;
+mod waiting;
 use super::*;
 use broker::{Call, Outcome};
 use tests::installed::{pinned_for, start as start_installed};
@@ -111,21 +112,33 @@ fn nothing_is_sent_if_an_attempt_ends_between_its_records() {
         let late = end == End::Timeout;
         let plan = plan(if late { 2 } else { 1800 }, 3);
         let fake = Fake::new(move |worker, _| {
-            sleep(Duration::from_millis(if late { 1500 } else { 0 }));
-            assert_eq!(worker.ask(1), None);
+            // Only a first call knows when the time is nearly over.
+            assert!(!late || worker.ask(1).is_some());
+            assert_eq!(worker.ask(1 + u64::from(late)), None);
         });
         let (mut runner, _dir, broker, terms) = start(&fake, &plan);
         let (broker, cancel) = (Arc::new(broker), Arc::new(never()));
         let (peer, stop) = (broker.clone(), cancel.clone());
-        RECORDED.set(Some(Box::new(move || match end {
-            End::Interrupted => peer.withdraw_subscription(terms.plan).unwrap(),
-            End::Cancelled => stop.store(true, Ordering::Relaxed),
-            _ => sleep(Duration::from_millis(600)),
-        })));
-        let mut provider = Counting(vec![], |_: &Call<'_>| panic!("sent"));
+        if !late {
+            RECORDED.set(Some(Box::new(move || match end {
+                End::Interrupted => peer.withdraw_subscription(terms.plan).unwrap(),
+                _ => stop.store(true, Ordering::Relaxed),
+            })));
+        }
+        let mut provider = Counting(vec![], |call: &Call<'_>| {
+            assert!(late, "sent");
+            while call.left().unwrap().send > Duration::from_millis(600) {
+                sleep(Duration::from_millis(5));
+            }
+            RECORDED.set(Some(Box::new(|| sleep(Duration::from_millis(900)))));
+            reply(1)
+        });
         let trial = try_next(&mut runner, &broker, &mut provider, &cancel);
-        assert_eq!(outcomes(&trial), [CallOutcome::Unsent]);
-        assert_eq!(broker.calls(), Ok(0));
+        RECORDED.take();
+        let (report, found) = (trial.report(), outcomes(&trial));
+        assert_eq!(found.last(), Some(&CallOutcome::Unsent), "{report:?}");
+        assert_eq!(found.len(), 1 + usize::from(late));
+        assert_eq!(broker.calls(), Ok(u64::from(late)));
         trial
     };
     for end in [End::Interrupted, End::Cancelled, End::Timeout] {
@@ -315,7 +328,10 @@ fn nobody_waits_for_a_late_reply_longer_than_the_approval_lasts() {
 
 /// Until nothing more can be sent, as at the deadline.
 fn sending_ends(call: &Call<'_>) {
+    let began = Instant::now();
     while call.left().is_some_and(|left| !left.send.is_zero()) {
+        // No plan of these tests has more time.
+        assert!(began.elapsed() < Duration::from_secs(60), "no deadline");
         sleep(Duration::from_millis(5));
     }
 }
@@ -414,7 +430,7 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
             waited: true,
             end: End::Timeout,
             detail: "At the deadline the model was still answering.",
-            reason: "infra",
+            reason: "task_timeout",
             ..usual("a busy model after a pause of the provider")
         },
         Case {
@@ -643,23 +659,20 @@ fn a_missing_connection_is_tried_again_as_another_call() {
     );
     let ids: BTreeSet<_> = provider.0.iter().collect();
     assert_eq!(ids.len(), 3);
-    let waited = *report.allowance_wait_ms.value().unwrap();
-    assert!(waited >= 2000, "{waited}");
-    let receipt = &runner.receipts().unwrap()[0];
-    let activity = runner.activity(receipt).unwrap().unwrap();
-    let spans = &activity.observed().get().unwrap().provider_limit;
+    let spans = recorded_waits(&runner, &trial);
     assert_eq!(spans.len(), 2);
-    assert_eq!(
-        spans.iter().map(|[from, to]| to - from).sum::<u64>(),
-        waited
+    assert!(
+        spans.iter().all(|[from, to]| to - from >= 1000),
+        "{spans:?}"
     );
 }
 
+/// Only a plan of an earlier version excuses a timeout after any wait. There the
+/// deadline comes in the pause after a try, or ends the first try.
 #[test]
-fn a_missing_connection_never_makes_an_attempt_lose() {
-    // The deadline comes in the pause after a try, or ends the first try.
+fn a_missing_connection_never_makes_an_attempt_of_an_earlier_plan_lose() {
     let run = |lasting| {
-        let plan = plan(2, 3);
+        let plan = timed(2, true);
         let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
         let (mut runner, _dir, broker, _) = start(&fake, &plan);
         let mut tried = 0;
@@ -679,7 +692,8 @@ fn a_missing_connection_never_makes_an_attempt_lose() {
         assert!(1 <= tries && tries <= calls.len() && calls.len() <= most);
         assert_eq!(calls, vec![CallOutcome::Unsent; calls.len()]);
         let waited = *trial.provider().unwrap().allowance_wait_ms.value().unwrap();
-        assert!(waited >= tried, "{waited} {tried}");
+        let paused = trial.report().paused_ms.unwrap();
+        assert!(waited + paused >= tried, "{waited} {paused} {tried}");
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
         if trial.report().end == End::Timeout {
             check_grade(runner, &fake, &plan, "infra");
@@ -702,6 +716,7 @@ fn an_attempt_gives_up_after_a_minute_without_a_connection() {
         let mut tries = 0;
         let mut provider = Counting(vec![], |call: &Call<'_>| {
             tries += 1;
+            assert!(tries <= 3, "it goes on");
             // Zero has to mean that the deadline has passed.
             let left = call.left().unwrap().send;
             assert!(left > Duration::from_secs(1700), "{left:?}");

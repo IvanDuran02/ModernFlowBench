@@ -638,18 +638,26 @@ fn installed_leftovers_are_checked_for_markers() {
 
     // It succeeds. What it left counts for nothing else, no matter how long.
     let good = (End::Collected, None, Some("done".to_owned()));
-    let half = |before: usize, text: &str| {
-        let head = "head.replace(b'Length: ', b'Length: 1900')";
-        let sent = format!("{head} + b'x' * {before} + {}", bytes(text));
-        let program = ending("body", "done", 0.);
-        run(&program.replace("head + body[:50]", &sent), 0, 0, false)
+    let half = |body: &str, end: &str, code: u64| {
+        let head = "head.replace(b'Length: ', b'Length: 19000')";
+        let program = ending("body", end, 0.);
+        let program = program.replace("head + body[:50]", &format!("{head} + {body}"));
+        run(&program, code, 0, false)
     };
-    assert_eq!(half(0, marker), found);
-    assert_eq!(half(0, &marker.replace("mfb", r"\u006dfb")), found);
-    assert_eq!(half(0, "private text"), good);
-    let limit = MOST_LEFT - marker.len();
-    assert_eq!(half(limit, marker), found);
-    assert_eq!(half(limit + 1, marker), good);
+    let done = |text: &str| half(&bytes(text), "done", 0);
+    assert_eq!(done(marker), found);
+    assert_eq!(done(&marker.replace("mfb", r"\u006dfb")), found);
+    assert_eq!(done("private text"), good);
+    // Of a long one only the end counts, where a conversation grows. That also
+    // holds if the program fails, and if no line could hold all of it.
+    let (text, limit) = (bytes(marker), MOST_LEFT - marker.len());
+    let behind = |count: usize| format!("{text} + b'x' * {count}");
+    assert_eq!(half(&behind(limit), "done", 0), found);
+    assert_eq!(half(&behind(limit + 1), "done", 0), good);
+    let long = format!("b'\"' * {} + {text}", wire::MAX_REQUEST);
+    assert_eq!(half(&long, "done", 0), found);
+    assert_eq!(half(&long, "exit", 3), found);
+    assert_eq!(half(&behind(limit), "exit", 3).0, End::Exited);
 
     // A request that the relay reads only after the end is not sent.
     let late = |text: &str, last: &str, code: u64| {
@@ -913,14 +921,23 @@ fn installed_leftovers_never_cost_the_answer() {
     };
     let print = |count| format!("print(chr(1) * {count}, end='', flush=True)");
     let done = print(1);
-    // Cut off at the limit, but never within a character.
+    // Only the end if it is long. It may begin with a part of a character.
     for (body, left) in [
-        ("b'x' * 1_200_000", "x".repeat(most)),
-        ("b'\\1' * 300_000", "\u{1}".repeat(most / 6)),
+        ("b'new' + b'x' * 1_200_000", "x".repeat(most)),
+        ("b'x' * 1_200_000 + b'new'", "x".repeat(most - 3) + "new"),
         (
-            "b'\\xff' + 'ö'.encode() * 600_000",
-            format!("\u{fffd}{}", "ö".repeat(most / 2 - 2)),
+            "b'\\1' * 300_000",
+            "0001".to_owned() + &"\u{1}".repeat(most / 6),
         ),
+        (
+            "'ö'.encode() * 600_000 + b'\\xff'",
+            "ö".repeat(most / 2 - 2) + "\u{fffd}",
+        ),
+        (
+            "'ö'.encode() * 600_000 + b'x'",
+            "ö".repeat(most / 2 - 1) + "x",
+        ),
+        ("b'\"' * 600_000 + b'x'", "\"".repeat(most / 2 - 1) + "x"),
     ] {
         let mut relay = Relay::patient(&program(&done, body));
         let message = wire::Message::Answer("\u{1}".into(), left);

@@ -105,8 +105,14 @@ def ended(seconds=0):
     return bool(select.select([server.program, closing[0]], [], [], seconds)[0])
 
 
+def inside(data, errors):
+    """This text as it is within a line."""
+    return encode(data.decode(errors=errors))[1:-1]
+
+
 def unsent():
-    """The beginning of the requests that will never be passed on."""
+    """The end of the requests that will never be passed on, as within a line. A
+    conversation grows there. It can begin with a part of a character."""
     # The one in progress, and as many as Linux lets wait. Whatever the program
     # has sent is among them. Others can go on connecting for ever.
     enough = server.done + 1 + server.request_queue_size + 1
@@ -116,16 +122,19 @@ def unsent():
     end = time.monotonic() + grace
     while server.busy() and server.done < enough and time.monotonic() < end:
         time.sleep(0.001)
-    return bytes(server.kept[:most])
+    return inside(server.kept[-most:], "replace")[-most:]
 
 
 def leave(status):
     """End like the program. What it left unfinished goes to the coordinator as
     an unfinished line, which it checks for grader markers and never keeps."""
     settle_activity()
-    if (left := unsent() + printed) and output.acquire(timeout=0.1):
-        data = line(dropped=left.decode(errors="surrogateescape"))
-        data = data[begun:most - 1].rstrip(b"\n")
+    left = unsent()
+    if (left or printed) and output.acquire(timeout=0.1):
+        start = opening() + b'"dropped":"'
+        # The end of the requests, and the beginning of the output if it fits.
+        data = start + left[len(start) + 1 - most:] + inside(printed, "surrogateescape")
+        data = data[begun:most - 1]
         try:
             peer = socket.socket(fileno=os.dup(sys.stdout.fileno()))
             # The coordinator can be busy with a call. Never wait for that.
@@ -143,13 +152,13 @@ def finish(answer):
     fields = dict(answer=answer.decode(errors="surrogateescape"))
     try:
         # Even the longest answer leaves enough room for it.
-        data = encode(unsent().decode(errors="replace"))[1:-1][:most]
+        data = unsent()
         while data:
             try:
                 fields["dropped"] = json.loads(b'"%b"' % data)
                 break
             except ValueError:
-                data = data[:-1]  # It ends with a part of a character.
+                data = data[1:]
     except Exception:
         pass  # None of that is worth the answer.
     last(line(**fields))

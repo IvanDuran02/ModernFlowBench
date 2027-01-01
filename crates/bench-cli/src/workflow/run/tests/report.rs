@@ -123,7 +123,7 @@ fn a_report_counts_both_attempts_and_names_both_models() {
         "Every request asks for the model example/Model-1.5, effort high. The agent is opencode, version unknown.",
         "Provider Example Provider, account personal, as you named them. Nobody has checked the account.",
         "The model can hold 200000 tokens. Close to that OpenCode asks for a summary of the conversation and goes on with it.",
-        "There is no sign that the system of this computer changed during this run. A file that was rewritten in place leaves none.",
+        "There is no sign that the system of this computer changed before the last attempt ended. A file that was rewritten in place leaves none, and nobody looks after that attempt.",
         "  Trial ended interrupted. The allowance was used up.",
         "The allowance is in the provider's own units.",
         "  Calls to the model   1 accepted, 1 refused   model in the answers Model-1.5-20261102 (1 call)",
@@ -307,7 +307,7 @@ fn a_report_shows_what_went_wrong_on_the_way() {
     assert_eq!(json["system_changes"], changes);
     assert_eq!(json["system_changes_reason"], Value::Null);
     let line = format!(
-        "The system of this computer may have changed during this run, first noticed during the attempt at place {} of 6. 2 signs in total",
+        "The system of this computer may have changed during this run, first noticed after the start of an attempt at place {} of 6. 2 signs in total",
         troubled + 1
     );
     for shown in [&text, &html] {

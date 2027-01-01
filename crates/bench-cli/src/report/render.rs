@@ -598,16 +598,18 @@ impl Report {
             return "Nobody looked whether the system of this computer changed during this run, because it is from an earlier version.".into();
         };
         let Some(first) = changes.first() else {
-            return "There is no sign that the system of this computer changed during this run. A file that was rewritten in place leaves none.".into();
+            return "There is no sign that the system of this computer changed before the last attempt ended. A file that was rewritten in place leaves none, and nobody looks after that attempt.".into();
         };
         let all = self.places.len() + self.others.len();
         let when = match first.during_attempt {
-            true => "during",
+            // A lost attempt was over by then.
+            true => "after the start of",
+            // It can be the second one.
             false => "before",
         };
         let signs = count(changes.len(), "sign");
         format!(
-            "The system of this computer may have changed during this run, first noticed {when} the attempt at place {} of {all}. {signs} in total: each time the kernel was another one, or something was added to a folder of the system or removed from it. This is a sign and no proof. Installing an unrelated program leaves the same sign, and a file that was rewritten in place leaves none.",
+            "The system of this computer may have changed during this run, first noticed {when} an attempt at place {} of {all}. {signs} in total: each time the kernel was another one, or something was added to a folder of the system or removed from it. This is a sign and no proof. Installing an unrelated program leaves the same sign, and a file that was rewritten in place leaves none.",
             first.position
         )
     }
@@ -955,15 +957,15 @@ mod tests {
         for (changes, line) in [
             (
                 Some(vec![]),
-                "There is no sign that the system of this computer changed during this run. A file that was rewritten in place leaves none.".to_owned(),
+                "There is no sign that the system of this computer changed before the last attempt ended. A file that was rewritten in place leaves none, and nobody looks after that attempt.".to_owned(),
             ),
             (
                 Some(vec![sign(2, false)]),
-                format!("{changed} before the attempt at place 2 of 2. 1 sign in total"),
+                format!("{changed} before an attempt at place 2 of 2. 1 sign in total"),
             ),
             (
                 Some(vec![sign(1, true), sign(2, false), sign(2, true)]),
-                format!("{changed} during the attempt at place 1 of 2. 3 signs in total"),
+                format!("{changed} after the start of an attempt at place 1 of 2. 3 signs in total"),
             ),
             (None, "Nobody looked whether the system of this computer changed".into()),
         ] {

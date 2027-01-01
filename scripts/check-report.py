@@ -356,10 +356,10 @@ def check(folder, run, grades, plan, agent=None):
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in folder.iterdir())
     shown = (folder / "report.html").read_text()
     signs = report["system_changes"]
-    place = signs and f'{"during" if signs[0]["during_attempt"] else "before"} the attempt at place {signs[0]["position"]} of {len(rows)}. '
+    place = signs and f'{"after the start of" if signs[0]["during_attempt"] else "before"} an attempt at place {signs[0]["position"]} of {len(rows)}. '
     line = ("Nobody looked whether the system of this computer changed" if signs is None else
             f'first noticed {place}{len(signs)} sign{"s"[:len(signs) > 1]} in total: ' if signs else
-            "There is no sign that the system of this computer changed")
+            "There is no sign that the system of this computer changed before the last attempt ended.")
     assert shown.count(line) == shown.count("system of this computer") == 1, line
     # Somebody can have chosen the name of the kernel.
     for _, _, kernel in states(run) or []:

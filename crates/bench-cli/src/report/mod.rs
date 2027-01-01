@@ -65,8 +65,8 @@ pub struct Report {
 #[derive(Serialize)]
 struct Change {
     position: usize,
-    /// The agent of this place had already started, so it may have seen both
-    /// states. Otherwise it started after the change.
+    /// An agent at this place had already started, so it may have seen both
+    /// states. Otherwise an attempt there came next, which can be the second.
     during_attempt: bool,
 }
 

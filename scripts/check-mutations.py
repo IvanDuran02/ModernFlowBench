@@ -7808,7 +7808,7 @@ CASES += [
      "older_journals_keep_pause_warnings_on_both_summaries"),
     ("cli", "report/render.rs", "        lines.push(self.system());\n", "",
      "a_report_says_whether_the_system_changed"),
-    ("cli", "report/render.rs", "            false => \"before\",", "            false => \"during\",",
+    ("cli", "report/render.rs", "            false => \"before\",", "            false => \"after the start of\",",
      "a_report_says_whether_the_system_changed"),
     ("cli", "report/render.rs", "count(changes.len(), \"sign\")", "count(1, \"sign\")",
      "a_report_says_whether_the_system_changed"),

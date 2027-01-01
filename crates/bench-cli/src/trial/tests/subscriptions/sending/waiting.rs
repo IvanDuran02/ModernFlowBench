@@ -590,11 +590,19 @@ fn an_outage_is_the_reason_even_if_the_time_ends_between_the_records() {
     });
 }
 
-/// No time of the worker runs out in an outage, but the user still decides.
+/// No time of the worker runs out in an outage, but the user still decides. That
+/// also holds if the only try has given up, and the worker has the rest.
 #[test]
 fn an_outage_ends_with_a_cancellation_or_without_the_approval() {
-    at_once(&[true, false], |&cancelled| {
-        let plan = plan(1800, 3);
+    type Said = fn() -> Outcome;
+    let cases: [(bool, u64, Said); 4] = [
+        (true, 1800, || Outcome::Unsent),
+        (false, 1800, || Outcome::Unsent),
+        (true, 12, || Outcome::NoTime),
+        (false, 12, || Outcome::NoTime),
+    ];
+    at_once(&cases, |&(cancelled, seconds, said)| {
+        let plan = plan(seconds, 3);
         let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
         let (mut runner, _dir, broker, terms) = start(&fake, &plan);
         let (broker, cancel) = (Arc::new(broker), Arc::new(never()));
@@ -605,7 +613,7 @@ fn an_outage_ends_with_a_cancellation_or_without_the_approval() {
                 true => signal.store(true, Ordering::Relaxed),
                 false => owner.withdraw_subscription(terms.plan).unwrap(),
             })));
-            Outcome::Unsent
+            said()
         });
         let trial = try_next(&mut runner, &broker, &mut provider, &cancel);
         let (end, detail) = match cancelled {
@@ -614,6 +622,9 @@ fn an_outage_ends_with_a_cancellation_or_without_the_approval() {
         };
         assert_eq!(trial.report().end, end);
         assert_eq!(trial.report().detail.as_deref(), Some(detail));
+        // Not only at the deadline.
+        let duration = trial.report().duration_ms;
+        assert!(duration.is_some_and(|ms| ms < 10_000), "{duration:?}");
         assert_eq!(outcomes(&trial), [Unsent]);
         assert_eq!(provider.0.len(), 1);
         check_grade(runner, &fake, &plan, "uncertain");

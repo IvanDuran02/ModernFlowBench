@@ -615,6 +615,27 @@ fn a_later_end_after_the_deadline_changes_nothing() {
     });
 }
 
+/// The broker counts from a slightly later start, so for it there can still be
+/// a moment left.
+#[test]
+fn a_later_end_has_to_leave_time_before_the_last_deadline_of_the_coordinator() {
+    talking(|talk, to, terms| {
+        let now = boot_ms();
+        let longer = Simulated::Refused(Declined::Rate {
+            retry_at_boot_ms: Some(now + 2500),
+        });
+        peer_refused(to.broker, terms, longer);
+        let limit = TimeLimit {
+            first: now + 1500,
+            back: Some(1000),
+        };
+        talk.watch = Watch::scripted(&[(now, now); 100], limit);
+        let (end, _) = talk.resend(to, None).unwrap_err();
+        assert_eq!(end, End::Interrupted);
+        assert_eq!(talk.timing.limit, Some(ProviderLimit::Rate));
+    });
+}
+
 #[test]
 fn a_new_limit_after_a_long_absence_does_not_earn_a_repeat() {
     let plan = fixture::subscription_plan();

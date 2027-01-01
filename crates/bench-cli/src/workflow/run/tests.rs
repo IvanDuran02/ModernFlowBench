@@ -90,12 +90,16 @@ struct Visit {
     cancel: Arc<AtomicBool>,
     log: Vec<Event>,
     asked: Vec<String>,
+    /// This computer stands still for so long during each wait for the provider.
+    stall: Duration,
 }
 
 struct Model {
     reply: Box<dyn FnMut(usize) -> (Simulated, String)>,
     /// The replies to the calls with these numbers break off.
     breaks: Vec<usize>,
+    /// Without a connection, the calls with these numbers never leave.
+    unsent: Vec<usize>,
     /// At this call the model is still at work when the time runs out.
     slow: Option<usize>,
     /// Nothing comes back before the agent is done, and only the bill is
@@ -127,6 +131,10 @@ impl broker::Provider for Model {
             return Outcome::Broken {
                 retry_at_boot_ms: None,
             };
+        }
+        if self.unsent.contains(&(self.calls + 1)) {
+            self.calls += 1;
+            return Outcome::Unsent;
         }
         if self.slow == Some(self.calls + 1) {
             self.calls += 1;
@@ -222,6 +230,7 @@ impl Visit {
             model: Model {
                 reply: Box::new(accepted),
                 breaks: vec![],
+                unsent: vec![],
                 slow: None,
                 after: false,
                 told: Rc::default(),
@@ -239,6 +248,7 @@ impl Visit {
             cancel: Arc::default(),
             log: vec![],
             asked: vec![],
+            stall: Duration::ZERO,
         }
     }
     fn saying(answer: bool) -> Self {
@@ -428,7 +438,14 @@ impl Bench {
     /// After the attempt at this place there is too little memory for its
     /// grade, and somebody stops.
     fn stop_before_grade(&self, place: usize, visit: &Visit) {
-        self.room(&[until(place), vec![LITTLE]].concat());
+        self.stop_at(&[until(place), vec![LITTLE]].concat(), visit);
+    }
+    /// The same after that grade, when the command looks for another one.
+    fn stop_after_grade(&self, place: usize, visit: &Visit) {
+        self.stop_at(&[until(place), vec![MUCH, LITTLE]].concat(), visit);
+    }
+    fn stop_at(&self, looks: &[u64], visit: &Visit) {
+        self.room(looks);
         let cancel = visit.cancel.clone();
         let stop = move || cancel.store(true, Ordering::Relaxed);
         self.waited.replace(Some(Box::new(stop)));
@@ -446,6 +463,7 @@ impl Bench {
             cancel,
             log,
             asked,
+            stall,
         } = visit;
         let person = answer.is_some();
         let told = model.told.clone();
@@ -462,8 +480,10 @@ impl Bench {
             if matches!(event, Event::Key) {
                 assert_eq!(self.looks.get(), looks.get());
             }
-            if matches!(event, Event::Wait(Wait::Bill(_))) {
-                told.set(true);
+            match event {
+                Event::Wait(Wait::Pause(_)) => sleep(*stall),
+                Event::Wait(Wait::Bill(_)) => told.set(true),
+                _ => (),
             }
             log.push(event);
         };

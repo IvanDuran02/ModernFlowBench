@@ -38,6 +38,10 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     tasks: Option<usize>,
     evaluation_exit_code: u8,
+    /// Signs that the system of this computer changed during the run, in order.
+    /// Nobody looked for them in a run of an earlier version.
+    system_changes: Option<Vec<Change>>,
+    system_changes_reason: Option<&'static str>,
     #[serde(skip)]
     incomplete_reason: Option<&'static str>,
     arms: [Arm; 2],
@@ -54,6 +58,30 @@ pub struct Report {
     others: Vec<Place>,
     #[serde(skip)]
     other: Option<Usage>,
+}
+
+/// Where somebody noticed another state of the system than before. Its kernel
+/// stays out of every report, because somebody can have chosen that name.
+#[derive(Serialize)]
+struct Change {
+    position: usize,
+    /// An agent at this place had already started, so it may have seen both
+    /// states. Otherwise an attempt there came next, which can be the second.
+    during_attempt: bool,
+}
+
+impl Change {
+    fn all(store: &Grades<'_>) -> Result<Option<Vec<Self>>> {
+        let signs = store.computers()?.map(|states| {
+            // The first state is the one from the start.
+            let later = states.into_iter().skip(1);
+            later.map(|state| Self {
+                position: state.cell + 1,
+                during_attempt: state.attempt.is_some(),
+            })
+        });
+        Ok(signs.map(Iterator::collect))
+    }
 }
 
 #[derive(Serialize)]
@@ -458,6 +486,7 @@ impl Report {
             Some(place) => usage(&others, &place.arm)?,
             None => None,
         };
+        let system_changes = Change::all(store)?;
         Ok(Self {
             format: match plan.reducer() {
                 Reducer::Paired => "private-report-1",
@@ -473,6 +502,8 @@ impl Report {
             agent: agent.map(|agent| Agent::new(plan, agent)),
             tasks: agent.map(|_| tasks_of(&places)),
             evaluation_exit_code,
+            system_changes_reason: system_changes.is_none().then_some("not_recorded"),
+            system_changes,
             incomplete_reason,
             arms: comparison.arms,
             delta_ppm: comparison.score.delta_ppm,

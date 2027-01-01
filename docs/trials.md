@@ -477,7 +477,17 @@ Earlier trials could list the same change under both `managed` and `protected`. 
 
 Version 2 of the run journal adds one append-only table. Its `activity.record` names the frozen attempt digest and `activity.digest` names the private activity object. These rows are committed with the result. Version 1 journals reopen without migration. The receipt and trial fields do not change.
 
-New runs of either kind use [version 5](../crates/bench-cli/src/trial/v5.sql). It adds the append-only table `computer` to the tables of version 2, or of version 3 for a subscription. The first row is from the start of the run. The coordinator looks again before each launch and after each attempt that was launched, before it records the result. If anything differs from the last row, it adds another one. This never stops a run. Read the rows with `Grades::computers`.
+New runs of either kind use [version 5](../crates/bench-cli/src/trial/v5.sql). To the tables of version 2, or of version 3 for a subscription, it adds the append-only table `computer` with the [signs of a changed system](#signs-of-a-changed-system).
+
+`run.installed` is 1 for a run with an [installed program](#private-executable-protocol-v3) and 0 for a script. After an update of the program, a lost attempt is recorded first even if a worker has left a copy of the program in its project.
+
+Earlier runs need no migration. But a build with [another sandbox](#when-something-is-refused) refuses them with `Version`, so finish a run with the build that started it. [Version 4](../crates/bench-cli/src/trial/v4.sql) looks only before a launch and only at the kernel, `/usr/bin` and `/usr/lib`, so its rows have no attempt and no other folders. Versions 1 to 3 have no such rows. None of them says which kind of worker a run has. If a worker has left an exact copy of the installed program, open such a run with the old program first.
+
+A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
+
+### Signs of a changed system
+
+The first row of the table `computer` is from the start of the run. The coordinator looks again before each launch and after each attempt that was launched, before it records the result. If anything differs from the last row, it adds another one. This never stops a run. Nobody looks after the last attempt, so a change before the last grades leaves no row. Read the rows with `Grades::computers`. The [report](report.md#fields-of-private-report-1) says in one sentence whether there was a sign, and `report.json` has the place of each one.
 
 | Field | Meaning |
 | --- | --- |
@@ -489,12 +499,6 @@ New runs of either kind use [version 5](../crates/bench-cli/src/trial/v5.sql). I
 
 A new row is a sign and no proof. Most system updates replace files in these folders, but so does the installation of an unrelated program. A file rewritten in place or changed in another subfolder leaves no sign.
 
-`run.installed` is 1 for a run with an [installed program](#private-executable-protocol-v3) and 0 for a script. After an update of the program, a lost attempt is recorded first even if a worker has left a copy of the program in its project.
-
-Earlier runs need no migration. But a build with [another sandbox](#when-something-is-refused) refuses them with `Version`, so finish a run with the build that started it. [Version 4](../crates/bench-cli/src/trial/v4.sql) looks only before a launch and only at the kernel, `/usr/bin` and `/usr/lib`, so its rows have no attempt and no other folders. Versions 1 to 3 have no such rows. None of them says which kind of worker a run has. If a worker has left an exact copy of the installed program, open such a run with the old program first.
-
-A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. Only its owner can use the folder. To back it up, close the run and copy the whole folder. Never replace the file with an older copy and continue, because trials that it does not know would run again.
-
 ## Requirements
 
 Linux 5.14 with cgroup v2 and user namespaces, systemd 254 with a running user session, and Bubblewrap 0.8. The service manager of the user needs the `cpu`, `memory` and `pids` controllers, which it has unless someone changed `Delegate=` or the options of the kernel. `Runner::create` checks most of this before it makes a folder, and `Runner::run` checks it again before it records an attempt. They do not check the version of Bubblewrap, or whether user namespaces are allowed. If one of these is wrong, the sandbox does not start.
@@ -504,7 +508,7 @@ Only one part of the [activity record of OpenCode](opencode.md#where-its-time-go
 ## Limits
 
 - **Trust.** The kernel, systemd, Bubblewrap and the user account of the coordinator are trusted. A bug in the kernel could let a worker out. For projects that you do not trust, a [virtual machine](vm-lab.md) is the stronger boundary, and it is not connected yet.
-- **Visible.** A worker can see which programs are installed in `/usr`, and what the kernel tells everyone about the computer. An update of the system between two trials changes the tools of the later one. The checks cover only the [tools of the preparation](#tools-of-a-prepared-project) and the pinned files of an installed worker. For everything else in `/usr` the [run journal](#earlier-formats-and-edits) keeps signs of a change.
+- **Visible.** A worker can see which programs are installed in `/usr`, and what the kernel tells everyone about the computer. An update of the system between two trials changes the tools of the later one. The checks cover only the [tools of the preparation](#tools-of-a-prepared-project) and the pinned files of an installed worker. For everything else in `/usr` the run journal keeps [signs of a change](#signs-of-a-changed-system), and the report shows them.
 - **Memory.** All files count towards the memory limit. A dependency cache or a large build can need more than fits.
 - **Capture.** The worker can add 50,000 files and folders, including the roots of output directories. Inside those directories, new plans allow another 100,000 entries in total. The entire walk allows 64 levels of directories and counters up to 2^53 − 1. The [project size limits](suite.md#limits) include managed files, so an arm with more context can reach a file count or byte limit slightly earlier. A larger source tree can still exceed the [verifier's limits](grading.md#isolated-verifier) and give `invalid/grader`. For larger caches, point the tool directly at scratch space. A symbolic link from `target` to `/tmp/target` makes the trial `unusable`.
 - **Disk.** One trial adds at most the changed files, up to 96 MiB, and its records. Nothing is deleted during a run.

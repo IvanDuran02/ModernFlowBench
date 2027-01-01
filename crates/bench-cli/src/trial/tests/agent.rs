@@ -47,6 +47,10 @@ impl Agents {
     pub(crate) fn crash_next(&self, step: &'static str) {
         *self.1.lock().unwrap() = Some(step);
     }
+    /// From now on this is the computer.
+    pub(crate) fn change(&self, kernel: &str) {
+        *self.0.0.computer.lock().unwrap() = computer(kernel, 1, 1);
+    }
     /// The next sandbox does not start.
     pub(crate) fn break_next(&self) {
         self.0.0.broken.store(true, Ordering::Relaxed);

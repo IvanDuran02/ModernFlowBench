@@ -123,6 +123,7 @@ fn a_report_counts_both_attempts_and_names_both_models() {
         "Every request asks for the model example/Model-1.5, effort high. The agent is opencode, version unknown.",
         "Provider Example Provider, account personal, as you named them. Nobody has checked the account.",
         "The model can hold 200000 tokens. Close to that OpenCode asks for a summary of the conversation and goes on with it.",
+        "There is no sign that the system of this computer changed before the last attempt ended. A file that was rewritten in place leaves none, and nobody looks after that attempt.",
         "  Trial ended interrupted. The allowance was used up.",
         "The allowance is in the provider's own units.",
         "  Calls to the model   1 accepted, 1 refused   model in the answers Model-1.5-20261102 (1 call)",
@@ -228,6 +229,116 @@ fn a_report_counts_both_attempts_and_names_both_models() {
     );
     assert_eq!(count(&format!("{tokens}   {rest}")), 2, "{text}");
     assert!(!text.contains("Synthetic run"));
+
+    let record = plan.objects().get(plan.draft().digest()).unwrap().to_vec();
+    fs::write(root.join("plan.json"), record).unwrap();
+    copy(bench.state(), &root.join("state"));
+}
+
+/// Things that the other examples do not have: a pause, calls that never left,
+/// a lost reply, another model in the arm that is not compared, a hostile name
+/// and a system that changed twice.
+#[test]
+fn a_report_shows_what_went_wrong_on_the_way() {
+    let Some(bench) = Bench::with(twice) else {
+        return;
+    };
+    let id = format!("plan_{}", &*bench.id);
+    let plan = stages::plan(bench.state(), &id).unwrap();
+    let arms: Vec<_> = plan.schedule().iter().map(|place| &*place.arm_id).collect();
+    let troubled = arms.iter().position(|arm| *arm == "ordinary").unwrap();
+    let last = arms.iter().rposition(|arm| *arm == "bare").unwrap();
+    assert!(troubled < 3 && last >= 3);
+
+    // Each place before it makes two calls.
+    let first = 2 * troubled + 1;
+    const HOSTILE: &str = "</li><script>alert(1)</script>/Model-1.5";
+    let mut visit = Visit::saying(true);
+    visit.model.unsent = vec![first, first + 1];
+    visit.stall = Duration::from_millis(1200);
+    let agents = bench.agents.clone();
+    agents.change("6.98.0-ann");
+    visit.model.reply = Box::new(move |n| match n.checked_sub(first) {
+        Some(2) => {
+            agents.change("6.99.0-ann");
+            let retry_at_boot_ms = Some(boot_ms() + 100);
+            let limit = Declined::Rate { retry_at_boot_ms };
+            (Simulated::Refused(limit), String::new())
+        }
+        Some(3) => counted(n, HOSTILE),
+        Some(4) => (Simulated::Lost { units: 1 }, String::new()),
+        _ => counted(n, "Model-1.5"),
+    });
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(shown.halt, Some(Halt::Lost));
+    assert_eq!(places(shown.progress).0, troubled + 1);
+
+    // An update, and then another model in the last place of `bare`.
+    bench.agents.change("7.0.0-ann");
+    let other = 2 * (last - troubled - 1) + 1;
+    let mut visit = Visit::alone();
+    let name = move |n| match n == other {
+        true => other::LITE,
+        false => "Model-1.5",
+    };
+    visit.model.reply = Box::new(move |n| counted(n, name(n)));
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!(places(shown.progress).0, last + 1);
+
+    let scratch = bench.desk.lab.case.dir.0.join("kept");
+    let kept = std::env::var_os("MFB_SUBSCRIPTION_EXAMPLE").map(PathBuf::from);
+    let root = kept.unwrap_or(scratch).join("trouble");
+    fs::create_dir_all(&root).unwrap();
+    // It closes only if `bare` has the last place.
+    let report = read(&bench, None);
+    let state = if shown.code.is_some() {
+        "closed"
+    } else {
+        "open"
+    };
+    report.export(&root.join(state)).unwrap();
+    let json = json!(report);
+    let (text, html) = (report.text(), report.html());
+
+    let changes = json!([
+        {"position":troubled + 1,"during_attempt":true},
+        {"position":troubled + 2,"during_attempt":false},
+    ]);
+    assert_eq!(json["system_changes"], changes);
+    assert_eq!(json["system_changes_reason"], Value::Null);
+    let line = format!(
+        "The system of this computer may have changed during this run, first noticed after the start of an attempt at place {} of 6. 2 signs in total",
+        troubled + 1
+    );
+    for shown in [&text, &html] {
+        assert_eq!(shown.matches(&line).count(), 1, "{shown}");
+        let other = "At 1 place the answers name another model than the one that was asked for.";
+        assert_eq!(shown.matches(other).count(), 1, "{shown}");
+    }
+    for output in [&text, &html, &json.to_string(), &report.junit()] {
+        assert!(!output.contains("-ann"), "{output}");
+    }
+    assert!(!html.contains("<script"), "{html}");
+    let name = "&lt;/li&gt;&lt;script&gt;alert(1)&lt;/script&gt;/Model-1.5 (1 call)";
+    assert_eq!(html.matches(name).count(), 2, "{html}");
+
+    let mut rows = json["places"].as_array().unwrap().iter();
+    let place = rows.find(|row| row["position"] == troubled + 1).unwrap();
+    let provider = &place["attempts"][0]["provider"];
+    let calls = json!({"accepted":1,"refused":1,"unsent":2,"broken":0,"uncertain":1});
+    assert_eq!(provider["calls"], calls);
+    let ms = |value: &Value| value.as_u64().unwrap();
+    for time in [&place["elapsed"], &provider["elapsed"]] {
+        assert!(ms(&time["paused_ms"]) >= 1000, "{time}");
+        assert!(ms(&time["paused_ms"]) < ms(&time["ms"]), "{time}");
+    }
+    let waited = ms(&provider["waiting_ms"]["value"]);
+    // Twice a second without a connection, and the limit.
+    assert!((2000..60_000).contains(&waited), "{waited}");
+    let arm = &json["arms"][0];
+    assert_eq!(arm["provider"]["waiting_ms"]["value"], waited);
+    assert_eq!(arm["provider"]["calls"]["unsent"], 2);
+    assert_eq!(arm["provider"]["calls"]["uncertain"], 1);
 
     let record = plan.objects().get(plan.draft().digest()).unwrap().to_vec();
     fs::write(root.join("plan.json"), record).unwrap();

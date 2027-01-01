@@ -273,6 +273,15 @@ def arm(name, rows, paired, reported):
                 p50=percentile(50), p95=percentile(95), paired=timing, final_checks=final)
 
 
+def states(run):
+    # Every state of the computer that somebody noticed. The oldest journals have none.
+    version, = run.execute("PRAGMA user_version").fetchone()
+    if version < 4:
+        return None
+    during = "attempt IS NOT NULL" if version > 4 else "0"
+    return run.execute(f"SELECT cell+1,{during},kernel FROM computer ORDER BY rowid").fetchall()
+
+
 def expected(plan, run, grades, mode, agent):
     setup = get(run, run.execute("SELECT setup FROM run").fetchone()[0])
     sealed = mode != "open"
@@ -305,6 +314,9 @@ def expected(plan, run, grades, mode, agent):
                            model=agent["model"], effort=agent["effort"],
                            context_tokens=agent["context_tokens"], provider=agent["subscription"]["provider"],
                            account=agent["subscription"]["account"], quota_unit=None)) if agent else {}
+    seen = states(run)
+    changes = None if seen is None else [dict(position=n, during_attempt=bool(during)) for n, during, _ in seen[1:]]
+    more.update(system_changes=changes, system_changes_reason="not_recorded" if changes is None else None)
     return dict(more, format="private-report-2" if agent else "private-report-1", reducer=plan["reducer"], run_id="run_"+setup["setup"]["stamp"]["namespace"],
                 plan_digest=setup["plan_digest"], sealed=sealed, secondary=mode == "secondary", regrade=key,
                 basis="subscription" if agent else "synthetic", evaluation_exit_code=code, arms=arms, places=places, delta_ppm=None,
@@ -342,6 +354,20 @@ def check(folder, run, grades, plan, agent=None):
     assert stat.S_IMODE(folder.stat().st_mode) == 0o700
     assert {p.name for p in folder.iterdir()} == {"report.json", "report.html", "junit.xml"}
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in folder.iterdir())
+    shown = (folder / "report.html").read_text()
+    signs = report["system_changes"]
+    place = signs and f'{"after the start of" if signs[0]["during_attempt"] else "before"} an attempt at place {signs[0]["position"]} of {len(rows)}. '
+    line = ("Nobody looked whether the system of this computer changed" if signs is None else
+            f'first noticed {place}{len(signs)} sign{"s"[:len(signs) > 1]} in total: ' if signs else
+            "There is no sign that the system of this computer changed before the last attempt ended.")
+    assert shown.count(line) == shown.count("system of this computer") == 1, line
+    # Somebody can have chosen the name of the kernel.
+    for _, _, kernel in states(run) or []:
+        assert len(kernel) < 6 or not any(kernel in p.read_text() for p in folder.iterdir()), kernel
+    # The report counts this over all arms, also the one that is not compared.
+    other = sum(row["drift"] == "mismatch" for row in rows)
+    line = f'At {other} place{"s"[:other > 1]} the answers name another model'
+    assert shown.count(line) == shown.count("name another model") == (other > 0), line
     suite = ElementTree.parse(folder / "junit.xml").getroot()
     assert len(suite) == int(suite.get("tests")) == len(rows)
     assert int(suite.get("errors")) == sum(r["status"] not in ("pass", "fail") for r in rows)
@@ -358,7 +384,9 @@ def check(folder, run, grades, plan, agent=None):
         assert (case.find("error") is not None) == (row["status"] not in ("pass", "fail"))
         assert (case.find("failure") is not None) == (row["status"] == "fail")
     for change in [dict(format="private-report-3"), dict(arms=[]), dict(reducer="unknown"), dict(basis="actual"),
-                   dict(probe="hidden")]:
+                   dict(probe="hidden"), dict(system_changes=None, system_changes_reason=None),
+                   dict(system_changes=[], system_changes_reason="not_recorded"),
+                   dict(system_changes=[dict(position=1, during_attempt=True, kernel="6.12.0")])]:
         assert not reader.is_valid({**report, **change})
     wrong = deepcopy(report)
     del wrong["places"][0]["elapsed"]["paused_ms"]
@@ -383,7 +411,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subscription = Path(tmp) / "subscription"
     subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "modernflowbench", "--lib", "--",
                     "trial::grading::cells::tests::report_", "workflow::run::tests::report::a_report_counts_",
-                    "workflow::run::tests::other::a_report_says_", "workflow::run::tests::again::a_report_compares_"],
+                    "workflow::run::tests::report::a_report_shows_", "workflow::run::tests::other::a_report_says_", "workflow::run::tests::again::a_report_compares_"],
                    env={**os.environ, "MFB_REPORT_EXAMPLES": tmp, "MFB_SUBSCRIPTION_EXAMPLE": str(subscription)},
                    cwd=ROOT, check=True)
     examples = Path(tmp) / "examples"
@@ -399,11 +427,15 @@ with tempfile.TemporaryDirectory() as tmp:
         with sqlite3.connect(directory / "run.sqlite3") as run, sqlite3.connect(directory / "grades.sqlite3") as grades:
             for mode in modes:
                 check(directory / mode, run, grades, plan)
-    # Three runs through a subscription. The third place of the first one got a
+    # Four runs through a subscription. The third place of the first one got a
     # second attempt. Another model answered at the last place of the second.
-    # Other programs got in the way of some grades of the third.
+    # Other programs got in the way of some grades of the third. The fourth has
+    # a pause, calls that never left, a lost reply, another model in the arm that
+    # is not compared and two signs of a change. Its order says whether it closed.
+    trouble, = (path.name for path in (subscription / "trouble").iterdir() if path.name in ("open", "closed"))
     for root, before, last in [(subscription, ["open"], ["closed", "secondary"]), (subscription / "other", [], ["open"]),
-                               (subscription / "again", ["open"], ["closed", "secondary"])]:
+                               (subscription / "again", ["open"], ["closed", "secondary"]),
+                               (subscription / "trouble", [], [trouble])]:
         plan = json.loads((root / "plan.json").read_bytes())
         launch, = (root / "state").glob("stage_launch_*.json")
         agent = json.loads(launch.read_bytes())["record"]["agent"]
@@ -419,7 +451,12 @@ with tempfile.TemporaryDirectory() as tmp:
     used = [p["drift"] for p in places if p["attempts"]]
     assert used.count("mismatch") == 1 and used[-1] == "mismatch", used
     opened, closed = (json.loads((subscription / "again" / mode / "report.json").read_text()) for mode in ["open", "closed"])
+    report = json.loads((subscription / "trouble" / trouble / "report.json").read_text())
+    calls = report["arms"][0]["provider"]["calls"]
+    assert calls["unsent"] == 2 and calls["uncertain"] == 1 and len(report["system_changes"]) == 2
+    assert max(p["elapsed"]["paused_ms"] or 0 for p in report["places"]) >= 1000
+    assert not any(p["drift"] == "mismatch" for p in report["places"])
     assert sum(p["provisional"] for p in opened["places"]) == 2 and not any(p["provisional"] for p in closed["places"])
     assert [a["grading"] for a in closed["arms"]] == [dict(graded_again=1, without_verdict=n) for n in [1, 0]]
 assert not validate.is_valid(json.loads((ROOT / "plan/m0/examples/report.json").read_text()))
-print("All twenty-two reports agree with an independent calculation from the stored grades.")
+print("All twenty-three reports agree with an independent calculation from the stored grades.")

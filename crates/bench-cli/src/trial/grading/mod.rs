@@ -319,6 +319,13 @@ impl<'p> Grades<'p> {
         })
     }
 
+    /// Whether a run through a subscription can still start an attempt. After a
+    /// limit this can be a second one at a place that is already used.
+    pub fn due(&self) -> Result<bool> {
+        let (cell, _) = journal::provider::next(&self.trials()?)?;
+        Ok(cell < self.plan.schedule().len())
+    }
+
     pub fn barred(&self) -> Result<Barred> {
         let mut barred = Barred::default();
         for receipt in self.receipts()? {

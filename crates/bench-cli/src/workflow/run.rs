@@ -553,21 +553,20 @@ fn status(run_id: String, dir: &Path, plan: &Locked) -> (Shown, Option<Halt>) {
         };
         let progress = grades.progress()?;
         let left = progress.graded < progress.launched || !grades.disturbed()?.is_empty();
-        Ok(match grades.sealed()? {
-            true => {
-                let code = crate::report::finished(&grades)?;
-                (progress, Some(code), None, left)
-            }
-            false => (progress, None, over(plan, &grades.barred()?), left),
-        })
+        if grades.sealed()? {
+            let code = crate::report::finished(&grades)?;
+            return Ok((progress, Some(code), None, false));
+        }
+        // Until then `resume` still has something to do. The last place can
+        // be used and still have a second attempt.
+        let done = !left && grades.due()?;
+        Ok((progress, None, over(plan, &grades.barred()?), done))
     };
     let places = plan.schedule().len();
     let mut over = None;
     let (progress, code, halt) = match turns(read) {
-        Ok((progress, code, found, left)) => {
+        Ok((progress, code, found, done)) => {
             over = found;
-            // Until then `resume` still has something to do.
-            let done = !left && progress.launched < places;
             let halt = over.clone().filter(|_| done).unwrap_or(Halt::Open);
             (Some(progress), code, code.is_none().then_some(halt))
         }

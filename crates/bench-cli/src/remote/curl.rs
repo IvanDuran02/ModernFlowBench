@@ -2,6 +2,7 @@ use super::Key;
 use crate::{
     broker::{Id, Left, boot_ms},
     prepare::{Error, Installation, Tools},
+    trial::MAX_REQUEST,
 };
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -23,8 +24,8 @@ const CURL: &str = "/usr/bin/curl";
 const SETPRIV: &str = "/usr/bin/setpriv";
 /// The first release whose `max-filesize` also stops a reply of unknown length.
 const OLDEST: (u32, u32) = (8, 4);
-/// A worker's request of 2 MiB at most, with room for what `go::streamed` adds.
-pub const MAX_BODY: usize = (2 << 20) + 128;
+/// A worker's largest request, with room for what `go::streamed` adds.
+pub const MAX_BODY: usize = MAX_REQUEST + 128;
 pub const MAX_REPLY: usize = 512 << 10;
 /// A streamed reply repeats several hundred bytes around every few letters.
 pub const MAX_STREAM: usize = 64 << 20;

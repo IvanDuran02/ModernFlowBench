@@ -57,7 +57,7 @@
           "description": "The most tokens that the model can hold. Larger than output_tokens.",
           "type": "integer",
           "minimum": 2,
-          "maximum": 4294967295
+          "maximum": 1200000
         },
         "output_tokens": {
           "description": "The most tokens of one answer that the model can give.",

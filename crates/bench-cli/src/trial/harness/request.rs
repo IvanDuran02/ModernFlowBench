@@ -27,10 +27,10 @@ impl Policy {
         if identity.model_id.as_ref() != Some(&label) {
             return Err(Refusal::Config("model name").into());
         }
-        let Window { context, output } = window;
-        if output == 0 || context <= output {
+        if window.output == 0 || !window.fits() {
             return Err(Refusal::Config("context or output tokens").into());
         }
+        let Window { context, output } = window;
         // OpenCode ignores capitals as well when it chooses the tools.
         let family = model.to_ascii_lowercase();
         let mut tools = vec!["read", "glob", "grep", "shell", "opencode_worktree_remove"];

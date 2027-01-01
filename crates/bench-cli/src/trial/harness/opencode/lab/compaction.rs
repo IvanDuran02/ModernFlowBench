@@ -79,6 +79,14 @@ fn filler() -> Value {
     shell("head -c 20000 /dev/zero | tr '\\0' a")
 }
 
+/// About 50,000 tokens of code, as much as OpenCode takes from four commands.
+fn code() -> Value {
+    let line = r#"    let total = rates.get("standard").unwrap_or(&0) + 1;"#;
+    let command = json!({"command":format!("yes '{line}' | head -c 48000")});
+    let call = ("shell", command);
+    calls(&[call.clone(), call.clone(), call.clone(), call])
+}
+
 /// A model that works for this many steps and then answers. Its summaries have
 /// the headings that the first request asks for.
 struct Worker {
@@ -86,6 +94,8 @@ struct Worker {
     headings: Vec<String>,
     /// Summaries that it does not manage.
     bad: usize,
+    /// Its summaries stop at the token limit.
+    cut: bool,
     /// The model is not done with a summary before this has passed.
     slow: Duration,
 }
@@ -96,6 +106,7 @@ impl Worker {
             steps,
             headings: vec![],
             bad: 0,
+            cut: false,
             slow: Duration::ZERO,
         }
     }
@@ -112,7 +123,11 @@ impl Worker {
         }
         let parts = self.headings.iter();
         let parts: Vec<_> = parts.map(|line| format!("{line}\n- a fact")).collect();
-        says(&parts.join("\n\n"))
+        let mut summary = says(&parts.join("\n\n"));
+        if self.cut {
+            summary["finish_reason"] = json!("length");
+        }
+        summary
     }
 
     fn reply(&mut self, request: &Value) -> Value {
@@ -207,9 +222,13 @@ fn opencode_goes_on_after_it_summarized_a_long_conversation() {
 #[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
 fn opencode_gives_up_after_two_summaries_that_it_cannot_use() {
     let plan = long_plan(SMALL, 120, 40);
-    for (bad, end) in [(1, End::Collected), (2, End::Exited)] {
+    for (bad, cut, end) in [
+        (1, false, End::Collected),
+        (2, false, End::Exited),
+        (0, true, End::Exited),
+    ] {
         let mut worker = Worker::new(5);
-        worker.bad = bad;
+        (worker.bad, worker.cut) = (bad, cut);
         let same = str::to_owned;
         let (trial, seen, _) = long(&plan, SMALL, &same, &mut |request| worker.reply(request));
         let report = trial.report();
@@ -219,13 +238,15 @@ fn opencode_gives_up_after_two_summaries_that_it_cannot_use() {
         assert_eq!(marks(&trial), asked);
         let first = asked.iter().position(|asked| *asked).unwrap();
         assert!(last(&seen[first]).starts_with(SUMMARY[0]));
-        assert!(last(&seen[first + 1]).starts_with(SUMMARY[2]));
+        if !cut {
+            assert!(last(&seen[first + 1]).starts_with(SUMMARY[2]));
+        }
         if bad == 1 {
             assert_eq!(report.answer.as_deref(), Some("done"));
             assert!(seen.len() > first + 2);
             continue;
         }
-        assert_eq!(seen.len(), first + 2);
+        assert_eq!(seen.len(), first + bad.max(1));
         assert_eq!((report.exit_code, &report.answer), (Some(1), &None));
         let detail = "no answer after a summary of the conversation";
         assert_eq!(report.detail.as_deref(), Some(detail));
@@ -261,8 +282,38 @@ fn opencode_gets_no_call_and_no_time_for_a_summary() {
     assert_eq!(seen.len(), before + 1);
 }
 
-/// One window where the share decides when it starts, and one where the least
-/// room decides.
+/// The most that OpenCode sends before a summary has to fit into one request.
+#[test]
+#[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
+fn opencode_summarizes_in_a_wide_window_before_a_request_is_too_long() {
+    let wide = Window {
+        context: 1_000_000,
+        output: 32_000,
+    };
+    let mut worker = Worker::new(0);
+    let (same, mut summaries) = (str::to_owned, 0);
+    let plan = long_plan(wide, 240, 40);
+    let (trial, seen, _) = long(&plan, wide, &same, &mut |request| {
+        if asks(request) {
+            summaries += 1;
+            return worker.summary(request);
+        }
+        if summaries > 0 { says("done") } else { code() }
+    });
+    let report = trial.report();
+    let sizes: Vec<_> = seen.iter().map(|r| r.to_string().len()).collect();
+    println!("{:?} ms, {sizes:?}", report.duration_ms);
+    assert_eq!(report.end, End::Collected, "{report:?}");
+    assert_eq!(report.answer.as_deref(), Some("done"));
+    let asked = marks(&trial);
+    assert_eq!(asked.iter().position(|asked| *asked), Some(asked.len() - 2));
+    // It starts at 850,000 of the tokens that the script counts.
+    let before = sizes[sizes.len() - 3];
+    assert!((3_100_000..3_400_000).contains(&before), "{before}");
+}
+
+/// One window where the share decides when it starts, one where the least room
+/// decides, and one that is too small for the least room.
 #[test]
 #[ignore = "requires OpenCode 2.6.7 and the dedicated Linux lab for trials"]
 fn opencode_summarizes_when_it_would_by_itself() {
@@ -272,7 +323,11 @@ fn opencode_summarizes_when_it_would_by_itself() {
     };
     let given = "    config[\"instructions\"] = list(names)[:1]\n";
     let own = format!("    config[\"compaction\"] = dict(auto=True, background=False)\n{given}");
-    for (window, steps) in [(SMALL, 7), (wide, 23)] {
+    let tiny = Window {
+        context: 24_000,
+        output: 4_000,
+    };
+    for (window, steps) in [(SMALL, 7), (wide, 23), (tiny, 10)] {
         let plan = long_plan(window, 180, 40);
         let shape = |change: &dyn Fn(&str) -> String| {
             let mut worker = Worker::new(steps);

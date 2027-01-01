@@ -29,7 +29,7 @@ if sys.argv[1:] != ["--mfb-v3"] or task["version"] != 3 or task["model"] != poli
     raise ValueError("task")
 
 grace = 1  # Seconds for something that comes soon, or never.
-most = settings["max_request"] // 2  # Bytes of what else a last line may carry.
+most = 1 << 20  # Bytes of what else a last line may carry.
 output = threading.Lock()  # Held for each line, and for good after the last one.
 settled = threading.Event()  # No request waits for its reply.
 settled.set()

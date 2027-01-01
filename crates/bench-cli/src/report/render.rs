@@ -177,7 +177,7 @@ impl Agent {
             }
             .into(),
             match self.context_tokens {
-                Some(tokens) => format!("The model can hold {tokens} tokens. Close to that OpenCode asked for a summary of the conversation and went on with it."),
+                Some(tokens) => format!("The model can hold {tokens} tokens. Close to that OpenCode asks for a summary of the conversation and goes on with it."),
                 None => "This run is from an earlier version. OpenCode never summarized a conversation there.".into(),
             },
         ]

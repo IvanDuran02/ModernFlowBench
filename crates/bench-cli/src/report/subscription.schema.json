@@ -43,7 +43,7 @@
         "harness_version": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
         "model": {"type":"string","minLength":1,"maxLength":256},
         "effort": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
-        "context_tokens": {"type":["integer","null"],"minimum":2,"maximum":4294967295},
+        "context_tokens": {"type":["integer","null"],"minimum":2,"maximum":1200000},
         "provider": {"type":"string","minLength":1,"maxLength":64},
         "account": {"type":"string","minLength":1,"maxLength":64},
         "harness_version_source": {"enum":[null,"approved_build"]},

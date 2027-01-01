@@ -156,8 +156,10 @@ impl Preset {
             ("output_tokens", self.output_tokens > 0),
             (
                 "context_tokens",
-                self.context_tokens
-                    .is_none_or(|context| context > self.output_tokens),
+                self.context_tokens.is_none_or(|context| {
+                    let output = self.output_tokens;
+                    Window { context, output }.fits()
+                }),
             ),
             ("provider", named(&account.provider)),
             ("account", named(&account.account)),

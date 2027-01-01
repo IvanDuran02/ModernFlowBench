@@ -41,7 +41,7 @@ fn faults(change: impl FnOnce(&mut Value)) -> Vec<&'static str> {
 fn a_person_learns_of_every_wrong_field_at_once() {
     assert_eq!(faults(|_| ()), Vec::<&str>::new());
     type Row = (&'static str, Value, &'static str);
-    let table: [Row; 45] = [
+    let table: [Row; 46] = [
         ("/format", json!("agent-preset-2"), "format"),
         ("/harness", json!("codex"), "format"),
         ("/program", json!("opencode"), "program"),
@@ -58,6 +58,7 @@ fn a_person_learns_of_every_wrong_field_at_once() {
         // No room for anything but the answer.
         ("/context_tokens", json!(32_000), "context_tokens"),
         ("/context_tokens", json!(0), "context_tokens"),
+        ("/context_tokens", json!(1_200_001), "context_tokens"),
         ("/context_tokens", json!(1_u64 << 32), "format"),
         ("/context_tokens", Value::Null, "format"),
         ("/subscription/provider", json!(""), "provider"),

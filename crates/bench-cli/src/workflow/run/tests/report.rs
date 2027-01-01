@@ -79,7 +79,7 @@ fn a_run_of_an_earlier_version_can_be_read_but_not_resumed() {
     let mut visit = Visit::alone();
     visit.model.window = 2;
     let stopped = bench.go(How::Again, &mut visit).err();
-    assert!(matches!(stopped, Some(Stop::Agent)), "{stopped:?}");
+    assert!(matches!(stopped, Some(Stop::Version)), "{stopped:?}");
     assert_eq!((visit.model.calls, visit.model.connected), (0, 0));
 }
 
@@ -122,7 +122,7 @@ fn a_report_counts_both_attempts_and_names_both_models() {
         "Open run. The original evaluation is incomplete (exit 3).",
         "Every request asks for the model example/Model-1.5, effort high. The agent is opencode, version unknown.",
         "Provider Example Provider, account personal, as you named them. Nobody has checked the account.",
-        "The model can hold 200000 tokens. Close to that OpenCode asked for a summary of the conversation and went on with it.",
+        "The model can hold 200000 tokens. Close to that OpenCode asks for a summary of the conversation and goes on with it.",
         "  Trial ended interrupted. The allowance was used up.",
         "The allowance is in the provider's own units.",
         "  Calls to the model   1 accepted, 1 refused   model in the answers Model-1.5-20261102 (1 call)",

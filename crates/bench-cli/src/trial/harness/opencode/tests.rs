@@ -116,25 +116,40 @@ fn opencode_gets_the_exact_name_and_no_unset_effort() {
     assert_eq!(model.get("settings"), None);
 }
 
-/// As it does by itself: at 15 % of the window before its end, but never with
-/// less than 16,000 tokens left.
+/// As it does by itself: with 15 % of the window left, and from 32,000 tokens on
+/// with 16,000 at least.
 #[test]
 fn opencode_summarizes_before_the_window_is_full() {
     for (context, buffer) in [
-        (32_001, 16_000),
+        (20_001, 3_000),
+        (31_999, 4_799),
+        (32_000, 16_000),
         (106_666, 16_000),
         (128_000, 19_200),
         (1_000_000, 150_000),
-        (u32::MAX, 644_245_094),
+        (1_200_000, 180_000),
     ] {
-        let window = Window { context, ..WINDOW };
+        let window = Window {
+            context,
+            output: 8_000,
+        };
         let start = start(&Policy::new(accepted().expected(), "gpt-5", window).unwrap());
         let config = &start["config"];
         assert_eq!(config["compaction"]["buffer"], buffer, "{context}");
         let model = &config["providers"]["bench"]["models"]["gpt-5"];
         assert_eq!(model["limit"]["context"], context);
     }
-    for (context, output) in [(32_000, 32_000), (31_999, 32_000), (200_000, 0), (0, 0)] {
+    // Long requests have 4 to 5 bytes for each token.
+    let start = Window::WIDEST - 180_000;
+    assert!(start as usize * 8 <= crate::trial::MAX_REQUEST);
+    for (context, output) in [
+        (32_000, 32_000),
+        (31_999, 32_000),
+        (200_000, 0),
+        (0, 0),
+        (1_200_001, 32_000),
+        (u32::MAX, u32::MAX),
+    ] {
         let window = Window { context, output };
         let refused = Policy::new(accepted().expected(), "gpt-5", window).err();
         let reason = Refusal::Config("context or output tokens");

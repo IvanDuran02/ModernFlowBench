@@ -1142,9 +1142,9 @@ fn installed_rejects_changes_before_dispatch() {
     let account = Account::new(10, 1);
     for (case, detail) in [
         ("changed", "unapproved model request"),
-        ("declared", "model request exceeds 2 MiB"),
+        ("declared", "model request exceeds 8 MiB"),
         ("broken", "the exchange with the installed program broke"),
-        ("large", "model request exceeds 2 MiB"),
+        ("large", "model request exceeds 8 MiB"),
         ("limit", "provider context length exceeded"),
     ] {
         let fake = Fake::new(move |inside, _| {
@@ -1477,7 +1477,7 @@ import http.client, sys, urllib.parse
 url = urllib.parse.urlsplit(sys.argv[1])
 client = http.client.HTTPConnection(url.hostname, url.port, timeout=10)
 test = sys.stdin.read()
-body = b'"' * 1100000 if test == "large" else b'{}'
+body = b'"' * 4400000 if test == "large" else b'{}'
 client.request("POST", "/v1/chat/completions", body)
 try:
     client.getresponse().read()

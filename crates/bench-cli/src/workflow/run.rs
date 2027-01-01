@@ -315,6 +315,9 @@ impl Job {
         let toolchain = environment.toolchain.ok_or(suite::Stop::Ungradable)?;
         let (tree, pin) = plan.verifier_inputs().ok_or(suite::Stop::Ungradable)?;
         let pin = Verification::read(pin, &digest(pin)).map_err(|_| Stop::Version)?;
+        if launch.agent.context_tokens.is_none() {
+            return Err(Stop::Version);
+        }
         let parts = plan.preparation().ok_or(suite::Stop::Ungradable)?;
         let grading = Grading {
             toolchain,

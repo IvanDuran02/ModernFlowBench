@@ -265,7 +265,7 @@ fn field(name: &str) -> &'static str {
         }
         "output_tokens" => "At least 1. Use what the provider allows for this model.",
         "context_tokens" => {
-            "The size of the model's context window in tokens, larger than output_tokens. The provider's page about the model has the number."
+            "The size of the model's context window in tokens, larger than output_tokens. The provider's page about the model has the number. If it is above 1200000, use that."
         }
         "provider" | "account" => {
             "1 to 64 characters in one line. Use exactly the same names in every file for this account."

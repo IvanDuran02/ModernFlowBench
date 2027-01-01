@@ -443,7 +443,7 @@ This file has no place for a key and allows no request. This version supports
 | `program` | Absolute path of the installed program. The plan fixes its content. |
 | `model` | The provider's own name for the model. Starts with a letter, at most 64 letters, digits, `.`, `_`, `-`, `/` or `:`. |
 | `effort` | A setting of the model such as `high`, or `null` if it has none. Then nothing is sent and the provider decides. |
-| `context_tokens` | The size of the model's context window in tokens, larger than `output_tokens`. Look it up on the provider's page about the model. Close to it, OpenCode [summarizes the conversation](opencode.md#long-tasks), and each summary counts as a call. |
+| `context_tokens` | The size of the model's context window in tokens, larger than `output_tokens`. Look it up on the provider's page about the model. If it is above 1,200,000, [use that](opencode.md#long-tasks). Close to it, OpenCode [summarizes the conversation](opencode.md#long-tasks), and each summary counts as a call. |
 | `output_tokens` | The most tokens of one answer. Use what the provider allows for this model. |
 | `subscription.provider`, `subscription.account` | Your names for the provider and the account, 1 to 64 characters. **Use exactly the same names in every file for one account.** They decide which plans share its usage window. With another spelling, one plan does not notice that another has used up the allowance. |
 | `subscription.destination` | Address of the requests, with `https://` and without a user name, password, `?` or `#`. |

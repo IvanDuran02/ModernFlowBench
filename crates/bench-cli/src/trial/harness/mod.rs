@@ -47,6 +47,15 @@ pub struct Window {
     pub output: u32,
 }
 
+impl Window {
+    /// In a wider one the limit of a request could come before a summary.
+    pub const WIDEST: u32 = 1_200_000;
+
+    pub(crate) fn fits(self) -> bool {
+        self.output < self.context && self.context <= Self::WIDEST
+    }
+}
+
 /// Trusted local installation, single use. Inspect anew for every create or open.
 pub struct Installed {
     pub(super) tools: Tools,
@@ -229,7 +238,7 @@ pub(super) fn oversized(program: Option<&Installed>, size: usize) -> Option<(End
 }
 
 pub(super) fn too_large() -> (End, String) {
-    (End::Refused, "model request exceeds 2 MiB".into())
+    (End::Refused, "model request exceeds 8 MiB".into())
 }
 
 /// Nobody knows what the program would have done with a working connection.

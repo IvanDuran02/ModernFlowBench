@@ -86,6 +86,9 @@ pub(super) fn summarizes(body: &str) -> bool {
 
 /// How to start it. The relay adds its own address and the instructions.
 pub(super) fn start(policy: &Policy) -> Value {
+    // Like `keep` below, this is what this version does by itself.
+    let least = if policy.context < 32_000 { 0 } else { 16_000 };
+    let buffer = (policy.context * 15 / 100).max(least);
     let allowed = [
         "read",
         "glob",
@@ -117,9 +120,7 @@ pub(super) fn start(policy: &Policy) -> Value {
                 "models": {&policy.model: model},
             }},
             "permissions": permissions,
-            // The last two are what this version does by itself.
-            "compaction": {"auto":true,"background":false,"keep":{"tokens":15_000},
-                "buffer":(u64::from(policy.context) * 15 / 100).max(16_000)},
+            "compaction": {"auto":true,"background":false,"keep":{"tokens":15_000},"buffer":buffer},
             "update": "disable", "share": "disabled", "snapshots": false, "automations": false,
             "warming": false, "formatter": false, "lsp": false,
             "plugins": [], "skills": [], "mcp": {},

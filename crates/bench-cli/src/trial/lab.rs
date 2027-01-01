@@ -707,7 +707,7 @@ fn a_provider_limit_ends_an_installed_program_like_a_script() {
     use tests::subscriptions::{limited, next, quota, signed_in};
 
     let waiting = "Subscription allowance used up";
-    let large = r#"content="x" * (2 << 20)"#;
+    let large = r#"content="x" * (8 << 20)"#;
     // The program ends before the refusal, or waits longer than that. After an
     // error the relay waits until it is stopped.
     let check = |(state, end, patience), content, (expected, code), detail: &str| {

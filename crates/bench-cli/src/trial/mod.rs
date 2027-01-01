@@ -58,6 +58,7 @@ pub use journal::{
     computer::{Computer, Noted},
 };
 pub(crate) use pooled::demand;
+pub(crate) use wire::MAX_REQUEST;
 
 /// Memory that a worker needs at least, besides its own file and those of its
 /// arm. The lab checks that this is enough for a script.

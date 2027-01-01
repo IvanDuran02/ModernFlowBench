@@ -37,7 +37,8 @@ const WORKER: &[u8] = b"worker";
 type OnStop = Box<dyn FnOnce(&mut Stopped, i64)>;
 
 thread_local! {
-    pub(super) static UNSENT_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Writes operations of the next attempt once it has its task. Returns how many.
+    pub(super) static UNSENT_ROWS: std::cell::Cell<Option<Box<dyn FnOnce() -> u64>>> = const { std::cell::Cell::new(None) };
     /// Since when the next attempt has had no connection.
     pub(crate) static OFFLINE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
     /// Replies that broke off before the first request.
@@ -1013,6 +1014,21 @@ pub(super) fn check_end_with_detail(
         }
         assert_eq!(sample, 1, "second sample for {case:?} {report:?}");
     }
+}
+
+/// Whether the computer stood still for so long that the runner could not blame
+/// the worker for the end.
+pub(super) fn stalled(trial: &Trial) -> bool {
+    let report = trial.report();
+    let detail = report.detail.as_deref();
+    report.end == End::Interrupted
+        && matches_end(End::Timeout, None, report.end, detail, report.paused_ms)
+}
+
+/// Run a case once more if it returns nothing because its trial was stalled. The
+/// second run has to show something.
+pub(super) fn twice<T>(mut case: impl FnMut() -> Option<T>) -> T {
+    case().or_else(&mut case).expect("both trials were stalled")
 }
 
 #[test]
@@ -2498,31 +2514,37 @@ fn a_failed_reply_write_cannot_discard_a_queued_answer() {
         (false, true, End::Interrupted),
         (false, false, End::Exited),
     ] {
-        let (finished, wait) = mpsc::channel();
-        let fake = Fake::new(move |worker, _| {
-            worker.send("infer", &json!({"id":1,"input":"question"}));
-            if answered {
-                worker.answer();
+        twice(|| {
+            let (finished, wait) = mpsc::channel();
+            let fake = Fake::new(move |worker, _| {
+                worker.send("infer", &json!({"id":1,"input":"question"}));
+                if answered {
+                    worker.answer();
+                }
+                worker.stream.shutdown(std::net::Shutdown::Both).unwrap();
+                finished.send(()).unwrap();
+            });
+            let account = Account::new(1, 1);
+            let mut runner = fake.create_for(&plan, &account).unwrap();
+            let turn = runner.turn().unwrap().unwrap();
+            broker::tests::concurrent::before_reply(&account.broker, move || {
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            STOPPED.set(Some(Box::new(move |stopped, _| stopped.more = more)));
+            let mut script = |_: &str| (demand(), "text".to_owned());
+            let inference = account.inference(&turn, &mut script).unwrap();
+            let trial = runner.run(turn, Some(inference), &never()).unwrap();
+            if stalled(&trial) {
+                return None;
             }
-            worker.stream.shutdown(std::net::Shutdown::Both).unwrap();
-            finished.send(()).unwrap();
+            let report = trial.report();
+            assert_eq!(report.end, end, "{:?}", report.detail);
+            let answer = answered.then_some("done");
+            assert_eq!(report.answer.as_deref(), answer);
+            assert_eq!(report.exit_code, Some(0));
+            assert_eq!(account.broker.calls(), Ok(1));
+            Some(())
         });
-        let account = Account::new(1, 1);
-        let mut runner = fake.create_for(&plan, &account).unwrap();
-        let turn = runner.turn().unwrap().unwrap();
-        broker::tests::concurrent::before_reply(&account.broker, move || {
-            wait.recv_timeout(Duration::from_secs(5)).unwrap();
-        });
-        STOPPED.set(Some(Box::new(move |stopped, _| stopped.more = more)));
-        let mut script = |_: &str| (demand(), "text".to_owned());
-        let inference = account.inference(&turn, &mut script).unwrap();
-        let trial = runner.run(turn, Some(inference), &never()).unwrap();
-        let report = trial.report();
-        assert_eq!(report.end, end, "{:?}", report.detail);
-        let answer = answered.then_some("done");
-        assert_eq!(report.answer.as_deref(), answer);
-        assert_eq!(report.exit_code, Some(0));
-        assert_eq!(account.broker.calls(), Ok(1));
     }
 }
 

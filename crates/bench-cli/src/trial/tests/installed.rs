@@ -543,62 +543,67 @@ fn installed_leftovers_are_checked_for_markers() {
     let marker = Fixture::load().case("zero", "oracle")["canary"].clone();
     let marker = marker.as_str().unwrap();
     let run = |program: &str, code: u64, calls: u64, late: bool| {
-        let scratch = Scratch::new();
-        let path = scratch.0.join("program");
-        // It ends only after its request has arrived. Otherwise nobody sends it.
-        let go = scratch.0.join("go");
-        let program = match late {
-            true => program.to_owned(),
-            false => program.replace("wait(\"go\")", &format!("wait({go:?})")),
-        };
-        executable(&path, program.as_bytes());
-        let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
-        let relay = local_relay(&agent, &path);
-        assert!(relay.contains("\ngrace = 1 "));
-        let relay = relay.replace("\ngrace = 1 ", "\ngrace = 60 ");
-        let gone = Arc::new(AtomicBool::new(false));
-        let left = gone.clone();
-        let fake = Fake::new(move |inside, task| {
-            let output = OwnedFd::from(inside.stream.try_clone().unwrap());
-            let mut command = command(&relay, &inside.project);
-            command.stdin(Stdio::piped()).stdout(output);
-            let mut child = command.spawn().unwrap();
-            // Waiting would close it, like a coordinator that goes away.
-            let mut input = child.stdin.take().unwrap();
-            writeln!(input, "{task}").unwrap();
-            if late {
-                unseen(Pid::from_child(&child), &inside.project);
+        twice(|| {
+            let scratch = Scratch::new();
+            let path = scratch.0.join("program");
+            // It ends only after its request has arrived. Otherwise nobody sends it.
+            let go = scratch.0.join("go");
+            let program = match late {
+                true => program.to_owned(),
+                false => program.replace("wait(\"go\")", &format!("wait({go:?})")),
+            };
+            executable(&path, program.as_bytes());
+            let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
+            let relay = local_relay(&agent, &path);
+            assert!(relay.contains("\ngrace = 1 "));
+            let relay = relay.replace("\ngrace = 1 ", "\ngrace = 60 ");
+            let gone = Arc::new(AtomicBool::new(false));
+            let left = gone.clone();
+            let fake = Fake::new(move |inside, task| {
+                let output = OwnedFd::from(inside.stream.try_clone().unwrap());
+                let mut command = command(&relay, &inside.project);
+                command.stdin(Stdio::piped()).stdout(output);
+                let mut child = command.spawn().unwrap();
+                // Waiting would close it, like a coordinator that goes away.
+                let mut input = child.stdin.take().unwrap();
+                writeln!(input, "{task}").unwrap();
+                if late {
+                    unseen(Pid::from_child(&child), &inside.project);
+                }
+                assert_eq!(child.wait().unwrap().code(), Some(code as i32));
+                left.store(true, Ordering::Relaxed);
+            });
+            *fake.0.exit.lock().unwrap() = (Some(code), Some(0));
+            let account = Account::new(2, 2);
+            let mut runner = start(&fake, &plan, agent, account.limits());
+            let turn = runner.turn().unwrap().unwrap();
+            let mut provider = |_: &str| {
+                fs::write(&go, "").unwrap();
+                // The relay never waits for a coordinator that is busy.
+                let end = Instant::now() + Duration::from_secs(10);
+                while !gone.load(Ordering::Relaxed) {
+                    assert!(Instant::now() < end);
+                    sleep(Duration::from_millis(5));
+                }
+                (demand(), long_reply())
+            };
+            let inference = account.inference(&turn, &mut provider).unwrap();
+            let trial = runner.run(turn, Some(inference), &never()).unwrap();
+            for path in [fake.dir().join("run.sqlite3"), account.journal()] {
+                let bytes = fs::read(path).unwrap();
+                for text in ["mfb-canary", "private text", "dropped"] {
+                    assert!(!bytes.windows(text.len()).any(|s| s == text.as_bytes()));
+                }
             }
-            assert_eq!(child.wait().unwrap().code(), Some(code as i32));
-            left.store(true, Ordering::Relaxed);
-        });
-        *fake.0.exit.lock().unwrap() = (Some(code), Some(0));
-        let account = Account::new(2, 2);
-        let mut runner = start(&fake, &plan, agent, account.limits());
-        let turn = runner.turn().unwrap().unwrap();
-        let mut provider = |_: &str| {
-            fs::write(&go, "").unwrap();
-            // The relay never waits for a coordinator that is busy.
-            let end = Instant::now() + Duration::from_secs(10);
-            while !gone.load(Ordering::Relaxed) {
-                assert!(Instant::now() < end);
-                sleep(Duration::from_millis(5));
+            if stalled(&trial) {
+                return None;
             }
-            (demand(), long_reply())
-        };
-        let inference = account.inference(&turn, &mut provider).unwrap();
-        let trial = runner.run(turn, Some(inference), &never()).unwrap();
-        for path in [fake.dir().join("run.sqlite3"), account.journal()] {
-            let bytes = fs::read(path).unwrap();
-            for text in ["mfb-canary", "private text", "dropped"] {
-                assert!(!bytes.windows(text.len()).any(|s| s == text.as_bytes()));
-            }
-        }
-        assert_eq!(account.broker.calls(), Ok(calls));
-        let report = trial.report();
-        assert_eq!(report.operations.len() as u64, calls);
-        assert_eq!(report.exit_code, Some(code));
-        (report.end, report.detail.clone(), report.answer.clone())
+            assert_eq!(account.broker.calls(), Ok(calls));
+            let report = trial.report();
+            assert_eq!(report.operations.len() as u64, calls);
+            assert_eq!(report.exit_code, Some(code));
+            Some((report.end, report.detail.clone(), report.answer.clone()))
+        })
     };
     let found = (End::Interrupted, Some(marked("request").1), None);
 

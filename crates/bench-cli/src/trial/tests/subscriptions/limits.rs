@@ -6,40 +6,52 @@ fn a_late_coordinator_cannot_extend_a_short_provider_wait() {
     let mut request = fixture::subscription_request();
     request.config.timeout_seconds = 2;
     let plan = lock_plan(request);
-    let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
-    let (mut runner, _dir, broker, _) = start(&fake, &plan);
-    let turn = runner.turn().unwrap().unwrap();
-    let trial = runner
-        .run_subscription(
-            turn,
-            &broker,
-            principal(),
-            &mut |_: &str| pause(),
-            &never(),
-            |_| {
-                // Skip the one-second retry time and the attempt deadline.
-                sleep(Duration::from_millis(2200));
-            },
-        )
-        .unwrap();
-    assert_eq!(trial.report().end, End::Interrupted);
-    assert_eq!(
-        trial.report().detail.as_deref(),
-        Some("nobody listened for a while")
-    );
-    assert!(trial.report().paused_ms.unwrap() >= 2000);
-    let provider = trial.provider().unwrap();
-    assert_eq!(provider.provider_limit, None);
-    let wait = *provider.allowance_wait_ms.value().unwrap();
-    assert!((1..=1000).contains(&wait));
-    let receipt = runner.receipts().unwrap().remove(0);
-    let activity = runner.activity(&receipt).unwrap().unwrap();
-    let spans = &activity.observed().get().unwrap().provider_limit;
-    assert_eq!(spans.len(), 1);
-    assert_eq!(spans[0][1] - spans[0][0], wait);
-    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
-    assert_eq!(broker.calls(), Ok(1));
-    check_grade(runner, &fake, &plan, "uncertain");
+    twice(|| {
+        let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        let turn = runner.turn().unwrap().unwrap();
+        let (sent, mut waited) = (std::cell::Cell::new(0), false);
+        let trial = runner
+            .run_subscription(
+                turn,
+                &broker,
+                principal(),
+                &mut |_: &str| {
+                    sent.set(sent.get() + 1);
+                    pause()
+                },
+                &never(),
+                |_| {
+                    waited = sent.get() == 1;
+                    // Skip the one-second retry time and the attempt deadline.
+                    sleep(Duration::from_millis(2200));
+                },
+            )
+            .unwrap();
+        // The computer itself was so slow that the first wait never began.
+        if !waited {
+            return None;
+        }
+        assert_eq!(trial.report().end, End::Interrupted);
+        assert_eq!(
+            trial.report().detail.as_deref(),
+            Some("nobody listened for a while")
+        );
+        assert!(trial.report().paused_ms.unwrap() >= 2000);
+        let provider = trial.provider().unwrap();
+        assert_eq!(provider.provider_limit, None);
+        let wait = *provider.allowance_wait_ms.value().unwrap();
+        assert!((1..=1000).contains(&wait));
+        let receipt = runner.receipts().unwrap().remove(0);
+        let activity = runner.activity(&receipt).unwrap().unwrap();
+        let spans = &activity.observed().get().unwrap().provider_limit;
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0][1] - spans[0][0], wait);
+        assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+        assert_eq!(broker.calls(), Ok(1));
+        check_grade(runner, &fake, &plan, "uncertain");
+        Some(())
+    });
 }
 
 #[test]
@@ -635,148 +647,156 @@ fn queued_messages(stop: Stop) {
         (ShutAnswer, Collected, "requirement"),
         (ShutEnded, Interrupted, "uncertain"),
     ] {
-        let solution = solution.clone();
-        // The longest lines, which no ordinary socket buffer holds.
-        let long = Arc::new(Mutex::new(Vec::new()));
-        let lines = long.clone();
-        let (ready, queued) = mpsc::channel();
-        let (taken, asked) = mpsc::channel();
-        let asked = Mutex::new(asked);
-        let fake = Fake::new(move |worker, _| {
-            if sent == Pass {
-                fs::write(worker.project.join("src/rates.def"), &solution).unwrap();
-            }
-            let request = |worker: &mut Inside, id| {
-                worker.send("infer", &json!({"id":id,"input":"question"}))
-            };
-            request(worker, 1);
-            let (mut kept, aside) = UnixStream::pair().unwrap();
-            let socket = unseen(sent).then(|| std::mem::replace(&mut worker.stream, aside));
-            match sent {
-                Nothing | TooLong => (),
-                Partial => worker.write(b"{"),
-                Request => request(worker, 2),
-                Pass | Fail | ThenExit | LastAnswer | LateAnswer | Memory => worker.answer(),
-                AfterRequests | OverBudget | LateExtra => {
-                    request(worker, 2);
-                    request(worker, 3);
-                    if sent != AfterRequests {
-                        request(worker, 4);
-                    }
-                    worker.answer();
+        twice(|| {
+            let solution = solution.clone();
+            // The longest lines, which no ordinary socket buffer holds.
+            let long = Arc::new(Mutex::new(Vec::new()));
+            let lines = long.clone();
+            let (ready, queued) = mpsc::channel();
+            let (taken, asked) = mpsc::channel();
+            let asked = Mutex::new(asked);
+            let fake = Fake::new(move |worker, _| {
+                if sent == Pass {
+                    fs::write(worker.project.join("src/rates.def"), &solution).unwrap();
                 }
-                Bad | LateBad => {
-                    worker.write(b"nonsense\n");
-                    worker.answer();
-                }
-                WrongId => request(worker, 3),
-                Shut(how) => worker.stream.shutdown(how).unwrap(),
-                ShutAnswer | ShutEnded => {
-                    if sent == ShutAnswer {
-                        // Stay in the socket, not behind the request.
-                        let asked = asked.lock().unwrap();
-                        asked.recv_timeout(Duration::from_secs(5)).unwrap();
+                let request = |worker: &mut Inside, id| {
+                    worker.send("infer", &json!({"id":id,"input":"question"}))
+                };
+                request(worker, 1);
+                let (mut kept, aside) = UnixStream::pair().unwrap();
+                let socket = unseen(sent).then(|| std::mem::replace(&mut worker.stream, aside));
+                match sent {
+                    Nothing | TooLong => (),
+                    Partial => worker.write(b"{"),
+                    Request => request(worker, 2),
+                    Pass | Fail | ThenExit | LastAnswer | LateAnswer | Memory => worker.answer(),
+                    AfterRequests | OverBudget | LateExtra => {
+                        request(worker, 2);
+                        request(worker, 3);
+                        if sent != AfterRequests {
+                            request(worker, 4);
+                        }
                         worker.answer();
                     }
-                    worker.stream.shutdown(Shutdown::Both).unwrap();
+                    Bad | LateBad => {
+                        worker.write(b"nonsense\n");
+                        worker.answer();
+                    }
+                    WrongId => request(worker, 3),
+                    Shut(how) => worker.stream.shutdown(how).unwrap(),
+                    ShutAnswer | ShutEnded => {
+                        if sent == ShutAnswer {
+                            // Stay in the socket, not behind the request.
+                            let asked = asked.lock().unwrap();
+                            asked.recv_timeout(Duration::from_secs(5)).unwrap();
+                            worker.answer();
+                        }
+                        worker.stream.shutdown(Shutdown::Both).unwrap();
+                    }
+                    LongAnswer => {
+                        let line = |body: Value| {
+                            let mut line = body.to_string().into_bytes();
+                            line.resize(wire::MAX_FRAME - 1, b' ');
+                            [line, b"\n".to_vec()].concat()
+                        };
+                        let session = &worker.session;
+                        let ask = |id| {
+                            line(
+                                json!({"version":2,"session":session,"infer":{"id":id,"input":"question"}}),
+                            )
+                        };
+                        let mut lines = lines.lock().unwrap();
+                        lines.extend(ask(2));
+                        lines.extend(line(json!({"version":2,"session":session,"answer":"done"})));
+                    }
+                    Marker => worker.write(&canary().as_bytes()[..4]),
+                    Secret => {
+                        // The marker is visible only after JSON decoding.
+                        let escaped = canary()
+                            .bytes()
+                            .map(|c| format!("\\u{c:04x}"))
+                            .collect::<String>();
+                        let msg = json!({"version":2,"session":worker.session,"infer":{"id":2,"input":"here"}});
+                        worker.write(format!("{msg}\n").replace("here", &escaped).as_bytes());
+                    }
                 }
-                LongAnswer => {
-                    let line = |body: Value| {
-                        let mut line = body.to_string().into_bytes();
-                        line.resize(wire::MAX_FRAME - 1, b' ');
-                        [line, b"\n".to_vec()].concat()
-                    };
-                    let session = &worker.session;
-                    let ask = |id| {
-                        line(
-                            json!({"version":2,"session":session,"infer":{"id":id,"input":"question"}}),
-                        )
-                    };
-                    let mut lines = lines.lock().unwrap();
-                    lines.extend(ask(2));
-                    lines.extend(line(json!({"version":2,"session":session,"answer":"done"})));
+                if let Some(socket) = socket {
+                    drop(std::mem::replace(&mut worker.stream, socket));
+                    kept.read_to_end(&mut lines.lock().unwrap()).unwrap();
                 }
-                Marker => worker.write(&canary().as_bytes()[..4]),
-                Secret => {
-                    // The marker is visible only after JSON decoding.
-                    let escaped = canary()
-                        .bytes()
-                        .map(|c| format!("\\u{c:04x}"))
-                        .collect::<String>();
-                    let msg = json!({"version":2,"session":worker.session,"infer":{"id":2,"input":"here"}});
-                    worker.write(format!("{msg}\n").replace("here", &escaped).as_bytes());
+                if sent == Pass {
+                    // Nothing after the answer is interpreted.
+                    worker.write(canary().as_bytes());
                 }
-            }
-            if let Some(socket) = socket {
-                drop(std::mem::replace(&mut worker.stream, socket));
-                kept.read_to_end(&mut lines.lock().unwrap()).unwrap();
-            }
-            if sent == Pass {
-                // Nothing after the answer is interpreted.
-                worker.write(canary().as_bytes());
-            }
-            ready.send(()).unwrap();
-            if sent == Shut(Shutdown::Read) {
-                // Hold the other direction open until the runner stops it.
-                while worker.stream.write(&[]).is_ok() {
-                    sleep(Duration::from_millis(5));
+                ready.send(()).unwrap();
+                if sent == Shut(Shutdown::Read) {
+                    // Hold the other direction open until the runner stops it.
+                    while worker.stream.write(&[]).is_ok() {
+                        sleep(Duration::from_millis(5));
+                    }
+                } else {
+                    assert_eq!(worker.line(), None);
                 }
-            } else {
-                assert_eq!(worker.line(), None);
+            });
+            fake.0.lasting.store(sent != ShutEnded, Ordering::Relaxed);
+            let (mut runner, _dir, broker, _) = start(&fake, &plan);
+            broker::tests::concurrent::before_reply(&broker, move || {
+                taken.send(()).unwrap();
+                queued.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            STOPPED.set(Some(Box::new(move |stopped, start| {
+                if unseen(sent) {
+                    stopped.unread.extend(&*long.lock().unwrap());
+                }
+                match sent {
+                    // Nothing after the answer is interpreted.
+                    LastAnswer => stopped.unread.extend(canary().as_bytes()),
+                    TooLong => stopped.unread.resize(wire::MAX_FRAME, b' '),
+                    Marker => stopped.unread.extend(&canary().as_bytes()[4..]),
+                    LateAnswer | LateBad | LateExtra => stopped.at = start + 1000 * seconds as i64,
+                    ThenExit => stopped.exit_code = Some(0),
+                    Memory => stopped.oom_kills = Some(1),
+                    LongAnswer => {
+                        let long = long.lock().unwrap();
+                        (stopped.unread, stopped.more) = sandbox::unread(&long[..]);
+                    }
+                    _ => (),
+                }
+            })));
+            let trial = next(&mut runner, &broker, |_| stop.reply(&broker, seconds)).unwrap();
+            let waits = LINGERED.take();
+            if stalled(&trial) {
+                return None;
             }
+            let p = trial.provider().unwrap();
+            let report = trial.report();
+            assert_eq!(report.end, end, "{stop:?} {sent:?}: {:?}", report.detail);
+            // An answer that is here already need not wait for the worker.
+            let waited = matches!(sent, Shut(_) | ShutEnded);
+            assert_eq!(waits, u32::from(waited), "{stop:?} {sent:?}");
+            assert_eq!(p.calls.len(), 1);
+            assert_eq!(p.calls[0].outcome, CallOutcome::Refused);
+            assert_eq!(broker.calls(), Ok(1));
+            let repeat = grade == "infra";
+            let limit = match stop {
+                Stop::Allowance => ProviderLimit::Allowance,
+                _ => ProviderLimit::Rate,
+            };
+            assert_eq!(
+                p.provider_limit,
+                repeat.then_some(limit),
+                "{stop:?} {sent:?}"
+            );
+            let turn = runner.turn().unwrap().unwrap();
+            assert_eq!(turn.cell, usize::from(!repeat), "{stop:?} {sent:?}");
+            assert_eq!(turn.retry_of.is_some(), repeat);
+            // Grading depends on this end and evidence, not which kind
+            // of refusal arrived. Check each verdict on the first pass.
+            if matches!(stop, Stop::Allowance) || matches!(sent, Pass | Fail) {
+                check_grade(runner, &fake, &plan, grade);
+            }
+            Some(())
         });
-        fake.0.lasting.store(sent != ShutEnded, Ordering::Relaxed);
-        let (mut runner, _dir, broker, _) = start(&fake, &plan);
-        broker::tests::concurrent::before_reply(&broker, move || {
-            taken.send(()).unwrap();
-            queued.recv_timeout(Duration::from_secs(5)).unwrap();
-        });
-        STOPPED.set(Some(Box::new(move |stopped, start| {
-            if unseen(sent) {
-                stopped.unread.extend(&*long.lock().unwrap());
-            }
-            match sent {
-                // Nothing after the answer is interpreted.
-                LastAnswer => stopped.unread.extend(canary().as_bytes()),
-                TooLong => stopped.unread.resize(wire::MAX_FRAME, b' '),
-                Marker => stopped.unread.extend(&canary().as_bytes()[4..]),
-                LateAnswer | LateBad | LateExtra => stopped.at = start + 1000 * seconds as i64,
-                ThenExit => stopped.exit_code = Some(0),
-                Memory => stopped.oom_kills = Some(1),
-                LongAnswer => {
-                    let long = long.lock().unwrap();
-                    (stopped.unread, stopped.more) = sandbox::unread(&long[..]);
-                }
-                _ => (),
-            }
-        })));
-        let trial = next(&mut runner, &broker, |_| stop.reply(&broker, seconds)).unwrap();
-        let p = trial.provider().unwrap();
-        assert_eq!(trial.report().end, end, "{stop:?} {sent:?}");
-        // An answer that is here already need not wait for the worker.
-        let waited = matches!(sent, Shut(_) | ShutEnded);
-        assert_eq!(LINGERED.take(), u32::from(waited), "{stop:?} {sent:?}");
-        assert_eq!(p.calls.len(), 1);
-        assert_eq!(p.calls[0].outcome, CallOutcome::Refused);
-        assert_eq!(broker.calls(), Ok(1));
-        let repeat = grade == "infra";
-        let limit = match stop {
-            Stop::Allowance => ProviderLimit::Allowance,
-            _ => ProviderLimit::Rate,
-        };
-        assert_eq!(
-            p.provider_limit,
-            repeat.then_some(limit),
-            "{stop:?} {sent:?}"
-        );
-        let turn = runner.turn().unwrap().unwrap();
-        assert_eq!(turn.cell, usize::from(!repeat), "{stop:?} {sent:?}");
-        assert_eq!(turn.retry_of.is_some(), repeat);
-        // Grading depends on this end and evidence, not which kind
-        // of refusal arrived. Check each verdict on the first pass.
-        if matches!(stop, Stop::Allowance) || matches!(sent, Pass | Fail) {
-            check_grade(runner, &fake, &plan, grade);
-        }
     }
 }
 

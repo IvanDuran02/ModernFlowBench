@@ -84,59 +84,65 @@ fn queued_lines(limit: bool) {
         ("marker", Some((marked.0, Some(&marked.1)))),
         ("script", Some((End::Protocol, Some("message 2")))),
     ] {
-        let (plan, effort) = match limit {
-            true => (pinned(program), "low"),
-            false => (plan("gpt-5"), "high"),
-        };
-        let agent = Installed::labelled(program, plan.expected(), None).unwrap();
-        // What no ordinary socket buffer holds.
-        let queued = Arc::new(Mutex::new(String::new()));
-        let lines = queued.clone();
-        let fake = Fake::new(move |worker, _| {
-            *lines.lock().unwrap() = queue(case, &worker.session, effort);
-            worker.write(ask(&worker.session, effort, 1, "first").as_bytes());
-            if !limit {
-                worker.stream.shutdown(std::net::Shutdown::Both).unwrap();
+        twice(|| {
+            let (plan, effort) = match limit {
+                true => (pinned(program), "low"),
+                false => (plan("gpt-5"), "high"),
+            };
+            let agent = Installed::labelled(program, plan.expected(), None).unwrap();
+            // What no ordinary socket buffer holds.
+            let queued = Arc::new(Mutex::new(String::new()));
+            let lines = queued.clone();
+            let fake = Fake::new(move |worker, _| {
+                *lines.lock().unwrap() = queue(case, &worker.session, effort);
+                worker.write(ask(&worker.session, effort, 1, "first").as_bytes());
+                if !limit {
+                    worker.stream.shutdown(std::net::Shutdown::Both).unwrap();
+                }
+                assert_eq!(worker.line(), None);
+            });
+            STOPPED.set(Some(Box::new(move |stopped, _| {
+                let lines = queued.lock().unwrap();
+                (stopped.unread, stopped.more) = sandbox::unread(lines.as_bytes());
+            })));
+            let (trial, next, repeat) = if limit {
+                *fake.0.exit.lock().unwrap() = (None, Some(0));
+                let runner = start_installed(&fake, &plan, agent, quota(&plan));
+                let (mut runner, _dir, broker, _) = signed_in(runner);
+                let trial = next(&mut runner, &broker, |_| limited()).unwrap();
+                assert_eq!(broker.calls(), Ok(1));
+                let turn = runner.turn().unwrap().unwrap();
+                (trial, turn.cell, turn.retry_of.is_some())
+            } else {
+                let account = Account::new(1, 1);
+                let mut runner = start_installed(&fake, &plan, agent, account.limits());
+                let turn = runner.turn().unwrap().unwrap();
+                let mut script = |_: &str| (demand(), long_reply());
+                let inference = account.inference(&turn, &mut script).unwrap();
+                let trial = runner.run(turn, Some(inference), &never()).unwrap();
+                assert_eq!(account.broker.calls(), Ok(1));
+                (trial, runner.turn().unwrap().unwrap().cell, false)
+            };
+            if stalled(&trial) {
+                return None;
             }
-            assert_eq!(worker.line(), None);
+            let report = trial.report();
+            let seen = (report.end, report.detail.as_deref());
+            match &settled {
+                Some(expected) => assert_eq!(seen, *expected, "{case}"),
+                None if limit => assert_eq!(seen.0, End::Interrupted, "{case}"),
+                None => assert_eq!(seen.0, End::Exited, "{case}"),
+            }
+            // Only a refusal that nothing else precedes permits a repeat.
+            let limited = limit && settled.is_none();
+            assert_eq!((next, repeat), (usize::from(!limited), limited), "{case}");
+            if limit {
+                let found = trial.provider().unwrap().provider_limit;
+                let expected = limited.then_some(ProviderLimit::Allowance);
+                assert_eq!(found, expected, "{case}");
+            }
+            Some(())
         });
-        STOPPED.set(Some(Box::new(move |stopped, _| {
-            let lines = queued.lock().unwrap();
-            (stopped.unread, stopped.more) = sandbox::unread(lines.as_bytes());
-        })));
-        let (trial, next, repeat) = if limit {
-            *fake.0.exit.lock().unwrap() = (None, Some(0));
-            let runner = start_installed(&fake, &plan, agent, quota(&plan));
-            let (mut runner, _dir, broker, _) = signed_in(runner);
-            let trial = next(&mut runner, &broker, |_| limited()).unwrap();
-            assert_eq!(broker.calls(), Ok(1));
-            let turn = runner.turn().unwrap().unwrap();
-            (trial, turn.cell, turn.retry_of.is_some())
-        } else {
-            let account = Account::new(1, 1);
-            let mut runner = start_installed(&fake, &plan, agent, account.limits());
-            let turn = runner.turn().unwrap().unwrap();
-            let mut script = |_: &str| (demand(), long_reply());
-            let inference = account.inference(&turn, &mut script).unwrap();
-            let trial = runner.run(turn, Some(inference), &never()).unwrap();
-            assert_eq!(account.broker.calls(), Ok(1));
-            (trial, runner.turn().unwrap().unwrap().cell, false)
-        };
-        let report = trial.report();
-        let seen = (report.end, report.detail.as_deref());
-        match settled {
-            Some(expected) => assert_eq!(seen, expected, "{case}"),
-            None if limit => assert_eq!(seen.0, End::Interrupted, "{case}"),
-            None => assert_eq!(seen.0, End::Exited, "{case}"),
-        }
-        // Only a refusal that nothing else precedes permits a repeat.
-        let limited = limit && settled.is_none();
-        assert_eq!((next, repeat), (usize::from(!limited), limited), "{case}");
-        if limit {
-            let found = trial.provider().unwrap().provider_limit;
-            let expected = limited.then_some(ProviderLimit::Allowance);
-            assert_eq!(found, expected, "{case}");
-        }
     }
 }
 

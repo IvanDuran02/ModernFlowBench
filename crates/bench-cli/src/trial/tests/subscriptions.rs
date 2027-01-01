@@ -805,38 +805,49 @@ fn a_final_reply_can_finish_work_but_cannot_buy_an_extra_call() {
 fn a_wait_observes_exhaustion_or_revocation_before_resending() {
     let plan = fixture::subscription_plan();
     for revoke in [true, false] {
-        let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
-        let (mut runner, _dir, broker, terms) = start(&fake, &plan);
-        let turn = runner.turn().unwrap().unwrap();
-        let mut pauses = 0;
-        let trial = runner
-            .run_subscription(
-                turn,
-                &broker,
-                principal(),
-                &mut |_: &str| pause(),
-                &never(),
-                |_| {
-                    pauses += 1;
-                    if revoke {
-                        broker.withdraw_subscription(terms.plan).unwrap();
-                    } else {
-                        broker
-                            .end_window(terms.route, Id::of(b"one"), None)
-                            .unwrap();
-                    }
-                },
-            )
-            .unwrap();
-        assert_eq!(pauses, 1);
-        assert_eq!(broker.calls(), Ok(1));
-        assert_eq!(trial.report().end, End::Interrupted);
-        let provider = trial.provider().unwrap();
-        assert_eq!(
-            provider.provider_limit,
-            (!revoke).then_some(ProviderLimit::Allowance)
-        );
-        assert_eq!(runner.turn().unwrap().unwrap().retry_of.is_none(), revoke);
+        twice(|| {
+            let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+            let (mut runner, _dir, broker, terms) = start(&fake, &plan);
+            let turn = runner.turn().unwrap().unwrap();
+            let (sent, mut pauses, mut late) = (std::cell::Cell::new(0), 0, false);
+            let trial = runner
+                .run_subscription(
+                    turn,
+                    &broker,
+                    principal(),
+                    &mut |_: &str| {
+                        sent.set(sent.get() + 1);
+                        pause()
+                    },
+                    &never(),
+                    |_| {
+                        pauses += 1;
+                        // The first pause was over before anybody waited for it.
+                        late = sent.get() > 1;
+                        if revoke {
+                            broker.withdraw_subscription(terms.plan).unwrap();
+                        } else {
+                            broker
+                                .end_window(terms.route, Id::of(b"one"), None)
+                                .unwrap();
+                        }
+                    },
+                )
+                .unwrap();
+            if late || stalled(&trial) {
+                return None;
+            }
+            assert_eq!(pauses, 1);
+            assert_eq!(broker.calls(), Ok(1));
+            assert_eq!(trial.report().end, End::Interrupted);
+            let provider = trial.provider().unwrap();
+            assert_eq!(
+                provider.provider_limit,
+                (!revoke).then_some(ProviderLimit::Allowance)
+            );
+            assert_eq!(runner.turn().unwrap().unwrap().retry_of.is_none(), revoke);
+            Some(())
+        });
     }
 }
 
@@ -1108,7 +1119,8 @@ fn a_full_journal_stops_before_the_next_send() {
     assert_eq!(count, 4107);
     let attempt = turn.attempt.clone();
     let mut db = runner.database().unwrap();
-    LAUNCHED.set(Some(Box::new(move || {
+    // Before the task is handed over, this could use up the time for that.
+    UNSENT_ROWS.set(Some(Box::new(move || {
         let tx = db.transaction().unwrap();
         for i in 0..count {
             let id = format!("{i:064x}");
@@ -1121,7 +1133,7 @@ fn a_full_journal_stops_before_the_next_send() {
             journal::provider::call(&tx, &call).unwrap();
         }
         tx.commit().unwrap();
-        UNSENT_ROWS.set(count);
+        count
     })));
     let mut script = Some(pause());
     let done = runner

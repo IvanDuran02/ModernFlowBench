@@ -842,7 +842,7 @@ impl<'p> Runner<'p> {
         };
         #[cfg(test)]
         {
-            talk.operations = tests::UNSENT_ROWS.take();
+            talk.operations = tests::UNSENT_ROWS.take().map_or(0, |rows| rows());
             talk.offline = tests::OFFLINE.take();
             talk.breaks.all = tests::BROKEN.take();
         }

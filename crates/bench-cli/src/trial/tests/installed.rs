@@ -1,8 +1,8 @@
 use super::*;
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use std::{
     io::{BufRead, BufReader},
-    os::fd::OwnedFd,
+    os::{fd::OwnedFd, unix::process::CommandExt},
     process::{Child, Command, Stdio},
 };
 
@@ -168,7 +168,9 @@ fn answer(text: &str) -> wire::Message {
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        // A program can leave others behind, and there is no sandbox that ends
+        // them. They are all in the group of the relay.
+        let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
         let _ = self.child.wait();
     }
 }
@@ -203,6 +205,7 @@ impl Relay {
             relay = relay.replace(from, to);
         }
         let child = command(&relay, &scratch.0)
+            .process_group(0)
             .stdin(OwnedFd::from(inside.try_clone().unwrap()))
             .stdout(OwnedFd::from(inside))
             .spawn()
@@ -907,6 +910,26 @@ fn installed_relay_sends_no_request_after_the_end() {
         relay.mark("leave");
         assert!(relay.message() == Some(left("done", rest)), "{last}");
         relay.ends(0);
+    }
+}
+
+/// Here is no sandbox that ends them together with the relay.
+#[test]
+fn installed_leftovers_end_with_their_test() {
+    let mut relay = Relay::patient(&outlived("peer = send(b'')", "time.sleep(60)"));
+    assert_eq!(relay.message(), Some(answer("done")));
+    let name = relay.path("program").into_os_string().into_encoded_bytes();
+    let runs = || {
+        let processes = fs::read_dir("/proc").unwrap().flatten();
+        let mut lines = processes.filter_map(|p| fs::read(p.path().join("cmdline")).ok());
+        lines.any(|line| line.windows(name.len()).any(|part| part == name))
+    };
+    assert!(runs());
+    relay.ends(0);
+    let end = Instant::now() + Duration::from_secs(30);
+    while runs() {
+        assert!(Instant::now() < end);
+        sleep(Duration::from_millis(5));
     }
 }
 

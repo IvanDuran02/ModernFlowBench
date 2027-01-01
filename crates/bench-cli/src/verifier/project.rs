@@ -454,7 +454,11 @@ fn service(
         .ok()?;
     let questions = job["inputs"].as_array().map_or(0, Vec::len);
     let nonce = u128::from_be_bytes(random);
-    let mut child = command(tools, source, packages, pin, questions, nonce)
+    let mut command = command(tools, source, packages, pin, questions, nonce);
+    // Without this, a lab cannot tell which part of the evidence was lost.
+    #[cfg(test)]
+    command.stderr(std::process::Stdio::inherit());
+    let mut child = command
         .env("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")?)
         .spawn()
         .ok()?;
@@ -466,6 +470,10 @@ fn service(
         .take(MAX_REPLY + 1)
         .read_to_end(&mut reply);
     let status = child.wait().ok()?;
+    #[cfg(test)]
+    if !status.success() {
+        eprintln!("the observer ended without a reply, {status}");
+    }
     if !status.success() || sent.is_err() || read.is_err() || reply.len() as u64 > MAX_REPLY {
         return None;
     }

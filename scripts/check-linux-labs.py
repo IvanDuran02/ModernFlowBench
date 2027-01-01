@@ -112,9 +112,10 @@ exit "$status"
             assert all(required.issubset(cmd.split()) for cmd in labs), "run locked release labs one at a time"
             assert [cmd.split("--test-threads=1 ")[1] for cmd in labs] == [
                 lab for name in part or LABS for lab in LABS[name]], "run exactly the documented labs"
-    unknown = subprocess.run(["bash", "scripts/lab/linux.sh", "other"], cwd=ROOT, capture_output=True,
-                             env={"PATH": directory + ":/usr/bin", "TMPDIR": directory, "CALLS": str(calls)}, timeout=15)
-    assert unknown.returncode == 2, "a part that does not exist must not seem to pass"
+    for words in [["other"], ["grading", "others"]]:
+        unknown = subprocess.run(["bash", "scripts/lab/linux.sh", *words], cwd=ROOT, capture_output=True,
+                                 env={"PATH": directory + ":/usr/bin", "TMPDIR": directory, "CALLS": str(calls)}, timeout=15)
+        assert unknown.returncode == 2, "what is not one part must not seem to pass"
 
 
 def ignored_tests(*targets):

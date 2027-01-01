@@ -3719,7 +3719,7 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'stderr=subprocess.PIPE, ' 'text=True, timeout=limit',
      'stderr=subprocess.STDOUT, text=True, timeout=limit', "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", 'timeout=' 'limit,\n        )', 'timeout=None,\n        )', "check-mutation-shards.py"),
+    ("repo", "scripts/check-mutations.py", 'timeout=' 'limit,\n    )', 'timeout=None,\n    )', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'limit=' 'REPLAY', 'limit=UNCHANGED', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", ', limit=' 'UNCHANGED)', ')', "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", '"/var/tmp"), ignore_' 'cleanup_errors=True', '"/var/tmp")', "check-mutation-shards.py"),
@@ -3741,7 +3741,11 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-rust.sh", "cargo test --locked --workspace", "cargo test --locked --workspace || true",
      "check-mutation-shards.py"),
-    ("repo", "setup", "    ./scripts/check-rust.sh\n", "    # ./scripts/check-rust.sh\n", "check-mutation-shards.py"),
+    ("repo", "scripts/check-rust.sh", "== --without-tests", "!= --without-tests", "check-mutation-shards.py"),
+    ("repo", "setup", '    ./scripts/check-rust.sh "$@"\n', '    # ./scripts/check-rust.sh "$@"\n', "check-mutation-shards.py"),
+    ("repo", "setup", 'main "$@"', "main", "check-mutation-shards.py"),
+    ("repo", ".github/workflows/setup.yml", "run: cargo test --locked --workspace", "run: cargo test --locked --workspace --lib",
+     "check-mutation-shards.py"),
     ("repo", "setup", "scripts/check-prepared.py\n", "scripts/check-prepared.py || true\n", "check-mutation-shards.py"),
     ("repo", "scripts/check-suite.py", 'runpy.run_path(str(ROOT / "scripts/check-verifier.py"))',
      '# runpy.run_path(str(ROOT / "scripts/check-verifier.py"))', "check-mutation-shards.py"),
@@ -3769,7 +3773,7 @@ CASES = [
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if shard not ' 'in parts:', "if False:",
      "check-mutation-shards.py"),
-    ("repo", "scripts/check-mutations.py", '(len(indices) + 63)' ' // 64', '12',
+    ("repo", "scripts/check-mutations.py", '(len(indices) + 31)' ' // 32', '12',
      "check-mutation-shards.py"),
     ("repo", "scripts/check-mutations.py", 'if sources[path].count' '(old) != 1:', 'if False:',
      "check-mutation-shards.py"),
@@ -3978,6 +3982,7 @@ CASES = [
     ("repo", ".github/workflows/labs.yml", "fail-fast: false", "fail-fast: true", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "        others\n        grading\n", "        others\n", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "exit 2", "exit 0", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "${*-all}", "${1-all}", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "set -euo pipefail", "set -eu", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "test --locked --release", "test --locked", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "[1-9][0-9]*", "[0-9]+", "check-linux-labs.py"),
@@ -9354,10 +9359,10 @@ def selection(event, validate, root=ROOT, cases=CASES, *, seed="", report=False)
 
 
 def shards(indices):
-    # Aim for at most 64 replays per job until we reach the runner budget. A job
-    # needs about 5 minutes before the first one and 6 seconds for each. The
-    # slowest job of a run takes up to a quarter longer and should stay below 15.
-    return list(SHARDS)[:(len(indices) + 63) // 64]
+    # Aim for at most 32 replays per job until we reach the runner budget. A job
+    # needs about 3 minutes before the first one and 10 seconds for each. The
+    # slowest job of a run takes up to a quarter longer and should stay below 12.
+    return list(SHARDS)[:(len(indices) + 31) // 32]
 
 
 def select(indices, shard):
@@ -9406,7 +9411,8 @@ def command(crate, *tests):
 
 
 def environment(work):
-    # Copies stay small without debug information.
+    # Copies stay small without debug information. A test that fails can
+    # leave files behind, so its temporary folder is deleted with the copy.
     return {**os.environ, "CARGO_TARGET_DIR": str(work / "target"), "CARGO_PROFILE_DEV_DEBUG": "0",
             "TMPDIR": str(work / "tmp")}
 
@@ -9429,16 +9435,12 @@ def check_compiled(cases, work=ROOT, env=None):
 
 
 def run(work, crate, *tests, limit=REPLAY):
-    # Tests wait for the disk most of the time, so their files are in memory where that is possible.
-    # One that fails leaves files behind, so each run has a folder of its own.
-    folder = "/dev/shm" if os.access("/dev/shm", os.W_OK) else work / "tmp"
-    with tempfile.TemporaryDirectory(dir=folder, ignore_cleanup_errors=True) as scratch:
-        return subprocess.run(
-            command(crate, *tests), cwd=work, env={**environment(work), "TMPDIR": scratch},
-            # Children of a test inherit stderr and can write into the middle of a
-            # line. Libtest reports on stdout, so keep the two apart.
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=limit,
-        )
+    return subprocess.run(
+        command(crate, *tests), cwd=work, env=environment(work),
+        # Children of a test inherit stderr and can write into the middle of a
+        # line. Libtest reports on stdout, so keep the two apart.
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=limit,
+    )
 
 
 def prepare(base, assigned):

@@ -71,7 +71,7 @@ main() {
     command -v sha256sum >/dev/null || die 'Install GNU coreutils for sha256sum and rerun ./setup.'
     prepare_rust
     prepare_python
-    ./scripts/check-rust.sh
+    ./scripts/check-rust.sh "$@"
     PATH="$PWD/.venv/bin:$PATH" ./scripts/check-spec.sh
     .venv/bin/python3 -I scripts/check-workflows.py
     .venv/bin/python3 -I scripts/check-types.py
@@ -95,4 +95,4 @@ main() {
     printf 'Try the demo with: cargo run --locked --release --bin bench -- demo --fixture inventory-v1\n'
 }
 
-main
+main "$@"

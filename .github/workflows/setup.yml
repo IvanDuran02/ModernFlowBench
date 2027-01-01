@@ -8,11 +8,11 @@ on:
 permissions:
   contents: read
 
+# Both jobs together are what ./setup does on your own computer.
 jobs:
   setup:
     name: Rust, frozen contracts and offline demo
     runs-on: ubuntu-24.04
-    # It has taken 10 with the tests' files on the disk.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -26,16 +26,10 @@ jobs:
       - name: Run the contributor setup
         env:
           RUSTUP_TOOLCHAIN: stable
-          # In memory. Many tests save a whole run and would wait for the disk.
           TMPDIR: /dev/shm
-        run: ./setup
+        run: ./setup --without-tests
       - name: Check bounded discovery and cancellation on 100,000 files
         run: .venv/bin/python -I scripts/check-preflight.py --large
-      - name: Check hostile reports in headless Chrome
-        env:
-          RUSTUP_TOOLCHAIN: stable
-          BENCH_TEST_BROWSER: google-chrome
-        run: cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact
       - name: Check that piped setup refuses an existing checkout
         working-directory: ${{ runner.temp }}
         run: |
@@ -44,3 +38,28 @@ jobs:
             exit 1
           fi
           grep -F 'ModernFlowBench already exists' setup-error
+
+  tests:
+    name: Rust tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Prepare stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Run the tests
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          # In memory. Many tests save a whole run and would wait for the disk.
+          TMPDIR: /dev/shm
+        run: cargo test --locked --workspace
+      - name: Check hostile reports in headless Chrome
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          BENCH_TEST_BROWSER: google-chrome
+        run: cargo test --locked --lib -p modernflowbench render::instrumented_hostile_report -- --ignored --exact

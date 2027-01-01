@@ -83,13 +83,13 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
     let wrong = pass.replacen("refused", "4", 1);
     assert_ne!(pass, wrong);
     let (soon, late) = (Duration::from_millis(200), Duration::from_millis(3300));
-    let moved = Duration::from_millis(1500);
+    let moved = Duration::from_millis(500);
     let cases = [
         (&pass, 0, soon, true, End::Collected, "verified"),
         (&wrong, 0, soon, true, End::Collected, "requirement"),
         (&pass, 0, soon, false, End::Collected, "verified"),
         // In time only because of an earlier wait for the provider.
-        (&pass, 2000, moved, true, End::Collected, "verified"),
+        (&pass, 2800, moved, true, End::Collected, "verified"),
         // Nobody reads it, because it may have come too late.
         (&pass, 0, late, true, End::Timeout, "task_timeout"),
         (&pass, 0, late, false, End::Timeout, "task_timeout"),
@@ -128,7 +128,7 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
                     }
                     assert!(boot_ms() - began >= 3_700);
                     let name = format!("{after:?} {complete} {grade}");
-                    assert_eq!(ended(&trial).0, end, "{name}");
+                    assert_eq!(ended(&trial).0, end, "{name}: {:?}", trial.report());
                     assert_eq!(provider.0.len(), 1, "{name}");
                     let call = if complete { Accepted } else { Uncertain };
                     assert_eq!(outcomes(&trial), [call], "{name}");

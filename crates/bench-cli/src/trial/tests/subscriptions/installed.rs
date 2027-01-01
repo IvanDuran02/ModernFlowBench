@@ -21,6 +21,11 @@ pub(super) fn answer(session: &str, length: usize) -> String {
     line(session, "answer", json!("x".repeat(length - least)))
 }
 
+/// How each line of a relay begins.
+pub(super) fn opening(session: &str) -> String {
+    format!(r#"{{"version":3,"session":"{session}","#)
+}
+
 /// The connection between the program and its relay is gone.
 pub(super) fn broken(session: &str) -> String {
     line(session, "error", json!("broken_exchange"))
@@ -29,7 +34,6 @@ pub(super) fn broken(session: &str) -> String {
 /// Everything behind the first request. The answer at the end must not count
 /// if something before it settles the attempt.
 fn queue(case: &str, session: &str, effort: &str) -> String {
-    let error = |name| line(session, "error", json!(name));
     let ask = |id, text: &str| ask(session, effort, id, text);
     // An approved request as a line of this length.
     let long = |id, length| ask(id, &"x".repeat(length - ask(id, "").len()));
@@ -41,7 +45,6 @@ fn queue(case: &str, session: &str, effort: &str) -> String {
         "script" => return answer(session, 200).replace(":3", ":2"),
         "answer" => String::new(),
         "broken" => broken(session),
-        "too large" => error("request_too_large"),
         "too long" => long(2, MAX_REQUEST + 1),
         "more than anybody reads" => long(2, MAX_REQUEST) + &long(3, MAX_REQUEST),
         "unapproved" => ask(2, "again").replace("gpt-5", "gpt-6"),
@@ -75,7 +78,6 @@ fn queued_lines(limit: bool) {
         ("answer", Some((End::Collected, None))),
         ("longest lines", Some((End::Collected, None))),
         ("broken", Some((broken.0, Some(&*broken.1)))),
-        ("too large", refused("model request exceeds 8 MiB")),
         ("too long", refused("model request exceeds 8 MiB")),
         ("unapproved", refused("unapproved model request")),
         ("more than anybody reads", Some((unread.0, Some(&unread.1)))),

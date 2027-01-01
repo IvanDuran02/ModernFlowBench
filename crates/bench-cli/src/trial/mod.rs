@@ -1252,7 +1252,6 @@ fn decode(
     let wrong = || (End::Protocol, format!("message {number}"));
     match message.ok_or_else(wrong)? {
         wire::Message::Answer(answer, _) => Ok(ControlFlow::Break(answer)),
-        wire::Message::TooLarge => Err(harness::too_large()),
         wire::Message::BrokenExchange => Err(harness::broken_exchange()),
         wire::Message::Infer { id, .. } if id != number => Err(wrong()),
         wire::Message::Infer { input, .. } => Ok(ControlFlow::Continue(input)),

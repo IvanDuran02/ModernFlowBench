@@ -310,6 +310,9 @@ fn opencode_summarizes_in_a_wide_window_before_a_request_is_too_long() {
     // It starts at 850,000 of the tokens that the script counts.
     let before = sizes[sizes.len() - 3];
     assert!((3_100_000..3_400_000).contains(&before), "{before}");
+    // The relay keeps the end of a request that is too long. All that is new in
+    // the first one after a summary is in there, because it is far from that.
+    assert!(sizes[sizes.len() - 1] < 200_000, "{sizes:?}");
 }
 
 /// One window where the share decides when it starts, one where the least room

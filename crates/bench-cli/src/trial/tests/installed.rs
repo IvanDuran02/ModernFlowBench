@@ -157,6 +157,11 @@ const SESSION: &str = "00000000000000000000000000000001";
 /// How much of what it left behind the relay passes on.
 const MOST_LEFT: usize = 1 << 20;
 
+/// How each line of the relay begins.
+fn opening(session: &str) -> String {
+    format!(r#"{{"version":3,"session":"{session}","#)
+}
+
 fn answer(text: &str) -> wire::Message {
     wire::Message::Answer(text.into(), String::new())
 }
@@ -236,6 +241,18 @@ impl Relay {
             matches!(message, Some(wire::Message::Infer { id, .. }) if id == number),
             "{message:?}"
         );
+    }
+    /// The next bytes, and nothing behind them for now.
+    fn part(&mut self, size: usize) -> String {
+        let mut part = vec![0; size];
+        self.lines.read_exact(&mut part).unwrap();
+        self.stays();
+        assert!(self.lines.buffer().is_empty() && !self.writes());
+        String::from_utf8(part).unwrap()
+    }
+    /// Whether there is something to read.
+    fn writes(&self) -> bool {
+        sandbox::queued(self.lines.get_ref(), &mut [0; 1]).is_ok()
     }
     /// The program goes on when it sees this file.
     pub(in crate::trial) fn mark(&self, name: &str) {
@@ -352,6 +369,108 @@ fn installed_relay_ends_like_its_program() {
     });
 }
 
+/// A provider limit can come before the relay knows how its program ends. Until
+/// then the coordinator has to know that nobody waits for the reply any more.
+#[test]
+fn installed_relay_says_at_once_that_nobody_waits_for_the_reply() {
+    let opening = opening(SESSION);
+    for (done, code) in [("os.write(1, b\"done\")", 0), ("os._exit(3)", 3)] {
+        let program = ending("open", "stay", 60.).replace("os.write(1, b\"done\")", done);
+        let mut relay = Relay::patient(&program);
+        relay.asks(1);
+        relay.stays();
+        assert!(!relay.writes(), "the program still waits");
+        relay.mark("go");
+        assert_eq!(relay.part(opening.len()), opening);
+        // Whatever comes later belongs to the same line.
+        relay.mark("leave");
+        if code == 0 {
+            let line = [opening.as_bytes(), &relay.line().unwrap()].concat();
+            let message = wire::message(3, SESSION, &line);
+            assert_eq!(message, Some(answer("done")));
+            relay.reply(1, &long_reply());
+            relay.ends(0);
+        } else {
+            assert_eq!(relay.drops(code), "");
+        }
+    }
+    // What a program leaves behind is not longer because of that.
+    let print = "print(chr(1) * 300_000, end='', flush=True)\nos._exit(3)";
+    let program = ending("open", "stay", 60.).replace("os.write(1, b\"done\")", print);
+    let (soon, late) = ("[], [peer], [], 0.1)", "[], [peer], [], 60)");
+    let texts = [("\ngrace = 1 ", "\ngrace = 60 "), (soon, late)];
+    let mut relay = Relay::of(Scratch::new(), &program, &texts, |path| {
+        Installed::labelled(path, plan("gpt-5").expected(), None).unwrap()
+    });
+    relay.asks(1);
+    relay.mark("go");
+    assert_eq!(relay.part(opening.len()), opening);
+    relay.mark("leave");
+    let rest = relay.drops(3);
+    assert!(rest.starts_with(r#""dropped":"\u0001"#));
+    assert_eq!(opening.len() + rest.len(), MOST_LEFT - 1);
+
+    // The last line can be there first. Its writer waits for the reply, which
+    // only the other thread reads.
+    let (starts, slow) = (
+        "    global begun\n",
+        "    global begun\n    time.sleep(0.5)\n",
+    );
+    let mut relay = Relay::changed(&ending("open", "close-done", 60.), starts, slow);
+    relay.asks(1);
+    relay.mark("go");
+    assert_eq!(relay.message(), Some(answer("done")));
+    relay.reply(1, &long_reply());
+    relay.ends(0);
+}
+
+/// The coordinator stops reading when a line is too long. Everything that the
+/// relay sends of such a request has to come before that, and it is the end.
+#[test]
+fn installed_relay_passes_on_the_end_of_a_request_that_is_too_long() {
+    let opening = opening(SESSION);
+    let installed = Installed::labelled(Path::new("/usr/bin/true"), plan("gpt-5").expected(), None);
+    let installed = installed.unwrap();
+    let many = wire::MAX_REQUEST;
+    for (body, text) in [
+        (
+            format!("b'x' * {} + b'new'", 2 * many),
+            "x".repeat(many) + "new",
+        ),
+        // It fits, but not as JSON in JSON.
+        (
+            format!("b'\"' * {} + b'new'", many - 3),
+            r#"\""#.repeat(many - 3) + "new",
+        ),
+        // Bytes that are no text.
+        (
+            format!("b'x' * {many} + bytes([255]) + b'new'"),
+            "x".repeat(many) + "\u{fffd}new",
+        ),
+    ] {
+        let length = r"b'Length: %d\r\nOld: ' % len(body)";
+        let sends = format!("body = {body}\nhead = head.replace(b'Length: ', {length})");
+        let ends = "peer = send(head + body)\nwait(\"leave\")";
+        let program = ending("none", "done", 60.)
+            .replace("os.write(1, b\"done\")", &format!("{sends}\n{ends}"));
+        let mut relay = Relay::start(&program);
+        let line = relay.part(many);
+        let end = format!(r#"{text}"}}}}"#);
+        let end = &end[end.len() - (many - opening.len())..];
+        assert!(line == format!("{opening}{end}"), "{body}");
+        // With one byte less the coordinator would go on reading. One more would
+        // never be read.
+        for (size, seen) in [(many, None), (many + 1, Some(harness::too_large()))] {
+            assert_eq!(harness::oversized(Some(&installed), size), seen);
+        }
+        // It waits for the stop, whatever the program does.
+        relay.mark("leave");
+        relay.stays();
+        relay.hang_up();
+        relay.ends(1);
+    }
+}
+
 #[test]
 fn installed_relay_can_be_late() {
     // Its last output is still in the pipe.
@@ -409,6 +528,12 @@ pub(in crate::trial) fn crowded(end: &str) -> String {
 time.sleep(0.3)
 "#;
     ending("none", "done", 60.).replace("os.write(1, b\"done\")", &format!("{crowd}{end}"))
+}
+
+/// This text for a program, which must not have a marker itself.
+fn bytes(text: &str) -> String {
+    let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("bytes.fromhex('{hex}')")
 }
 
 /// Nobody waits for this text. A script would have sent it.
@@ -475,10 +600,6 @@ fn installed_leftovers_are_checked_for_markers() {
         assert_eq!(report.exit_code, Some(code));
         (report.end, report.detail.clone(), report.answer.clone())
     };
-    let bytes = |text: &str| {
-        let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();
-        format!("bytes.fromhex('{hex}')")
-    };
     let found = (End::Interrupted, Some(marked("request").1), None);
 
     // The program fails. The last one is six times as long in JSON.
@@ -541,6 +662,74 @@ fn installed_leftovers_are_checked_for_markers() {
     assert_eq!(late("private text", exit, 3).0, End::Exited);
     assert_eq!(late(marker, done, 0), found);
     assert_eq!(late(marker, exit, 3), found);
+}
+
+/// The coordinator stops these relays, and nobody reads the rest.
+#[test]
+fn installed_text_is_checked_at_the_stop_if_it_can_matter() {
+    let marker = Fixture::load().case("zero", "oracle")["canary"].clone();
+    let marker = marker.as_str().unwrap();
+    let run = |seconds: u64, program: &str| {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("program");
+        executable(&path, program.as_bytes());
+        let mut r = request();
+        r.expected.model_id = Some("gpt-5".to_owned().try_into().unwrap());
+        r.config.timeout_seconds = seconds;
+        let plan = lock_plan(r);
+        let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
+        let relay = local_relay(&agent, &path);
+        let fake = Fake::new(move |inside, task| {
+            let output = OwnedFd::from(inside.stream.try_clone().unwrap());
+            let mut command = command(&relay, &inside.project);
+            command.stdin(Stdio::piped()).stdout(output);
+            let mut child = command.spawn().unwrap();
+            writeln!(child.stdin.as_mut().unwrap(), "{task}").unwrap();
+            while !sandbox::deaf(&inside.stream) {
+                sleep(Duration::from_millis(5));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+        });
+        *fake.0.exit.lock().unwrap() = (None, Some(0));
+        let account = Account::new(1, 1);
+        let mut runner = start(&fake, &plan, agent, account.limits());
+        let turn = runner.turn().unwrap().unwrap();
+        let mut provider = |_: &str| panic!("nothing may be sent");
+        let inference = account.inference(&turn, &mut provider).unwrap();
+        runner.run(turn, Some(inference), &never()).unwrap()
+    };
+
+    // A request that is too long. Only its end goes to the coordinator. A
+    // conversation grows there, and the tools behind it stay the same. As JSON
+    // in JSON each of these quotes takes four bytes, twice as many as before.
+    let found = (End::Interrupted, Some(marked("request").1));
+    let refused = (End::Refused, Some(harness::too_large().1));
+    let most = wire::MAX_REQUEST;
+    for (before, text, behind, expected) in [
+        (most / 2, marker, 60_000, found),
+        (most / 2, "private text", 60_000, refused.clone()),
+        // This was in a request before, and nobody looks at it again.
+        (0, marker, most, refused),
+    ] {
+        let old = format!("dict(role='assistant', content='\"' * {before})");
+        let new = format!("dict(role='tool', content={}.decode())", bytes(text));
+        let program = ending("open", "done", 5.)
+            .replace("messages=[", &format!("messages=[{old}, {new}, "))
+            .replace("tools=[]", &format!("tools=['x' * {behind}]"));
+        let trial = run(60, &program);
+        let report = trial.report();
+        assert_eq!((report.end, report.detail.clone()), expected, "{before}");
+        assert_eq!(report.operations.len(), 0);
+    }
+
+    // What it has printed by the deadline was in no request, so it did not lead
+    // to anything. A marker there changes nothing.
+    for text in [marker, "private text"] {
+        let print = format!("os.write(1, {})\nwait('go')", bytes(text));
+        let program = ending("none", "done", 4.).replace("os.write(1, b\"done\")", &print);
+        check_end(End::Timeout, text, || run(2, &program));
+    }
 }
 
 /// The coordinator can be busy and read nothing. No socket holds this text.
@@ -661,19 +850,19 @@ fn installed_relay_sends_no_request_after_the_end() {
     assert!(relay.drops(1).contains(&quoted));
 
     // It has closed its connection before the relay could pass the request on.
-    let large = 64_000_000;
+    let large = 128_000_000;
     let length = format!("head.replace(b'Length: ', b'Length: {large}\\r\\nOld: ')");
     for (first, last, error, rest) in [
         (
             "head + body[:-1]",
             "body[-1:]",
-            wire::Message::BrokenExchange,
+            Some(wire::Message::BrokenExchange),
             &*whole,
         ),
         (
             &format!("{length} + b'x' * {}", large - 1),
             "b'x'",
-            wire::Message::TooLarge,
+            None,
             &"x".repeat(MOST_LEFT),
         ),
     ] {
@@ -689,7 +878,10 @@ fn installed_relay_sends_no_request_after_the_end() {
         };
         let mut relay = Relay::start(&program);
         closes(&mut relay);
-        assert_eq!(relay.message(), Some(error), "{last}");
+        match error {
+            Some(error) => assert_eq!(relay.message(), Some(error), "{last}"),
+            None => assert!(relay.part(wire::MAX_REQUEST).ends_with("xxx\"}}")),
+        }
         // It does not keep all of a request that is too large.
         let status = fs::read_to_string(format!("/proc/{}/status", relay.child.id())).unwrap();
         let most = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
@@ -1164,7 +1356,6 @@ fn installed_rejects_changes_before_dispatch() {
     let account = Account::new(10, 1);
     for (case, detail) in [
         ("changed", "unapproved model request"),
-        ("declared", "model request exceeds 8 MiB"),
         ("broken", "the exchange with the installed program broke"),
         ("large", "model request exceeds 8 MiB"),
         ("limit", "provider context length exceeded"),
@@ -1175,9 +1366,7 @@ fn installed_rejects_changes_before_dispatch() {
                 body["model"] = json!("other");
             }
             let mut line = json!({"version":3,"session":inside.session});
-            if case == "declared" {
-                line["error"] = json!("request_too_large");
-            } else if case == "broken" {
+            if case == "broken" {
                 line["error"] = json!("broken_exchange");
             } else {
                 line["infer"] = json!({"id":1,"input":body.to_string()});
@@ -1489,7 +1678,7 @@ fn installed_bad_replies_belong_to_the_provider() {
 }
 
 #[test]
-fn installed_relay_bounds_escaped_lines_and_checks_replies() {
+fn installed_relay_checks_replies() {
     let plan = plan("gpt-5");
     let scratch = Scratch::new();
     let path = scratch.0.join("program");
@@ -1500,8 +1689,7 @@ import http.client, sys, urllib.parse
 url = urllib.parse.urlsplit(sys.argv[1])
 client = http.client.HTTPConnection(url.hostname, url.port, timeout=10)
 test = sys.stdin.read()
-body = b'"' * 4400000 if test == "large" else b'{}'
-client.request("POST", "/v1/chat/completions", body)
+client.request("POST", "/v1/chat/completions", b"{}")
 try:
     client.getresponse().read()
 except (OSError, http.client.HTTPException):
@@ -1511,7 +1699,7 @@ print("unexpected answer")
     );
     let agent = Installed::labelled(&path, plan.expected(), None).unwrap();
     let relay = local_relay(&agent, &path);
-    for test in ["large", "session", "id", "version", "broken"] {
+    for test in ["session", "id", "version", "broken"] {
         let mut child = launch(&relay, &scratch.0);
         let input = child.stdin.as_mut().unwrap();
         let session = "0".repeat(32);
@@ -1533,13 +1721,9 @@ print("unexpected answer")
                 let line = line.unwrap();
                 serde_json::from_str::<Value>(&line).unwrap()
             });
-        if test == "large" {
-            assert_eq!(lines.next().unwrap()["error"], "request_too_large");
-        } else {
-            assert_eq!(lines.next().unwrap()["infer"]["id"], 1);
-            input.write_all(&response).unwrap();
-            assert_eq!(lines.next().unwrap()["error"], "broken_exchange");
-        }
+        assert_eq!(lines.next().unwrap()["infer"]["id"], 1);
+        input.write_all(&response).unwrap();
+        assert_eq!(lines.next().unwrap()["error"], "broken_exchange");
         drop(child.stdin.take());
         assert_eq!(lines.next(), None);
         assert!(!child.wait().unwrap().success());

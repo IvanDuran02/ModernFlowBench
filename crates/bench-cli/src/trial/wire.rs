@@ -71,7 +71,6 @@ pub(super) enum Message {
     /// an installed program left behind of requests that nobody sent. It is only
     /// checked for grader markers and never stored.
     Answer(String, String),
-    TooLarge,
     BrokenExchange,
 }
 
@@ -128,11 +127,9 @@ pub(super) fn message(version: u8, session: &str, line: &[u8]) -> Option<Message
         (version == INSTALLED && !dropped.is_empty() && frame.answer.is_some()).then_some(size)
     })?;
     match (frame.infer, frame.answer, frame.error.as_deref()) {
-        (None, None, Some(error)) if version == INSTALLED => match error {
-            "request_too_large" => Some(Message::TooLarge),
-            "broken_exchange" => Some(Message::BrokenExchange),
-            _ => None,
-        },
+        (None, None, Some("broken_exchange")) if version == INSTALLED => {
+            Some(Message::BrokenExchange)
+        }
         (Some(Infer { id, input }), None, None) if text(&input) => {
             Some(Message::Infer { id, input })
         }
@@ -221,7 +218,7 @@ fn executable_v2_is_closed() {
 fn installed_version_has_no_implicit_upgrade() {
     const SESSION: &str = "00000000000000000000000000000001";
     let mut messages = include_str!("fixtures/installed.jsonl").lines();
-    let [task_line, infer, reply, answer, error, broken, left] =
+    let [task_line, infer, reply, answer, broken, left] =
         std::array::from_fn(|_| messages.next().unwrap());
     let read = |s: &str| message(INSTALLED, SESSION, s.as_bytes());
     let bytes = |s: &str| Some(format!("{s}\n").into_bytes());
@@ -235,19 +232,18 @@ fn installed_version_has_no_implicit_upgrade() {
     let done = |left: &str| Some(Message::Answer("Done.".into(), left.into()));
     assert_eq!(read(answer), done(""));
     assert_eq!(read(left), done(r#"{"model":"gpt-5","mess"#));
-    assert_eq!(read(error), Some(Message::TooLarge));
     assert_eq!(read(broken), Some(Message::BrokenExchange));
     assert_eq!(messages.next(), None);
-    assert_eq!(read(&error.replace("request_too_large", "other")), None);
+    assert_eq!(read(&broken.replace("broken_exchange", "other")), None);
     assert_eq!(read(&answer.replace("Done.", &"x".repeat(MAX_FRAME))), None);
-    for s in [infer, answer, error, broken, left] {
+    for s in [infer, answer, broken, left] {
         assert_eq!(message(SCRIPT, SESSION, s.as_bytes()), None);
         assert_eq!(read(&s.replace(":3,", ":2,")), None);
         assert_eq!(read(&s.replace(":3,", ":4,")), None);
     }
     // What was left behind belongs to an answer and does not count for its size.
     let field = &left[left.find(r#","dropped""#).unwrap()..];
-    for s in [infer, error, broken] {
+    for s in [infer, broken] {
         assert_eq!(read(&format!("{}{field}", &s[..s.len() - 1])), None);
     }
     let v2 = left.replace(":3,", ":2,");
@@ -264,16 +260,10 @@ fn installed_version_has_no_implicit_upgrade() {
         let line = format!(r#"{},"dropped":"{long}"}}"#, &line[..size - 1]);
         assert_eq!(read(&line).is_some(), fits);
     }
-    for s in [error, broken] {
-        assert_eq!(
-            message(SCRIPT, SESSION, s.replace(":3,", ":2,").as_bytes()),
-            None
-        );
-        assert_eq!(
-            read(&s.replace("\"error\"", "\"answer\":\"mixed\",\"error\"")),
-            None
-        );
-    }
+    let v2 = broken.replace(":3,", ":2,");
+    assert_eq!(message(SCRIPT, SESSION, v2.as_bytes()), None);
+    let mixed = broken.replace("\"error\"", "\"answer\":\"mixed\",\"error\"");
+    assert_eq!(read(&mixed), None);
 }
 
 #[test]

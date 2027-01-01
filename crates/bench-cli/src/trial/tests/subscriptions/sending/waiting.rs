@@ -446,3 +446,35 @@ fn an_outage_is_the_reason_even_if_the_time_ends_between_the_records() {
         Some(())
     });
 }
+
+/// No time of the worker runs out in an outage, but the user still decides.
+#[test]
+fn an_outage_ends_with_a_cancellation_or_without_the_approval() {
+    at_once(&[true, false], |&cancelled| {
+        let plan = plan(1800, 3);
+        let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+        let (mut runner, _dir, broker, terms) = start(&fake, &plan);
+        let (broker, cancel) = (Arc::new(broker), Arc::new(never()));
+        let mut provider = Counting(vec![], |_: &Call<'_>| {
+            // Between two tries.
+            let (owner, signal) = (broker.clone(), cancel.clone());
+            tests::ON_PAUSE.set(Some(Box::new(move || match cancelled {
+                true => signal.store(true, Ordering::Relaxed),
+                false => owner.withdraw_subscription(terms.plan).unwrap(),
+            })));
+            Outcome::Unsent
+        });
+        let trial = try_next(&mut runner, &broker, &mut provider, &cancel);
+        let (end, detail) = match cancelled {
+            true => (End::Cancelled, "cancelled"),
+            false => (End::Interrupted, "Revoked"),
+        };
+        assert_eq!(trial.report().end, end);
+        assert_eq!(trial.report().detail.as_deref(), Some(detail));
+        assert!(trial.report().duration_ms < Some(1000));
+        assert_eq!(outcomes(&trial), [Unsent]);
+        assert_eq!(provider.0.len(), 1);
+        check_grade(runner, &fake, &plan, "uncertain");
+        Some(())
+    });
+}

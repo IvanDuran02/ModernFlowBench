@@ -745,6 +745,9 @@ fn a_check_starts_only_alone_and_with_enough_room() {
     packed.pin = suite::pin(&packed.authored, &packed.parts.record).unwrap();
     let refused = start(&packed, &store, enough, &place).err();
     assert!(matches!(refused, Some(Stop::Room)), "{refused:?}");
+    // A run already waits for that much before it opens the verifier.
+    let most = demand(&packed.tree, &packed.parts, &packed.pin);
+    assert_eq!(most.ram_bytes, (512 + 96) << 20);
     let refused = lab.validate(&selection, &mut Fake::default()).err();
     assert!(matches!(refused, Some(Stop::Busy)), "{refused:?}");
     drop(store);

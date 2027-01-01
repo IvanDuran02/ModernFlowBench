@@ -127,6 +127,14 @@ impl<'p> Grades<'p> {
         Ok(Some(store))
     }
 
+    /// Whether an agent of this run has ever started. Unlike all others, this
+    /// needs no grade journal.
+    pub fn begun(dir: &Path, plan: &Locked) -> Result<bool> {
+        let _lock = storage::lock(dir)?;
+        let db = journal::open_for(dir, plan)?;
+        Ok(db.prepare("SELECT 1 FROM launch")?.exists([])?)
+    }
+
     /// Open finished trials without recovering or continuing the run. Make
     /// the grade journal on first use, in the same private folder.
     pub fn open(dir: &Path, plan: &'p Locked) -> Result<Self> {
@@ -280,15 +288,11 @@ impl<'p> Grades<'p> {
     /// those that can have no more, and for a journal of version 2.
     pub fn disturbed(&self) -> Result<Vec<(Receipt, usize)>> {
         let db = self.database()?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let mut rows = Vec::new();
-        if version == 2 || self.sealed()? {
-            return Ok(rows);
-        }
         for (receipt, ..) in self.launched()? {
             if let Some(id) = selected(&db, &receipt.attempt, None)? {
                 let (_, grade, checks) = self.history(&id)?;
-                if grade.outside().is_some() && checks.len() < MOST {
+                if self.provisional(&grade, checks.len())? {
                     rows.push((receipt, checks.len()));
                 }
             }
@@ -296,8 +300,22 @@ impl<'p> Grades<'p> {
         Ok(rows)
     }
 
+    /// Whether the last one of this many grades can still be repeated.
+    pub(crate) fn provisional(&self, grade: &Grade, grades: usize) -> Result<bool> {
+        if grade.outside().is_none() || grades >= MOST || self.sealed()? {
+            return Ok(false);
+        }
+        let db = self.database()?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        Ok(version > 2)
+    }
+
+    /// A place counts from its launch on, also after a crash during the attempt.
     pub fn progress(&self) -> Result<Progress> {
         let mut places = BTreeMap::new();
+        if let Some(open) = journal::unfinished(&self.trials()?)?.filter(|row| row.launched) {
+            places.insert(open.cell, false);
+        }
         for (_, place, graded) in self.launched()? {
             *places.entry(place).or_insert(true) &= graded;
         }
@@ -426,17 +444,24 @@ impl<'p> Grades<'p> {
         if let Some(id) = selected(&db, trial.attempt(), None)? {
             return self.reopen(&id).map(Some);
         }
-        let first: Option<String> = db
+        let grade = self.stand_in(&trial)?;
+        self.append(&trial, &grade, None)?;
+        Ok(Some(grade))
+    }
+
+    /// What can be said about an attempt without its verifier. This needs the
+    /// controls of an earlier grade.
+    fn stand_in(&self, trial: &Trial) -> Result<Grade> {
+        let first: Option<String> = self
+            .database()?
             .query_row(
                 "SELECT digest FROM grade WHERE original IS NULL ORDER BY rowid LIMIT 1",
                 [],
                 |row| row.get(0),
             )
             .optional()?;
-        let prior = self.reopen(&first.ok_or(Refusal::Mismatch)?)?;
-        let grade = prior.unavailable(self.plan, &self.run, &trial)?;
-        self.append(&trial, &grade, None)?;
-        Ok(Some(grade))
+        let prior = self.reopen(&first.ok_or(Refusal::Config("not graded yet"))?)?;
+        Ok(prior.unavailable(self.plan, &self.run, trial)?)
     }
 
     fn append(&self, trial: &Trial, grade: &Grade, previous: Option<&str>) -> Result<()> {

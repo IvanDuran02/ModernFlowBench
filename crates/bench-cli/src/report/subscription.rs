@@ -253,6 +253,7 @@ pub(super) mod tests {
                     unnamed_calls: worked,
                 },
             }),
+            grading: None,
             end: End::Collected,
             operations: worked,
             build: None,
@@ -278,6 +279,7 @@ pub(super) mod tests {
             drift: "unknown".into(),
             elapsed: Time::new(Some(1500), Some(0), None),
             cost_usd_micros: serde_json::Value::Null,
+            provisional: Some(false),
             tokens: Some(Tokens {
                 input_tokens: tokens,
                 cached_input_tokens: tokens,

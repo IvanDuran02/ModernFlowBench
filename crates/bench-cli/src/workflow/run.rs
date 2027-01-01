@@ -431,9 +431,18 @@ impl Job {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often a test looks at a journal that another command holds.
+    static HASTE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// Two commands of this user can need the same journal for a moment.
 fn turns<T>(mut open: impl FnMut() -> trial::Result<T>) -> trial::Result<T> {
-    for _ in 0..1500 {
+    let patience = 1500;
+    #[cfg(test)]
+    let patience = HASTE.get().unwrap_or(patience);
+    for _ in 0..patience {
         match open() {
             Err(trial::Error::Busy) => sleep(Duration::from_millis(20)),
             other => return other,
@@ -532,7 +541,11 @@ fn over(plan: &Locked, barred: &Barred) -> Option<Halt> {
 fn status(run_id: String, dir: &Path, plan: &Locked) -> (Shown, Option<Halt>) {
     let read = || {
         let Some(grades) = Grades::open_existing(dir, plan)? else {
-            return Ok(Default::default());
+            // This journal is older than the first launch.
+            return match Grades::begun(dir, plan)? {
+                true => Err(trial::Error::Storage),
+                false => Ok(Default::default()),
+            };
         };
         let progress = grades.progress()?;
         let left = progress.graded < progress.launched || !grades.disturbed()?.is_empty();

@@ -1,6 +1,9 @@
 //! Other programs can get in the way of a grade. Then it is made again once
 //! nothing more is launched.
-use super::{report::counted, *};
+use super::{
+    report::{copy, counted, read},
+    *,
+};
 
 /// Graded for the first time, the first two after the controls.
 fn first() -> Vec<String> {
@@ -213,11 +216,14 @@ fn a_tool_that_changes_during_a_grade_costs_no_place() {
     let Some(bench) = Bench::new() else { return };
     let cargo = bench.desk.lab.case.root.with_file_name("rust/bin/cargo");
     let tool = fs::read(&cargo).unwrap();
-    let file = cargo.clone();
-    bench.verifier.borrow_mut().during = Some(Box::new(move || {
-        CHANGED.set(true);
-        fs::write(file, "another tool").unwrap();
-    }));
+    let change = || {
+        let file = cargo.clone();
+        bench.verifier.borrow_mut().during = Some(Box::new(move || {
+            CHANGED.set(true);
+            fs::write(file, "another tool").unwrap();
+        }));
+    };
+    change();
     let mut visit = Visit::saying(true);
     let shown = bench.go(How::First, &mut visit).unwrap();
     let Some(Halt::Tool(Some(name))) = &shown.halt else {
@@ -225,9 +231,106 @@ fn a_tool_that_changes_during_a_grade_costs_no_place() {
     };
     assert!(name.ends_with("cargo"), "{name}");
     assert_eq!((places(shown.progress), visit.model.calls), ((1, 0), 1));
-    CHANGED.set(false);
-    fs::write(&cargo, tool).unwrap();
+    let restore = || {
+        CHANGED.set(false);
+        fs::write(&cargo, &tool).unwrap();
+    };
+    restore();
+    let mut visit = Visit::alone();
+    visit.model.ready = 0;
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!(places(shown.progress), (1, 1));
+    change();
+    let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
+    assert!(
+        matches!(shown.halt, Some(Halt::Tool(_))),
+        "{:?}",
+        shown.halt
+    );
+    assert_eq!(places(shown.progress), (2, 1));
+    // Nobody needs the old tool to see the other results.
+    let before = fs::read(bench.dir().join("grades.sqlite3")).unwrap();
+    let text = read(&bench, None).text();
+    let line = |start: &str| text.lines().find(|line| line.starts_with(start)).unwrap();
+    assert!(line("#1  ").contains("   pass (verified)   "), "{text}");
+    assert!(
+        line("#2  ").contains("   invalid (grader, not final)   "),
+        "{text}"
+    );
+    assert!(line("#3  ").contains("   not run yet   "), "{text}");
+    let after = fs::read(bench.dir().join("grades.sqlite3")).unwrap();
+    assert!(before == after, "a report saves nothing");
+    restore();
     let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
     assert_eq!((shown.halt, shown.code), (None, Some(0)));
     assert_eq!(grades(&bench).0, [1; 6]);
+}
+
+#[test]
+fn a_report_compares_how_far_other_programs_got_in_the_way() {
+    let Some(bench) = Bench::new() else { return };
+    let id = format!("plan_{}", &*bench.id);
+    let plan = stages::plan(bench.state(), &id).unwrap();
+    let schedule = plan.schedule();
+    let place = |arm| schedule.iter().position(|row| row.arm_id == arm).unwrap();
+    // One place of each of these arms. The first one never gets a verdict.
+    let (without, again) = (place("ordinary"), place("current"));
+    let first = (0..6).map(|n| n == without || n == again);
+    let second = (0..6).filter(|n| [without, again].contains(n));
+    let second = second.map(|n| n == without);
+    disturb(
+        &bench,
+        &first.chain(second).chain([true]).collect::<Vec<_>>(),
+    );
+
+    let scratch = bench.desk.lab.case.dir.0.join("kept");
+    let kept = std::env::var_os("MFB_SUBSCRIPTION_EXAMPLE").map(PathBuf::from);
+    let root = kept.unwrap_or(scratch).join("again");
+    fs::create_dir_all(&root).unwrap();
+    let export = |name: &str, arm| {
+        let report = read(&bench, arm);
+        // The scripts that calculate the report again keep all of this.
+        report.export(&root.join(name)).unwrap();
+        report.text()
+    };
+    bench.crowded.replace(vec![Some(true)]);
+    let mut visit = Visit::saying(true);
+    let cancel = visit.cancel.clone();
+    let stop = move || cancel.store(true, Ordering::Relaxed);
+    bench.waited.replace(Some(Box::new(stop)));
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(shown.halt, Some(Halt::Cancelled));
+    copy(&bench.dir(), &root.join("stopped"));
+    // An open run only says that these two grades are not the last ones.
+    let text = export("open", None);
+    let ends = "   invalid (grader, not final)   ";
+    let open: Vec<_> = text.lines().filter(|line| line.contains(ends)).collect();
+    assert_eq!(open.len(), 2, "{text}");
+    for place in [without, again] {
+        let start = format!("#{}  ", place + 1);
+        assert!(open.iter().any(|line| line.starts_with(&start)), "{text}");
+    }
+    assert!(!text.to_lowercase().contains("other programs"), "{text}");
+
+    let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(3)));
+    let text = export("closed", None);
+    for line in [
+        "Other programs on this computer got in the way of some grades. A slow solution then reaches a limit more often than a fast one, so missing verdicts are not spread by chance.",
+        "ordinary   graded again 1 attempt   without a verdict because of other programs 1 attempt",
+        "current   graded again 1 attempt   without a verdict because of other programs 0 attempts",
+        "bare   graded again 0 attempts   without a verdict because of other programs 0 attempts",
+        "  Graded 2 times, because other programs on the computer got in the way. The last grade counts.",
+        "  Graded 3 times, because other programs on the computer got in the way. The last grade counts.",
+        "  Other programs kept the processors busy during the last grade, so there is no verdict.",
+    ] {
+        let found = text.lines().filter(|found| *found == line).count();
+        assert_eq!(found, 1, "{line}\n{text}");
+    }
+    assert!(!text.contains("not final"), "{text}");
+    export("secondary", Some("bare"));
+
+    let record = plan.objects().get(plan.draft().digest()).unwrap().to_vec();
+    fs::write(root.join("plan.json"), record).unwrap();
+    copy(bench.state(), &root.join("state"));
 }

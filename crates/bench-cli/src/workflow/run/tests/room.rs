@@ -113,6 +113,7 @@ fn a_verifier_without_room_is_neither_a_failed_measurement_nor_damage() {
         let shown = bench.go(How::Again, &mut visit).unwrap();
         assert_eq!(shown.halt.as_ref(), Some(&halt));
         assert_eq!((places(shown.progress), visit.log.len()), ((1, 0), 0));
+        assert_eq!(visit.model.connected, 0, "nobody is asked for a key");
         let (code, reason, said) = halted(&halt);
         assert_eq!((code, reason), (3, "incomplete"));
         assert!(said.contains(word), "{said}");

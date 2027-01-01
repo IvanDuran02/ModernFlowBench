@@ -1064,6 +1064,39 @@ fn counts_that_nobody_can_read_are_unknown() {
         assert_eq!((shown.halt, shown.places), (Some(Halt::Storage), 6));
         assert_eq!(shown.progress, None);
     }
+
+    // Nor does anybody begin with new grades if the old ones are gone.
+    let Some(bench) = begun() else { return };
+    let grades = bench.dir().join("grades.sqlite3");
+    let old = fs::read(&grades).unwrap();
+    for left in [None, Some("")] {
+        match left {
+            None => fs::remove_file(&grades).unwrap(),
+            Some(text) => {
+                fs::write(&grades, text).unwrap();
+                fs::set_permissions(&grades, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        for how in [How::First, How::Again] {
+            let shown = bench.go(how, &mut Visit::alone()).unwrap();
+            assert_eq!((shown.halt, shown.progress), (Some(Halt::Storage), None));
+        }
+        assert_eq!(fs::read(&grades).ok(), left.map(|_| vec![]));
+    }
+
+    // Another command holds them for too long.
+    fs::write(&grades, old).unwrap();
+    fs::set_permissions(&grades, fs::Permissions::from_mode(0o600)).unwrap();
+    let held = crate::broker::storage::lock(&bench.dir()).unwrap();
+    HASTE.set(Some(2));
+    for how in [How::First, How::Again] {
+        let shown = bench.go(how, &mut Visit::alone()).unwrap();
+        assert_eq!((shown.halt, shown.progress), (Some(Halt::Busy), None));
+    }
+    drop(held);
+    HASTE.set(None);
+    let shown = bench.go(How::First, &mut Visit::alone()).unwrap();
+    assert_eq!(places(shown.progress), (1, 1));
 }
 
 #[test]

@@ -2,10 +2,20 @@ use super::{End, Grades, Receipt, Result, journal, point};
 use modernflowbench_core::suite::activity::Activity;
 use modernflowbench_core::suite::{CellRecord, Grade, Locked, Refusal, Sha, Trial};
 use rusqlite::{Connection, params};
+use std::collections::BTreeMap;
 
 const ORIGINAL: &str = "original";
 
-type Attempt = (Trial, Grade, Option<Activity>);
+/// One attempt with the grade that counts.
+pub(crate) struct Attempt {
+    pub trial: Trial,
+    pub grade: Grade,
+    pub activity: Option<Activity>,
+    /// How many it has, with this one.
+    pub grades: usize,
+    /// The run can still replace this grade.
+    pub provisional: bool,
+}
 
 /// The cells of a closed analysis, or a provisional view of the open run.
 /// In the latter, unlaunched places are still available for dispatch.
@@ -13,12 +23,49 @@ pub struct Snapshot<'a> {
     pub plan: &'a Locked,
     pub sealed: bool,
     pub cells: Vec<CellRecord>,
+    store: &'a Grades<'a>,
+    /// Attempts of an open run that nobody has graded yet, by the digest of
+    /// what stands in for their grade. It is never saved.
+    pub(crate) ungraded: BTreeMap<String, Receipt>,
 }
 
 fn present(db: &Connection, analysis: &str) -> Result<bool> {
     Ok(db
         .prepare("SELECT 1 FROM cell WHERE analysis=?")?
         .exists([analysis])?)
+}
+
+impl Snapshot<'_> {
+    /// Every attempt that counts for this place, the deciding one last.
+    /// Replay just one place at a time. A trial can hold the whole tree.
+    pub(crate) fn attempts(&self, cell: &CellRecord) -> Result<Vec<Attempt>> {
+        let attempt = |id: &str| {
+            let (trial, grade, grades) = match self.ungraded.get(id) {
+                Some(receipt) => {
+                    let trial = self.store.trial(receipt)?;
+                    let grade = self.store.stand_in(&trial)?;
+                    (trial, grade, 0)
+                }
+                None => {
+                    let (trial, grade, checks) = self.store.history(id)?;
+                    (trial, grade, checks.len())
+                }
+            };
+            let provisional = grades == 0 || self.store.provisional(&grade, grades)?;
+            // Use the already verified trial. Reopening it here would
+            // keep two copies of a potentially large edit in memory.
+            let trials = self.store.trials()?;
+            let activity = journal::activity(&trials, &trial, self.plan.activity_rules_digest())?;
+            Ok(Attempt {
+                trial,
+                grade,
+                activity,
+                grades,
+                provisional,
+            })
+        };
+        cell.grades().map(attempt).collect()
+    }
 }
 
 impl Grades<'_> {
@@ -29,31 +76,19 @@ impl Grades<'_> {
             return Err(Refusal::Config("attempt still running or needs recovery").into());
         }
         let sealed = present(&self.database()?, ORIGINAL)?;
+        let mut ungraded = BTreeMap::new();
         let cells = if sealed || regrade.is_some() {
             self.cells(regrade)?
         } else {
-            self.derive_cells(None)?
+            self.derive_cells(None, Some(&mut ungraded))?
         };
         Ok(Snapshot {
             plan: self.plan,
             sealed,
             cells,
+            store: self,
+            ungraded,
         })
-    }
-
-    /// Every attempt that counts for this place, the deciding one last.
-    /// Replay just one place at a time. A trial can hold the whole tree.
-    pub(crate) fn attempts(&self, cell: &CellRecord) -> Result<Vec<Attempt>> {
-        cell.grades()
-            .map(|id| {
-                let (trial, grade) = self.read(id)?;
-                // Use the already verified trial. Reopening it here would
-                // keep two copies of a potentially large edit in memory.
-                let activity =
-                    journal::activity(&self.trials()?, &trial, self.plan.activity_rules_digest())?;
-                Ok((trial, grade, activity))
-            })
-            .collect()
     }
 
     /// Whether the run is closed and has its final grades.
@@ -74,7 +109,7 @@ impl Grades<'_> {
         } else if !present(&db, ORIGINAL)? {
             return Err(Refusal::Mismatch.into());
         }
-        let cells = self.derive_cells(regrade)?;
+        let cells = self.derive_cells(regrade, None)?;
         let tx = db.transaction()?;
         for (index, cell) in cells.iter().enumerate() {
             journal::keep(&tx, cell.objects())?;
@@ -94,7 +129,7 @@ impl Grades<'_> {
     pub fn cells(&self, regrade: Option<&Sha>) -> Result<Vec<CellRecord>> {
         let db = self.database()?;
         let key = regrade.map_or(ORIGINAL, |id| &**id);
-        let cells = self.derive_cells(regrade)?;
+        let cells = self.derive_cells(regrade, None)?;
         let mut stmt = db.prepare(
             "SELECT position,digest,selected FROM cell WHERE analysis=? ORDER BY position",
         )?;
@@ -118,7 +153,12 @@ impl Grades<'_> {
         Ok(cells)
     }
 
-    fn derive_cells(&self, regrade: Option<&Sha>) -> Result<Vec<CellRecord>> {
+    /// Without `ungraded`, every attempt needs a grade.
+    fn derive_cells(
+        &self,
+        regrade: Option<&Sha>,
+        mut ungraded: Option<&mut BTreeMap<String, Receipt>>,
+    ) -> Result<Vec<CellRecord>> {
         let trials = self.trials()?;
         if journal::unfinished(&trials)?.is_some() {
             return Err(Refusal::Mismatch.into());
@@ -146,7 +186,20 @@ impl Grades<'_> {
                 continue;
             }
             let digest = super::selected(&grades, &attempt, regrade.map(|id| &**id))?;
-            let (trial, grade) = self.read(&digest.ok_or(Refusal::Config("not graded yet"))?)?;
+            let (trial, grade) = match (digest, &mut ungraded) {
+                (Some(digest), _) => self.read(&digest)?,
+                (None, None) => return Err(Refusal::Config("not graded yet").into()),
+                (None, Some(ungraded)) => {
+                    let receipt = Receipt {
+                        attempt: attempt.clone(),
+                        capture: row.get(1)?,
+                    };
+                    let trial = self.trial(&receipt)?;
+                    let grade = self.stand_in(&trial)?;
+                    ungraded.insert(grade.digest().to_owned(), receipt);
+                    (trial, grade)
+                }
+            };
             if launched != Some(index)
                 || trial.report().cell != index
                 || trial.attempt() != attempt

@@ -1,5 +1,6 @@
 //! Hostile workers in the real sandbox. None of them uses the network or any
 //! account. Ordinary tests here never start a sandbox.
+mod early;
 mod neutral;
 pub(super) mod prepared;
 use super::{
@@ -793,6 +794,7 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
     let (db, cancel) = (rusqlite::Connection::open_in_memory().unwrap(), never());
     let session = name.strip_prefix("mfb-trial-").unwrap();
     let session = session.strip_suffix(".service").unwrap();
+    let mut quiet = |_| {};
     let mut talk = Talk {
         program: None,
         pool: None,
@@ -800,14 +802,15 @@ fn start_talking(room: &dyn sandbox::Room, name: &str) -> PathBuf {
         plan: &locked(),
         stream: room.stream(),
         session,
-        received: Vec::new(),
+        heard: Default::default(),
+        halt: &|_| true,
         deadline: boot_ms() + 30_000,
         last_reply: i64::MAX,
         offline: None,
         breaks: Default::default(),
         cancel: &cancel,
         timing: Default::default(),
-        on_wait: &mut |_| {},
+        on_wait: RefCell::new(&mut quiet),
         remaining: 0,
         pending: None,
         summary: None,

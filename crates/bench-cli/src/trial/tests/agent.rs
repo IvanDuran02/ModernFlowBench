@@ -13,9 +13,13 @@ impl Worker<'_> {
         let line = json!({"version":wire::INSTALLED,"session":self.0.session,name:value});
         self.0.write(format!("{line}\n").as_bytes());
     }
+    /// One request to the model, without a look at the reply.
+    pub(crate) fn request(&mut self, id: u64, body: &Value) {
+        self.send("infer", &json!({"id":id,"input":body.to_string()}));
+    }
     /// One request to the model. `None` if the conversation ended instead.
     pub(crate) fn ask(&mut self, id: u64, body: &Value) -> Option<Value> {
-        self.send("infer", &json!({"id":id,"input":body.to_string()}));
+        self.request(id, body);
         serde_json::from_str(&self.0.line()?).ok()
     }
     pub(crate) fn answer(&mut self) {

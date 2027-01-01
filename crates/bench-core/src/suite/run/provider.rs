@@ -309,11 +309,17 @@ impl ProviderReport {
             return false;
         }
         // A timeout with an open call says that the coordinator has proof of a
-        // model that was still busy. What the call used is another question.
+        // model that was still busy. After an answer nobody needed the reply
+        // any more. What the call used is another question in both cases.
         !uncertain
             || matches!(
                 report.end,
-                End::Unsettled | End::Timeout | End::Cancelled | End::Interrupted
+                End::Collected
+                    | End::Unusable
+                    | End::Unsettled
+                    | End::Timeout
+                    | End::Cancelled
+                    | End::Interrupted
             )
     }
 

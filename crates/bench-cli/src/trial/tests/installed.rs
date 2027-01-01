@@ -543,6 +543,25 @@ fn installed_leftovers_are_checked_for_markers() {
     assert_eq!(late(marker, exit, 3), found);
 }
 
+/// The coordinator can be busy and read nothing. No socket holds this text.
+#[test]
+fn installed_relay_waits_for_nobody_at_its_end() {
+    let program = ending("none", "exit", 60.).replace("b\"partial\"", "b'x' * 400_000");
+    let mut relay = Relay::patient(&program);
+    let end = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = relay.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < end, "it still waits");
+        sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status.code(), Some(3));
+    let mut left = vec![];
+    relay.lines.read_to_end(&mut left).unwrap();
+    assert!((100_000..400_000).contains(&left.len()), "{}", left.len());
+}
+
 #[test]
 fn installed_relay_sends_no_request_after_the_end() {
     let left = |answer: &str, left: &str| wire::Message::Answer(answer.into(), left.into());
@@ -1168,6 +1187,7 @@ fn installed_rejects_changes_before_dispatch() {
                 data.push_str(&" ".repeat(wire::MAX_REQUEST - data.len()));
             }
             inside.write(format!("{data}\n").as_bytes());
+            assert_eq!(inside.line(), None);
         });
         let agent = Installed::labelled(Path::new("/usr/bin/true"), plan.expected(), None).unwrap();
         let mut runner = start(&fake, &plan, agent, account.limits());

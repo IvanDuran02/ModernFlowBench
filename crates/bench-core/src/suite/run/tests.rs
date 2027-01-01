@@ -1826,6 +1826,17 @@ mod subscriptions {
         limit: Option<ProviderLimit>,
         waited_ms: u64,
     ) -> Result<Trial> {
+        let (r, p) = calls_of(plan, outcomes, end, limit, waited_ms);
+        run.record_subscription(plan, r, None, p)
+    }
+
+    fn calls_of(
+        plan: &Locked,
+        outcomes: &[CallOutcome],
+        end: End,
+        limit: Option<ProviderLimit>,
+        waited_ms: u64,
+    ) -> (Report, ProviderReport) {
         let (mut r, mut p) = attempted();
         r.end = end;
         r.duration_ms = Some(plan.timeout_seconds() * 1000);
@@ -1843,7 +1854,7 @@ mod subscriptions {
             })
             .collect();
         r.operations = p.calls.iter().map(|c| c.operation.clone()).collect();
-        run.record_subscription(plan, r, None, p)
+        (r, p)
     }
 
     #[test]
@@ -1870,6 +1881,32 @@ mod subscriptions {
         ] {
             assert!(record(&[A, U], end, None).is_ok(), "{end:?}");
             assert!(record(&[U, A], end, None).is_err(), "{end:?}");
+        }
+        // A worker that answered does not need the reply to its last call any
+        // more. That the work counts says nothing about what the call used.
+        let left = after(&plan, 0, &[(RATES, Some("UPTO(5, \"4\")\n"))]);
+        for (end, left) in [(End::Collected, Some(left.files())), (End::Unusable, None)] {
+            let record = |outcomes: &[CallOutcome]| {
+                let (mut r, p) = calls_of(&plan, outcomes, end, None, 0);
+                // The time of the attempt ends before anybody waits for the bill.
+                (r.duration_ms, r.answer) = (Some(12), Some("done".into()));
+                r.omitted = left.is_some().then(Omitted::default);
+                run.record_subscription(&plan, r, left, p)
+            };
+            for (outcomes, allowed) in [
+                (&[A, U][..], true),
+                (&[U], true),
+                (&[A, A], true),
+                (&[U, A], false),
+                (&[U, U], false),
+                (&[U, N], false),
+            ] {
+                let trial = record(outcomes);
+                assert_eq!(trial.is_ok(), allowed, "{end:?} {outcomes:?}");
+                if let Ok(trial) = trial {
+                    assert!(!trial.cut_off(), "{end:?} {outcomes:?}");
+                }
+            }
         }
         for end in [End::Refused, End::Protocol, End::Exited, End::OutOfMemory] {
             assert!(record(&[A, A], end, None).is_ok(), "{end:?}");

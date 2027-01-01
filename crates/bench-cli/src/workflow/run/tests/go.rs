@@ -174,17 +174,51 @@ fn a_grade_does_not_wait_for_an_account_that_has_ended() {
     assert_eq!(visit.events(), ["key", "controls", "checked", "graded 1"]);
 }
 
+/// A paid answer that names another model.
+fn another() -> Value {
+    let mut other = paid("go");
+    let answer = other["answer"].as_str().unwrap();
+    let named = format!("{{\"model\":\"{LITE}\",\"choices\"");
+    other["answer"] = json!(answer.replacen("{\"choices\"", &named, 1));
+    other
+}
+
+/// The agent has never got these answers. They end the run or the account, but
+/// they say nothing about its work.
+#[test]
+fn an_agent_that_was_done_early_keeps_its_work_whatever_the_reply_says() {
+    for (reply, paid) in [(another(), false), (paid("balance"), true)] {
+        let Some(bench) = working(lost::hasty) else {
+            return;
+        };
+        let go = Go::new();
+        go.chat(&[reply]);
+        let (shown, visit) = visit(&bench, &go, How::First);
+        let halt = match paid {
+            true => Halt::Paid,
+            false => Halt::Model {
+                asked: "example/Model-1.5".into(),
+                named: [LITE.to_owned()].into(),
+                paid,
+            },
+        };
+        assert_eq!((shown.halt, places(shown.progress)), (Some(halt), (1, 1)));
+        assert_eq!(chats(&go), 1);
+        assert_eq!(visit.events().contains(&"paid".to_owned()), paid);
+        let text = read(&bench, None).text();
+        assert!(text.contains("Trial ended collected."), "{text}");
+        let verdicts = text.lines().filter(|line| line.contains("verified"));
+        assert!(verdicts.count() > 0, "{text}");
+    }
+}
+
 /// The first answer of the attempt names another model, and the second one was
 /// paid from the balance.
 #[test]
 fn another_model_does_not_hide_a_call_that_something_else_paid() {
     let Some(bench) = working(twice) else { return };
     let go = Go::new();
-    let mut other = paid("go");
-    let answer = other["answer"].as_str().unwrap();
-    let named = format!("{{\"model\":\"{LITE}\",\"choices\"");
-    other["answer"] = json!(answer.replacen("{\"choices\"", &named, 1));
-    go.chat(&[other, paid("balance")]);
+    go.chat(&[another(), paid("balance")]);
     let over = Some(Halt::Model {
         asked: "example/Model-1.5".into(),
         named: [LITE.to_owned()].into(),

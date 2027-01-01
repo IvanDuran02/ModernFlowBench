@@ -3,9 +3,9 @@
 //! results on its own.
 use modernflowbench_core::inventory::digest;
 use modernflowbench_core::suite::{
-    CallOutcome, CellRecord, Draft, Driver, End, Grade, Grader, Locked, Measure, Missing, Objects,
-    Observation, ObservedControls, Profile, Proof, ProviderCall, ProviderLimit, ProviderReport,
-    Query, Quota, Report, Request, Result, Run, Sha, Stamp, Tree, Trial,
+    CallOutcome, CellRecord, Draft, Driver, End, File, Grade, Grader, Locked, Measure, Missing,
+    Objects, Observation, ObservedControls, Omitted, Profile, Proof, ProviderCall, ProviderLimit,
+    ProviderReport, Query, Quota, Report, Request, Result, Run, Sha, Stamp, Tree, Trial,
     fixture::{Fixture, Parcel, Prepared, request, setup, subscription_request},
     prepared::LIMITS,
     verification::{Probe, RustTests, Verification},
@@ -42,6 +42,48 @@ fn graded(trial: &Trial, grade: &Grade) -> Value {
     ];
     json!({"attempt":trial.attempt(),"objects":texts(trial.objects()),
         "capture":trial.capture(),"result":null,"grades":grades})
+}
+
+/// A worker that answered while its last model call was still open. Nobody
+/// knows what the call used, and the edit counts anyway.
+fn finished(plan: &Locked, run: &Run) -> Result<(Trial, String)> {
+    let cell = 3;
+    let missing = Measure::unknown(Missing::Missing);
+    let id = |digit: &str| digit.repeat(64).try_into();
+    let mut accepted = ProviderCall::unreported(id("8")?, CallOutcome::Accepted, Measure::known(1));
+    accepted.input_tokens = Measure::known(8);
+    let open = ProviderCall::unreported(id("9")?, CallOutcome::Uncertain, missing);
+    let calls = vec![accepted, open];
+    let start = plan.start(&plan.schedule()[cell].arm_id).expect("arm");
+    let mut left = start.source.files().clone();
+    let band = "UPTO(5, \"4\")\nUPTO(20, \"9\")\nUPTO(30, \"15\")\n";
+    left.insert("src/rates.def".into(), File::new(false, band.as_bytes()));
+    let report = Report {
+        attempt: "9".repeat(32).try_into()?,
+        cell,
+        end: End::Collected,
+        detail: None,
+        duration_ms: Some(2500),
+        paused_ms: Some(0),
+        omitted: Some(Omitted::default()),
+        operations: calls.iter().map(|c| c.operation.clone()).collect(),
+        answer: Some("done".into()),
+        exit_code: None,
+        oom_kills: Some(0),
+        proof: Proof::Emptied,
+    };
+    let provider = ProviderReport {
+        window_digest: id("8")?,
+        retry_of: None,
+        gap_ms: Measure::unknown(Missing::NotApplicable),
+        allowance_wait_ms: Measure::known(0),
+        provider_limit: None,
+        observed: ObservedControls::default(),
+        calls,
+    };
+    let trial = run.record_subscription(plan, report, Some(&left), provider)?;
+    let result = trial.result().expect("an edit to grade").digest().into();
+    Ok((trial, result))
 }
 
 fn subscribed(plan: &Locked) -> Result<Value> {
@@ -163,6 +205,12 @@ fn subscribed(plan: &Locked) -> Result<Value> {
         launched.push(grade.cell().clone());
         trials.push(graded(&trial, &grade));
     }
+    let (trial, result) = finished(plan, &run)?;
+    let grade = grader.grade(&trial)?.expect("a launched attempt");
+    launched.push(grade.cell().clone());
+    let mut row = graded(&trial, &grade);
+    row["result"] = json!(result);
+    trials.push(row);
     let cells = run.cells(plan, launched)?;
     Ok(
         json!({"digest":run.digest(),"setup":run.setup(),"trials":trials,"objects":texts(run.objects()),

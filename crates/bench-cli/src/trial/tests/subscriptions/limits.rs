@@ -138,7 +138,7 @@ fn the_final_stop_can_reveal_an_exit_or_memory_kill_after_a_refusal() {
                 &never(),
                 |at| {
                     sleep(Duration::from_millis(5));
-                    broker::tests::set_time(&broker, at);
+                    broker::tests::set_time(&broker, pause_until(at));
                 },
             )
             .unwrap();
@@ -314,13 +314,13 @@ fn a_retry_too_late_for_this_attempt_allows_a_repeat_in_the_same_window() {
             &mut |_: &str| accepted(1),
             &never(),
             |at| {
-                assert_eq!(at, retry);
+                assert_eq!(at, Wait::Pause(retry));
                 notices.push(at);
-                broker::tests::set_time(&broker, at);
+                broker::tests::set_time(&broker, pause_until(at));
             },
         )
         .unwrap();
-    assert_eq!(notices, [retry]);
+    assert_eq!(notices, [Wait::Pause(retry)]);
     assert_eq!(second.report().end, End::Collected);
     assert_eq!(
         first.provider().unwrap().window_digest,
@@ -347,7 +347,7 @@ fn a_cancelled_wait_for_a_lease_keeps_the_turn_free() {
         &cancel,
         |at| {
             cancel.store(true, Ordering::Relaxed);
-            broker::tests::set_time(&broker, at);
+            broker::tests::set_time(&broker, pause_until(at));
         },
     );
     assert_eq!(result.err(), Some(Error::Cancelled));
@@ -457,7 +457,8 @@ fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
         provider: &mut |_: &str| panic!(),
     };
     let deadline = now + 10000;
-    let (stream, _) = UnixStream::pair().unwrap();
+    let (stream, _worker) = UnixStream::pair().unwrap();
+    let mut quiet = |_| {};
     let mut talk = Talk {
         program: None,
         pool: None,
@@ -465,15 +466,16 @@ fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
         plan: &plan,
         stream: &stream,
         session: "one",
-        received: Vec::new(),
+        heard: Default::default(),
+        halt: &|_| true,
         deadline,
         last_reply: deadline,
         offline: None,
         breaks: Default::default(),
         cancel: &never(),
-        watch: Watch::scripted(&[(now, now), (deadline, deadline)]),
+        watch: Watch::scripted(&[(now, now), (now, now), (deadline, deadline)]),
         timing: Default::default(),
-        on_wait: &mut |_| {},
+        on_wait: RefCell::new(&mut quiet),
         remaining: 1,
         pending: None,
         summary: None,
@@ -491,13 +493,14 @@ fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
 #[test]
 fn a_new_limit_after_a_long_absence_does_not_earn_a_repeat() {
     let plan = fixture::subscription_plan();
-    let fake = Fake::new(|worker, _| {
-        worker.send("infer", &json!({"id":1,"input":"question"}));
-        worker.answer();
-        assert_eq!(worker.line(), None);
-    });
+    let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
     let (mut runner, _dir, broker, terms) = start(&fake, &plan);
     let turn = runner.turn().unwrap().unwrap();
+    // Nobody can say when this line came.
+    let answer = json!({"version":2,"session":&*turn.attempt,"answer":"done"});
+    STOPPED.set(Some(Box::new(move |stopped, _| {
+        stopped.unread.extend(format!("{answer}\n").as_bytes());
+    })));
     let trial = runner
         .run_subscription(
             turn,
@@ -583,6 +586,7 @@ fn queued_messages(stop: Stop) {
         TooLong,
         Marker,
         Secret,
+        LastAnswer,
         LateAnswer,
         LateBad,
         LateExtra,
@@ -593,6 +597,13 @@ fn queued_messages(stop: Stop) {
         ShutEnded,
     }
     use Sent::*;
+    /// Found only after the stop, so nobody knows when it came.
+    fn unseen(sent: Sent) -> bool {
+        matches!(
+            sent,
+            LateAnswer | LateBad | LateExtra | LastAnswer | ThenExit | Memory
+        )
+    }
     let plan = fixture::subscription_plan();
     let solution = Fixture::load().case(&plan.schedule()[0].task_id, "solutions")
         ["reference"]["src/rates.def"]["data"].as_str().unwrap().to_owned();
@@ -611,6 +622,7 @@ fn queued_messages(stop: Stop) {
         (TooLong, Protocol, "abandoned"),
         (Marker, Interrupted, "uncertain"),
         (Secret, Interrupted, "uncertain"),
+        (LastAnswer, Collected, "requirement"),
         (LateAnswer, Interrupted, "uncertain"),
         (LateBad, Interrupted, "uncertain"),
         (LateExtra, Interrupted, "uncertain"),
@@ -638,11 +650,13 @@ fn queued_messages(stop: Stop) {
                 worker.send("infer", &json!({"id":id,"input":"question"}))
             };
             request(worker, 1);
+            let (mut kept, aside) = UnixStream::pair().unwrap();
+            let socket = unseen(sent).then(|| std::mem::replace(&mut worker.stream, aside));
             match sent {
                 Nothing | TooLong => (),
                 Partial => worker.write(b"{"),
                 Request => request(worker, 2),
-                Pass | Fail | ThenExit | LateAnswer | Memory => worker.answer(),
+                Pass | Fail | ThenExit | LastAnswer | LateAnswer | Memory => worker.answer(),
                 AfterRequests | OverBudget | LateExtra => {
                     request(worker, 2);
                     request(worker, 3);
@@ -693,6 +707,10 @@ fn queued_messages(stop: Stop) {
                     worker.write(format!("{msg}\n").replace("here", &escaped).as_bytes());
                 }
             }
+            if let Some(socket) = socket {
+                drop(std::mem::replace(&mut worker.stream, socket));
+                kept.read_to_end(&mut lines.lock().unwrap()).unwrap();
+            }
             if sent == Pass {
                 // Nothing after the answer is interpreted.
                 worker.write(canary().as_bytes());
@@ -703,7 +721,7 @@ fn queued_messages(stop: Stop) {
                 while worker.stream.write(&[]).is_ok() {
                     sleep(Duration::from_millis(5));
                 }
-            } else if sent != ThenExit {
+            } else {
                 assert_eq!(worker.line(), None);
             }
         });
@@ -713,17 +731,24 @@ fn queued_messages(stop: Stop) {
             taken.send(()).unwrap();
             queued.recv_timeout(Duration::from_secs(5)).unwrap();
         });
-        STOPPED.set(Some(Box::new(move |stopped, start| match sent {
-            TooLong => stopped.unread.resize(wire::MAX_FRAME, b' '),
-            Marker => stopped.unread.extend(&canary().as_bytes()[4..]),
-            LateAnswer | LateBad | LateExtra => stopped.at = start + 1000 * seconds as i64,
-            ThenExit => stopped.exit_code = Some(0),
-            Memory => stopped.oom_kills = Some(1),
-            LongAnswer => {
-                let long = long.lock().unwrap();
-                (stopped.unread, stopped.more) = sandbox::unread(&long[..]);
+        STOPPED.set(Some(Box::new(move |stopped, start| {
+            if unseen(sent) {
+                stopped.unread.extend(&*long.lock().unwrap());
             }
-            _ => (),
+            match sent {
+                // Nothing after the answer is interpreted.
+                LastAnswer => stopped.unread.extend(canary().as_bytes()),
+                TooLong => stopped.unread.resize(wire::MAX_FRAME, b' '),
+                Marker => stopped.unread.extend(&canary().as_bytes()[4..]),
+                LateAnswer | LateBad | LateExtra => stopped.at = start + 1000 * seconds as i64,
+                ThenExit => stopped.exit_code = Some(0),
+                Memory => stopped.oom_kills = Some(1),
+                LongAnswer => {
+                    let long = long.lock().unwrap();
+                    (stopped.unread, stopped.more) = sandbox::unread(&long[..]);
+                }
+                _ => (),
+            }
         })));
         let trial = next(&mut runner, &broker, |_| stop.reply(&broker, seconds)).unwrap();
         let p = trial.provider().unwrap();
@@ -818,7 +843,20 @@ fn a_slow_writer_cannot_delay_the_stop_after_shutting_its_connection() {
 fn queued_lines_keep_the_frame_bound_and_request_order() {
     let plan = fixture::subscription_plan();
     let session = "c".repeat(32);
-    let read = |bytes: &[u8]| queued(None, &plan, &session, (2, 3), bytes);
+    let read = |bytes: &[u8]| {
+        // In one piece, and then byte by byte as far as it goes.
+        let [mut whole, mut parts] = [(); 2].map(|()| Heard::default());
+        whole.after(2);
+        parts.after(2);
+        whole.received.extend(bytes);
+        let all = whole.next(None, &plan, &session, 3);
+        let found = bytes.iter().find_map(|&byte| {
+            parts.received.push(byte);
+            parts.next(None, &plan, &session, 3)
+        });
+        assert_eq!(found, all);
+        all
+    };
     let answer = json!({"version":2,"session":session,"answer":"done"});
     let request = |id| json!({"version":2,"session":session,"infer":{"id":id,"input":"question"}});
     let done = Some(Ok("done".to_string()));

@@ -626,8 +626,12 @@ disk space are free. With registry packages this includes the disk with
 
 **Ctrl+C** ends the agent and stops the command. The place of that agent counts
 as used and gets no verdict, because only the edits of an agent that has
-finished are kept. `resume` first grades finished runs that have no grade yet.
-Only then does it ask for a key and go on. It never repeats one.
+finished are kept. An agent can be
+[done while its last model call is still open](trials.md#how-a-trial-ends). Then
+the screen says that its work counts and that only the bill is missing. Ctrl+C
+skips this wait and stops the command, and the work still counts. `resume` first
+grades finished runs that have no grade yet. Only then does it ask for a key and
+go on. It never repeats one.
 
 **Only one run at a time** uses a provider. The [record of all calls](broker.md)
 in `$XDG_STATE_HOME/modernflowbench/broker` keeps a lock for it. If this record
@@ -648,9 +652,12 @@ missing when the time runs out. Otherwise a bad connection would use up one
 place after the other. In rare cases this also stops a run whose connection is
 fine: if an earlier call of the same attempt had to wait and the time runs out
 right before the next one leaves. This place counts as used and gets no verdict.
-`resume` goes on with the next one. If that stops right away as well, try again
-later. If the time runs out during a call, the command goes on only if the
-complete reply still comes in the next 20 seconds at most, or if the model was
+If the agent was already done, its work still gets one, but the command stops all
+the same. `resume` goes on with the next one. Results that are due to be
+[graded again](grading.md#grading-again-after-other-programs) wait for that too.
+If that stops right away as well, try again later. If the time runs out during a
+call, the command goes on only if the complete reply still comes in the next 20
+seconds at most, or if the model was
 [provably still writing](trials.md#a-reply-that-comes-too-late). Then it was too
 slow, and the place counts as lost. A limit of the provider is no such end, and
 neither is Ctrl+C.

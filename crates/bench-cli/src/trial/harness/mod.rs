@@ -40,6 +40,22 @@ pub fn model_id(model: &str) -> Result<Id> {
     Ok(id.ok_or(Refusal::Config("model name"))?)
 }
 
+/// The most tokens that a model can hold, and the most of one answer.
+#[derive(Clone, Copy)]
+pub struct Window {
+    pub context: u32,
+    pub output: u32,
+}
+
+impl Window {
+    /// In a wider one the limit of a request could come before a summary.
+    pub const WIDEST: u32 = 1_200_000;
+
+    pub(crate) fn fits(self) -> bool {
+        self.output < self.context && self.context <= Self::WIDEST
+    }
+}
+
 /// Trusted local installation, single use. Inspect anew for every create or open.
 pub struct Installed {
     pub(super) tools: Tools,
@@ -53,14 +69,9 @@ impl Installed {
     /// A controller-selected program that takes the loopback provider URL and
     /// JSON settings as arguments, reads the prompt and prints its answer.
     /// `model` is the provider's name for it, whose [`model_id`] is in
-    /// `identity`. Supply its known output limit or None for the 32,000 fallback.
-    pub fn inspect(
-        path: &Path,
-        identity: &Identity,
-        model: &str,
-        output: Option<u32>,
-    ) -> Result<Self> {
-        let policy = Policy::new(identity, model, output)?;
+    /// `identity`.
+    pub fn inspect(path: &Path, identity: &Identity, model: &str, window: Window) -> Result<Self> {
+        let policy = Policy::new(identity, model, window)?;
         Ok(Self::pinned(tools(path)?, policy, None))
     }
 
@@ -68,7 +79,8 @@ impl Installed {
     #[cfg(test)]
     pub(super) fn labelled(path: &Path, identity: &Identity, output: Option<u32>) -> Result<Self> {
         let model = identity.model_id.as_deref().unwrap_or_default();
-        Self::inspect(path, identity, model, output)
+        let window = output.map_or(WINDOW, |output| Window { output, ..WINDOW });
+        Self::inspect(path, identity, model, window)
     }
 
     fn pinned(tools: Tools, policy: Policy, opencode: Option<Value>) -> Self {
@@ -109,6 +121,12 @@ impl Installed {
             opencode::check_arms(arms.iter())?;
         }
         memory(arms.iter(), limits, &self.relay()).map(|_| ())
+    }
+
+    /// Whether an approved request asks for a summary of the conversation.
+    /// Only OpenCode's way of asking is known.
+    pub(super) fn summarizes(&self, body: &str) -> Option<bool> {
+        self.opencode.as_ref().map(|_| opencode::summarizes(body))
     }
 
     pub(super) fn changed(&self) -> bool {
@@ -155,6 +173,13 @@ fn tools(path: &Path) -> Result<Tools> {
         .map_err(|_| Error::Sandbox("check the installed worker and Python"))
 }
 
+/// Of a model that no test names.
+#[cfg(test)]
+pub(super) const WINDOW: Window = Window {
+    context: 200_000,
+    output: 32_000,
+};
+
 #[test]
 fn installed_settings_pin_the_interpreter_separately() {
     let expected = modernflowbench_core::suite::fixture::request().expected;
@@ -162,7 +187,11 @@ fn installed_settings_pin_the_interpreter_separately() {
     let original = Installed::labelled(path, &expected, None).unwrap();
     // Substitute only the interpreter bytes. Neither executable is run.
     let tools = Installation::programs(AGENT, [(AGENT, path), (PYTHON, path)]).unwrap();
-    let changed = Installed::pinned(tools, Policy::new(&expected, "model", None).unwrap(), None);
+    let changed = Installed::pinned(
+        tools,
+        Policy::new(&expected, "model", WINDOW).unwrap(),
+        None,
+    );
     assert_eq!(original.build_digest(), changed.build_digest());
     assert_ne!(original.settings_digest(), changed.settings_digest());
 }
@@ -209,7 +238,7 @@ pub(super) fn oversized(program: Option<&Installed>, size: usize) -> Option<(End
 }
 
 pub(super) fn too_large() -> (End, String) {
-    (End::Refused, "model request exceeds 2 MiB".into())
+    (End::Refused, "model request exceeds 8 MiB".into())
 }
 
 /// Nobody knows what the program would have done with a working connection.

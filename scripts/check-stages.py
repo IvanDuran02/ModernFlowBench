@@ -128,19 +128,25 @@ for part, name in [(agent, name) for name in agent] + [(agent[part], name) for p
 for field, value in [
     ("format", "agent-preset-2"), ("harness", "codex"), ("program", "opencode"), ("model", "two words"), ("model", ".5"),
     ("model", "name#high"),
-    ("effort", ""), ("output_tokens", 0), ("calls_per_attempt", 10_001), ("max_retries", 2), ("api_key", "secret"),
+    ("effort", ""), ("output_tokens", 0), ("context_tokens", 1), ("context_tokens", None), ("context_tokens", 1 << 32), ("calls_per_attempt", 10_001), ("max_retries", 2), ("api_key", "secret"),
     *[("subscription", dict(agent["subscription"], destination=place)) for place in [
         "http://example.com", "https://", "https:///v1", "https://key@example.com", "https://example.com/?key=1"]],
     ("subscription", dict(agent["subscription"], account=" ")), ("limits", dict(agent["limits"], memory_mib=0)),
 ]:
     assert not validator.is_valid({**agent, field: value}), f"accepts {field}: {value}"
-check(folder / "launch.schema.json", folder / "launch.example.json", dict(
+presets = Registry().with_resource("../preset.schema.json", Resource.from_contents(schema))
+launched = dict(
     format="launch-stage-1", id="launch_" + digits, environment_id="environment_" + digits,
     plan_digest=sha256(b"synthetic plan").hexdigest(), agent=agent,
-), [
+)
+check(folder / "launch.schema.json", folder / "launch.example.json", launched, [
     ("format", "launch-stage-2"), ("id", "plan_" + digits), ("environment_id", "../environment"),
     ("plan_digest", "a" * 63), ("agent", dict(agent, api_key="secret")), ("allowed", True),
-], Registry().with_resource("../preset.schema.json", Resource.from_contents(schema)))
+], presets)
+# An earlier version did not ask for the window. Its records stay readable.
+del launched["agent"]["context_tokens"]
+schema = json.loads((folder / "launch.schema.json").read_text())
+Validator(schema, registry=presets).validate(dict(record=launched, digest="a" * 64))
 grants = folder.parent / "permission"
 check(grants / "schema.json", grants / "example.json", dict(
     format="grant-1", id="grant_" + digits, operation="build", subject=pinned,

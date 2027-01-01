@@ -6,7 +6,7 @@ use crate::{
     prepare::rust,
     trial::{
         End, Installation, Limits, Runner, Systemd, Trial,
-        harness::model_id,
+        harness::{WINDOW, model_id},
         lab::prepared::{archives, library, toolchain},
         tests::{Account, demand, setup},
     },
@@ -23,6 +23,8 @@ use std::{
     thread::sleep,
     time::{Duration, Instant},
 };
+
+mod compaction;
 
 static NEVER: AtomicBool = AtomicBool::new(false);
 /// Its label has no dot.
@@ -50,7 +52,11 @@ fn installed() -> OsString {
 }
 
 fn program(expected: &Identity, model: &str) -> Installed {
-    Installed::opencode(installed().as_ref(), expected, model, None).unwrap()
+    holding(expected, model, WINDOW)
+}
+
+fn holding(expected: &Identity, model: &str, window: Window) -> Installed {
+    Installed::opencode(installed().as_ref(), expected, model, window).unwrap()
 }
 
 /// With one of the two models of these tests.
@@ -239,7 +245,7 @@ fn opencode_from_a_home_folder_runs_as_a_neutral_copy() {
     let look = "sha256sum < /tools/agent; grep ' /tools/agent ' /proc/self/mountinfo";
     let script = [shell(look), says("ok")];
     let plan = plan(MODEL, 60);
-    let agent = Installed::opencode(&path, plan.expected(), MODEL, None).unwrap();
+    let agent = Installed::opencode(&path, plan.expected(), MODEL, WINDOW).unwrap();
     let same = str::to_owned;
     let (trial, seen) = run_with(agent, &plan, &same, &NEVER, &mut |n| script[n].clone());
     let report = trial.report();
@@ -541,9 +547,9 @@ fn opencode_gives_up_after_replies_without_an_answer() {
 
 /// Without a fixed title OpenCode asks for one, and that call starts first. The
 /// relay takes one connection at a time, so here the title waits until the
-/// answer has arrived, or until OpenCode is gone. The coordinator would refuse
-/// it, because it offers no tools, so a copy of the main request takes its place.
-/// The files show what the relay had of it.
+/// answer has arrived, or until OpenCode is gone. The coordinator does not
+/// approve it, so a copy of the main request takes its place. The files show
+/// what the relay had of it.
 const TITLE: &str = r#"
 class Held(Provider):
     title = main = None

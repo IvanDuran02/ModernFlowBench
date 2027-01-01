@@ -37,12 +37,13 @@
     },
     "agent": {
       "type":"object","additionalProperties":false,
-      "required":["harness_id","harness_version","harness_version_source","model","effort","provider","account","quota_unit"],
+      "required":["harness_id","harness_version","harness_version_source","model","effort","context_tokens","provider","account","quota_unit"],
       "properties":{
         "harness_id": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
         "harness_version": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
         "model": {"type":"string","minLength":1,"maxLength":256},
         "effort": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
+        "context_tokens": {"type":["integer","null"],"minimum":2,"maximum":1200000},
         "provider": {"type":"string","minLength":1,"maxLength":64},
         "account": {"type":"string","minLength":1,"maxLength":64},
         "harness_version_source": {"enum":[null,"approved_build"]},
@@ -133,12 +134,13 @@
     },
     "provider": {
       "type":"object","additionalProperties":false,
-      "required":["elapsed","gap_ms","waiting_ms","quota_units","limit","calls","models","unnamed_calls"],
+      "required":["elapsed","gap_ms","waiting_ms","quota_units","summary_calls","limit","calls","models","unnamed_calls"],
       "properties":{
         "elapsed": {"$ref":"urn:mfb:private-report:1#/$defs/elapsed"},
         "gap_ms": {"$ref":"#/$defs/measure"},
         "waiting_ms": {"$ref":"#/$defs/measure"},
         "quota_units": {"$ref":"#/$defs/measure"},
+        "summary_calls": {"$ref":"#/$defs/measure"},
         "limit": {"enum":[null,"rate","allowance"]},
         "calls": {"$ref":"#/$defs/calls"},
         "models": {"type":"array","items":{"$ref":"#/$defs/model"},"maxItems":44096},
@@ -147,11 +149,12 @@
     },
     "usage": {
       "type":"object","additionalProperties":false,
-      "required":["second_attempts","waiting_ms","quota_units","input_tokens","cached_input_tokens","output_tokens","reasoning_tokens","calls","models","unnamed_calls"],
+      "required":["second_attempts","waiting_ms","quota_units","summary_calls","input_tokens","cached_input_tokens","output_tokens","reasoning_tokens","calls","models","unnamed_calls"],
       "properties":{
         "second_attempts": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
         "waiting_ms": {"$ref":"#/$defs/measure"},
         "quota_units": {"$ref":"#/$defs/measure"},
+        "summary_calls": {"$ref":"#/$defs/measure"},
         "input_tokens": {"$ref":"#/$defs/measure"},
         "cached_input_tokens": {"$ref":"#/$defs/measure"},
         "output_tokens": {"$ref":"#/$defs/measure"},

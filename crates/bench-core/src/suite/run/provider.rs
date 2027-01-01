@@ -122,6 +122,10 @@ pub struct ProviderCall {
     pub output_tokens: Measure<u64>,
     pub reasoning_tokens: Measure<u64>,
     pub quota_units: Measure<u64>,
+    /// Whether the harness asked for a summary of the conversation. Missing if
+    /// the coordinator cannot tell, and in records of an earlier version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<bool>,
 }
 
 impl ProviderCall {
@@ -143,6 +147,7 @@ impl ProviderCall {
             output_tokens: tokens,
             reasoning_tokens: tokens,
             quota_units,
+            summary: None,
         }
     }
 
@@ -383,6 +388,21 @@ impl Measure<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records of an earlier version must keep their bytes, or nobody could
+    /// open such a run.
+    #[test]
+    fn a_call_without_a_mark_reads_as_it_was_written() {
+        let units = Measure::known(1);
+        let operation = Sha::try_from("a".repeat(64)).unwrap();
+        let mut call = ProviderCall::unreported(operation, CallOutcome::Accepted, units);
+        for mark in [None, Some(false), Some(true)] {
+            call.summary = mark;
+            let bytes = json!(call).to_string();
+            assert_eq!(bytes.contains("summary"), mark.is_some());
+            assert_eq!(serde_json::from_str::<ProviderCall>(&bytes).unwrap(), call);
+        }
+    }
 
     /// Written by hand. `check-report.py` has its own rule for the same table.
     #[test]

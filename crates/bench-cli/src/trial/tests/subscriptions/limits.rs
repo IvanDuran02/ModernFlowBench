@@ -476,6 +476,7 @@ fn waking_at_the_deadline_after_a_short_pause_is_a_timeout_before_grading() {
         on_wait: &mut |_| {},
         remaining: 1,
         pending: None,
+        summary: None,
         operations: 0,
         recorder: None,
     };

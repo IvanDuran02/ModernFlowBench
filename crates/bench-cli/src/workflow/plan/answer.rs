@@ -264,6 +264,9 @@ fn field(name: &str) -> &'static str {
             "The name that the provider uses for the model. It starts with a letter and has at most 64 letters, digits or . _ - / : characters. It cannot contain the marker of a case."
         }
         "output_tokens" => "At least 1. Use what the provider allows for this model.",
+        "context_tokens" => {
+            "The size of the model's context window in tokens, larger than output_tokens. The provider's page about the model has the number. If it is above 1200000, use that."
+        }
         "provider" | "account" => {
             "1 to 64 characters in one line. Use exactly the same names in every file for this account."
         }
@@ -348,6 +351,7 @@ mod tests {
             ("/program", json!("opencode")),
             ("/model", json!("two words")),
             ("/output_tokens", json!(0)),
+            ("/context_tokens", json!(0)),
             ("/subscription/provider", json!("")),
             ("/subscription/account", json!("")),
             ("/subscription/destination", json!("models.example.com")),
@@ -358,10 +362,10 @@ mod tests {
             *wrong.pointer_mut(path).unwrap() = value;
         }
         let agent = Preset::read(wrong.to_string().as_bytes()).unwrap_err();
-        assert_eq!(agent.len(), 10);
+        assert_eq!(agent.len(), 11);
         let texts: BTreeSet<_> = agent.iter().map(|fault| field(fault.reason)).collect();
         // Provider and account are the same kind of name.
-        assert_eq!(texts.len(), 9);
+        assert_eq!(texts.len(), 10);
 
         let reasons = [
             "state",

@@ -3,7 +3,8 @@
 use super::{Place, Result, Time};
 use crate::{preset::Preset, remote::quota_unit, trial::harness::approved_version};
 use modernflowbench_core::suite::{
-    CallOutcome, CellRecord, Id, Locked, Measure, ProviderLimit, Refusal, Trial,
+    CallOutcome, CellRecord, Id, Locked, Measure, Missing, ProviderCall, ProviderLimit, Refusal,
+    Trial,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -18,6 +19,8 @@ pub(super) struct Agent {
     pub harness_version_source: Option<&'static str>,
     pub model: String,
     pub effort: Option<Id>,
+    /// Unknown in a run of an earlier version, which never summarized.
+    pub context_tokens: Option<u32>,
     pub provider: String,
     pub account: String,
     /// What one unit of the allowance is, if this program knows it.
@@ -34,6 +37,7 @@ impl Agent {
             harness_version_source: version.map(|_| "approved_build"),
             model: agent.model.clone(),
             effort: agent.effort.clone(),
+            context_tokens: agent.context_tokens,
             provider: agent.subscription.provider.clone(),
             account: agent.subscription.account.clone(),
             quota_unit: quota_unit(&agent.subscription.destination),
@@ -109,10 +113,19 @@ pub(super) struct Provider {
     pub waiting_ms: Measure<u64>,
     /// How much of the allowance the calls used, in the provider's own unit.
     pub quota_units: Measure<u64>,
+    /// Accepted calls in which the harness asked for a summary.
+    pub summary_calls: Measure<u64>,
     /// The limit that ended this attempt.
     pub limit: Option<ProviderLimit>,
     #[serde(flatten)]
     pub answers: Answers,
+}
+
+/// 1 for a call that asked for a summary of the conversation.
+fn summary(call: &ProviderCall) -> Measure<u64> {
+    let known = |asked: bool| Measure::known(asked.into());
+    call.summary
+        .map_or(Measure::unknown(Missing::Unsupported), known)
 }
 
 impl Provider {
@@ -139,11 +152,14 @@ impl Provider {
             }
         }
         answers.models = named(models);
+        let accepted = provider.calls.iter();
+        let accepted = accepted.filter(|call| call.outcome == CallOutcome::Accepted);
         Ok(Some(Self {
             elapsed: Time::new(report.duration_ms, report.paused_ms, report.pause_reason()),
             gap_ms: provider.gap_ms,
             waiting_ms: provider.allowance_wait_ms,
             quota_units: Measure::sum(provider.work().map(|call| call.quota_units))?,
+            summary_calls: Measure::sum(accepted.map(summary))?,
             limit: provider.provider_limit,
             answers,
         }))
@@ -188,6 +204,7 @@ pub(super) struct Usage {
     pub second_attempts: usize,
     pub waiting_ms: Measure<u64>,
     pub quota_units: Measure<u64>,
+    pub summary_calls: Measure<u64>,
     #[serde(flatten)]
     pub tokens: Tokens,
     #[serde(flatten)]
@@ -209,10 +226,12 @@ impl Usage {
             }
         }
         let worked = attempts.iter().filter(|a| a.answers.worked());
+        let answered = attempts.iter().filter(|a| a.answers.calls.accepted > 0);
         Ok(Self {
             second_attempts,
             waiting_ms: Measure::sum(attempts.iter().map(|a| a.waiting_ms))?,
             quota_units: Measure::sum(worked.map(|a| a.quota_units))?,
+            summary_calls: Measure::sum(answered.map(|a| a.summary_calls))?,
             tokens: Tokens::sum(&tokens)?,
             answers: Answers::sum(attempts.iter().map(|a| &a.answers)),
         })
@@ -246,6 +265,7 @@ pub(super) mod tests {
                     true => known(5 * accepted as u64),
                     false => Measure::unknown(Missing::Missing),
                 },
+                summary_calls: known(0),
                 limit: None,
                 answers: Answers {
                     calls,
@@ -353,6 +373,14 @@ pub(super) mod tests {
         // Nothing was used there, so the reason stays the same.
         let used = sum(&[worked(unsupported), idle()]);
         assert_eq!(used.tokens.output_tokens, unsupported);
+        let quiet = || {
+            let mut quiet = worked(known(1));
+            let provider = quiet.attempts[0].provider.as_mut();
+            provider.unwrap().summary_calls = unsupported;
+            quiet
+        };
+        assert_eq!(sum(&[quiet(), idle()]).summary_calls, unsupported);
+        assert_eq!(sum(&[quiet(), worked(known(1))]).summary_calls, partial);
         let used = sum(&[idle(), place(known(0), vec![])]);
         assert_eq!(used.tokens.reasoning_tokens, known(0));
 

@@ -154,6 +154,8 @@ wait("go")
 "#;
 
 const SESSION: &str = "00000000000000000000000000000001";
+/// How much of what it left behind the relay passes on.
+const MOST_LEFT: usize = 1 << 20;
 
 fn answer(text: &str) -> wire::Message {
     wire::Message::Answer(text.into(), String::new())
@@ -519,7 +521,7 @@ fn installed_leftovers_are_checked_for_markers() {
     assert_eq!(half(0, marker), found);
     assert_eq!(half(0, &marker.replace("mfb", r"\u006dfb")), found);
     assert_eq!(half(0, "private text"), good);
-    let limit = (wire::MAX_REQUEST / 2) - marker.len();
+    let limit = MOST_LEFT - marker.len();
     assert_eq!(half(limit, marker), found);
     assert_eq!(half(limit + 1, marker), good);
 
@@ -653,7 +655,7 @@ fn installed_relay_sends_no_request_after_the_end() {
             &format!("{length} + b'x' * {}", large - 1),
             "b'x'",
             wire::Message::TooLarge,
-            &"x".repeat(wire::MAX_REQUEST / 2),
+            &"x".repeat(MOST_LEFT),
         ),
     ] {
         let close = "peer.close()\nopen(\"closed\", \"w\").close()\nwait(\"leave\")";
@@ -686,7 +688,7 @@ fn installed_relay_sends_no_request_after_the_end() {
 
 #[test]
 fn installed_leftovers_never_cost_the_answer() {
-    let most = wire::MAX_REQUEST / 2;
+    let most = MOST_LEFT;
     let program = |answer: &str, body: &str| {
         let head = "head.replace(b'Length: ', b'Length: 1900')";
         ending("body", "done", 0.)
@@ -709,18 +711,19 @@ fn installed_leftovers_never_cost_the_answer() {
         assert!(relay.message() == Some(message), "{body}");
         relay.ends(0);
     }
-    // The coordinator refuses these answers. This must not change the reason.
-    for count in [250_000, 500_000] {
-        let mut relay = Relay::patient(&program(&print(count), "b'x' * 1_200_000"));
-        let line = relay.line().unwrap();
-        let answer = 6 * count;
-        assert!(line.len() > answer);
-        assert_eq!(line.len() < wire::MAX_REQUEST, answer < wire::MAX_REQUEST);
-        let field = br#","dropped":"x"#;
-        let some = line.windows(field.len()).any(|part| part == field);
-        assert_eq!(some, answer < wire::MAX_REQUEST);
-        relay.ends(0);
-    }
+    // Even behind the longest answer there is room for all of it.
+    let longest = print(wire::MAX_FRAME);
+    let mut relay = Relay::patient(&program(&longest, "b'x' * 1_200_000"));
+    let line = String::from_utf8(relay.line().unwrap()).unwrap();
+    assert!(line.contains(&format!(r#","dropped":"{}""#, "x".repeat(most))));
+    assert!((6 * wire::MAX_FRAME + most..wire::MAX_REQUEST).contains(&line.len()));
+    relay.ends(0);
+    // A program that fails leaves no more than that, also if JSON needs more.
+    let fails = format!("{}\nos._exit(3)", print(300_000));
+    // It gives up soon if nobody reads. Here the computer may only be busy.
+    let (soon, late) = ("[], [peer], [], 0.1)", "[], [peer], [], 60)");
+    let relay = Relay::changed(&program(&fails, "b'x'"), soon, late);
+    assert_eq!(relay.drops(3).len(), most - 1);
     // Nobody waits for a process that the program has left behind. The relay
     // has a minute here, and this test does not.
     for (first, then, rest) in [
@@ -1142,9 +1145,9 @@ fn installed_rejects_changes_before_dispatch() {
     let account = Account::new(10, 1);
     for (case, detail) in [
         ("changed", "unapproved model request"),
-        ("declared", "model request exceeds 2 MiB"),
+        ("declared", "model request exceeds 8 MiB"),
         ("broken", "the exchange with the installed program broke"),
-        ("large", "model request exceeds 2 MiB"),
+        ("large", "model request exceeds 8 MiB"),
         ("limit", "provider context length exceeded"),
     ] {
         let fake = Fake::new(move |inside, _| {
@@ -1253,6 +1256,38 @@ fn installed_body_has_closed_controls_and_tools() {
         .unwrap()
         .push(body["tools"][0].clone());
     assert!(!approved(&duplicate.to_string()));
+    // With little room left the program asks for less, and nobody asks for
+    // more in its place.
+    let sent = |body: &Value| {
+        let sent = agent.request(&gpt, &body.to_string()).ok()?;
+        Some(serde_json::from_str::<Value>(&sent).unwrap())
+    };
+    let mut small = body.clone();
+    for (limit, fine) in [
+        (json!(1), true),
+        (json!(8191), true),
+        (json!(0), false),
+        (json!(8193), false),
+        (json!(-1), false),
+        (json!(1.5), false),
+        (json!("1"), false),
+        (json!(null), false),
+    ] {
+        small["max_completion_tokens"] = limit.clone();
+        let found = sent(&small).map(|body| body["max_completion_tokens"].clone());
+        assert_eq!(found, fine.then_some(limit));
+    }
+    // A request for a summary can come without tools.
+    let mut bare = body.clone();
+    bare["tools"] = json!(null);
+    assert_eq!(sent(&bare), None);
+    for name in ["tools", "max_completion_tokens"] {
+        bare.as_object_mut().unwrap().remove(name);
+        match name {
+            "tools" => assert_eq!(sent(&bare).unwrap().get("tools"), None),
+            _ => assert_eq!(sent(&bare), None),
+        }
+    }
     let marker = Fixture::load().case("zero", "oracle")["canary"].clone();
     let escaped = marker.as_str().unwrap().replace("mfb", r"\u006dfb");
     assert_eq!(
@@ -1302,7 +1337,7 @@ fn installed_model_keeps_its_exact_name_behind_a_label() {
     let program = Path::new("/usr/bin/true");
     let mut r = fixture::subscription_request();
     r.expected.model_id = harness::model_id("deepseek-v4.1-flash").ok();
-    let agent = |name| Installed::inspect(program, &r.expected, name, None);
+    let agent = |name| Installed::inspect(program, &r.expected, name, harness::WINDOW);
     assert_eq!(agent("deepseek-v4.1").err(), unnamed);
     let names = ["deepseek-v4.1-flash", "deepseek-v4-1-flash"];
     let agents = names.map(|name| agent(name).unwrap());
@@ -1336,8 +1371,9 @@ fn installed_model_keeps_its_exact_name_behind_a_label() {
 #[test]
 fn installed_relay_knows_the_plan_by_its_label() {
     let program = queued(&[], "os.write(1, b\"done\")");
-    let agent =
-        |path: &Path| Installed::inspect(path, plan("gpt-5").expected(), "GPT.5", None).unwrap();
+    let agent = |path: &Path| {
+        Installed::inspect(path, plan("gpt-5").expected(), "GPT.5", harness::WINDOW).unwrap()
+    };
     let mut relay = Relay::of(Scratch::new(), &program, &[], agent);
     relay.unseen();
     let answer = wire::Message::Answer("done".into(), String::new());
@@ -1355,7 +1391,7 @@ fn installed_rules_for_a_family_ignore_capitals() {
     ] {
         let plan = plan(&harness::model_id(name).unwrap());
         let program = Path::new("/usr/bin/true");
-        let agent = Installed::inspect(program, plan.expected(), name, None).unwrap();
+        let agent = Installed::inspect(program, plan.expected(), name, harness::WINDOW).unwrap();
         for tool in ["patch", "edit"] {
             let tool = json!({"type":"function",
                 "function":{"name":tool,"description":"d","parameters":{}}});
@@ -1444,7 +1480,7 @@ import http.client, sys, urllib.parse
 url = urllib.parse.urlsplit(sys.argv[1])
 client = http.client.HTTPConnection(url.hostname, url.port, timeout=10)
 test = sys.stdin.read()
-body = b'"' * 1100000 if test == "large" else b'{}'
+body = b'"' * 4400000 if test == "large" else b'{}'
 client.request("POST", "/v1/chat/completions", body)
 try:
     client.getresponse().read()

@@ -38,7 +38,7 @@
           "maxLength": 64
         },
         "agent": {
-          "$ref": "../preset.schema.json"
+          "$ref": "../preset.schema.json#/$defs/agent"
         }
       }
     },

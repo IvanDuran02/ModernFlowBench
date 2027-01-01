@@ -4,7 +4,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 /// Longest line. A prompt of 64 KiB fits even if JSON escapes all of it.
 pub(super) const MAX_FRAME: usize = 512 << 10;
-pub(super) const MAX_REQUEST: usize = 2 << 20;
+/// Longest request of an installed program. OpenCode starts a summary at 85% of
+/// the window, so even the widest one has room for 8 bytes per token until then.
+pub(crate) const MAX_REQUEST: usize = 8 << 20;
 /// What is read of a queue: at least one more request and an answer.
 pub(super) const MAX_QUEUED: usize = MAX_REQUEST + MAX_FRAME;
 pub(super) const SCRIPT: u8 = 2;

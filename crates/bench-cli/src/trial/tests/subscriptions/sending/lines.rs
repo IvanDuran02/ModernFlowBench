@@ -101,6 +101,18 @@ fn refusal() -> Outcome {
     })
 }
 
+/// A good reply that no socket holds.
+fn long_reply(installed: bool) -> Outcome {
+    Outcome::Accepted {
+        provider_key: Id::of(b"long"),
+        units: None,
+        reply: match installed {
+            true => tests::installed::long_reply(),
+            false => "x".repeat(300_000),
+        },
+    }
+}
+
 /// No socket holds it, so the worker has to wait until somebody reads. It comes
 /// in pieces, with one big write, or from a worker that does not want to read
 /// any more.
@@ -112,7 +124,7 @@ fn an_answer_larger_than_a_socket_counts_however_its_call_ends() {
         ("refused", "pieces", true, refusal, Refused),
         ("refused", "whole", true, refusal, Refused),
         ("refused", "shut", false, refusal, Refused),
-        ("replied", "pieces", true, || reply(1), Accepted),
+        ("replied", "pieces", true, || long_reply(true), Accepted),
         ("replied", "shut", false, || reply(1), Accepted),
         ("broken", "whole", false, || broke(None), Broken),
         ("open", "whole", false, unclear, Uncertain),
@@ -192,18 +204,54 @@ fn an_unfinished_line_delays_the_end_only_for_a_moment() {
     });
 }
 
-/// The deadline wins over that wait. A connection that has ended needs none.
+/// An answer behind more bytes than anybody keeps could be there, and nobody
+/// has read it. So the limit is no reason for another try.
+#[test]
+fn nobody_reads_more_than_can_be_checked() {
+    let work = |speaker: &mut Speaker<'_>| {
+        let session = speaker.worker.session.clone();
+        speaker.ask();
+        let ask = |id, text: &str| installed::ask(&session, "low", id, text);
+        for id in [2, 3] {
+            let length = wire::MAX_REQUEST - ask(id, "").len();
+            speaker
+                .worker
+                .write(ask(id, &"x".repeat(length)).as_bytes());
+        }
+        let answer = speaker.answer(200);
+        speaker.worker.write(answer.as_bytes());
+        speaker.rest();
+    };
+    let expected = Expected {
+        name: "too much",
+        end: End::Interrupted,
+        grade: "uncertain",
+        calls: &[Refused],
+    };
+    let trial = check((true, 60, None), work, |_| refusal(), |_| (), &expected);
+    assert_eq!(ended(&trial).1, overfull().unwrap_err().1);
+}
+
+/// The deadline wins over that wait. A connection that has ended needs none, and
+/// neither does more than anybody can check.
 #[test]
 fn nobody_waits_for_the_rest_of_a_line_that_cannot_count() {
     let plan = plan(60, 3);
-    for closed in [false, true] {
+    for (case, seconds, over) in [
+        ("late", 0, false),
+        ("closed", 60, true),
+        ("full", 60, false),
+    ] {
         let (stream, mut worker) = UnixStream::pair().unwrap();
         worker.write_all(b"{\"version\":2,").unwrap();
         // A worker that is still there, unless this drops it.
-        let kept = (!closed).then_some(worker);
+        let kept = (case != "closed").then_some(worker);
         let begun = boot_ms();
-        let deadline = begun + if closed { 60_000 } else { 50 };
+        let deadline = begun + 50 + 1000 * seconds;
         let mut quiet = |_| {};
+        let mut heard = Heard::default();
+        heard.full = case == "full";
+        heard.received.extend(b"{");
         let mut talk = Talk {
             program: None,
             pool: None,
@@ -211,7 +259,7 @@ fn nobody_waits_for_the_rest_of_a_line_that_cannot_count() {
             plan: &plan,
             stream: &stream,
             session: "one",
-            heard: Default::default(),
+            heard: Mutex::new(heard),
             halt: &|_| panic!("no answer"),
             deadline,
             last_reply: deadline,
@@ -228,8 +276,8 @@ fn nobody_waits_for_the_rest_of_a_line_that_cannot_count() {
         };
         let end = talk.rest_of_line(None);
         // Without the deadline this takes one and a half seconds.
-        assert!(boot_ms() - begun < 1_400, "{closed}");
-        assert_eq!(end.is_some(), closed);
+        assert!(boot_ms() - begun < 1_400, "{case}");
+        assert_eq!(end.is_some(), over, "{case}");
         drop(kept);
     }
 }
@@ -250,14 +298,7 @@ fn nobody_waits_until_a_finished_worker_has_read_its_reply() {
                         }
                         speaker.rest();
                     };
-                    let send = |_: &Call<'_>| Outcome::Accepted {
-                        provider_key: Id::of(b"long"),
-                        units: None,
-                        reply: match installed {
-                            true => tests::installed::long_reply(),
-                            false => "x".repeat(300_000),
-                        },
-                    };
+                    let send = |_: &Call<'_>| long_reply(installed);
                     let (end, grade) = match finished {
                         true => (End::Collected, "verified"),
                         false => (End::Timeout, "task_timeout"),

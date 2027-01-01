@@ -355,12 +355,15 @@ mod tests {
         start.before -= gap;
         start.after -= gap;
         let mut quiet = |_| {};
+        // Nobody listens to a worker that has gone, so that keeps no time.
+        let (stream, worker) = UnixStream::pair().unwrap();
+        drop(worker);
         let talk = Talk {
             program: None,
             pool: None,
             db: &rusqlite::Connection::open_in_memory().unwrap(),
             plan: &modernflowbench_core::suite::fixture::locked(),
-            stream: &UnixStream::pair().unwrap().0,
+            stream: &stream,
             session: "session",
             heard: Default::default(),
             halt: &|_| true,
@@ -386,9 +389,13 @@ mod tests {
             // If the provider finishes first, the coordinator can observe
             // the gap itself and hide a heartbeat that lost the pause.
             let until = Instant::now() + Duration::from_secs(5);
-            while watch.0.lock().unwrap().last.boot == start.boot {
-                assert!(Instant::now() < until, "no provider heartbeat");
-                sleep(sandbox::TICK);
+            let mut last = start.boot;
+            for _ in 0..8 {
+                while watch.0.lock().unwrap().last.boot == last {
+                    assert!(Instant::now() < until, "no provider heartbeat");
+                    sleep(Duration::from_millis(1));
+                }
+                last = watch.0.lock().unwrap().last.boot;
             }
         });
         assert!(watch.absent());

@@ -844,9 +844,7 @@ impl<'p> Runner<'p> {
             talk.breaks.all = tests::BROKEN.take();
         }
         let mut ended = talk.run(&task, inference.as_deref_mut());
-        // A provider limit only ends an attempt that could still have gone on.
-        let closed = matches!(ended, Err((End::Exited, _)))
-            || (talk.timing.limit.is_some() && sandbox::shut(room.stream()));
+        let closed = matches!(ended, Err((End::Exited, _)));
         // A worker can close the conversation and go on. If its answer is
         // here already, nobody has to wait and see.
         let approval = inference.as_deref().map(Inference::approval);
@@ -860,7 +858,6 @@ impl<'p> Runner<'p> {
         self.point("answered")?;
         // Any other end knew of it already.
         if closed && let Some(end) = heard.end.take() {
-            timing.limit = None;
             ended = end;
         }
         // Everything else can take time, so it has to wait.
@@ -900,7 +897,7 @@ impl<'p> Runner<'p> {
             }
         }
         // With no conclusive message, let the ordinary exit rules decide.
-        if timing.limit.is_some() && (closed || stopped.exit_code.is_some() || unclear) {
+        if timing.limit.is_some() && (stopped.exit_code.is_some() || unclear) {
             timing.limit = None;
             ended = Err((End::Exited, "no answer".into()));
         }
@@ -1274,6 +1271,7 @@ impl Talk<'_> {
     fn run(&mut self, task: &[u8], mut inference: Option<&mut Inference<'_>>) -> Ended<String> {
         let mut ended = self.converse(task, inference.as_deref_mut());
         let approval = inference.as_deref().map(Inference::approval);
+        // A provider limit only ends an attempt that could still have gone on.
         if self.timing.limit.is_some()
             && let Some(end) = self.rest_of_line(approval)
         {
@@ -1404,6 +1402,14 @@ impl Talk<'_> {
     /// nobody sends it again.
     fn dispatch(&self, to: &mut Inference<'_>, request: Request, input: &str) -> Ended<Exchange> {
         let (mut text, mut unknown, mut late) = (String::new(), None, false);
+        let monitor = Calling {
+            talk: self,
+            approval: Some(Approval {
+                broker: to.broker,
+                lease: &to.lease,
+                cap: to.request_cap,
+            }),
+        };
         let provider = &mut *to.provider;
         let send = |call: &broker::Call<'_>| {
             let mut outcome = provider.send(input, call);
@@ -1429,14 +1435,6 @@ impl Talk<'_> {
         #[cfg(test)]
         tests::recorded();
         // Both journals can take time, so the broker asks once more.
-        let monitor = Calling {
-            talk: self,
-            approval: Some(Approval {
-                broker: to.broker,
-                lease: &to.lease,
-                cap: to.request_cap,
-            }),
-        };
         let result = to.broker.infer_while(&to.lease, request, &monitor, send);
         Ok(Exchange {
             result,

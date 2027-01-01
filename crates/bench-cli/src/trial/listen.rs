@@ -274,7 +274,7 @@ impl Talk<'_> {
     /// After a limit of the provider the worker may be in the middle of its
     /// last line. Give it time for the rest, but never for a new one.
     pub(super) fn rest_of_line(&mut self, approval: Option<Approval<'_>>) -> Option<Ended<String>> {
-        let until = self.deadline.min(boot_ms() + REST_MS);
+        let until = boot_ms() + REST_MS;
         let unfinished = |talk: &Self| {
             let heard = talk.heard.lock().unwrap();
             heard.received.len() > heard.line && !heard.full

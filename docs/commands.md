@@ -531,8 +531,12 @@ wait until enough memory, processes and disk space are free.
 
 **Ctrl+C** ends the agent and stops the command. The place of that agent counts
 as used and gets no verdict, because only the edits of an agent that has
-finished are kept. `resume` first grades finished runs that have no grade yet.
-Only then does it ask for a key and go on. It never repeats one.
+finished are kept. An agent can be
+[done while its last model call is still open](trials.md#how-a-trial-ends). Then
+the screen says that its work counts and that only the bill is missing. Ctrl+C
+skips this wait and stops the command, and the work still counts. `resume` first
+grades finished runs that have no grade yet. Only then does it ask for a key and
+go on. It never repeats one.
 
 **Only one run at a time** uses a provider. The [record of all calls](broker.md)
 in `$XDG_STATE_HOME/modernflowbench/broker` keeps a lock for it. If this record
@@ -550,8 +554,10 @@ If a run of the agent ends because an answer of the provider did not arrive, the
 command stops after its grade. That is every `unsettled` end, every end after a
 minute without a connection, and every end with a connection that is still
 missing when the time runs out. Otherwise a bad connection would use up one
-place after the other. This place counts as used and gets no verdict. `resume`
-goes on with the next one. If that stops right away as well, try again later.
+place after the other. This place counts as used and gets no verdict. If the
+agent was already done, its work still gets one, but the command stops all the
+same. `resume` goes on with the next one. If that stops right away as well, try
+again later.
 If the time runs out during a call, the command goes on only if the complete
 reply still comes in the next 20 seconds at most, or if the model was
 [provably still writing](trials.md#a-reply-that-comes-too-late). Then it was too

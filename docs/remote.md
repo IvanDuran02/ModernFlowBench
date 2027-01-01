@@ -70,14 +70,14 @@ The first row that fits counts:
 | Any other 429, any 5xx | `Broken`, with the time from `Retry-After` | goes on |
 | 400, 401, 402, 403, 404, 410, 413, 422, a redirect or anything unknown | `Uncertain` | **stops** |
 | Connection closed or reset after sending, or dead for about 30 seconds | `Broken` | goes on |
-| No complete reply in time, but the model was [still writing](trials.md#a-reply-that-comes-too-late) | `Late` | goes on, the attempt is a loss |
+| No complete reply in time, but the model was [still writing](trials.md#a-reply-that-comes-too-late) | `Late` | goes on, the attempt is a loss unless its agent [had already answered](trials.md#how-a-trial-ends) |
 | No complete reply in time | `Uncertain` | goes on with `bench resume` |
 | curl failed, the reply is too large | `Uncertain` | **stops** |
 | `Unsent` | `Unsent` | goes on, unless a program has changed or the request does not fit |
 
 - **`Broken`** means that no complete reply can come any more, although the call may have been paid. Only then can the same request be [sent again](trials.md#a-reply-that-breaks-off).
 - **Stops** means that no other attempt starts, because the next call would most likely end in the same way or could cost money. The connection itself sends nothing any more either. A new command starts with a new connection, so [`bench resume`](commands.md#run-the-comparison) takes the next place and most likely stops there again. Only a call that was paid outside is remembered.
-- **Goes on** is about the connection. If an attempt ends because an answer did not arrive, for example after the third `Broken` in a row, `bench run` stops as well, and `bench resume` goes on with the next place.
+- **Goes on** is about the connection. If an attempt ends because an answer did not arrive, for example after the third `Broken` in a row, `bench run` stops as well, and `bench resume` goes on with the next place. The same holds if an agent was done but nobody knows what became of its last call.
 - `[DONE]` alone is not the end. The bill can follow it, so curl reads until the connection ends. If only `[DONE]` or `finish_reason` is missing, the form is unknown and the run stops. It would be the same after another try.
 - The key can be split over two pieces or written with an escape. So it is searched again in the joined reply and in the decoded arguments of each call.
 - **Only the documented form counts.** Each event is one line with one JSON object, `null` or `[DONE]`. Only the last one may be cut off, and only if no empty line follows it. Other fields beside `choices`, `usage` and `error` are ignored, because they only describe the reply, for example with its ID. Any other field that says something in a choice, a piece of text or a call stops the run, and so do a second choice, a call without ID or name and more than 256 calls in one reply. Otherwise something would be lost without a word, and the agent would get an empty or changed answer.

@@ -155,25 +155,54 @@ fn an_answer_in_time_is_graded_however_long_the_call_takes() {
     });
 }
 
-/// The sandbox needs longer to stop than the time that is left.
+/// The sandbox needs longer to stop than the time that is left. The answer comes
+/// during the call, or while the worker should still read the reply.
 #[test]
 fn an_answer_does_not_count_if_its_sandbox_was_stopped_too_late() {
-    let plan = plan(4, 3);
-    let fake = finishing(solution(&plan), Duration::from_millis(2_000));
-    let slow = || sleep(Duration::from_millis(2_100));
-    *fake.0.stopping.lock().unwrap() = Some(Box::new(slow));
-    let (mut runner, _dir, broker, _) = start(&fake, &plan);
-    let mut provider = Counting(vec![], |call: &Call<'_>| {
-        sending_ends(call);
-        Outcome::Late
+    let run = |replied: bool| {
+        let plan = plan(4, 3);
+        let edit = solution(&plan);
+        let fake = Fake::new(move |worker, _| {
+            fs::write(worker.project.join(RATES), &edit).unwrap();
+            worker.send("infer", &json!({"id":1,"input":"question"}));
+            if replied {
+                worker.stream.read_exact(&mut [0; 9]).unwrap();
+            }
+            sleep(Duration::from_millis(2_000));
+            worker.answer();
+            while worker.stream.write(&[]).is_ok() {
+                sleep(Duration::from_millis(5));
+            }
+        });
+        let slow = || sleep(Duration::from_millis(2_100));
+        *fake.0.stopping.lock().unwrap() = Some(Box::new(slow));
+        let (mut runner, _dir, broker, _) = start(&fake, &plan);
+        let mut provider = Counting(vec![], |call: &Call<'_>| {
+            if !replied {
+                sending_ends(call);
+                return Outcome::Late;
+            }
+            Outcome::Accepted {
+                provider_key: Id::of(b"long"),
+                units: None,
+                reply: "x".repeat(300_000),
+            }
+        });
+        let waits = Waits::default();
+        let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+        let expected = (End::Interrupted, "stopped after the deadline");
+        assert_eq!(ended(&trial), expected, "{replied}");
+        let call = if replied { Accepted } else { Uncertain };
+        assert_eq!(outcomes(&trial), [call]);
+        assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
+        check_grade(runner, &fake, &plan, "uncertain");
+    };
+    std::thread::scope(|scope| {
+        for replied in [false, true] {
+            let run = &run;
+            scope.spawn(move || run(replied));
+        }
     });
-    let waits = Waits::default();
-    let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
-    let expected = (End::Interrupted, "stopped after the deadline");
-    assert_eq!(ended(&trial), expected);
-    assert_eq!(outcomes(&trial), [Uncertain]);
-    assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
-    check_grade(runner, &fake, &plan, "uncertain");
 }
 
 /// The time of the worker is over, so nobody took anything from it.
@@ -374,6 +403,8 @@ fn ctrl_c_and_a_withdrawal_end_an_attempt_only_before_its_answer() {
                 end();
                 drop(go.take());
                 until_stopped(&fake);
+                // The answer is there as well now, and it does not count.
+                sleep(Duration::from_millis(300));
             } else {
                 drop(go.take());
                 until_told(call, &waits);
@@ -391,6 +422,8 @@ fn ctrl_c_and_a_withdrawal_end_an_attempt_only_before_its_answer() {
             (false, true) => End::Interrupted,
         };
         assert_eq!(ended(&trial).0, end, "{name}");
+        // Nobody says that this work counts if it does not.
+        assert_eq!(waits.borrow().is_empty(), before, "{name}");
         // Only the user can skip the bill.
         assert_eq!(left.unwrap().is_none(), cancels, "{name}");
         assert_eq!(outcomes(&trial), [Uncertain], "{name}");
@@ -406,7 +439,7 @@ fn ctrl_c_and_a_withdrawal_end_an_attempt_only_before_its_answer() {
 #[test]
 fn an_answer_ends_every_wait_before_another_request() {
     type Said = fn() -> Outcome;
-    let cases: [(&str, CallOutcome, Said); 4] = [
+    let cases: [(&str, CallOutcome, Said); 5] = [
         ("rate", Refused, || {
             Outcome::Refused(Declined::Rate {
                 retry_at_boot_ms: Some(boot_ms() + 50_000),
@@ -417,6 +450,7 @@ fn an_answer_ends_every_wait_before_another_request() {
             broke(Some(boot_ms() + 50_000))
         }),
         ("offline", Unsent, || Outcome::Unsent),
+        ("offline for a minute", Unsent, || Outcome::Unsent),
     ];
     let run = |(name, outcome, said): &(&str, CallOutcome, Said), shuts: bool| {
         let plan = plan(120, 3);
@@ -436,6 +470,9 @@ fn an_answer_ends_every_wait_before_another_request() {
         let (mut runner, _dir, broker, _) = start(&fake, &plan);
         if shuts {
             *fake.0.exit.lock().unwrap() = (Some(3), Some(0));
+        }
+        if *name == "offline for a minute" {
+            OFFLINE.set(Some(boot_ms() - 59_500));
         }
         let mut provider = Counting(vec![], |_: &Call<'_>| {
             said_it.send(()).unwrap();
@@ -472,4 +509,37 @@ fn an_answer_ends_every_wait_before_another_request() {
             }
         }
     });
+}
+
+/// The next request has not been sent yet, because the account has to wait.
+#[test]
+fn an_answer_ends_a_pause_that_another_plan_has_caused() {
+    let plan = plan(120, 3);
+    let edit = solution(&plan);
+    let fake = Fake::new(move |worker, _| {
+        fs::write(worker.project.join(RATES), &edit).unwrap();
+        assert!(worker.ask(1).is_some());
+        worker.send("infer", &json!({"id":2,"input":"question"}));
+        sleep(Duration::from_millis(500));
+        worker.answer();
+        assert_eq!(worker.line(), None);
+    });
+    let (mut runner, _dir, broker, terms) = start(&fake, &plan);
+    let broker = Arc::new(broker);
+    let peer = broker.clone();
+    broker::tests::concurrent::before_reply(&broker, move || {
+        let until = boot_ms() + 50_000;
+        let limit = pause_of_another_plan(&peer, terms, until);
+        assert_eq!(limit, Limit::Throttled(until));
+    });
+    let mut provider = Counting(vec![], |_: &Call<'_>| reply(1));
+    let waits = Waits::default();
+    let began = Instant::now();
+    let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+    assert!(began.elapsed() < Duration::from_secs(40));
+    assert_eq!(ended(&trial).0, End::Collected);
+    assert_eq!(outcomes(&trial), [Accepted]);
+    assert!(matches!(waits.borrow()[..], [Wait::Pause(_)]));
+    assert_eq!(trial.provider().unwrap().provider_limit, None);
+    check_grade(runner, &fake, &plan, "verified");
 }

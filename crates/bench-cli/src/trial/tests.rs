@@ -1351,11 +1351,16 @@ fn cancellation_counts_until_the_worker_has_stopped() {
 }
 
 /// The record of an older plan has no place for the outcome of a single call, so
-/// an answer next to an open one cannot count there.
+/// an answer next to an open one cannot count there. What a settled reply says
+/// does not matter, because the worker never got it.
 #[test]
 fn an_older_plan_counts_an_early_answer_only_if_its_call_is_settled() {
     let plan = locked();
-    for settled in [true, false] {
+    for (settled, text) in [
+        (true, "text".into()),
+        (true, subscriptions::canary()),
+        (false, "text".into()),
+    ] {
         let fake = Fake::new(|inside, _| {
             inside.send("infer", &json!({"id":1,"input":"question"}));
             inside.answer();
@@ -1374,8 +1379,8 @@ fn an_older_plan_counts_an_early_answer_only_if_its_call_is_settled() {
         });
         let turn = runner.turn().unwrap().unwrap();
         let mut script = |_: &str| match settled {
-            true => (demand(), "text".to_owned()),
-            false => (Simulated::Lost { units: 1 }, "text".to_owned()),
+            true => (demand(), text.clone()),
+            false => (Simulated::Lost { units: 1 }, text.clone()),
         };
         let inference = account.inference(&turn, &mut script).unwrap();
         let trial = runner.run(turn, Some(inference), &never()).unwrap();

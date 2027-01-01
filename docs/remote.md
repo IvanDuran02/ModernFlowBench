@@ -20,7 +20,7 @@ The [agent file](commands.md#the-agent-file-agent-preset-1) needs exactly this a
 1. The question before the first run also says that a key will be asked for, that the usage page is read, and that a call can cost extra if **Use balance** is on. Turn it off on the page of OpenCode Go before you start.
 2. After your yes the agent and its tools are checked, which can take a few seconds. Then you are asked for the key and type it. It is not shown. **Until that question comes, everything you type is visible.** The program says so at the start of each command and right after your yes.
 3. The usage page is read then and again before each agent starts. If a limit is used up, or the page can't be read within a minute, no agent starts.
-4. Agents run one after another. As soon as a reply says that its call was paid outside the subscription, nothing more is sent for this account, also not by `bench resume`. **A reply that breaks off before its bill cannot say who paid.** The run then goes on within the approved number of calls, so several calls can cost extra before it stops. Only turning **Use balance** off prevents that.
+4. Agents run one after another. As soon as a reply says that its call was paid outside the subscription, nothing more is sent for this account, also not by `bench resume`. **A reply that breaks off or comes too late cannot say who paid.** The run then goes on within the approved number of calls, so several calls can cost extra before it stops. Only turning **Use balance** off prevents that.
 
 **Allowances have no names**, so the [record of the calls](broker.md#declared-subscriptions) counts them. One ends when the provider refuses a call because it is used up. The next one begins once the time that the provider named has passed and the usage page shows that calls are possible.
 
@@ -35,7 +35,8 @@ The [agent file](commands.md#the-agent-file-agent-preset-1) needs exactly this a
 | --- | --- |
 | `Reply` | curl ended normally. The status can be an error. A reply that did not say its length can still be cut off, so whatever reads it has to look for a proper end. |
 | `Unsent` | Proof that no part of the request left. Either curl never got the address, or three signs agree: it ended with code 6, 7, 28, 35 or 60, the encrypted connection was never complete, and it sent 0 bytes. |
-| `Unknown` | Everything else. The provider may have worked on it, so this part never sends it again. The [coordinator](trials.md#a-reply-that-breaks-off) decides about that. This includes a reply that is too large, cut off, not complete in time or contains the key. What came of it is only used to find out who paid. |
+| `Unknown` | Everything else. The provider may have worked on it, so this part never sends it again. The [coordinator](trials.md#a-reply-that-breaks-off) decides about that. This includes a reply that is too large, cut off or contains the key. What came of it is only used to find out who paid and whether it contains the key. |
+| `Late` | The same, because the reply was not complete when nobody waited any more. It also says [when each part came](#when-the-time-runs-out). |
 
 The number of bytes alone proves nothing. curl 8.24.0 also reported 0 when a complete connection was reset during the first write.
 
@@ -43,7 +44,7 @@ Errors have our own names. The provider's text and curl's messages are never sho
 
 ## When the time runs out
 
-curl stops connecting 20 ms before the deadline, so no request leaves after it. A reply to a request that has left can still come until nobody waits any more. Then the result is `Unknown`, because nothing shows whether the model was slow or the connection dead. [#200](https://github.com/IvanDuran02/ModernFlowBench/issues/200) will tell the two apart.
+curl stops connecting 20 ms before the deadline, so no request leaves after it. A reply to a request that has left can still come until nobody waits any more. Then the result is `Late`, with the time at which each part of the reply came. That time also goes on while the computer sleeps. The [meaning](#what-an-answer-means) decides whether the model was [provably still writing](trials.md#a-reply-that-comes-too-late).
 
 While nothing else happens, the kernel asks the other side every 3 seconds whether it is still there. If the provider vanishes after it has received the whole request, curl ends with an error after about 30 seconds.
 
@@ -61,6 +62,7 @@ The first row that fits counts:
 | --- | --- | --- |
 | Any status and any end, also a broken one, if the `usage` of a reply names another `billing_source` or a `cost` above 0 | `Billed` | **stops** |
 | The run would go on after it, but what came contains a `billing_source` or `cost` that can't be read, for example because the connection broke in the middle | `Uncertain` | **stops** |
+| The run would go on after it, but what came contains the key | `Uncertain` | **stops** |
 | 200, complete, `billing_source` is `go` or `go-plus` and `cost` is 0 | `Accepted`, with `allowance` in millionths of a dollar | goes on |
 | 200, but it is no stream, or it is complete and does not say who paid, has an unknown form or contains the key | `Uncertain` | **stops** |
 | 200 without its end, or with an error in the middle | `Broken` | goes on |
@@ -68,6 +70,7 @@ The first row that fits counts:
 | Any other 429, any 5xx | `Broken`, with the time from `Retry-After` | goes on |
 | 400, 401, 402, 403, 404, 410, 413, 422, a redirect or anything unknown | `Uncertain` | **stops** |
 | Connection closed or reset after sending, or dead for about 30 seconds | `Broken` | goes on |
+| No complete reply in time, but the model was [still writing](trials.md#a-reply-that-comes-too-late) | `Late` | goes on, the attempt is a loss |
 | No complete reply in time | `Uncertain` | goes on with `bench resume` |
 | curl failed, the reply is too large | `Uncertain` | **stops** |
 | `Unsent` | `Unsent` | goes on, unless a program has changed or the request does not fit |

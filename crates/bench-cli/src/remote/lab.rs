@@ -1,7 +1,7 @@
 //! The real curl and a fake provider in a sandbox without a way out. The name
 //! of the real provider leads to the fake one there, and the certificates that
 //! the system trusts are replaced by one made for this test.
-use super::{tests::planted, *};
+use super::{reply::still_writing, tests::planted, *};
 use crate::broker::{Id, Left, tests::Scratch};
 use rustix::{
     fs::OFlags,
@@ -373,16 +373,23 @@ impl<'a> Lab<'a> {
         }
     }
 
-    /// Replies in pieces. Nobody waits after eight seconds, but one of them
-    /// waits until the kernel has noticed that the provider is gone.
+    /// Replies in pieces. The deadline comes after four seconds, and nobody
+    /// waits after eight. But one of them waits until the kernel has noticed
+    /// that the provider is gone.
     fn pieces(&self) {
         let _server = self.serve("stream");
-        let stopped = |sent: &Sent| why(sent) == Some(Reason::Stopped);
+        // Three of them say something until the end, but only one is a model.
+        let writing =
+            |sent: &Sent| matches!(sent, Sent::Late { body, came } if still_writing(body, came));
+        let silent =
+            |sent: &Sent| matches!(sent, Sent::Late { body, came } if !still_writing(body, came));
         // What came before it broke can say who paid.
         let broken = |sent: &Sent| matches!(sent, Sent::Unknown(Reason::Curl(Some(18 | 56)), body) if *body == b"data: {}\n\n".repeat(3));
-        let cases: [(&str, u64, Check); 6] = [
-            ("endless", 8, stopped),
-            ("silent", 8, stopped),
+        let cases: [(&str, u64, Check); 8] = [
+            ("writing", 8, writing),
+            ("alive", 8, silent),
+            ("endless", 8, silent),
+            ("silent", 8, silent),
             ("gone", 45, broken),
             ("cut", 8, broken),
             ("no end", 8, broken),
@@ -399,10 +406,8 @@ impl<'a> Lab<'a> {
                     let began = Instant::now();
                     let sent = sender().send(&chat(&body), &mut || {
                         let left = Duration::from_secs(end).checked_sub(began.elapsed());
-                        left.map(|reply| Left {
-                            reply,
-                            ..seconds(9, 9)
-                        })
+                        let send = Duration::from_secs(4).saturating_sub(began.elapsed());
+                        left.map(|reply| Left { send, reply })
                     });
                     assert!(expected(&sent), "{what}: {sent:?}");
                 });

@@ -377,9 +377,8 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
         name: &'static str,
         /// The provider returns only after the deadline.
         after: bool,
-        /// It says that the model was still busy, and whether a part of the
-        /// reply had come.
-        proof: Option<bool>,
+        /// It says that the model was still busy.
+        proof: bool,
         cancelled: bool,
         waited: bool,
         killed: bool,
@@ -390,7 +389,7 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
     let usual = |name| Case {
         name,
         after: true,
-        proof: Some(true),
+        proof: true,
         cancelled: false,
         waited: false,
         killed: false,
@@ -406,13 +405,6 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
             ..usual("a busy model")
         },
         Case {
-            proof: Some(false),
-            end: End::Timeout,
-            detail: "At the deadline no part of the reply had come.",
-            reason: "task_timeout",
-            ..usual("a model that has not begun to answer")
-        },
-        Case {
             waited: true,
             end: End::Timeout,
             detail: "At the deadline the model was still answering.",
@@ -420,7 +412,7 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
             ..usual("a busy model after a pause of the provider")
         },
         Case {
-            proof: None,
+            proof: false,
             ..usual("a broken connection, or no proof")
         },
         Case {
@@ -434,7 +426,7 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
             ..usual("a busy model and a cancellation")
         },
         Case {
-            proof: None,
+            proof: false,
             after: false,
             cancelled: true,
             end: End::Cancelled,
@@ -469,8 +461,10 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
                 sending_ends(call);
             }
             cancel.store(case.cancelled, Ordering::Relaxed);
-            case.proof
-                .map_or_else(unclear, |answering| Outcome::Late { answering })
+            match case.proof {
+                true => Outcome::Late,
+                false => unclear(),
+            }
         });
         let turn = runner.turn().unwrap().unwrap();
         let trial = runner
@@ -498,6 +492,75 @@ fn only_a_model_that_was_provably_busy_makes_an_open_call_a_loss() {
     });
 }
 
+/// The proof says nothing about this computer or about the approval.
+#[test]
+fn a_model_that_was_too_slow_loses_only_if_nothing_else_happened() {
+    let program = Scratch::new();
+    let program = program.0.join("program");
+    tests::installed::executable(&program, b"program");
+    let plan = pinned_for(&program, 2);
+    let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+    *fake.0.exit.lock().unwrap() = (None, Some(0));
+    let agent = Installed::labelled(&program, plan.expected(), None).unwrap();
+    let runner = start_installed(&fake, &plan, agent, quota(&plan));
+    let (mut runner, _dir, broker, _) = signed_in(runner);
+    let slow = |call: &Call<'_>| {
+        sending_ends(call);
+        Outcome::Late
+    };
+    let copy = PathBuf::from(&runner.extra.arguments()[1][1]);
+    let change = move || tests::prepared::rewrite(&copy, b"another");
+    *fake.0.stopping.lock().unwrap() = Some(Box::new(change));
+    let trial = try_next(&mut runner, &broker, &mut Counting(vec![], slow), &never());
+    let ended = |trial: &Trial| (trial.report().end, trial.report().detail.clone());
+    assert_eq!(
+        ended(&trial),
+        (End::Interrupted, Some(harness::CHANGED.into()))
+    );
+
+    let plan = self::plan(2, 1);
+    let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+    let (mut runner, _dir, broker, terms) = start(&fake, &plan);
+    let mut provider = Counting(vec![], |call: &Call<'_>| {
+        let outcome = slow(call);
+        broker.withdraw_subscription(terms.plan).unwrap();
+        outcome
+    });
+    let trial = try_next(&mut runner, &broker, &mut provider, &never());
+    assert_eq!(trial.report().end, End::Interrupted, "{:?}", ended(&trial));
+    check_grade(runner, &fake, &plan, "uncertain");
+}
+
+/// Then the pieces from before the sleep come long after the deadline.
+#[test]
+fn a_sleep_during_a_call_never_makes_the_model_too_slow() {
+    const CHILD: &str = "MFB_TEST_SLOW_MODEL";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let name = "trial::tests::subscriptions::sending::a_sleep_during_a_call_never_makes_the_model_too_slow";
+        crate::suite::tests::ran_one_test(child.args(["--exact", name]).env(CHILD, "1"));
+        return;
+    }
+    let plan = plan(3, 1);
+    let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));
+    let (mut runner, _dir, broker, _) = start(&fake, &plan);
+    let mut provider = Counting(vec![], |call: &Call<'_>| {
+        tests::stand_still();
+        sending_ends(call);
+        Outcome::Late
+    });
+    let trial = try_next(&mut runner, &broker, &mut provider, &never());
+    let report = trial.report();
+    assert_eq!(report.end, End::Interrupted);
+    assert_eq!(
+        report.detail.as_deref(),
+        Some("nobody listened for a while")
+    );
+    assert!(report.paused_ms >= Some(1_000));
+    assert_eq!(outcomes(&trial), [CallOutcome::Uncertain]);
+    check_grade(runner, &fake, &plan, "uncertain");
+}
+
 /// Nobody can look up a single call at some providers, so it stays open.
 #[test]
 fn a_run_goes_on_after_a_call_that_stays_open() {
@@ -518,7 +581,7 @@ fn a_run_goes_on_after_a_call_that_stays_open() {
             match (calls, end) {
                 (1, End::Timeout) => {
                     sending_ends(call);
-                    Outcome::Late { answering: false }
+                    Outcome::Late
                 }
                 (1, _) => unclear(),
                 _ => reply(calls),
@@ -668,11 +731,7 @@ fn an_older_plan_takes_no_missing_connection_for_a_loss() {
     for (outcome, end, detail) in [
         (Outcome::Unsent, End::Interrupted, "No connection"),
         (unclear(), End::Unsettled, "Uncertain"),
-        (
-            Outcome::Late { answering: true },
-            End::Unsettled,
-            "Uncertain",
-        ),
+        (Outcome::Late, End::Unsettled, "Uncertain"),
         (reply(1), End::Unsettled, "Uncertain"),
     ] {
         let fake = Fake::new(|worker, _| assert_eq!(worker.ask(1), None));

@@ -361,20 +361,13 @@ impl Talk<'_> {
             if outcome == CallOutcome::Uncertain {
                 // What the call has used stays open in each case. Only a proof
                 // that the model was too slow can count against this attempt.
-                self.timing.late = late.is_some();
+                self.timing.late = late;
                 return Err(match (self.valid(), late) {
                     (Err(end @ (End::Cancelled, _)), _) => end,
-                    (_, Some(answering)) => {
-                        let state = if answering {
-                            "the model was still answering"
-                        } else {
-                            "no part of the reply had come"
-                        };
-                        let detail = format!(
-                            "At the deadline {state}. Nobody knows what the last request has used."
-                        );
-                        (End::Timeout, detail)
-                    }
+                    (_, true) => (
+                        End::Timeout,
+                        "At the deadline the model was still answering. Nobody knows what the last request has used.".into(),
+                    ),
                     _ => (
                         End::Unsettled,
                         "Provider outcome unknown. Reconcile this call before continuing.".into(),

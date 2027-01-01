@@ -552,9 +552,10 @@ minute without a connection, and every end with a connection that is still
 missing when the time runs out. Otherwise a bad connection would use up one
 place after the other. This place counts as used and gets no verdict. `resume`
 goes on with the next one. If that stops right away as well, try again later.
-Before [#200](https://github.com/IvanDuran02/ModernFlowBench/issues/200) this
-also happens if the time runs out during a call, because nobody can tell a slow
-model from a dead connection. A limit of the provider is no such end, and
+If the time runs out during a call, the command goes on only if the complete
+reply still comes in the next 20 seconds at most, or if the model was
+[provably still writing](trials.md#a-reply-that-comes-too-late). Then it was too
+slow, and the place counts as lost. A limit of the provider is no such end, and
 neither is Ctrl+C.
 
 Some answers mean that the next call would most likely end in the same way, for

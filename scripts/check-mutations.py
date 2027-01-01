@@ -2410,7 +2410,7 @@ CASES = [
     ("cli", "trial/mod.rs", "stopped.oom_kills != Some(0)", "false",
      "the_final_stop_can_reveal_an_exit_or_memory_kill_after_a_refusal"),
     ("cli", "trial/mod.rs", "timing.limit = None;\n            ended = Err((End::Exited", "ended = Err((End::Exited",
-     "a_worker_exit_during_a_wait_precedes_the_window_stop"),
+     "a_new_limit_after_a_long_absence_does_not_earn_a_repeat"),
     ("cli", "trial/mod.rs", "if timing.limit.is_some()\n            || matches!", "if false\n            || matches!",
      "a_marker_queued_during_a_refused_call_prevents_a_repeat"),
     ("cli", "trial/mod.rs", "if limit.is_some()\n            || matches!", "if false\n            || matches!",
@@ -8022,6 +8022,9 @@ CASES += [
      'an_answer_in_time_is_graded_however_long_the_call_takes'),
     ('cli', 'trial/subscription.rs', 'self.timing.lost = !late;', '',
      'what_a_reply_says_after_the_answer_never_changes_the_verdict'),
+    ('cli', 'trial/mod.rs', 'ended = Err((End::Interrupted, extra::changed(&error)));',
+     'self.lost.set(false);\n                ended = Err((End::Interrupted, extra::changed(&error)));',
+     'a_changed_tool_does_not_hide_that_a_reply_was_lost'),
     ('cli', 'workflow/run.rs', 'self.lost = trial.cut_off() || runner.lost_a_reply();', 'self.lost = trial.cut_off();',
      'an_agent_that_was_done_before_a_lost_reply_keeps_its_work'),
     # Nobody waits for the provider after the worker has finished.

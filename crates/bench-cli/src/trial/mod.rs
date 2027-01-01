@@ -853,6 +853,8 @@ impl<'p> Runner<'p> {
         let approval = inference.as_deref().map(Inference::approval);
         let left_early = closed && talk.goes_on(approval, |watch| room.ended(watch));
         let mut timing = talk.timing;
+        // Something can still spoil this answer, but the call stays open.
+        self.lost.set(timing.lost && ended.is_ok());
         let recorder = talk.recorder;
         let watch = talk.watch;
         let absent = watch.absent();
@@ -951,7 +953,6 @@ impl<'p> Runner<'p> {
             Ok(answer) => {
                 report.answer = Some(answer);
                 // The worker may have used the time for more changes.
-                self.lost.set(timing.lost);
                 let files = if stopped.at < deadline {
                     let edited = edited.into_inner().unwrap();
                     edited.unwrap_or_else(|| edit(&project))

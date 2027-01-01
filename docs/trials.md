@@ -176,7 +176,7 @@ For example, a plan allows ten minutes. An agent answers after three, but a call
 
 **Other messages during a model call.** The coordinator looks at the lines in their order, also at those that it finds only after the stop. It checks each request number and the call cap and sends none of these requests. A malformed or overlong line or a wrong request number gives `protocol`, and a request beyond the cap gives `refused`. For an [installed program](#private-executable-protocol-v3), a request that is unapproved or over 8 MiB and `request_too_large` give `refused` as well, and `broken_exchange` gives `interrupted`. None of this permits a repeat. Such a line does not stop the sandbox early. It is judged when the call has ended, as if it had come after the reply, so a call that stays open still gives `unsettled`, or `timeout` with [proof](#a-reply-that-comes-too-late). If more bytes were waiting than can be checked, an answer could be among them. That gives `interrupted`, with neither a loss nor a repeat.
 
-**Too many units.** A plan of version 1 or 2 can also approve a number of units. The request that exceeds them gives `refused`, even if an answer is right behind it. Requests that were never sent because the answer came first are not checked for that, because nobody knows what they would have used.
+**Too many units.** A plan of version 1 or 2 can also approve a number of units. The request that exceeds them gives `refused`, even if an answer is right behind it. Requests that were never sent because the answer came first are not checked for that, because they have used nothing.
 
 **Unfinished lines.** A line counts only once all of it is here. An answer can be larger than the buffer of the socket, because the coordinator reads it during the call. If a provider limit comes in the middle of a line, the coordinator waits up to 1.5 seconds for the rest, but never beyond the deadline. Without the end, the beginning is neither an answer nor a mistake. Only a complete grader marker in its bytes counts.
 
@@ -187,7 +187,7 @@ For example, a plan allows ten minutes. An agent answers after three, but a call
 | It goes on | `protocol` | `interrupted`, like `broken_exchange`, because the relay and not the program closes this connection |
 | It ends with a status of its own | `exited` | `exited` |
 | It ends by a signal, or with 126 or 127 | `interrupted` | `interrupted` |
-| Its call stays open | `unsettled`, or `timeout` with [proof](#a-reply-that-comes-too-late) | The same |
+| Its call stays open | `unsettled`, or `timeout` with [proof](#a-reply-that-comes-too-late). With proof and an end by a signal, `interrupted` | The same |
 
 A worker that only closes its handles looks the same as one that waits for the provider. So does an installed program that closes its connection to the relay, which today [still gets the repeat](https://github.com/IvanDuran02/ModernFlowBench/issues/128).
 

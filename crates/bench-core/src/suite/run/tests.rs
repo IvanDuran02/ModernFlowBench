@@ -23,6 +23,7 @@ fn report(cell: usize) -> Report {
         answer: Some("done".into()),
         exit_code: None,
         oom_kills: Some(0),
+        refused_processes: None,
         proof: Proof::Emptied,
     }
 }
@@ -695,6 +696,14 @@ fn a_report_has_to_be_consistent() {
         ..report(0)
     };
     assert_eq!(refused(silent, Some(&left)), wrong);
+    // JSON readers keep whole numbers up to here.
+    for (kills, expected) in [((1 << 53) - 1, None), (1 << 53, wrong.clone())] {
+        let many = Report {
+            oom_kills: Some(kills),
+            ..report(0)
+        };
+        assert_eq!(refused(many, Some(&left)), expected);
+    }
     for wrong in [0, 1 << 53] {
         let mut setup = setup();
         setup.limits.tasks = wrong;
@@ -734,6 +743,7 @@ fn an_end_has_to_fit_what_was_seen() {
         duration_ms: None,
         paused_ms: None,
         oom_kills: None,
+        refused_processes: None,
         proof: Proof::Absent,
         ..silent.clone()
     };
@@ -903,6 +913,7 @@ fn pauses_are_part_of_the_measured_duration() {
         duration_ms: None,
         paused_ms: None,
         oom_kills: None,
+        refused_processes: None,
         ..report(0)
     };
     let trial = run.record(&plan, lost.clone(), None).unwrap();
@@ -1449,6 +1460,7 @@ mod subscriptions {
         r.end = End::Interrupted;
         r.answer = None;
         r.omitted = None;
+        r.refused_processes = Some(0);
         let id = r.operations[0].clone();
         let provider = ProviderReport {
             window_digest: "d".repeat(64).try_into().unwrap(),
@@ -1764,7 +1776,8 @@ mod subscriptions {
     }
 
     /// These digests are from before a plan had the exact name of its model,
-    /// before the second activity rules, and before a wait moved a deadline.
+    /// before the second activity rules, and before a wait moved a deadline. Only
+    /// the number of refused processes is new in the records.
     #[test]
     fn old_plans_and_grades_keep_their_bytes() {
         let plan = crate::suite::plan::first_subscription();
@@ -1783,8 +1796,8 @@ mod subscriptions {
             [plan.draft().digest(), trial.attempt(), grade.digest()],
             [
                 "d10c31bb57c17f8173786e388f935ec4f3e707e524baacea191cb261c0014a2a",
-                "8fff4cf0dd0099c542d9a998ca2435e7942c2065fe570b894769323fb0331c15",
-                "26e0880bf785be39c0cf7a8e766b4a0266ecde694c33e2c3f86cb3dd3a59f0aa",
+                "39d95e821da812bbba977db3b68489d4ffac53d063d6a74e213d721ba091906f",
+                "e0d2dedb8397a92010e3697366570c70a30ee1634c01fd325f2d4349b3bcb1ab",
             ]
         );
         // Any wait excuses a timeout there, and the deadline stays where it was.
@@ -1793,24 +1806,24 @@ mod subscriptions {
                 0,
                 "task_timeout",
                 [
-                    "522733179b0aa4e61cd949204a12cd575d2dd284459a2ddfd9d75af8c9b7cf4e",
-                    "a9891ca533db3da049c5057701856ac119bce1010e6eab78b3c0ad2ecf044da8",
+                    "960bc7add2d5bf3e824635122077f2298af3f098fa26779c8df95f6c1568234a",
+                    "d6058073c21cb6613d2cf733fcfc955eed24b914b986ae95aa836eab7f1e672e",
                 ],
             ),
             (
                 1,
                 "infra",
                 [
-                    "ddbc6e6ffaa1e401556fbe5e7d208c9c1570ab63291305efa8d62978b77b1085",
-                    "914e6df28d15aabfb5a709edda6d99e7e91bb414efe461e075e87479f9ea6e86",
+                    "2c8b2a3cfaaab781c38283da33d5ca0d9326513a0609b2341fc3f57470d52109",
+                    "a6d610c06a2ac91f910a07457fc153575d474e87279cd635471a970e93c9a750",
                 ],
             ),
             (
                 600_001,
                 "infra",
                 [
-                    "1722bc1a6e7f7da07f676e129c3af62a42f52bd96abad9796bdd0f467cd600a1",
-                    "a12a5655cf76b82d6d561c8af931d190ed3a3136dac0b89a18852c4890f6ac3d",
+                    "15a00d70a1cdbb94f18344b7c1dfdcda4f4cc37586dea4fe7e23ee7a056d14dd",
+                    "37ddb1939db82d1be0e4371770a91f3bb293d460e0a37165e135b1c210f7c711",
                 ],
             ),
         ] {
@@ -1853,6 +1866,7 @@ mod subscriptions {
             r.duration_ms = None;
             r.paused_ms = None;
             r.oom_kills = None;
+            r.refused_processes = None;
             p.allowance_wait_ms = Measure::unknown(Missing::Missing);
         });
         reject(|r, _| r.answer = Some("answer".into()));
@@ -2059,7 +2073,8 @@ mod subscriptions {
             (&[], End::NotStarted),
         ] {
             let (mut r, mut p) = calls_of(&plan, outcomes, end, None, 0);
-            (r.duration_ms, r.paused_ms, r.oom_kills) = (None, None, None);
+            (r.duration_ms, r.paused_ms) = (None, None);
+            (r.oom_kills, r.refused_processes) = (None, None);
             p.allowance_wait_ms = Measure::unknown(match end {
                 End::NotStarted => Missing::NotApplicable,
                 _ => Missing::Missing,
@@ -2204,6 +2219,55 @@ mod subscriptions {
     }
 
     #[test]
+    fn a_record_counts_refused_processes_or_says_that_nobody_did() {
+        let plan = subscription_plan();
+        let run = Run::new(&plan, setup_for_plan()).unwrap();
+        let record = |refused| {
+            let (mut r, p) = attempted();
+            r.refused_processes = refused;
+            run.record_subscription(&plan, r, None, p)
+        };
+        for refused in [None, Some(0), Some(3), Some(strict::SAFE)] {
+            let trial = record(refused).unwrap();
+            let evidence = document(trial.objects(), trial.attempt())["evidence_digest"].clone();
+            let evidence = document(trial.objects(), evidence.as_str().unwrap());
+            assert_eq!(evidence["refused_processes"], json!(refused));
+            let read = |key: &str| Some(trial.objects().get(key)?.to_vec());
+            let again = run.trial(&plan, trial.attempt(), None, read).unwrap();
+            assert_eq!(again.report(), trial.report());
+            assert_eq!(again.report().refused_processes, refused);
+        }
+        assert!(record(Some(strict::SAFE + 1)).is_err());
+        // Whoever lost the worker has not counted anything.
+        let (mut r, mut p) = attempted();
+        (r.duration_ms, r.paused_ms, r.oom_kills) = (None, None, None);
+        p.allowance_wait_ms = Measure::unknown(Missing::Missing);
+        p.provider_limit = None;
+        for (refused, allowed) in [(Some(0), false), (None, true)] {
+            r.refused_processes = refused;
+            let trial = run.record_subscription(&plan, r.clone(), None, p.clone());
+            assert_eq!(trial.is_ok(), allowed, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_without_a_subscription_has_no_place_for_refused_processes() {
+        let plan = locked();
+        let run = Run::new(&plan, setup()).unwrap();
+        let left = after(&plan, 0, &[]);
+        let record = |refused_processes| {
+            let row = Report {
+                refused_processes,
+                ..report(0)
+            };
+            run.record(&plan, row, Some(&left)).unwrap()
+        };
+        let (none, some) = (record(None), record(Some(3)));
+        assert_eq!(none.attempt(), some.attempt());
+        assert_eq!(some.report().refused_processes, None);
+    }
+
+    #[test]
     fn subscription_timing_distinguishes_missing_and_inapplicable() {
         let plan = subscription_plan();
         let run = Run::new(&plan, setup_for_plan()).unwrap();
@@ -2214,6 +2278,7 @@ mod subscriptions {
         report.duration_ms = None;
         report.paused_ms = None;
         report.oom_kills = None;
+        report.refused_processes = None;
         let record = |r: &Report, p: &ProviderReport| {
             run.record_subscription(&plan, r.clone(), None, p.clone())
         };

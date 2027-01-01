@@ -25,9 +25,9 @@
         "home_mib": 64,
         "scratch_mib": 256,
         "cpu_percent": 200,
-        "processes": 128
+        "processes": 1024
       }
     }
   },
-  "digest": "a943277a7f9905ae38e1d7a2afbadf4d325c96578d5c16ab05e0f80723764509"
+  "digest": "86bfb4058f9f3f21be8e2eafd7fefc07406dac8cb806106b76d558e801a375f8"
 }

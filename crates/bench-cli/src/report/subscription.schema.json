@@ -40,7 +40,7 @@
     },
     "agent": {
       "type":"object","additionalProperties":false,
-      "required":["harness_id","harness_version","harness_version_source","model","effort","context_tokens","provider","account","quota_unit","provider_wait_seconds"],
+      "required":["harness_id","harness_version","harness_version_source","model","effort","context_tokens","provider","account","quota_unit","provider_wait_seconds","limits"],
       "properties":{
         "harness_id": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
         "harness_version": {"oneOf":[{"type":"null"},{"type":"string","minLength":1,"maxLength":128}]},
@@ -51,7 +51,15 @@
         "account": {"type":"string","minLength":1,"maxLength":64},
         "harness_version_source": {"enum":[null,"approved_build"]},
         "quota_unit": {"enum":[null,"usd_micros"]},
-        "provider_wait_seconds": {"enum":[null,600]}
+        "provider_wait_seconds": {"enum":[null,600]},
+        "limits": {
+          "type":"object","additionalProperties":false,
+          "required":["processes","memory_mib"],
+          "properties":{
+            "processes": {"type":"integer","minimum":1,"maximum":65536},
+            "memory_mib": {"type":"integer","minimum":1,"maximum":65536}
+          }
+        }
       },
       "oneOf":[
         {"properties":{"harness_version":{"type":"null"},"harness_version_source":{"type":"null"}}},
@@ -60,7 +68,7 @@
     },
     "arm": {
       "type":"object","additionalProperties":false,
-      "required":["name","scheduled","passed","failed","invalid","unrun","not_run_yet","valid_rate_ppm","scheduled_rate_ppm","weighted_rate_ppm","total_usd_micros","observed_per_delivery_usd_micros","weighted_per_delivery_usd_micros","p50","p95","paired","final_checks","provider"],
+      "required":["name","scheduled","passed","failed","invalid","unrun","not_run_yet","valid_rate_ppm","scheduled_rate_ppm","weighted_rate_ppm","total_usd_micros","observed_per_delivery_usd_micros","weighted_per_delivery_usd_micros","p50","p95","paired","final_checks","provider","limits"],
       "properties":{
         "name": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/name"},
         "scheduled": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/scheduled"},
@@ -80,6 +88,17 @@
         "paired": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/paired"},
         "final_checks": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/final_checks"},
         "provider": {"$ref":"#/$defs/usage"},
+        "limits": {
+          "description":"Places with at least one such attempt.",
+          "type":"object","additionalProperties":false,
+          "required":["processes","memory","verifier_processes","unknown"],
+          "properties":{
+            "processes": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
+            "memory": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
+            "verifier_processes": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
+            "unknown": {"$ref":"urn:mfb:private-report:1#/$defs/uint"}
+          }
+        },
         "grading": {
           "type":"object","additionalProperties":false,
           "required":["graded_again","without_verdict"],
@@ -113,7 +132,7 @@
     },
     "attempt": {
       "type":"object","additionalProperties":false,
-      "required":["end","operations","build","completion_ppm","checks","cargo_manifests","cargo_manifests_reason","activity","activity_reason","provider"],
+      "required":["end","operations","build","completion_ppm","checks","cargo_manifests","cargo_manifests_reason","activity","activity_reason","provider","limits"],
       "properties":{
         "end": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/end"},
         "operations": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/operations"},
@@ -125,6 +144,15 @@
         "activity": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/activity"},
         "activity_reason": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/activity_reason"},
         "provider": {"$ref":"#/$defs/provider"},
+        "limits": {
+          "type":"object","additionalProperties":false,
+          "required":["refused_processes","oom_kills","verifier_processes"],
+          "properties":{
+            "refused_processes": {"oneOf":[{"type":"null"},{"$ref":"urn:mfb:private-report:1#/$defs/uint"}]},
+            "oom_kills": {"oneOf":[{"type":"null"},{"$ref":"urn:mfb:private-report:1#/$defs/uint"}]},
+            "verifier_processes": {"type":["integer","null"],"minimum":1,"maximum":1024}
+          }
+        },
         "grading": {
           "type":"object","additionalProperties":false,
           "required":["grades","disturbed_by"],

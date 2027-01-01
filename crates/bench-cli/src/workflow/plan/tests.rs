@@ -164,7 +164,7 @@ Provider   \"Example Provider\", account personal
            when the included usage is used up.
 Runs       6, which is 2 tasks in 3 arms, once each
            and up to 6 more if a limit of the provider ends one
-Each run   15 min, 40 calls, 2048 MiB memory, 128 processes, 200% of a core
+Each run   15 min, 40 calls, 2048 MiB memory, 1024 processes, 200% of a core
            plus up to 10 min if it waits for the provider, so 25 min at most
            512 MiB new files in the project, 64 at home, 256 in each temporary folder
 At most    480 calls to the model in 5 h, plus the checks of each result

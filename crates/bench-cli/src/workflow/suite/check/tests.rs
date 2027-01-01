@@ -162,6 +162,8 @@ pub(in crate::workflow) struct Fake {
     pub stricts: Vec<bool>,
     /// What other programs do during the next grades.
     pub outside: Vec<Option<Outside>>,
+    /// An edit with this text needs more processes than the verifier allows.
+    pub greedy: Option<&'static str>,
     /// Happens during the next grade.
     pub during: Option<Box<dyn FnOnce()>>,
     /// How long the next observations of these bodies take.
@@ -257,7 +259,12 @@ impl Driver for Fake {
             }
             (query.check_id.to_owned(), answer)
         };
-        Observation::Answers(queries.iter().map(row).collect())
+        let mut rows: Vec<_> = queries.iter().map(row).collect();
+        if self.greedy.is_some_and(|text| source.contains(text)) {
+            rows[0].1 = None;
+            return Observation::Answers(rows).refused(1000);
+        }
+        Observation::Answers(rows)
     }
 }
 

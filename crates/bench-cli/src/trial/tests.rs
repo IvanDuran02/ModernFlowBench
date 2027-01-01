@@ -166,6 +166,8 @@ struct Shared {
     missing: AtomicBool,
     /// Exit code of every worker, and how many the kernel has killed.
     exit: Mutex<(Option<u64>, Option<u64>)>,
+    /// What the kernel has counted in the next sandboxes, then as above.
+    counts: Mutex<std::collections::VecDeque<sandbox::Counts>>,
     /// Workers go on after the conversation.
     lasting: AtomicBool,
     /// What each worker got.
@@ -212,6 +214,7 @@ impl Fake {
             broken: AtomicBool::new(false),
             missing: AtomicBool::new(false),
             exit: Mutex::new((Some(0), Some(0))),
+            counts: Mutex::default(),
             lasting: AtomicBool::new(false),
             memory: Mutex::default(),
             seconds: AtomicU64::new(0),
@@ -377,12 +380,16 @@ impl Room for FakeRoom {
     fn stop(self: Box<Self>, watch: Option<&Watch>) -> Result<Stopped> {
         let at = self.end(watch);
         let (exit_code, oom_kills) = *self.fake.0.exit.lock().unwrap();
+        let next = self.fake.0.counts.lock().unwrap().pop_front();
         let (unread, more) = sandbox::unread(&self.stream);
         let mut stopped = Stopped {
             proof: Proof::Emptied,
             at,
             exit_code,
-            oom_kills,
+            counts: next.unwrap_or(sandbox::Counts {
+                oom_kills,
+                refused_processes: Some(0),
+            }),
             project: File::open(&self.project)?,
             scratch: File::open(self.project.with_file_name("tmp")).ok(),
             unread,

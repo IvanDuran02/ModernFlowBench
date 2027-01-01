@@ -225,7 +225,7 @@ fn a_plan_belongs_to_the_file_it_was_made_with() {
         home_bytes: 64 << 20,
         scratch_bytes: 256 << 20,
         cpu_percent: 200,
-        tasks: 128,
+        tasks: 1024,
         inference: Some(Quota::calls(40)),
     };
     assert_eq!(agent.limits(), limits);

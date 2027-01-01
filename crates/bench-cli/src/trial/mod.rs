@@ -672,6 +672,7 @@ impl<'p> Runner<'p> {
             answer: None,
             exit_code: None,
             oom_kills: None,
+            refused_processes: None,
             proof: Proof::Absent,
         };
 
@@ -778,7 +779,8 @@ impl<'p> Runner<'p> {
                     // The coordinator was present but the worker never started.
                     report.duration_ms = Some(0);
                     report.paused_ms = Some(0);
-                    (report.exit_code, report.oom_kills) = (stopped.exit_code, stopped.oom_kills);
+                    report.exit_code = stopped.exit_code;
+                    stopped.counts.note(&mut report);
                     let timing = journal::provider::Timing {
                         stopped_ms: Some(stopped.at),
                         ..Default::default()
@@ -880,7 +882,7 @@ impl<'p> Runner<'p> {
         }
         // Everything else can take time, so it has to wait.
         let stopped = room.stop(Some(&watch))?;
-        let unclear = stopped.oom_kills != Some(0) || absent;
+        let unclear = stopped.counts.oom_kills != Some(0) || absent;
         // A worker may have written while the provider was busy. Look for
         // markers across the boundary between the partial line and the socket.
         if timing.limit.is_some()
@@ -956,7 +958,8 @@ impl<'p> Runner<'p> {
         report.proof = stopped.proof;
         report.duration_ms = u64::try_from(stopped.at - began).ok();
         report.paused_ms = report.duration_ms.map(|ms| watch.paused_ms(ms));
-        (report.exit_code, report.oom_kills) = (stopped.exit_code, stopped.oom_kills);
+        report.exit_code = stopped.exit_code;
+        stopped.counts.note(&mut report);
         let project = stopped.project;
         self.point("stopped")?;
         let mut left = None;
@@ -1108,6 +1111,7 @@ impl<'p> Runner<'p> {
             answer: None,
             exit_code: None,
             oom_kills: None,
+            refused_processes: None,
             proof,
         };
         self.finish(report, None, None).map(drop)

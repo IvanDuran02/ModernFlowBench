@@ -545,11 +545,19 @@ This file has no place for a key and allows no request. This version supports
 | `max_retries` | 0, or 1 to repeat a run once after a limit of the provider ended it. |
 | `limits` | `memory_mib` for everything in one run, including files. `project_mib`, `home_mib` and `scratch_mib` for new files. Each 1 to 65,536. `cpu_percent`, where 100 is one core, and `processes`. |
 
-**With registry packages an agent needs much more space,** because it compiles
-them in its own folder. For a workspace with 58 packages, `project_mib` 4096,
-`memory_mib` 8192 and `processes` 512 were enough, see the
-[measurements](trials.md#registry-packages). `bench run` waits until that much
-memory is free.
+**How much an agent needs** depends mostly on registry packages, because it
+compiles them in its own folder:
+
+| Project | `project_mib` | `memory_mib` | `processes` |
+| --- | ---: | ---: | ---: |
+| Small, without packages, as in the example | 512 | 2048 | 1024 |
+| A workspace with 58 registry packages | 4096 | 8192 | 1024 |
+
+Several commands at once need more processes and threads than one, and every
+build starts one job for each processor. 1,024 is meant for up to 24 processors.
+With more, [calculate your own number](trials.md#processes-and-threads).
+`bench run` waits until this computer has all of this free. If a run reaches the
+limit on processes or memory, the [report](report.md#limits-of-a-run) says so.
 
 You declare that the account is a subscription. ModernFlowBench cannot check it.
 It can still cost extra, for example when the included usage is used up. See the

@@ -313,6 +313,7 @@ mod tests {
             proof: Proof::Emptied,
             exit_code: None,
             oom_kills: Some(0),
+            refused_processes: Some(0),
         }
     }
 
@@ -406,6 +407,7 @@ mod tests {
             detail: None,
             proof: Proof::Absent,
             oom_kills: None,
+            refused_processes: None,
             ..scripted_report()
         };
         for reason in [

@@ -376,6 +376,51 @@ fn a_rust_project_keeps_its_toolchain_and_shows_what_is_not_listed() {
     assert_eq!(saved.toolchain, Some(tools.clone()));
 }
 
+/// A crate is built in its own folder with a file that lies somewhere else.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_member_of_a_workspace_shows_which_lock_file_counts() {
+    if !Path::new("/usr/bin/gcc").exists() || !discovery::isolated(false) {
+        return;
+    }
+    let file = |text: &str| modernflowbench_core::suite::File::new(false, text.as_bytes());
+    let alone = project().files().clone();
+    let mut files: std::collections::BTreeMap<_, _> = alone
+        .iter()
+        .map(|(name, file)| (format!("crates/units/{name}"), file.clone()))
+        .collect();
+    files.insert(
+        "Cargo.toml".into(),
+        file("[workspace]\nmembers = ['crates/*']\n"),
+    );
+    files.insert("Cargo.lock".into(), alone["Cargo.lock"].clone());
+    let asked = |files: std::collections::BTreeMap<_, _>, entry: &str| {
+        let mut case = discovered(&Tree::new(files).unwrap());
+        let tools = case.root.with_file_name("rust");
+        discovery::toolchain(&tools);
+        case.selection.toolchain = Some(tools);
+        case.selection.entry = Some(entry.into());
+        let mut seen = String::new();
+        let mut yes = |screen: &str| {
+            seen = screen.to_owned();
+            true
+        };
+        case.review(&case.selection, Some(&mut yes)).unwrap();
+        seen
+    };
+    const PLACE: &str = "           in /work/crates/units, twice, for debug/libunits.rlib\n";
+    let counts = format!("{PLACE}           with /work/Cargo.lock\n");
+    let other = "           Cargo does not use /work/crates/units/Cargo.lock\n";
+    let entry = "crates/units/Cargo.toml";
+    let seen = asked(files.clone(), entry);
+    assert!(seen.contains(&format!("{counts}{other}Limits ")), "{seen}");
+    files.remove("crates/units/Cargo.lock");
+    let seen = asked(files, entry);
+    assert!(seen.contains(&format!("{counts}Limits ")), "{seen}");
+    let seen = asked(alone, "Cargo.toml");
+    assert!(!seen.contains("Cargo.lock"), "{seen}");
+}
+
 /// Such as Bubblewrap on a new computer. The person learns its name.
 #[test]
 fn a_missing_tool_is_named_before_any_question() {

@@ -21,7 +21,8 @@ if not __debug__:
 helpers = Path(__file__).resolve().parents[1] / "crates/bench-cli/src/verifier"
 etc = {f"/etc/{name}": name.encode() for name in ["hosts", "host.conf", "gai.conf"]}
 observer = runpy.run_path(str(helpers / "collect.py"),
-                          init_globals={"BUILD": "trusted helper", "MANIFEST": "manifest helper", "NAMES": etc})
+                          init_globals={"BUILD": "trusted helper", "MANIFEST": "manifest helper",
+                                        "LOCK": "lock helper", "NAMES": etc})
 collect = observer["collect"]
 check = observer["checked_tests"]
 tests = dict(target="rates", names=["small", "zero"])
@@ -210,36 +211,91 @@ assert collect(dict(hidden(), recipe=native), native_build) == "broken", "failed
 assert native_builds == [native], "no Cargo setting or question about packages"
 
 
-def failed_build(errors, bound=65536):
-    steps = [None, errors]
+def failed_build(found, request=hidden):
+    """What counts after a failed build and this answer about the lock file."""
+    steps = [None, found]
 
     def run(command, data, limit):
         if len(steps) == 1:
             split = metadata.index("/tools/bin/cargo")
-            cargo = metadata[split:-len(profile)] + ["--color", "never"]
-            shell = ["/usr/bin/sh", "-c", '"$@" 2>&1 >/dev/null || :', "sh"]
-            assert command == metadata[:split] + shell + cargo, "ask without the project's wrappers"
-            assert (data, limit) == (b"", bound), "bounded messages"
-        if steps[0] is RuntimeError:
-            raise steps.pop(0)
-        return steps.pop(0)
+            cargo = [arg.replace("--frozen", "--offline") for arg in metadata[split:-len(profile)]]
+            helper = ["/usr/bin/python3", "-I", "-S", "-c", "lock helper"]
+            assert command == metadata[:split] + helper + cargo + ["--color", "never"], "ask without the project's wrappers"
+            assert (data, limit) == (b"", 4 << 20), "bounded lock file"
+        step = steps.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step and json.dumps(step).encode()
 
     try:
-        result = collect(hidden(), run)
-    except RuntimeError as error:
-        raise AssertionError("a lost explanation never changes the result") from error
-    assert not steps, "ask once after a failed build"
-    return result
+        return collect(request(), run)
+    finally:
+        assert not steps, "ask once after a failed build"
 
 
-located = b"\nlocation searched: crates.io index\n"
-for message in [b"no matching package named `ghost-2_x` found", b'failed to select a version for the requirement `ghost-2_x = "^1.2"`',
-                b"failed to get `ghost-2_x` as a dependency of package `units v0.1.0 (/work)`",
-                b"failed to load source for dependency `ghost-2_x`"]:
-    assert failed_build(b"warning: unused key\nerror: " + message + located) == {"unresolved": "ghost-2_x"}, "Cargo names the package"
-for message in [None, RuntimeError, b"", b"error: could not compile `units`", b" error: no matching package named `ghost` found",
-                b"error: no matching package named `gh ost` found", b"error: no matching package named `" + b"g" * 65 + b"` found"]:
-    assert failed_build(message) == "broken", "any other failure is a broken build"
+located = "\nlocation searched: crates.io index\n"
+for message in ["no matching package named `ghost-2_x` found", 'failed to select a version for the requirement `ghost-2_x = "^1.2"`',
+                "failed to get `ghost-2_x` as a dependency of package `units v0.1.0 (/work)`",
+                "failed to load source for dependency `ghost-2_x`"]:
+    found = dict(errors="warning: unused key\nerror: " + message + located)
+    assert failed_build(found) == {"unresolved": "ghost-2_x"}, "Cargo names the package"
+for message in ["", "error: could not compile `units`", " error: no matching package named `ghost` found",
+                "error: no matching package named `gh ost` found", "error: no matching package named `" + "g" * 65 + "` found"]:
+    assert failed_build(dict(errors=message)) == "broken", "any other failure is a broken build"
+refreshed = ["Cargo.lock", "version = 4\n"]
+assert failed_build(dict(lock=refreshed)) == {"lock": refreshed}, "the lock file is the reason"
+for found in [{}, None]:
+    assert failed_build(found) == "broken", "the lock file fits, or the build took all that there was"
+for fault in [RuntimeError(), observer["Outside"]("memory"), observer["Stopped"]()]:
+    try:
+        failed_build(fault)
+    except type(fault):
+        continue
+    raise AssertionError("a lock file that nobody has looked at is no broken build")
+
+
+def lock_file():
+    """The helper with a stand-in for Cargo, which writes the file as told."""
+    helper = runpy.run_path(str(helpers / "lock.py"))
+    stand_in = """import json, sys
+from pathlib import Path
+text, member, root = sys.argv[1:]
+place = Path.cwd()
+assert place.is_relative_to(root) and Path("Cargo.toml").read_text() == member, "the same project in a copy"
+assert Path("../shared/lib.rs").read_text() == "shared" and Path(root, "linked/lib.rs").read_text() == "shared"
+if text == "refused":
+    sys.exit("error: " + "x" * 70000)
+if text != "same":
+    Path(root, "Cargo.lock").write_text(text)
+print(json.dumps(dict(workspace_root=root)))
+"""
+    for before, text, answer in [
+        ("old", "same", {}), ("old", "old", {}), ("old", "new", {"lock": ["Cargo.lock", "new"]}),
+        (None, "new", {"lock": ["Cargo.lock", "new"]}), ("old", "refused", {"errors": "error: " + "x" * 65529}),
+    ]:
+        with TemporaryDirectory() as directory:
+            work, copy = Path(directory, "work").resolve(), Path(directory, "lock").resolve()
+            for name, content in [("Cargo.toml", "top"), ("one/Cargo.toml", "member"), ("shared/lib.rs", "shared"),
+                                  ("one/Cargo.lock", "ignored"), ("locks/now", before)]:
+                if content is not None:
+                    Path(work, name).parent.mkdir(parents=True, exist_ok=True)
+                    Path(work, name).write_text(content)
+            if before is not None:
+                # Cargo writes through a link. The project itself never changes.
+                Path(work, "Cargo.lock").symlink_to("locks/now")
+            Path(work, "linked").symlink_to("shared")
+            files = lambda: {path: path.read_text() for path in work.rglob("*") if path.is_file()}
+            project = files()
+            with patch.dict(helper["answer"].__globals__, WORK=work, COPY=copy):
+                try:
+                    found = helper["answer"]([sys.executable, "-I", "-c", stand_in, text, "member", str(copy)], work / "one")
+                except (OSError, ValueError) as error:
+                    raise AssertionError(f"no answer about lock file {before} and {text}") from error
+            assert found == answer, f"lock file {before} and {text}: {str(found)[:200]}"
+            assert files() == project, "only the copy gets another lock file"
+
+
+lock_file()
 
 
 def health(command, data, bound):
@@ -797,24 +853,37 @@ def longest_times():
 longest_times()
 
 
-def a_name_is_never_lost():
-    """Cargo already failed. Load while it says why cannot change that."""
+def an_open_reason_is_no_verdict():
+    """Cargo failed, maybe only because of the lock file. If load stops that
+    question, nobody knows. After a limit that stopped the build there is none."""
     observe = observer["observe"]
-    now = 0
 
-    def launch(group, args, until, command, *_):
-        nonlocal now
-        if command == build_helper:
-            return None
-        now = until
-        raise observer["Late"]()
+    def reason(load, limit=None):
+        now, asked = 0, []
 
-    with patch.dict(observe.__globals__, launch_target=launch, processors=lambda *_: (now, now, now)), \
-            patch("time.monotonic", lambda: now), patch.object(Path, "read_text", return_value="1"):
-        assert observe(Path("unit"), [], hidden(), 7, 2) == "broken", "the build failed by itself"
+        def launch(group, args, until, command, *_):
+            nonlocal now
+            asked.append(command == build_helper)
+            if asked == [True] and not limit:
+                return None
+            now = until - 1 if limit == "Stopped" else until
+            raise observer[limit or "Late"]()
+
+        with patch.dict(observe.__globals__, launch_target=launch, processors=lambda *_: (now * load, now * load, now)), \
+                patch("time.monotonic", lambda: now), patch.object(Path, "read_text", return_value="1"):
+            try:
+                return observe(Path("unit"), [], hidden(), 7, 2), len(asked)
+            except observer["Outside"]:
+                return "outside", len(asked)
+
+    assert reason(1) == ("outside", 2), "load stopped the question"
+    assert reason(0) == ("broken", 2), "a build that left no time for it did start"
+    for limit in ["Late", "Stopped"]:
+        assert reason(0, limit) == ("broken", 1), "a limit ended the build"
+    assert reason(1, "Stopped") == ("broken", 1), "load is no reason for a memory limit"
 
 
-a_name_is_never_lost()
+an_open_reason_is_no_verdict()
 
 
 def the_job_decides():

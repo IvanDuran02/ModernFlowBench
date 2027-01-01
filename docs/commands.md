@@ -122,7 +122,7 @@ and private state on a local disk.
 
 | Option | Meaning |
 | --- | --- |
-| `--entry FILE` | `Cargo.toml` or `app.py` inside the project, if there are several. |
+| `--entry FILE` | `Cargo.toml` or `app.py` inside the project, if there are several. In a Cargo workspace it is the `Cargo.toml` of [one crate](prepare.md#a-crate-of-a-workspace). |
 | `--target KIND:NAME` | `lib:NAME` or `bin:NAME` of that crate, if there are several. In the name of a library `-` and `_` are the same. Also names the program to build without a library that is not supported. |
 | `--toolchain DIR` | Installed Rust toolchain outside the project, if there are several. |
 | `--packages DIR` | Folder with the archives of the project's [registry packages](#projects-with-registry-packages). |
@@ -137,6 +137,10 @@ if the toolchain lacks `cargo clippy` or `cargo fmt`, because agents get no
 others later. All open choices are listed at once with what was found. Without
 a terminal the result names only the reasons, because the details contain
 private paths.
+
+If files look like they hold a secret, `prepare` names them and stops. Under
+"Sensitive files", [this page](preflight.md#optional-private-settings) explains
+how to confirm that a file is harmless.
 
 A yes counts for the same source, entry, target, tools, packages and limits. A repeat
 builds again, but asks nothing and also works without a terminal. A new
@@ -326,7 +330,10 @@ command prints a validation ID for each eligible case and the
 Because this runs code of the project, the command first shows what it will do
 and asks one question. The screen lists the project, the cases, the tools, the
 build command, how the checks reach the project, the limits, what is kept, and
-the most builds and the longest time. There is no option that answers for you.
+the most builds and the longest time. An example edit with an
+[outdated lock file](grading.md#an-outdated-lock-file) starts one build more,
+which Cargo refuses before it compiles anything. There is no option that answers
+for you.
 A yes counts for the same source, tools, `verifier` settings, cases and grading
 code of ModernFlowBench. A yes to `prepare` is not enough. After the yes
 everything is read again, and any difference stops the command.

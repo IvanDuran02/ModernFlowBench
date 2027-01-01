@@ -7,7 +7,8 @@ builds twice in the sandbox, up to a locked plan for a Rust library. That
 needs a systemd user session as well. The plan names the OpenCode in
 BENCH_TEST_OPENCODE, or /usr/bin/opencode. A scripted provider answers it.
 --lab --packages goes the same way with a library that needs two registry
-packages, which Cargo packs here from a few made up lines."""
+packages, which Cargo packs here from a few made up lines. That library is a
+member of a workspace."""
 import fcntl
 import hashlib
 import json
@@ -160,7 +161,7 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
             rows[name] = f'version = "1.0.0"\nsource = "{registry}"\nchecksum = "{hashlib.sha256(data).hexdigest()}"\n'
         rows = "".join(f'\n[[package]]\nname = "{name}"\n{rows[name]}' for name in sorted(rows))
         needs = "".join(f'{name} = "1"\n' for name in packages)
-        (rust / "Cargo.toml").write_text(f'[package]\nname = "unit"\nedition = "2024"\n[dependencies]\n{needs}')
+        (unit / "Cargo.toml").write_text(f'[package]\nname = "unit"\nedition = "2024"\n[dependencies]\n{needs}')
         (rust / "Cargo.lock").write_text(f"version = 4\n{rows}")
         return discover(rust)
 
@@ -219,7 +220,7 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
     assert "new folder" in data["message"], data
 
     # A library that cannot be built is never left out without a word.
-    rust = tmp / "rust"
+    rust = unit = tmp / "rust"
     (rust / "src").mkdir(parents=True)
     (rust / "Cargo.toml").write_text('[package]\nname = "unit"\nedition = "2024"\n[lib]\ncrate-type = ["cdylib"]\n')
     (rust / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "unit"\nversion = "0.0.0"\n')
@@ -249,6 +250,29 @@ with tempfile.TemporaryDirectory(dir="/var/tmp" if lab else None) as folder:
     assert "toolchain is incomplete" in data["message"] and "bwrap" not in data["message"], data
     code, screen, _, asked = person(*other, keys=b"y\n")
     assert not asked and code == 2 and b"    missing lib/rustlib/" in screen and b"/tools" not in screen, screen
+
+    # A workspace leads to its crates. Only files that exist were found.
+    shop = tmp / "shop"
+    for name in ["one", "two"]:
+        (shop / name / "src").mkdir(parents=True)
+        (shop / name / "Cargo.toml").write_text(f'[package]\nname = "{name}"\nedition = "2024"\n')
+        (shop / name / "src/lib.rs").write_text("")
+    (shop / "Cargo.toml").write_text('[workspace]\nmembers = ["one"]\nexclude = ["two"]\n')
+    (shop / "one/Cargo.lock").write_text("version = 4\n")
+
+    def refused(reason, text, *more):
+        args = ["--inventory", discover(shop), *more]
+        data = call(*args, reason="config")
+        assert reason in data["open"] and "deploy.key" not in json.dumps(data), data
+        code, screen, _, asked = person(*args, keys=b"y\n")
+        assert not asked and code == 2 and text in screen, screen
+
+    (shop / "deploy.key").write_text("synthetic")
+    refused("sensitive_review", b"Then run bench discover again\n    found   deploy.key\n")
+    (shop / "deploy.key").unlink()
+    refused("project_root", b"Add --entry PATH\n    found   one/Cargo.toml\n    found   two/Cargo.toml\n", "--entry", "Cargo.toml")
+    refused("missing_lock", b"    found   nothing\n    needed  Cargo.lock\n", "--entry", "one/Cargo.toml")
+    refused("workspace", b"under exclude is not supported\n    found   two/Cargo.toml\n", "--entry", "two/Cargo.toml")
 
     if asks:
         before = snapshot()
@@ -370,27 +394,35 @@ fn main() {
         # One package that needs more than the defaults, and the options that help.
         shutil.rmtree(crates)
         heavy = "fn main() {\n    std::hint::black_box(vec![1u8; 700 << 20]);\n    std::thread::sleep(std::time::Duration::from_secs(3));\n}\n"
-        other = ["--inventory", pack(crates, heavy=heavy), "--toolchain", toolchain, "--packages", str(crates)]
+        # The lock file and the instructions of a workspace lie above its crates.
+        unit = rust / "unit"
+        unit.mkdir()
+        (rust / "src").rename(unit / "src")
+        (rust / "Cargo.toml").write_text('[workspace]\nmembers = ["unit"]\n')
+        member = ["--entry", "unit/Cargo.toml"]
+        other = ["--inventory", pack(crates, heavy=heavy), "--toolchain", toolchain, "--packages", str(crates), *member]
         advice = b"try a higher --timeout-seconds or --memory-mib."
         for limits, enough in [([], False), (["--memory-mib", "4096", "--timeout-seconds", "3"], False),
                                (["--memory-mib", "4096", "--timeout-seconds", "600"], True)]:
             code, screen, out, asked = person(*other, *limits, keys=b"y\n")
             assert asked and code == (0 if enough else 2) and (advice in screen) != enough, screen
             assert (b"This is too little" in screen) != enough, "advise nobody who has raised both limits"
+            assert b"           in /work/unit, twice, for debug/libunit.rlib\n           with /work/Cargo.lock\n" in screen, screen
         assert not list((home / "work/copies").iterdir()), "no build copy stays"
         shutil.rmtree(tmp / "packed")
         shutil.rmtree(crates)
         pack(crates, rate=nothing, zone=nothing)
         # The limits belong to the build as well.
-        options = ["--packages", str(crates), "--timeout-seconds", "60"]
+        options = ["--packages", str(crates), "--timeout-seconds", "60", *member]
 
     if lab:
         # Every printed command leads to the next one, up to a frozen suite.
-        library = rust / "src/lib.rs"
+        library = unit / "src/lib.rs"
         library.write_text("pub fn cost(n: usize) -> usize {\n    n * 7\n}\n")
         (rust / "README.md").write_text("# Prices\n")
         (rust / "AGENTS.md").write_text("Run cargo test before you finish.\n")
-        cases = json.loads(example.read_text())
+        place = str(library.relative_to(rust))
+        cases = json.loads(example.read_text().replace('"src/lib.rs"', json.dumps(place)))
         # Its alternative edit misses one check, so the real verifier has to refuse it.
         wrong = dict(cases["cases"][1], task_id="wrong_cap", canary="mfb-canary-" + "1" * 32)
         wrong["partial"], wrong["alternative"] = wrong["alternative"], wrong["partial"]
@@ -513,7 +545,8 @@ fn main() {
             # It reads the agent and the toolchain again before each step, which takes minutes without optimization.
             subprocess.run(["cargo", "test", "--release", "--quiet", "--offline", "--locked", "-p", "modernflowbench", "--lib",
                             "--", "--ignored", "--exact", test],
-                           cwd=ROOT, env={**os.environ, "BENCH_TEST_STATE": str(home), "BENCH_TEST_PLAN": name}, check=True, timeout=900)
+                           cwd=ROOT, env={**os.environ, "BENCH_TEST_STATE": str(home), "BENCH_TEST_PLAN": name,
+                                           "BENCH_TEST_LIBRARY": place}, check=True, timeout=900)
             shown = subprocess.run([bench, "report", "--run", name.replace("plan", "run")], env=env, cwd=tmp, capture_output=True, timeout=120)
             assert shown.returncode == 0, shown
             for text in [b"The original evaluation is incomplete (exit 3) because a verdict is missing.", b"  Trial ended cancelled.",

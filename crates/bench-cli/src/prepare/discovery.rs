@@ -45,6 +45,9 @@ pub struct Review {
     pub settings: Vec<String>,
     pub toolchain: Option<PathBuf>,
     pub packages: Vec<Package>,
+    /// A lock file beside the chosen crate that Cargo ignores, because the one
+    /// of the workspace counts.
+    pub ignored: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +56,8 @@ struct Hints {
     settings: Vec<String>,
     channel: Option<String>,
     target: Option<String>,
+    /// The Cargo.lock that counts. In a workspace it lies beside the top manifest.
+    lock: Option<String>,
     migration: Option<String>,
     seed: Option<String>,
 }
@@ -153,9 +158,14 @@ pub(crate) fn propose_with(
     choices: Choices,
     place: &dyn Fn(Installation) -> Installation,
 ) -> Decisions<Review> {
-    let snapshot = inventory
-        .recapture()
-        .map_err(|p| vec![ask(p.0, &inventory.id, "verified source", p.1)])?;
+    let mut open = Vec::new();
+    let snapshot = inventory.recapture_naming(&mut open).map_err(|problem| {
+        let needed = "verified source";
+        vec![match open.as_slice() {
+            [] => ask(problem.0, &inventory.id, needed, problem.1),
+            files => ask(problem.0, files, needed, problem.1),
+        }]
+    })?;
     select(snapshot, &inventory.root, choices, place)
 }
 
@@ -207,6 +217,7 @@ fn select(
         settings,
         channel,
         target,
+        lock,
         migration,
         seed,
     } = hints(&tree, entry, &choices).ok_or_else(|| {
@@ -229,6 +240,7 @@ fn select(
     let mut locks = Vec::new();
     let mut toolchain = None;
     let mut packages = Vec::new();
+    let mut ignored = None;
     let failed = |error: Error| {
         vec![match error {
             Error::Tool(path) => ask(
@@ -247,13 +259,15 @@ fn select(
     };
     let (mut recipe, installation, service) = if let Some(prefix) = entry.strip_suffix("Cargo.toml")
     {
-        let lock = format!("{prefix}Cargo.lock");
+        // Without one there is already a question about the manifest.
+        let lock = lock.unwrap_or_default();
         match tree.files().get(&lock).map(rust::lock::parse) {
+            None if lock.is_empty() => (),
             None => issues.push(ask(
                 "missing_lock",
+                [(); 0],
                 &lock,
-                "Cargo.lock",
-                "Include the lock file and rediscover.",
+                "Create this lock file with Cargo and run bench discover again. Git must not ignore it.",
             )),
             Some(Err(Error::Unsupported("crates.io packages only"))) => issues.push(ask(
                 "dependency_source",
@@ -296,6 +310,8 @@ fn select(
             rust::program(&mut recipe, name);
         }
         toolchain = roots.into_iter().next();
+        let own = format!("{prefix}Cargo.lock");
+        ignored = (own != lock && tree.files().contains_key(&own)).then_some(own);
         locks.push(lock);
         (recipe, tools, None)
     } else {
@@ -333,5 +349,6 @@ fn select(
         settings,
         toolchain,
         packages,
+        ignored,
     })
 }

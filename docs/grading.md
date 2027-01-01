@@ -64,6 +64,12 @@ Pass the archives of the preparation to `Project::open` together with its record
 - **A package that was not prepared.** The build is offline, so the edit gets `fail/build_break`, and the grade [names the package](#say-why-there-are-no-answers).
 - **Packages that the edit brings along.** An edit can add a folder with packages and select it in `.cargo/config.toml`. The hidden checks use them, because they are part of the edit. For the [named tests](#add-the-projects-tests) the verifier restores the original Cargo settings, so Cargo finds the prepared packages there. If the code needs the others, the named tests fail. If Cargo cannot even load the project without them, the grade is `invalid/grader`.
 
+### An outdated lock file
+
+A build for a grade never changes `Cargo.lock`. In a trial every `cargo build` brings it up to date without a word. So an agent that edits a `Cargo.toml` and does not run Cargo again leaves a lock file that no longer fits. In a [workspace](prepare.md#a-crate-of-a-workspace) the `Cargo.toml` of any member is enough for that.
+
+Such an edit does not lose for it. After a failed build the verifier lets Cargo write the lock file in a copy of the project, offline and with the same packages. If that file is another one, Cargo had refused to start the build, and the verifier repeats it once with this file. The [named tests](#add-the-projects-tests) use it too. The recorded edit stays as it is. If Cargo cannot write a lock file, for example because a package was not prepared, the build stays broken.
+
 ### Write a hidden check
 
 1. Choose an interface for the suite. For a Rust function such as `pub fn cost(n: usize) -> usize`, use `Probe::RustFunction("cost".into())`. The generated program parses trimmed input with `FromStr` and prints the result with `Display`, without a newline. For a prepared Rust program, `Probe::Executable` uses its standard input and output directly.
@@ -115,7 +121,7 @@ Project code can print the same messages as Cargo. They only select paths inside
 
 `Grade::explanation()` returns a sentence for a person in three cases. It is `None` for every other grade.
 
-- **A missing package.** The grade is `fail/build_break`, and Cargo named a package that it could not get. Builds are offline, so an edit cannot add a package that was not prepared. After a failed build the verifier runs `cargo metadata --frozen` once and reads its error message. It accepts only a package name of at most 64 ASCII letters, digits, hyphens and underscores that starts with a letter. Any other failure is a broken build without an explanation.
+- **A missing package.** The grade is `fail/build_break`, and Cargo named a package that it could not get. Builds are offline, so an edit cannot add a package that was not prepared. After a failed build the verifier asks Cargo once for the [lock file](#an-outdated-lock-file) and reads its error message. It accepts only a package name of at most 64 ASCII letters, digits, hyphens and underscores that starts with a letter. Any other failure is a broken build without an explanation.
 - **A probe or program that cannot run separately.** The grade is `invalid/grader` for one of the reasons above.
 - **Other programs got in the way.** The grade is `invalid/grader`, and `Grade::outside()` gives [the reason](#when-other-programs-get-in-the-way) as a value.
 
@@ -127,7 +133,7 @@ For a Cargo integration target `tests/rates.rs`, supply `RustTests` with target 
 
 Hidden checks build the complete edited project with the usual restoration of managed files. For named tests, `Project::open` first checks the original package in the sandbox. The package at the recipe root must have the named integration target under its own `tests/` folder and a manifest readable by Python 3.11 or later with `tomllib`. If `cargo metadata --frozen` lists a package inside that folder, opening the verifier refuses named tests. [Issue #93](https://github.com/IvanDuran02/ModernFlowBench/issues/93) tracks support for such packages. A fixture named `Cargo.toml` outside the package graph is ordinary test data. Hidden checks can still run without named tests.
 
-The regression run restores the entire original `tests/` folder of that one package, including fixtures, and removes additions there. It restores `.cargo/config` and `.cargo/config.toml` at every depth and follows original file links through their full chains. Other members' tests and `src/tests/` stay as edited.
+The regression run restores the entire original `tests/` folder of that one package, including fixtures, and removes additions there. It restores `.cargo/config` and `.cargo/config.toml` at every depth and follows original file links through their full chains. In a workspace this is the crate that was prepared. The other members stay as edited, with their tests, and so does `src/tests/`. The named tests therefore also show if an edit to another member breaks this crate.
 
 In the selected package manifest the controller restores `[[test]]`, `package.autotests` and every `[[bin]]`, `[[example]]` and `[[bench]]` with a path under `tests/`. Other settings, `Cargo.lock` and `build.rs` stay as edited. A separate sandbox reads a changed manifest. If it needs a replacement, the controller mounts the same read-only version for the metadata check and the test run.
 

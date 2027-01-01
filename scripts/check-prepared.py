@@ -132,11 +132,35 @@ for text, source in [(new + "[lib]\nproc-macro = true\n", lib), (new + "[lib]\nc
 
 entry = "crate/Cargo.toml"
 crate = {entry: new, "crate/src/lib.rs": ""}
-workspace = {**crate, "Cargo.toml": "[workspace]\n"}
-expect([("workspace", entry)], workspace, entry)
-expect([("workspace", entry)], {**crate, entry: new + "workspace = '../other'\n"}, entry)
-expect("lib:my-unit", {**crate, "Cargo.toml": new}, entry, key="target")
-expect("lib:my-unit", {**workspace, entry: new + "[workspace]\n"}, entry, key="target")
+# The lock file that counts. Cargo 1.100.0 reads the same one.
+deep = "crates/unit/Cargo.toml"
+member = {deep: new, "crates/unit/src/lib.rs": ""}
+outer = "[workspace]\n"
+for found, chosen, lock in [
+    (crate, entry, "crate/Cargo.lock"),
+    ({**crate, "Cargo.toml": new}, entry, "crate/Cargo.lock"),
+    ({**crate, "Cargo.toml": outer}, entry, "Cargo.lock"),
+    ({**crate, "Cargo.toml": new + outer, "src/lib.rs": ""}, "Cargo.toml", "Cargo.lock"),
+    ({**member, "Cargo.toml": outer}, deep, "Cargo.lock"),
+    # The nearest workspace counts, also one of the crate alone.
+    ({**member, "Cargo.toml": outer, "crates/Cargo.toml": outer}, deep, "crates/Cargo.lock"),
+    ({**member, "Cargo.toml": outer, deep: new + outer}, deep, "crates/unit/Cargo.lock"),
+    # Only whole names count, and a member by name wins over an excluded folder.
+    ({**member, "Cargo.toml": outer + "exclude = ['crates/un', 'crates/unit/tests', 'unit', 'other']\n"}, deep, "Cargo.lock"),
+    ({**member, "Cargo.toml": outer + "exclude = ['crates']\nmembers = ['./crates/unit']\n"}, deep, "Cargo.lock"),
+    # These lists are nothing to a workspace's own package.
+    ({**crate, entry: new + outer + "exclude = ['.']\n"}, entry, "crate/Cargo.lock"),
+]:
+    expect(lock, found, chosen, key="lock")
+for exclude in ["exclude = ['crates/unit']\n", "exclude = ['crates']\nmembers = ['crates/*']\n"]:
+    expect([("workspace", deep)], {**member, "Cargo.toml": outer + exclude}, deep)
+# A package can name its workspace, even for the crates below it.
+pointer = new + "workspace = '../other'\n"
+expect([("workspace", entry)], {**crate, entry: pointer}, entry)
+expect([("workspace", "crates/Cargo.toml")], {**member, "crates/Cargo.toml": pointer, "Cargo.toml": outer}, deep)
+# The manifest of a workspace without a package only leads to its crates.
+expect([("project_root", [entry, deep])], {**crate, **member, "Cargo.toml": outer, "other/Cargo.toml": outer}, "Cargo.toml")
+expect([("project_root", [deep])], {**crate, **member, "crates/Cargo.toml": outer}, "crates/Cargo.toml")
 # Only the selected manifest and those above it can block. Others are hints.
 for broken in ["[package\n", "a = " + "[" * 5000, None, "lib = 3\n"]:
     other = "crate/tests/bad/Cargo.toml"

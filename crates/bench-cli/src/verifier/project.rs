@@ -7,7 +7,7 @@ use crate::{
 use modernflowbench_core::{
     inventory::digest,
     suite::{
-        Driver, Observation, Outside, Query, Start, Tree, links,
+        Driver, File, Observation, Outside, Query, Start, Tree, links,
         prepared::{self, Recipe, Record},
         verification::{PROJECT_TESTS, Probe, RustTests, Verification},
     },
@@ -15,9 +15,9 @@ use modernflowbench_core::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::BTreeSet,
-    fs::File,
     io::{Read, Write},
     path::Path,
     process::Command,
@@ -26,6 +26,7 @@ use std::{
 const MANIFEST: &str = include_str!("manifest.py");
 const COLLECT: &str = include_str!("collect.py");
 const BUILD: &str = include_str!("compile.py");
+const LOCK: &str = include_str!("lock.py");
 const MAX_REPLY: u64 = 8 << 20;
 
 /// Derive the private document to review before permitting execution.
@@ -53,7 +54,8 @@ pub fn review(
         include_str!("project.rs"),
         COLLECT,
         MANIFEST,
-        BUILD
+        BUILD,
+        LOCK
     ]));
     Verification::new(
         prepared.digest().try_into().expect("sha256"),
@@ -282,8 +284,19 @@ fn collect(
         return None;
     }
     let job = json!({"recipe":recipe,"probe":pin.probe,"inputs":inputs});
-    let answers = match run(tree, job)? {
-        Response::Broken => return Some(Observation::Broken),
+    let mut tree = Cow::Borrowed(tree);
+    let mut response = run(&tree, job.clone())?;
+    if let Response::Lock(path, text) = response {
+        // Cargo refused to start, because an edit to a manifest is missing in
+        // the lock file. In a trial Cargo adds it without a word.
+        let mut files = tree.files().clone();
+        files.insert(path, File::new(false, text.as_bytes()));
+        tree = Cow::Owned(Tree::new(files).ok()?);
+        response = run(&tree, job)?;
+    }
+    let answers = match response {
+        // Settings of the project can make Cargo refuse its own file again.
+        Response::Broken | Response::Lock(..) => return Some(Observation::Broken),
         Response::Unresolved(name) => return Some(Observation::Unresolved(name)),
         Response::Unlinked => return Some(Observation::Unlinked),
         Response::Outside(outside) => return Some(Observation::Outside(outside)),
@@ -294,7 +307,7 @@ fn collect(
     if let Some(tests) = tests {
         // A tree that cannot be reconstructed or loaded is lost verifier
         // evidence. The project has already built with its own files.
-        let clean = restored(base, tree, &recipe.root)?;
+        let clean = restored(base, &tree, &recipe.root)?;
         let mut job = json!({"recipe":recipe,"tests":tests});
         let (_, original) = manifest(base, &recipe.root)?;
         let (path, edited) = manifest(&clean, &recipe.root)?;
@@ -371,6 +384,8 @@ enum Response {
     TestTarget,
     Broken,
     Unresolved(String),
+    /// The path and text of the lock file that Cargo would have written.
+    Lock(String, String),
     Unlinked,
     Outside(Outside),
     Answers(Vec<Option<String>>),
@@ -386,10 +401,11 @@ fn command(
     nonce: u128,
 ) -> Command {
     let script = format!(
-        "__name__ = 'verify'\n{}\nBUILD = {}\nMANIFEST = {}\n{COLLECT}\nmain()",
+        "__name__ = 'verify'\n{}\nBUILD = {}\nMANIFEST = {}\nLOCK = {}\n{COLLECT}\nmain()",
         linux::CHECK,
         json!(BUILD),
-        json!(MANIFEST)
+        json!(MANIFEST),
+        json!(LOCK)
     );
     let mut run = Command::new(linux::TIMEOUT);
     let mut service_limits = pin.limits.clone();
@@ -414,7 +430,7 @@ fn service(
     job: Value,
 ) -> Option<Reply> {
     let mut random = [0; 16];
-    File::open("/dev/urandom")
+    std::fs::File::open("/dev/urandom")
         .ok()?
         .read_exact(&mut random)
         .ok()?;

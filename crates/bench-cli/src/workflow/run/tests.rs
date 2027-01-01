@@ -89,12 +89,16 @@ struct Visit {
     cancel: Arc<AtomicBool>,
     log: Vec<Event>,
     asked: Vec<String>,
+    /// This computer stands still for so long during each wait for the provider.
+    stall: Duration,
 }
 
 struct Model {
     reply: Box<dyn FnMut(usize) -> (Simulated, String)>,
     /// The replies to the calls with these numbers break off.
     breaks: Vec<usize>,
+    /// Without a connection, the calls with these numbers never leave.
+    unsent: Vec<usize>,
     /// At this call the model is still at work when the time runs out.
     slow: Option<usize>,
     /// After this many calls the connection sends nothing more.
@@ -118,6 +122,10 @@ impl broker::Provider for Model {
             return Outcome::Broken {
                 retry_at_boot_ms: None,
             };
+        }
+        if self.unsent.contains(&(self.calls + 1)) {
+            self.calls += 1;
+            return Outcome::Unsent;
         }
         if self.slow == Some(self.calls + 1) {
             self.calls += 1;
@@ -213,6 +221,7 @@ impl Visit {
             model: Model {
                 reply: Box::new(accepted),
                 breaks: vec![],
+                unsent: vec![],
                 slow: None,
                 stuck: None,
                 calls: 0,
@@ -228,6 +237,7 @@ impl Visit {
             cancel: Arc::default(),
             log: vec![],
             asked: vec![],
+            stall: Duration::ZERO,
         }
     }
     fn saying(answer: bool) -> Self {
@@ -441,6 +451,7 @@ impl Bench {
             cancel,
             log,
             asked,
+            stall,
         } = visit;
         let person = answer.is_some();
         // Looks before the command or before the last yes.
@@ -455,6 +466,9 @@ impl Bench {
             // Whoever types a key too early has to hear it before any wait.
             if matches!(event, Event::Key) {
                 assert_eq!(self.looks.get(), looks.get());
+            }
+            if matches!(event, Event::Pause(_)) {
+                sleep(*stall);
             }
             log.push(event);
         };

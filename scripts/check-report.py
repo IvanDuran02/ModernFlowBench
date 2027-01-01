@@ -411,7 +411,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subscription = Path(tmp) / "subscription"
     subprocess.run(["cargo", "test", "--offline", "--locked", "-p", "modernflowbench", "--lib", "--",
                     "trial::grading::cells::tests::report_", "workflow::run::tests::report::a_report_counts_",
-                    "workflow::run::tests::other::a_report_says_", "workflow::run::tests::again::a_report_compares_"],
+                    "workflow::run::tests::report::a_report_shows_", "workflow::run::tests::other::a_report_says_", "workflow::run::tests::again::a_report_compares_"],
                    env={**os.environ, "MFB_REPORT_EXAMPLES": tmp, "MFB_SUBSCRIPTION_EXAMPLE": str(subscription)},
                    cwd=ROOT, check=True)
     examples = Path(tmp) / "examples"
@@ -427,11 +427,15 @@ with tempfile.TemporaryDirectory() as tmp:
         with sqlite3.connect(directory / "run.sqlite3") as run, sqlite3.connect(directory / "grades.sqlite3") as grades:
             for mode in modes:
                 check(directory / mode, run, grades, plan)
-    # Three runs through a subscription. The third place of the first one got a
+    # Four runs through a subscription. The third place of the first one got a
     # second attempt. Another model answered at the last place of the second.
-    # Other programs got in the way of some grades of the third.
+    # Other programs got in the way of some grades of the third. The fourth has
+    # a pause, calls that never left, a lost reply, another model in the arm that
+    # is not compared and two signs of a change. Its order says whether it closed.
+    trouble, = (path.name for path in (subscription / "trouble").iterdir() if path.name in ("open", "closed"))
     for root, before, last in [(subscription, ["open"], ["closed", "secondary"]), (subscription / "other", [], ["open"]),
-                               (subscription / "again", ["open"], ["closed", "secondary"])]:
+                               (subscription / "again", ["open"], ["closed", "secondary"]),
+                               (subscription / "trouble", [], [trouble])]:
         plan = json.loads((root / "plan.json").read_bytes())
         launch, = (root / "state").glob("stage_launch_*.json")
         agent = json.loads(launch.read_bytes())["record"]["agent"]
@@ -447,7 +451,12 @@ with tempfile.TemporaryDirectory() as tmp:
     used = [p["drift"] for p in places if p["attempts"]]
     assert used.count("mismatch") == 1 and used[-1] == "mismatch", used
     opened, closed = (json.loads((subscription / "again" / mode / "report.json").read_text()) for mode in ["open", "closed"])
+    report = json.loads((subscription / "trouble" / trouble / "report.json").read_text())
+    calls = report["arms"][0]["provider"]["calls"]
+    assert calls["unsent"] == 2 and calls["uncertain"] == 1 and len(report["system_changes"]) == 2
+    assert max(p["elapsed"]["paused_ms"] or 0 for p in report["places"]) >= 1000
+    assert not any(p["drift"] == "mismatch" for p in report["places"])
     assert sum(p["provisional"] for p in opened["places"]) == 2 and not any(p["provisional"] for p in closed["places"])
     assert [a["grading"] for a in closed["arms"]] == [dict(graded_again=1, without_verdict=n) for n in [1, 0]]
 assert not validate.is_valid(json.loads((ROOT / "plan/m0/examples/report.json").read_text()))
-print("All twenty-two reports agree with an independent calculation from the stored grades.")
+print("All twenty-three reports agree with an independent calculation from the stored grades.")

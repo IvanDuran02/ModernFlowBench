@@ -466,7 +466,7 @@ A run is a folder of its own with one append-only SQLite file, `run.sqlite3`. On
 
 ### Signs of a changed system
 
-The first row of the table `computer` is from the start of the run. The coordinator looks again before each launch and after each attempt that was launched, before it records the result. If anything differs from the last row, it adds another one. This never stops a run. Read the rows with `Grades::computers`. The [report](report.md#fields) says in one sentence whether there was a sign, and `report.json` has the place of each one.
+The first row of the table `computer` is from the start of the run. The coordinator looks again before each launch and after each attempt that was launched, before it records the result. If anything differs from the last row, it adds another one. This never stops a run. Read the rows with `Grades::computers`. The [report](report.md#fields-of-private-report-1) says in one sentence whether there was a sign, and `report.json` has the place of each one.
 
 | Field | Meaning |
 | --- | --- |

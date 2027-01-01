@@ -12,7 +12,8 @@ jobs:
   setup:
     name: Rust, frozen contracts and offline demo
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # It has taken 10 with the tests' files on the disk.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -25,6 +26,8 @@ jobs:
       - name: Run the contributor setup
         env:
           RUSTUP_TOOLCHAIN: stable
+          # In memory. Many tests save a whole run and would wait for the disk.
+          TMPDIR: /dev/shm
         run: ./setup
       - name: Check bounded discovery and cancellation on 100,000 files
         run: .venv/bin/python -I scripts/check-preflight.py --large

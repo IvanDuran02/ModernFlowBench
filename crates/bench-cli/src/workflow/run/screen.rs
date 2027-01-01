@@ -11,7 +11,15 @@ use crate::{
         suite::check::{exact, time},
     },
 };
-use modernflowbench_core::suite::{MAX_BROKEN_REPLIES, Namespace};
+use modernflowbench_core::suite::{MAX_BROKEN_REPLIES, MAX_RESENDS, Namespace};
+
+fn often(count: u64) -> String {
+    match count {
+        1 => "once".into(),
+        2 => "twice".into(),
+        _ => format!("{count} times"),
+    }
+}
 
 pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
     let (agent, route) = (&job.agent, &job.agent.subscription);
@@ -71,17 +79,16 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
     let more = format!("and up to {more} more if a limit of the provider ends one");
     let runs = [runs.as_str(), &more];
     entry("Runs", &runs[..1 + usize::from(attempts > places)]);
-    let resent = format!(
-        "a row and {MAX_BROKEN_REPLIES} times in each run. Both the broken call and the new one can"
+    let row = format!(
+        "If a reply breaks off, the same request is sent again, at most {} in",
+        often(MAX_RESENDS)
     );
-    entry(
-        "Repeats",
-        &[
-            "If a reply breaks off, the same request is sent again, at most twice in",
-            &resent,
-            "use up allowance or cost extra.",
-        ],
+    // The last one of the broken replies ends the run of the agent.
+    let all = format!(
+        "a row and {} in each run. Both the broken call and the new one can",
+        often(MAX_BROKEN_REPLIES - 1)
     );
+    entry("Repeats", &[&row, &all, "use up allowance or cost extra."]);
     let most =
         format!("after the last run. No result is graded more than {MOST} times, for any arm.");
     entry(

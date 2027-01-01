@@ -142,7 +142,7 @@ At the top of `/proc`, a worker can only read [a short list](../crates/bench-cli
 
 The number of the user stays visible in the options of mounts, for example `uid=1000`. So do the NIS domain of a computer that has one, the name of its kernel, which somebody who builds one can choose, and the labels and UUIDs of the file systems with `/usr` and the copies. The lab does not search the installed program itself, which can contain the path where somebody built it.
 
-**Some names stay visible, and an agent can send them.** Bubblewrap shows where `/usr` and the copies are stored, for example `/dev/mapper/ann--laptop-root`. Any program can ask the kernel for its release, the NIS domain and the labels of these file systems. `trial::visible` returns all of these. [The user sees and approves them](commands.md#run-the-comparison) before a run, and any change asks again. The approval also says that the UUIDs of these file systems are visible, because they identify the computer across runs.
+**Some names stay visible, and an agent can send them.** Bubblewrap shows where `/usr` and the copies are stored, for example `/dev/mapper/ann--laptop-root`. Any program can ask the kernel for its release, the NIS domain and the labels of these file systems. `trial::visible` returns all of these. [The user sees and approves them](commands.md#run-the-comparison) before a run, and any change asks again. The approval also says that the UUIDs of these file systems are visible, because they identify the computer across runs. **One case is not covered:** a Btrfs file system can span several disks. Linux names only one of them here, and nobody has checked yet whether a program can ask for the names of the others.
 
 ## How a trial ends
 

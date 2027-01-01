@@ -7387,8 +7387,8 @@ CASES += [
     ('cli', 'workflow/run/screen.rs', 'attempts * (calls + MAX_BROKEN_REPLIES)',
      'attempts * calls',
      'the_screen_names_everything_that_a_yes_allows'),
-    ('cli', 'workflow/run/screen.rs', '        "Repeats",\n',
-     '        "",\n',
+    ('cli', 'workflow/run/screen.rs', 'entry("Repeats", ',
+     'entry("", ',
      'the_screen_names_everything_that_a_yes_allows'),
     ('cli', 'workflow/run/screen.rs', 'places * (1 + agent.max_retries)',
      'places',
@@ -8207,6 +8207,11 @@ CASES += [
      'a_known_pause_lasts_as_long_as_no_attempt_can_start'),
     ('cli', 'broker/subscription.rs', '                .prepare("SELECT 1 FROM pause WHERE account_pool=?")?\n                .exists([&pool])?', '                .prepare("SELECT 1 FROM pause WHERE account_pool=?")?\n                .exists([&pool]).is_ok()',
      'a_known_pause_lasts_as_long_as_no_attempt_can_start'),
+    # The numbers of the repeats are those that a run really allows.
+    ('cli', 'workflow/run/screen.rs', 'often(MAX_RESENDS)', 'often(MAX_RESENDS + 1)',
+     'the_screen_names_everything_that_a_yes_allows'),
+    ('cli', 'workflow/run/screen.rs', 'often(MAX_BROKEN_REPLIES - 1)', 'often(MAX_BROKEN_REPLIES)',
+     'the_screen_names_everything_that_a_yes_allows'),
 ]
 CASES += GRADING
 

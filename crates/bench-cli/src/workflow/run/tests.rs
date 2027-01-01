@@ -1245,7 +1245,7 @@ Also seen  Names of this computer. An agent can read and send them:
 Runs       6, each for up to 15 min and 40 calls to the model
            and up to 6 more if a limit of the provider ends one
 Repeats    If a reply breaks off, the same request is sent again, at most twice in
-           a row and 10 times in each run. Both the broken call and the new one can
+           a row and 9 times in each run. Both the broken call and the new one can
            use up allowance or cost extra.
 Grades     If other programs on this computer get in the way, a result is graded again
            after the last run. No result is graded more than 3 times, for any arm.

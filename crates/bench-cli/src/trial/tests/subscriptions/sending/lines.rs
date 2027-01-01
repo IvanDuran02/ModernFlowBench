@@ -45,6 +45,17 @@ impl Speaker<'_> {
     }
 }
 
+/// The worker calls the first one when it has written enough, and the provider
+/// waits for that with the second one. Otherwise a slow worker would be late.
+fn signal() -> (impl Fn() + Send + Sync + 'static, impl Fn()) {
+    let (tell, told) = mpsc::channel();
+    let tell = move || {
+        let _ = tell.send(());
+    };
+    let wait = move || told.recv_timeout(Duration::from_secs(20)).unwrap();
+    (tell, wait)
+}
+
 /// What one attempt has to end with.
 struct Expected<'a> {
     name: &'a str,
@@ -131,6 +142,10 @@ fn an_answer_larger_than_a_socket_counts_however_its_call_ends() {
         ("open", "shut", true, unclear, Uncertain),
     ];
     let run = |&(name, shape, installed, said, outcome): &(&str, &'static str, bool, Said, _)| {
+        let (wrote, written) = signal();
+        let (finished, answered) = signal();
+        // A real sandbox has five seconds to end, and this one ends at once.
+        ON_LINGER.set(Some(Box::new(answered)));
         let work = move |speaker: &mut Speaker<'_>| {
             speaker.ask();
             let whole = shape != "pieces";
@@ -138,15 +153,20 @@ fn an_answer_larger_than_a_socket_counts_however_its_call_ends() {
             if shape == "shut" {
                 speaker.worker.stream.shutdown(Shutdown::Read).unwrap();
             }
+            let (first, rest) = answer.as_bytes().split_at(1);
+            speaker.worker.write(first);
+            wrote();
             let pieces = if whole { 1 } else { 8 };
-            for piece in answer.as_bytes().chunks(answer.len().div_ceil(pieces)) {
+            for piece in rest.chunks(rest.len().div_ceil(pieces)) {
                 speaker.worker.write(piece);
                 sleep(Duration::from_millis(40));
             }
+            finished();
             speaker.rest();
         };
         let told = std::cell::Cell::new(false);
         let send = |call: &Call<'_>| {
+            written();
             // Nobody can say when an open call would end.
             while name == "open" && !told.get() {
                 assert!(call.left().is_some());
@@ -179,10 +199,16 @@ fn an_unfinished_line_delays_the_end_only_for_a_moment() {
         for installed in [false, true] {
             for (name, line, least) in [("no line", "", 0), ("a beginning", "{", 1_500)] {
                 scope.spawn(move || {
+                    let (wrote, written) = signal();
                     let work = move |speaker: &mut Speaker<'_>| {
                         speaker.ask();
                         speaker.worker.write(line.as_bytes());
+                        wrote();
                         speaker.rest();
+                    };
+                    let send = |_: &Call<'_>| {
+                        written();
+                        refusal()
                     };
                     // A beginning is no mistake and no answer, so the limit
                     // stays the reason.
@@ -193,7 +219,7 @@ fn an_unfinished_line_delays_the_end_only_for_a_moment() {
                         calls: &[Refused],
                     };
                     let case = (installed, 60, None);
-                    let trial = check(case, work, |_| refusal(), |_| (), &expected);
+                    let trial = check(case, work, send, |_| (), &expected);
                     let evidence = trial.provider().unwrap();
                     assert_eq!(evidence.provider_limit, Some(ProviderLimit::Allowance));
                     let ms = trial.report().duration_ms.unwrap();
@@ -208,19 +234,23 @@ fn an_unfinished_line_delays_the_end_only_for_a_moment() {
 /// has read it. So the limit is no reason for another try.
 #[test]
 fn nobody_reads_more_than_can_be_checked() {
-    let work = |speaker: &mut Speaker<'_>| {
+    let (wrote, written) = signal();
+    let work = move |speaker: &mut Speaker<'_>| {
         let session = speaker.worker.session.clone();
         speaker.ask();
         let ask = |id, text: &str| installed::ask(&session, "low", id, text);
-        for id in [2, 3] {
-            let length = wire::MAX_REQUEST - ask(id, "").len();
-            speaker
-                .worker
-                .write(ask(id, &"x".repeat(length)).as_bytes());
-        }
-        let answer = speaker.answer(200);
-        speaker.worker.write(answer.as_bytes());
+        let long = |id| ask(id, &"x".repeat(wire::MAX_REQUEST - ask(id, "").len()));
+        let lines = long(2) + &long(3) + &speaker.answer(200);
+        // Nobody reads on after the first part, so the rest has to wait.
+        let (read, unread) = lines.as_bytes().split_at(wire::MAX_QUEUED + 1);
+        speaker.worker.write(read);
+        wrote();
+        speaker.worker.write(unread);
         speaker.rest();
+    };
+    let send = |_: &Call<'_>| {
+        written();
+        refusal()
     };
     let expected = Expected {
         name: "too much",
@@ -228,7 +258,7 @@ fn nobody_reads_more_than_can_be_checked() {
         grade: "uncertain",
         calls: &[Refused],
     };
-    let trial = check((true, 60, None), work, |_| refusal(), |_| (), &expected);
+    let trial = check((true, 60, None), work, send, |_| (), &expected);
     assert_eq!(ended(&trial).1, overfull().unwrap_err().1);
 }
 
@@ -429,12 +459,15 @@ fn a_mistake_during_a_call_is_judged_when_the_call_has_ended() {
     scope(|scope| {
         for (name, said, outcome, end, grade) in cases {
             scope.spawn(move || {
-                let work = |speaker: &mut Speaker<'_>| {
+                let (wrote, written) = signal();
+                let work = move |speaker: &mut Speaker<'_>| {
                     speaker.ask();
                     speaker.worker.write(b"nonsense\n");
+                    wrote();
                     speaker.rest();
                 };
                 let send = |call: &Call<'_>| {
+                    written();
                     sleep(Duration::from_millis(300));
                     said(call)
                 };

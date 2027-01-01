@@ -24,6 +24,7 @@ enum Ends {
     /// Long after the deadline, with a reply or with a proof that the model was
     /// still at work.
     Late(bool),
+    /// After a second, when the agent has begun its answer.
     Refused,
     /// The provider asks to wait for most of the time that is left.
     Paused,
@@ -46,9 +47,12 @@ impl Ends {
                 sleep(Duration::from_millis(1_000));
                 if complete { reply(5) } else { Outcome::Late }
             }
-            Self::Refused => Outcome::Refused(Declined::Allowance {
-                reset_boot_ms: Some(boot_ms() + 60_000),
-            }),
+            Self::Refused => {
+                sleep(Duration::from_millis(1_000));
+                Outcome::Refused(Declined::Allowance {
+                    reset_boot_ms: Some(boot_ms() + 60_000),
+                })
+            }
             Self::Paused => Outcome::Refused(Declined::Rate {
                 retry_at_boot_ms: Some(boot_ms() + 40_000),
             }),
@@ -167,8 +171,11 @@ fn an_edit_counts_as_soon_as_its_agent_has_answered() {
     let busy = format!("{save}\n{spoil}\nsend(answer='done')");
     let late = format!("{save}\ntime.sleep(8.3)\nsend(answer='done')");
     let soon = format!("{save}\ntime.sleep(0.5)\nsend(answer='done')");
-    // No socket holds this answer.
-    let long = format!("{save}\nsend(answer='x' * 480000)");
+    // No socket holds these answers. The rest of the first one comes after the
+    // refusal.
+    let long = format!(
+        "{save}\nwrite = sys.stdout.write\ndef slow(line):\n  write(line[:9]); sys.stdout.flush(); time.sleep(1.5); write(line[9:])\nsys.stdout.write = slow\nsend(answer='x' * 480000)"
+    );
     let deaf = format!(
         "{save}\nkept = socket.socket(fileno=1); kept.shutdown(socket.SHUT_RD)\nsend(answer='x' * 480000)"
     );

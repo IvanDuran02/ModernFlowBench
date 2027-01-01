@@ -461,7 +461,8 @@ fn an_answer_ends_every_wait_before_another_request() {
             fs::write(worker.project.join(RATES), &edit).unwrap();
             worker.send("infer", &json!({"id":1,"input":"question"}));
             let _ = heard.lock().unwrap().recv();
-            sleep(Duration::from_millis(1_000));
+            // The shortest of these waits takes a second.
+            sleep(Duration::from_millis(300));
             match shuts {
                 true => worker.stream.shutdown(Shutdown::Both).unwrap(),
                 false => worker.answer(),
@@ -472,7 +473,7 @@ fn an_answer_ends_every_wait_before_another_request() {
             *fake.0.exit.lock().unwrap() = (Some(3), Some(0));
         }
         if *name == "offline for a minute" {
-            OFFLINE.set(Some(boot_ms() - 59_500));
+            OFFLINE.set(Some(boot_ms() - OFFLINE_MS));
         }
         let mut provider = Counting(vec![], |_: &Call<'_>| {
             said_it.send(()).unwrap();
@@ -516,11 +517,13 @@ fn an_answer_ends_every_wait_before_another_request() {
 fn an_answer_ends_a_pause_that_another_plan_has_caused() {
     let plan = plan(120, 3);
     let edit = solution(&plan);
+    let (go, ready) = mpsc::channel::<()>();
+    let ready = Mutex::new(ready);
     let fake = Fake::new(move |worker, _| {
         fs::write(worker.project.join(RATES), &edit).unwrap();
         assert!(worker.ask(1).is_some());
         worker.send("infer", &json!({"id":2,"input":"question"}));
-        sleep(Duration::from_millis(500));
+        let _ = ready.lock().unwrap().recv();
         worker.answer();
         assert_eq!(worker.line(), None);
     });
@@ -533,13 +536,20 @@ fn an_answer_ends_a_pause_that_another_plan_has_caused() {
         assert_eq!(limit, Limit::Throttled(until));
     });
     let mut provider = Counting(vec![], |_: &Call<'_>| reply(1));
-    let waits = Waits::default();
+    let (mut waits, cancel) = (vec![], never());
     let began = Instant::now();
-    let trial = attempt(&mut runner, &broker, &mut provider, &never(), &waits);
+    let turn = runner.turn().unwrap().unwrap();
+    let on_wait = |wait| {
+        waits.push(wait);
+        go.send(()).unwrap();
+    };
+    let trial =
+        runner.run_subscription(turn, &broker, principal(), &mut provider, &cancel, on_wait);
+    let trial = trial.unwrap();
     assert!(began.elapsed() < Duration::from_secs(40));
     assert_eq!(ended(&trial).0, End::Collected);
     assert_eq!(outcomes(&trial), [Accepted]);
-    assert!(matches!(waits.borrow()[..], [Wait::Pause(_)]));
+    assert!(matches!(waits[..], [Wait::Pause(_)]));
     assert_eq!(trial.provider().unwrap().provider_limit, None);
     check_grade(runner, &fake, &plan, "verified");
 }

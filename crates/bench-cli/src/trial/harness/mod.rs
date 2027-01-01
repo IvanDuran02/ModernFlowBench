@@ -237,6 +237,10 @@ pub(super) fn oversized(program: Option<&Installed>, size: usize) -> Option<(End
     }
 }
 
+/// One call more than the plan allows. A report finds it by these words, because
+/// an attempt can also be refused for other reasons.
+pub(crate) const TOO_MANY: &str = "too many requests";
+
 pub(super) fn too_large() -> (End, String) {
     (End::Refused, "model request exceeds 8 MiB".into())
 }

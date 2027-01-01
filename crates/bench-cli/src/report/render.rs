@@ -1,13 +1,13 @@
 use super::{
     Arm, Attempt, Disturbed, Grading, Place, Reached, Report, Time,
-    subscription::{Agent, Answers, Provider, Tokens, Usage},
+    subscription::{Agent, Answers, Known, LowerBounds, Provider, Tokens, Usage},
     tasks_of,
 };
 use crate::{
     output,
     render::{escape, plain},
 };
-use modernflowbench_core::suite::{Measure, ProviderLimit, activity::Reading};
+use modernflowbench_core::suite::{self, Measure, ProviderLimit, activity::Reading};
 use serde::Serialize;
 use std::{collections::BTreeSet, fmt::Write, io, path::Path};
 
@@ -139,8 +139,29 @@ fn measure(value: Measure<u64>, show: impl Fn(u64) -> String) -> String {
     }
 }
 
-fn units(used: Measure<u64>) -> String {
-    measure(used, |n| count(n as usize, "unit"))
+fn partial(total: Measure<u64>) -> bool {
+    total == Measure::unknown(suite::Missing::Partial)
+}
+
+/// The known part of a total, if only some of its calls have a number.
+fn bound((total, known): (Measure<u64>, Known), show: impl Fn(u64) -> String) -> String {
+    match partial(total) {
+        true => format!("at least {}", show(known.at_least)),
+        false => measure(total, show),
+    }
+}
+
+/// Behind such a part. `of` counts all calls that used something, or may have.
+fn gap((total, known): (Measure<u64>, Known), of: usize) -> String {
+    match partial(total) {
+        true => format!(" ({} of {of} calls unknown)", known.unknown_calls),
+        false => String::new(),
+    }
+}
+
+fn units(used: Measure<u64>, known: &LowerBounds, of: usize) -> String {
+    let used = (used, known.quota_units);
+    bound(used, |n| count(n as usize, "unit")) + &gap(used, of)
 }
 
 pub(super) fn count(n: usize, unit: &str) -> String {
@@ -185,19 +206,37 @@ impl Agent {
 }
 
 impl Tokens {
-    fn text(&self) -> String {
-        let show = |n| measure(n, |n| n.to_string());
-        let all = [
+    fn all(&self) -> [Measure<u64>; 4] {
+        [
             self.input_tokens,
             self.cached_input_tokens,
             self.output_tokens,
             self.reasoning_tokens,
-        ];
-        if all[0].value().is_none() && all.iter().all(|n| *n == all[0]) {
-            return format!("tokens {}", show(all[0]));
+        ]
+    }
+
+    fn text(&self, known: &LowerBounds, of: usize) -> String {
+        let all = self.all();
+        if all[0].value().is_none() && !partial(all[0]) && all.iter().all(|n| *n == all[0]) {
+            return format!("tokens {}", measure(all[0], |n| n.to_string()));
         }
-        let [input, cached, output, reasoning] = all.map(show);
-        format!("tokens in {input}, cached {cached}, out {output}, reasoning {reasoning}")
+        let [input, cached, output, reasoning] = all;
+        let all = [
+            (input, known.input_tokens),
+            (cached, known.cached_input_tokens),
+            (output, known.output_tokens),
+            (reasoning, known.reasoning_tokens),
+        ];
+        // Mostly the same calls lack all four.
+        let gaps = all.map(|one| gap(one, of));
+        let same = gaps.iter().all(|gap| *gap == gaps[0]);
+        let show = |n: usize| {
+            let gap = if same { "" } else { &*gaps[n] };
+            bound(all[n], |n| n.to_string()) + gap
+        };
+        let [input, cached, output, reasoning] = [0, 1, 2, 3].map(show);
+        let gap = if same { &*gaps[0] } else { "" };
+        format!("tokens in {input}, cached {cached}, out {output}, reasoning {reasoning}{gap}")
     }
 }
 
@@ -237,14 +276,19 @@ impl Answers {
 }
 
 impl Usage {
+    fn partial(&self) -> bool {
+        partial(self.quota_units) || self.tokens.all().into_iter().any(partial)
+    }
+
     fn lines(&self, arm: &str) -> [String; 2] {
         let arm = plain(arm);
+        let (known, of) = (&self.lower_bounds, self.answers.work());
         [
             format!("{arm}   {}", self.answers.models()),
             format!(
                 "{arm}   {}   allowance used {}   calls for a summary {}   {LOST} {}   {}",
-                self.tokens.text(),
-                units(self.quota_units),
+                self.tokens.text(known, of),
+                units(self.quota_units, known, of),
                 measure(self.summary_calls, |n| n.to_string()),
                 measure(self.waiting_ms, duration),
                 count(self.second_attempts, "second attempt")
@@ -326,7 +370,8 @@ impl Provider {
             let asked = measure(self.summary_calls, |n| n.to_string());
             lines.push(format!("Calls for a summary of the conversation   {asked}"));
         }
-        lines.push(format!("Allowance used   {}", units(self.quota_units)));
+        let used = units(self.quota_units, &self.lower_bounds, self.answers.work());
+        lines.push(format!("Allowance used   {used}"));
         lines
     }
 }
@@ -519,7 +564,10 @@ impl Place {
             } else {
                 "Used"
             };
-            lines.push(format!("{all}   {}", tokens.text()));
+            let parts = || self.attempts.iter().filter_map(|a| a.provider.as_ref());
+            let known = LowerBounds::sum(parts().map(|part| part.lower_bounds));
+            let of = parts().map(|part| part.answers.work()).sum();
+            lines.push(format!("{all}   {}", tokens.text(&known, of)));
         }
         lines
     }
@@ -617,8 +665,15 @@ impl Report {
             ));
         }
         lines.extend(self.disturbed());
-        for (arm, usage) in used {
+        for (arm, usage) in &used {
             lines.extend(usage.iter().flat_map(|usage| usage.lines(arm)));
+        }
+        if used
+            .iter()
+            .filter_map(|row| row.1.as_ref())
+            .any(Usage::partial)
+        {
+            lines.push("Where it says at least, some calls have no number. That is only the known part and not a total, so do not compare it with another arm.".into());
         }
         if !common.is_empty() {
             let messages = common.iter().cloned().collect::<Vec<_>>().join(", ");
@@ -881,6 +936,29 @@ mod tests {
             .filter(|line| !line.contains("not recorded"))
             .collect();
         assert_eq!(found, expected);
+
+        // The known part of a total is no total.
+        let calls = Calls {
+            accepted: 2,
+            broken: 1,
+            ..Default::default()
+        };
+        let partial = Measure::unknown(Unknown::Partial);
+        let mut one = place(partial, vec![attempt(calls, known(0))]);
+        let lines = one.detail(&Missing::new());
+        let text = "tokens in at least 80, cached at least 60, out at least 40, reasoning at least 20 (1 of 3 calls unknown)";
+        assert_eq!(lines.last().unwrap(), &format!("Used   {text}"));
+        let units = "at least 10 units (1 of 3 calls unknown)";
+        assert!(lines.contains(&format!("Allowance used   {units}")));
+        let usage = Usage::new([&one].into_iter()).unwrap();
+        let used = format!("ordinary   {text}   allowance used {units}   calls");
+        assert!(usage.lines("ordinary")[1].starts_with(&used));
+        // A provider can leave out only some of the numbers.
+        let tokens = one.tokens.as_mut().unwrap();
+        tokens.output_tokens = known(7);
+        tokens.reasoning_tokens = Measure::unknown(Unknown::Unsupported);
+        let text = "Used   tokens in at least 80 (1 of 3 calls unknown), cached at least 60 (1 of 3 calls unknown), out 7, reasoning unknown (unsupported)";
+        assert_eq!(one.detail(&Missing::new()).last().unwrap(), text);
         let mut agent = Agent {
             harness_id: None,
             harness_version: None,

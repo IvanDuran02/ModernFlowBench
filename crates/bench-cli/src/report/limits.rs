@@ -1,8 +1,9 @@
-//! Limits that an attempt reached. They change no result, but a command can have
-//! failed because of one of them. Whoever compares the arms has to see that.
+//! Limits that an attempt reached. No result depends on this count, but a limit
+//! can have ended the work or made a command fail. Whoever compares the arms has
+//! to see that.
 use super::{Place, Report, render::count};
-use crate::{preset::Preset, render::plain};
-use modernflowbench_core::suite::{Grade, Trial};
+use crate::{preset::Preset, render::plain, trial::harness::TOO_MANY};
+use modernflowbench_core::suite::{End, Grade, Trial};
 use serde::Serialize;
 
 /// What the sandbox of an agent allows.
@@ -30,19 +31,30 @@ pub(super) struct Reached {
     pub oom_kills: Option<u64>,
     /// How many the verifier allows, if it refused the edit one.
     pub verifier_processes: Option<u64>,
+    /// How many the plan allows, if the agent wanted one more. That ended it.
+    pub calls: Option<u64>,
 }
 
 impl Reached {
-    pub fn new(trial: &Trial, grade: &Grade) -> Self {
+    /// `calls` is what the plan allows.
+    pub fn new(calls: u64, trial: &Trial, grade: &Grade) -> Self {
+        let report = trial.report();
+        // An attempt can also be refused for other reasons, even after its last call.
+        let capped = report.end == End::Refused && report.detail.as_deref() == Some(TOO_MANY);
         Self {
-            refused_processes: trial.report().refused_processes,
-            oom_kills: trial.report().oom_kills,
+            refused_processes: report.refused_processes,
+            oom_kills: report.oom_kills,
             verifier_processes: grade.refused(),
+            calls: capped.then_some(calls),
         }
     }
 
     pub fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        if let Some(most) = self.calls {
+            let most = count(most as usize, "call");
+            lines.push(format!("The agent wanted more than the {most} to the model that the plan allows. That ended its work."));
+        }
         let times = |n: u64| count(usize::try_from(n).unwrap_or(usize::MAX), "time");
         if let Some(n) = self.refused_processes.filter(|n| *n > 0) {
             let times = times(n);
@@ -76,6 +88,7 @@ pub(super) struct Limited {
     processes: usize,
     memory: usize,
     verifier_processes: usize,
+    calls: usize,
     /// Nobody could read one of the two counters of the agent.
     unknown: usize,
 }
@@ -95,11 +108,17 @@ impl Limited {
             processes: count(|r| r.refused_processes.is_some_and(|n| n > 0)),
             memory: count(|r| r.oom_kills.is_some_and(|n| n > 0)),
             verifier_processes: count(|r| r.verifier_processes.is_some()),
+            calls: count(|r| r.calls.is_some()),
             unknown: count(|r| r.refused_processes.is_none() || r.oom_kills.is_none()),
         })
     }
-    fn reached(self) -> [usize; 3] {
-        [self.processes, self.memory, self.verifier_processes]
+    fn reached(self) -> [usize; 4] {
+        [
+            self.processes,
+            self.memory,
+            self.verifier_processes,
+            self.calls,
+        ]
     }
 }
 
@@ -116,13 +135,17 @@ fn places(arms: &[Row<'_>], what: fn(&Limited) -> usize) -> Option<String> {
     affected.then(|| rows.collect::<Vec<_>>().join(", "))
 }
 
-/// `most` is what the verifier allows.
-fn lines(arms: &[Row<'_>], sizes: Sizes, most: Option<u64>) -> Vec<String> {
+/// `most` is what the verifier allows, and `calls` what the plan does.
+fn lines(arms: &[Row<'_>], sizes: Sizes, most: Option<u64>, calls: Option<u64>) -> Vec<String> {
     let Sizes {
         processes,
         memory_mib,
     } = sizes;
     let mut lines = Vec::new();
+    if let (Some(places), Some(calls)) = (places(arms, |l| l.calls), calls) {
+        let calls = count(calls as usize, "call");
+        lines.push(format!("Agents wanted more than the {calls} to the model that the plan allows: {places}. That ended their work."));
+    }
     if let Some(places) = places(arms, |l| l.processes) {
         lines.push(format!("Agents reached their limit of {processes} processes and threads: {places}. A command can have failed because of this limit, and not because of its work."));
     }
@@ -160,9 +183,10 @@ impl Report {
             let limited = Limited::new(own()).unwrap_or_default();
             (&**arm, own().count(), limited)
         });
-        let most = all().flat_map(|place| &place.attempts);
-        let most = most.filter_map(|a| a.limits?.verifier_processes).max();
-        lines(&arms.collect::<Vec<_>>(), agent.limits, most)
+        let found = || all().flat_map(|p| &p.attempts).filter_map(|a| a.limits);
+        let most = found().filter_map(|limits| limits.verifier_processes).max();
+        let calls = found().filter_map(|limits| limits.calls).max();
+        lines(&arms.collect::<Vec<_>>(), agent.limits, most, calls)
     }
 }
 
@@ -183,6 +207,7 @@ mod tests {
             refused_processes,
             oom_kills,
             verifier_processes,
+            calls: None,
         }
     }
 
@@ -208,6 +233,10 @@ mod tests {
         assert_eq!(all.len(), 3);
         assert!(all[0].contains(" 1 time,") && all[1].ends_with(" 2 times."));
         assert!(all[2].contains(" 1024 processes and threads "));
+        let mut capped = reached(Some(0), Some(0), None);
+        capped.calls = Some(80);
+        let text = "The agent wanted more than the 80 calls to the model that the plan allows. That ended its work.";
+        assert_eq!(capped.lines(), [text]);
     }
 
     #[test]
@@ -229,6 +258,10 @@ mod tests {
             ]),
             row(&[nothing, reached(None, Some(0), Some(64))]),
             row(&[reached(Some(0), None, None)]),
+            row(&[Reached {
+                calls: Some(80),
+                ..nothing
+            }]),
             row(&[nothing]),
             // Nobody has launched it.
             row(&[]),
@@ -237,10 +270,11 @@ mod tests {
             processes: 2,
             memory: 1,
             verifier_processes: 1,
+            calls: 1,
             unknown: 2,
         };
         assert_eq!(Limited::new(places.iter()), Some(expected));
-        assert_eq!(Limited::new(places[5..].iter()), None);
+        assert_eq!(Limited::new(places[6..].iter()), None);
     }
     #[test]
     fn arms_that_reach_a_limit_equally_often_are_named_as_well() {
@@ -252,15 +286,21 @@ mod tests {
             processes,
             memory,
             unknown,
-            verifier_processes: 0,
+            ..Limited::default()
         };
-        let said = |a, b| lines(&[("a", 4, a), ("b", 1, b)], sizes, None);
+        let said = |a, b| lines(&[("a", 4, a), ("b", 1, b)], sizes, None, Some(80));
         assert!(said(with(0, 0, 0), with(0, 0, 0)).is_empty());
         let [line] = &said(with(1, 0, 0), with(1, 0, 0))[..] else {
             panic!()
         };
         let named = "1024 processes and threads: a at 1 of 4 places, b at 1 of 1 place. ";
         assert!(line.contains(named), "{line}");
+        let capped = Limited {
+            calls: 1,
+            ..Limited::default()
+        };
+        let named = "Agents wanted more than the 80 calls to the model that the plan allows: a at 1 of 4 places, b at 1 of 1 place. That ended their work.";
+        assert_eq!(said(capped, capped), [named]);
         // Two limits, each equally often.
         assert_eq!(said(with(1, 2, 0), with(1, 2, 0)).len(), 2);
         let uneven = "The arms did not reach these limits equally often";
@@ -268,6 +308,7 @@ mod tests {
             (with(2, 0, 0), with(1, 0, 0)),
             (with(0, 0, 0), with(0, 1, 0)),
             (with(1, 0, 0), with(0, 1, 0)),
+            (with(0, 0, 0), capped),
         ] {
             let found = said(a, b);
             assert!(found.last().unwrap().starts_with(uneven), "{found:?}");

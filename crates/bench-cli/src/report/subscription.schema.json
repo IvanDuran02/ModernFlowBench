@@ -91,11 +91,12 @@
         "limits": {
           "description":"Places with at least one such attempt.",
           "type":"object","additionalProperties":false,
-          "required":["processes","memory","verifier_processes","unknown"],
+          "required":["processes","memory","verifier_processes","calls","unknown"],
           "properties":{
             "processes": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
             "memory": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
             "verifier_processes": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
+            "calls": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
             "unknown": {"$ref":"urn:mfb:private-report:1#/$defs/uint"}
           }
         },
@@ -146,11 +147,12 @@
         "provider": {"$ref":"#/$defs/provider"},
         "limits": {
           "type":"object","additionalProperties":false,
-          "required":["refused_processes","oom_kills","verifier_processes"],
+          "required":["refused_processes","oom_kills","verifier_processes","calls"],
           "properties":{
             "refused_processes": {"oneOf":[{"type":"null"},{"$ref":"urn:mfb:private-report:1#/$defs/uint"}]},
             "oom_kills": {"oneOf":[{"type":"null"},{"$ref":"urn:mfb:private-report:1#/$defs/uint"}]},
-            "verifier_processes": {"type":["integer","null"],"minimum":1,"maximum":1024}
+            "verifier_processes": {"type":["integer","null"],"minimum":1,"maximum":1024},
+            "calls": {"type":["integer","null"],"minimum":1,"maximum":10000}
           }
         },
         "grading": {
@@ -166,7 +168,7 @@
     },
     "provider": {
       "type":"object","additionalProperties":false,
-      "required":["elapsed","gap_ms","waiting_ms","returned_ms","excused_timeout","unanswered","quota_units","summary_calls","limit","calls","models","unnamed_calls"],
+      "required":["elapsed","gap_ms","waiting_ms","returned_ms","excused_timeout","unanswered","quota_units","lower_bounds","summary_calls","limit","calls","models","unnamed_calls"],
       "properties":{
         "elapsed": {"$ref":"urn:mfb:private-report:1#/$defs/elapsed"},
         "gap_ms": {"$ref":"#/$defs/measure"},
@@ -175,6 +177,7 @@
         "excused_timeout": {"type":"boolean"},
         "unanswered": {"type":"boolean"},
         "quota_units": {"$ref":"#/$defs/measure"},
+        "lower_bounds": {"$ref":"#/$defs/lower_bounds"},
         "summary_calls": {"$ref":"#/$defs/measure"},
         "limit": {"enum":[null,"rate","allowance"]},
         "calls": {"$ref":"#/$defs/calls"},
@@ -184,7 +187,7 @@
     },
     "usage": {
       "type":"object","additionalProperties":false,
-      "required":["second_attempts","waiting_ms","returned_ms","excused_timeouts","unanswered","quota_units","summary_calls","input_tokens","cached_input_tokens","output_tokens","reasoning_tokens","calls","models","unnamed_calls"],
+      "required":["second_attempts","waiting_ms","returned_ms","excused_timeouts","unanswered","quota_units","lower_bounds","summary_calls","input_tokens","cached_input_tokens","output_tokens","reasoning_tokens","calls","models","unnamed_calls"],
       "properties":{
         "second_attempts": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
         "waiting_ms": {"$ref":"#/$defs/measure"},
@@ -192,6 +195,7 @@
         "excused_timeouts": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
         "unanswered": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
         "quota_units": {"$ref":"#/$defs/measure"},
+        "lower_bounds": {"$ref":"#/$defs/lower_bounds"},
         "summary_calls": {"$ref":"#/$defs/measure"},
         "input_tokens": {"$ref":"#/$defs/measure"},
         "cached_input_tokens": {"$ref":"#/$defs/measure"},
@@ -210,6 +214,26 @@
         "cached_input_tokens": {"$ref":"#/$defs/measure"},
         "output_tokens": {"$ref":"#/$defs/measure"},
         "reasoning_tokens": {"$ref":"#/$defs/measure"}
+      }
+    },
+    "lower_bounds": {
+      "type":"object","additionalProperties":false,
+      "required":["input_tokens","cached_input_tokens","output_tokens","reasoning_tokens","quota_units"],
+      "properties":{
+        "input_tokens": {"$ref":"#/$defs/known"},
+        "cached_input_tokens": {"$ref":"#/$defs/known"},
+        "output_tokens": {"$ref":"#/$defs/known"},
+        "reasoning_tokens": {"$ref":"#/$defs/known"},
+        "quota_units": {"$ref":"#/$defs/known"}
+      }
+    },
+    "known": {
+      "description":"The known part of a total, and how many calls lack the number.",
+      "type":"object","additionalProperties":false,
+      "required":["at_least","unknown_calls"],
+      "properties":{
+        "at_least": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
+        "unknown_calls": {"$ref":"urn:mfb:private-report:1#/$defs/uint"}
       }
     },
     "calls": {

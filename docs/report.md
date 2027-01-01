@@ -19,17 +19,18 @@ With more than one round, first average each task over its usable pairs. A task 
 
 ## Limits of a run
 
-An attempt can reach a limit of its sandbox, or the edit one of the verifier. Then the report says so right behind the results, in text and HTML, also if the work was collected and also if every arm is affected:
+An attempt can reach the limit on calls of its plan or a limit of its sandbox, or the edit one of the verifier. Then the report says so right behind the results, in text and HTML, also if the work was collected and also if every arm is affected:
 
 | Limit | What happened | What it can mean |
 | --- | --- | --- |
+| Calls to the model | The agent wanted one more than `calls_per_attempt`. | That ended its work, so the attempt counts as failed. |
 | Processes and threads of the agent | The kernel refused one. | A command can have failed because of this limit, and not because of its work. |
 | Memory of the agent | The kernel stopped one of its processes. | The same. |
 | Processes and threads of the verifier | The [edit needed more](grading.md#when-an-edit-uses-up-all-processes) than the verifier allows. | What is missing because of that counts like any other missing answer. |
 
-Each line names the limit and the number of places of every arm. If the arms did not reach these limits equally often, one more sentence says that a difference between them can come from that. None of this changes a result. Places where nobody could read the numbers, for example after a crash of `bench`, are counted in a line of their own, because unknown is not the same as no.
+Each line names the limit and the number of places of every arm. If the arms did not reach these limits equally often, one more sentence says that a difference between them can come from that. These lines only explain results and change none. Places where nobody could read the numbers, for example after a crash of `bench`, are counted in a line of their own, because unknown is not the same as no.
 
-If you see one of the first two lines, raise `processes` or `memory_mib` in the [agent file](commands.md#the-agent-file-agent-preset-1) before you start the next plan.
+If you see one of the first three lines, raise `calls_per_attempt`, `processes` or `memory_mib` in the [agent file](commands.md#the-agent-file-agent-preset-1) before you start the next plan.
 
 ## Read or export
 
@@ -81,13 +82,14 @@ A run of `bench run` goes through a subscription and can give a place a second a
 | Place `provisional` | True only in an open run. The attempt has no grade yet, or the run can still [repeat its grade](grading.md#grading-again-after-other-programs). Without a grade, `status` and `reason` are what can be said without the verifier, mostly `invalid` and `grader`. Text, HTML and JUnit add "not final" |
 | Attempt `grading` | `grades` counts the first grade and its repeats, at most 3. `disturbed_by` is `processors` or `memory` if other programs got in the way of the last one as well, otherwise null. Missing in an open run and in a regrade |
 | Arm `grading` | The same over all attempts of this arm: `graded_again` counts those with more than one grade, `without_verdict` those that have no verdict because of other programs. A slow solution reaches a limit under load more often, so compare these numbers between the arms before you compare results. Text and HTML do so if any of them isn't zero, and include the third arm |
-| Attempt `limits` | `refused_processes` is how often the kernel refused the agent a process or thread, `oom_kills` how often it stopped one of its processes for lack of memory. Both are null if nobody could read them. `verifier_processes` is how many the verifier allows, if the edit needed more, otherwise null |
-| Arm `limits` | The number of places with at least one such attempt, for the limit on `processes`, on `memory` and on `verifier_processes`. `unknown` counts places where nobody could read at least one of the first two |
+| Attempt `limits` | `refused_processes` is how often the kernel refused the agent a process or thread, `oom_kills` how often it stopped one of its processes for lack of memory. Both are null if nobody could read them. `verifier_processes` is how many the verifier allows, if the edit needed more, otherwise null. `calls` is how many calls the plan allows, if the agent wanted one more and that ended its work, otherwise null. An `end` of `refused` alone does not say that, because it has [other causes](trials.md#how-a-trial-ends) as well |
+| Arm `limits` | The number of places with at least one such attempt, for the limit on `processes`, on `memory`, on `verifier_processes` and on `calls`. `unknown` counts places where nobody could read at least one of the first two |
 | `attempts` | Up to two entries. The second exists only if a limit of the provider ended the first |
 | Attempt `provider.elapsed`, `waiting_ms` | Time of this attempt, and the part of it spent [waiting until the provider could take a request](trials.md#subscription-trials). A call whose [reply broke off](trials.md#a-reply-that-breaks-off) counts as waiting, with the pause after it. Waiting for an ordinary answer does not. That is the time in the model, which `activity.split` has as `model_ms` |
 | Attempt `provider.returned_ms`, `excused_timeout` | How far the waiting has [moved the deadline](trials.md#time-spent-waiting-for-the-provider), and whether the attempt ran out of time after waiting longer than that. The elapsed time contains all of the waiting, also what came back |
 | Attempt `provider.unanswered` | Whether the attempt has no verdict because an [answer of the provider did not arrive](commands.md#run-the-comparison). Its place gets no other try |
 | Attempt `provider.quota_units` | How much of the allowance the calls of this attempt used, as the provider says |
+| `provider.lower_bounds` | The known part of each total of an attempt or of an arm, for the four kinds of tokens and for `quota_units`. `at_least` is the sum over the calls that have this number, and `unknown_calls` counts those without it. If that is not 0, `at_least` is no total, so never compare it with another arm |
 | `provider.summary_calls` | How many of the accepted calls asked for a [summary of the conversation](opencode.md#long-tasks). `unsupported` if the run does not say, as in an earlier version |
 | `provider.gap_ms` | From the end of the first attempt to the start of the second. Not applicable for the first, missing if the computer was restarted |
 | `provider.limit` | `rate` or `allowance` if the provider clearly refused a call because of that limit and this ended the attempt, otherwise null. With OpenCode Go, a status 429 counts as a [reply that broke off](trials.md#a-reply-that-breaks-off) unless it says that the allowance is used up |
@@ -95,7 +97,7 @@ A run of `bench run` goes through a subscription and can give a place a second a
 | `models`, `unnamed_calls` | The names that the provider gives in its answers, each with its number of calls. Accepted calls without a usable name are unnamed, and so are those whose reply broke off or whose end is unknown |
 | Arm `provider` | `second_attempts`, `waiting_ms`, `returned_ms`, `excused_timeouts`, `unanswered`, `quota_units`, `summary_calls`, tokens, calls and names over all attempts of this arm. `unanswered` is the number of places that were lost without an answer. Text and HTML show it next to the result of the comparison, with the returned time and the excused timeouts of each arm, because an arm that asks more often can wait or lose more often |
 
-Each of these numbers has a `value` or a `reason`. As soon as one call lacks a number, the total is unknown, and `partial` if other calls have it. Refused and unsent calls use no tokens and none of the allowance. The [reasons of a trial](trials.md#reported-usage) explain the rest.
+Each of these numbers has a `value` or a `reason`. As soon as one call lacks a number, the total is unknown, and `partial` if other calls have it. Then text and HTML show the known part, for example "at least 1200 units (1 of 326 calls unknown)", and say that it is not a total. Refused and unsent calls use no tokens and none of the allowance. The [reasons of a trial](trials.md#reported-usage) explain the rest.
 
 Text and HTML say so if the arms got answers under different names. Compare the name in the answers with the one in the requests yourself. A provider can leave out a prefix or add a release, and its name does not prove which release worked. That is why such a run has no matched difference yet.
 

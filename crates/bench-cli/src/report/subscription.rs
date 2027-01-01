@@ -96,8 +96,9 @@ impl Answers {
         sum
     }
 
-    fn worked(&self) -> bool {
-        self.calls.accepted + self.calls.broken + self.calls.uncertain > 0
+    /// Calls that used something, or may have.
+    pub fn work(&self) -> usize {
+        self.calls.accepted + self.calls.broken + self.calls.uncertain
     }
 }
 
@@ -107,6 +108,63 @@ fn named(models: BTreeMap<&str, usize>) -> Vec<Model> {
         calls,
     };
     models.into_iter().map(model).collect()
+}
+
+/// What the calls with a number add up to. The total is at least that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(super) struct Known {
+    pub at_least: u64,
+    /// Calls that the provider worked on, or may have, without this number.
+    pub unknown_calls: usize,
+}
+
+impl Known {
+    fn new(one: Measure<u64>) -> Self {
+        Self {
+            at_least: one.value().copied().unwrap_or(0),
+            unknown_calls: one.value().is_none().into(),
+        }
+    }
+
+    fn and(self, other: Self) -> Self {
+        Self {
+            // It stays true and a number that every reader of JSON can hold.
+            at_least: (self.at_least + other.at_least).min((1 << 53) - 1),
+            unknown_calls: self.unknown_calls + other.unknown_calls,
+        }
+    }
+}
+
+/// Next to the totals, never in their place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(super) struct LowerBounds {
+    pub input_tokens: Known,
+    pub cached_input_tokens: Known,
+    pub output_tokens: Known,
+    pub reasoning_tokens: Known,
+    pub quota_units: Known,
+}
+
+impl LowerBounds {
+    fn new(call: &ProviderCall) -> Self {
+        Self {
+            input_tokens: Known::new(call.input_tokens),
+            cached_input_tokens: Known::new(call.cached_input_tokens),
+            output_tokens: Known::new(call.output_tokens),
+            reasoning_tokens: Known::new(call.reasoning_tokens),
+            quota_units: Known::new(call.quota_units),
+        }
+    }
+
+    pub fn sum(parts: impl Iterator<Item = Self>) -> Self {
+        parts.fold(Self::default(), |sum, part| Self {
+            input_tokens: sum.input_tokens.and(part.input_tokens),
+            cached_input_tokens: sum.cached_input_tokens.and(part.cached_input_tokens),
+            output_tokens: sum.output_tokens.and(part.output_tokens),
+            reasoning_tokens: sum.reasoning_tokens.and(part.reasoning_tokens),
+            quota_units: sum.quota_units.and(part.quota_units),
+        })
+    }
 }
 
 /// One attempt at a place.
@@ -125,6 +183,7 @@ pub(super) struct Provider {
     pub unanswered: bool,
     /// How much of the allowance the calls used, in the provider's own unit.
     pub quota_units: Measure<u64>,
+    pub lower_bounds: LowerBounds,
     /// Accepted calls in which the harness asked for a summary.
     pub summary_calls: Measure<u64>,
     /// The limit that ended this attempt.
@@ -177,6 +236,7 @@ impl Provider {
                 && waited.is_some_and(|ms| plan.excuses(ms)),
             unanswered: trial.unanswered(),
             quota_units: Measure::sum(provider.work().map(|call| call.quota_units))?,
+            lower_bounds: LowerBounds::sum(provider.work().map(LowerBounds::new)),
             summary_calls: Measure::sum(accepted.map(summary))?,
             limit: provider.provider_limit,
             answers,
@@ -225,6 +285,7 @@ pub(super) struct Usage {
     pub excused_timeouts: usize,
     pub unanswered: usize,
     pub quota_units: Measure<u64>,
+    pub lower_bounds: LowerBounds,
     pub summary_calls: Measure<u64>,
     #[serde(flatten)]
     pub tokens: Tokens,
@@ -242,11 +303,11 @@ impl Usage {
             let here = &attempts[before..];
             second_attempts += here.len().saturating_sub(1);
             // As within a place, no work is no gap in the total.
-            if here.iter().any(|a| a.answers.worked()) {
+            if here.iter().any(|a| a.answers.work() > 0) {
                 tokens.push(place.tokens.as_ref().ok_or(Refusal::Mismatch)?);
             }
         }
-        let worked = attempts.iter().filter(|a| a.answers.worked());
+        let worked = attempts.iter().filter(|a| a.answers.work() > 0);
         let answered = attempts.iter().filter(|a| a.answers.calls.accepted > 0);
         Ok(Self {
             second_attempts,
@@ -255,6 +316,7 @@ impl Usage {
             excused_timeouts: attempts.iter().filter(|a| a.excused_timeout).count(),
             unanswered: attempts.iter().filter(|a| a.unanswered).count(),
             quota_units: Measure::sum(worked.map(|a| a.quota_units))?,
+            lower_bounds: LowerBounds::sum(attempts.iter().map(|a| a.lower_bounds)),
             summary_calls: Measure::sum(answered.map(|a| a.summary_calls))?,
             tokens: Tokens::sum(&tokens)?,
             answers: Answers::sum(attempts.iter().map(|a| &a.answers)),
@@ -278,8 +340,12 @@ pub(super) mod tests {
     }
 
     pub(in crate::report) fn attempt(calls: Calls, waiting_ms: Measure<u64>) -> Attempt {
-        let worked = calls.accepted + calls.broken + calls.uncertain;
-        let accepted = calls.accepted;
+        let (accepted, lost) = (calls.accepted, calls.broken + calls.uncertain);
+        let worked = accepted + lost;
+        let bound = |each: u64| Known {
+            at_least: each * accepted as u64,
+            unknown_calls: lost,
+        };
         Attempt {
             provider: Some(Provider {
                 elapsed: Time::new(Some(1500), Some(0), None),
@@ -288,9 +354,17 @@ pub(super) mod tests {
                 returned_ms: waiting_ms,
                 excused_timeout: false,
                 unanswered: false,
-                quota_units: match worked == accepted {
-                    true => known(5 * accepted as u64),
-                    false => Measure::unknown(Missing::Missing),
+                quota_units: match (accepted, lost) {
+                    (_, 0) => known(5 * accepted as u64),
+                    (0, _) => Measure::unknown(Missing::Missing),
+                    _ => Measure::unknown(Missing::Partial),
+                },
+                lower_bounds: LowerBounds {
+                    input_tokens: bound(40),
+                    cached_input_tokens: bound(30),
+                    output_tokens: bound(20),
+                    reasoning_tokens: bound(10),
+                    quota_units: bound(5),
                 },
                 summary_calls: known(0),
                 limit: None,
@@ -305,6 +379,7 @@ pub(super) mod tests {
                 refused_processes: Some(0),
                 oom_kills: Some(0),
                 verifier_processes: None,
+                calls: None,
             }),
             end: End::Collected,
             operations: worked,
@@ -492,6 +567,18 @@ pub(super) mod tests {
         let lost = || place(missing, vec![attempt(broken, known(3000))]);
         let used = sum(&[lost(), worked(known(10))]);
         assert_eq!(used.quota_units, partial);
+        let part = |at_least, unknown_calls| Known {
+            at_least,
+            unknown_calls,
+        };
+        let bounds = used.lower_bounds;
+        assert_eq!(
+            (bounds.quota_units, bounds.reasoning_tokens),
+            (part(5, 3), part(10, 3))
+        );
+        // Every reader of JSON can hold it.
+        let most = part((1 << 53) - 1, 1);
+        assert_eq!(most.and(part(1, 0)), most);
         let used = sum(&[lost(), idle(), lost()]);
         assert_eq!(
             (used.tokens.input_tokens, used.quota_units),

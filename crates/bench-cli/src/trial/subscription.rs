@@ -516,7 +516,7 @@ impl Talk<'_> {
                         Ok(ControlFlow::Continue(text))
                     };
                 }
-                Err(Limit::Exhausted) => return Err((End::Refused, "too many requests".into())),
+                Err(Limit::Exhausted) => return Err((End::Refused, harness::TOO_MANY.into())),
                 Err(Limit::Broken(retry_at)) => self.resend(to, retry_at)?,
                 Err(Limit::Unreachable) if outcome == CallOutcome::Unsent => self.reconnect(to)?,
                 Err(Limit::Throttled(until))

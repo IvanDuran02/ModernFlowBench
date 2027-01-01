@@ -873,7 +873,7 @@ verify({"result": "skipped", "outputs": {}}, [])
 for status in ("success", "failure", "cancelled"):
     rejected(verify, {"result": status, "outputs": {}}, [])
 rejected(verify, {"result": "skipped", "outputs": {"shard_1": "0"}}, [])
-for count, expected in [(1, 1), (64, 1), (65, 2), (769, 12)]:
+for count, expected in [(1, 1), (32, 1), (33, 2), (385, 12)]:
     sparse = list(range(2, 3 * count + 2, 3))
     assert shard_numbers(sparse) == shards[:expected], "scale jobs with selected entries"
     assert select(sparse, 1) == sparse[::expected], "start with the first selected entry"

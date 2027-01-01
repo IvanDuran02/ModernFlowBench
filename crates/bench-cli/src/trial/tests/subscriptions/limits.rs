@@ -636,6 +636,31 @@ fn a_later_end_has_to_leave_time_before_the_last_deadline_of_the_coordinator() {
     });
 }
 
+/// The provider usually needs a while. But in a plan of an earlier version the
+/// worker would pay for that.
+#[test]
+fn a_pause_before_a_repeat_is_only_long_if_the_time_comes_back() {
+    tests::RESEND_MS.set(subscription::RESEND_MS);
+    for (back, pauses) in [
+        (Some(600_000), [5_000, 30_000]),
+        (Some(0), [5_000, 30_000]),
+        (None, [1_000, 2_000]),
+    ] {
+        talking(|talk, _, _| {
+            let limit = TimeLimit {
+                first: i64::MAX / 2,
+                back,
+            };
+            talk.watch = Watch::new(Reading::now(), limit);
+            let shown = [1, 2].map(|in_a_row| {
+                talk.breaks.in_a_row = in_a_row;
+                talk.resend_ms()
+            });
+            assert_eq!(shown, pauses, "{back:?}");
+        });
+    }
+}
+
 #[test]
 fn a_new_limit_after_a_long_absence_does_not_earn_a_repeat() {
     let plan = fixture::subscription_plan();
@@ -935,6 +960,23 @@ fn queued_messages(stop: Stop) {
             Some(())
         });
     }
+}
+
+/// A wait inside of the write would be one in which nobody listens.
+#[test]
+fn a_slow_reader_only_gets_what_surely_fits() {
+    let (stream, _reader) = UnixStream::pair().unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let bytes = vec![b'x'; 1 << 20];
+    let error = loop {
+        match sandbox::offered(&stream, &bytes) {
+            Ok(n) => assert!(0 < n && n <= 1 << 16, "{n}"),
+            Err(error) => break error,
+        }
+    };
+    assert!(again(&error), "{error}");
 }
 
 /// The conversation is over once a reply cannot be delivered. A worker that

@@ -40,12 +40,10 @@ use recording::Recorder;
 use rusqlite::Connection;
 use sandbox::{Host, Spec, Systemd};
 use sha2::{Digest, Sha256};
-#[cfg(test)]
-use std::collections::BTreeSet;
 use std::{
     cell::RefCell,
     fs::{self, DirBuilder, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     ops::ControlFlow,
     os::unix::{fs::DirBuilderExt, net::UnixStream},
     path::{Path, PathBuf},
@@ -55,6 +53,8 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(test)]
+use std::{collections::BTreeSet, io::Write};
 use watch::{Mark, Reading, TimeLimit, Watch};
 
 pub use disks::{Visible, visible};
@@ -260,8 +260,6 @@ pub struct Runner<'p> {
     #[cfg(test)]
     crash: Option<&'static str>,
     lock: DirectoryLock,
-    /// See [`Self::lost_a_reply`].
-    lost: std::cell::Cell<bool>,
 }
 
 impl<'p> Runner<'p> {
@@ -348,7 +346,6 @@ impl<'p> Runner<'p> {
         );
         Ok(Self {
             lock: lock.inspect_err(|_| journal::discard(dir))?,
-            lost: Default::default(),
             dir: dir.into(),
             plan,
             run,
@@ -409,7 +406,6 @@ impl<'p> Runner<'p> {
             #[cfg(test)]
             crash: None,
             lock,
-            lost: Default::default(),
         };
         // What an earlier coordinator left has to end and be recorded, even if
         // no other worker can start with the files of today.
@@ -524,15 +520,6 @@ impl<'p> Runner<'p> {
         Ok(found.ok_or(Refusal::Format("cell"))?)
     }
 
-    /// The last attempt has a result, but nobody knows how its last call ended,
-    /// or whether the connection was still there. The record alone cannot say
-    /// that, because a slow model leaves the same call open. It looks nearly the
-    /// same as well if the last call had no time left to go.
-    #[must_use]
-    pub fn lost_a_reply(&self) -> bool {
-        self.lost.get()
-    }
-
     /// Receipts of all attempts so far, in order.
     pub fn receipts(&self) -> Result<Vec<Receipt>> {
         journal::receipts(&self.database()?)
@@ -614,7 +601,6 @@ impl<'p> Runner<'p> {
         cancel: &AtomicBool,
         on_wait: &mut dyn FnMut(Wait),
     ) -> Result<Trial> {
-        self.lost.set(false);
         self.recover()?;
         self.plan.check_controls()?;
         clean(self.plan, &self.worker)?;
@@ -877,8 +863,6 @@ impl<'p> Runner<'p> {
         let approval = inference.as_deref().map(Inference::approval);
         let left_early = closed && talk.goes_on(approval, |watch| room.ended(watch));
         let mut timing = talk.timing;
-        // Something can still spoil this answer, but the call stays open.
-        self.lost.set(timing.lost && ended.is_ok());
         let recorder = talk.recorder;
         let watch = talk.watch;
         timing.wait_ms = watch.waited_ms();
@@ -1004,6 +988,9 @@ impl<'p> Runner<'p> {
                 let killed = report.oom_kills.is_some_and(|kills| kills > 0);
                 let other = |text: &str| (End::Interrupted, text.to_owned());
                 let (end, detail) = match (end, report.exit_code) {
+                    (End::Timeout, _) if heard.unheard => {
+                        other("nobody could listen during a call")
+                    }
                     // Nobody may blame the model for a worker without memory.
                     _ if killed && timing.late => (End::Unsettled, detail),
                     _ if killed => (End::OutOfMemory, detail),
@@ -1022,9 +1009,6 @@ impl<'p> Runner<'p> {
                 (report.end, report.detail) = (end, Some(detail));
             }
             Err((end, detail)) => (report.end, report.detail) = (end, Some(detail)),
-        }
-        if report.end == End::Timeout && timing.unconnected {
-            self.lost.set(true);
         }
         drop(project);
         let evidence = recorder.map(|recorder| recorder.finish(&report, &watch, stopped.scratch));
@@ -1565,13 +1549,18 @@ impl Talk<'_> {
     fn send(&mut self, mut bytes: &[u8], inference: Option<&Inference<'_>>) -> Ended<()> {
         while !bytes.is_empty() {
             self.check(inference)?;
-            match self.stream.write(bytes) {
+            match sandbox::offered(self.stream, bytes) {
                 Ok(n) => bytes = &bytes[n..],
                 Err(error) if again(&error) => {
+                    // An answer can come at any moment of this wait.
                     let approval = inference.map(Inference::approval);
-                    if self.pending.is_some() && self.is_over(approval) {
+                    let listens = self.pending.is_some() && self.hear(approval);
+                    if self.heard.get_mut().unwrap().over() {
                         return Ok(());
                     }
+                    #[cfg(test)]
+                    tests::waiting();
+                    listen::writable(self.stream, listens);
                 }
                 Err(_) => return Err((End::Exited, "does not read".into())),
             }

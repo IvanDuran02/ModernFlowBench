@@ -937,27 +937,46 @@ impl Trial {
         calls.any(|call| call.quota_units == disputed)
     }
 
-    /// This attempt has no result because an answer of the provider did not
+    fn last_call(&self) -> Option<CallOutcome> {
+        let last = self.provider()?.calls.last();
+        last.map(|call| call.outcome)
+    }
+
+    /// This attempt has no verdict because an answer of the provider did not
     /// arrive, whatever the reason was. A limit is not among them, because the
     /// provider has said so, and neither is a model that was provably too slow.
-    /// If the last call never left, the connection was still missing at the end.
-    /// Nearly always: the record looks the same if an earlier call waited, for
-    /// whatever reason, and the time ran out right before the last one would
-    /// have left. That only stops a run that can go on.
     #[must_use]
-    pub fn cut_off(&self) -> bool {
-        let Some(provider) = self.provider() else {
-            return false;
-        };
-        let last = provider.calls.last().map(|call| call.outcome);
-        let unconnected = last == Some(CallOutcome::Unsent);
+    pub fn unanswered(&self) -> bool {
+        let limit = self.provider().and_then(|provider| provider.provider_limit);
         match self.report.end {
             End::Unsettled => true,
-            // There was no connection for too long.
-            End::Interrupted => provider.provider_limit.is_none() && unconnected,
-            // It was still missing when the time ran out.
-            End::Timeout => provider.waited_ms() > 0 && unconnected,
+            // There was no connection for too long. Nobody knows that of an
+            // attempt whose coordinator was lost.
+            End::Interrupted => {
+                let whole = self.report.duration_ms.is_some();
+                whole && limit.is_none() && self.last_call() == Some(CallOutcome::Unsent)
+            }
             _ => false,
+        }
+    }
+
+    /// Whether the last answer of the provider to this attempt is missing, also
+    /// if the attempt has a verdict. `None` if the attempt cannot tell, because
+    /// its worker got no task or its coordinator was lost.
+    ///
+    /// A worker can be done while its last call is open. Then a slow model looks
+    /// the same. So does a worker whose last request had no time left to go, next
+    /// to one that had no connection. That only stops a run that can go on.
+    #[must_use]
+    pub fn cut_off(&self) -> Option<bool> {
+        self.provider()?;
+        self.report.duration_ms?;
+        let last = self.last_call();
+        match self.report.end {
+            End::Cancelled => Some(false),
+            // An open call only makes it a timeout if the model was too slow.
+            End::Timeout => Some(last == Some(CallOutcome::Unsent)),
+            _ => Some(self.unanswered() || last == Some(CallOutcome::Uncertain)),
         }
     }
     #[must_use]

@@ -58,7 +58,7 @@ impl Speaker<'_> {
 /// One side calls the first one when it has come far enough, and the other side
 /// waits for that with the second one. A fixed time would be too short on a slow
 /// computer.
-fn signal() -> (
+pub(super) fn signal() -> (
     impl Fn() + Clone + Send + Sync + 'static,
     impl Fn() + Send + Sync + 'static,
 ) {
@@ -131,7 +131,7 @@ fn refusal() -> Outcome {
 }
 
 /// A good reply that no socket holds.
-fn long_reply(installed: bool) -> Outcome {
+pub(super) fn long_reply(installed: bool) -> Outcome {
     Outcome::Accepted {
         provider_key: Id::of(b"long"),
         units: None,
@@ -695,7 +695,7 @@ fn a_mistake_during_a_call_is_judged_when_the_call_has_ended() {
                     };
                     let trial = check((installed, 3, None), work, send, |_| (), &expected);
                     // Nobody knows whether the connection is still there.
-                    assert_eq!(trial.cut_off(), name == "no outcome", "{name}");
+                    assert_eq!(trial.cut_off(), Some(name == "no outcome"), "{name}");
                     if end == End::Interrupted {
                         assert_eq!(ended(&trial).1, harness::broken_exchange().1);
                     }

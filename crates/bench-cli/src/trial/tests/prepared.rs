@@ -645,7 +645,7 @@ fn a_changed_tool_does_not_hide_that_a_reply_was_lost() {
     let detail = format!("prepared tool changed: {CC}");
     assert_eq!(report.detail, Some(detail));
     assert_eq!(calls[0].outcome, CallOutcome::Uncertain);
-    assert!(runner.lost_a_reply());
+    assert_eq!(trial.cut_off(), Some(true));
 }
 
 #[test]

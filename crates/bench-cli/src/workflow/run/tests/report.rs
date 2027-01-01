@@ -279,8 +279,10 @@ fn a_report_shows_what_went_wrong_on_the_way() {
         Some(4) => (Simulated::Lost { units: 1 }, String::new()),
         _ => counted(n, "Model-1.5"),
     });
+    // One lost answer does not stop the command, but somebody does.
+    bench.stop_after_grade(troubled + 1, &visit);
     let shown = bench.go(How::First, &mut visit).unwrap();
-    assert_eq!(shown.halt, Some(Halt::Lost));
+    assert_eq!(shown.halt, Some(Halt::Cancelled));
     assert_eq!(places(shown.progress).0, troubled + 1);
 
     // An update, and then another model in the last place of `bare`.
@@ -309,6 +311,11 @@ fn a_report_shows_what_went_wrong_on_the_way() {
     report.export(&root.join(state)).unwrap();
     let json = json!(report);
     let (text, html) = (report.text(), report.html());
+    for (arm, lost) in [("ordinary", 1), ("current", 0), ("bare", 0)] {
+        let end = format!("lost without an answer {lost}");
+        let shown = |line: &str| line.trim().starts_with(arm) && line.ends_with(&end);
+        assert_eq!(text.lines().filter(|line| shown(line)).count(), 1, "{text}");
+    }
 
     let changes = json!([
         {"position":troubled + 1,"during_attempt":true},

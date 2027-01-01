@@ -1,7 +1,7 @@
 //! What `bench run` needs around the calls to OpenCode Go: the question for
 //! the key, a look at the allowance before every launch, and the sign-in to
 //! the ledger.
-use super::{Case, End, Key, NoKey, NotReady, OpenCodeGo, Sender, Window, key};
+use super::{Case, End, Key, NoKey, NotReady, OpenCodeGo, Sender, Used, Window, key};
 use crate::{
     broker::{self, Broker, Call, Error, Id, Left, Outcome, Route, Session, boot_ms},
     permission,
@@ -39,6 +39,8 @@ pub struct Connection {
     pub(super) tries: Duration,
     provider: Option<OpenCodeGo>,
     signed: Option<(Route, Id)>,
+    /// What the last look at the usage page has shown, if it could be read.
+    used: Option<Used>,
 }
 
 impl Connection {
@@ -53,23 +55,32 @@ impl Connection {
             tries: TRIES,
             provider: None,
             signed: None,
+            used: None,
         }
+    }
+
+    /// One try to read the usage page, or `None` without a key.
+    fn glance(&mut self) -> Option<Result<Window, End>> {
+        self.used = None;
+        let (began, stop) = (Instant::now(), &self.stop);
+        let seen = self.provider.as_mut()?.window(&mut || {
+            let left = LOOK.checked_sub(began.elapsed());
+            let left = left.filter(|_| !stop.load(Ordering::Relaxed))?;
+            let (send, reply) = (left, left);
+            Some(Left { send, reply })
+        });
+        Some(seen.map(|(window, used)| {
+            self.used = Some(used);
+            window
+        }))
     }
 
     /// The usage page. It is no model call, so it can be read again.
     fn look(&mut self) -> Result<(), String> {
-        let provider = self.provider.as_mut().ok_or("There is no connection.")?;
-        let stop = &self.stop;
         let began = Instant::now();
         loop {
-            let look = Instant::now();
-            let seen = provider.window(&mut || {
-                let left = LOOK.checked_sub(look.elapsed());
-                let left = left.filter(|_| !stop.load(Ordering::Relaxed))?;
-                let (send, reply) = (left, left);
-                Some(Left { send, reply })
-            });
-            match seen {
+            let stop = self.stop.clone();
+            match self.glance().ok_or("There is no connection.")? {
                 Ok(Window::Open) => return Ok(()),
                 Ok(Window::UsedUp(until)) => {
                     return Err(format!(
@@ -108,8 +119,8 @@ impl run::Provider for Connection {
             [
                 "After your yes, this program asks for your API key. It stays in",
                 "memory only, so each command asks again.",
-                "Before each run, the usage page of OpenCode Go is read. That is no",
-                "call to the model.",
+                "At the start, before each run and at the end, the usage page of",
+                "OpenCode Go is read. That is no call to the model.",
                 "If \"Use balance\" is on, a call can cost extra once the included",
                 "usage is used up. Turn it off on the page of OpenCode Go. This",
                 "program stops as soon as a reply says that its call cost extra. A",
@@ -179,6 +190,18 @@ impl run::Provider for Connection {
             return Err("The allowance of OpenCode Go was used up, and a new one has begun. Go on with bench resume.".into());
         }
         Ok(())
+    }
+
+    fn used(&mut self, now: bool) -> Vec<String> {
+        let over = self.stop.load(Ordering::Relaxed) || self.stopped().is_some();
+        if over || self.signed.is_none() {
+            return vec![];
+        }
+        // A page that could not be read a moment ago is not worth another wait.
+        if now && self.used.is_some() {
+            self.glance();
+        }
+        self.used.unwrap_or_default().lines()
     }
 
     fn seen(&mut self) -> Vec<String> {

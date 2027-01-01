@@ -102,6 +102,13 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
         often(MAX_BROKEN_REPLIES - 1)
     );
     entry("Repeats", &[&row, &all, "use up allowance or cost extra."]);
+    entry(
+        "Lost",
+        &[
+            "If the last answer of the provider to an agent never arrives, its place gets",
+            "no other try and the next agent starts, but two in a row stop the command.",
+        ],
+    );
     let most =
         format!("after the last run. No result is graded more than {MOST} times, for any arm.");
     entry(
@@ -136,6 +143,8 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
         "Meanwhile",
         &[
             "Do not update the system or its tools before the run is closed.",
+            "Keep this computer awake, for example with systemd-inhibit, because a sleep",
+            "can cost an agent its run.",
             "Ctrl+C stops it. What an agent at work did is then lost, but its run counts.",
         ],
     );

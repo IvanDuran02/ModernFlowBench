@@ -81,6 +81,9 @@ pub(super) struct Heard {
     pub full: bool,
     /// Somebody knows that only the bill is missing.
     told: bool,
+    /// Nobody could listen during a call, or look right after it while there was
+    /// time. The worker may have answered.
+    pub unheard: bool,
 }
 
 impl Heard {
@@ -168,6 +171,22 @@ fn either(stream: &UnixStream, other: Option<&UnixStream>) -> bool {
     other.is_some() && !ready[1].revents().is_empty()
 }
 
+/// Wait until the worker has read something, or has something to say if anybody
+/// listens, for a tick at most. Returns whether that was the case.
+pub(super) fn writable(stream: &UnixStream, listens: bool) -> bool {
+    let tick = Timespec {
+        tv_sec: 0,
+        tv_nsec: sandbox::TICK.as_nanos() as _,
+    };
+    let said = if listens {
+        PollFlags::IN
+    } else {
+        PollFlags::empty()
+    };
+    let mut ready = [PollFd::new(stream, PollFlags::OUT | said)];
+    poll(&mut ready, Some(&tick)).is_ok_and(|ready| ready > 0)
+}
+
 impl Ear<'_> {
     fn heard(&self) -> MutexGuard<'_, Heard> {
         self.heard.lock().unwrap()
@@ -203,6 +222,7 @@ impl Ear<'_> {
                 Ok(n) => heard.received.extend(&part[..n]),
                 Err(error) if again(&error) => {
                     heard.shut |= sandbox::deaf(self.stream);
+                    heard.unheard = false;
                     return true;
                 }
                 Err(_) => (heard.shut, heard.gone) = (true, true),
@@ -227,16 +247,20 @@ impl Ear<'_> {
 
     /// Listen while something else takes its time.
     fn during<T>(&self, work: impl FnOnce() -> T) -> T {
-        // Without a handle or a thread for it, the worker is heard later.
-        let Ok((working, ended)) = UnixStream::pair() else {
-            return work();
-        };
         thread::scope(|scope| {
-            let _ = thread::Builder::new().spawn_scoped(scope, || {
-                while self.hear() && !either(self.stream, Some(&ended)) {}
+            let listening = UnixStream::pair().and_then(|(working, ended)| {
+                #[cfg(test)]
+                super::tests::listening()?;
+                let listen = move || while self.hear() && !either(self.stream, Some(&ended)) {};
+                thread::Builder::new().spawn_scoped(scope, listen)?;
+                Ok(working)
             });
+            // Without a handle or a thread for it, the worker is heard later.
+            if listening.is_err() {
+                self.heard().unheard = true;
+            }
             let result = work();
-            drop(working);
+            drop(listening);
             result
         })
     }
@@ -258,12 +282,18 @@ impl Talk<'_> {
         }
     }
 
+    /// Take what the worker has said. Returns whether it can say more.
+    pub(super) fn hear(&self, approval: Option<Approval<'_>>) -> bool {
+        let more = self.ear(approval).hear();
+        #[cfg(test)]
+        super::tests::looked();
+        more
+    }
+
     /// Whether nothing more has to be sent for this worker. It has finished, or
     /// it could not even read a reply.
     pub(super) fn is_over(&self, approval: Option<Approval<'_>>) -> bool {
-        self.ear(approval).hear();
-        #[cfg(test)]
-        super::tests::looked();
+        self.hear(approval);
         self.heard.lock().unwrap().over()
     }
 

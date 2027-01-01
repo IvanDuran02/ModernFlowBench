@@ -19,7 +19,7 @@ The [agent file](commands.md#the-agent-file-agent-preset-1) needs exactly this a
 
 1. The question before the first run also says that a key will be asked for, that the usage page is read, and that a call can cost extra if **Use balance** is on. Turn it off on the page of OpenCode Go before you start.
 2. After your yes the agent and its tools are checked, which can take a few seconds. Then you are asked for the key and type it. It is not shown. **Until that question comes, everything you type is visible.** The program says so at the start of each command and right after your yes.
-3. The usage page is read then and again before each agent starts. If a limit is used up, or the page can't be read within a minute, no agent starts.
+3. The usage page is read then, again before each agent starts and once more at the end. If a limit is used up, or the page can't be read within a minute, no agent starts. Each time one line for each limit says how much of it is used.
 4. Agents run one after another. As soon as a reply says that its call was paid outside the subscription, nothing more is sent for this account, also not by `bench resume`. **A reply that breaks off or comes too late cannot say who paid.** The run then goes on within the approved number of calls, so several calls can cost extra before it stops. Only turning **Use balance** off prevents that.
 
 **Allowances have no names**, so the [record of the calls](broker.md#declared-subscriptions) counts them. One ends when the provider refuses a call because it is used up. The next one begins once the time that the provider named has passed and the usage page shows that calls are possible.
@@ -71,13 +71,13 @@ The first row that fits counts:
 | 400, 401, 402, 403, 404, 410, 413, 422, a redirect or anything unknown | `Uncertain` | **stops** |
 | Connection closed or reset after sending, or dead for about 30 seconds | `Broken` | goes on |
 | No complete reply in time, but the model was [still writing](trials.md#a-reply-that-comes-too-late) | `Late` | goes on, the attempt is a loss unless its agent [had already answered](trials.md#how-a-trial-ends) |
-| No complete reply in time | `Uncertain` | goes on with `bench resume` |
+| No complete reply in time | `Uncertain` | goes on, the place is lost unless its agent had already answered |
 | curl failed, the reply is too large | `Uncertain` | **stops** |
 | `Unsent` | `Unsent` | goes on, unless a program has changed or the request does not fit |
 
 - **`Broken`** means that no complete reply can come any more, although the call may have been paid. Only then can the same request be [sent again](trials.md#a-reply-that-breaks-off).
 - **Stops** means that no other attempt starts, because the next call would most likely end in the same way or could cost money. The connection itself sends nothing any more either. A new command starts with a new connection, so [`bench resume`](commands.md#run-the-comparison) takes the next place and most likely stops there again. Only a call that was paid outside is remembered.
-- **Goes on** is about the connection. If an attempt ends because an answer did not arrive, for example after the third `Broken` in a row, `bench run` stops as well, and `bench resume` goes on with the next place. The same holds if an agent was done but nobody knows what became of its last call.
+- **Goes on** is about the connection. If an attempt ends because its last answer did not arrive, for example after the third `Broken` in a row, the next one starts. The same holds if an agent was done but nobody knows what became of its last call. [After two in a row](commands.md#run-the-comparison) `bench run` stops as well, and `bench resume` goes on with the next place and counts from zero. If the command stops for another reason right after one lost answer, that answer still counts after `bench resume`.
 - `[DONE]` alone is not the end. The bill can follow it, so curl reads until the connection ends. If only `[DONE]` or `finish_reason` is missing, the form is unknown and the run stops. It would be the same after another try.
 - The key can be split over two pieces or written with an escape. So it is searched again in the joined reply and in the decoded arguments of each call.
 - **Only the documented form counts.** Each event is one line with one JSON object, `null` or `[DONE]`. Only the last one may be cut off, and only if no empty line follows it. Other fields beside `choices`, `usage` and `error` are ignored, because they only describe the reply, for example with its ID. Any other field that says something in a choice, a piece of text or a call stops the run, and so do a second choice, a call without ID or name and more than 256 calls in one reply. Otherwise something would be lost without a word, and the agent would get an empty or changed answer.
@@ -85,7 +85,7 @@ The first row that fits counts:
 - After each attempt the connection says how its calls ended, counted by our own names for each case. A connection that broke and a reply that took too long are always counted apart. If something helps to find the cause, it is added: the status, curl's exit code, or the name of the field that is missing or unknown. A name of a field that is not made of small letters and `_` is shown as `?`.
 - **Of a refusal, only `error.type` is ever shown,** for example `status 400, invalid_request_error`. It has to be 1 to 32 letters or `_` and must not contain the key. Otherwise only the status is shown. The message next to it can quote the request or name the account, so it is always dropped.
 
-The [usage page](https://opencode.ai/docs/console/go/#usage) says before a launch whether one of the three limits is used up. It is not a model call. If it can't be read or says anything unknown, nothing starts.
+The [usage page](https://opencode.ai/docs/console/go/#usage) says before a launch whether one of the three limits is used up. It is not a model call. If it can't be read or says anything unknown, nothing starts. The page also says how much of each limit is used, as a whole number of percent. We only show that. If it is missing or not between 0 and 100, we show that it is not known and go on.
 
 ## The key
 

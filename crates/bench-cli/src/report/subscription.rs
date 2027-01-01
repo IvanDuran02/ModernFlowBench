@@ -119,6 +119,8 @@ pub(super) struct Provider {
     pub returned_ms: Measure<u64>,
     /// It ran out of time, but it had to wait for longer than it got back.
     pub excused_timeout: bool,
+    /// It has no verdict because an answer of the provider did not arrive.
+    pub unanswered: bool,
     /// How much of the allowance the calls used, in the provider's own unit.
     pub quota_units: Measure<u64>,
     /// Accepted calls in which the harness asked for a summary.
@@ -171,6 +173,7 @@ impl Provider {
             returned_ms: waited.map_or(waiting_ms, |ms| Measure::known(plan.given_back_ms(ms))),
             excused_timeout: report.end == End::Timeout
                 && waited.is_some_and(|ms| plan.excuses(ms)),
+            unanswered: trial.unanswered(),
             quota_units: Measure::sum(provider.work().map(|call| call.quota_units))?,
             summary_calls: Measure::sum(accepted.map(summary))?,
             limit: provider.provider_limit,
@@ -218,6 +221,7 @@ pub(super) struct Usage {
     pub waiting_ms: Measure<u64>,
     pub returned_ms: Measure<u64>,
     pub excused_timeouts: usize,
+    pub unanswered: usize,
     pub quota_units: Measure<u64>,
     pub summary_calls: Measure<u64>,
     #[serde(flatten)]
@@ -247,6 +251,7 @@ impl Usage {
             waiting_ms: Measure::sum(attempts.iter().map(|a| a.waiting_ms))?,
             returned_ms: Measure::sum(attempts.iter().map(|a| a.returned_ms))?,
             excused_timeouts: attempts.iter().filter(|a| a.excused_timeout).count(),
+            unanswered: attempts.iter().filter(|a| a.unanswered).count(),
             quota_units: Measure::sum(worked.map(|a| a.quota_units))?,
             summary_calls: Measure::sum(answered.map(|a| a.summary_calls))?,
             tokens: Tokens::sum(&tokens)?,
@@ -280,6 +285,7 @@ pub(super) mod tests {
                 waiting_ms,
                 returned_ms: waiting_ms,
                 excused_timeout: false,
+                unanswered: false,
                 quota_units: match worked == accepted {
                     true => known(5 * accepted as u64),
                     false => Measure::unknown(Missing::Missing),
@@ -492,12 +498,15 @@ pub(super) mod tests {
         let mut late = attempt(accepted, known(700_000));
         let provider = late.provider.as_mut().unwrap();
         (provider.returned_ms, provider.excused_timeout) = (known(600_000), true);
-        let used = sum(&[worked(known(1)), place(known(1), vec![late]), idle()]);
+        let mut open = attempt(accepted, known(0));
+        open.provider.as_mut().unwrap().unanswered = true;
+        let [late, open] = [late, open].map(|one| place(known(1), vec![one]));
+        let used = sum(&[worked(known(1)), late, open, idle()]);
         assert_eq!(
             (used.waiting_ms, used.returned_ms),
             (known(700_150), known(600_150))
         );
-        assert_eq!(used.excused_timeouts, 1);
+        assert_eq!((used.excused_timeouts, used.unanswered), (1, 1));
 
         let both = vec![attempt(refused, known(1)), attempt(accepted, known(2))];
         let used = sum(&[worked(known(10)), place(known(5), both)]);

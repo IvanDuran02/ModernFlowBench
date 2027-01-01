@@ -468,7 +468,7 @@ fn a_connection_that_is_back_excuses_nothing() {
         let detail = report.detail.as_deref().unwrap();
         assert!(detail.starts_with("At the deadline the model"), "{detail}");
         assert_eq!(outcomes(&trial), [Unsent, CallOutcome::Uncertain]);
-        assert!(!runner.lost_a_reply());
+        assert_eq!(trial.cut_off(), Some(false));
         check_grade(runner, &fake, &plan, "task_timeout");
         Some(())
     });
@@ -509,7 +509,7 @@ fn a_first_try_that_lasts_until_the_deadline_is_no_excuse() {
         let longest = 62 + if earlier { 0 } else { 600 };
         assert_eq!(fake.0.seconds.load(Ordering::Relaxed), longest);
         // Nobody should lose one place after the other like this.
-        assert!(runner.lost_a_reply());
+        assert_eq!(trial.cut_off(), Some(true));
         assert_eq!(runner.turn().unwrap().unwrap().cell, 1);
         check_grade(runner, &fake, &plan, reason);
         Some(())
@@ -542,14 +542,14 @@ fn an_outage_that_began_earlier_is_never_a_loss() {
             assert_eq!(report.end, End::Timeout, "{report:?}");
             assert_eq!(outcomes(&trial), [Unsent, Unsent]);
             assert!(waited > BACK_MS, "{waited}");
-            assert!(runner.lost_a_reply());
+            assert_eq!(trial.cut_off(), Some(true));
             check_grade(runner, &fake, &plan, "infra");
         } else {
             assert_eq!(report.end, End::Collected, "{report:?}");
             assert_eq!(outcomes(&trial), [Unsent, Unsent, Accepted]);
             assert!(waited >= 1000 + 2500, "{waited}");
             assert!(left[2] >= Duration::from_secs(2), "{left:?}");
-            assert!(!runner.lost_a_reply());
+            assert_eq!(trial.cut_off(), Some(false));
             check_grade(runner, &fake, &plan, "requirement");
         }
         Some(())
@@ -584,7 +584,7 @@ fn an_outage_is_the_reason_even_if_the_time_ends_between_the_records() {
         assert_eq!(trial.report().end, End::Timeout);
         let detail = "The time ran out before there was a connection to the provider.";
         assert_eq!(trial.report().detail.as_deref(), Some(detail));
-        assert!(runner.lost_a_reply());
+        assert_eq!(trial.cut_off(), Some(true));
         check_grade(runner, &fake, &plan, "infra");
         Some(())
     });

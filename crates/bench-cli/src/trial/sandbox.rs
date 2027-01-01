@@ -150,6 +150,16 @@ pub(super) fn queued(mut stream: &UnixStream, part: &mut [u8]) -> std::io::Resul
     }
 }
 
+/// Write what fits now, without waiting for a slow reader. Once the kernel says
+/// that there is room, much more than this fits into an ordinary socket.
+pub(super) fn offered(mut stream: &UnixStream, bytes: &[u8]) -> std::io::Result<usize> {
+    let mut ready = [PollFd::new(stream, PollFlags::OUT)];
+    match poll(&mut ready, Some(&Timespec::default()))? {
+        0 => Err(std::io::ErrorKind::WouldBlock.into()),
+        _ => stream.write(&bytes[..bytes.len().min(1 << 16)]),
+    }
+}
+
 /// Whether the worker reads nothing any more. It may still run, but no reply
 /// could lead to an answer. Only a write can tell. An empty one sends nothing,
 /// but fails like a reply.

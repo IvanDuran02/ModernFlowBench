@@ -17,9 +17,10 @@ use modernflowbench_core::suite::{
     verification::{PROJECT_TESTS, Probe, RustTests},
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     fs,
     path::Path,
+    time::{Duration, Instant},
 };
 
 const ORIGINAL: &str = "n * 7";
@@ -603,34 +604,81 @@ fn answers(driver: &mut Project<'_>, tree: &Tree, inputs: &[&'static str]) -> Ve
 }
 
 /// Every CPU is busy with another service of the same user as long as this
-/// exists. A higher weight takes more of them from the verifier.
-struct Load(std::process::Child, String);
+/// exists. One process for each CPU is not enough: now and then the scheduler
+/// leaves one of them free for a while, and then a slow program is in time. With
+/// many more, the build runs out of time before the first question.
+struct Load {
+    service: std::process::Child,
+    unit: String,
+    /// When the service was busy for the first time, and its time until then.
+    busy: Option<(Instant, Duration)>,
+}
 
 impl Load {
     fn start() -> Self {
-        let cpus = std::thread::available_parallelism().unwrap();
         let unit = format!("mfb-lab-load-{}", std::process::id());
         let spin = "import os, sys\nfor _ in range(int(sys.argv[1]) - 1):\n    if not os.fork(): break\nwhile True: pass";
-        let child = std::process::Command::new("/usr/bin/systemd-run")
+        let service = std::process::Command::new("/usr/bin/systemd-run")
             .args(["--user", "--wait", "--collect", "--quiet"])
             .args(["-p", "CPUWeight=1000", "-p", "RuntimeMaxSec=120"])
             .arg(format!("--unit={unit}"))
             .args(["/usr/bin/python3", "-I", "-S", "-c", spin])
-            .arg(cpus.to_string())
+            .arg((2 * cpus()).to_string())
             .spawn()
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        Self(child, unit)
+        let mut load = Self {
+            service,
+            unit,
+            busy: None,
+        };
+        let start = Instant::now();
+        loop {
+            let before = load.used().map(|used| (Instant::now(), used));
+            std::thread::sleep(Duration::from_millis(100));
+            if before.is_some_and(|before| load.share(before) >= ENOUGH) {
+                load.busy = before;
+                return load;
+            }
+            assert!(start.elapsed().as_secs() < 20, "the load did not start");
+        }
+    }
+
+    /// The processor time of the service. Only a running one has a group.
+    fn used(&self) -> Option<Duration> {
+        let show = ["--user", "show", "-p", "ControlGroup", "--value"];
+        let shown = std::process::Command::new("/usr/bin/systemctl")
+            .args(show)
+            .arg(format!("{}.service", self.unit))
+            .output()
+            .unwrap();
+        let group = String::from_utf8(shown.stdout).unwrap();
+        let group = Some(group.trim()).filter(|group| !group.is_empty())?;
+        let stat = std::fs::read_to_string(format!("/sys/fs/cgroup{group}/cpu.stat")).ok()?;
+        let used = stat.lines().next()?.strip_prefix("usage_usec ")?;
+        Some(Duration::from_micros(used.parse().unwrap()))
+    }
+
+    /// The percentage of all CPUs that the service had since then.
+    fn share(&self, (since, before): (Instant, Duration)) -> u128 {
+        let used = self.used().expect("the load ended too early") - before;
+        100 * used.as_micros() / since.elapsed().as_micros() / cpus() as u128
     }
 }
 
 impl Drop for Load {
     fn drop(&mut self) {
-        let stop = ["--user", "stop", &self.1];
+        let stop = ["--user", "stop", &self.unit];
         let mut systemctl = std::process::Command::new("/usr/bin/systemctl");
         let _ = systemctl.args(stop).status();
-        let _ = self.0.wait();
+        let _ = self.service.wait();
     }
+}
+
+/// Less than this percentage of all CPUs is no load.
+const ENOUGH: u128 = 50;
+
+fn cpus() -> usize {
+    std::thread::available_parallelism().unwrap().get()
 }
 
 /// Load for every observation of the edit that has this source file. It is gone
@@ -638,7 +686,8 @@ impl Drop for Load {
 struct Loaded<'a, 'b> {
     driver: &'a mut Project<'b>,
     edit: &'a RefCell<Vec<u8>>,
-    times: &'a Cell<usize>,
+    /// What the load used in each of these observations.
+    shares: &'a RefCell<Vec<u128>>,
 }
 
 impl Driver for Loaded<'_, '_> {
@@ -650,9 +699,12 @@ impl Driver for Loaded<'_, '_> {
     }
     fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
         let load = (tree.files()[LIB].bytes() == *self.edit.borrow()).then(Load::start);
-        self.times
-            .set(self.times.get() + usize::from(load.is_some()));
-        self.driver.observe(tree, queries, seed)
+        let seen = self.driver.observe(tree, queries, seed);
+        let share = load.map(|load| load.share(load.busy.unwrap()));
+        // Only a question in time has a duration here.
+        println!("load in percent: {share:?}, {:?}", self.driver.slowest());
+        self.shares.borrow_mut().extend(share);
+        seen
     }
 }
 
@@ -691,7 +743,8 @@ fn load_from_outside_is_no_fault_of_a_solution() {
         }
     "#;
     // The kernel copies each packet to every one of these sockets and charges
-    // that to nobody, so it looks like others used the processors.
+    // that to nobody, so it looks like others used the processors. The smallest
+    // buffers, because on some computers 900 usual ones fill the memory limit.
     let packets = r#"
         if n == 10 {
             extern "C" {
@@ -704,6 +757,7 @@ fn load_from_outside_is_no_fault_of_a_solution() {
                 unsafe {
                     let s = socket(2, 2, 0);
                     assert_eq!(setsockopt(s, 1, 2, &1, 4), 0);
+                    assert_eq!(setsockopt(s, 1, 8, &1, 4), 0);
                     assert_eq!(bind(s, &port, 16), 0);
                 }
             }
@@ -723,18 +777,17 @@ fn load_from_outside_is_no_fault_of_a_solution() {
         let field = text.split_whitespace().nth(7).unwrap();
         field.parse::<usize>().unwrap()
     };
-    let cpus = std::thread::available_parallelism().unwrap().get();
     with_limits(&tree, probe, limits, 2, |driver| {
         let draft = f.propose(request(), driver).unwrap();
         let id = draft.digest().to_owned();
         let plan = draft.lock(&id).unwrap();
         let run = Run::new(&plan, setup()).unwrap();
         let start = &plan.start(&plan.schedule()[0].arm_id).unwrap().source;
-        let (edit, times) = (RefCell::default(), Cell::new(0));
+        let (edit, shares) = (RefCell::default(), RefCell::default());
         let mut driver = Loaded {
             driver,
             edit: &edit,
-            times: &times,
+            shares: &shares,
         };
         let mut grader = Grader::check(&plan, &run, stamp(), &mut driver).unwrap();
         for (i, (body, load, reason)) in [
@@ -757,7 +810,7 @@ fn load_from_outside_is_no_fault_of_a_solution() {
             let trial = run.record(&plan, report(i), Some(&edited)).unwrap();
             edit.replace(if load { source } else { vec![] });
             let mut attempt = || {
-                times.set(0);
+                shares.take();
                 let before = packet_time();
                 let grade = grader.grade(&trial).unwrap().unwrap();
                 (grade, packet_time() - before)
@@ -772,11 +825,16 @@ fn load_from_outside_is_no_fault_of_a_solution() {
             }
             if body == packets {
                 // Two questions of two seconds, and a tenth of all processors.
-                assert!(spent > 400 * cpus / 10, "{spent}");
+                assert!(spent > 400 * cpus() / 10, "{spent}");
             }
             let outcome = &grade.record()["outcome"];
             println!("{body}\nload {load}: {outcome}, {:?}", grade.outside());
-            assert_eq!(times.get(), if load { 2 } else { 0 });
+            let shares = shares.borrow();
+            assert_eq!(shares.len(), if load { 2 } else { 0 });
+            assert!(
+                shares.iter().all(|share| *share >= ENOUGH),
+                "the load did not last: {shares:?}"
+            );
             assert_eq!(outcome["reason"], reason);
             if body == optional {
                 assert_eq!(grade.record()["completion_ppm"], 500_000);

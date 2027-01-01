@@ -140,9 +140,10 @@ fn problem(stop: &Stop, request: &Request, result: &mut Value) -> Problem {
             let part = name.strip_prefix("/tools/");
             eprintln!("Changed     {}\n", shown(part.unwrap_or(name)));
         }
+        Stop::Archives(packages) => crate::commands::archives(packages, request.attended, 12),
         _ => {}
     }
-    super::lost(stop, request.json);
+    super::lost(stop, request.attended, request.json);
     let freezing = matches!(request.step, Step::Freeze(..));
     let problem = match stop {
         Stop::Stage(error) => stage(error, freezing),

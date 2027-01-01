@@ -27,6 +27,21 @@ time.sleep(0.1)
 result, peak = scan([*python, small])
 assert result.returncode == 0 and 16 * 1024 <= peak < 64 * 1024, (result, peak)
 
+read = Path.read_bytes
+looks = []
+
+
+def early(path):
+    """Show this script instead of the new process at first, as Linux sometimes does."""
+    looks.append(path.name)
+    return read(Path("/proc/self", path.name) if len(looks) < 4 else path)
+
+
+with patch.object(Path, "read_bytes", early):
+    result, peak = scan([*python, small])
+assert result.returncode == 0 and 16 * 1024 <= peak < 64 * 1024 and len(looks) > 4, (result, peak, looks)
+
+
 def refused(program):
     try:
         scan([*python, program])

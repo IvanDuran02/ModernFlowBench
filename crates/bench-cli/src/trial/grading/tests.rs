@@ -1006,6 +1006,13 @@ fn other_programs_leave_room_for_two_more_grades() {
     assert_eq!(store.pending().unwrap(), None);
     assert_eq!(store.progress().unwrap().graded, 2);
     assert_eq!(store.disturbed().unwrap(), [(receipt.clone(), 1)]);
+    // A regrade now would be in the way of the repeat.
+    let refused = checked.regrade(first.digest()).err();
+    let open = |error: &Error| {
+        let why = Refusal::Config("grade can be repeated");
+        matches!(error, Error::Refused(found) if *found == why)
+    };
+    assert!(refused.as_ref().is_some_and(open), "{refused:?}");
     // An agent without a result did not meet the verifier.
     assert!(checked.repeat(&receipts[2]).is_err());
     // The same controls would only show the same observation again.
@@ -1049,7 +1056,12 @@ fn other_programs_leave_room_for_two_more_grades() {
 }
 
 /// Add a grade as something else than this program could.
-fn forced(store: &Grades<'_>, trial: &Trial, grade: &Grade, previous: &Grade) -> Option<String> {
+fn forced(
+    store: &Grades<'_>,
+    trial: &Trial,
+    grade: &Grade,
+    previous: Option<&Grade>,
+) -> Option<String> {
     let mut db = store.database().unwrap();
     let tx = db.transaction().unwrap();
     journal::keep(&tx, grade.objects()).unwrap();
@@ -1059,7 +1071,7 @@ fn forced(store: &Grades<'_>, trial: &Trial, grade: &Grade, previous: &Grade) ->
         trial.capture(),
         grade.record()["verifier_digest"].as_str(),
         grade.original(),
-        previous.digest()
+        previous.map(Grade::digest)
     ];
     let added = tx.execute("INSERT INTO grade VALUES(?,?,?,?,?,?)", row);
     tx.commit().unwrap();
@@ -1094,7 +1106,7 @@ fn nothing_else_replaces_an_original_grade() {
     assert!(checked.repeat(receipt).is_err());
     let (pass, trial) = grade(&store, &mut driver, 7);
     assert_eq!(pass.record()["outcome"]["status"], "pass");
-    let refused = forced(&store, &trial, &pass, &last);
+    let refused = forced(&store, &trial, &pass, Some(&last));
     assert_eq!(refused.as_deref(), Some("graded three times"));
     let found = store.lookup(receipt, None).unwrap().unwrap();
     assert_eq!(found.digest(), last.digest());
@@ -1120,7 +1132,7 @@ fn nothing_else_replaces_an_original_grade() {
     let mut checked = store.check(stamp(4), &mut driver).unwrap();
     let first = checked.grade(receipt).unwrap().unwrap();
     let (again, trial) = grade(&store, &mut driver, 5);
-    let refused = forced(&store, &trial, &again, &first);
+    let refused = forced(&store, &trial, &again, Some(&first));
     assert_eq!(refused.as_deref(), Some("conclusive grade"));
 
     // Any other reason for a lost answer stays as well. The database does not
@@ -1135,9 +1147,41 @@ fn nothing_else_replaces_an_original_grade() {
     assert!(checked.repeat(receipt).is_err());
     driver.seen = None;
     let (again, trial) = grade(&store, &mut driver, 5);
-    assert_eq!(forced(&store, &trial, &again, &first), None);
+    assert_eq!(forced(&store, &trial, &again, Some(&first)), None);
     assert!(store.reopen(again.digest()).is_err());
     assert!(store.lookup(receipt, None).is_err());
+}
+
+/// This program checks it before. The database does as well, for whatever else
+/// writes to it.
+#[test]
+fn a_regrade_belongs_to_the_grade_that_counts() {
+    let mut driver = Script::new();
+    let plan = driver.plan();
+    for repeated in [false, true] {
+        let dir = stored(&plan, 3);
+        let store = Grades::open(&dir.0, &plan).unwrap();
+        let receipt = &store.receipts().unwrap()[1];
+        driver.seen = Some(BUSY);
+        let mut checked = store.check(stamp(4), &mut driver).unwrap();
+        let first = checked.grade(receipt).unwrap().unwrap();
+        driver.seen = None;
+        let trial = store.trial(receipt).unwrap();
+        let mut look = |n, regrade| {
+            let mut grader = Grader::check(&plan, &store.run, stamp(n), &mut driver).unwrap();
+            match regrade {
+                true => grader.regrade(&trial, &first).unwrap(),
+                false => grader.grade(&trial).unwrap().unwrap(),
+            }
+        };
+        let (again, regrade) = (look(5, false), look(6, true));
+        let mut rows = [(&again, Some(&first)), (&regrade, None)];
+        if !repeated {
+            rows.reverse();
+        }
+        let added = rows.map(|(grade, previous)| forced(&store, &trial, grade, previous));
+        assert_eq!(added, [None, Some("another grade counts".into())]);
+    }
 }
 
 #[test]

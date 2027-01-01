@@ -345,6 +345,13 @@ fn a_complete_project_becomes_one_proposal() {
     assert!(review.packages.is_empty());
     let recipe = &review.proposal.review().recipe;
     assert_eq!(recipe.packages_digest, None);
+    // Cargo builds it without the hyphen, and a saved build has only that name.
+    let same = ask(target("lib:my_unit")).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(same.proposal.review().recipe, *recipe);
+    for other in ["bin:tool_x", "lib:tool-x", "lib:other"] {
+        let reason = ask(target(other)).err().unwrap();
+        assert_eq!(reason[0].0, "rust_target", "{other}");
+    }
 
     // The project's pin also binds a toolchain that the user names, and
     // nothing inside the project can supply its own compiler.

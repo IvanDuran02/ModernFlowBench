@@ -115,7 +115,7 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
     entry(
         "Meanwhile",
         &[
-            "Do not update the system or its tools before this command has ended.",
+            "Do not update the system or its tools before the run is closed.",
             "Ctrl+C stops it. What an agent at work did is then lost, but its run counts.",
         ],
     );

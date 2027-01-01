@@ -3,7 +3,7 @@
 use super::prepare::{path, shown};
 use crate::{
     broker::Id,
-    prepare::{Budget, Cache, Error, Found, Proposal, Unusable},
+    prepare::{Budget, Cache, Error, Found, Proposal, Recipe, Unusable},
 };
 use modernflowbench_core::suite::{
     Tree,
@@ -45,6 +45,84 @@ pub enum Problem {
     Busy,
     /// The folder with the private copies is unusable, or its disk is full.
     Copies,
+}
+
+/// The `bench prepare` that made a build. With the same archives it makes the
+/// private copy and the IDs of that build usable again.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Again {
+    pub inventory: String,
+    /// `Cargo.toml` and `lib:NAME` or `bin:NAME`. The command always has them,
+    /// so nobody has to know whether the project has several.
+    pub entry: String,
+    pub target: String,
+    pub toolchain: Option<PathBuf>,
+    pub limits: Limits,
+}
+
+impl Again {
+    pub(super) fn new(
+        inventory: &str,
+        recipe: &Recipe,
+        toolchain: Option<PathBuf>,
+        limits: Limits,
+    ) -> Self {
+        let file = &*recipe.artifact;
+        let file = file.strip_prefix("debug/").unwrap_or(file);
+        let library = file.strip_prefix("lib");
+        let library = library.and_then(|name| name.strip_suffix(".rlib"));
+        Self {
+            inventory: inventory.into(),
+            entry: match &*recipe.root {
+                "" => "Cargo.toml".into(),
+                root => format!("{root}/Cargo.toml"),
+            },
+            target: library.map_or_else(|| format!("bin:{file}"), |name| format!("lib:{name}")),
+            toolchain,
+            limits,
+        }
+    }
+
+    /// Names and folders are private, so a log gets only their options. So does
+    /// the terminal if it cannot show one as it is.
+    #[must_use]
+    pub fn command(&self, attended: bool) -> String {
+        let word = |text: Option<&str>, place: &str| {
+            let word = text.filter(|_| attended).and_then(quoted);
+            word.unwrap_or_else(|| place.into())
+        };
+        let mut command = format!(
+            "bench prepare --inventory {} --entry {} --target {}",
+            self.inventory,
+            word(Some(&self.entry), "FILE"),
+            word(Some(&self.target), "KIND:NAME")
+        );
+        if let Some(folder) = &self.toolchain {
+            command.push_str(&format!(" --toolchain {}", word(folder.to_str(), "DIR")));
+        }
+        command.push_str(" --packages DIR");
+        let Limits {
+            memory_bytes,
+            timeout_seconds,
+            ..
+        } = self.limits;
+        if memory_bytes != LIMITS.memory_bytes {
+            command.push_str(&format!(" --memory-mib {}", memory_bytes >> 20));
+        }
+        if timeout_seconds != LIMITS.timeout_seconds {
+            command.push_str(&format!(" --timeout-seconds {timeout_seconds}"));
+        }
+        command
+    }
+}
+
+/// This as one word for a shell, or `None` if a terminal cannot show it as it is.
+fn quoted(text: &str) -> Option<String> {
+    let printed = |c: char| "\"'\\".contains(c) || c.escape_debug().eq([c]);
+    text.chars().all(printed).then(|| match shown(text) {
+        simple if simple == text => simple,
+        _ => format!("'{}'", text.replace('\'', r"'\''")),
+    })
 }
 
 impl From<Error> for Problem {

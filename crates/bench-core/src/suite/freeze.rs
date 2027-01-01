@@ -98,7 +98,8 @@ impl Environment {
                 "The built-in Parcel and Rewards verifiers cannot build symbolic links. Select a project with regular files only.",
             ));
         }
-        let identity = Sha::try_from(driver.identity())?;
+        // A driver whose tools changed has no identity any more.
+        let identity = Sha::try_from(driver.identity()).map_err(|_| Refusal::Driver)?;
         let verifier = verifier.filter(|_| inline == Some(true));
         let pin = verifier.as_ref();
         let pin = pin.map(|pin| Verification::read(pin, &identity));

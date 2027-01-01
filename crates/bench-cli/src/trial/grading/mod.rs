@@ -28,12 +28,6 @@ const V3: &str = concat!(include_str!("v2.sql"), include_str!("v3.sql"));
 /// on the computer are a reason for another one.
 pub const MOST: usize = 3;
 
-fn empty(db: &Connection) -> Result<bool> {
-    let sql = "SELECT (SELECT * FROM pragma_user_version)=0
-        AND NOT EXISTS(SELECT 1 FROM sqlite_schema)";
-    Ok(db.query_row(sql, [], |row| row.get(0))?)
-}
-
 /// Open either version of an installed journal.
 fn installed(path: &Path) -> Result<Connection> {
     let version: i64 =
@@ -47,7 +41,7 @@ fn uninitialized(path: &Path) -> Result<bool> {
     match path.symlink_metadata() {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error.into()),
-        Ok(_) => empty(&storage::connect(path)?),
+        Ok(_) => Ok(storage::empty(&storage::connect(path)?)?),
     }
 }
 
@@ -153,7 +147,7 @@ impl<'p> Grades<'p> {
         // A crash during installation can leave an empty database. Never
         // interpret an unknown version or an existing schema as empty.
         let mut db = storage::connect(&path)?;
-        if empty(&db)? {
+        if storage::empty(&db)? {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(V3)?;
             point("schema");
@@ -581,9 +575,10 @@ impl Checked<'_> {
         Ok(grade)
     }
 
-    /// Derive a new version from an original in this journal only.
+    /// Derive a new version from an original in this journal only. One that can
+    /// still be repeated has to wait, because its regrade would be in the way.
     pub fn regrade(&mut self, digest: &str) -> Result<Grade> {
-        let (trial, original) = self.store.read(digest)?;
+        let (trial, original, checks) = self.store.history(digest)?;
         // Not a regrade, and no other grade has taken its place.
         let counts = selected(&self.store.database()?, trial.attempt(), None)?;
         if counts.as_deref() != Some(digest) {
@@ -595,6 +590,9 @@ impl Checked<'_> {
             Some(self.grader.identity()),
         )? {
             return self.store.reopen(&id);
+        }
+        if self.store.provisional(&original, checks.len())? {
+            return Err(Refusal::Config("grade can be repeated").into());
         }
         let grade = self.grader.regrade(&trial, &original)?;
         self.keep(&trial, &grade, None)?;

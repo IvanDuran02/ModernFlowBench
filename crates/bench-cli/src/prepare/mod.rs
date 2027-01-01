@@ -54,7 +54,8 @@ pub enum Error {
     Unstable,
     /// Why no neutral copy of the tools can be used.
     Copies(&'static str),
-    /// So many bytes are missing for a copy of the tools.
+    /// So many bytes are missing for a copy of the tools, or 0 if the disk was
+    /// full or a quota was used up although there seemed to be room.
     Space(u64),
 }
 pub type Result<T> = std::result::Result<T, Error>;

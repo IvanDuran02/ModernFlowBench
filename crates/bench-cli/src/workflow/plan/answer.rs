@@ -8,6 +8,7 @@ use crate::{
     permission,
     stages::Error,
     workflow::{
+        packages,
         prepare::shown,
         suite::{self, check::LISTED},
     },
@@ -240,6 +241,7 @@ pub fn list(stop: &Stop, profiles: &[Profile]) -> Option<String> {
             let part = name.strip_prefix("/tools/").unwrap_or(name);
             vec![format!("Changed: {}", shown(part))]
         }
+        Stop::Suite(suite::Stop::Archives(problem)) => packages::listed(problem, true),
         _ => points(stop, profiles)
             .into_iter()
             .map(|point| match (point.file, point.reason) {
@@ -438,6 +440,12 @@ mod tests {
         }
         let missing = suite::Stop::Tool(Some("/tools/bin/cargo".into()));
         assert_eq!(answer(missing.into()), (2, "missing_dependency"));
+        let (file, why) = ("rate-1.0.0.crate".into(), "is cut off");
+        let refused = packages::Problem::Refused(crate::prepare::Unusable { file, why });
+        let refused = suite::Stop::Archives(refused).into();
+        let named = list(&refused, &[]);
+        assert_eq!(named.as_deref(), Some("rate-1.0.0.crate   is cut off"));
+        assert_eq!(answer(refused), (2, "unsupported"));
         let missing = suite::Stop::Tool(Some("/tools/bin/cargo".into()));
         let list = list(&missing.into(), &[]);
         assert_eq!(list.as_deref(), Some("Changed: bin/cargo"));

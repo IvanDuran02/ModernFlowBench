@@ -277,6 +277,7 @@ pub fn detail(halt: &Halt) -> Option<String> {
         Halt::Sandbox(needs) => format!("The sandbox {needs}."),
         Halt::NotStarted(Some(text)) => format!("The last reason: {text}"),
         Halt::Room(Some(pool)) => format!("Too little {} is free.", named(*pool)),
+        Halt::Space(Some(0)) => "The disk with /var/tmp is full, or a quota is used up.".into(),
         Halt::Space(Some(bytes)) => format!(
             "At least {} MiB more have to be free on the disk with /var/tmp.",
             bytes.div_ceil(1 << 20)

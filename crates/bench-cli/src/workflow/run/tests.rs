@@ -1,3 +1,4 @@
+mod again;
 mod lost;
 mod other;
 mod power;
@@ -49,6 +50,8 @@ struct Bench {
     free: RefCell<Vec<u64>>,
     /// The same for the disk that only the unpacked packages use.
     elsewhere: RefCell<Vec<u64>>,
+    /// Whether other programs keep the processors busy. Then it is quiet.
+    crowded: RefCell<Vec<Option<bool>>>,
     waits: Cell<usize>,
     /// What one look at the memory takes, and what happens at the first.
     pace: Cell<i64>,
@@ -246,6 +249,8 @@ impl Visit {
             }
             Event::Graded(n) => format!("graded {n}"),
             Event::Room(pool) => format!("{pool:?}"),
+            Event::Repeats => "repeats".into(),
+            Event::Crowded(seconds) => format!("crowded {seconds}"),
             Event::Pause(_) => "pause".into(),
             Event::Paid => "paid".into(),
         };
@@ -313,6 +318,14 @@ impl Machine for Bench {
             files: 1 << 40,
         })
     }
+    fn crowded(&self) -> Option<bool> {
+        let mut looks = self.crowded.borrow_mut();
+        if looks.is_empty() {
+            Some(false)
+        } else {
+            looks.remove(0)
+        }
+    }
     fn now(&self) -> i64 {
         boot_ms() + self.late.get()
     }
@@ -372,6 +385,7 @@ impl Bench {
             visible: names().into(),
             free: RefCell::default(),
             elsewhere: RefCell::default(),
+            crowded: RefCell::default(),
             waits: Cell::default(),
             pace: Cell::new(1000),
             waited: RefCell::default(),
@@ -1154,13 +1168,15 @@ Runs       6, each for up to 15 min and 40 calls to the model
 Repeats    If a reply breaks off, the same request is sent again, at most twice in
            a row and 10 times in each run. Both the broken call and the new one can
            use up allowance or cost extra.
+Grades     If other programs on this computer get in the way, a result is graded again
+           after the last run. No result is graded more than 3 times, for any arm.
 At most    600 calls in 3 h, plus the checks
 Costs      You declare this as a subscription. It can still cost extra, for example
            when the included usage is used up. This program cannot prevent that.
 Connection A stand-in that costs nothing.
 Sandbox    The agent has no network of its own and no access to your home folder.
            Its edits are built and tested without network as well.
-Meanwhile  Do not update the system or its tools before all runs have ended.
+Meanwhile  Do not update the system or its tools before this command has ended.
            Ctrl+C stops it. What an agent at work did is then lost, but its run counts.
 Keeps      Edits, answers and grades in private state, and this permission.",
         program.display()

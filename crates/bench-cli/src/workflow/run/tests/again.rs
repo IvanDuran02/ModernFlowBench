@@ -1,0 +1,233 @@
+//! Other programs can get in the way of a grade. Then it is made again once
+//! nothing more is launched.
+use super::{report::counted, *};
+
+/// Graded for the first time, the first two after the controls.
+fn first() -> Vec<String> {
+    let start = ["controls", "checked"].map(String::from);
+    start.into_iter().chain((1..=6).flat_map(turn)).collect()
+}
+
+/// A round looks at the controls itself.
+const ROUND: [&str; 2] = ["controls", "checked"];
+
+/// Whether other programs get in the way of each of the next grades. One grade
+/// looks at an edit twice.
+fn disturb(bench: &Bench, grades: &[bool]) {
+    let looks = grades.iter().flat_map(|grade| [*grade; 2]);
+    bench.verifier.borrow_mut().outside = looks.collect();
+}
+
+/// How many grades each place has, and the places in the order of all grades.
+fn grades(bench: &Bench) -> (Vec<usize>, Vec<usize>) {
+    let plan = stages::plan(bench.state(), &format!("plan_{}", &*bench.id)).unwrap();
+    let grades = Grades::open_existing(&bench.dir(), &plan).unwrap().unwrap();
+    let places = grades.receipts().unwrap();
+    let place = |attempt: &str| places.iter().position(|row| row.attempt == attempt);
+    let db = rusqlite::Connection::open(bench.dir().join("grades.sqlite3")).unwrap();
+    let mut rows = db
+        .prepare("SELECT attempt FROM grade ORDER BY rowid")
+        .unwrap();
+    let rows = rows.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    let order: Vec<_> = rows.map(|row| place(&row.unwrap()).unwrap() + 1).collect();
+    let count = |place| order.iter().filter(|other| **other == place).count();
+    ((1..=places.len()).map(count).collect(), order)
+}
+
+#[test]
+fn a_busy_computer_costs_no_verdict_and_no_launch() {
+    let Some(bench) = Bench::new() else { return };
+    // The second and the fifth grade, and the second one again.
+    disturb(
+        &bench,
+        &[false, true, false, false, true, false, true, false, false],
+    );
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!(places(shown.progress), (6, 6));
+    // Until the last launch, nothing tells it from a quiet computer.
+    let mut expected = first();
+    expected.push("repeats".into());
+    expected.extend([ROUND, ROUND].concat().into_iter().map(String::from));
+    assert_eq!(visit.events(), expected);
+    assert_eq!((visit.model.calls, bench.waits.get()), (6, 0));
+    let order = vec![1, 2, 3, 4, 5, 6, 2, 5, 2];
+    assert_eq!(grades(&bench), (vec![1, 3, 1, 1, 2, 1], order));
+}
+
+#[test]
+fn nothing_is_graded_more_than_three_times() {
+    let Some(bench) = Bench::new() else { return };
+    disturb(&bench, &[true; 50]);
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(3)));
+    assert_eq!(bench.verifier.borrow().outside.len(), 100 - 2 * 18);
+    let order = [1, 2, 3, 4, 5, 6].repeat(3);
+    assert_eq!(grades(&bench), (vec![3; 6], order));
+    assert_eq!(visit.model.calls, 6);
+}
+
+#[test]
+fn a_round_waits_for_other_programs_but_not_for_ever() {
+    let Some(bench) = Bench::new() else { return };
+    disturb(&bench, &[true, true, false, false, false, false, true]);
+    bench.crowded.replace(vec![Some(true); 1000]);
+    bench.pace.set(60_000);
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    // Ten minutes for both places of the second round, and for the third one.
+    assert_eq!(bench.waits.get(), 20);
+    let round = ["crowded 600", "controls", "checked"];
+    let mut expected = first();
+    expected.push("repeats".into());
+    expected.extend([round, round].concat().into_iter().map(String::from));
+    assert_eq!(visit.events(), expected);
+
+    // Once it is quiet, nobody waits any longer.
+    let Some(bench) = Bench::new() else { return };
+    disturb(&bench, &[true, true]);
+    bench
+        .crowded
+        .replace([vec![Some(true); 3], vec![Some(false)], vec![Some(true)]].concat());
+    bench.pace.set(60_000);
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(shown.code, Some(0));
+    assert_eq!(bench.waits.get(), 4);
+    assert_eq!(visit.events()[first().len() + 1..], round);
+}
+
+#[test]
+fn a_repeat_waits_for_memory_before_it_looks_at_the_processors() {
+    let Some(bench) = Bench::new() else { return };
+    disturb(&bench, &[true]);
+    // As in `stop_before_grade`, with both looks after the last grade.
+    let mut looks = vec![MUCH; 5 + 3 * 6];
+    looks.push(LITTLE);
+    bench.room(&looks);
+    bench.crowded.replace(vec![Some(true)]);
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(shown.code, Some(0));
+    let rest = ["RamBytes", "crowded 600", "controls", "checked"];
+    assert_eq!(visit.events()[first().len() + 1..], rest);
+}
+
+#[test]
+fn the_wait_can_be_stopped_and_the_run_goes_on_without_a_key() {
+    let Some(bench) = Bench::new() else { return };
+    disturb(&bench, &[false, true]);
+    bench.crowded.replace(vec![Some(true)]);
+    let mut visit = Visit::saying(true);
+    let cancel = visit.cancel.clone();
+    let stop = move || cancel.store(true, Ordering::Relaxed);
+    bench.waited.replace(Some(Box::new(stop)));
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (Some(Halt::Cancelled), None));
+    assert_eq!(places(shown.progress), (6, 6));
+    let shown = bench.go(How::First, &mut Visit::alone()).unwrap();
+    assert_eq!(shown.halt, Some(Halt::Open));
+
+    // Nobody knows how busy it is.
+    bench.crowded.replace(vec![None]);
+    let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
+    assert_eq!(shown.halt, Some(Halt::Unmeasured));
+    assert_eq!(grades(&bench).0, [1; 6]);
+
+    let mut visit = Visit::alone();
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    // The first look at the controls belongs to grades that are missing.
+    let expected = [ROUND.as_slice(), &["repeats"], &ROUND].concat();
+    assert_eq!(visit.events(), expected);
+    assert_eq!((visit.model.connected, visit.model.calls), (0, 0));
+    assert_eq!(grades(&bench).0, [1, 2, 1, 1, 1, 1]);
+}
+
+#[test]
+fn a_run_that_can_go_on_repeats_nothing_yet() {
+    let Some(bench) = Bench::new() else { return };
+    disturb(&bench, &[true]);
+    let mut visit = Visit::saying(true);
+    visit.model.ready = 2;
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert!(
+        matches!(shown.halt, Some(Halt::Provider(_))),
+        "{:?}",
+        shown.halt
+    );
+    assert_eq!(places(shown.progress), (2, 2));
+    assert!(!visit.events().contains(&"repeats".into()));
+    assert_eq!(grades(&bench).0, [1, 1]);
+    let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!(
+        grades(&bench),
+        (vec![2, 1, 1, 1, 1, 1], vec![1, 2, 3, 4, 5, 6, 1])
+    );
+}
+
+#[test]
+fn a_run_that_launches_nothing_more_repeats_its_grades_first() {
+    let Some(bench) = Bench::new() else { return };
+    disturb(&bench, &[true]);
+    let mut visit = Visit::saying(true);
+    visit.model.reply = Box::new(|n| match n {
+        2 => counted(n, other::LITE),
+        _ => accepted(n),
+    });
+    bench.crowded.replace(vec![Some(true)]);
+    let cancel = visit.cancel.clone();
+    let stop = move || cancel.store(true, Ordering::Relaxed);
+    bench.waited.replace(Some(Box::new(stop)));
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!(shown.halt, Some(Halt::Cancelled));
+    assert_eq!((places(shown.progress), visit.model.calls), ((2, 2), 2));
+
+    let mut visit = Visit::alone();
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert!(
+        matches!(shown.halt, Some(Halt::Model { .. })),
+        "{:?}",
+        shown.halt
+    );
+    assert_eq!(visit.events().last().unwrap(), "checked");
+    assert_eq!((visit.model.connected, visit.model.calls), (0, 0));
+    assert_eq!(grades(&bench), (vec![2, 1], vec![1, 2, 1]));
+    // Now it is really over.
+    let mut visit = Visit::alone();
+    let shown = bench.go(How::Again, &mut visit).unwrap();
+    assert!(
+        matches!(shown.halt, Some(Halt::Model { .. })),
+        "{:?}",
+        shown.halt
+    );
+    assert!(visit.log.is_empty());
+}
+
+#[test]
+fn a_tool_that_changes_during_a_grade_costs_no_place() {
+    let Some(bench) = Bench::new() else { return };
+    let cargo = bench.desk.lab.case.root.with_file_name("rust/bin/cargo");
+    let tool = fs::read(&cargo).unwrap();
+    let file = cargo.clone();
+    bench.verifier.borrow_mut().during = Some(Box::new(move || {
+        CHANGED.set(true);
+        fs::write(file, "another tool").unwrap();
+    }));
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    let Some(Halt::Tool(Some(name))) = &shown.halt else {
+        panic!("{:?}", shown.halt)
+    };
+    assert!(name.ends_with("cargo"), "{name}");
+    assert_eq!((places(shown.progress), visit.model.calls), ((1, 0), 1));
+    CHANGED.set(false);
+    fs::write(&cargo, tool).unwrap();
+    let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!(grades(&bench).0, [1; 6]);
+}

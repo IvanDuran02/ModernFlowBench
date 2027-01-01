@@ -112,26 +112,33 @@ fn nothing_is_sent_if_an_attempt_ends_between_its_records() {
         let late = end == End::Timeout;
         let plan = plan(if late { 2 } else { 1800 }, 3);
         let fake = Fake::new(move |worker, _| {
-            sleep(Duration::from_millis(if late { 1500 } else { 0 }));
-            assert_eq!(worker.ask(1), None);
+            // Only a first call knows when the time is nearly over.
+            assert!(!late || worker.ask(1).is_some());
+            assert_eq!(worker.ask(1 + u64::from(late)), None);
         });
         let (mut runner, _dir, broker, terms) = start(&fake, &plan);
         let (broker, cancel) = (Arc::new(broker), Arc::new(never()));
         let (peer, stop) = (broker.clone(), cancel.clone());
-        RECORDED.set(Some(Box::new(move || match end {
-            End::Interrupted => peer.withdraw_subscription(terms.plan).unwrap(),
-            End::Cancelled => stop.store(true, Ordering::Relaxed),
-            _ => sleep(Duration::from_millis(600)),
-        })));
-        let mut provider = Counting(vec![], |_: &Call<'_>| panic!("sent"));
+        if !late {
+            RECORDED.set(Some(Box::new(move || match end {
+                End::Interrupted => peer.withdraw_subscription(terms.plan).unwrap(),
+                _ => stop.store(true, Ordering::Relaxed),
+            })));
+        }
+        let mut provider = Counting(vec![], |call: &Call<'_>| {
+            assert!(late, "sent");
+            while call.left().unwrap().send > Duration::from_millis(600) {
+                sleep(Duration::from_millis(5));
+            }
+            RECORDED.set(Some(Box::new(|| sleep(Duration::from_millis(900)))));
+            reply(1)
+        });
         let trial = try_next(&mut runner, &broker, &mut provider, &cancel);
-        assert_eq!(
-            outcomes(&trial),
-            [CallOutcome::Unsent],
-            "{end:?} {:?}",
-            trial.report()
-        );
-        assert_eq!(broker.calls(), Ok(0));
+        RECORDED.take();
+        let (report, found) = (trial.report(), outcomes(&trial));
+        assert_eq!(found.last(), Some(&CallOutcome::Unsent), "{report:?}");
+        assert_eq!(found.len(), 1 + usize::from(late));
+        assert_eq!(broker.calls(), Ok(u64::from(late)));
         trial
     };
     for end in [End::Interrupted, End::Cancelled, End::Timeout] {

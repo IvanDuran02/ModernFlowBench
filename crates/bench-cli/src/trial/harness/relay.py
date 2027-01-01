@@ -291,7 +291,7 @@ class Activity:
     def __init__(self, path):
         self.path, self.todo = path, queue.SimpleQueue()
         self.calls, self.waiting = [], []  # All, and those without an event.
-        self.watched, self.text = {}, None  # Open pidfds, each with its thread.
+        self.watched, self.text = {}, None  # Open pidfds. Each event: its end is noted.
         self.look, self.pause = None, 0
         self.known = set()  # The processes whose call is known.
         self.over, self.lock = threading.Event(), threading.Lock()
@@ -438,6 +438,7 @@ class Activity:
             os.close(watched)
             return  # Nobody saw when.
         call.status = "running"
+        noted = threading.Event()
 
         def wait():
             exited(watched)
@@ -447,10 +448,11 @@ class Activity:
             with self.lock:
                 del self.watched[watched]
                 os.close(watched)
+            noted.set()
         thread = threading.Thread(target=self.guard, args=(wait,), daemon=True)
         # The end needs the lock too, so nothing that may take long can hold it.
         with self.lock:
-            self.watched[watched] = thread
+            self.watched[watched] = noted
         thread.start()
 
     def gone(self, _, call, over, code):
@@ -467,8 +469,8 @@ class Activity:
         end = time.monotonic() + grace
         with self.lock:  # A number that is closed can soon mean another file.
             over = [self.watched[watched] for watched in self.watched if exited(watched, 0)]
-        for thread in filter(threading.Thread.is_alive, over):
-            thread.join(max(0, end - time.monotonic()))
+        for noted in over:  # Its thread may not even have started.
+            noted.wait(max(0, end - time.monotonic()))
         self.note(None)
         if not self.over.wait(grace):
             self.drop()

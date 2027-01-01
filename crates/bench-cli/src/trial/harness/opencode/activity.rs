@@ -866,12 +866,15 @@ fn opencode_answers_although_a_thread_starts_late_or_never() {
     let late = format!("open('begun', 'w'), late.wait(), {start}");
     let end = "        self.note(None)\n";
     let then = format!("{end}        late.set()\n");
-    for (after, reported) in [(&*then, true), (end, false)] {
-        let texts = [
-            (start, &*late),
-            ("\ngrace = 1 ", "\nlate = threading.Event()\ngrace = 1 "),
-            (end, after),
-        ];
+    let first = "        end = time.monotonic() + grace\n        with self.lock:";
+    let soon = format!("        threading.Timer(0.5, late.set).start()\n{first}");
+    for (grace, from, to, reported) in [
+        (60, first, &*soon, Some(told("failed"))),
+        (1, end, &*then, Some("running")),
+        (1, end, end, None),
+    ] {
+        let grace = format!("\nlate = threading.Event()\ngrace = {grace} ");
+        let texts = [(start, &*late), ("\ngrace = 1 ", &*grace), (from, to)];
         let body = format!(
             "{MOVED}ask('prompt')\nprocess = moved(0, bash({WAITS:?}))\nprocess.wait()\ndone()"
         );
@@ -881,9 +884,9 @@ fn opencode_answers_although_a_thread_starts_late_or_never() {
         relay.wait_for("begun");
         relay.mark("go");
         answers(&mut relay);
-        assert_eq!(relay.path(NAME).exists(), reported);
-        if reported {
-            assert_eq!(statuses(&rows(&relay, |_| true)), ["running"]);
+        assert_eq!(relay.path(NAME).exists(), reported.is_some());
+        if let Some(status) = reported {
+            assert_eq!(statuses(&rows(&relay, |_| true)), [status]);
         }
     }
 }

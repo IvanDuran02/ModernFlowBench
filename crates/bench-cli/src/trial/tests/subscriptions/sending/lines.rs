@@ -45,14 +45,22 @@ impl Speaker<'_> {
     }
 }
 
-/// The worker calls the first one when it has written enough, and the provider
-/// waits for that with the second one. Otherwise a slow worker would be late.
-fn signal() -> (impl Fn() + Send + Sync + 'static, impl Fn()) {
+/// One side calls the first one when it has come far enough, and the other side
+/// waits for that with the second one. A fixed time would be too short on a slow
+/// computer.
+fn signal() -> (
+    impl Fn() + Clone + Send + Sync + 'static,
+    impl Fn() + Send + Sync + 'static,
+) {
     let (tell, told) = mpsc::channel();
+    let told = Mutex::new(told);
     let tell = move || {
         let _ = tell.send(());
     };
-    let wait = move || told.recv_timeout(Duration::from_secs(20)).unwrap();
+    let wait = move || {
+        let told = told.lock().unwrap();
+        told.recv_timeout(Duration::from_secs(20)).unwrap();
+    };
     (tell, wait)
 }
 
@@ -130,7 +138,8 @@ fn long_reply(installed: bool) -> Outcome {
 #[test]
 fn an_answer_larger_than_a_socket_counts_however_its_call_ends() {
     type Said = fn() -> Outcome;
-    let cases: [(&str, &str, bool, Said, CallOutcome); 9] = [
+    type Case = (&'static str, &'static str, bool, Said, CallOutcome);
+    let cases: [Case; 9] = [
         ("refused", "pieces", false, refusal, Refused),
         ("refused", "pieces", true, refusal, Refused),
         ("refused", "whole", true, refusal, Refused),
@@ -141,11 +150,16 @@ fn an_answer_larger_than_a_socket_counts_however_its_call_ends() {
         ("open", "whole", false, unclear, Uncertain),
         ("open", "shut", true, unclear, Uncertain),
     ];
-    let run = |&(name, shape, installed, said, outcome): &(&str, &'static str, bool, Said, _)| {
+    let run = |&(name, shape, installed, said, outcome): &Case| {
         let (wrote, written) = signal();
         let (finished, answered) = signal();
+        let (go_on, needed) = signal();
+        ON_PAUSE.set(Some(Box::new(go_on.clone())));
         // A real sandbox has five seconds to end, and this one ends at once.
-        ON_LINGER.set(Some(Box::new(answered)));
+        ON_LINGER.set(Some(Box::new(move || {
+            go_on();
+            answered();
+        })));
         let work = move |speaker: &mut Speaker<'_>| {
             speaker.ask();
             let whole = shape != "pieces";
@@ -156,6 +170,10 @@ fn an_answer_larger_than_a_socket_counts_however_its_call_ends() {
             let (first, rest) = answer.as_bytes().split_at(1);
             speaker.worker.write(first);
             wrote();
+            if name == "refused" {
+                // The coordinator knows of the limit and waits for this line.
+                needed();
+            }
             let pieces = if whole { 1 } else { 8 };
             for piece in rest.chunks(rest.len().div_ceil(pieces)) {
                 speaker.worker.write(piece);

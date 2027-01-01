@@ -49,7 +49,8 @@ thread_local! {
     static LINGERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static ON_LINGER: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static LAUNCHED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
-    /// Runs once, when the coordinator waits for the provider.
+    /// Runs once, when the coordinator waits for the provider or for the rest of
+    /// a line.
     static ON_PAUSE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     /// Runs whenever the journal of the run has a request that the broker does
     /// not know yet.

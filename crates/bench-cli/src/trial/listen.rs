@@ -284,6 +284,8 @@ impl Talk<'_> {
             && boot_ms() < until
             && self.valid().is_ok()
         {
+            #[cfg(test)]
+            super::tests::waiting();
             either(self.stream, None);
         }
         self.over(approval)

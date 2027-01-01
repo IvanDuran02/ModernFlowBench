@@ -3982,6 +3982,7 @@ CASES = [
     ("repo", ".github/workflows/labs.yml", "fail-fast: false", "fail-fast: true", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "        others\n        grading\n", "        others\n", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "exit 2", "exit 0", "check-linux-labs.py"),
+    ("repo", "scripts/lab/linux.sh", "${*-all}", "${1-all}", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "set -euo pipefail", "set -eu", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "test --locked --release", "test --locked", "check-linux-labs.py"),
     ("repo", "scripts/lab/linux.sh", "[1-9][0-9]*", "[0-9]+", "check-linux-labs.py"),

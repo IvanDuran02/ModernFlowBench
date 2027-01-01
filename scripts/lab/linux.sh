@@ -49,7 +49,7 @@ others() {
     fi
 }
 
-case "${1-all}" in
+case "${*-all}" in
     grading) grading ;;
     others) others ;;
     all)
@@ -57,7 +57,7 @@ case "${1-all}" in
         grading
         ;;
     *)
-        echo "There is no part $1. Use grading, others or nothing for both." >&2
+        echo "There is no part $*. Use grading, others or nothing for both." >&2
         exit 2
         ;;
 esac

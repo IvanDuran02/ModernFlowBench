@@ -388,7 +388,9 @@ Slow        candidate1_0123456789abcdef0123456789abcdef   free_tenth
 
 `timeout_seconds` is the limit for a build and, on its own, for the project's
 own tests together with their build. `question_timeout_seconds` is the limit for
-one question. In the JSON result the same is in `tight[]`. It is only a warning.
+one question. Neither can be higher than 3600 seconds, and the warning says if
+that is still too little. In the JSON result the same is in `tight[]`. It is
+only a warning.
 The cases stay eligible and you can freeze them. The times aren't saved, so
 `suite freeze` doesn't show them again.
 

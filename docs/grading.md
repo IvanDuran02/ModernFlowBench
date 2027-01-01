@@ -195,7 +195,7 @@ A guard like `earlyoom` or `systemd-oomd` kills without the kernel's record, so 
 - **Nothing is replaced.** Each repeat names the grade before it, and all of them stay in the journal. The last one counts.
 - **The report shows for each arm** [how many attempts were graded again and how many have no verdict](report.md#fields-of-private-report-2) because of other programs. A slow solution reaches a limit under load more often than a fast one, so these places are not missing by chance.
 
-**If a tool changes during a grade,** that grade isn't saved, also if the tool is put back in time. The run stops and names the tool. `bench resume` grades the place once the tool is back. Until then `bench report` shows all other results and this place without a verdict. There is one exception: if a whole folder of tools is moved away and back within a moment, the grade can still be saved as `invalid/grader`, and the place then stays without a verdict. Do not update the system before the run is closed, because the repeats come last.
+**If a tool changes during a grade,** that grade isn't saved, also if the tool is put back in time. The run stops and names the tool. `bench resume` grades the place once the tool is back. Until then `bench report` shows all other results and this place without a verdict. A whole folder of tools that is moved away and back within a moment is an exception. If it is missing just when `bench` compares the tools, the grade can still be saved as `invalid/grader`, and the place then stays without a verdict. If it is back before that, nobody notices, and the grade is saved as usual. Do not update the system before the run is closed, because the repeats come last.
 
 ## One grade per scheduled place
 

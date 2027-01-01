@@ -543,7 +543,7 @@ fn a_correct_edit_warns_about_a_tight_limit_and_the_evidence_stays_the_same() {
         };
         let shown = lab.validate(&selection, &mut fake).unwrap();
         assert!(fake.times.is_empty(), "{:?}", fake.times);
-        shown.tight
+        shown.tight.unwrap()
     };
     // A third is fine, and a wrong edit may take as long as it wants.
     let quick = [
@@ -575,6 +575,9 @@ fn a_correct_edit_warns_about_a_tight_limit_and_the_evidence_stays_the_same() {
         (case, "question", 667, (2, 3)),
     ];
     assert_eq!(rows, expected);
+    // Three times as long would be more than any file can ask for.
+    let rows = with(&[(REFERENCE, took(1_200_001, 1, 1))]);
+    assert_eq!((rows.len(), rows[0].better_seconds), (1, 3600));
 
     let stamp = Stamp {
         namespace: selection.set.clone(),
@@ -592,6 +595,32 @@ fn a_correct_edit_warns_about_a_tight_limit_and_the_evidence_stays_the_same() {
     let (quick, slow) = (digest(&quick), digest(&slow));
     assert!(quick.1 != slow.1);
     assert_eq!(quick.0, slow.0);
+}
+
+#[test]
+fn a_slow_question_of_another_case_warns_nobody() {
+    let Some(lab) = Lab::new() else { return };
+    // The second task goes on where the first one ends.
+    let mut cases = example();
+    cases["cases"][1]["partial"] = cases["cases"][0]["reference"].clone();
+    let selection = lab.save(&cases, &[1, 2]);
+    let question = |question| Slowest {
+        question,
+        ..Slowest::default()
+    };
+    // Each case looks at each of its edits twice.
+    for (first, second, kept) in [(1, 1999, vec![]), (1999, 1, vec!["free_tenth"])] {
+        let times = [first, first, second, second];
+        let mut fake = Fake {
+            times: times.map(|ms| ("(n - n / 10) * 7\n", question(ms))).into(),
+            ..Fake::default()
+        };
+        let shown = lab.validate(&selection, &mut fake).unwrap();
+        assert_eq!((shown.eligible.len(), fake.times.len()), (2, 0));
+        let tight = shown.tight.unwrap();
+        let tasks: Vec<_> = tight.iter().map(|row| &*row.task).collect();
+        assert_eq!(tasks, kept);
+    }
 }
 
 #[test]

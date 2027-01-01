@@ -117,8 +117,20 @@ fn only_the_edits_that_a_case_has_to_accept_are_solutions() {
     });
     let cases = cases.filter(|(id, _)| !left.contains(id));
     // A suite has its cases in the order of their tasks.
-    let found: BTreeMap<_, _> = suite.solutions().collect();
-    assert_eq!(found, cases.collect());
+    let found = suite.solutions().map(|(id, _, edits)| (id, edits));
+    assert_eq!(found.collect::<BTreeMap<_, _>>(), cases.collect());
+    for (id, questions, _) in suite.solutions() {
+        let cases = f.0["cases"].as_array().unwrap();
+        let case = cases
+            .iter()
+            .find(|case| case["candidate"]["candidate_id"] == *id);
+        let checks = case.unwrap()["oracle"]["checks"].as_array().unwrap();
+        let checks = checks
+            .iter()
+            .map(|check| [&check["check_id"], &check["input"]]);
+        let questions = questions.iter().map(|query| [query.check_id, query.input]);
+        assert!(questions.eq(checks.map(|row| row.map(|text| text.as_str().unwrap()))));
+    }
 }
 
 #[test]

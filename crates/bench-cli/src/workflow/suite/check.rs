@@ -82,7 +82,7 @@ pub struct Shown {
     pub eligible: Vec<Eligible>,
     pub rejected: Vec<Rejected>,
     /// Only a validation measures times, and it doesn't save them.
-    pub tight: Vec<Tight>,
+    pub tight: Option<Vec<Tight>>,
 }
 
 impl From<Refused<Stop>> for Stop {
@@ -335,13 +335,19 @@ fn screen(project: String, check: &Check) -> String {
     lines.join("\n")
 }
 
-/// The longest times of each project that was built, by its digest.
+/// The longest times of each project with the questions that it got.
 type Times = BTreeMap<String, Slowest>;
 type Measured = (Suite, Times);
 /// The highest time limit that a file with cases can have.
-const MOST_SECONDS: u64 = 3600;
+pub(super) const MOST_SECONDS: u64 = 3600;
 /// Tries the cases with one driver.
 type Attempt<'a> = &'a dyn Fn(&mut dyn Timed) -> Result<Measured, Stop>;
+
+/// Two cases can have the same project, for example if one of them goes on where
+/// the other one ends. The slow question of one says nothing about the other.
+fn asked(project: &str, queries: &[Query<'_>]) -> String {
+    digest(&json!([project, queries]))
+}
 
 /// Notes how long each example takes, beside everything that is saved.
 struct Watch<'a> {
@@ -358,7 +364,7 @@ impl Driver for Watch<'_> {
     }
     fn observe(&mut self, tree: &Tree, queries: &[Query<'_>], seed: u64) -> Observation {
         let seen = self.driver.observe(tree, queries, seed);
-        let times = self.times.entry(tree.digest().to_owned()).or_default();
+        let times = self.times.entry(asked(tree.digest(), queries)).or_default();
         *times = times.max(self.driver.slowest());
         seen
     }
@@ -498,7 +504,7 @@ fn validate_with(
     let (suite, times) = run(&check, &store, &attempt)?;
     stages::patient(|| stages::save_validation(state, &namespace, &check.tried, &suite))?;
     Ok(Shown {
-        tight: check.tight(&suite, &times),
+        tight: Some(check.tight(&suite, &times)),
         ..check.shown(&suite)
     })
 }
@@ -545,9 +551,10 @@ impl Check {
     /// the processors to be noticed. Only a generous limit helps then.
     fn tight(&self, suite: &Suite, times: &Times) -> Vec<Tight> {
         let cases = self.cases();
-        let rows = suite.solutions().flat_map(|(id, trees)| {
+        let rows = suite.solutions().flat_map(|(id, queries, trees)| {
             let task = cases[id].0;
-            let times = trees.iter().filter_map(|tree| times.get(tree));
+            let trees = trees.iter().map(|tree| asked(tree, &queries));
+            let times = trees.filter_map(|tree| times.get(&tree));
             let took = times.fold(Slowest::default(), |most, next| most.max(*next));
             let whole = self.pin.limits.timeout_seconds;
             let rows = [
@@ -601,7 +608,7 @@ impl Check {
             environment_id: self.tried.environment_id.clone(),
             eligible: suite.eligible().map(row).collect(),
             rejected: self.rejected(suite.rejected()),
-            tight: Vec::new(),
+            tight: None,
         }
     }
 }

@@ -2,9 +2,10 @@
 //! tasks are private. Everything else here can go to a log.
 use super::{
     Stop,
-    check::{Rejected, Shown, Tight},
+    check::{Eligible, MOST_SECONDS, Rejected, Shown, Tight},
 };
 use modernflowbench_core::suite::authored::Regression;
+use serde_json::{Value, json};
 
 /// Exit code, reason and what to do. `None` if `bench suite build` can stop
 /// in the same way.
@@ -179,17 +180,54 @@ fn tight(rows: &[Tight], private: bool) -> Vec<String> {
         most.map(|seconds| format!("{name} to {seconds}"))
     });
     let better: Vec<_> = better.into_iter().flatten().collect();
-    if !lines.is_empty() {
-        lines.push("            That is more than a third. With other programs on the computer, a correct solution can miss such a limit.".into());
-        lines.push(match better.is_empty() {
-            true => "            No limit can be higher. Make the builds or the questions faster.".into(),
-            false => format!(
-                "            Set {} in the cases file and run bench suite build again. If the computer was busy just now, run this command again first.",
-                better.join(" and ")
-            ),
-        });
+    let mut kinds = vec!["build", "tests", "question"];
+    let short = |row: &Tight| 3 * row.took_ms > 1000 * row.better_seconds;
+    kinds.retain(|kind| rows.iter().any(|row| row.kind == *kind && short(row)));
+    if lines.is_empty() {
+        return lines;
     }
+    lines.push("            That is more than a third. With other programs on the computer, a correct solution can miss such a limit.".into());
+    let mut next = Vec::new();
+    if !better.is_empty() {
+        let better = better.join(" and ");
+        next.push(format!(
+            "Set {better} in the cases file and run bench suite build again."
+        ));
+    }
+    if !kinds.is_empty() {
+        let them = if kinds.len() == 1 { "it" } else { "them" };
+        let kinds = kinds.join(" and the ");
+        next.push(format!("No limit can be higher than {MOST_SECONDS} s, and that is less than three times what the {kinds} took. Make {them} faster."));
+    }
+    next.push("If the computer was busy just now, run this command again first.".into());
+    lines.push(format!("            {}", next.join(" ")));
     lines
+}
+
+/// The cases that were left out, for JSON.
+pub fn rows(result: &mut Value, rejected: &[Rejected]) {
+    let row = |row: &Rejected| json!({"candidate_id":row.candidate_id,"reason":row.reason});
+    result["rejected"] = rejected.iter().map(row).collect();
+}
+
+/// Every selected case with its result, for JSON. None of these fields is private.
+pub fn list(result: &mut Value, shown: &Shown) {
+    let row = |case: &Eligible| {
+        json!({"candidate_id":case.candidate_id,"validation_id":case.validation_id,
+            "regression":case.regression})
+    };
+    result["cases"] = shown.eligible.iter().map(row).collect();
+    rows(result, &shown.rejected);
+    let ids = shown.eligible.iter().map(|case| &case.validation_id);
+    let ids: Vec<_> = ids.collect();
+    result["refs"] = json!({"environment_id":shown.environment_id,"validation_ids":ids});
+    let row = |row: &Tight| {
+        json!({"candidate_id":row.candidate_id,"kind":row.kind,"took_ms":row.took_ms,
+            "limit_seconds":row.limit_seconds,"better_seconds":row.better_seconds})
+    };
+    if let Some(tight) = &shown.tight {
+        result["tight"] = tight.iter().map(row).collect();
+    }
 }
 
 /// Every case with what its result does not show.
@@ -212,7 +250,7 @@ pub fn result(shown: &Shown, private: bool) -> String {
     if left > 0 {
         lines.push(rejected(&shown.rejected, private));
     }
-    lines.extend(tight(&shown.tight, private));
+    lines.extend(tight(shown.tight.as_deref().unwrap_or_default(), private));
     lines.push(
         "Not shown   That the checks notice every mistake. They only had to tell the example edits apart."
             .into(),
@@ -245,11 +283,19 @@ mod tests {
             environment_id: "environment_0".into(),
             eligible: vec![case(regression)],
             rejected: vec![left("regression_missed")],
-            tight: vec![],
+            tight: Some(vec![Tight {
+                candidate_id: "candidate1_0".into(),
+                task: "free_tenth".into(),
+                kind: "question",
+                took_ms: 700,
+                limit_seconds: 2,
+                better_seconds: 3,
+            }]),
         };
         let text = result(&shown(Regression::External), true);
         for part in [
             "Cases       1 of 2 can be used\nEligible    validation1_0   free_tenth\nRejected    candidate2_0   regression_missed   price_cap\n            The regression edit",
+            "\nSlow        candidate1_0   free_tenth\n            A correct edit took 0.7 s",
             "\nNot shown   That the checks notice every mistake.",
         ] {
             assert!(text.contains(part), "{part}\n{text}");
@@ -263,6 +309,26 @@ mod tests {
             none.contains("No regression checks. Nothing would notice"),
             "{none}"
         );
+        let mut record = json!({});
+        list(&mut record, &shown(Regression::External));
+        let expected = json!({
+            "cases": [{"candidate_id":"candidate1_0","validation_id":"validation1_0","regression":"external"}],
+            "rejected": [{"candidate_id":"candidate2_0","reason":"regression_missed"}],
+            "refs": {"environment_id":"environment_0","validation_ids":["validation1_0"]},
+            "tight": [{"candidate_id":"candidate1_0","kind":"question","took_ms":700,"limit_seconds":2,"better_seconds":3}],
+        });
+        assert_eq!(record, expected);
+        // A suite knows no times, which is something else than no slow example.
+        for (tight, known) in [(None, false), (Some(vec![]), true)] {
+            let shown = Shown {
+                tight,
+                ..shown(Regression::External)
+            };
+            let mut record = json!({});
+            list(&mut record, &shown);
+            assert_eq!(record.get("tight").is_some(), known);
+            assert!(!result(&shown, true).contains("Slow"));
+        }
         let log = result(&shown(Regression::External), false);
         assert!(
             !log.contains("free_tenth") && !log.contains("price_cap"),
@@ -307,10 +373,31 @@ mod tests {
             text.contains("Set question_timeout_seconds to 3 in"),
             "{text}"
         );
-        // There is nothing to raise.
-        let text = tight(&[row("build", 1_300_000, 3600, 3600)], true).join("\n");
-        assert!(text.contains("No limit can be higher."), "{text}");
+        assert!(!text.contains("No limit can be higher"), "{text}");
+        // Three times as long is more than any limit allows.
+        let long = |limit| row("build", 1_300_000, limit, 3600);
+        let text = tight(&[long(3600)], true).join("\n");
+        let highest = "No limit can be higher than 3600 s, and that is less than three times what the build took. Make it faster. If the computer was busy";
+        assert!(text.contains(highest), "{text}");
         assert!(!text.contains("Set "), "{text}");
+        let text = tight(&[long(3000)], true).join("\n");
+        let both = format!(
+            "Set timeout_seconds to 3600 in the cases file and run bench suite build again. {highest}"
+        );
+        assert!(text.contains(&both), "{text}");
+        // The question can have more time, the other two can't.
+        let rows = [
+            long(3600),
+            row("tests", 1_200_001, 3600, 3600),
+            row("question", 700, 2, 3),
+        ];
+        let text = tight(&rows, true).join("\n");
+        for part in [
+            "Set question_timeout_seconds to 3 in the cases file",
+            "what the build and the tests took. Make them faster.",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
     }
 
     #[test]

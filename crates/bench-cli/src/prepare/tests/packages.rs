@@ -306,6 +306,46 @@ fn retry_empty_cache_but_never_adopt_unmarked_files() {
 
 /// One approval covers everything, because Cargo.lock names each checksum.
 #[test]
+fn a_first_copy_that_ends_at_any_moment_needs_no_help() {
+    let dir = Scratch::new();
+    put_file(&dir, b"rate");
+    let open = |path: &Path| Cache::open(path, Id::of(b"scope"), BUDGET);
+    let works = |path: &Path| {
+        let mut cache = open(path).unwrap();
+        let mut proposal = fixture(&dir.0, &locked(b"rate"));
+        put(&mut cache, &mut proposal, &dir.0);
+        assert!(restored(&mut cache, &mut proposal), "{path:?}");
+    };
+    for step in 1..=5 {
+        let path = dir.0.join(format!("step{step}"));
+        super::cache::END.set(step);
+        assert_eq!(open(&path).err(), Some(Error::Storage));
+        super::cache::END.set(0);
+        works(&path);
+    }
+    // A full disk can take a part of the first file.
+    let owner = fs::read(dir.0.join("step1/owner")).unwrap();
+    let made = |name: &str, text: &[u8]| {
+        let path = dir.0.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(path.join("owner"), text).unwrap();
+        path
+    };
+    for length in [0, 1, owner.len() - 1] {
+        works(&made(&format!("part{length}"), &owner[..length]));
+    }
+    // Nobody takes over anything else.
+    let other = made("other", b"Modern art");
+    let more = made("more", &owner[..5]);
+    fs::write(more.join("other"), "keep").unwrap();
+    for (path, text) in [(other, &b"Modern art"[..]), (more, &owner[..5])] {
+        assert_eq!(open(&path).err(), Some(Error::CacheOwner));
+        assert_eq!(fs::read(path.join("owner")).unwrap(), text);
+    }
+}
+
+#[test]
 fn only_the_bytes_that_were_checked_are_used() {
     let dir = Scratch::new();
     let path = dir.0.join(NAME);

@@ -381,7 +381,8 @@ fn main() {
         shutil.rmtree(tmp / "packed")
         shutil.rmtree(crates)
         pack(crates, rate=nothing, zone=nothing)
-        options = ["--packages", str(crates)]
+        # The limits belong to the build as well.
+        options = ["--packages", str(crates), "--timeout-seconds", "60"]
 
     if lab:
         # Every printed command leads to the next one, up to a frozen suite.
@@ -425,10 +426,13 @@ fn main() {
             shutil.rmtree(home / "packages")
             assert "--packages DIR" in suite(check, 2, "config")["message"]
             code, screen, _, asked = person(keys=b"y\n", step=check, when=CHECK)
-            assert not asked and code == 2 and f"bench prepare --inventory {other[1]} --packages DIR\n".encode() in screen, screen
-            call(*other, code=0, reason="ok")
+            printed = [line.split() for line in screen.decode().splitlines() if line.startswith("Missing ")]
+            assert not asked and code == 2 and len(printed) == 1, screen
+            assert printed[0][:3] == ["Missing", "bench", "prepare"] and "--timeout-seconds" in printed[0], printed
+            # Exactly this command brings it back, with the folder of the archives.
+            call(*[str(crates) if word == "DIR" else word for word in printed[0][3:]], code=0, reason="ok")
             crates.rename(tmp / "elsewhere")
-            call(*other[:4], code=0, reason="ok")
+            call(*other[:4], *options[2:], code=0, reason="ok")
         assert check[:2] == ["suite", "validate"] and len(check) == 8, check
         suite(check, 2, "approval_required")
         code, screen, out, asked = person(keys=b"y\n", step=check, when=CHECK)

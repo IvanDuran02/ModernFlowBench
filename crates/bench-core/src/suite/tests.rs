@@ -472,6 +472,22 @@ fn an_observation_with_a_reason_needs_its_own_format_and_evidence() {
 }
 
 #[test]
+fn a_driver_without_an_identity_has_changed() {
+    /// One of its tools is no longer the approved one.
+    struct Gone;
+    impl Driver for Gone {
+        fn identity(&self) -> String {
+            String::new()
+        }
+        fn observe(&mut self, _: &Tree, _: &[Query<'_>], _: u64) -> Observation {
+            panic!("nothing runs with it")
+        }
+    }
+    let refused = Fixture::load().environment(&mut Gone).err();
+    assert_eq!(refused, Some(Refusal::Driver));
+}
+
+#[test]
 fn evidence_from_another_driver_is_refused() {
     struct Other;
     impl Driver for Other {

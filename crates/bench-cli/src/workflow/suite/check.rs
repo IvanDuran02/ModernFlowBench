@@ -100,7 +100,7 @@ impl From<Refused<Stop>> for Stop {
 impl From<Error> for Stop {
     fn from(error: Error) -> Self {
         let error = match packages::refused(error) {
-            Ok(problem) => return Self::Unsupported(packages::answer(&problem).2),
+            Ok(problem) => return Self::Archives(problem),
             Err(other) => other,
         };
         match error {

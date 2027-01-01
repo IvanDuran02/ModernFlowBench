@@ -181,7 +181,8 @@ a file can be a link. Cargo usually keeps these files in a folder of
 `~/.cargo/registry/cache/`, and `cargo fetch` in the project gets the missing
 ones. **`bench` never looks there by itself and downloads nothing.** Without
 `--packages` it stops before the question and lists the files that it needs. It
-also lists every file in `DIR` that is missing or unusable.
+also lists the files in `DIR` that are missing or unusable. Each list has up to
+20 names and then says how many more there are.
 
 - **One question covers all of it.** Before the answer the command only reads
   the names and sizes of these files. The screen shows how many there are, how
@@ -192,8 +193,10 @@ also lists every file in `DIR` that is missing or unusable.
   private state. It holds at most 1 GiB and is deleted after 30 days without use.
   `prepare` with the same tools and options, `suite build` and `suite validate`
   work without `DIR` for as long as it is there. If it is gone or changed, they
-  say so. Run `prepare` again with `--packages DIR`, and the earlier IDs work
-  again. If `prepare` finds a folder and a copy, it uses the folder and says so.
+  say so, and the other two print the `prepare` command that brings it back. It
+  has the toolchain and the limits of that build, because other ones would make
+  another build. With the same archives the earlier IDs then work again. If
+  `prepare` finds a folder and a copy, it uses the folder and says so.
 - **A suite brings its packages along.** `suite freeze`, `plan`, `run` and
   `resume` never read the private copy or `DIR`.
 - **The default limits are often too low.** They fit a project without
@@ -202,7 +205,8 @@ also lists every file in `DIR` that is missing or unusable.
   suggests `--memory-mib 4096 --timeout-seconds 600`. Agents need
   [more than that](#the-agent-file-agent-preset-1).
 - **Unpacking needs space as well**, up to 174 MiB on the disk with private state
-  and 96 MiB of memory. For the agents it is the disk with `/var/tmp`.
+  and 96 MiB of memory. For the agents it is the disk with `/var/tmp`. If that
+  disk fills up meanwhile or a quota is used up, `run` and `resume` say so.
 
 Packages from Git or another registry are not supported. All archives together
 can have 96 MiB, one alone 16 MiB. Unpacked they can have 96 MiB and 20,000
@@ -614,9 +618,10 @@ changed, `bench report` still shows every saved result.
 
 While a run is open, both commands show counts and never a grade. Otherwise
 somebody could stop because of a result. A place counts as graded after its
-first grade, also if it gets another one later. Before each launch and each
-grade they wait until enough memory, processes and disk space are free. With
-registry packages this includes the disk with `/var/tmp`.
+first grade, also if it gets another one later. Before they ask for a key, and
+before each launch and each grade, they wait until enough memory, processes and
+disk space are free. With registry packages this includes the disk with
+`/var/tmp`. After such a wait they look at all of it again.
 
 **Ctrl+C** ends the agent and stops the command. The place of that agent counts
 as used and gets no verdict, because only the edits of an agent that has

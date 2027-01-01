@@ -4,6 +4,7 @@ use super::{
     Stop,
     check::{Eligible, MOST_SECONDS, Rejected, Shown, Tight},
 };
+use crate::workflow::packages;
 use modernflowbench_core::suite::authored::Regression;
 use serde_json::{Value, json};
 
@@ -25,6 +26,7 @@ pub fn failed(stop: &Stop) -> Option<(u8, &'static str, &'static str)> {
             "The code in rust_source repeats the marker of a case that was left out. Select that case as well.",
         ),
         Stop::Unsupported(text) => (2, "unsupported", text),
+        Stop::Archives(problem) => packages::answer(problem),
         Stop::Unattended => (
             2,
             "approval_required",

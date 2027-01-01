@@ -68,6 +68,51 @@ fn now() -> Result<u64> {
         .as_secs())
 }
 
+/// Say whose folder this is, before anything else is in it. So a command that
+/// ends at any moment leaves nothing that the next one cannot tell from the
+/// folder of somebody else.
+fn mark(dir: &Path, lock: &DirectoryLock, trust: &Id) -> Result<()> {
+    let owner = format!("ModernFlowBench packages 1 {}\n", trust.hex());
+    let found = suite::read(lock.folder(), "owner", 128);
+    if found.as_deref() == Some(owner.as_bytes()) {
+        return Ok(());
+    }
+    let names = dir.read_dir().map_err(|_| Error::Storage)?;
+    let names: std::io::Result<Vec<_>> = names.map(|entry| Ok(entry?.file_name())).collect();
+    let begun = match names.map_err(|_| Error::Storage)?.as_slice() {
+        [] => true,
+        // Only the start of the same text.
+        [name] if name == "owner" => found.is_some_and(|text| owner.as_bytes().starts_with(&text)),
+        _ => false,
+    };
+    if !begun {
+        return Err(Error::CacheOwner);
+    }
+    let mut new = OpenOptions::new();
+    new.write(true).create(true).truncate(true).mode(0o600);
+    let mut file = new.open(dir.join("owner")).map_err(|_| Error::Storage)?;
+    point(2)?;
+    file.write_all(owner.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| lock.folder().sync_all())
+        .map_err(|_| Error::Storage)?;
+    point(3)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Where the next creation ends, as if somebody had killed the command.
+    pub(super) static END: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn point(_step: u8) -> Result<()> {
+    #[cfg(test)]
+    if END.get() == _step {
+        return Err(Error::Storage);
+    }
+    Ok(())
+}
+
 impl Cache {
     /// The caller chooses a dedicated, private folder outside the project.
     /// A cache belonging to a different trust scope must never be trimmed.
@@ -84,23 +129,23 @@ impl Cache {
             broker::Error::Busy => Error::Busy,
             _ => Error::Storage,
         })?;
+        point(1)?;
+        mark(dir, &lock, &trust)?;
         let path = dir.join("packages.sqlite3");
-        let owner = format!("ModernFlowBench packages 1 {}\n", trust.hex());
-        // A failed first lock can leave an empty directory. Retry only
-        // after checking ownership and taking the lock, never over data.
-        if dir.read_dir().map_err(|_| Error::Storage)?.next().is_none() {
-            let mut new = OpenOptions::new();
-            new.write(true).create_new(true).mode(0o600);
-            new.open(&path).map_err(|_| Error::Storage)?;
-            storage::connect(&path)
-                .map_err(|_| Error::Storage)?
-                .execute_batch(SCHEMA)?;
-            new.open(dir.join("owner"))
-                .and_then(|mut f| f.write_all(owner.as_bytes()))
-                .map_err(|_| Error::Storage)?;
-        } else if suite::read(lock.folder(), "owner", 128).as_deref() != Some(owner.as_bytes()) {
-            return Err(Error::CacheOwner);
+        let mut new = OpenOptions::new();
+        match new.write(true).create_new(true).mode(0o600).open(&path) {
+            Ok(_) => point(4)?,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+            Err(_) => return Err(Error::Storage),
         }
+        let mut db = storage::connect(&path).map_err(|_| Error::Storage)?;
+        if storage::empty(&db).map_err(|_| Error::Storage)? {
+            let tx = db.transaction()?;
+            tx.execute_batch(SCHEMA)?;
+            point(5)?;
+            tx.commit()?;
+        }
+        drop(db);
         let db = storage::database(&path, SCHEMA).map_err(|_| Error::Storage)?;
         let cache = Self {
             db,

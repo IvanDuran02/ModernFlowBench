@@ -152,7 +152,8 @@ pub enum Halt {
     /// Too little of this is free, if it is known.
     Room(Option<Pool>),
     /// Too little disk space for an agent. So many bytes are missing next to
-    /// the tools and packages, or it is private state.
+    /// the tools and packages, or 0 if that is unknown. `None` for private
+    /// state.
     Space(Option<u64>),
     /// Why an agent cannot get the tools and packages of the project.
     Supply(&'static str),
@@ -679,6 +680,7 @@ fn run_with(
                 Halt::Agent => Stop::Agent,
                 Halt::Sandbox(needs) => Stop::Program(needs),
                 Halt::Tool(name) => suite::Stop::Tool(name).into(),
+                Halt::Unmeasured => suite::Stop::Unmeasured.into(),
                 halt @ (Halt::Room(_) | Halt::Space(_) | Halt::Supply(_)) => Stop::Early(halt),
                 _ => stages::Error::Storage.into(),
             })
@@ -756,15 +758,36 @@ impl<'a> Course<'a> {
                     Ok(())
                 })?;
             }
+            // Nobody types a key and then waits.
+            self.roomy(&[
+                self.job.trial().map_err(|_| Halt::Unmeasured)?,
+                self.job.grade(),
+            ])?;
             self.sign_in(terms)?;
         }
         self.judged(Self::go)
     }
 
-    fn unpacked(&mut self) -> Result<(), Halt> {
+    /// `true` if this had to wait.
+    fn unpacked(&mut self) -> Result<bool, Halt> {
         match self.job.packages() {
             Some((folder, claim)) => self.room(&folder, claim),
-            None => Ok(()),
+            None => Ok(false),
+        }
+    }
+
+    /// Wait until there is room for each of these and for the packages of an
+    /// agent. While one of them waits, another one can run short.
+    fn roomy(&mut self, claims: &[Limits]) -> Result<(), Halt> {
+        loop {
+            let mut waited = false;
+            for claim in claims {
+                waited |= self.room(self.state, *claim)?;
+            }
+            waited |= self.unpacked()?;
+            if !waited {
+                return Ok(());
+            }
         }
     }
 
@@ -868,23 +891,24 @@ impl<'a> Course<'a> {
             // The same look at the controls would make it the same grade.
             self.controls = None;
             let mut left_ms = PATIENCE_MS;
+            let mut waited = false;
             for (receipt, _) in rows.iter().filter(|row| row.1 == round) {
                 self.room(self.state, self.job.grade())?;
-                left_ms = self.quiet(left_ms)?;
+                self.quiet(&mut left_ms, &mut waited)?;
                 self.grade(judge, Some(receipt))?;
             }
         }
     }
 
     /// Wait until other programs leave the processors alone, but no longer than
-    /// this. An answer in time counts on a busy computer as well.
-    fn quiet(&mut self, left_ms: i64) -> Result<i64, Halt> {
+    /// this. An answer in time counts on a busy computer as well. Even a look
+    /// takes a second, so the time that is left does not show who was told.
+    fn quiet(&mut self, left_ms: &mut i64, told: &mut bool) -> Result<(), Halt> {
         let began = self.machine.now();
-        let mut told = left_ms < PATIENCE_MS;
         loop {
             self.calm()?;
             let waited = self.machine.now() - began;
-            if waited >= left_ms {
+            if waited >= *left_ms {
                 break;
             }
             let crowded = self.machine.crowded();
@@ -892,21 +916,22 @@ impl<'a> Course<'a> {
             if !crowded.ok_or(Halt::Unmeasured)? {
                 break;
             }
-            if !told {
-                let left = left_ms - waited;
+            if !*told {
+                let left = *left_ms - waited;
                 (self.tell)(Event::Crowded((left as u64).div_ceil(1000)));
-                told = true;
+                *told = true;
             }
             self.machine.wait();
         }
         let waited = self.machine.now() - began;
         self.idle_ms += waited;
-        Ok(left_ms - waited)
+        *left_ms -= waited;
+        Ok(())
     }
 
     /// Wait until this much is free, with the disk of this folder. A place is
-    /// only taken after that.
-    fn room(&mut self, folder: &Path, claim: Limits) -> Result<(), Halt> {
+    /// only taken after that. `true` if this had to wait.
+    fn room(&mut self, folder: &Path, claim: Limits) -> Result<bool, Halt> {
         let began = self.machine.now();
         let mut told = false;
         loop {
@@ -924,7 +949,7 @@ impl<'a> Course<'a> {
             self.machine.wait();
         }
         self.idle_ms += self.machine.now() - began;
-        Ok(())
+        Ok(told)
     }
 
     /// Grade the next place that has ended, or this one again. `false` if there
@@ -1027,8 +1052,7 @@ impl<'a> Course<'a> {
             };
         }
         let claim = self.job.trial().map_err(|_| Halt::Unmeasured)?;
-        self.room(self.state, claim)?;
-        self.unpacked()?;
+        self.roomy(&[claim])?;
         if self.idle_ms >= OLD_MS {
             // The controls first. A launch is too good for a verifier that
             // may no longer work.

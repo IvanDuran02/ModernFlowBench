@@ -278,10 +278,10 @@ fn problem(stop: &Stop, attended: bool) -> Problem {
     }
 }
 
-/// The command that brings lost packages back. An ID says nothing about them.
-fn lost(stop: &Stop, json: bool) {
-    if let (Stop::Packages(Unknown(_), inventory), false) = (stop, json) {
-        eprintln!("Missing     bench prepare --inventory {inventory} --packages DIR\n");
+/// The command that brings lost packages back.
+fn lost(stop: &Stop, attended: bool, json: bool) {
+    if let (Stop::Packages(Unknown(_), again), false) = (stop, json) {
+        eprintln!("Missing     {}\n", again.command(attended));
     }
 }
 
@@ -308,7 +308,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
                 eprintln!("{}\n", list(faults, *attended));
             }
         }
-        lost(&stop, *json);
+        lost(&stop, *attended, *json);
         let problem = problem(&stop, *attended);
         result["next"] = match problem.1 {
             CONFIG => json!(["check_config"]),

@@ -47,6 +47,40 @@ pub enum Problem {
     Copies,
 }
 
+/// The `bench prepare` that made a build. With the same archives it makes the
+/// private copy and the IDs of that build usable again.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Again {
+    pub inventory: String,
+    pub toolchain: Option<PathBuf>,
+    pub limits: Limits,
+}
+
+impl Again {
+    /// The folder of a toolchain is private, so a log gets only its option.
+    #[must_use]
+    pub fn command(&self, attended: bool) -> String {
+        let mut command = format!("bench prepare --inventory {}", self.inventory);
+        if let Some(folder) = &self.toolchain {
+            let folder = if attended { path(folder) } else { "DIR".into() };
+            command.push_str(&format!(" --toolchain {folder}"));
+        }
+        command.push_str(" --packages DIR");
+        let Limits {
+            memory_bytes,
+            timeout_seconds,
+            ..
+        } = self.limits;
+        if memory_bytes != LIMITS.memory_bytes {
+            command.push_str(&format!(" --memory-mib {}", memory_bytes >> 20));
+        }
+        if timeout_seconds != LIMITS.timeout_seconds {
+            command.push_str(&format!(" --timeout-seconds {timeout_seconds}"));
+        }
+        command
+    }
+}
+
 impl From<Error> for Problem {
     fn from(error: Error) -> Self {
         match error {

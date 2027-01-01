@@ -6,7 +6,7 @@ use modernflowbench::{
     prepare::discovery::Decision,
     stages,
     workflow::{
-        packages::{self, answer, listed},
+        packages::{self, answer},
         prepare::{Selection, Stop, build, failed, review, shown},
     },
 };
@@ -263,13 +263,7 @@ pub fn execute(request: &Request, result: &mut Value) -> Result<(&'static str, S
         match &stop {
             Stop::Open(list) if *attended => eprintln!("{}\n", choices(list)),
             Stop::Build(error) if *attended => eprintln!("Details   {error:?}"),
-            Stop::Packages(problem) => {
-                let lines = listed(problem, *attended);
-                for (n, line) in lines.iter().enumerate() {
-                    let head = if n == 0 { "Packages" } else { "" };
-                    eprintln!("{head:<10}{line}");
-                }
-            }
+            Stop::Packages(problem) => super::archives(problem, *attended),
             _ => {}
         }
         if !matches!(stop, Stop::Stage(_)) {

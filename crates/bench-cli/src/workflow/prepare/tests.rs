@@ -11,7 +11,7 @@ use std::{cell::Cell, collections::BTreeMap, env, fs};
 pub(in crate::workflow) struct Case {
     pub state: PathBuf,
     pub root: PathBuf,
-    selection: Selection,
+    pub(in crate::workflow) selection: Selection,
     pub dir: Scratch,
 }
 

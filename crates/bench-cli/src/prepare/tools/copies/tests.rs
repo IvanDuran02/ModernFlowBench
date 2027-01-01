@@ -298,6 +298,24 @@ fn a_file_that_changes_while_it_is_copied_is_refused() {
 }
 
 #[test]
+fn a_disk_that_fills_up_during_a_copy_is_called_that() {
+    let lab = Lab::new();
+    let (pins, _) = lab.tools(&[CARGO]);
+    let pin = &pins[CARGO];
+    let failed = |errno: rustix::io::Errno| io::Error::from(errno);
+    for errno in [rustix::io::Errno::NOSPC, rustix::io::Errno::DQUOT] {
+        assert_eq!(storage(failed(errno)), Error::Space(0));
+        let stopped = copied(Err(failed(errno)), CARGO, pin, || true);
+        assert_eq!(stopped, Err(Error::Space(0)));
+    }
+    let stopped = copied(Err(failed(rustix::io::Errno::IO)), CARGO, pin, || true);
+    assert_eq!(stopped, Err(Error::Storage));
+    // Then it was the tool.
+    let stopped = copied(Err(failed(rustix::io::Errno::NOSPC)), CARGO, pin, || false);
+    assert_eq!(stopped, Err(Error::Tool(CARGO.into())));
+}
+
+#[test]
 fn runs_that_start_at_once_share_one_complete_copy() {
     let lab = Lab::new();
     lab.install(CARGO, &vec![7; 1 << 20]);

@@ -110,16 +110,62 @@ fn a_round_waits_for_other_programs_but_not_for_ever() {
 fn a_repeat_waits_for_memory_before_it_looks_at_the_processors() {
     let Some(bench) = Bench::new() else { return };
     disturb(&bench, &[true]);
-    // As in `stop_before_grade`, with both looks after the last grade.
-    let mut looks = vec![MUCH; 5 + 3 * 6];
-    looks.push(LITTLE);
-    bench.room(&looks);
+    bench.room(&[until(7), vec![LITTLE]].concat());
     bench.crowded.replace(vec![Some(true)]);
     let mut visit = Visit::saying(true);
     let shown = bench.go(How::First, &mut visit).unwrap();
     assert_eq!(shown.code, Some(0));
     let rest = ["RamBytes", "crowded 600", "controls", "checked"];
     assert_eq!(visit.events()[first().len() + 1..], rest);
+}
+
+#[test]
+fn a_second_wait_in_a_round_is_told_and_makes_the_controls_old() {
+    let Some(bench) = Bench::new() else { return };
+    disturb(&bench, &[true, true]);
+    // The first repeat finds a quiet computer. The second one waits almost an
+    // hour for memory and then a while for the processors.
+    bench.room(&[until(7), vec![MUCH; 2], vec![LITTLE; 6]].concat());
+    bench
+        .crowded
+        .replace(vec![Some(false), Some(true), Some(false)]);
+    bench.pace.set(9 * 60_000);
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    assert_eq!(bench.waits.get(), 7);
+    let rest = [ROUND.as_slice(), &["RamBytes", "crowded 599"], &ROUND].concat();
+    assert_eq!(visit.events()[first().len() + 1..], rest);
+}
+
+#[test]
+fn a_tool_that_changes_while_a_repeat_waits_is_named() {
+    for memory in [true, false] {
+        let Some(bench) = Bench::new() else { return };
+        disturb(&bench, &[true]);
+        match memory {
+            true => bench.room(&[until(7), vec![LITTLE]].concat()),
+            false => drop(bench.crowded.replace(vec![Some(true)])),
+        }
+        let cargo = bench.desk.lab.case.root.with_file_name("rust/bin/cargo");
+        let (tool, file) = (fs::read(&cargo).unwrap(), cargo.clone());
+        let change = move || {
+            CHANGED.set(true);
+            fs::write(file, "another tool").unwrap();
+        };
+        bench.waited.replace(Some(Box::new(change)));
+        let shown = bench.go(How::First, &mut Visit::saying(true)).unwrap();
+        let Some(Halt::Tool(Some(name))) = &shown.halt else {
+            panic!("{memory}: {:?}", shown.halt)
+        };
+        assert!(name.ends_with("cargo"), "{name}");
+        assert_eq!((bench.waits.get(), grades(&bench).0), (1, vec![1; 6]));
+        CHANGED.set(false);
+        fs::write(&cargo, tool).unwrap();
+        let shown = bench.go(How::Again, &mut Visit::alone()).unwrap();
+        assert_eq!((shown.halt, shown.code), (None, Some(0)));
+        assert_eq!(grades(&bench).0, [2, 1, 1, 1, 1, 1]);
+    }
 }
 
 #[test]

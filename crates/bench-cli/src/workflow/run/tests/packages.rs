@@ -53,7 +53,7 @@ fn unpacked_packages_need_room_on_their_own_disk() {
     bench.stop_before_grade(3, &visit);
     let shown = bench.go(How::First, &mut visit).unwrap();
     assert_eq!(places(shown.progress), (3, 2));
-    bench.elsewhere.replace(vec![MUCH, 0, 0, MUCH, 0]);
+    bench.elsewhere.replace(vec![MUCH, 0, 0, MUCH, MUCH, 0]);
     bench.pace.set(OLD_MS);
     let mut visit = Visit::alone();
     let shown = bench.go(How::Again, &mut visit).unwrap();
@@ -70,6 +70,48 @@ fn unpacked_packages_need_room_on_their_own_disk() {
         "launch 4/6",
     ];
     assert_eq!(visit.events()[..8], expected);
+}
+
+#[test]
+fn memory_that_runs_out_during_another_wait_delays_the_launch() {
+    let Some(bench) = Desk::needing(&archives()).and_then(|desk| Bench::at(desk, solve)) else {
+        return;
+    };
+    let bench = std::rc::Rc::new(bench);
+    // Two looks at the start, one before the run opens and one before the
+    // sign-in. The next one belongs to the first launch.
+    bench.elsewhere.replace([vec![MUCH; 4], vec![0]].concat());
+    let inside = bench.clone();
+    let full = move || inside.room(&[LITTLE]);
+    bench.waited.replace(Some(Box::new(full)));
+    let mut visit = Visit::saying(true);
+    let shown = bench.go(How::First, &mut visit).unwrap();
+    assert_eq!((shown.halt, shown.code), (None, Some(0)));
+    let expected = [
+        "controls",
+        "checked",
+        "ScratchBytes",
+        "RamBytes",
+        "launch 1/6",
+    ];
+    assert_eq!(visit.events()[..5], expected);
+}
+
+#[test]
+fn a_launch_claims_the_space_of_the_packages_as_well() {
+    for (archives, more) in [
+        (archives(), true),
+        (std::collections::BTreeMap::new(), false),
+    ] {
+        let Some(bench) = Desk::needing(&archives).and_then(|desk| Bench::at(desk, solve)) else {
+            return;
+        };
+        let job = Job::read(&bench, bench.state(), &bench.id).unwrap();
+        let agent = trial::demand(&job.agent.limits()).unwrap();
+        let both = job.trial().unwrap();
+        assert_eq!(both.scratch_bytes > agent.scratch_bytes, more);
+        assert_eq!(both.files > agent.files, more);
+    }
 }
 
 #[test]

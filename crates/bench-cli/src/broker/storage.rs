@@ -185,6 +185,13 @@ pub(crate) fn database(path: &Path, expected: &str) -> Result<Connection> {
     Ok(db)
 }
 
+/// Whether nobody has written anything to this database yet.
+pub(crate) fn empty(db: &Connection) -> Result<bool> {
+    let sql = "SELECT (SELECT * FROM pragma_user_version)=0
+        AND NOT EXISTS(SELECT 1 FROM sqlite_schema)";
+    Ok(db.query_row(sql, [], |row| row.get(0))?)
+}
+
 pub(crate) fn schema(db: &Connection) -> Result<String> {
     Ok(db.query_row(
         "SELECT coalesce(group_concat(sql,char(10)),'') FROM

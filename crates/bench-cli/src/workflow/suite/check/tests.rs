@@ -13,7 +13,9 @@ use crate::{
         suite,
     },
 };
-use modernflowbench_core::suite::{File as Content, Observation, Query, fixture::cargo_lock};
+use modernflowbench_core::suite::{
+    File as Content, Observation, Outside, Query, fixture::cargo_lock,
+};
 use serde_json::Value;
 use std::{cell::Cell, collections::BTreeMap, fs};
 
@@ -158,6 +160,10 @@ pub(in crate::workflow) struct Fake {
     pub strict: bool,
     /// Whether it held in each call.
     pub stricts: Vec<bool>,
+    /// What other programs do during the next grades.
+    pub outside: Vec<Option<Outside>>,
+    /// Happens during the next grade.
+    pub during: Option<Box<dyn FnOnce()>>,
 }
 
 fn cost(source: &str, n: usize) -> Option<usize> {
@@ -214,6 +220,16 @@ impl Driver for Fake {
         self.stricts.push(self.strict);
         if self.lost.is_some_and(|call| self.calls >= call) {
             return Observation::Lost;
+        }
+        if !self.strict {
+            if let Some(action) = self.during.take() {
+                action();
+            }
+            if !self.outside.is_empty()
+                && let Some(what) = self.outside.remove(0)
+            {
+                return Observation::Outside(what);
+            }
         }
         let source = std::str::from_utf8(tree.files()["src/lib.rs"].bytes()).unwrap();
         if cost(source, 1).is_none() {

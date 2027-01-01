@@ -1,7 +1,7 @@
 //! Try the example edits of saved cases, then freeze what that showed. Both
 //! steps derive the same subject from the files of today, so a suite never
 //! covers something that nobody tried.
-use super::super::packages::{Held, carried};
+use super::super::packages::{self, Held, carried};
 use super::{Stop, examine, open, pin, recapture, stop};
 use crate::{
     admission,
@@ -83,6 +83,10 @@ impl From<Refused<Stop>> for Stop {
 
 impl From<Error> for Stop {
     fn from(error: Error) -> Self {
+        let error = match packages::refused(error) {
+            Ok(problem) => return Self::Unsupported(packages::answer(&problem).2),
+            Err(other) => other,
+        };
         match error {
             Error::Tool(name) => Self::Tool(Some(name)),
             Error::Unsupported(text) => Self::Unsupported(text),

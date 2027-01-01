@@ -1,4 +1,4 @@
-use super::{Place, Refusal, Result, Time, Usage};
+use super::{Disturbed, Place, Refusal, Result, Time, Usage};
 use modernflowbench_core::{
     Outcome,
     score::{self, Task},
@@ -29,6 +29,8 @@ pub(super) struct Arm {
     pub final_checks: BTreeMap<&'static str, [usize; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<Usage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grading: Option<Disturbed>,
 }
 
 #[derive(Serialize)]
@@ -143,6 +145,7 @@ pub(super) fn reduce(places: &[Place], arms: [&str; 2]) -> Result<Comparison> {
             paired: compare_time(&paired, &reported, i)?,
             final_checks: counts,
             provider: None,
+            grading: None,
         })
     };
     Ok(Comparison {
@@ -285,6 +288,7 @@ mod tests {
             },
             cost_usd_micros: Value::Null,
             tokens: None,
+            provisional: None,
             attempts: Vec::new(),
         }
     }

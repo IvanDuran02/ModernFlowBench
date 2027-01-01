@@ -31,7 +31,11 @@ The reader resolves `runs/run_<p>` and `plan_<p>` with the same 32 lowercase
 hex digits. It checks the plan, run and grade journal together. It does not
 install a grade journal, seal a run, launch a worker or contact a provider.
 SQLite may roll back an interrupted transaction. A busy run can be retried.
-[`bench resume`](#run-the-comparison) grades what an interrupted run left.
+[`bench resume`](#run-the-comparison) grades what an interrupted run left. Until
+then such a place of a subscription run has no verdict, and the report says that
+this is not final. The same holds for a grade that the run can still
+[repeat](grading.md#grading-again-after-other-programs). Without any grade there
+is no report yet.
 
 ### Report result 2.0
 
@@ -201,9 +205,11 @@ also lists every file in `DIR` that is missing or unusable.
   and 96 MiB of memory. For the agents it is the disk with `/var/tmp`.
 
 Packages from Git or another registry are not supported. All archives together
-can have 96 MiB, one alone 16 MiB. `bench` accepts only archives in
-[the form that Cargo writes](prepare.md#which-archives-are-accepted). Their names
-appear only in your own terminal and in private state.
+can have 96 MiB, one alone 16 MiB. Unpacked they can have 96 MiB and 20,000
+files. `bench` accepts only archives in
+[the form that Cargo writes](prepare.md#which-archives-are-accepted). In your
+terminal it names one that it refuses and says why. Names of packages appear only
+there and in private state.
 
 ## Save cases for a prepared project
 
@@ -554,8 +560,8 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
    part asks again, and without a terminal the command then stops. These names
    are compared before each launch as well.
 3. A finished run of an earlier command that has no grade yet gets it now. This
-   needs the same checks as step 5, but no key. If every place was used, no
-   key is needed at all.
+   needs the same checks as step 5, but no key. If every place was used and no
+   second attempt is due, no key is needed at all.
 4. The connection asks for the key of the subscription. What you type is not
    shown. The key is kept in memory only, so every command asks again. Without a
    terminal, or with `--ci` or JSON output, nobody can type it and the command
@@ -566,22 +572,27 @@ goes on with an open run. `--config`, `--out`, `--max-workers`,
 6. The agents get their tasks one after another, in the order of the plan. Each
    finished run is graded before the next one starts, so that a changed tool or
    a full disk shows early. Before each grade the tools are compared with those
-   of `bench prepare`. If one is different, nothing is graded or launched, and
-   the command names it. A tool that changes in the middle of a grade costs that
-   place its verdict, and so can a
-   [busy computer](grading.md#when-other-programs-get-in-the-way). A
-   [later version](https://github.com/IvanDuran02/ModernFlowBench/issues/244)
-   will grade such a place again.
-7. After the last grade the run is closed. A closed run never changes.
+   of `bench prepare`, and afterwards once more before it is saved. If one is
+   different, nothing is graded or launched, and the command names it. Put the
+   tool back, and `resume` grades the place.
+7. After the last run of an agent, some results can be
+   [graded again](grading.md#grading-again-after-other-programs), because other
+   programs got in the way. The screen only says that it happens. Before each
+   round the command waits up to ten minutes until the others use less of the
+   processors. No result is graded more than three times, and this limit is the
+   same for every arm.
+8. After the last grade the run is closed. A closed run never changes.
 
-**Do not update the system or its tools during a run.** A run compares every arm
-with the same tools. Also keep other programs quiet, above all containers and
-builds.
+**Do not update the system or its tools before the run is closed.** A run
+compares every arm with the same tools, and the repeated grades come last. Also
+keep other programs quiet, above all containers and builds. If a tool stays
+changed, `bench report` still shows every saved result.
 
 While a run is open, both commands show counts and never a grade. Otherwise
-somebody could stop because of a result. Before each launch and each grade they
-wait until enough memory, processes and disk space are free. With registry
-packages this includes the disk with `/var/tmp`.
+somebody could stop because of a result. A place counts as graded after its
+first grade, also if it gets another one later. Before each launch and each
+grade they wait until enough memory, processes and disk space are free. With
+registry packages this includes the disk with `/var/tmp`.
 
 **Ctrl+C** ends the agent and stops the command. The place of that agent counts
 as used and gets no verdict, because only the edits of an agent that has
@@ -604,10 +615,12 @@ If a run of the agent ends because an answer of the provider did not arrive, the
 command stops after its grade. That is every `unsettled` end, every end after a
 minute without a connection, and every end with a connection that is still
 missing when the time runs out. Otherwise a bad connection would use up one
-place after the other. This place counts as used and gets no verdict. `resume`
-goes on with the next one. If that stops right away as well, try again later.
-If the time runs out during a call, the command goes on only if the complete
-reply still comes in the next 20 seconds at most, or if the model was
+place after the other. In rare cases this also stops a run whose connection is
+fine: if an earlier call of the same attempt had to wait and the time runs out
+right before the next one leaves. This place counts as used and gets no verdict.
+`resume` goes on with the next one. If that stops right away as well, try again
+later. If the time runs out during a call, the command goes on only if the
+complete reply still comes in the next 20 seconds at most, or if the model was
 [provably still writing](trials.md#a-reply-that-comes-too-late). Then it was too
 slow, and the place counts as lost. A limit of the provider is no such end, and
 neither is Ctrl+C.
@@ -652,7 +665,8 @@ A command that may have sent something never ends with 2. JSON output follows
 the [result schema 2.0](../crates/bench-cli/src/commands/run-result.schema.json)
 ([example](../crates/bench-cli/src/commands/run-result.example.json)).
 `progress` counts the places of the plan, those whose task an agent got, and
-those of them with a grade. If the files of the run are damaged or another
+those of them with a grade. A place counts from the moment in which its agent is
+launched, also after a crash. If the files of the run are damaged or another
 command holds them for too long, only the places of the plan are known, and
 `launched` and `graded` are missing. `next` is `resume` for an open run that can go on
 and `inspect_report` for a closed one, after an answer of another model or after

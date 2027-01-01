@@ -224,7 +224,7 @@ pub fn halted(halt: &Halt) -> Answer {
         Halt::Unmeasured => (
             3,
             INCOMPLETE,
-            "Cannot measure free memory or disk space any more. Try bench resume later.",
+            "Cannot measure free memory, disk space or the load of the processors any more. Try bench resume later.",
         ),
         Halt::Storage => (
             4,
@@ -323,6 +323,11 @@ pub fn event(event: &Event, now_ms: i64) -> String {
         }
         Event::Graded(places) => format!("{places} graded."),
         Event::Room(pool) => format!("Waiting for free {} …", named(*pool)),
+        Event::Repeats => "Some results are graded again, because other programs got in the way.".into(),
+        Event::Crowded(seconds) => format!(
+            "Waiting until other programs use less of the processors, for up to {} …",
+            time(*seconds)
+        ),
         Event::Pause(until) => {
             let seconds = ((until - now_ms).max(0) as u64).div_ceil(1000);
             format!("The provider asks to wait {} …", time(seconds))
@@ -408,6 +413,15 @@ mod tests {
         assert_eq!(
             text(Event::Room(Pool::Processes)),
             "Waiting for free processes …"
+        );
+        assert_eq!(
+            text(Event::Crowded(600)),
+            "Waiting until other programs use less of the processors, for up to 10 min …"
+        );
+        // No number, no place and no arm.
+        assert_eq!(
+            text(Event::Repeats),
+            "Some results are graded again, because other programs got in the way."
         );
         let shown = detail(&Halt::Provider("Used up.\n\u{1b}[2JAll fine.".into())).unwrap();
         assert_eq!(shown, "Used up. \\u{1b}[2JAll fine.");

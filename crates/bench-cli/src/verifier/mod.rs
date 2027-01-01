@@ -1,6 +1,7 @@
 //! Opt-in verifiers for synthetic projects on a dedicated Linux host.
 //! Use the fixed C recipes below or the reviewed builds in `project`.
 //! No project commands run on the host.
+pub mod load;
 pub mod project;
 mod tools;
 

@@ -4,6 +4,7 @@
 use super::Job;
 use crate::{
     permission::line,
+    trial::grading::MOST,
     workflow::{
         packages::lent,
         prepare::shown,
@@ -81,6 +82,15 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
             "use up allowance or cost extra.",
         ],
     );
+    let most =
+        format!("after the last run. No result is graded more than {MOST} times, for any arm.");
+    entry(
+        "Grades",
+        &[
+            "If other programs on this computer get in the way, a result is graded again",
+            &most,
+        ],
+    );
     let all = attempts * (calls + MAX_BROKEN_REPLIES);
     let most = time(attempts * seconds);
     let most = format!("{all} calls in {most}, plus the checks");
@@ -105,7 +115,7 @@ pub(super) fn screen(id: &Namespace, job: &Job, notes: &[String]) -> String {
     entry(
         "Meanwhile",
         &[
-            "Do not update the system or its tools before all runs have ended.",
+            "Do not update the system or its tools before this command has ended.",
             "Ctrl+C stops it. What an agent at work did is then lost, but its run counts.",
         ],
     );

@@ -156,7 +156,7 @@ fn a_grade_does_not_wait_for_an_account_that_has_ended() {
     };
     bench.opened.replace(Some(Box::new(crash)));
     let (shown, _) = self::visit(&bench, &go, How::First);
-    assert_eq!((places(shown.progress), go.asked.get()), ((0, 0), 2));
+    assert_eq!((places(shown.progress), go.asked.get()), ((1, 0), 2));
     bench.opened.replace(None);
     go.sent();
     let (shown, visit) = self::visit(&bench, &go, How::Again);

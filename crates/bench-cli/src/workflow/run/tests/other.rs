@@ -93,8 +93,11 @@ fn an_attempt_that_a_crash_left_open_counts_as_well() {
         }
     };
     bench.opened.replace(Some(Box::new(crash)));
-    let shown = bench.go(How::First, &mut other_at(1)).unwrap();
-    assert_eq!(places(shown.progress), (0, 0));
+    // Its place is used from the launch on, for every command.
+    for _ in 0..2 {
+        let shown = bench.go(How::First, &mut other_at(1)).unwrap();
+        assert_eq!(places(shown.progress), (1, 0));
+    }
     bench.opened.replace(None);
 
     let mut visit = Visit::alone();

@@ -75,12 +75,20 @@
         "p95": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/p95"},
         "paired": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/paired"},
         "final_checks": {"$ref":"urn:mfb:private-report:1#/$defs/arm/properties/final_checks"},
-        "provider": {"$ref":"#/$defs/usage"}
+        "provider": {"$ref":"#/$defs/usage"},
+        "grading": {
+          "type":"object","additionalProperties":false,
+          "required":["graded_again","without_verdict"],
+          "properties":{
+            "graded_again": {"$ref":"urn:mfb:private-report:1#/$defs/uint"},
+            "without_verdict": {"$ref":"urn:mfb:private-report:1#/$defs/uint"}
+          }
+        }
       }
     },
     "place": {
       "type":"object","additionalProperties":false,
-      "required":["position","task","weight","round","arm","status","reason","regression","drift","elapsed","cost_usd_micros","attempts","tokens"],
+      "required":["position","task","weight","round","arm","status","reason","regression","drift","elapsed","cost_usd_micros","attempts","tokens","provisional"],
       "properties":{
         "position": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/position"},
         "task": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/task"},
@@ -94,7 +102,8 @@
         "elapsed": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/elapsed"},
         "cost_usd_micros": {"$ref":"urn:mfb:private-report:1#/$defs/place/properties/cost_usd_micros"},
         "attempts": {"type":"array","items":{"$ref":"#/$defs/attempt"},"minItems":0,"maxItems":2},
-        "tokens": {"$ref":"#/$defs/tokens"}
+        "tokens": {"$ref":"#/$defs/tokens"},
+        "provisional": {"type":"boolean"}
       },
       "oneOf":[{"properties":{"status":{"enum":["unrun","not_run_yet"]},"attempts":{"maxItems":0}}},{"properties":{"status":{"enum":["pass","fail","invalid"]},"attempts":{"minItems":1}}}]
     },
@@ -111,7 +120,15 @@
         "cargo_manifests_reason": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/cargo_manifests_reason"},
         "activity": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/activity"},
         "activity_reason": {"$ref":"urn:mfb:private-report:1#/$defs/attempt/properties/activity_reason"},
-        "provider": {"$ref":"#/$defs/provider"}
+        "provider": {"$ref":"#/$defs/provider"},
+        "grading": {
+          "type":"object","additionalProperties":false,
+          "required":["grades","disturbed_by"],
+          "properties":{
+            "grades": {"type":"integer","minimum":1,"maximum":3},
+            "disturbed_by": {"enum":[null,"processors","memory"]}
+          }
+        }
       },
       "oneOf":[{"properties":{"activity":{"type":"null"},"activity_reason":{"enum":["not_recorded"]}}},{"properties":{"activity":{"$ref":"urn:mfb:private-report:1#/$defs/activity"},"activity_reason":{"type":"null"}}}]
     },

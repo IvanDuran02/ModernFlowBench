@@ -496,16 +496,22 @@ fn keys_for_one_question_never_answer_the_next() {
     }
     let long = format!("{}y\n", "n".repeat(64));
     let reads = "no, first I want to read build.rs and look at the new lock file!yes\n";
-    for (raw, keys) in [
+    let cases = [
         (false, long.as_str()),
         (false, reads),
         (false, "no\ny\n"),
         (true, "no\ny\n"),
         (true, reads),
-    ] {
-        assert_eq!(answered(raw, [keys, "\n"]), [false, false], "{raw} {keys}");
-    }
-    assert_eq!(answered(false, ["y\n", "yes\n"]), [true, true]);
+    ];
+    std::thread::scope(|scope| {
+        for (raw, keys) in cases {
+            scope.spawn(move || {
+                let none = [false, false];
+                assert_eq!(answered(raw, [keys, "\n"]), none, "{raw} {keys}");
+            });
+        }
+        scope.spawn(|| assert_eq!(answered(false, ["y\n", "yes\n"]), [true, true]));
+    });
 }
 
 #[test]
@@ -535,14 +541,20 @@ fn a_question_waits_for_a_second_without_any_key() {
 fn a_paste_larger_than_the_terminal_holds_answers_nothing() {
     let once = |text: String| std::iter::once(text);
     let enter = || once("\n".into());
-    let long = "y\n".repeat(50 << 10);
-    let early = conversation(false, once(long.clone()), [enter(), enter()]);
-    assert_eq!(early, [false, false], "before the first question");
-    for end in ["", "y"] {
-        let keys = once(format!("nop\n{long}{end}"));
-        let late = conversation(false, std::iter::empty(), [keys, enter()]);
-        assert_eq!(late, [false, false], "after an answer, {end:?}");
-    }
+    let long = &"y\n".repeat(50 << 10);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let early = conversation(false, once(long.clone()), [enter(), enter()]);
+            assert_eq!(early, [false, false], "before the first question");
+        });
+        for end in ["", "y"] {
+            scope.spawn(move || {
+                let keys = once(format!("nop\n{long}{end}"));
+                let late = conversation(false, std::iter::empty(), [keys, enter()]);
+                assert_eq!(late, [false, false], "after an answer, {end:?}");
+            });
+        }
+    });
 }
 
 #[test]
